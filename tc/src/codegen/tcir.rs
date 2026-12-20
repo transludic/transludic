@@ -78,6 +78,8 @@ pub struct Ir {
     pub lowered: Vec<(u32, usize, usize)>,
     /// entry, why, the instruction (address, mnemonic)
     pub unlowered: Vec<(u32, &'static str, Option<(u32, Mnemonic)>)>,
+    /// For the unlowered ones the front end refused: every refused mnemonic (distinct, sorted).
+    pub blockers: HashMap<u32, Vec<String>>,
 }
 
 /// Whether `i` uses vector state IR mode doesn't take: MMX (front.rs's mm registers; llvm.rs
@@ -170,6 +172,34 @@ impl CodeGen<'_> {
         Ok(r)
     }
 
+    /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
+    pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>) -> Vec<String> {
+        let code: Vec<(u32, Vec<iced_x86::Instruction>)> = f
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                let is = blocks.get(b).and_then(func::instrs)?;
+                Some((*b, is.iter().map(|i| i.iced).collect()))
+            })
+            .collect();
+        let refs: Vec<(u32, &[iced_x86::Instruction])> =
+            code.iter().map(|(b, v)| (*b, &v[..])).collect();
+        let mut v: Vec<String> = front::tcfn::blockers(&refs)
+            .into_iter()
+            .map(|(_, m)| format!("{m:?}"))
+            .collect();
+        for (_, is) in &code {
+            v.extend(
+                is.iter()
+                    .filter(|i| vector_unsupported(i))
+                    .map(|i| format!("mmx/sse:{:?}", i.mnemonic())),
+            );
+        }
+        v.sort();
+        v.dedup();
+        v
+    }
+
     /// f_X for an IR function: Rust mode's depth check (gen_wrapper), then the compiled code.
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func) {
         let name = Self::func_name(f.entry);
@@ -232,15 +262,23 @@ impl CodeGen<'_> {
         let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
         let mut why: BTreeMap<&str, usize> = BTreeMap::new();
         let mut mn: BTreeMap<String, usize> = BTreeMap::new();
+        // Functions only one refused mnemonic keeps out (what lowering it would gain).
+        let mut sole: BTreeMap<&str, usize> = BTreeMap::new();
         for (e, w, at) in &ir.unlowered {
             *why.entry(w).or_default() += 1;
+            let all = ir.blockers.get(e).map_or(String::new(), |b| {
+                if let [one] = &b[..] {
+                    *sole.entry(one).or_default() += 1;
+                }
+                format!(" all={}", b.join(","))
+            });
             match at {
                 Some((a, m)) => {
                     *mn.entry(format!("{w} {m:?}")).or_default() += 1;
-                    let _ = writeln!(unl, "{e:x} {w} {a:x} {m:?}");
+                    let _ = writeln!(unl, "{e:x} {w} {a:x} {m:?}{all}");
                 }
                 None => {
-                    let _ = writeln!(unl, "{e:x} {w} - -");
+                    let _ = writeln!(unl, "{e:x} {w} - -{all}");
                 }
             }
         }
@@ -253,6 +291,12 @@ impl CodeGen<'_> {
             ir.lowered.len() + ir.unlowered.len(),
             why,
             &top[..top.len().min(12)]
+        );
+        let mut sole: Vec<(usize, &str)> = sole.into_iter().map(|(k, v)| (v, k)).collect();
+        sole.sort_unstable_by(|a, b| b.cmp(a));
+        log::info!(
+            "tc IR: sole blockers (functions one mnemonic keeps out): {:?}",
+            &sole[..sole.len().min(20)]
         );
         write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
         Ok(())

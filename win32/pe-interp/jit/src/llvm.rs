@@ -789,21 +789,24 @@ pub fn emit(out: &mut String, r: &Region) {
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
-/// xmm0-7 and the x87 stack and control word (in its locals, `tc_base`). Not mm0-7.
+/// xmm0-7 and the x87 stack, condition codes and control word (in its locals, `tc_base`). Not
+/// mm0-7.
 /// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`.
 fn tc_offset_ok(off: u32) -> bool {
     (0..NP as u32).any(|k| param_off(k) == off)
         || off == S_FS
         || (S_XMM..S_MM).contains(&off)
         || off == S_FTOP
+        || off == S_FCC
         || off == S_FCW
         || (S_ST..S_ST + 64).contains(&off)
 }
 
 /// The runtime CPU's x87 fields (runtime tcir.rs asserts them; native layout): st[0..8] as f64,
-/// st_top (a usize; its low 32 bits), control (u16).
+/// st_top (a usize; its low 32 bits), cc (u16: the compares' C0-C3, fnstsw's), control (u16).
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
+pub const TC_FPU_CC: u32 = 128;
 pub const TC_FPU_CW: u32 = 130;
 /// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r).
 pub const TC_X87: u32 = 1 << 16;
@@ -843,6 +846,7 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
     let mut words: Vec<(&str, u32, &str, u32, &str)> = Vec::new();
     if mask & TC_X87 != 0 {
         words.push(("%st", TC_FPU_TOP, "%vs", S_FTOP, "i32"));
+        words.push(("%st", TC_FPU_CC, "%vs", S_FCC, "i16"));
         words.push(("%st", TC_FPU_CW, "%vs", S_FCW, "i16"));
         for k in 0..8 {
             words.push(("%st", TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));

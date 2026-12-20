@@ -2586,6 +2586,18 @@ impl Fe<'_> {
                 };
                 self.flags = Some(f);
             }
+            // SF ZF PF CF from ah (bits 7, 6, 2, 0), the others kept (runtime interp_isa.rs
+            // Sahf; fnstsw ax; sahf is the x87 compare idiom).
+            Sahf => {
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(SF | ZF | PF | CF));
+                let eax = self.reg32(Register::EAX);
+                let ah = self.binc(Bin::ShrU, eax, 8);
+                let bits = self.binc(Bin::And, ah, SF | ZF | PF | CF);
+                self.flags = Some(self.bin(Bin::Or, kept, bits));
+                self.pending = None;
+                self.applied = false;
+            }
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -2815,6 +2827,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Wait
             | Cld
             | Std
+            | Sahf
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -3234,6 +3247,20 @@ pub mod tcfn {
             }
             _ => return Some(Err(())),
         }))
+    }
+
+    /// Every instruction of the blocks `form` refuses for itself ("unsupported", "control
+    /// flow"), not only the first: what keeps a function out of IR mode (tc's coverage report).
+    pub fn blockers(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
+        let mut v = Vec::new();
+        for i in blocks.iter().flat_map(|(_, is)| is.iter()) {
+            match end_of(i) {
+                None if !supported(i) => v.push(("unsupported", i.mnemonic())),
+                Some(Err(())) => v.push(("control flow", i.mnemonic())),
+                _ => {}
+            }
+        }
+        v
     }
 
     /// The function at `entry` from its blocks (start address, instructions; the entry's block

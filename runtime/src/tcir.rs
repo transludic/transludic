@@ -23,7 +23,8 @@ const _: () =
 const _: () = assert!(std::mem::size_of::<crate::Flags>() == 4);
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
-// llvm.rs TC_FPU_*): st[0..8] as f64 bits, st_top's low 32 bits, the control word (u16).
+// llvm.rs TC_FPU_*): st[0..8] as f64 bits, st_top's low 32 bits, the condition codes and the
+// control word (u16s).
 // Native only (a 64-bit usize st_top); wasm32 puts control elsewhere.
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -31,6 +32,7 @@ const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
+    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, cc) == 128);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, control) == 130);
 };
 

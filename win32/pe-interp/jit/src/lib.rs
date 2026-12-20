@@ -56,6 +56,8 @@ mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
 #[cfg(test)]
+mod tests_tcexec;
+#[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
 mod tests_x87nan;
