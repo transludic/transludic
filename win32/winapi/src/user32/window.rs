@@ -1517,6 +1517,14 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     if hwnd == 0 || hwnd == DESKTOP_HWND {
         return;
     }
+    // Wine: dlls/win32u/dce.c update_visible_region -> set_visible_region stores this window's
+    // client rectangle as the DC's vis_rect and redoes the DC's transforms (DC_UpdateXforms): a
+    // right-to-left layout mirrors across this window's client width, whether the window or
+    // the host moved, and whatever the pixels do.
+    let client = client_rect_of(HWND::from_raw(hwnd));
+    if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+        dc.mapping.vis_width = client.right.wrapping_sub(client.left);
+    }
     let state = state();
     let window = state.window.borrow();
     let Some(window) = window.as_ref() else {

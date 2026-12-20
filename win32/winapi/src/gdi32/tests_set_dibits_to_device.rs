@@ -1,5 +1,5 @@
 //! SetDIBitsToDevice: Wine's dlls/gdi32/tests/bitmap.c test_SetDIBitsToDevice (lines 5068-5487:
-//! scan line ranges of bottom-up and top-down images, the mapped destination point, a partial
+//! scan line ranges of bottom-up and top-down images, the mapped destination point (LAYOUT_RTL's too), a partial
 //! colour table, DIB_PAL_COLORS), test_dib_formats' refusals (lines 1010, 1134, 1182, 1236) and
 //! test_mono_dibsection's 1-bit DIB sections (lines 1340-1483).
 // provenance: wine-data dlls/gdi32/tests/bitmap.c (ported checks: attribution only)
@@ -156,6 +156,14 @@ fn set_dibits_to_device_scan_lines() {
                 [48, 49, 56, 57].contains(&i).then(|| i - 37)
             });
             gdi32::SetMapMode(ctx, hdc, 1); // MM_TEXT
+
+            // LAYOUT_RTL: the mirrored point is the right edge (bitmap.c 5201-5210).
+            gdi32::SetLayout(ctx, hdc, 1);
+            assert_eq!(sdtd(ctx, hdc, (1, 2, 3, 2), (1, 2), (1, 5), rgb), 3);
+            check(ctx, bits, "rtl", |i| {
+                [36, 37, 38, 44, 45, 46].contains(&i).then(|| i - 27)
+            });
+            gdi32::SetLayout(ctx, hdc, 0);
 
             // t-d -> b-u
             set_height(ctx, -8);
@@ -586,6 +594,37 @@ fn set_dibits_to_device_rle8() {
                     td(i + 28)
                 })
             });
+        },
+    );
+}
+
+/// An RLE image whose decoded size (x_src + cx by y_src + cy) passes 0x400_0000 pixels: Wine
+/// callocs it (dlls/win32u/dib.c build_rle_bitmap; a failed calloc is 0); we refuse past the
+/// cap with 0 and log the refusal through faked! instead of failing silently.
+#[test]
+fn set_dibits_to_device_rle_too_big_is_faked() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::set_dibits_to_device_rle_too_big_is_faked"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let _bits = select_dib(ctx, hdc, 8);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, DATA, &RLE8));
+            rle8_header(ctx, 8, 8);
+            let r = sdtd(ctx, hdc, (0, 0, 0x2001, 0x2001), (0, 0), (0, 8), 0);
+            assert_eq!(r, 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, n)| *area == "gdi32"
+                        && what.contains("RLE image larger than")
+                        && *n > 0),
+                "no faked! line for the refused RLE image"
+            );
         },
     );
 }
