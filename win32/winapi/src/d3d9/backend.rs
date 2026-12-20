@@ -4549,7 +4549,8 @@ fn rtdump_dir() -> Option<&'static str> {
         .as_deref()
 }
 
-/// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: during the traced frames, write each
+/// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: during the traced frames (all of a
+/// <from>-<to> range: keep it short, a frame writes a file per target), write each
 /// surface drawn to as <dir>/<n>-<label>x<ops>-<surface>.ppm (RGB; row 0 is the top row, as in
 /// Direct3D) when the operations move on to another surface, so each run of operations on one
 /// target gives one file (`ops` of them, the last being `label`). THESEUS_D3D9_RTDUMP_ALL=1

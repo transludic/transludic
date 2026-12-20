@@ -910,6 +910,43 @@ pub fn step_instr(ctx: &mut Context, i: &Instruction) -> Flow {
     isa::step(ctx, i)
 }
 
+/// An instruction predecoded once for `step_instr`'s many runs (the JIT's fallbacks): its `Pre`
+/// and the handler that took it last (`isa::step_hinted`), as the interpreter's blocks keep them.
+/// `step_instr` makes the `Pre` and tries the handlers in turn at every call. Both depend only
+/// on the instruction, so the result is step_instr's; the owner drops it with the instruction
+/// (a JIT region's, when its code changes).
+pub struct Predecoded {
+    pre: isa::Pre,
+    hint: std::cell::Cell<u8>,
+}
+
+impl Predecoded {
+    pub fn new(i: &Instruction) -> Predecoded {
+        Predecoded {
+            pre: isa::Pre::new(i),
+            hint: std::cell::Cell::new(isa::class::UNKNOWN),
+        }
+    }
+
+    /// `step_instr(ctx, i)`, with `i` the instruction this was made from.
+    #[inline]
+    pub fn step(&self, ctx: &mut Context, i: &Instruction) -> Flow {
+        isa::step_hinted(
+            ctx,
+            &isa::Dec {
+                instr: i,
+                pre: &self.pre,
+            },
+            &self.hint,
+        )
+    }
+
+    /// The handler class learned so far (isa::class; 0 none yet), for tests.
+    pub fn hint(&self) -> u8 {
+        self.hint.get()
+    }
+}
+
 /// Whether a translated block or function starts at `pc` (the interpreter hands over there).
 pub fn translated_at(ctx: &Context, pc: u32) -> bool {
     ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some()

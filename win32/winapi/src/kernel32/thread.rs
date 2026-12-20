@@ -3,7 +3,7 @@ use runtime::Context;
 
 use crate::{
     HANDLE, Ptr,
-    kernel32::{self, Object},
+    kernel32::{self, Object, SuspendCount},
 };
 
 #[repr(C)]
@@ -160,7 +160,11 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
         );
     }
     let was_suspended = match kernel32::lock().objects.get_mut(handle) {
-        Some(Object::Thread(t)) => std::mem::replace(&mut t.suspend, 0) > 0,
+        Some(Object::Thread(t)) => {
+            let was = t.suspend.get();
+            t.suspend.set(0);
+            was > 0
+        }
         _ => false,
     };
     if was_suspended {
@@ -244,7 +248,10 @@ impl kernel32::State {
     ) -> (HANDLE, u32) {
         let thread_id = self.next_thread_id;
         self.next_thread_id += 1;
-        let handle = self.objects.add(Object::thread(thread_id, suspended));
+        let count = SuspendCount::new(u32::from(suspended));
+        let handle = self
+            .objects
+            .add(Object::thread_counted(thread_id, count.clone()));
         if suspended {
             SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -287,11 +294,12 @@ impl kernel32::State {
             crate::gil::thread_body(ticket, || {
                 let ctx = &mut *new_ctx;
                 crate::crash::set_context(ctx);
+                bind_own_suspend(thread_id, count);
                 if suspended {
                     crate::gil::wait_until(
                         None,
                         || match kernel32::lock().objects.get(handle) {
-                            Some(Object::Thread(t)) if t.suspend > 0 => None,
+                            Some(Object::Thread(t)) if t.suspend.get() > 0 => None,
                             _ => Some(()),
                         },
                         || None,
@@ -992,8 +1000,8 @@ pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
                 .resume_thread();
         }
         Some(Object::Thread(t)) => {
-            let prev = t.suspend;
-            t.suspend = prev.saturating_sub(1);
+            let prev = t.suspend.get();
+            t.suspend.set(prev.saturating_sub(1));
             prev
         }
         _ => {
@@ -1013,7 +1021,45 @@ pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
 // gil::safepoint).
 pub(super) use runtime::interrupt::SAFEPOINT_REQUESTS as SUSPENDED;
 
+thread_local! {
+    /// This host thread's guest thread id and that thread's own suspend count (a clone of its
+    /// Thread object's), bound when it starts: `self_suspended` reads it without the kernel32
+    /// lock (issue 2199).
+    static OWN_SUSPEND: std::cell::RefCell<Option<(u32, SuspendCount)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The calling host thread runs guest thread `id`, whose Thread object has `count`: from here
+/// on it checks that count alone. (create_thread's threads at their start, the first thread
+/// with its object: `first_thread_object`.)
+pub fn bind_own_suspend(id: u32, count: SuspendCount) {
+    OWN_SUSPEND.with_borrow_mut(|o| *o = Some((id, count)));
+}
+
+/// The program's first thread's object (id `id`), made on the host thread that runs it, which
+/// binds its suspend count as its own (create_thread binds the others').
+pub fn first_thread_object(id: u32) -> Object {
+    let count = SuspendCount::default();
+    bind_own_suspend(id, count.clone());
+    Object::thread_counted(id, count)
+}
+
+/// Guest thread `id`'s suspend count, if it is this host thread's own (bound).
+fn own_count(id: u32) -> Option<u32> {
+    OWN_SUSPEND.with_borrow(|o| {
+        o.as_ref()
+            .filter(|(own, _)| *own == id)
+            .map(|(_, c)| c.get())
+    })
+}
+
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
+/// While no thread is, one load. Otherwise the thread reads its own count, with no lock: a
+/// SuspendThread sets its target's count under the kernel32 lock, which the target took and
+/// let go of (the GIL) before it gets here, so it stops at its next check. (Crysis: CRI's ADX
+/// thread in CryRenderD3D9 suspends itself after every round of work and another thread
+/// resumes it, so some thread is suspended nearly all the time; issue 2199.) A context whose
+/// count isn't bound (tests that run a thread id by hand) looks for its object under the lock.
 pub fn self_suspended() -> bool {
     if SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return false;
@@ -1021,10 +1067,21 @@ pub fn self_suspended() -> bool {
     let Some(id) = crate::crash::thread_id() else {
         return false;
     };
+    if let Some(n) = own_count(id) {
+        return n > 0;
+    }
     kernel32::lock()
         .objects
         .iter()
-        .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend > 0))
+        .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend.get() > 0))
+}
+
+/// A translated loop head's check (gil::safepoint), with no lock: whether the calling thread is
+/// suspended, or None when its count isn't bound (the safepoint then takes the GIL, where
+/// `self_suspended` looks).
+pub fn own_suspended() -> Option<bool> {
+    let id = crate::crash::thread_id()?;
+    own_count(id).map(|n| n > 0)
 }
 
 /// The count goes up. When threads take turns (gil.rs, the default), another thread isn't
@@ -1056,8 +1113,8 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
         Some(Object::Thread(t)) => {
-            let prev = t.suspend;
-            t.suspend += 1;
+            let prev = t.suspend.get();
+            t.suspend.set(prev.saturating_add(1));
             (prev, t.id == ctx.thread_id)
         }
         _ => {
