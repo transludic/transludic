@@ -409,6 +409,32 @@ def clippy_findings(paths, src_root, prefix="win32/winapi/src/"):
     return found
 
 
+
+def clippy_input_problems(paths, prefix):
+    """Why the clippy JSON can't vouch for the audited crate, or [] when it can. A crate with no
+    findings is clean only if each input checked it (a compiler-artifact whose source is under
+    `prefix`; target names don't tell the core from a leaf, both are `winapi`) and the audited
+    lints were active (some finding in any crate of the input: the core's, replayed when fresh)."""
+    problems, linted = [], False
+    for p in paths:
+        checked = False
+        with open(p) as f:
+            for raw in f:
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                r = d.get("reason")
+                if r == "compiler-artifact" and prefix in (d.get("target") or {}).get("src_path", ""):
+                    checked = True
+                elif r == "compiler-message" and ((d["message"].get("code") or {}).get("code")) in LINT_CAT:
+                    linted = True
+        if not checked:
+            problems.append(f"{p}: no compiler-artifact of {prefix} (a build error?)")
+    if not linted:
+        problems.append("no audited-lint finding in any crate of the input (wrong lints?)")
+    return problems
+
 # ---- ranking and the gate ---------------------------------------------------------------------
 
 
@@ -560,9 +586,14 @@ def main():
                                       "a guest value outside the enum panics in from_abi"))
 
     clip = clippy_findings(a.clippy, src_root, prefix)
+    # No finding in the crate is a clean crate (win32/winapi_misc's 37 DLLs have none), unless the
+    # input never checked it or ran without the lints.
     if not clip:
-        print("audit-implicit-panics: no clippy findings in the input (wrong lints, or a build error?)", file=sys.stderr)
-        return 2
+        problems = clippy_input_problems(a.clippy, prefix)
+        for why in problems:
+            print(f"audit-implicit-panics: {why}", file=sys.stderr)
+        if problems:
+            return 2
     raw = [(rel, line, col, cat, text, msg) for (rel, line, col), (cat, text, msg) in clip.items()]
     for rel, (lines, s, line_at) in files.items():
         for (line, cat, text, msg) in source_findings(rel, s, line_at):

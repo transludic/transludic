@@ -1,3 +1,2 @@
-# Implicit panics in winapi, accepted (audit-implicit-panics.py): one key and its count
+# Implicit panics in winapi_misc, accepted (audit-implicit-panics.py): one key and its count
 # per line, '# why' after it. A finding not here (or more often) fails the gate.
-
