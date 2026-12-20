@@ -304,6 +304,8 @@ pub struct Backend {
     samplers: Vec<Sampler>,
     /// Attribute arrays enabled now.
     enabled: u32,
+    /// Attribute arrays stepping once per instance now (vertex attrib divisor 1, set_divisors).
+    divisors: u32,
     /// Streams the last setup_vertices uploaded from guest memory (a flat draw needs one).
     uploaded_streams: usize,
     /// The size of the render target drawn to now.
@@ -369,9 +371,28 @@ unsafe impl Send for Backend {}
 
 static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
 
+/// BACKEND, recovered if a panic while it was held poisoned it (logged once; the panic itself
+/// was reported where it happened). The backend carries on with the state it had.
+fn backend_lock() -> std::sync::MutexGuard<'static, Option<Backend>> {
+    BACKEND.lock().unwrap_or_else(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::error!(
+                "d3d9: an earlier panic poisoned the GL backend's lock; carrying on with its state"
+            )
+        });
+        e.into_inner()
+    })
+}
+
 /// Create the backend for a device whose back buffer is `width` x `height`.
 pub fn init(thread: u32, width: u32, height: u32) {
-    let mut b = BACKEND.lock().unwrap();
+    // THESEUS_D3D9_CS: the context is made (current) on the render thread (cs.rs).
+    super::cs::sync(|| init_here(thread, width, height))
+}
+
+fn init_here(thread: u32, width: u32, height: u32) {
+    let mut b = backend_lock();
     if b.is_some() {
         return;
     }
@@ -387,10 +408,12 @@ pub fn init(thread: u32, width: u32, height: u32) {
 /// back; the new one numbers its objects from the start and fills each from its guest copy when
 /// it makes it.
 pub fn recreate(thread: u32, width: u32, height: u32) {
-    if let Ok(mut b) = BACKEND.lock() {
-        b.take();
-    }
-    init(thread, width, height);
+    // (The old backend's GL objects are deleted where its context is current.)
+    super::cs::sync(|| {
+        // A poisoned lock is taken too: a Reset after a panic makes the backend afresh.
+        backend_lock().take();
+        init_here(thread, width, height);
+    })
 }
 
 fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
@@ -454,6 +477,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             ibuf,
             samplers,
             enabled: 0,
+            divisors: 0,
             uploaded_streams: 0,
             rt_size: (w, h),
             frame: Vec::new(),
@@ -489,13 +513,18 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     })
 }
 
-/// `with` for draws, which keep the state cache up to date.
+/// `with` for draws, which keep the state cache up to date. THESEUS_D3D9_CS: run on the render
+/// thread, the caller waiting (the sync class; cs.rs), so GL is only ever called there.
 fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
-    let mut g = BACKEND.lock().unwrap();
+    super::cs::sync(|| with_cache_here(ctx, f))
+}
+
+fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+    let mut g = backend_lock();
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
     if ctx.thread_id != b.thread {
-        b.skipped += 1;
+        b.skipped = b.skipped.saturating_add(1);
         if b.skipped.is_power_of_two() {
             log::warn!(
                 "d3d9: {} GL operations skipped on thread {} (the context is thread {}'s)",
@@ -528,7 +557,9 @@ fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> 
     let start = host::host().time_ns();
     let out = f(b);
     if let Some(s) = b.stats.as_mut() {
-        s.backend_ns += host::host().time_ns() - start;
+        s.backend_ns = s
+            .backend_ns
+            .saturating_add(host::host().time_ns().saturating_sub(start));
     }
     Some(out)
 }
@@ -1465,7 +1496,11 @@ impl Backend {
         unsafe {
             if old.map(|o| o.viewport) != Some(k.viewport) {
                 gl.viewport(x as i32, y as i32, w as i32, h as i32);
-                gl.depth_range_f32(f32::from_bits(minz), f32::from_bits(maxz));
+                // MaxZ at least MinZ + 0.001, as wined3d ("derived from tests"); GL clamps both
+                // to [0, 1] itself.
+                // Wine: dlls/wined3d/wined3d_private.h wined3d_viewport_get_z_range
+                let minz = f32::from_bits(minz);
+                gl.depth_range_f32(minz, f32::from_bits(maxz).max(minz + 0.001));
             }
             if old.map(|o| o.scissor) != Some(k.scissor) {
                 match k.scissor {
@@ -1544,7 +1579,11 @@ impl Backend {
                 match k.stencil {
                     Some(st) => {
                         gl.enable(STENCIL_TEST);
-                        let (sref, mask) = (st.reference as i32, st.mask);
+                        // The reference's bits of the 8-bit stencil (GL would clamp it to 255
+                        // instead): wined3d masks it with the depth-stencil format's stencil
+                        // size, and GL's stencil attachment here is always DEPTH24_STENCIL8.
+                        // Wine: dlls/wined3d/ffp_gl.c state_stencil
+                        let (sref, mask) = ((st.reference & 0xff) as i32, st.mask);
                         // Front faces (GL's back faces are Direct3D's counterclockwise ones).
                         let front = if st.ccw.is_some() {
                             FRONT
@@ -2044,7 +2083,10 @@ impl Backend {
         let mut uploaded: HashMap<u32, (u32, u32)> = HashMap::default();
         let mut uploaded_bytes = 0;
         let _ = elems;
+        let instances = instance_count(st, d);
+        let mut steps = 0u32;
         for &(loc, e) in locations {
+            let per_instance = instance_stream(st, d, e.stream);
             let (addr, stride) = if let Some((data, stride)) = d.up {
                 if e.stream != 0 {
                     continue;
@@ -2065,9 +2107,15 @@ impl Backend {
             let entry = match uploaded.get(&e.stream) {
                 Some(&entry) => entry,
                 None => {
-                    // The bytes of vertices first..first+count of this stream.
+                    // The bytes of vertices first..first+count of this stream (an instance
+                    // stream: its `instances` elements from its offset).
                     // In u64: a count or StartVertex of the program's that overflows is past
                     // the guest memory, like any other range it doesn't hold.
+                    let (first, count) = if per_instance {
+                        (0, instances)
+                    } else {
+                        (first, count)
+                    };
                     let start =
                         (addr as u64).saturating_add((first as u64).saturating_mul(stride as u64));
                     let len = (count as u64).saturating_mul(stride.max(1) as u64);
@@ -2108,6 +2156,9 @@ impl Backend {
                 gl.vertex_attrib_pointer_f32(loc, size, ty, norm, entry.1 as i32, e.offset as i32);
             }
             want |= 1 << loc;
+            if per_instance {
+                steps |= 1 << loc;
+            }
         }
         for loc in 0..16 {
             if self.enabled & (1 << loc) != 0 && want & (1 << loc) == 0 {
@@ -2115,6 +2166,7 @@ impl Backend {
             }
         }
         self.enabled = want;
+        self.set_divisors(steps);
         self.count_upload(uploaded_bytes);
         self.uploaded_streams = uploaded.len();
         want & 1 != 0 || !locations.is_empty()
@@ -2216,6 +2268,33 @@ impl Backend {
         Some(buf)
     }
 
+    // provenance: wine-informed dlls/wined3d/context_gl.c wined3d_context_gl_draw_primitive_arrays
+    /// glDrawElements, or glDrawElementsInstanced for more than one instance (Wine draws one
+    /// instance alike for a count of 0 or 1).
+    fn draw_elements(&self, mode: u32, count: u32, ty: u32, offset: u32, instances: u32) {
+        let gl = &self.r.gl;
+        unsafe {
+            if instances > 1 {
+                gl.draw_elements_instanced(mode, count as i32, ty, offset as i32, instances as i32);
+            } else {
+                gl.draw_elements(mode, count as i32, ty, offset as i32);
+            }
+        }
+    }
+
+    // provenance: wine-informed dlls/wined3d/context_gl.c wined3d_context_gl_load_numbered_arrays
+    /// The attribute arrays' divisors (VAO state): 1 for the locations in `steps` (instance
+    /// streams), 0 for the others.
+    fn set_divisors(&mut self, steps: u32) {
+        let gl = &self.r.gl;
+        for loc in 0..16u32 {
+            if (self.divisors ^ steps) & (1 << loc) != 0 {
+                unsafe { gl.vertex_attrib_divisor(loc, (steps >> loc) & 1) };
+            }
+        }
+        self.divisors = steps;
+    }
+
     /// Draw from the vertex and index buffers kept in GL buffers (sync_buffer), the base
     /// vertex folded into the attribute offsets (WebGL2 has no base-vertex draws). False if
     /// the draw doesn't qualify: user pointers, buffers in system memory (which the program
@@ -2259,11 +2338,17 @@ impl Backend {
                 0x1402 | 0x1403 | 0x140b => 2, // SHORT, UNSIGNED_SHORT, HALF_FLOAT
                 _ => 4,
             };
-            let at = offset as u64 + base as u64 * stride as u64 + e.offset as u64;
+            // An instance stream isn't offset by the base vertex (wined3d: GL's base vertex
+            // doesn't move instanced arrays).
+            let per_instance = instance_stream(st, d, e.stream);
+            let step = if per_instance { 0 } else { base as u64 };
+            let at = (offset as u64)
+                .saturating_add(step.saturating_mul(stride as u64))
+                .saturating_add(e.offset as u64);
             if at % unit != 0 || stride as u64 % unit != 0 || at > i32::MAX as u64 {
                 return false;
             }
-            attribs.push((loc, e, vb, at as u32, stride));
+            attribs.push((loc, e, vb, at as u32, stride, per_instance));
         }
         if attribs.is_empty() {
             return false;
@@ -2282,6 +2367,8 @@ impl Backend {
         };
         unsafe { self.r.gl.bind_vertex_array(Some(self.vao)) };
         let mut want = 0u32;
+        let instances = instance_count(st, d);
+        let mut steps = 0u32;
         // The vertices the draw reads: indexed, the range it declares (MinVertexIndex and
         // NumVertices, from its base vertex; all of the buffer if it declares none).
         let (first, count) = match d.indexed {
@@ -2289,17 +2376,25 @@ impl Backend {
             Some(_) => (0, u32::MAX as u64),
             None => (0, verts as u64),
         };
-        for &(loc, e, vb, at, stride) in &attribs {
+        for &(loc, e, vb, at, stride, per_instance) in &attribs {
             // `at` is the attribute's address in the buffer for vertex `base` (indexed) or 0;
-            // the draw reads whole vertices from there (`d.start` on for draw_arrays).
+            // the draw reads whole vertices from there (`d.start` on for draw_arrays), an
+            // instance stream its `instances` elements.
             let vertex0 = (at - e.offset) as u64;
-            let skip = if d.indexed.is_some() {
+            let skip = if per_instance {
+                0
+            } else if d.indexed.is_some() {
                 first
             } else {
                 d.start as u64
             };
+            let n = if per_instance {
+                instances as u64
+            } else {
+                count
+            };
             let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
-            let len = (count * stride as u64).min(u32::MAX as u64);
+            let len = n.saturating_mul(stride as u64).min(u32::MAX as u64);
             let Some(buf) = self.sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
             else {
                 return false;
@@ -2320,6 +2415,9 @@ impl Backend {
                 }
             }
             want |= 1 << loc;
+            if per_instance {
+                steps |= 1 << loc;
+            }
         }
         let gl = &self.r.gl;
         for loc in 0..16 {
@@ -2328,6 +2426,7 @@ impl Backend {
             }
         }
         self.enabled = want;
+        self.set_divisors(steps);
         match index {
             None if crate::bot::draws_skipped() => {}
             None => unsafe { self.r.gl.draw_arrays(mode, d.start, verts as i32) },
@@ -2346,11 +2445,7 @@ impl Backend {
                 }
                 let ty = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
                 if !crate::bot::draws_skipped() {
-                    unsafe {
-                        self.r
-                            .gl
-                            .draw_elements(mode, verts as i32, ty, offset as i32)
-                    };
+                    self.draw_elements(mode, verts, ty, offset, instances);
                 }
             }
         }
@@ -2697,14 +2792,10 @@ impl Backend {
                 unsafe {
                     gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(self.ibuf));
                     gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &idx, STREAM_DRAW);
-                    if !crate::bot::draws_skipped() {
-                        gl.draw_elements(
-                            mode,
-                            verts as i32,
-                            if wide { UNSIGNED_INT } else { UNSIGNED_SHORT },
-                            0,
-                        );
-                    }
+                }
+                if !crate::bot::draws_skipped() {
+                    let ty = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
+                    self.draw_elements(mode, verts, ty, 0, instance_count(st, d));
                 }
             }
         }
@@ -2977,6 +3068,29 @@ pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
 }
 
 // ---- Entry points for the device (d3d9 mod.rs), with the device state locked.
+
+// provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
+/// Hardware instancing (SetStreamSourceFreq): the instances a draw draws. An indexed draw
+/// (DrawIndexedPrimitive, DrawIndexedPrimitiveUP) draws stream 0's frequency of them, whatever
+/// stream 0's flags (Wine passes streams[0].frequency as the instance count; 0 and 1 draw
+/// once); a plain draw draws one (Wine passes 0).
+fn instance_count(st: &State, d: &Draw) -> u32 {
+    if d.indexed.is_none() {
+        return 1;
+    }
+    (st.stream_freq[0] & 0x7f_ffff).max(1)
+}
+
+// provenance: wine-informed dlls/wined3d/context.c wined3d_stream_info_from_declaration
+/// Whether stream `stream` steps once per instance (D3DSTREAMSOURCE_INSTANCEDATA): its
+/// attributes take divisor 1 in every draw from the streams, a plain draw reading instance 0.
+fn instance_stream(st: &State, d: &Draw, stream: u32) -> bool {
+    d.up.is_none()
+        && st
+            .stream_freq
+            .get(stream as usize)
+            .is_some_and(|f| f & super::STREAMSOURCE_INSTANCEDATA != 0)
+}
 
 pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
     with_cache(ctx, |b| {
@@ -3857,9 +3971,19 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
 /// shows, and show it (natively the frame before, read back without waiting).
 /// A frame read back for the window (native), shown with `show` once the device state is
 /// unlocked: showing it may hand the turn to another guest thread (gil.rs).
-pub type Frame = Option<(Vec<u8>, u32, u32)>;
+pub enum Frame {
+    /// Nothing to show (in the browser, or the first frame natively).
+    None,
+    /// A frame presented but not read back: nothing wanted its pixels (headless; user32
+    /// frame_pixels_wanted). It still counts as shown.
+    Unread,
+    /// RGBA rows, bottom row first, and the size.
+    Pixels(Vec<u8>, u32, u32),
+}
 
 pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+    #[cfg(not(target_family = "wasm"))]
+    let wanted = crate::user32::frame_pixels_wanted();
     let frame = with(ctx, |b| {
         b.count_frame();
         // A program that changed resolution (Reset, then MoveWindow to the new size): frames
@@ -3894,31 +4018,39 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
         #[cfg(target_family = "wasm")]
         {
             b.r.present();
-            None::<(Vec<u8>, u32, u32)>
+            Some(Frame::None)
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            use crate::opengl32::render::Late;
             let mut frame = std::mem::take(&mut b.frame);
-            match b.r.read_frame_late(&mut frame) {
-                Some((w, h)) => Some((frame, w, h)),
-                None => {
+            Some(match b.r.read_frame_late(&mut frame, wanted) {
+                Late::Read(w, h) => Frame::Pixels(frame, w, h),
+                late => {
                     b.frame = frame;
-                    None
+                    match late {
+                        Late::Unread(..) => Frame::Unread,
+                        _ => Frame::None,
+                    }
                 }
-            }
+            })
         }
     })
     .flatten();
-    frame
+    frame.unwrap_or(Frame::None)
 }
 
 /// Show a frame `present` returned (no lock may be held).
 pub fn show(ctx: &mut Context, frame: Frame) {
-    if let Some((frame, w, h)) = frame {
-        crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
-        let mut g = BACKEND.lock().unwrap();
-        if let Some(b) = g.as_mut() {
-            b.frame = frame;
+    match frame {
+        Frame::None => {}
+        Frame::Unread => crate::user32::present_unread(ctx),
+        Frame::Pixels(frame, w, h) => {
+            crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
+            let mut g = BACKEND.lock().unwrap();
+            if let Some(b) = g.as_mut() {
+                b.frame = frame;
+            }
         }
     }
 }
@@ -3943,6 +4075,10 @@ pub fn set_palette(entries: &[[u8; 4]; 256]) {
         b.palette = *entries;
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "tests_backend_poison.rs"]
+mod tests_backend_poison;
 
 #[cfg(test)]
 mod tests {
@@ -4096,7 +4232,8 @@ mod tests {
     }
 }
 
-/// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: during the traced frames, write each
+/// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: during the traced frames (all of a
+/// <from>-<to> range: keep it short, a frame writes a file per target), write each
 /// surface drawn to as <dir>/<n>-<label>x<ops>-<surface>.ppm (RGB; row 0 is the top row, as in
 /// Direct3D) when the operations move on to another surface, so each run of operations on one
 /// target gives one file (`ops` of them, the last being `label`). THESEUS_D3D9_RTDUMP_ALL=1

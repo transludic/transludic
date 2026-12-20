@@ -865,18 +865,27 @@ fn present(_ctx: &mut Context) {
 /// Natively, the window shows the frame before this one, read back without waiting.
 #[cfg(not(target_family = "wasm"))]
 fn present(ctx: &mut Context) {
+    use super::render::Late;
+    let wanted = crate::user32::frame_pixels_wanted();
     let frame = GL.with_borrow_mut(|g| {
         let g = g.as_mut()?;
         let mut frame = std::mem::take(&mut g.frame);
-        let Some((w, h)) = g.r.read_frame_late(&mut frame) else {
-            g.frame = frame;
-            return None;
-        };
-        Some((frame, w, h))
+        match g.r.read_frame_late(&mut frame, wanted) {
+            Late::Read(w, h) => Some(Ok((frame, w, h))),
+            late => {
+                g.frame = frame;
+                matches!(late, Late::Unread(..)).then_some(Err(()))
+            }
+        }
     });
-    if let Some((frame, w, h)) = frame {
-        crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
-        GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
+    match frame {
+        Some(Ok((frame, w, h))) => {
+            crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
+            GL.with_borrow_mut(|g| g.as_mut().map(|g| g.frame = frame));
+        }
+        // Presented, not read back (headless, nothing looks at it).
+        Some(Err(())) => crate::user32::present_unread(ctx),
+        None => {}
     }
 }
 
