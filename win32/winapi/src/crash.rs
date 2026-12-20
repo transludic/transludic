@@ -112,7 +112,17 @@ fn guest_state(out: &mut impl Write) -> std::fmt::Result {
         ",\"esp\":\"{:#x}\",\"ret\":\"{:#x}\",\"depth\":{},\"thread\":{},\"chain\":",
         r.esp, r.eip_context, ctx.depth, ctx.thread_id
     )?;
-    write_chain(ctx, out)
+    write_chain(ctx, out)?;
+    // In a compiled region: its address, and the registers it was entered with.
+    let pc = runtime::jit_region::get();
+    if pc != 0 {
+        write!(
+            out,
+            ",\"jit_region\":\"{pc:#x}\",\"jit_entry_regs\":\"{:x?}\"",
+            [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi]
+        )?;
+    }
+    Ok(())
 }
 
 /// Up to 16 return addresses on the guest stack, innermost first, as a JSON array.

@@ -629,7 +629,11 @@ export class WebGL {
           p += 1;
           break;
         case 46: // Clear(mask)
-          gl.clear(u[p]!);
+          // An empty mask clears nothing (GL ES 3.0 4.2.3), but Chrome answers each with a
+          // "clear() called with no buffers" warning, which counts against its 256 messages per
+          // context: then real GL errors go unreported (issue 2203; d3d9's Clear of the depth and
+          // stencil planes with no depth surface bound comes here empty).
+          if (u[p]!) gl.clear(u[p]!);
           p += 1;
           break;
         case 47: { // ReadPixels(x, y, width, height, format, type, at, len): into wasm memory.
@@ -651,8 +655,11 @@ export class WebGL {
           // after it, the canvas and the bound read framebuffer both read black, and Thief's
           // menus and mission showed black (Deus Ex didn't). Headless screenshots and
           // ?glpreserve never showed it.
+          // The touch clears the depth plane, which the canvas doesn't have (depth: false), so
+          // it changes nothing: an empty mask did the same, but Chrome warns at each one and
+          // stops reporting GL errors after 256 (issue 2203: every presented frame).
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          gl.clear(0);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
           gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
           gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
           gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
