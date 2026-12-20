@@ -1641,6 +1641,8 @@ regs.esp = {stack_pointer:#x};
         if ir_sel.is_some() {
             self.finish_ir(outdir, &ir, &part)?;
             boundaries.push(self.buf.len());
+        } else {
+            tcir::clear_ir(outdir);
         }
         if !self.cold.is_empty() {
             log::info!(
