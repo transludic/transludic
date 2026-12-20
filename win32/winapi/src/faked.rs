@@ -299,9 +299,9 @@ pub fn snapshot() -> Vec<(&'static str, &'static str, &'static str, u64)> {
 fn entry_json(s: &Site, n: u64) -> String {
     format!(
         "{{\"kind\":{},\"area\":{},\"what\":{},\"n\":{n}}}",
-        crate::crash::json_str(s.kind, 40),
-        crate::crash::json_str(s.area, 40),
-        crate::crash::json_str(s.what, 300)
+        json_str(s.kind, 40),
+        json_str(s.area, 40),
+        json_str(s.what, 300)
     )
 }
 
@@ -469,5 +469,37 @@ mod tests {
         assert_eq!(n("dynamic one"), Some(2));
         assert_eq!(n("indexed two"), Some(2));
         assert!(snapshot_json().contains("\"what\":\"dynamic one\",\"n\":2"));
+    }
+}
+
+/// `s` as a JSON string, at most `max` characters of it.
+pub fn json_str(s: &str, max: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len().min(max) + 2);
+    out.push('"');
+    for c in s.chars().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod json_str_tests {
+    /// Quotes, escapes and truncates to `max` characters; crash.rs's old path is the same function.
+    #[test]
+    fn escapes_and_truncates() {
+        assert_eq!(super::json_str("a\"b\nc", 4), "\"a\\\"b\\n\"");
+        assert_eq!(crate::crash::json_str("\u{1}", 9), "\"\\u0001\"");
     }
 }
