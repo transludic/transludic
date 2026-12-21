@@ -2,10 +2,10 @@
 //! the SSE2 forms of the CRT's math (psllq/psrlq, cmppd, the packed doubles, pshufd .. pmovmskb),
 //! the x87 steps f2xm1, fscale, fyl2x, fyl2xp1 and the x87 images (fnstenv .. frstor: a helper
 //! call), rcr's every count, the segment register moves and cs/es/gs overrides, loop .. loopne,
-//! bt .. btc, haddps/hsubps, the rounding conversions, the XMM packssdw, MMX (movntq, emms, mm
-//! registers across calls), the fences and TC_ATOMICS's xchg, each run whole against the
-//! interpreter (tests_tcexec_fns' harness: every run's registers, selectors, flags, x87, XMM and
-//! MMX state and memory).
+//! bt .. btc, bsf/bsr/tzcnt, haddps/hsubps, the rounding conversions, the XMM packssdw, MMX
+//! (movntq, emms, mm registers across calls), the fences and TC_ATOMICS's xchg, each run whole
+//! against the interpreter (tests_tcexec_fns' harness: every run's registers, selectors, flags,
+//! x87, XMM and MMX state and memory).
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
@@ -791,6 +791,68 @@ fn tc_bit_tests() {
                 a.bt(dword_ptr(esi + 0x10), ecx)?;
                 a.setb(byte_ptr(edi + 3))?;
                 a.bts(dword_ptr(esp - 0x40), ecx)?;
+                a.ret()
+            }),
+        ],
+        16,
+    );
+}
+
+/// bsf, bsr and tzcnt: 32- and 16-bit, register and memory sources, a zero source (bsf/bsr:
+/// ZF and the destination kept; tzcnt: the width and CF), the other flags kept from a cmp.
+#[test]
+fn tc_bit_scans() {
+    run(
+        "tc_bit_scans",
+        vec![
+            case("bsf and bsr, nonzero and zero sources", |a| {
+                a.cmp(esi, edi)?;
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.or(eax, 0x100)?;
+                a.cmp(edi, esi)?;
+                a.mov(ebx, 0x1234_5678)?;
+                a.bsf(ebx, eax)?;
+                a.mov(dword_ptr(edi), ebx)?;
+                a.mov(ecx, 0x7777_7777)?;
+                a.bsr(ecx, eax)?;
+                a.mov(dword_ptr(edi + 4), ecx)?;
+                a.bsr(ebx, dword_ptr(esi + 8))?;
+                a.mov(dword_ptr(edi + 8), ebx)?;
+                a.mov(dword_ptr(edi + 0x10), 0)?;
+                a.bsf(edx, dword_ptr(edi + 0x10))?;
+                a.setz(byte_ptr(edi + 0x0c))?;
+                a.mov(ebx, 0)?;
+                a.bsr(ecx, ebx)?;
+                a.setz(byte_ptr(edi + 0x0d))?;
+                a.ret()
+            }),
+            case("16-bit bsf and bsr", |a| {
+                a.cmp(esi, edi)?;
+                a.mov(eax, 0xffff_8000u32)?;
+                a.mov(edx, 0x5555_5555)?;
+                a.bsr(dx, ax)?;
+                a.mov(dword_ptr(edi), edx)?;
+                a.bsf(bx, word_ptr(esi + 12))?;
+                a.mov(dword_ptr(edi + 4), ebx)?;
+                a.mov(eax, 0x0001_0000)?;
+                a.bsf(cx, ax)?;
+                a.setz(byte_ptr(edi + 8))?;
+                a.ret()
+            }),
+            case("tzcnt, nonzero and zero, 32- and 16-bit", |a| {
+                a.cmp(esi, edi)?;
+                a.tzcnt(eax, dword_ptr(esi + 4))?;
+                a.mov(dword_ptr(edi), eax)?;
+                a.mov(dword_ptr(edi + 0x10), 0)?;
+                a.tzcnt(ebx, dword_ptr(edi + 0x10))?;
+                a.setb(byte_ptr(edi + 4))?;
+                a.setz(byte_ptr(edi + 5))?;
+                a.mov(ecx, 0xffff_0000u32)?;
+                a.tzcnt(cx, cx)?;
+                a.setb(byte_ptr(edi + 6))?;
+                a.mov(edx, 1)?;
+                a.tzcnt(dx, dx)?;
+                a.setz(byte_ptr(edi + 7))?;
                 a.ret()
             }),
         ],

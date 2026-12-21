@@ -2257,6 +2257,50 @@ impl Fe<'_> {
         }
     }
 
+    /// bsf, bsr and tzcnt (tc only), as Rust mode's codegen/misc.rs runs them. bsf and bsr: ZF
+    /// set for a 0 source and the destination then unchanged, else the lowest (highest) set bit's
+    /// index. tzcnt: the trailing zeros, the operand's width for 0; CF set for a 0 source, ZF for
+    /// a 0 count. The other flags are kept, as Rust mode keeps them.
+    fn bit_scan(&mut self, i: &Instruction, addr: Option<V>) {
+        let m = i.mnemonic();
+        let size = op_size(i, 0);
+        let v = self.read(i, 1, size, addr);
+        let zero = self.emit(Op::Eqz(v));
+        // The trailing zeros: the bits below the lowest set one, counted (32 for 0).
+        let c0 = self.c(0);
+        let nv = self.bin(Bin::Sub, c0, v);
+        let low = self.bin(Bin::And, v, nv);
+        let below = self.binc(Bin::Sub, low, 1);
+        let tz = self.emit(Op::Popcnt(below));
+        let f = self.cur_flags();
+        let (f, new) = if m == Mnemonic::Tzcnt {
+            let width = self.c(size as u32 * 8);
+            let n = self.emit(Op::Select(zero, width, tz));
+            let nz = self.emit(Op::Eqz(n));
+            let f = self.binc(Bin::And, f, !(CF | ZF));
+            let f = self.bin(Bin::Or, f, zero);
+            let z = self.binc(Bin::Shl, nz, 6);
+            (self.bin(Bin::Or, f, z), n)
+        } else {
+            let index = if m == Mnemonic::Bsf {
+                tz
+            } else {
+                let lz = self.clz32(v);
+                let c31 = self.c(31);
+                self.bin(Bin::Sub, c31, lz)
+            };
+            let old = self.read(i, 0, size, addr);
+            let new = self.emit(Op::Select(zero, old, index));
+            let f = self.binc(Bin::And, f, !ZF);
+            let z = self.binc(Bin::Shl, zero, 6);
+            (self.bin(Bin::Or, f, z), new)
+        };
+        self.flags = Some(f);
+        self.pending = None;
+        self.applied = false;
+        self.write(i, 0, size, addr, new);
+    }
+
     /// The segment register moves `sreg_code` admits (tc only), as Rust mode's codegen/misc.rs
     /// and the interpreter's misc run them: the selectors are u16s in the runtime CPU's Regs
     /// (`TC_SREGS`), which 32-bit Windows code moves but addresses nothing through. push and pop
@@ -3906,6 +3950,7 @@ impl Fe<'_> {
             }
             // CF cleared, set or flipped, the others kept (runtime interp_isa.rs Clc, Stc, Cmc).
             Bt | Bts | Btr | Btc => self.bit_test(i, addr),
+            Bsf | Bsr | Tzcnt => self.bit_scan(i, addr),
             Clc | Stc | Cmc => {
                 let f = self.cur_flags();
                 let f = match m {
@@ -4221,8 +4266,8 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// backend has no libm. rdtsc, f2xm1 .. fyl2xp1, rcp/rsqrt: runtime externs (`tcir_*`).
 /// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
-/// state words (`TC_SREGS`). The fences, emms, bt .. btc, haddps/hsubps, movntq, the XMM
-/// packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
+/// state words (`TC_SREGS`). The fences, emms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
+/// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
         && !matches!(
@@ -4288,6 +4333,9 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Bts
                 | Mnemonic::Btr
                 | Mnemonic::Btc
+                | Mnemonic::Bsf
+                | Mnemonic::Bsr
+                | Mnemonic::Tzcnt
                 | Mnemonic::Haddps
                 | Mnemonic::Hsubps
                 | Mnemonic::Movntq
@@ -4393,6 +4441,9 @@ pub fn supported(i: &Instruction) -> bool {
             | Bts
             | Btr
             | Btc
+            | Bsf
+            | Bsr
+            | Tzcnt
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -4465,6 +4516,8 @@ pub fn supported(i: &Instruction) -> bool {
         Mul | Div | Idiv => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
         // r/m16 or r/m32, by a register or an immediate.
         Bt | Bts | Btr | Btc => i.op_count() == 2 && matches!(op_size(i, 0), 2 | 4),
+        // r16, r/m16 or r32, r/m32.
+        Bsf | Bsr | Tzcnt => i.op_count() == 2 && matches!(op_size(i, 0), 2 | 4),
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.

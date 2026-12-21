@@ -590,13 +590,13 @@ fn tc_function() {
 /// function.
 #[test]
 fn tc_function_rejects() {
-    let bsf = tc_blocks(&[(0x1000, &[0x0f, 0xbc, 0xd8, 0xc3])]);
-    let refs: Vec<(u32, &[iced_x86::Instruction])> =
-        bsf.iter().map(|(p, v)| (*p, &v[..])).collect();
+    // lzcnt ebx, eax: neither Rust mode nor the interpreter has it.
+    let lz = tc_blocks(&[(0x1000, &[0xf3, 0x0f, 0xbd, 0xd8, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> = lz.iter().map(|(p, v)| (*p, &v[..])).collect();
     let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
     assert_eq!(
         (e.at, e.mnemonic, e.why),
-        (0x1000, iced_x86::Mnemonic::Bsf, "unsupported")
+        (0x1000, iced_x86::Mnemonic::Lzcnt, "unsupported")
     );
     let lp = tc_blocks(&[(0x1000, &[0x67, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> = lp.iter().map(|(p, v)| (*p, &v[..])).collect();
