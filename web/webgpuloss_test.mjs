@@ -18,7 +18,7 @@ globalThis.GPUMapMode = { READ: 1 };
 globalThis.fetch = () => Promise.reject(new Error("offline"));
 
 const dir = mkdtempSync(join(tmpdir(), "webgpuloss-test-"));
-for (const name of ["webgpu", "gpuloss"]) {
+for (const name of ["webgpu", "gpuloss", "pauseclock"]) { // pauseclock: gpuloss.ts imports it
   const { code } = await transformWithOxc(readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8"), `${name}.ts`, { lang: "ts" });
   writeFileSync(join(dir, `${name}.js`), code);
 }
