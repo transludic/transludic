@@ -339,7 +339,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 16] = [
+const EXTERNS: [(&str, &str, &[&str]); 18] = [
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -360,10 +360,13 @@ const EXTERNS: [(&str, &str, &[&str]); 16] = [
         &["ptr", "i32", "i32", "i32", "i32"],
     ),
     ("tcir_trap", "i64", &["ptr", "i32"]),
+    // irsimd:
+    ("tcir_fprem", "double", &["double", "double", "i32"]),
+    ("tcir_fprem_cc", "i32", &["double", "double", "i32"]),
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 16] {
+fn extern_fns() -> [usize; 18] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -382,6 +385,9 @@ fn extern_fns() -> [usize; 16] {
         t::tcir_port_in as *const () as usize,
         t::tcir_divide_error as *const () as usize,
         t::tcir_trap as *const () as usize,
+        // irsimd:
+        t::tcir_fprem as *const () as usize,
+        t::tcir_fprem_cc as *const () as usize,
     ]
 }
 

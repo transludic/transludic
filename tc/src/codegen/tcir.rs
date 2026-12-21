@@ -181,7 +181,9 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Dec
             | Div
             | Divpd
+            | Divps
             | Divsd
+            | Divss
             | Emms
             | Enter
             | F2xm1
@@ -189,7 +191,17 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fadd
             | Faddp
             | Fchs
+            | Fcmovb
+            | Fcmovbe
+            | Fcmove
+            | Fcmovnb
+            | Fcmovnbe
+            | Fcmovne
+            | Fcmovnu
+            | Fcmovu
             | Fcom
+            | Fcomi
+            | Fcomip
             | Fcomp
             | Fcompp
             | Fcos
@@ -197,6 +209,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fdivp
             | Fdivr
             | Fdivrp
+            | Ffree
             | Fiadd
             | Ficom
             | Ficomp
@@ -204,8 +217,10 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fidivr
             | Fild
             | Fimul
+            | Fincstp
             | Fist
             | Fistp
+            | Fisttp
             | Fisub
             | Fisubr
             | Fld
@@ -221,12 +236,15 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fmul
             | Fmulp
             | Fnclex
+            | Fninit
             | Fnop
             | Fnsave
             | Fnstcw
             | Fnstenv
             | Fnstsw
             | Fpatan
+            | Fprem
+            | Fprem1
             | Fptan
             | Frndint
             | Frstor
@@ -244,9 +262,14 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fsubrp
             | Ftst
             | Fucom
+            | Fucomi
+            | Fucomip
             | Fucomp
             | Fucompp
+            | Fxam
             | Fxch
+            | Fxrstor
+            | Fxsave
             | Fyl2x
             | Fyl2xp1
             | Haddps
@@ -412,7 +435,9 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Shrd
             | Shufps
             | Sqrtpd
+            | Sqrtps
             | Sqrtsd
+            | Sqrtss
             | Stc
             | Std
             | Sti

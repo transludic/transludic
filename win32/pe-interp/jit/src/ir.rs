@@ -59,6 +59,10 @@ pub enum Bin {
     FAdd,
     FSub,
     FMul,
+    // irsimd: divss, divps (jit_supported keeps them out of the JIT's regions for now).
+    /// Single-precision a / b, as FAdd (x / 0 is a signed infinity, 0 / 0 and inf / inf the
+    /// default NaN).
+    FDiv,
     /// Single-precision ordered compares on the bit patterns, 1 or 0: a == b, a < b, a <= b
     /// (each false on a NaN), and unordered (either is a NaN).
     FEq,
@@ -267,6 +271,11 @@ pub enum Op {
     BcdHi(V),
     /// The value: a runtime function of a single's bits (`RtF32`). tc only (its `tcir_*` extern).
     RtF32(RtF32, V),
+    // irsimd: sqrtss, sqrtps (tc only).
+    /// The value: the single's square root (bits), round to nearest, by SSE's NaN rules as
+    /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
+    /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
+    F32Sqrt(V),
     /// The value: 1 or 0 by a compare (`Bin::FEq`, `FLt`, `FLe`, `FUno`) of two doubles given
     /// by their halves: [a low, a high, b low, b high]. tc only (cmppd).
     FCmp64(Bin, [V; 4]),
@@ -389,6 +398,24 @@ pub enum X87 {
     /// default NaN 0xfff8_0000_0000_0000; -0 stays -0).
     /// The condition codes are left as they are.
     Un(FUn),
+    // irsimd: fxam, fprem, fprem1 (tc only).
+    /// The value: fxam's condition codes for st(0) (runtime fpu.rs FPU::examine_st0): its
+    /// class as an 80-bit register holds the double (a double's subnormal is Normal there),
+    /// C1 its sign; for an empty stack (top 8) C3|C0, C1 the sign of physical register 0's
+    /// stale contents, st[0]. The front end stores it in S_FCC.
+    Xam,
+    /// fprem (`false`) or fprem1 (`true`): st(0) = the partial remainder of st(0) by st(1);
+    /// the value: the condition codes (runtime fpu.rs FPU::remainder, native-exact) through
+    /// `tcir_fprem` and `tcir_fprem_cc`. The front end stores them in S_FCC.
+    Prem(bool),
+    // irsimd: fcomi, fucomi (and their popping forms), fcmovcc (tc only).
+    /// The value: st(0) compared with st(i) as flag bits, as runtime sse.rs ucomi (fcomi,
+    /// fucomi): ZF|PF|CF (0x45) unordered, CF (1) less, ZF (0x40) equal, 0 greater. The front
+    /// end merges them into the flags (OF SF cleared, the rest kept) and pops for fcomip.
+    Comi(u32),
+    /// st(0) = st(i) when the condition (non-zero) holds (fcmovcc; st(i) past the end is
+    /// st[7], as FPU::get).
+    Cmov(V, u32),
 }
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
@@ -472,17 +499,22 @@ pub enum FpuImage {
     Ldenv(bool),
     Save(bool),
     Rstor(bool),
+    // irsimd: fxsave, fxrstor's 512-byte image (x87, MMX, xmm0-7, MXCSR): operation words 8, 9.
+    FxSave,
+    FxRstor,
 }
 
 impl FpuImage {
     /// `tcir_fpu_image`'s operation word: bits 0-1 the operation in the order above, bit 2 the
-    /// 32-bit image.
+    /// 32-bit image; fxsave 8, fxrstor 9.
     pub fn code(self) -> u32 {
         let (k, wide) = match self {
             FpuImage::Stenv(w) => (0, w),
             FpuImage::Ldenv(w) => (1, w),
             FpuImage::Save(w) => (2, w),
             FpuImage::Rstor(w) => (3, w),
+            FpuImage::FxSave => return 8,
+            FpuImage::FxRstor => return 9,
         };
         k | (wide as u32) << 2
     }
@@ -543,6 +575,10 @@ impl X87 {
                 | X87::St0I64Lo
                 | X87::St0I64Hi
                 | X87::Com(_)
+                // irsimd:
+                | X87::Xam
+                | X87::Prem(_)
+                | X87::Comi(_)
         )
     }
 }
@@ -577,11 +613,30 @@ pub struct Region {
     pub entries: Vec<(u32, B)>,
 }
 
+impl Op {
+    /// Lowered as a call to the runtime helper Rust mode uses, whatever the operands: in tc's
+    /// static columns (`Region::helper_ops`) and the counted build's `HELPER` (`Op::Count`). A
+    /// divide isn't: only its fault path calls (`Op::DivError`).
+    pub fn is_helper(&self) -> bool {
+        matches!(
+            self,
+            Op::Rdtsc
+                | Op::Bcd { .. }
+                | Op::RtF32(..)
+                | Op::FpuImage(..)
+                | Op::Swap { .. }
+                | Op::Locked { .. }
+                | Op::PortIn(_)
+                | Op::X87(X87::Rt(_) | X87::Prem(_))
+        )
+    }
+}
+
 /// tc's coverage columns for one region (`Region::helper_ops`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HelperOps {
     /// Ops lowered as a call to the runtime helper Rust mode uses: rdtsc, rcp/rsqrt, f2xm1 ..
-    /// fyl2xp1, the x87 images, the atomic swap, divide errors.
+    /// fyl2xp1, fprem, the x87 images, the atomic swap, divide errors.
     pub helpers: u32,
     /// Of `helpers`, the divide errors (`Op::DivError`, Context::divide_error in place).
     pub divide: u32,
@@ -601,14 +656,7 @@ impl Region {
         let mut h = HelperOps::default();
         for op in self.blocks.iter().flat_map(|b| &b.ops) {
             match op {
-                Op::Rdtsc
-                | Op::Bcd { .. }
-                | Op::RtF32(..)
-                | Op::FpuImage(..)
-                | Op::Swap { .. }
-                | Op::Locked { .. }
-                | Op::PortIn(_)
-                | Op::X87(X87::Rt(_)) => h.helpers += 1,
+                op if op.is_helper() => h.helpers += 1,
                 Op::DivError { .. } => {
                     h.helpers += 1;
                     h.divide += 1;
@@ -760,7 +808,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 | Op::Popcnt(x)
                 | Op::F32ToI32(x)
                 | Op::F32ToI32Near(x)
-                | Op::I32ToF32(x) => ok_v(*x, i),
+                | Op::I32ToF32(x)
+                // irsimd:
+                | Op::F32Sqrt(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),
@@ -769,6 +819,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF80(x, y, z)) => ok_v(*x, i) && ok_v(*y, i) && ok_v(*z, i),
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
+                // irsimd:
+                Op::X87(X87::Comi(k)) => *k < 8,
+                Op::X87(X87::Cmov(c, k)) => ok_v(*c, i) && *k < 8,
                 Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
                 Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
                 Op::Sd(Sd::Arith(_, d, src) | Sd::ArithHi(_, d, src) | Sd::Cmp(d, src)) => {
@@ -786,7 +839,10 @@ pub fn verify(r: &Region) -> Result<(), String> {
                     | X87::St0I16
                     | X87::St0I32
                     | X87::St0I64Lo
-                    | X87::St0I64Hi,
+                    | X87::St0I64Hi
+                    // irsimd:
+                    | X87::Xam
+                    | X87::Prem(_),
                 ) => true,
                 Op::Load { addr, .. } => ok_v(*addr, i),
                 Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),

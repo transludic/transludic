@@ -113,16 +113,19 @@ impl FPU {
         self.cc | (self.st_top as u16 & 0b111) << 11
     }
 
-    /// The condition codes after fxam of `v`: its class, and its sign in C1. (Empty
-    /// registers aren't tracked, so they report their stale value's class.)
+    /// The condition codes after fxam of a register holding `v`: its class, and its sign in C1
+    /// (Intel SDM vol. 2A FXAM). The class is the one the value has in the x87's 80-bit
+    /// register, not as a double: every double, an f64 subnormal included, is a normal 80-bit
+    /// value once loaded (the 80-bit exponent reaches -16382), so a nonzero finite `v` is
+    /// always Normal (C2). Probed on this x86-64 host: fld m64 of 0x0000_0000_0000_0001, fxam:
+    /// C2. (The 80-bit denormal, unnormal and pseudo classes can't be held in a double.)
     pub fn examine(v: f64) -> u16 {
         use std::num::FpCategory::*;
         let class = match v.classify() {
             Nan => Status::C0,
             Infinite => Status::C2 | Status::C0,
             Zero => Status::C3,
-            Subnormal => Status::C3 | Status::C2,
-            Normal => Status::C2,
+            Subnormal | Normal => Status::C2,
         };
         let sign = if v.is_sign_negative() {
             Status::C1
@@ -132,20 +135,75 @@ impl FPU {
         (class | sign).bits()
     }
 
-    /// fprem (`nearest` false: quotient truncated) or fprem1 (rounded to nearest even): the
-    /// remainder of a / b, and the condition codes. The reduction is always complete here
-    /// (C2 clear, so a `fprem; fnstsw; sahf; jp` loop ends), and C0, C3, C1 hold the low three
-    /// bits of the quotient, which trig routines use to find the octant.
-    pub fn remainder(a: f64, b: f64, nearest: bool) -> (f64, u16) {
-        let mut r = a % b;
-        if !r.is_finite() {
-            return (r, 0);
+    /// fxam's condition codes for an empty st(0): C3|C0, and C1 the sign bit of the register's
+    /// stale contents `stale` (probed on this host: fld -1.0, ffree st(0), fxam gives 0x7b00).
+    pub fn examine_empty(stale: f64) -> u16 {
+        let sign = if stale.is_sign_negative() {
+            Status::C1
+        } else {
+            Status::empty()
+        };
+        (Status::C3 | Status::C0 | sign).bits()
+    }
+
+    /// fxam of st(0). The stack is empty when `st_top` is 8 (there is no tag word: a register
+    /// is in use exactly while it is on the stack), and st(0) is then physical register 0,
+    /// `st[0]`, whose stale sign goes to C1 (`examine_empty`).
+    pub fn examine_st0(&self) -> u16 {
+        match self.st.get(self.st_top) {
+            Some(&v) => Self::examine(v),
+            None => Self::examine_empty(self.st[0]),
         }
-        let mut q = ((a - r) / b).round().abs() as u64;
-        let half = r.abs() * 2.0;
-        if nearest && (half > b.abs() || (half == b.abs() && q & 1 == 1)) {
-            r -= b.abs().copysign(r);
-            q += 1;
+    }
+
+    /// fprem (`nearest` false: quotient truncated) or fprem1 (rounded to nearest even) of st(0)
+    /// = `a` by st(1) = `b`: the new st(0) and the condition codes, as the hardware computes
+    /// them (Intel SDM vol. 2A FPREM, FPREM1; checked against this host's x87 over random and
+    /// special operands by theseus-jit tests_tcexec_simd and the probes in deusex-web issue
+    /// 2697).
+    /// - D = exponent(a) - exponent(b), the exponents of the 80-bit values (a double's
+    ///   subnormal is normal there) is below 64: the reduction is complete and exact
+    ///   (IEEE fmod, or remainder for fprem1); C2 clear; C0, C3, C1 the quotient's bits 2, 1, 0
+    ///   (trig routines use them to find the octant).
+    /// - D >= 64: a partial remainder, C2 set (a `fprem; fnstsw; sahf; jp` loop goes round
+    ///   again), C0, C3, C1 clear: a reduced by a truncated multiple of |b| * 2^(D - N), with
+    ///   N = 32 + D mod 32 (the SDM leaves N implementation-defined "between 32 and 63"; that
+    ///   rule matched every one of 106k random probes on this host), the same for fprem1.
+    /// - A NaN operand: quiet; of two NaNs, both quieted, then x87_nan64's choice (probed: an
+    ///   SNaN with the larger significand beats a QNaN here, unlike in fadd). a infinite or b
+    ///   zero: the default NaN. b infinite or a zero: a unchanged. All with C0-C3 clear.
+    pub fn remainder(a: f64, b: f64, nearest: bool) -> (f64, u16) {
+        use crate::sse::x87_nan64;
+        const QUIET: u64 = 1 << 51;
+        if a.is_nan() && b.is_nan() {
+            let n = x87_nan64(a.to_bits() | QUIET, b.to_bits() | QUIET);
+            return (f64::from_bits(n), 0);
+        }
+        if a.is_nan() || b.is_nan() || a.is_infinite() || b == 0.0 {
+            return (f64::from_bits(x87_nan64(a.to_bits(), b.to_bits())), 0);
+        }
+        if b.is_infinite() || a == 0.0 {
+            return (a, 0);
+        }
+        let bm = b.abs();
+        let d = exponent(a) - exponent(b);
+        if d >= 64 {
+            let n = 32 + d % 32;
+            return (a % scale2(bm, d - n), Status::C2.bits());
+        }
+        // q mod 8 exactly, though q itself may be past 2^53: r8 = a mod 8|b| and r = a mod |b|
+        // are exact, and (r8 - r) / |b| is within rounding of an integer 0..7. (8|b| may be
+        // infinite: then |a| < 8|b| and r8 is a.)
+        let r8 = a % (bm * 8.0);
+        let mut r = r8 % bm;
+        let mut q = ((r8 - r).abs() / bm).round() as u32;
+        if nearest {
+            // |r| < |b|, so 2|r| overflows only when |r| > |b| / 2 anyway.
+            let half = r.abs() * 2.0;
+            if half > bm || (half == bm && q & 1 == 1) {
+                r -= bm.copysign(r);
+                q += 1;
+            }
         }
         // Intel: C0 = Q2, C3 = Q1, C1 = Q0.
         let mut cc = Status::empty();
@@ -292,6 +350,77 @@ pub fn fpu_stack_underflow() -> f64 {
     f64::NAN
 }
 
+/// The unbiased binary exponent of a finite nonzero double as an 80-bit register holds it
+/// (floor(log2 |x|): a subnormal's too, -1074 for the smallest).
+fn exponent(x: f64) -> i32 {
+    let b = x.to_bits();
+    let e = ((b >> 52) & 0x7ff) as i32;
+    if e == 0 {
+        -1074 + 63 - (b & ((1 << 52) - 1)).leading_zeros() as i32
+    } else {
+        e - 1023
+    }
+}
+
+/// x * 2^e for e in 1..=2200 (exact: fprem's |b| scaled up to at most |a|'s magnitude).
+fn scale2(mut x: f64, mut e: i32) -> f64 {
+    // 2^960
+    const STEP: f64 = f64::from_bits(0x7bf0_0000_0000_0000);
+    while e > 960 {
+        x *= STEP;
+        e -= 960;
+    }
+    x * f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// Reports a faked feature from below winapi (no silent stubs): winapi installs its faked
+/// registry's `hit_dyn` (kind, area, what) at startup. Unset (tests, tools): logged only.
+pub type FakedFn = fn(&'static str, &'static str, &str);
+static FAKED: std::sync::OnceLock<FakedFn> = std::sync::OnceLock::new();
+
+pub fn set_faked(f: FakedFn) {
+    let _ = FAKED.set(f);
+}
+
+/// MXCSR fields a program set that aren't modelled, each reported once (bit set: reported).
+static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// ldmxcsr (or fxrstor) of `v`. MXCSR isn't modelled (stmxcsr and fxsave read 0x1f80: round to
+/// nearest, exceptions masked, no flush-to-zero or denormals-are-zero), so any other rounding
+/// control, FTZ (bit 15), DAZ (bit 6) or unmasked exception (bits 7-12) the program asks for is
+/// ignored: reported once per field through the faked registry (kind "flag", area "sse").
+#[inline]
+pub fn ldmxcsr(v: u32) {
+    if v & 0xffc0 != 0x1f80 {
+        mxcsr_ignored(v);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn mxcsr_ignored(v: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const FIELDS: [(u32, u32, &str); 4] = [
+        (
+            0x6000,
+            0,
+            "ldmxcsr rounding control other than nearest ignored",
+        ),
+        (0x8000, 0, "ldmxcsr FTZ (flush to zero) ignored"),
+        (0x0040, 0, "ldmxcsr DAZ (denormals are zero) ignored"),
+        (0x1f80, 0x1f80, "ldmxcsr unmasked SSE exception ignored"),
+    ];
+    for (mask, normal, what) in FIELDS {
+        if v & mask == normal || MXCSR_IGNORED.fetch_or(mask, Relaxed) & mask != 0 {
+            continue;
+        }
+        log::warn!("{what} (MXCSR {v:#06x})");
+        if let Some(f) = FAKED.get() {
+            f("flag", "sse", what);
+        }
+    }
+}
+
 /// Function-mode code with a statically mapped x87 stack restored a state image (frstor,
 /// fldenv, fxrstor) whose stack depth isn't the one tc's plan has there.
 #[cold]
@@ -331,29 +460,129 @@ mod tests {
         );
     }
 
+    /// Expected values: this x86-64 host's x87 (fld m64 b, fld m64 a, fprem/fprem1, fnstsw,
+    /// fstp m64; the status word's C0-C3 only).
     #[test]
     fn remainder_codes() {
+        let c = |a: f64, b: f64, one: bool| {
+            let (r, cc) = FPU::remainder(a, b, one);
+            (r.to_bits(), cc)
+        };
         // 7 / 2: quotient 3 (C3 and C1), remainder 1; fprem1 rounds to 4 (C0): -1.
+        assert_eq!(c(7.0, 2.0, false), (0x3ff0_0000_0000_0000, 0x4200));
+        assert_eq!(c(7.0, 2.0, true), (0xbff0_0000_0000_0000, 0x0100));
+        // Quotient 2 (Q1): C3; fprem1 rounds 2.75 to 3.
+        assert_eq!(c(-5.5, 2.0, false), (0xbff8_0000_0000_0000, 0x4000));
+        assert_eq!(c(-5.5, 2.0, true), (0x3fe0_0000_0000_0000, 0x4200));
+        // 15 / 1: quotient 15 (C0, C3, C1), +0.
+        assert_eq!(c(15.0, 1.0, false), (0, 0x4300));
+        // 2^64 / 3: the quotient's low bits past 2^53 (q = 6148914691236517205: C0, C1).
         assert_eq!(
-            FPU::remainder(7.0, 2.0, false),
-            (1.0, (Status::C3 | Status::C1).bits())
+            c(18446744073709551616.0, 3.0, false),
+            (0x3ff0_0000_0000_0000, 0x0300)
         );
-        assert_eq!(FPU::remainder(7.0, 2.0, true), (-1.0, Status::C0.bits()));
-        // Quotient 2 (Q1): C3.
-        assert_eq!(FPU::remainder(-5.5, 2.0, false), (-1.5, Status::C3.bits()));
-        // Never leaves C2 set, which reads as "call me again".
-        assert_eq!(FPU::remainder(1e300, 3.0, false).1 & Status::C2.bits(), 0);
+        // 2^63 / 3: fprem1 rounds up (q = 3074457345618258603, C3 C1).
+        assert_eq!(
+            c(9223372036854775808.0, 3.0, true),
+            (0xbff0_0000_0000_0000, 0x4200)
+        );
+        // Exponent difference 995 >= 64: a partial remainder, C2 alone (N = 32 + 995 % 32).
+        assert_eq!(c(1e300, 3.0, false), (0x7bdd_6700_0000_0000, 0x0400));
+        assert_eq!(c(1e300, 3.0, true), (0x7bdd_6700_0000_0000, 0x0400));
+        // 2^100 / 3: partial, 2^64 left.
+        assert_eq!(
+            c(1267650600228229401496703205376.0, 3.0, false),
+            (0x43f0_0000_0000_0000, 0x0400)
+        );
+        // A double subnormal divisor: normal in 80 bits, exponent -1072, so partial.
+        assert_eq!(
+            c(1.0, f64::from_bits(3), false),
+            (0x3cd0_0000_0000_0000, 0x0400)
+        );
+        // Both subnormal: complete, quotient 1 (C1); fprem1: 2 (C3), -5e-324.
+        assert_eq!(c(f64::from_bits(5), f64::from_bits(3), false), (2, 0x0200));
+        assert_eq!(
+            c(f64::from_bits(5), f64::from_bits(3), true),
+            (0x8000_0000_0000_0001, 0x4000)
+        );
+        // Signs: the remainder takes the dividend's; -0 stays -0.
+        assert_eq!(c(-10.0, 4.0, false), (0xc000_0000_0000_0000, 0x4000));
+        assert_eq!(c(7.0, -2.0, false), (0x3ff0_0000_0000_0000, 0x4200));
+        assert_eq!(c(-0.0, 1.0, false), (0x8000_0000_0000_0000, 0));
+        // Invalid: the default NaN; b infinite: a; a NaN: quiet; condition codes clear.
+        assert_eq!(c(f64::INFINITY, 1.0, false), (0xfff8_0000_0000_0000, 0));
+        assert_eq!(c(1.0, 0.0, true), (0xfff8_0000_0000_0000, 0));
+        assert_eq!(c(0.0, 0.0, false), (0xfff8_0000_0000_0000, 0));
+        assert_eq!(c(1.0, f64::INFINITY, false), (0x3ff0_0000_0000_0000, 0));
+        assert_eq!(
+            c(f64::from_bits(0x7ff0_0000_0000_0005), 1.0, false),
+            (0x7ff8_0000_0000_0005, 0)
+        );
+        // Two NaNs: quieted first, then the larger significand (an SNaN beats a QNaN here).
+        assert_eq!(
+            c(
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                f64::from_bits(0x7ff0_0000_0000_0005),
+                false
+            ),
+            (0x7ff8_0000_0000_0005, 0)
+        );
     }
 
+    /// Expected values: this host's x87 (fld m64, fxam, fnstsw; C0-C3).
     #[test]
     fn examine_classes() {
         let c = |v: f64| FPU::examine(v);
-        assert_eq!(c(1.5), Status::C2.bits());
-        assert_eq!(c(-1.5), (Status::C2 | Status::C1).bits());
-        assert_eq!(c(0.0), Status::C3.bits());
-        assert_eq!(c(f64::INFINITY), (Status::C2 | Status::C0).bits());
-        assert_eq!(c(f64::NAN), Status::C0.bits());
-        assert_eq!(c(f64::MIN_POSITIVE / 2.0), (Status::C3 | Status::C2).bits());
+        assert_eq!(c(1.5), 0x0400);
+        assert_eq!(c(-1.5), 0x0600);
+        assert_eq!(c(0.0), 0x4000);
+        assert_eq!(c(-0.0), 0x4200);
+        assert_eq!(c(f64::INFINITY), 0x0500);
+        assert_eq!(c(f64::NEG_INFINITY), 0x0700);
+        assert_eq!(c(f64::from_bits(0x7ff8_0000_0000_0001)), 0x0100);
+        assert_eq!(c(f64::from_bits(0xfff4_0000_0000_0001)), 0x0300);
+        // A double's subnormals are normal 80-bit values.
+        assert_eq!(c(f64::from_bits(1)), 0x0400);
+        assert_eq!(c(f64::from_bits(0x800f_ffff_ffff_ffff)), 0x0600);
+        // Empty (fld, ffree st(0), fxam): C3|C0, C1 the stale contents' sign.
+        assert_eq!(FPU::examine_empty(-1.0), 0x4300);
+        assert_eq!(FPU::examine_empty(0.0), 0x4100);
+        let mut fpu = FPU::default();
+        fpu.st[0] = -2.0;
+        assert_eq!(fpu.examine_st0(), 0x4300);
+        fpu.push(-0.0);
+        fpu.push(f64::from_bits(1));
+        assert_eq!(fpu.examine_st0(), 0x0400);
+        fpu.pop();
+        assert_eq!(fpu.examine_st0(), 0x4200);
+    }
+
+    /// ldmxcsr of a mode we don't model reaches the faked registry, once per field.
+    #[test]
+    fn ldmxcsr_reports_ignored_fields() {
+        use std::sync::Mutex;
+        static HITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn record(kind: &'static str, area: &'static str, what: &str) {
+            HITS.lock().unwrap().push(format!("{kind} {area} {what}"));
+        }
+        set_faked(record);
+        ldmxcsr(0x1f80);
+        ldmxcsr(0x1fbf); // exception flags only
+        assert!(HITS.lock().unwrap().is_empty());
+        ldmxcsr(0x9fc0); // FTZ and DAZ
+        ldmxcsr(0x9fc0);
+        ldmxcsr(0x7f80); // round toward zero
+        ldmxcsr(0x1d80); // divide-by-zero unmasked
+        ldmxcsr(0xff80);
+        assert_eq!(
+            *HITS.lock().unwrap(),
+            [
+                "flag sse ldmxcsr FTZ (flush to zero) ignored",
+                "flag sse ldmxcsr DAZ (denormals are zero) ignored",
+                "flag sse ldmxcsr rounding control other than nearest ignored",
+                "flag sse ldmxcsr unmasked SSE exception ignored",
+            ]
+        );
     }
 
     #[test]
@@ -685,7 +914,8 @@ impl crate::Context {
         self.write_bytes(addr, &b[..160 + 16 * n]);
     }
 
-    /// fxrstor: load what fxsave stored (MXCSR aside: see fxsave).
+    /// fxrstor: load what fxsave stored (MXCSR aside: see fxsave; a value other than 0x1f80 is
+    /// reported, `ldmxcsr`).
     pub fn fxrstor(&mut self, addr: u32) {
         let b: [u8; 416] = self.read_bytes(addr);
         let regs: [[u8; 10]; 8] =
@@ -697,6 +927,7 @@ impl crate::Context {
         let top = (status >> 11 & 7) as usize;
         cpu.fpu
             .load_stack(top, |j| tags >> j & 1 != 0, Some((&regs, &mut cpu.mmx)));
+        ldmxcsr(u32::from_le_bytes([b[24], b[25], b[26], b[27]]));
         let n = self.fx_xmm_count();
         #[cfg(feature = "x64")]
         for i in 0..n {

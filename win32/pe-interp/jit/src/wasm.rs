@@ -700,8 +700,17 @@ impl Fx<'_> {
                 self.i(I::LocalSet(w));
                 self.push(t, t2, w);
             }
-            X87::PushF80(..) | X87::Patan | X87::Rt(_) => {
-                unreachable!("wasm: fld m80, fpatan, f2xm1, fscale, fyl2x(p1) are tc only")
+            // irsimd: + fxam, fprem, fprem1.
+            X87::PushF80(..)
+            | X87::Patan
+            | X87::Rt(_)
+            | X87::Xam
+            | X87::Prem(_)
+            | X87::Comi(_)
+            | X87::Cmov(..) => {
+                unreachable!(
+                    "wasm: fld m80, fpatan, f2xm1, fscale, fyl2x(p1), fxam, fprem, fcomi, fcmov are tc only"
+                )
             }
             X87::PushI64(lo, hi) => {
                 let (ll, lh) = (self.l(lo), self.l(hi));
@@ -1070,7 +1079,7 @@ impl Fx<'_> {
                     }
                     self.i(I::LocalSet(lv));
                 }
-                Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
+                Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
                     self.i(I::LocalGet(lx));
                     self.i(I::F32ReinterpretI32);
@@ -1079,6 +1088,8 @@ impl Fx<'_> {
                     self.i(match bo {
                         Bin::FAdd => I::F32Add,
                         Bin::FSub => I::F32Sub,
+                        // irsimd: divss, divps (jit_supported keeps them out of JIT regions).
+                        Bin::FDiv => I::F32Div,
                         _ => I::F32Mul,
                     });
                     self.i(I::I32ReinterpretF32);
@@ -1140,6 +1151,7 @@ impl Fx<'_> {
                         | Bin::FAdd
                         | Bin::FSub
                         | Bin::FMul
+                        | Bin::FDiv
                         | Bin::FEq
                         | Bin::FLt
                         | Bin::FLe
@@ -1222,6 +1234,8 @@ impl Fx<'_> {
                 | Op::FCmp64(..)
                 | Op::FpuImage(..)
                 | Op::F32ToI32Near(_)
+                // irsimd: sqrtss, sqrtps.
+                | Op::F32Sqrt(_)
                 | Op::Fence
                 | Op::Count(_)
                 | Op::Swap { .. }
@@ -1229,7 +1243,7 @@ impl Fx<'_> {
                 | Op::PortIn(_)
                 | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg and locked ops, port reads, divide errors, counts are tc only"
+                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, fences, atomic xchg and locked ops, port reads, divide errors, counts are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {

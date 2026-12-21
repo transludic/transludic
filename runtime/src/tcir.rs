@@ -209,6 +209,20 @@ pub extern "C" fn tcir_fyl2xp1(st0: f64, st1: f64) -> f64 {
     crate::x87_fns::fyl2xp1(st0, st1)
 }
 
+// irsimd: fprem, fprem1 (jit ir::X87::Prem): FPU::remainder, the interpreter's and Rust mode's,
+// as two pure functions (scalars out: no pointer into the compiled code's state locals).
+/// The new st(0) of fprem (`nearest` 0) or fprem1 (1) of st(0) = `a` by st(1) = `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fprem(a: f64, b: f64, nearest: u32) -> f64 {
+    crate::FPU::remainder(a, b, nearest != 0).0
+}
+
+/// tcir_fprem's condition codes (C0-C3 in their status word bits).
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fprem_cc(a: f64, b: f64, nearest: u32) -> u32 {
+    crate::FPU::remainder(a, b, nearest != 0).1 as u32
+}
+
 /// X87::Arith and fsqrt under a control word that isn't plain (jit llvm.rs x87_pc): the
 /// runtime's x87_add .. x87_sqrt, the helpers Rust mode's codegen/fpu.rs calls. `op`: llvm.rs
 /// TC_X87_ADD (0), TC_X87_SUB, TC_X87_MUL, TC_X87_DIV, TC_X87_SQRT (4: of `a`).
@@ -234,7 +248,7 @@ pub extern "C" fn tcir_fcw_note(cw: u32) {
 
 /// fnstenv, fldenv, fnsave, frstor (jit ir::Op::FpuImage) at guest address `addr`: the Context
 /// methods Rust mode's codegen/fpu.rs calls, on the x87 state the compiled code has just written
-/// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image.
+/// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image; 8 fxsave, 9 fxrstor (irsimd).
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
@@ -242,6 +256,12 @@ pub extern "C" fn tcir_fcw_note(cw: u32) {
 pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) {
     let ctx = unsafe { ctx_of(st) };
     let wide = op & 4 != 0;
+    // irsimd: fxsave, fxrstor (ir::FpuImage::FxSave, FxRstor).
+    match op {
+        8 => return ctx.fxsave(addr),
+        9 => return ctx.fxrstor(addr),
+        _ => {}
+    }
     match op & 3 {
         0 => ctx.fnstenv(addr, wide),
         1 => ctx.fldenv(addr, wide),
