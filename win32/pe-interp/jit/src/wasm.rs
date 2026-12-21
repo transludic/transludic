@@ -101,6 +101,30 @@ struct Fx<'a> {
     /// has x87 arithmetic (X87::Arith, fsqrt): x87_pc tests it instead of loading S_FCW at
     /// each op (deusex-web issue 2620).
     np: Option<u32>,
+    /// Emitting one version of a segment (Fx::block): for a control word that isn't plain
+    /// (true) or is (false).
+    pc: Option<bool>,
+}
+
+/// Whether `op` ends a segment (Fx::block): it may change the control word (fldcw's store, a
+/// fallback's instruction, `Op::Ext`'s callee: `set_np` follows each) or branches (at the
+/// depth of the block, not of a segment's version).
+fn ends_segment(op: &Op) -> bool {
+    match op {
+        Op::StoreState(off, _) => *off == S_FCW,
+        Op::Fallback { .. } | Op::Ext { .. } | Op::BrIf(..) | Op::Br(..) | Op::Call(..) => true,
+        _ => false,
+    }
+}
+
+/// The segments versioned (Fx::block), for tests_x87p.
+#[cfg(test)]
+pub(crate) static VERSIONED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `op` rounds by the control word's PC and RC through x87_pc.
+fn pc_sensitive(op: &Op) -> bool {
+    matches!(op, Op::X87(X87::Arith(..) | X87::Un(FUn::Sqrt)))
 }
 
 // Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the host's x87
@@ -187,12 +211,18 @@ impl Fx<'_> {
     /// is fixed to x86's bits after this, as on the fast path.
     /// The test is `np`'s, set at the region's entry and after each op that may change the
     /// control word (`set_np`).
+    /// In a segment's versions (`pc`, Fx::block), there is no test: the plain one keeps `r`,
+    /// the other always takes the host's.
     fn x87_pc(&mut self, op: i32, a: u32, b: u32, r: u32) {
-        match self.np {
-            Some(np) => self.i(I::LocalGet(np)),
-            None => self.not_plain(),
+        match (self.pc, self.np) {
+            (Some(false), _) => return,
+            (Some(true), _) => {}
+            (None, Some(np)) => self.i(I::LocalGet(np)),
+            (None, None) => self.not_plain(),
         }
-        self.i(I::If(wasm_encoder::BlockType::Empty));
+        if self.pc.is_none() {
+            self.i(I::If(wasm_encoder::BlockType::Empty));
+        }
         self.i(I::I32Const(op));
         self.i(I::LocalGet(0));
         self.i(I::I32Load(ma(S_FCW as u64, 2)));
@@ -202,7 +232,9 @@ impl Fx<'_> {
         self.i(I::LocalGet(b));
         self.i(I::Call(F_X87));
         self.i(I::LocalSet(r));
-        self.i(I::End);
+        if self.pc.is_none() {
+            self.i(I::End);
+        }
     }
 
     /// Whether the control word in the state struct isn't plain, on the stack (x87_pc).
@@ -991,245 +1023,283 @@ impl Fx<'_> {
         }
     }
 
+    /// A block's ops in segments: the runs of ops between those that may change the control word
+    /// (`set_np`'s) or branch. A segment with two or more x87 ops that round by it
+    /// (`pc_sensitive`) tests `np` once, as tc's do (func.rs version_x87_segment), and is
+    /// emitted twice: under a control word that isn't plain, each op's result is the host's
+    /// (x87_pc's call, untested); under a plain one, the bare f64 ops, with no call that the
+    /// values live across would have to be saved around (deusex-web issue 2620).
     fn block(&mut self, b: &Block, depth: u32) {
-        let go = self.o.guest_off;
-        for (v, op) in b.ops.iter().enumerate() {
-            let v = v as u32;
-            let lv = self.l(v);
-            match op {
-                Op::Param(k) => {
-                    self.i(I::LocalGet(L_P + k));
-                    self.i(I::LocalSet(lv));
-                }
-                Op::Const(c) => {
-                    self.i(I::I32Const(*c as i32));
-                    self.i(I::LocalSet(lv));
-                }
-                Op::LoadState(off) => {
-                    self.i(I::LocalGet(0));
-                    self.i(I::I32Load(ma(*off as u64, 2)));
-                    self.i(I::LocalSet(lv));
-                }
-                Op::StoreState(off, x) => {
-                    let lx = self.l(*x);
-                    self.store_state(*off, |s| s.i(I::LocalGet(lx)));
-                    if *off == S_FCW {
-                        self.set_np();
-                    }
-                }
-                Op::Bin(Bin::MulHS, x, y) => {
-                    let (lx, ly) = (self.l(*x), self.l(*y));
-                    self.i(I::LocalGet(lx));
-                    self.i(I::I64ExtendI32S);
-                    self.i(I::LocalGet(ly));
-                    self.i(I::I64ExtendI32S);
-                    self.i(I::I64Mul);
-                    self.i(I::I64Const(32));
-                    self.i(I::I64ShrS);
-                    self.i(I::I32WrapI64);
-                    self.i(I::LocalSet(lv));
-                }
-                Op::Bin(Bin::MulHU, x, y) => {
-                    let (lx, ly) = (self.l(*x), self.l(*y));
-                    self.i(I::LocalGet(lx));
-                    self.i(I::I64ExtendI32U);
-                    self.i(I::LocalGet(ly));
-                    self.i(I::I64ExtendI32U);
-                    self.i(I::I64Mul);
-                    self.i(I::I64Const(32));
-                    self.i(I::I64ShrU);
-                    self.i(I::I32WrapI64);
-                    self.i(I::LocalSet(lv));
-                }
-                Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
-                    let (lx, ly) = (self.l(*x), self.l(*y));
-                    self.i(I::LocalGet(lx));
-                    self.i(I::F32ReinterpretI32);
-                    self.i(I::LocalGet(ly));
-                    self.i(I::F32ReinterpretI32);
-                    self.i(match bo {
-                        Bin::FAdd => I::F32Add,
-                        Bin::FSub => I::F32Sub,
-                        _ => I::F32Mul,
-                    });
-                    self.i(I::I32ReinterpretF32);
-                    self.i(I::LocalSet(lv));
-                    // A NaN result: wasm leaves its bits to the host (an ARM's default NaN is
-                    // positive, and it prefers a signalling operand), so pick x86's. Rare: a
-                    // branch, off the common path.
-                    let nan = |s: &mut Self, l: u32| {
-                        s.i(I::LocalGet(l));
-                        s.i(I::I32Const(0x7fff_ffff));
-                        s.i(I::I32And);
-                        s.i(I::I32Const(0x7f80_0000));
-                        s.i(I::I32GtU);
-                    };
-                    nan(self, lv);
-                    self.i(I::If(wasm_encoder::BlockType::Empty));
-                    // nan(x) ? quiet(x) : nan(y) ? quiet(y) : 0xffc00000
-                    self.i(I::LocalGet(lx));
-                    self.i(I::I32Const(0x40_0000));
-                    self.i(I::I32Or);
-                    self.i(I::LocalGet(ly));
-                    self.i(I::I32Const(0x40_0000));
-                    self.i(I::I32Or);
-                    self.i(I::I32Const(0xffc0_0000u32 as i32));
-                    nan(self, ly);
-                    self.i(I::Select);
-                    nan(self, lx);
-                    self.i(I::Select);
-                    self.i(I::LocalSet(lv));
-                    self.i(I::End);
-                }
-                Op::Bin(bo, x, y) => {
-                    let (lx, ly) = (self.l(*x), self.l(*y));
-                    self.i(I::LocalGet(lx));
-                    self.i(I::LocalGet(ly));
-                    self.i(match bo {
-                        Bin::Add => I::I32Add,
-                        Bin::Sub => I::I32Sub,
-                        Bin::And => I::I32And,
-                        Bin::Or => I::I32Or,
-                        Bin::Xor => I::I32Xor,
-                        Bin::Shl => I::I32Shl,
-                        Bin::ShrU => I::I32ShrU,
-                        Bin::ShrS => I::I32ShrS,
-                        Bin::Eq => I::I32Eq,
-                        Bin::Ne => I::I32Ne,
-                        Bin::LtU => I::I32LtU,
-                        Bin::LtS => I::I32LtS,
-                        Bin::LeU => I::I32LeU,
-                        Bin::LeS => I::I32LeS,
-                        Bin::GtU => I::I32GtU,
-                        Bin::GtS => I::I32GtS,
-                        Bin::GeU => I::I32GeU,
-                        Bin::GeS => I::I32GeS,
-                        Bin::Mul => I::I32Mul,
-                        // Above.
-                        Bin::MulHS | Bin::MulHU | Bin::FAdd | Bin::FSub | Bin::FMul => {
-                            I::Unreachable
+        let n = b.ops.len();
+        let mut v = 0;
+        while v < n {
+            let end = (v..n).find(|&k| ends_segment(&b.ops[k])).unwrap_or(n);
+            let sensitive = b.ops[v..end].iter().filter(|op| pc_sensitive(op)).count();
+            match self.np {
+                Some(np) if sensitive >= 2 => {
+                    #[cfg(test)]
+                    VERSIONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.i(I::LocalGet(np));
+                    self.i(I::If(BlockType::Empty));
+                    for (pc, arm) in [(true, None), (false, Some(I::Else))] {
+                        if let Some(arm) = arm {
+                            self.i(arm);
                         }
-                    });
-                    self.i(I::LocalSet(lv));
-                }
-                Op::F32ToI32(x) => {
-                    let lx = self.l(*x);
-                    self.i(I::LocalGet(lx));
-                    self.i(I::F32ReinterpretI32);
-                    self.i(I::I32TruncSatF32S);
-                    self.i(I::LocalSet(lv));
-                }
-                Op::Eqz(x) | Op::Popcnt(x) => {
-                    let lx = self.l(*x);
-                    self.i(I::LocalGet(lx));
-                    self.i(if matches!(op, Op::Eqz(_)) {
-                        I::I32Eqz
-                    } else {
-                        I::I32Popcnt
-                    });
-                    self.i(I::LocalSet(lv));
-                }
-                Op::X87(x) => self.x87(x, lv),
-                Op::Sd(x) => self.sd(x, lv),
-                Op::Select(c, a, bb) => {
-                    let (la, lb, lc) = (self.l(*a), self.l(*bb), self.l(*c));
-                    self.i(I::LocalGet(la));
-                    self.i(I::LocalGet(lb));
-                    self.i(I::LocalGet(lc));
-                    self.i(I::Select);
-                    self.i(I::LocalSet(lv));
-                }
-                Op::Load { size, signed, addr } => {
-                    let la = self.l(*addr);
-                    self.i(I::LocalGet(la));
-                    let a = ma(go, 0);
-                    self.i(match (size, signed) {
-                        (1, false) => I::I32Load8U(a),
-                        (1, true) => I::I32Load8S(a),
-                        (2, false) => I::I32Load16U(a),
-                        (2, true) => I::I32Load16S(a),
-                        _ => I::I32Load(a),
-                    });
-                    self.i(I::LocalSet(lv));
-                }
-                Op::Store { size, addr, val } => {
-                    let (la, lx) = (self.l(*addr), self.l(*val));
-                    if self.o.log_stores {
-                        self.i(I::LocalGet(la));
-                        self.i(I::I32Const(*size as i32));
-                        self.i(I::Call(F_LOG));
+                        self.pc = Some(pc);
+                        for k in v..end {
+                            self.op(k as u32, &b.ops[k], depth + 1);
+                        }
                     }
-                    self.i(I::LocalGet(la));
-                    self.i(I::LocalGet(lx));
-                    let a = ma(go, 0);
-                    self.i(match size {
-                        1 => I::I32Store8(a),
-                        2 => I::I32Store16(a),
-                        _ => I::I32Store(a),
-                    });
-                }
-                Op::LoadSlot(s) => {
-                    self.i(I::LocalGet(L_SLOTS + s));
-                    self.i(I::LocalSet(lv));
-                }
-                Op::StoreSlot(s, x) => {
-                    let lx = self.l(*x);
-                    self.i(I::LocalGet(lx));
-                    self.i(I::LocalSet(L_SLOTS + s));
-                }
-                Op::Fallback {
-                    k,
-                    count,
-                    frame,
-                    state,
-                } => {
-                    for (j, &x) in state.iter().enumerate() {
-                        let lx = self.l(x);
-                        self.store_state(param_off(j as u32), |s| s.i(I::LocalGet(lx)));
-                    }
-                    self.i(I::I32Const(*k as i32));
-                    self.i(I::Call(F_FALLBACK));
-                    self.i(I::If(BlockType::Empty));
-                    // The host wrote the state and keeps the Flow; the count and frame here.
-                    let c = *count as i32;
-                    self.store_state(S_COUNT, |s| {
-                        s.i(I::LocalGet(L_CNT));
-                        s.i(I::I32Const(c));
-                        s.i(I::I32Add);
-                    });
-                    let fr = *frame as i32;
-                    self.store_state(S_FRAME, |s| s.i(I::I32Const(fr)));
-                    self.store_state(S_POLL, |s| s.i(I::LocalGet(L_POLL)));
-                    self.store_state(S_KIND, |s| s.i(I::I32Const(EXIT_FLOW as i32)));
-                    self.i(I::I32Const(0));
-                    self.i(I::Return);
-                    self.i(I::End);
-                    self.set_np();
-                }
-                Op::Ext { target, state } => {
-                    for (j, &x) in state.iter().enumerate() {
-                        let lx = self.l(x);
-                        self.store_state(param_off(j as u32), |s| s.i(I::LocalGet(lx)));
-                    }
-                    let lt = self.l(*target);
-                    self.i(I::LocalGet(lt));
-                    self.i(I::Call(F_EXT));
-                    self.i(I::LocalSet(lv));
-                    self.set_np();
-                }
-                Op::BrIf(c, t) => {
-                    let lc = self.l(*c);
-                    self.i(I::LocalGet(lc));
-                    self.i(I::If(BlockType::Empty));
-                    self.target(t, depth + 1);
+                    self.pc = None;
                     self.i(I::End);
                 }
-                Op::Br(t) => self.target(t, depth),
-                Op::Call(c) => {
-                    // The JIT's calls leave the region (EXIT_CALL); a continuation is tc's.
-                    debug_assert!(c.cont.is_none(), "wasm: calls with a continuation");
-                    self.exit(&c.exit);
+                _ => {
+                    for k in v..end {
+                        self.op(k as u32, &b.ops[k], depth);
+                    }
                 }
+            }
+            if end < n {
+                self.op(end as u32, &b.ops[end], depth);
+            }
+            v = end + 1;
+        }
+    }
+
+    fn op(&mut self, v: u32, op: &Op, depth: u32) {
+        let go = self.o.guest_off;
+        let lv = self.l(v);
+        match op {
+            Op::Param(k) => {
+                self.i(I::LocalGet(L_P + k));
+                self.i(I::LocalSet(lv));
+            }
+            Op::Const(c) => {
+                self.i(I::I32Const(*c as i32));
+                self.i(I::LocalSet(lv));
+            }
+            Op::LoadState(off) => {
+                self.i(I::LocalGet(0));
+                self.i(I::I32Load(ma(*off as u64, 2)));
+                self.i(I::LocalSet(lv));
+            }
+            Op::StoreState(off, x) => {
+                let lx = self.l(*x);
+                self.store_state(*off, |s| s.i(I::LocalGet(lx)));
+                if *off == S_FCW {
+                    self.set_np();
+                }
+            }
+            Op::Bin(Bin::MulHS, x, y) => {
+                let (lx, ly) = (self.l(*x), self.l(*y));
+                self.i(I::LocalGet(lx));
+                self.i(I::I64ExtendI32S);
+                self.i(I::LocalGet(ly));
+                self.i(I::I64ExtendI32S);
+                self.i(I::I64Mul);
+                self.i(I::I64Const(32));
+                self.i(I::I64ShrS);
+                self.i(I::I32WrapI64);
+                self.i(I::LocalSet(lv));
+            }
+            Op::Bin(Bin::MulHU, x, y) => {
+                let (lx, ly) = (self.l(*x), self.l(*y));
+                self.i(I::LocalGet(lx));
+                self.i(I::I64ExtendI32U);
+                self.i(I::LocalGet(ly));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Mul);
+                self.i(I::I64Const(32));
+                self.i(I::I64ShrU);
+                self.i(I::I32WrapI64);
+                self.i(I::LocalSet(lv));
+            }
+            Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
+                let (lx, ly) = (self.l(*x), self.l(*y));
+                self.i(I::LocalGet(lx));
+                self.i(I::F32ReinterpretI32);
+                self.i(I::LocalGet(ly));
+                self.i(I::F32ReinterpretI32);
+                self.i(match bo {
+                    Bin::FAdd => I::F32Add,
+                    Bin::FSub => I::F32Sub,
+                    _ => I::F32Mul,
+                });
+                self.i(I::I32ReinterpretF32);
+                self.i(I::LocalSet(lv));
+                // A NaN result: wasm leaves its bits to the host (an ARM's default NaN is
+                // positive, and it prefers a signalling operand), so pick x86's. Rare: a
+                // branch, off the common path.
+                let nan = |s: &mut Self, l: u32| {
+                    s.i(I::LocalGet(l));
+                    s.i(I::I32Const(0x7fff_ffff));
+                    s.i(I::I32And);
+                    s.i(I::I32Const(0x7f80_0000));
+                    s.i(I::I32GtU);
+                };
+                nan(self, lv);
+                self.i(I::If(wasm_encoder::BlockType::Empty));
+                // nan(x) ? quiet(x) : nan(y) ? quiet(y) : 0xffc00000
+                self.i(I::LocalGet(lx));
+                self.i(I::I32Const(0x40_0000));
+                self.i(I::I32Or);
+                self.i(I::LocalGet(ly));
+                self.i(I::I32Const(0x40_0000));
+                self.i(I::I32Or);
+                self.i(I::I32Const(0xffc0_0000u32 as i32));
+                nan(self, ly);
+                self.i(I::Select);
+                nan(self, lx);
+                self.i(I::Select);
+                self.i(I::LocalSet(lv));
+                self.i(I::End);
+            }
+            Op::Bin(bo, x, y) => {
+                let (lx, ly) = (self.l(*x), self.l(*y));
+                self.i(I::LocalGet(lx));
+                self.i(I::LocalGet(ly));
+                self.i(match bo {
+                    Bin::Add => I::I32Add,
+                    Bin::Sub => I::I32Sub,
+                    Bin::And => I::I32And,
+                    Bin::Or => I::I32Or,
+                    Bin::Xor => I::I32Xor,
+                    Bin::Shl => I::I32Shl,
+                    Bin::ShrU => I::I32ShrU,
+                    Bin::ShrS => I::I32ShrS,
+                    Bin::Eq => I::I32Eq,
+                    Bin::Ne => I::I32Ne,
+                    Bin::LtU => I::I32LtU,
+                    Bin::LtS => I::I32LtS,
+                    Bin::LeU => I::I32LeU,
+                    Bin::LeS => I::I32LeS,
+                    Bin::GtU => I::I32GtU,
+                    Bin::GtS => I::I32GtS,
+                    Bin::GeU => I::I32GeU,
+                    Bin::GeS => I::I32GeS,
+                    Bin::Mul => I::I32Mul,
+                    // Above.
+                    Bin::MulHS | Bin::MulHU | Bin::FAdd | Bin::FSub | Bin::FMul => I::Unreachable,
+                });
+                self.i(I::LocalSet(lv));
+            }
+            Op::F32ToI32(x) => {
+                let lx = self.l(*x);
+                self.i(I::LocalGet(lx));
+                self.i(I::F32ReinterpretI32);
+                self.i(I::I32TruncSatF32S);
+                self.i(I::LocalSet(lv));
+            }
+            Op::Eqz(x) | Op::Popcnt(x) => {
+                let lx = self.l(*x);
+                self.i(I::LocalGet(lx));
+                self.i(if matches!(op, Op::Eqz(_)) {
+                    I::I32Eqz
+                } else {
+                    I::I32Popcnt
+                });
+                self.i(I::LocalSet(lv));
+            }
+            Op::X87(x) => self.x87(x, lv),
+            Op::Sd(x) => self.sd(x, lv),
+            Op::Select(c, a, bb) => {
+                let (la, lb, lc) = (self.l(*a), self.l(*bb), self.l(*c));
+                self.i(I::LocalGet(la));
+                self.i(I::LocalGet(lb));
+                self.i(I::LocalGet(lc));
+                self.i(I::Select);
+                self.i(I::LocalSet(lv));
+            }
+            Op::Load { size, signed, addr } => {
+                let la = self.l(*addr);
+                self.i(I::LocalGet(la));
+                let a = ma(go, 0);
+                self.i(match (size, signed) {
+                    (1, false) => I::I32Load8U(a),
+                    (1, true) => I::I32Load8S(a),
+                    (2, false) => I::I32Load16U(a),
+                    (2, true) => I::I32Load16S(a),
+                    _ => I::I32Load(a),
+                });
+                self.i(I::LocalSet(lv));
+            }
+            Op::Store { size, addr, val } => {
+                let (la, lx) = (self.l(*addr), self.l(*val));
+                if self.o.log_stores {
+                    self.i(I::LocalGet(la));
+                    self.i(I::I32Const(*size as i32));
+                    self.i(I::Call(F_LOG));
+                }
+                self.i(I::LocalGet(la));
+                self.i(I::LocalGet(lx));
+                let a = ma(go, 0);
+                self.i(match size {
+                    1 => I::I32Store8(a),
+                    2 => I::I32Store16(a),
+                    _ => I::I32Store(a),
+                });
+            }
+            Op::LoadSlot(s) => {
+                self.i(I::LocalGet(L_SLOTS + s));
+                self.i(I::LocalSet(lv));
+            }
+            Op::StoreSlot(s, x) => {
+                let lx = self.l(*x);
+                self.i(I::LocalGet(lx));
+                self.i(I::LocalSet(L_SLOTS + s));
+            }
+            Op::Fallback {
+                k,
+                count,
+                frame,
+                state,
+            } => {
+                for (j, &x) in state.iter().enumerate() {
+                    let lx = self.l(x);
+                    self.store_state(param_off(j as u32), |s| s.i(I::LocalGet(lx)));
+                }
+                self.i(I::I32Const(*k as i32));
+                self.i(I::Call(F_FALLBACK));
+                self.i(I::If(BlockType::Empty));
+                // The host wrote the state and keeps the Flow; the count and frame here.
+                let c = *count as i32;
+                self.store_state(S_COUNT, |s| {
+                    s.i(I::LocalGet(L_CNT));
+                    s.i(I::I32Const(c));
+                    s.i(I::I32Add);
+                });
+                let fr = *frame as i32;
+                self.store_state(S_FRAME, |s| s.i(I::I32Const(fr)));
+                self.store_state(S_POLL, |s| s.i(I::LocalGet(L_POLL)));
+                self.store_state(S_KIND, |s| s.i(I::I32Const(EXIT_FLOW as i32)));
+                self.i(I::I32Const(0));
+                self.i(I::Return);
+                self.i(I::End);
+                self.set_np();
+            }
+            Op::Ext { target, state } => {
+                for (j, &x) in state.iter().enumerate() {
+                    let lx = self.l(x);
+                    self.store_state(param_off(j as u32), |s| s.i(I::LocalGet(lx)));
+                }
+                let lt = self.l(*target);
+                self.i(I::LocalGet(lt));
+                self.i(I::Call(F_EXT));
+                self.i(I::LocalSet(lv));
+                self.set_np();
+            }
+            Op::BrIf(c, t) => {
+                let lc = self.l(*c);
+                self.i(I::LocalGet(lc));
+                self.i(I::If(BlockType::Empty));
+                self.target(t, depth + 1);
+                self.i(I::End);
+            }
+            Op::Br(t) => self.target(t, depth),
+            Op::Call(c) => {
+                // The JIT's calls leave the region (EXIT_CALL); a continuation is tc's.
+                debug_assert!(c.cont.is_none(), "wasm: calls with a continuation");
+                self.exit(&c.exit);
             }
         }
     }
@@ -1261,6 +1331,7 @@ fn function(r: &Region, o: &Options) -> Function {
         nblocks: r.blocks.len() as u32,
         t: vb + nvals,
         np: x87.then_some(vb + nvals + 6),
+        pc: None,
     };
     // Entry: the parameters from the state struct.
     for k in 0..NP as u32 {

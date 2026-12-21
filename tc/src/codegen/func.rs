@@ -1502,6 +1502,9 @@ struct FnMode {
 /// (gen_func_block_code). Paths that leave the function (translation gaps, unwinding) need none.
 const X87P_REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
 
+/// An x87 operation testing `x87p` (localize), as version_x87_segment finds it.
+const X87P_OP: &str = "_p(x87p, ";
+
 /// The x87 instructions that set the control word: fldcw, and the state loads and resets.
 fn writes_fpu_control(m: Mnemonic) -> bool {
     use Mnemonic::*;
@@ -1871,6 +1874,27 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Test `x87p` once for an x87 segment, `(start, end, ops)`: the text from `start` to `end`
+    /// of a run of a block's instructions with no refresh point (X87P_REFRESH) inside, so the
+    /// control word can't change within it, from the first instruction with an x87 operation
+    /// to the last, which have `ops` operations. With two or more, the text is emitted twice:
+    /// the plain version's operations are the bare f64 ones (x87_add_p(true, ..)), the other's
+    /// test the control word each (x87_add_p(false, ..) = x87_add); one operation keeps its own
+    /// test. The plain version calls nothing that values would have to be saved around
+    /// (deusex-web issue 2620: the per-op test and its never-taken call cost fp_matmul +31%
+    /// instructions on the dynamic x87 stack).
+    fn version_x87_segment(&mut self, (start, end, ops): (usize, usize, usize)) {
+        if ops < 2 {
+            return;
+        }
+        let rest = self.buf.split_off(end);
+        let text = self.buf.split_off(start);
+        let plain = text.replace(X87P_OP, "_p(true, ");
+        let other = text.replace(X87P_OP, "_p(false, ");
+        self.line(format!("if x87p {{\n{plain}}} else {{\n{other}}}"));
+        self.buf.push_str(&rest);
+    }
+
     fn gen_func_instr(&mut self, instr: &Instr, mode: &FnMode) {
         if instr.iced.mnemonic() == Mnemonic::Call {
             if let Some(func) = &instr.hint {
@@ -2126,20 +2150,25 @@ impl<'a> CodeGen<'a> {
             }
         }
         let mut skip = 0;
+        // The current x87 segment (version_x87_segment): where its first unit with an x87
+        // operation starts, where its last ends, and how many operations it has.
+        let mut segment: Option<(usize, usize, usize)> = None;
         for (k, instr) in body.iter().enumerate() {
             if skip > 0 {
                 skip -= 1;
                 continue;
             }
+            let unit = self.buf.len();
             // Instructions the program rewrites (smc.rs). The interpreter's exit is appended
             // as is: localize would rewrite its spill to ctx.
             match self.smc_emit(body, k) {
-                super::smc::SiteEmit::None => {}
+                super::smc::SiteEmit::None => self.gen_func_instr(instr, mode),
                 super::smc::SiteEmit::Check(site) => {
                     let what = Self::smc_what(site);
                     // Resume at this instruction (a jump may enter a site in its middle).
                     let exit = format!("{};", self.gap_exit(mode, instr.iced.ip32(), &what));
                     self.gen_smc_check(site, instr.iced.ip32(), &exit, "mem");
+                    self.gen_func_instr(instr, mode);
                 }
                 super::smc::SiteEmit::Full(site, n) => {
                     let what = Self::smc_what(site);
@@ -2147,10 +2176,26 @@ impl<'a> CodeGen<'a> {
                     let mut emit = |cg: &mut Self, i: &Instr| cg.gen_func_instr(i, mode);
                     self.gen_smc_site(site, &body[k..k + n], &mut emit, &exit, "mem");
                     skip = n - 1;
-                    continue;
                 }
             }
-            self.gen_func_instr(instr, mode);
+            if !mode.x87p {
+                continue;
+            }
+            if self.buf[unit..].contains(X87P_REFRESH) {
+                // This unit may change the control word: it ends the segment before it.
+                if let Some(seg) = segment.take() {
+                    self.version_x87_segment(seg);
+                }
+            } else {
+                let ops = self.buf[unit..].matches(X87P_OP).count();
+                if ops > 0 {
+                    let (start, _, n) = segment.unwrap_or((unit, 0, 0));
+                    segment = Some((start, self.buf.len(), n + ops));
+                }
+            }
+        }
+        if let Some(seg) = segment {
+            self.version_x87_segment(seg);
         }
         if !is_terminator {
             let g = self.goto(f, part, mode, next);

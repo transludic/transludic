@@ -11,13 +11,17 @@
 //!   instruction (idiv by zero, which the fallback runs: the region goes on), and a region
 //!   entered again under a changed control word (every exit's continuation, a handler's
 //!   elsewhere included).
+//!
+//! Each runs with one multiply on each side of the change, and with two: a segment of two
+//! x87 ops tests the local once and has a version for each kind of control word (wasm.rs
+//! Fx::block).
 #![cfg(target_arch = "x86_64")]
 
 use iced_x86::code_asm::*;
 use runtime::interp_api::{add_code_range, set_enabled};
 use runtime::{CPU, Cont, ContFn, Context, Flags, Memory};
-use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU16, AtomicUsize};
 
 use crate::tests_exec::{CODE, DATA, DONE, STACK, canon_engine, serial};
 use crate::tests_x87pc::{AOp, hw_arith};
@@ -49,11 +53,38 @@ static BLOCKS: &[(u32, ContFn)] = &[(BSET, bset)];
 
 type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
-/// fld [esi]; fmul [esi + 8]; fstp [esi + `to`].
+/// The multiplies `mul` does, 1 or 2.
+static MULS: AtomicUsize = AtomicUsize::new(1);
+
+/// fld [esi]; fmul [esi + 8] (MULS times); fstp [esi + `to`].
 fn mul(a: &mut CodeAssembler, to: i32) -> Result<(), IcedError> {
     a.fld(qword_ptr(esi))?;
-    a.fmul(qword_ptr(esi + 8))?;
+    for _ in 0..MULS.load(Relaxed) {
+        a.fmul(qword_ptr(esi + 8))?;
+    }
     a.fstp(qword_ptr(esi + to))
+}
+
+/// The host's product of `mul` under `cw`.
+fn product(cw: u16) -> u64 {
+    (0..MULS.load(Relaxed)).fold(X, |p, _| hw_arith(cw, AOp::Mul, p, Y))
+}
+
+/// Each count of multiplies in turn (MULS); with two, the regions compiled meanwhile version
+/// their segments (wasm.rs VERSIONED: at least one each side of the change).
+fn each_muls(mut f: impl FnMut()) {
+    for muls in [1, 2] {
+        MULS.store(muls, Relaxed);
+        let versioned = crate::wasm::VERSIONED.load(Relaxed);
+        f();
+        if muls == 2 {
+            assert!(
+                crate::wasm::VERSIONED.load(Relaxed) >= versioned + 2,
+                "no segment versioned"
+            );
+        }
+    }
+    MULS.store(1, Relaxed);
 }
 
 /// A context with `body` at CODE and `jmp [IAT]` at THUNK.
@@ -125,7 +156,7 @@ fn run(ctx: &mut Context, j: &mut Jit, i: usize, cw: u16, divisor: u32) {
 
 /// The products stored at DATA + 16 and DATA + 32 against the host's under `cw0` and `cw1`.
 fn check(ctx: &Context, what: &str, cw0: u16, cw1: u16, bad: &mut Vec<String>) {
-    let want = (hw_arith(cw0, AOp::Mul, X, Y), hw_arith(cw1, AOp::Mul, X, Y));
+    let want = (product(cw0), product(cw1));
     assert_ne!(want.0, want.1, "{cw0:#06x} and {cw1:#06x} round alike");
     let got = (
         ctx.memory.read::<u64>(DATA + 16),
@@ -144,6 +175,10 @@ fn check(ctx: &Context, what: &str, cw0: u16, cw1: u16, bad: &mut Vec<String>) {
 /// run in one region on each engine from each of CHANGES; the region falls back if `fallback`.
 fn changed_inside(name: &str, body: Body, fallback: bool) {
     let _serial = serial();
+    each_muls(|| changed_inside_once(name, body, fallback));
+}
+
+fn changed_inside_once(name: &str, body: Body, fallback: bool) {
     let mut ctx = setup(body);
     assert_eq!(fallbacks(&ctx, CODE) > 0, fallback, "{name}: fallbacks");
     let mut bad = Vec::new();
@@ -237,6 +272,10 @@ fn a_handler_resume_control_word_change_is_seen_by_the_next_op() {
     let _serial = serial();
     let _reset = NoHandler;
     runtime::set_divide_error_hook(handler);
+    each_muls(resumed);
+}
+
+fn resumed() {
     // idiv ebp by zero, run by the fallback: the handler resumes after it, inside the region.
     let mut ctx = setup(|a| {
         mul(a, 16)?;
@@ -257,7 +296,7 @@ fn a_handler_resume_control_word_change_is_seen_by_the_next_op() {
             // again, under the control word the handler left: the entry's.
             HANDLER_CW.store(0, Relaxed);
             run(&mut ctx, &mut j, regions[0], cw1, 1);
-            let p = hw_arith(cw1, AOp::Mul, X, Y);
+            let p = product(cw1);
             let got = (
                 ctx.memory.read::<u64>(DATA + 16),
                 ctx.memory.read::<u64>(DATA + 32),

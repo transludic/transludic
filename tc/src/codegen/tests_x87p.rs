@@ -4,7 +4,8 @@
 //! have changed the control word, so the next operation sees the change: a callee (fldcw in
 //! _controlfp), a fault handler that rewrites the context and resumes, a flat DOS interrupt
 //! handler served at a loop head, an instruction run on the real CPU state (a DOS extender
-//! call), and the function's own fldcw and fninit.
+//! call), and the function's own fldcw and fninit. A segment of two or more operations with no
+//! such point inside tests it once (func.rs version_x87_segment).
 
 use super::CodeGen;
 use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
@@ -13,6 +14,9 @@ use std::collections::HashMap;
 const DECL: &str = "let mut x87p = x87_cw_plain(ctx.cpu.fpu.control);";
 const REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
 const MUL: &str = "x87_mul_p(x87p, &ctx.cpu.fpu.control, ";
+const SEGMENT: &str = "if x87p {";
+const PLAIN_MUL: &str = "x87_mul_p(true, &ctx.cpu.fpu.control, ";
+const OTHER_MUL: &str = "x87_mul_p(false, &ctx.cpu.fpu.control, ";
 
 /// A 32-bit module (flat DOS if `dos`) whose blocks are `blocks`: (address, code), one block each.
 fn state(dos: bool, blocks: &[(u32, &[u8])]) -> State {
@@ -95,9 +99,9 @@ const RET: [u8; 1] = [0xc3];
 
 #[test]
 fn every_entry_sets_x87p_and_arithmetic_tests_it() {
-    let c = [&FLD1[..], &FMUL, &FMUL, &FSTP, &RET].concat();
+    let c = [&FLD1[..], &FMUL, &FSTP, &RET].concat();
     let text = function_text(&state(false, &[(0x1000, &c)]));
-    assert_eq!(all(&text, MUL).len(), 2, "{text}");
+    assert_eq!(all(&text, MUL).len(), 1, "{text}");
     assert!(!text.contains("x87_mul(ctx.cpu.fpu.control"), "{text}");
     // Each entry into the body (gen_prologue, which resumed return addresses and the structured
     // form's entries also go through) sets it before any block runs.
@@ -109,6 +113,16 @@ fn every_entry_sets_x87p_and_arithmetic_tests_it() {
         "{text}"
     );
     assert!(decls[0] < all(&text, MUL)[0], "{text}");
+    // So does each entry before a segment's one test.
+    let c = [&FLD1[..], &FMUL, &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    let decls = all(&text, DECL);
+    assert_eq!(
+        decls.len(),
+        all(&text, "let mut pc = entry;").len(),
+        "{text}"
+    );
+    assert!(decls[0] < all(&text, SEGMENT)[0], "{text}");
     // A function without x87 arithmetic has none.
     let text = function_text(&state(false, &[(0x1000, &[0x90, 0xc3])]));
     assert!(!text.contains("x87p"), "{text}");
@@ -190,4 +204,76 @@ fn a_dos_extender_call_control_word_change_is_seen_by_the_next_op() {
     let c = [&FLD1[..], &FMUL, &[0xcd, 0x31], &FMUL, &FSTP, &RET].concat();
     let text = function_text(&state(true, &[(0x1000, &c)]));
     refreshed_between(&text, "runtime::dos::int(ctx, ");
+}
+
+/// The segment test at `at` (SEGMENT): its plain version, then the other, each with `n`
+/// multiplies; the text after the segment.
+fn segment(text: &str, at: usize, n: usize) -> &str {
+    let rest = &text[at + SEGMENT.len()..];
+    let split = rest.find("} else {").expect(text);
+    let plain = &rest[..split];
+    assert_eq!(all(plain, PLAIN_MUL).len(), n, "{text}");
+    assert!(!plain.contains(OTHER_MUL) && !plain.contains(MUL), "{text}");
+    // The other version ends at the brace that closes the else.
+    let rest = &rest[split + "} else {".len()..];
+    let mut depth = 1;
+    let end = rest
+        .char_indices()
+        .find(|&(_, c)| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            depth == 0
+        })
+        .map(|(i, _)| i)
+        .expect(text);
+    let other = &rest[..end];
+    assert_eq!(all(other, OTHER_MUL).len(), n, "{text}");
+    assert!(!other.contains(PLAIN_MUL) && !other.contains(MUL), "{text}");
+    &rest[end..]
+}
+
+#[test]
+fn a_segment_of_operations_tests_x87p_once() {
+    // fld1; fmul; fmul; fmul; fstp; ret: one test, then three bare multiplies or three that
+    // test the control word.
+    let c = [&FLD1[..], &FMUL, &FMUL, &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    let tests = all(&text, SEGMENT);
+    assert_eq!(tests.len(), 1, "{text}");
+    assert_eq!(all(&text, MUL).len(), 0, "{text}");
+    segment(&text, tests[0], 3);
+}
+
+#[test]
+fn a_refresh_point_ends_a_segment() {
+    // fld1; fmul; fmul; fldcw [eax]; fmul; fmul; fstp; ret: the fldcw (and its refresh) lies
+    // between two segments, in neither, so the second tests the new control word.
+    let c = [
+        &FLD1[..],
+        &FMUL,
+        &FMUL,
+        &[0xd9, 0x28],
+        &FMUL,
+        &FMUL,
+        &FSTP,
+        &RET,
+    ]
+    .concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    let tests = all(&text, SEGMENT);
+    assert_eq!(tests.len(), 2, "{text}");
+    let after = segment(&text, tests[0], 2);
+    let between = &after[..after.find(SEGMENT).expect(&text)];
+    assert_eq!(
+        all(between, "ctx.cpu.fpu.set_control(cw);").len(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        all(&text, "ctx.cpu.fpu.set_control(cw);").len(),
+        1,
+        "{text}"
+    );
+    let set = between.find("ctx.cpu.fpu.set_control(cw);").unwrap();
+    assert!(between[set..].contains(REFRESH), "{text}");
+    segment(&text, tests[1], 2);
 }
