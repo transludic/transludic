@@ -9,6 +9,7 @@
 
 use std::sync::LazyLock;
 
+mod frameclock;
 pub mod fs;
 #[cfg(not(target_family = "wasm"))]
 pub mod refresh;
@@ -24,13 +25,14 @@ pub use single_thread::SingleThreader;
 
 #[cfg(target_family = "wasm")]
 mod wasm;
+pub use frameclock::frame_busy_ms;
 #[cfg(target_family = "wasm")]
 pub use wasm::*;
 
 static HOST: LazyLock<Host> = LazyLock::new(Host::new);
 
 /// `std::thread::sleep`, counted as time the program waited rather than worked: on the web, the
-/// page's telemetry reports the program's own work per frame (see wasm.rs `frame_busy_ms`).
+/// page's telemetry reports the program's own work per frame (see frameclock.rs `frame_busy_ms`).
 pub fn sleep(duration: std::time::Duration) {
     if vclock::on() {
         return vclock::advance(duration);
@@ -39,7 +41,7 @@ pub fn sleep(duration: std::time::Duration) {
     let start = wasm::now_ms();
     std::thread::sleep(duration);
     #[cfg(target_family = "wasm")]
-    wasm::note_wait(wasm::now_ms() - start);
+    frameclock::note_wait(wasm::now_ms() - start);
 }
 
 /// Blocks so far through `waiting` (on every target; the web also counts their time).
@@ -48,11 +50,10 @@ static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// Run `f`, a block until another thread does something (a condvar wait), counted as time the
 /// program waited rather than worked, as `sleep` is.
 pub fn waiting<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(target_family = "wasm")]
-    let start = wasm::now_ms();
+    // On every target (natively for the tests: issue 2641).
+    let start = frameclock::now_ms();
     let r = f();
-    #[cfg(target_family = "wasm")]
-    wasm::note_wait(wasm::now_ms() - start);
+    frameclock::note_wait(frameclock::now_ms() - start);
     WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     r
 }
@@ -72,7 +73,7 @@ pub fn sleep_or_input(duration: std::time::Duration) {
     {
         let start = wasm::now_ms();
         wasm::wait_input(duration.as_secs_f64() * 1e3);
-        wasm::note_wait(wasm::now_ms() - start);
+        frameclock::note_wait(wasm::now_ms() - start);
     }
     #[cfg(not(target_family = "wasm"))]
     std::thread::sleep(duration);
@@ -205,7 +206,7 @@ pub fn wait_refresh(seen: u32, max: std::time::Duration) {
     {
         let start = wasm::now_ms();
         wasm::wait_refresh(seen, max.as_secs_f64() * 1e3);
-        wasm::note_wait(wasm::now_ms() - start);
+        frameclock::note_wait(wasm::now_ms() - start);
     }
     #[cfg(not(target_family = "wasm"))]
     {

@@ -1130,9 +1130,13 @@ mod plock {
         // wait for the turn): a stall report shows a thread stuck here as such, not as running
         // or blocked. Only once the spins gave up, so the fast path and short waits pay nothing.
         crate::trace::note_state(1);
-        while WORD.swap(2, Ordering::Acquire) != 0 {
-            wait(2);
-        }
+        // Counted as waiting, not as the thread's work (the web's per-frame worker time, host
+        // frameclock.rs; issue 2641). Only past the spins: the fast path pays nothing.
+        host::waiting(|| {
+            while WORD.swap(2, Ordering::Acquire) != 0 {
+                wait(2);
+            }
+        });
         WAITING.fetch_sub(1, Ordering::Relaxed);
         super::thread_waits::done(t0);
         // Running again is noted by gil::acquire, the only caller of lock().
@@ -1353,7 +1357,7 @@ pub fn wait_until<T>(
                     "wait with no other thread and no timeout: waiting forever unless a host thread signals"
                 );
             }
-            // Counted as waiting (the web's frame_busy_ms, host wasm.rs note_wait).
+            // Counted as waiting (the web's frame_busy_ms, host frameclock.rs note_wait).
             host::waiting(|| {
                 let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
                 match cap {
@@ -1377,16 +1381,20 @@ pub fn wait_until<T>(
             pass_turn();
             continue;
         }
+        // Counted as waiting, as the single-thread wait above is (issue 2641); taking the lock
+        // back afterwards counts its own wait (plock::lock_slow).
         blocking(|| {
-            let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
-            match cap {
-                None => drop(
-                    SIGNALED
-                        .wait_while(signals, |s| *s == seen)
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                Some(ms) => drop(timed_wait(signals, seen, ms)),
-            }
+            host::waiting(|| {
+                let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+                match cap {
+                    None => drop(
+                        SIGNALED
+                            .wait_while(signals, |s| *s == seen)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    ),
+                    Some(ms) => drop(timed_wait(signals, seen, ms)),
+                }
+            })
         });
     }
 }
@@ -1765,3 +1773,7 @@ mod gil_plain_locks_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "gil_thread_waits_tests.rs"]
 mod gil_thread_waits_tests;
+
+#[cfg(test)]
+#[path = "gil_waitacct_tests.rs"]
+mod gil_waitacct_tests;
