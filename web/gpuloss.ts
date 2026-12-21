@@ -19,11 +19,11 @@
  * LOSS_WINDOW_MS; WebGPU: the reload falls back to WebGL; a loss with no fallback, such as a WebGL
  * context, keeps recovering in place), or a program that shows it
  * won't Reset: it polled (TestCooperativeLevel, Present) RESET_POLLS times since DEVICE_NOT_RESET
- * and RESET_MS of the page's running time passed (visible, not paused, not frozen: pauseclock.ts
+ * and RESET_MS of the page's running time passed (visible, not paused, not frozen: runningtime.ts
  * RunningTime). A program
  * that makes no d3d9 calls (paused, waiting for focus) is idle, not stuck: it's waited for. */
 
-import { afterRunning, pageEnv, pageRunning, RunningTime, type RunEnv } from "./pauseclock.js";
+import { afterRunning, pageEnv, pageRunning, RunningTime, type RunEnv } from "./runningtime.js";
 
 export const DEVICE_OK = 0;
 export const DEVICE_LOST = 1;
@@ -54,7 +54,7 @@ export class GpuLoss {
   static readonly RESET_MS = 10_000;
   /** ...and the polls (TestCooperativeLevel, Present) it makes meanwhile without one. */
   static readonly RESET_POLLS = 300;
-  /** The page's running time (pauseclock.ts afterRunning) to get a device or the context back. */
+  /** The page's running time (runningtime.ts afterRunning) to get a device or the context back. */
   static readonly RECREATE_MS = 15_000;
   /** More reloads than this within RELOAD_WINDOW_MS: stop, and say so. */
   static readonly MAX_RELOADS = 3;
@@ -326,7 +326,7 @@ export function verifyWebGL(make: () => HTMLCanvasElement = () => document.creat
 }
 
 /** WebGPU: a 4x4 texture cleared by a render pass, copied out and read back within `ms` of the page's
- * running time (pauseclock.ts: not while it is hidden, paused or frozen). A page frozen while it
+ * running time (runningtime.ts: not while it is hidden, paused or frozen). A page frozen while it
  * waits (its browser process suspended, a blocked main thread) gets the read-back when it wakes, and
  * the read-back decides (deusex-web issue 2619: a wall-clock 5 s ran out across a 357 s freeze, and
  * the session ran on WebGL). `env`: the page's clock and timers (tests: their own). */
@@ -372,7 +372,7 @@ export function setGpuTelemetry(sample: (s: { kind: string; [k: string]: unknown
 }
 
 /** How long a lost WebGL context may take to come back (webglcontextrestored) before the page
- * reloads, in the page's running time (pauseclock.ts): Chrome restores one in about a second after
+ * reloads, in the page's running time (runningtime.ts): Chrome restores one in about a second after
  * its GPU process restarts, and never while it blocks 3D for the site. */
 export const RESTORE_MS = 10_000;
 

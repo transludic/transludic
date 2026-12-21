@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 
 globalThis.location = { search: "", href: "http://x/" };
 const dir = mkdtempSync(join(tmpdir(), "presentloss-test-"));
-for (const name of ["present", "gpuloss", "pauseclock"]) { // pauseclock: gpuloss.ts imports it
+for (const name of ["present", "gpuloss", "runningtime"]) { // runningtime: gpuloss.ts imports it
   const { code } = await transformWithOxc(readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8"), `${name}.ts`, { lang: "ts" });
   writeFileSync(join(dir, `${name}.js`), code);
 }

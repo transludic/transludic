@@ -139,8 +139,8 @@ const { code } = await transformWithOxc(src, "webgpu.ts", { lang: "ts" });
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 // (and its gpuloss.ts import: settle, for the device's promises)
 writeFileSync(join(dir, "gpuloss.js"), (await transformWithOxc(readFileSync(new URL("./gpuloss.ts", import.meta.url), "utf8"), "gpuloss.ts", { lang: "ts" })).code);
-// (and gpuloss.ts's own pauseclock.ts import)
-writeFileSync(join(dir, "pauseclock.js"), (await transformWithOxc(readFileSync(new URL("./pauseclock.ts", import.meta.url), "utf8"), "pauseclock.ts", { lang: "ts" })).code);
+// (and gpuloss.ts's own runningtime.ts import)
+writeFileSync(join(dir, "runningtime.js"), (await transformWithOxc(readFileSync(new URL("./runningtime.ts", import.meta.url), "utf8"), "runningtime.ts", { lang: "ts" })).code);
 writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./screen.js"'));
 const { WebGPUPlayer, MAGIC, requestGpu } = await import(join(dir, "webgpu.mjs"));
 

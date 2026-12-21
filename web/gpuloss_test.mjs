@@ -18,7 +18,7 @@ const ts = async (name, fix = (c) => c) => {
   writeFileSync(join(dir, `${name}.js`), fix(code));
 };
 await ts("gpuloss");
-await ts("pauseclock"); // gpuloss.ts: the page's running time (RunningTime, afterRunning)
+await ts("runningtime"); // gpuloss.ts: the page's running time (RunningTime, afterRunning)
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
@@ -95,7 +95,7 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e.reloaded, [], "hidden time doesn't count");
   e.setRunning(true);
   // A freeze: the clock jumps a minute between two checks (timers don't catch up: one fires);
-  // at most STEP_MS of it counts (pauseclock.ts RunningTime).
+  // at most STEP_MS of it counts (runningtime.ts RunningTime).
   e.t += 60_000;
   for (const tm of e.timers.values()) tm.due = e.t;
   await e.advance(100);
@@ -468,70 +468,17 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.equal(webgl.made, GpuLoss.MAX_LOSSES + 1, "each WebGL context loss recovers in place");
 }
 
-// 9. The page's running time (pauseclock.ts; deusex-web issue 2619): a wait that decides for good
-// counts only the time the page ran, so a page frozen (its browser process suspended) or hidden while
-// it waits doesn't use it up, and the answer it gets when it wakes decides.
-const { RunningTime, afterRunning, pageRunning, STEP_MS } = await import(join(dir, "pauseclock.js"));
+// 9. The page's running time (runningtime.ts, its own test runningtime_test.mjs; deusex-web issue
+// 2619): a wait that decides for good counts only the time the page ran, so a page frozen (its
+// browser process suspended) or hidden while it waits doesn't use it up, and the answer it gets when
+// it wakes decides.
+const { STEP_MS } = await import(join(dir, "runningtime.js"));
 // The page frozen for `ms`: its clock jumps, and each due timer fires once when it wakes (a browser
 // doesn't catch up an interval's missed ticks).
 const freezeFor = (e, ms) => {
   e.t += ms;
   for (const tm of e.timers.values()) tm.due = Math.max(tm.due, e.t);
 };
-{
-  // RunningTime: the page's running time counts, a hidden page's doesn't, a jump counts one step.
-  const e = env(), r = new RunningTime(e);
-  e.t = 200;
-  assert.equal(r.check(), 200);
-  e.t = 300_000;
-  assert.equal(r.check(), 200 + STEP_MS, "a jump counts at most STEP_MS");
-  e.setRunning(false);
-  e.t = 300_100;
-  assert.equal(r.check(), 450, "hidden or paused time doesn't count");
-  e.setRunning(true);
-  e.t = 300_150;
-  assert.equal(r.check(), 500, "counted from the last check, not from when the page was hidden");
-  e.t = 300_100;
-  assert.equal(r.check(), 500, "a clock read that goes back counts nothing");
-}
-{
-  // afterRunning: done after `ms` of running time; its check stops then, or when cancelled.
-  const e = env();
-  let fired = false;
-  afterRunning(e, 1000).done.then(() => (fired = true));
-  await e.advance(750);
-  assert.equal(fired, false);
-  await e.advance(250);
-  assert.equal(fired, true, "after 1000 ms of running time");
-  assert.equal(e.timers.size, 0, "its check stops");
-  const e2 = env();
-  let fired2 = false;
-  const w2 = afterRunning(e2, 1000);
-  w2.done.then(() => (fired2 = true));
-  w2.cancel();
-  assert.equal(e2.timers.size, 0);
-  await e2.advance(5000);
-  assert.equal(fired2, false, "cancelled");
-}
-{
-  // pageRunning: visible, and the program not paused (lifecycle.ts pauseState).
-  const saved = { document: globalThis.document, pauseState: globalThis.pauseState };
-  try {
-    delete globalThis.document;
-    delete globalThis.pauseState;
-    assert.equal(pageRunning(), true, "no document (a worker, node): runs");
-    globalThis.document = { visibilityState: "hidden" };
-    assert.equal(pageRunning(), false, "hidden");
-    globalThis.document = { visibilityState: "visible" };
-    assert.equal(pageRunning(), true);
-    globalThis.pauseState = () => ({ paused: true });
-    assert.equal(pageRunning(), false, "the program paused (the menu, a harness)");
-    globalThis.pauseState = () => ({ paused: false });
-    assert.equal(pageRunning(), true);
-  } finally {
-    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
-  }
-}
 {
   // verifyWebGpu: the read-back within 5000 ms of the page's running time.
   const OK = [51, 102, 153, 255];
@@ -573,16 +520,17 @@ const freezeFor = (e, ms) => {
     assert.equal(c.verdict.ok, true, c.verdict.why);
   }
   {
-    // Hidden from the start: no time counts until the page shows; then 5000 ms of it, and no more.
+    // Hidden from the start: no time counts until the page shows; then 5000 ms of it, and no more
+    // (the step across the show counts nothing: runningtime.ts counts a step run at both checks).
     const e = env({ running: false }), c = check(e);
     await e.advance(60_000);
     assert.equal(c.verdict, undefined, "hidden time doesn't count");
     e.setRunning(true);
-    await e.advance(4750);
-    assert.equal(c.verdict, undefined);
-    await e.advance(250);
+    await e.advance(5000);
+    assert.equal(c.verdict, undefined, "4750 ms counted: the step across the show isn't");
+    await e.advance(STEP_MS);
     assert.equal(c.verdict?.ok, false, "no read-back in 5000 ms of running time");
-    assert.match(c.verdict.why, /no read-back in 5000 ms of the page's running time \(65000 ms in all\)/);
+    assert.match(c.verdict.why, /no read-back in 5000 ms of the page's running time \(65250 ms in all\)/);
     assert.equal(e.timers.size, 0);
   }
 }
@@ -614,6 +562,8 @@ const freezeFor = (e, ms) => {
   assert.deepEqual(e2.reloaded, [], "hidden time isn't the recreate's");
   e2.setRunning(true);
   await e2.advance(GpuLoss.RECREATE_MS);
+  assert.deepEqual(e2.reloaded, [], "the step across the show isn't running time (runningtime.ts)");
+  await e2.advance(STEP_MS);
   await done2;
   assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
 }
