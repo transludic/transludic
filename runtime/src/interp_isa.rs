@@ -46,20 +46,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// A guest fence's host ordering, passed through to the host fence and, under cfg(test), noted
-/// in HOST_FENCES while a test asks (issue 2646). The ordering noted is the one the fence gets,
-/// as it is the fence's own argument. What a recorder can't see, and only tests_mfence's
-/// release litmus checks (issue 2669), is whether a fence then runs with it: a deleted fence
-/// call, a compiler-only fence, or this helper noting SeqCst but returning a weaker ordering.
+/// A guest fence's host fence, noted under cfg(test) in HOST_FENCES while a test asks
+/// (issues 2646, 2675) with the ordering it runs with. Noting and fencing in one place means a
+/// fence the arm drops or weakens is never noted. What a recorder still can't see, and only
+/// tests_mfence's release litmus checks, is this function noting a fence it doesn't then run
+/// with that ordering: a deleted fence call, a compiler-only fence, a weaker ordering, or a
+/// delay in place of the fence (compiler fence plus PAUSE), which the litmus catches in most
+/// runs but not all (1 of 5 passed in review a9476ff3: the delay lets the store drain).
 #[inline(always)]
-fn host_fence_order(order: std::sync::atomic::Ordering) -> std::sync::atomic::Ordering {
+fn host_fence(order: std::sync::atomic::Ordering) {
     #[cfg(test)]
     HOST_FENCES.with(|f| {
         if let Some(noted) = f.borrow_mut().as_mut() {
             noted.push(order);
         }
     });
-    order
+    std::sync::atomic::fence(order);
 }
 
 /// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
@@ -1427,7 +1429,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
         // runs between them.
         Mfence if crate::interrupt::atomic_locked() => {
-            std::sync::atomic::fence(host_fence_order(std::sync::atomic::Ordering::SeqCst))
+            host_fence(std::sync::atomic::Ordering::SeqCst)
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
