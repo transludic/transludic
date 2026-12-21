@@ -215,7 +215,9 @@ fn disassemble_self_referential_ctab() {
             assert!(text(&b).contains("struct"));
             let what = "constant table header over";
             let before = faked_hits(what);
-            let start = std::time::Instant::now();
+            // CPU time, not wall time: the declarations would be work on this thread, and a
+            // loaded machine stretches the wall clock alone (issue 2569).
+            let cpu = crate::test_util::thread_cpu_time();
             // Four members: 4^9 declarations (finite, but megabytes of text): over budget.
             assert_eq!(
                 disasm(c, &self_referential_ctab(4), 0, 0).0,
@@ -227,7 +229,8 @@ fn disassemble_self_referential_ctab() {
                 D3DXERR_INVALIDDATA
             );
             assert!(faked_hits(what) > before);
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            let cpu = crate::test_util::thread_cpu_time() - cpu;
+            assert!(cpu < std::time::Duration::from_secs(10), "{cpu:?} CPU");
         },
     );
 }
@@ -274,11 +277,16 @@ fn disassemble_nul_free_ctab_names() {
             let what = "constant table header over";
             let before = faked_hits(what);
             let rss = peak_rss_kb();
-            let start = std::time::Instant::now();
+            // CPU time, not wall time: collecting the names would be work on this thread, and
+            // a loaded machine stretches the wall clock alone (issue 2569).
+            let cpu = crate::test_util::thread_cpu_time();
             assert_eq!(disasm(c, &shader, 0, 0).0, D3DXERR_INVALIDDATA);
-            let took = start.elapsed();
+            let took = crate::test_util::thread_cpu_time() - cpu;
             assert!(faked_hits(what) > before, "over-budget names are faked!");
-            assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "took {took:?} CPU"
+            );
             if let (Some(a), Some(b)) = (rss, peak_rss_kb()) {
                 assert!(
                     b.saturating_sub(a) < 64 * 1024,
