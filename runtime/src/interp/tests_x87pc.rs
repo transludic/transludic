@@ -69,24 +69,50 @@ fn interp(op: &str, cw: u16, a: u64, b: u64) -> u64 {
     }
 }
 
-/// The helpers tc Rust mode emits for the same instruction, None where it emits none.
-fn helpers(op: &str, cw: u16, a: u64, b: u64) -> Option<u64> {
+/// The helpers tc Rust mode emits for the same instruction, None where it emits none. `form`:
+/// 0 the block-mode helper (x87_mul(cw, ..)); 1 the function-mode one with the function's `x87p`
+/// as tc sets it (x87_mul_p(x87_cw_plain(cw), &cw, ..)); 2 the function-mode one with a stale
+/// false `x87p` (the control word was plain when last checked and may not be now).
+fn helpers(op: &str, form: u8, cw: u16, a: u64, b: u64) -> Option<u64> {
     let (x, y) = (f64::from_bits(a), f64::from_bits(b));
     let y32 = f32::from_bits(b as u32) as f64;
+    match form {
+        1 => return helpers_p(op, crate::x87_cw_plain(cw), cw, x, y, y32),
+        2 => return helpers_p(op, false, cw, x, y, y32),
+        _ => {}
+    }
     Some(
         match op {
-            "fadd" => crate::x87_add(cw, x, y),
-            "fsub" => crate::x87_sub(cw, x, y),
+            "fadd" | "fadd_m64" => crate::x87_add(cw, x, y),
+            "fsub" | "fsub_m64" => crate::x87_sub(cw, x, y),
             "fsubr" => crate::x87_sub(cw, y, x),
             "fmul" => crate::x87_mul(cw, x, y),
             "fdiv" => crate::x87_div(cw, x, y),
             "fdivr" => crate::x87_div(cw, y, x),
             "fsqrt" => crate::x87_sqrt(cw, x),
-            "fadd_m64" => crate::x87_add(cw, x, y),
-            "fsub_m64" => crate::x87_sub(cw, x, y),
             "fmul_m32" => crate::x87_mul(cw, x, y32),
             "fdivr_m32" => crate::x87_div(cw, y32, x),
             "fst_m32" => return Some(crate::x87_to_f32(cw, x).to_bits() as u64),
+            _ => return None,
+        }
+        .to_bits(),
+    )
+}
+
+/// helpers' forms 1 and 2: the function-mode helpers given `p`, the function's x87p.
+fn helpers_p(op: &str, p: bool, cw: u16, x: f64, y: f64, y32: f64) -> Option<u64> {
+    Some(
+        match op {
+            "fadd" | "fadd_m64" => crate::x87_add_p(p, &cw, x, y),
+            "fsub" | "fsub_m64" => crate::x87_sub_p(p, &cw, x, y),
+            "fsubr" => crate::x87_sub_p(p, &cw, y, x),
+            "fmul" => crate::x87_mul_p(p, &cw, x, y),
+            "fdiv" => crate::x87_div_p(p, &cw, x, y),
+            "fdivr" => crate::x87_div_p(p, &cw, y, x),
+            "fsqrt" => crate::x87_sqrt_p(p, &cw, x),
+            "fmul_m32" => crate::x87_mul_p(p, &cw, x, y32),
+            "fdivr_m32" => crate::x87_div_p(p, &cw, y32, x),
+            "fst_m32" => return Some(crate::x87_to_f32_p(p, &cw, x).to_bits() as u64),
             _ => return None,
         }
         .to_bits(),
@@ -103,12 +129,14 @@ fn x87_precision_and_rounding_control_match_the_hardware() {
                 "interp {op} cw={cw:#05x} {a:016x} {b:016x}: {got:016x} want {want:016x}"
             ));
         }
-        if let Some(got) = helpers(op, cw, a, b)
-            && got != want
-        {
-            bad.push(format!(
-                "tc {op} cw={cw:#05x} {a:016x} {b:016x}: {got:016x} want {want:016x}"
-            ));
+        for form in 0..3 {
+            if let Some(got) = helpers(op, form, cw, a, b)
+                && got != want
+            {
+                bad.push(format!(
+                    "tc form {form} {op} cw={cw:#05x} {a:016x} {b:016x}: {got:016x} want {want:016x}"
+                ));
+            }
         }
     }
     assert!(

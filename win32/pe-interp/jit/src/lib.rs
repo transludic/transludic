@@ -61,6 +61,8 @@ mod tests_x87;
 mod tests_x87nan;
 #[cfg(test)]
 mod tests_x87pc;
+#[cfg(test)]
+mod tests_x87p;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;

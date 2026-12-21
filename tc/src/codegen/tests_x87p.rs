@@ -1,0 +1,193 @@
+//! Function mode's x87 arithmetic tests the function's `x87p` (func.rs X87P_REFRESH; runtime
+//! fpu_pc.rs x87_add_p; deusex-web issue 2620) instead of reloading the control word after every
+//! store. `x87p` is set at every entry into the function body and again after anything that may
+//! have changed the control word, so the next operation sees the change: a callee (fldcw in
+//! _controlfp), a fault handler that rewrites the context and resumes, a flat DOS interrupt
+//! handler served at a loop head, an instruction run on the real CPU state (a DOS extender
+//! call), and the function's own fldcw and fninit.
+
+use super::CodeGen;
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
+use std::collections::HashMap;
+
+const DECL: &str = "let mut x87p = x87_cw_plain(ctx.cpu.fpu.control);";
+const REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
+const MUL: &str = "x87_mul_p(x87p, &ctx.cpu.fpu.control, ";
+
+/// A 32-bit module (flat DOS if `dos`) whose blocks are `blocks`: (address, code), one block each.
+fn state(dos: bool, blocks: &[(u32, &[u8])]) -> State {
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            flat_dos: dos,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for &(addr, code) in blocks {
+        let instrs: Vec<Instr> =
+            iced_x86::Decoder::with_ip(32, code, addr as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: crate::IP::Flat(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        state.blocks.insert(
+            addr,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+    }
+    state
+}
+
+/// The function-mode text of the function at 0x1000.
+fn function_text(state: &State) -> String {
+    function_text_regs(state, false)
+}
+
+/// function_text, keeping the registers in locals (regmask) if `regs`, as the translation
+/// does by default (mod.rs reg_writes).
+fn function_text_regs(state: &State, regs: bool) -> String {
+    let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+    let mut cg = CodeGen::new(state, false, true, false);
+    if regs {
+        cg.reg_writes = super::regmask::writes(&part, &state.blocks);
+    }
+    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
+    cg.buf.clone()
+}
+
+/// Where `what` occurs in `text`, in order.
+fn all(text: &str, what: &str) -> Vec<usize> {
+    text.match_indices(what).map(|(at, _)| at).collect()
+}
+
+/// `text` has two multiplies with `event` between them, and a refresh (not the declaration)
+/// after `event` and before the second.
+fn refreshed_between(text: &str, event: &str) {
+    let muls = all(text, MUL);
+    assert_eq!(muls.len(), 2, "{text}");
+    let at = text
+        .find(event)
+        .unwrap_or_else(|| panic!("{event:?} not in:\n{text}"));
+    assert!(
+        muls[0] < at && at < muls[1],
+        "{event:?} not between the multiplies:\n{text}"
+    );
+    assert!(
+        all(text, REFRESH)
+            .iter()
+            .any(|&r| at < r && r < muls[1] && !text[..r].ends_with("let mut ")),
+        "no x87p refresh after {event:?} before the next multiply:\n{text}"
+    );
+}
+
+const FLD1: [u8; 2] = [0xd9, 0xe8];
+const FMUL: [u8; 2] = [0xd8, 0xc8]; // fmul st(0), st(0)
+const FSTP: [u8; 2] = [0xdd, 0xd8]; // fstp st(0)
+const RET: [u8; 1] = [0xc3];
+
+#[test]
+fn every_entry_sets_x87p_and_arithmetic_tests_it() {
+    let c = [&FLD1[..], &FMUL, &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    assert_eq!(all(&text, MUL).len(), 2, "{text}");
+    assert!(!text.contains("x87_mul(ctx.cpu.fpu.control"), "{text}");
+    // Each entry into the body (gen_prologue, which resumed return addresses and the structured
+    // form's entries also go through) sets it before any block runs.
+    let decls = all(&text, DECL);
+    assert!(!decls.is_empty(), "{text}");
+    assert_eq!(
+        decls.len(),
+        all(&text, "let mut pc = entry;").len(),
+        "{text}"
+    );
+    assert!(decls[0] < all(&text, MUL)[0], "{text}");
+    // A function without x87 arithmetic has none.
+    let text = function_text(&state(false, &[(0x1000, &[0x90, 0xc3])]));
+    assert!(!text.contains("x87p"), "{text}");
+}
+
+#[test]
+fn a_callee_control_word_change_is_seen_by_the_next_op() {
+    // fld1; fmul; call 0x1100; fmul; fstp; ret (the callee: ret).
+    let call: [u8; 5] = [0xe8, 0xf7, 0x00, 0x00, 0x00]; // 0x1004 + 5 + 0xf7 = 0x1100
+    let c = [&FLD1[..], &FMUL, &call].concat();
+    let after = [&FMUL[..], &FSTP, &RET].concat();
+    let s = state(false, &[(0x1000, &c), (0x1009, &after), (0x1100, &RET)]);
+    // Registers kept in ctx (reload) and in locals (reload_after's partial reload).
+    refreshed_between(&function_text(&s), "let ret = ");
+    let text = function_text_regs(&s, true);
+    assert!(text.contains("regs.reload_m::<"), "{text}");
+    refreshed_between(&text, "let ret = ");
+}
+
+#[test]
+fn a_handler_resume_control_word_change_is_seen_by_the_next_op() {
+    // fld1; fmul; idiv ebp (a divide error the handler may resume after, having changed the
+    // context's control word); fmul; fstp; ret.
+    let c = [&FLD1[..], &FMUL, &[0xf7, 0xfd], &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(true, &[(0x1000, &c)]));
+    let resume = text.find("Some(to) if to == 0x1006 =>").expect(&text);
+    let brk = resume + text[resume..].find("break 'de").expect(&text);
+    assert!(
+        text[resume..brk].contains(REFRESH),
+        "the resume arm doesn't refresh x87p:\n{text}"
+    );
+    refreshed_between(&text, "Some(to) if to == 0x1006 =>");
+}
+
+#[test]
+fn fldcw_and_fninit_are_seen_by_the_next_op() {
+    // fld1; fmul; fldcw [eax]; fmul; fstp; ret.
+    let c = [&FLD1[..], &FMUL, &[0xd9, 0x28], &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    refreshed_between(&text, "ctx.cpu.fpu.set_control(cw);");
+    // fld1; fmul; fstp; fninit; fld1; fmul; fstp; ret.
+    let c = [
+        &FLD1[..],
+        &FMUL,
+        &FSTP,
+        &[0xdb, 0xe3],
+        &FLD1,
+        &FMUL,
+        &FSTP,
+        &RET,
+    ]
+    .concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    refreshed_between(&text, "ctx.cpu.fpu.set_control(0x037f);");
+}
+
+#[test]
+fn a_dos_interrupt_control_word_change_is_seen_by_the_next_op() {
+    // A flat DOS loop (fld1; fmul; fstp; dec ecx; jnz back; then fld1; fmul; fstp; ret): its
+    // head serves interrupts, whose handlers may change the control word.
+    let body = [&FLD1[..], &FMUL, &FSTP, &[0x49, 0x75, 0xf7]].concat();
+    let tail = [&FLD1[..], &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(true, &[(0x1000, &body), (0x1009, &tail)]));
+    let serve = text
+        .find("runtime::interrupt::serve(ctx);")
+        .unwrap_or_else(|| panic!("no interrupt serve:\n{text}"));
+    let end = serve + text[serve..].find('}').unwrap();
+    assert!(
+        text[serve..end].contains(REFRESH),
+        "the interrupt serve doesn't refresh x87p:\n{text}"
+    );
+    assert!(all(&text, MUL).iter().any(|&m| m > end), "{text}");
+}
+
+#[test]
+fn a_dos_extender_call_control_word_change_is_seen_by_the_next_op() {
+    // fld1; fmul; int 0x31 (into the DOS extender, run on the real CPU state: localize's sync,
+    // which may run the program's own handlers); fmul; fstp; ret.
+    let c = [&FLD1[..], &FMUL, &[0xcd, 0x31], &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(true, &[(0x1000, &c)]));
+    refreshed_between(&text, "runtime::dos::int(ctx, ");
+}

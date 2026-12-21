@@ -144,7 +144,7 @@ fn fst_m32_rounds_by_rc() {
 
 /// fld m64 [a]; `op` m64 [b] (or fsqrt); fstp m64: the ops the arithmetic test runs.
 #[derive(Clone, Copy, Debug)]
-enum AOp {
+pub(crate) enum AOp {
     Add,
     Sub,
     SubR,
@@ -156,7 +156,7 @@ enum AOp {
 
 /// `op` on the host's x87 under control word `cw`: fld qword [a]; op qword [b]; fstp qword.
 #[cfg(target_arch = "x86_64")]
-fn hw_arith(cw: u16, op: AOp, a: u64, b: u64) -> u64 {
+pub(crate) fn hw_arith(cw: u16, op: AOp, a: u64, b: u64) -> u64 {
     use std::arch::asm;
     let (x, y, mut d, mut old) = (a, b, 0u64, 0u16);
     let (p, q, r, c, o): (*const u64, *const u64, *mut u64, *const u16, *mut u16) =

@@ -97,6 +97,10 @@ struct Fx<'a> {
     /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`), one f64
     /// (`t + 3`) and two i64 (`t + 4`, `t + 5`).
     t: u32,
+    /// The i32 local that holds whether the control word isn't plain (`set_np`), when the region
+    /// has x87 arithmetic (X87::Arith, fsqrt): x87_pc tests it instead of loading S_FCW at
+    /// each op (deusex-web issue 2620).
+    np: Option<u32>,
 }
 
 // Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the host's x87
@@ -181,15 +185,13 @@ impl Fx<'_> {
     /// nearest) is replaced by the host's ("env" "x87": runtime x87_add .. x87_sqrt, as the
     /// interpreter's) of `op` on the i64 locals `a` and `b`. Off the common path; a NaN result
     /// is fixed to x86's bits after this, as on the fast path.
+    /// The test is `np`'s, set at the region's entry and after each op that may change the
+    /// control word (`set_np`).
     fn x87_pc(&mut self, op: i32, a: u32, b: u32, r: u32) {
-        self.i(I::LocalGet(0));
-        self.i(I::I32Load(ma(S_FCW as u64, 2)));
-        self.i(I::I32Const(0xf00));
-        self.i(I::I32And);
-        self.i(I::I32Const(0x100));
-        self.i(I::I32Sub);
-        self.i(I::I32Const(0x300));
-        self.i(I::I32GeU);
+        match self.np {
+            Some(np) => self.i(I::LocalGet(np)),
+            None => self.not_plain(),
+        }
         self.i(I::If(wasm_encoder::BlockType::Empty));
         self.i(I::I32Const(op));
         self.i(I::LocalGet(0));
@@ -201,6 +203,30 @@ impl Fx<'_> {
         self.i(I::Call(F_X87));
         self.i(I::LocalSet(r));
         self.i(I::End);
+    }
+
+    /// Whether the control word in the state struct isn't plain, on the stack (x87_pc).
+    fn not_plain(&mut self) {
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.i(I::I32Const(0xf00));
+        self.i(I::I32And);
+        self.i(I::I32Const(0x100));
+        self.i(I::I32Sub);
+        self.i(I::I32Const(0x300));
+        self.i(I::I32GeU);
+    }
+
+    /// `np` from the control word in the state struct: at the region's entry (a fault handler
+    /// that changed the context's control word resumes in a new entry, as every exit's
+    /// continuation does), after fldcw's store to S_FCW, and after the host's runs inside the
+    /// region (a fallback's instruction, `Op::Ext`'s builtin: the callee), which write the state
+    /// back. A stale "plain" would round as nearest/53 bits under another control word.
+    fn set_np(&mut self) {
+        if let Some(np) = self.np {
+            self.not_plain();
+            self.i(I::LocalSet(np));
+        }
     }
 
     /// fst m32's single (st(0)'s bits in i64 local `w`) rounded by the control word's RC (runtime
@@ -987,6 +1013,9 @@ impl Fx<'_> {
                 Op::StoreState(off, x) => {
                     let lx = self.l(*x);
                     self.store_state(*off, |s| s.i(I::LocalGet(lx)));
+                    if *off == S_FCW {
+                        self.set_np();
+                    }
                 }
                 Op::Bin(Bin::MulHS, x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
@@ -1175,6 +1204,7 @@ impl Fx<'_> {
                     self.i(I::I32Const(0));
                     self.i(I::Return);
                     self.i(I::End);
+                    self.set_np();
                 }
                 Op::Ext { target, state } => {
                     for (j, &x) in state.iter().enumerate() {
@@ -1185,6 +1215,7 @@ impl Fx<'_> {
                     self.i(I::LocalGet(lt));
                     self.i(I::Call(F_EXT));
                     self.i(I::LocalSet(lv));
+                    self.set_np();
                 }
                 Op::BrIf(c, t) => {
                     let lc = self.l(*c);
@@ -1207,12 +1238,21 @@ impl Fx<'_> {
 fn function(r: &Region, o: &Options) -> Function {
     let nvals = r.blocks.iter().map(|b| b.ops.len()).max().unwrap_or(0) as u32;
     let vb = L_SLOTS + r.slots;
-    let f = Function::new([
+    let x87 = r
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::X87(X87::Arith(..) | X87::Un(FUn::Sqrt))));
+    let mut locals = vec![
         (vb - 1 + nvals + 2, ValType::I32),
         (1, ValType::I64),
         (1, ValType::F64),
         (2, ValType::I64),
-    ]);
+    ];
+    if x87 {
+        locals.push((1, ValType::I32));
+    }
+    let f = Function::new(locals);
     let mut fx = Fx {
         f,
         o,
@@ -1220,6 +1260,7 @@ fn function(r: &Region, o: &Options) -> Function {
         slots: r.slots,
         nblocks: r.blocks.len() as u32,
         t: vb + nvals,
+        np: x87.then_some(vb + nvals + 6),
     };
     // Entry: the parameters from the state struct.
     for k in 0..NP as u32 {
@@ -1233,6 +1274,7 @@ fn function(r: &Region, o: &Options) -> Function {
     fx.i(I::LocalGet(0));
     fx.i(I::I32Load(ma(S_POLL as u64, 2)));
     fx.i(I::LocalSet(L_POLL));
+    fx.set_np();
     let _ = fx.slots;
     // loop { block_{n-1} { ... block_0 { br_table } code_0 } ... code_{n-1} }
     let n = fx.nblocks;

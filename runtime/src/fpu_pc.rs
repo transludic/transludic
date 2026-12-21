@@ -100,6 +100,47 @@ pub fn x87_to_f32(cw: u16, v: f64) -> f32 {
     }
 }
 
+/// tc's function-mode forms of the six operations above (codegen func.rs localize; deusex-web
+/// issue 2620): `plain` is the function's `x87_cw_plain(control)` as of the last point where the
+/// control word could have changed (the function's entry, each call's return, fldcw and the other
+/// control-word loads, a resumed fault), so that a loop of x87 arithmetic tests one register
+/// instead of reloading the control word after every store. `plain` is never true while `*cw`
+/// isn't plain; a stale false only costs the full check against `*cw`, read on that path alone.
+#[inline(always)]
+pub fn x87_add_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
+    if plain { a + b } else { x87_add(*cw, a, b) }
+}
+
+/// [`x87_sub`] given `plain` (see [`x87_add_p`]).
+#[inline(always)]
+pub fn x87_sub_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
+    if plain { a - b } else { x87_sub(*cw, a, b) }
+}
+
+/// [`x87_mul`] given `plain` (see [`x87_add_p`]).
+#[inline(always)]
+pub fn x87_mul_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
+    if plain { a * b } else { x87_mul(*cw, a, b) }
+}
+
+/// [`x87_div`] given `plain` (see [`x87_add_p`]).
+#[inline(always)]
+pub fn x87_div_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
+    if plain { a / b } else { x87_div(*cw, a, b) }
+}
+
+/// [`x87_sqrt`] given `plain` (see [`x87_add_p`]).
+#[inline(always)]
+pub fn x87_sqrt_p(plain: bool, cw: &u16, a: f64) -> f64 {
+    if plain { a.sqrt() } else { x87_sqrt(*cw, a) }
+}
+
+/// [`x87_to_f32`] given `plain` (see [`x87_add_p`]): a plain control word rounds to nearest.
+#[inline(always)]
+pub fn x87_to_f32_p(plain: bool, cw: &u16, v: f64) -> f32 {
+    if plain { v as f32 } else { x87_to_f32(*cw, v) }
+}
+
 #[cold]
 #[inline(never)]
 pub fn add_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {

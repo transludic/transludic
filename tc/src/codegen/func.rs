@@ -482,13 +482,22 @@ fn needs_sync(text: &str) -> bool {
 }
 
 /// Rewrite block-mode instruction text to operate on the function's local registers/flags
-/// (and MMX registers, when the function keeps them in locals).
-pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
+/// (and MMX registers, when the function keeps them in locals; x87 arithmetic tests the
+/// function's `x87p` when `x87p`, see X87P_REFRESH).
+pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> String {
     let mut text = if mmx {
         text.replace("ctx.cpu.mmx", "mmx")
     } else {
         text.to_string()
     };
+    if x87p {
+        for op in ["add", "sub", "mul", "div", "sqrt", "to_f32"] {
+            text = text.replace(
+                &format!("x87_{op}(ctx.cpu.fpu.control, "),
+                &format!("x87_{op}_p(x87p, &ctx.cpu.fpu.control, "),
+            );
+        }
+    }
     if static_fpu {
         // The last compare result lives in a local too (fcom -> fnstsw -> sahf -> jcc).
         text = text
@@ -533,8 +542,10 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
         } else {
             ("", "cpu")
         };
+        // A Context method may run other code (a flat DOS program's interrupt handler).
+        let x87p = if x87p { X87P_REFRESH } else { "" };
         return format!(
-            "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
+            "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
         );
     }
     out.replace("ctx.memory.", "mem.")
@@ -1477,6 +1488,39 @@ struct FnMode {
     regs: Option<(u8, HashMap<u32, u8>)>,
     /// Generating block code for structure.rs: jumps within the function are placeholders.
     structured: bool,
+    /// The function has x87 arithmetic, which tests the local `x87p` (X87P_REFRESH) rather than
+    /// the control word in ctx (runtime fpu_pc.rs x87_add_p; deusex-web issue 2620).
+    x87p: bool,
+}
+
+/// `x87p`, the function's copy of whether the control word is plain (runtime x87_cw_plain: RC
+/// nearest, PC 53 or 64 bits): set at every entry into the function body (gen_prologue, which
+/// also covers resumed return addresses and the structured form's entries) and again wherever
+/// other code may have changed the control word since: after each call (reload, reload_after),
+/// each instruction that loads the control word (writes_fpu_control), each Context method
+/// (localize), a divide-error handler's resume (func_divide_error) and a flat DOS interrupt
+/// (gen_func_block_code). Paths that leave the function (translation gaps, unwinding) need none.
+const X87P_REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
+
+/// The x87 instructions that set the control word: fldcw, and the state loads and resets.
+fn writes_fpu_control(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Fldcw
+            | Fldenv
+            | Frstor
+            | Fxrstor
+            | Fxrstor64
+            | Xrstor
+            | Xrstor64
+            | Xrstors
+            | Xrstors64
+            | Fninit
+            | Finit
+            | Fnsave
+            | Fsave
+    )
 }
 
 impl<'a> CodeGen<'a> {
@@ -1522,6 +1566,10 @@ impl<'a> CodeGen<'a> {
         let mut s = format!("regs.reload_m::<{:#x}>(&ctx.cpu.regs);", changes & local);
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
+        }
+        if mode.x87p {
+            s.push(' ');
+            s.push_str(X87P_REFRESH);
         }
         s
     }
@@ -1572,6 +1620,10 @@ impl<'a> CodeGen<'a> {
         }
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
+        }
+        if mode.x87p {
+            s.push(' ');
+            s.push_str(X87P_REFRESH);
         }
         s
     }
@@ -1692,6 +1744,11 @@ impl<'a> CodeGen<'a> {
         if mode.fpu.is_some() {
             pre.push_str("ctx.cpu.fpu.cc = fcc; ");
             back.push_str("fcc = ctx.cpu.fpu.cc; ");
+        }
+        if mode.x87p {
+            // The handler may have changed the control word in the context it resumes.
+            back.push_str(X87P_REFRESH);
+            back.push(' ');
         }
         let reload = if long_mode() {
             "regs.reload64(&ctx.cpu64.regs);"
@@ -1833,11 +1890,14 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let text = self.buf.split_off(start);
-        let text = localize(&text, mode.mmx, mode.fpu.is_some());
+        let text = localize(&text, mode.mmx, mode.fpu.is_some(), mode.x87p);
         let text = super::math::expand_divide_errors(&text, |ip, next, trunc| {
             self.func_divide_error(mode, ip, next, trunc)
         });
         self.buf.push_str(&text);
+        if mode.x87p && writes_fpu_control(instr.iced.mnemonic()) {
+            self.line(X87P_REFRESH);
+        }
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
     }
@@ -2032,11 +2092,12 @@ impl<'a> CodeGen<'a> {
             // Flat DOS programs busy-wait on what their interrupt handlers change (the timer
             // tick, the keyboard state) in loops without calls, where runtime interrupts can't
             // reach them (see runtime::interrupt): each loop iteration checks for one.
-            self.line(
-                "if runtime::interrupt::max_depth() == 0 { regs.spill(&mut ctx.cpu.regs); \
+            let x87p = if mode.x87p { X87P_REFRESH } else { "" };
+            self.line(format!(
+                "if runtime::interrupt::max_depth() == 0 {{ regs.spill(&mut ctx.cpu.regs); \
                  ctx.cpu.flags = flags.to_flags(); runtime::interrupt::serve(ctx); \
-                 regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); }",
-            );
+                 regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); {x87p} }}",
+            ));
         }
         // A spin-wait: a loop on one block that only reads (no store, no call), waiting for
         // another thread to change what it reads (Halo's main thread waits so for its file
@@ -2574,6 +2635,7 @@ impl<'a> CodeGen<'a> {
             None
         };
         let mmx = function_has_mmx(f, blocks);
+        let x87p = function_has_fpu(f, blocks);
         if fpu.is_some() {
             // The depth analysis only checks stack heights. If an instruction still reads a
             // slot below the mapped stack (real depth exceeds the assumed one), the plan is
@@ -2590,6 +2652,7 @@ impl<'a> CodeGen<'a> {
                     flags_in,
                     regs: self.reg_plan(f, part, blocks),
                     structured: false,
+                    x87p,
                 },
             );
             let text = &self.buf[start..];
@@ -2613,6 +2676,7 @@ impl<'a> CodeGen<'a> {
                 flags_in,
                 regs: self.reg_plan(f, part, blocks),
                 structured: false,
+                x87p,
             },
         );
         false
@@ -2702,6 +2766,9 @@ impl<'a> CodeGen<'a> {
         }
         if mode.mmx {
             self.line("let mut mmx = MMX::entry(&ctx.cpu.mmx);");
+        }
+        if mode.x87p {
+            self.line(format!("let mut {X87P_REFRESH}"));
         }
         if let Some(plan) = &mode.fpu {
             self.line("let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);");
