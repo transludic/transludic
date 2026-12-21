@@ -55,9 +55,12 @@ mod tests_tcdos;
 #[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
+mod tests_x87cw;
+#[cfg(test)]
 mod tests_x87p;
 #[cfg(test)]
 mod tests_x87pc;
+mod x87cw;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -824,6 +827,9 @@ pub struct CodeGen<'a> {
     /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
     /// empty when register masks are off.
     reg_writes: HashMap<u32, u8>,
+    /// Function mode: the functions that return with the x87 control word they were called
+    /// with (x87cw.rs): no `x87p` refresh after a call to one.
+    cw_keeps: std::collections::HashSet<u32>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -918,6 +924,7 @@ impl<'a> CodeGen<'a> {
             fold_low: !long && std::env::var("TC_FOLD_LOW").as_deref() == Ok("1"),
             ebp_frame: Default::default(),
             reg_writes: Default::default(),
+            cw_keeps: Default::default(),
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1565,6 +1572,12 @@ regs.esp = {stack_pointer:#x};
             part.emitted_blocks
         );
         let ret_depths = func::ret_depths(&part, blocks);
+        self.cw_keeps = x87cw::keeps(&part, blocks);
+        log::info!(
+            "x87cw: {} of {} functions keep the control word",
+            self.cw_keeps.len(),
+            part.funcs.len()
+        );
         if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
             log::warn!("funcs.map: {e}");
         }

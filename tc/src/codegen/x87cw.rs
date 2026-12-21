@@ -1,0 +1,211 @@
+//! Which functions return with the x87 control word they were called with, because neither
+//! they nor anything they call can change it (deusex-web issue 2620). After a call to one,
+//! the caller's `x87p` (func.rs X87P_REFRESH) still holds: no refresh. A function whose calls
+//! all go to such functions has no refresh beyond its entries, so it can be generic over
+//! `x87p` (func.rs x87p_generic), testing the control word once in its wrapper.
+//!
+//! A function can change the control word when:
+//! - it has an instruction that loads it (fldcw, fldenv, frstor, fxrstor, xrstor, finit,
+//!   fsave: func.rs writes_fpu_control);
+//! - it has a division whose divide-error handler may resume it with a changed context
+//!   (func.rs func_divide_error), or an interrupt (a flat DOS program's handler);
+//! - it calls (or jumps to) code that isn't the entry of a function of this module that can't,
+//!   through a pointer or into another module;
+//! - it calls a system call (builtin) other than the pure ones of [`builtin_keeps`].
+//!
+//! The set is the greatest one closed under those rules: functions that call each other in a
+//! cycle, with nothing else changing the control word, keep it.
+
+use super::dataflow::Cfg;
+use super::func::{CallTarget, Partition, builtin_base_name, near_target, resolve_call};
+use crate::Block;
+use iced_x86::{FlowControl, Mnemonic};
+use std::collections::{HashMap, HashSet};
+
+/// System calls (builtins, by base name) that never change the control word and never run
+/// guest code: math, memory and string functions, the 64-bit integer helpers, clocks. Any
+/// other may (msvcrt's _control87/_controlfp/_fpreset, exception dispatch, every function
+/// that calls back into guest code: window procedures, qsort's comparison, atexit...).
+pub fn builtin_keeps(hint: &str) -> bool {
+    matches!(
+        builtin_base_name(hint),
+        "sqrt"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "exp"
+            | "log"
+            | "log10"
+            | "pow"
+            | "fabs"
+            | "floor"
+            | "ceil"
+            | "fmod"
+            | "modf"
+            | "frexp"
+            | "ldexp"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "_hypot"
+            | "_CIsqrt"
+            | "_CIsin"
+            | "_CIcos"
+            | "_CItan"
+            | "_CIasin"
+            | "_CIacos"
+            | "_CIatan"
+            | "_CIatan2"
+            | "_CIexp"
+            | "_CIlog"
+            | "_CIlog10"
+            | "_CIpow"
+            | "_CIfmod"
+            | "_CIsinh"
+            | "_CIcosh"
+            | "_CItanh"
+            | "_ftol"
+            | "_ftol2"
+            | "_ftol2_sse"
+            | "_allmul"
+            | "_alldiv"
+            | "_allrem"
+            | "_aulldiv"
+            | "_aullrem"
+            | "_allshl"
+            | "_allshr"
+            | "_aullshr"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "strlen"
+            | "strcmp"
+            | "strcpy"
+            | "strcat"
+            | "strncpy"
+            | "strncmp"
+            | "_stricmp"
+            | "_strnicmp"
+            | "wcslen"
+            | "abs"
+            | "labs"
+            | "rand"
+            | "srand"
+            | "GetTickCount"
+            | "QueryPerformanceCounter"
+            | "timeGetTime"
+    )
+}
+
+/// What an instruction needs of the rest of the module to keep the control word: nothing
+/// (`Ok(None)`), that function (`Ok(Some(entry))`), or it can change it (`Err`).
+fn needs(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    f: &super::func::Func,
+    i: &crate::Instr,
+) -> Result<Option<u32>, ()> {
+    let m = i.iced.mnemonic();
+    if super::func::writes_fpu_control(m) || matches!(m, Mnemonic::Div | Mnemonic::Idiv) {
+        return Err(());
+    }
+    // The function a call or a jump out of this one reaches, if it is one this module
+    // translates, entered at its entry, and not split into chunks.
+    let function = |t: u32| match resolve_call(blocks, t) {
+        CallTarget::Code(t) if part.owner.get(&t) == Some(&t) && !part.split.contains_key(&t) => {
+            Ok(Some(t))
+        }
+        CallTarget::Builtin(h) if builtin_keeps(h) => Ok(None),
+        _ => Err(()),
+    };
+    match i.iced.flow_control() {
+        FlowControl::Call => {
+            if let Some(h) = &i.hint {
+                return if builtin_keeps(h) || super::func::is_inlined_builtin(h) {
+                    Ok(None)
+                } else {
+                    Err(())
+                };
+            }
+            near_target(&i.iced).map_or(Err(()), function)
+        }
+        FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+            match near_target(&i.iced) {
+                Some(t) if f.blocks.contains(&t) => Ok(None),
+                Some(t) => function(t),
+                None => Err(()),
+            }
+        }
+        FlowControl::IndirectCall
+        | FlowControl::IndirectBranch
+        | FlowControl::Interrupt
+        | FlowControl::Exception
+        | FlowControl::XbeginXabortXend => Err(()),
+        FlowControl::Next | FlowControl::Return => Ok(None),
+    }
+}
+
+/// The entries of this module's functions that keep the control word (module doc).
+pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>) -> HashSet<u32> {
+    // Each candidate's dependencies: the functions it calls or jumps to.
+    let mut deps: HashMap<u32, Vec<u32>> = HashMap::new();
+    'f: for f in &part.funcs {
+        if part.split.contains_key(&f.entry) {
+            continue;
+        }
+        let cfg = Cfg::new(f, blocks, &part.jump_targets);
+        let mut d = Vec::new();
+        for (_, _, i) in cfg.instrs() {
+            match needs(part, blocks, f, i) {
+                Ok(None) => {}
+                Ok(Some(t)) => d.push(t),
+                Err(()) => continue 'f,
+            }
+        }
+        // A block that ends without a jump falls through to the next address: if that isn't
+        // the function's, it is another function's code (a tail by fall-through).
+        for &b in &f.blocks {
+            let code = cfg.code(b);
+            if let Some(last) = code.last()
+                && matches!(
+                    last.iced.flow_control(),
+                    FlowControl::Next | FlowControl::Call | FlowControl::ConditionalBranch
+                )
+                && !f.blocks.contains(&last.iced.next_ip32())
+            {
+                match part.owner.get(&last.iced.next_ip32()) {
+                    Some(&o) if o == last.iced.next_ip32() && !part.split.contains_key(&o) => {
+                        d.push(o)
+                    }
+                    _ => continue 'f,
+                }
+            }
+        }
+        deps.insert(f.entry, d);
+    }
+    // Greatest fixpoint: a function that isn't kept drops its callers, from the ones that
+    // can change the control word themselves.
+    let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&e, d) in &deps {
+        for &t in d {
+            callers.entry(t).or_default().push(e);
+        }
+    }
+    let mut keep: HashSet<u32> = deps.keys().copied().collect();
+    let mut work: Vec<u32> = deps
+        .iter()
+        .filter(|(_, d)| d.iter().any(|t| !deps.contains_key(t)))
+        .map(|(&e, _)| e)
+        .collect();
+    while let Some(e) = work.pop() {
+        if keep.remove(&e) {
+            work.extend(callers.get(&e).into_iter().flatten().copied());
+        }
+    }
+    keep
+}

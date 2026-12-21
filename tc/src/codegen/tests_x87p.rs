@@ -21,7 +21,7 @@ const PLAIN_MUL: &str = "x87_mul_p(true, &ctx.cpu.fpu.control, ";
 const OTHER_MUL: &str = "x87_mul_p(false, &ctx.cpu.fpu.control, ";
 
 /// A 32-bit module (flat DOS if `dos`) whose blocks are `blocks`: (address, code), one block each.
-fn state(dos: bool, blocks: &[(u32, &[u8])]) -> State {
+pub(super) fn state(dos: bool, blocks: &[(u32, &[u8])]) -> State {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
@@ -70,7 +70,7 @@ fn function_text_regs(state: &State, regs: bool) -> String {
 }
 
 /// Where `what` occurs in `text`, in order.
-fn all(text: &str, what: &str) -> Vec<usize> {
+pub(super) fn all(text: &str, what: &str) -> Vec<usize> {
     text.match_indices(what).map(|(at, _)| at).collect()
 }
 

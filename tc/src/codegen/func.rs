@@ -1509,7 +1509,7 @@ const X87P_OP: &str = "_p(x87p, ";
 const X87P_SEGMENT: &str = "if x87p {\n";
 
 /// The x87 instructions that set the control word: fldcw, and the state loads and resets.
-fn writes_fpu_control(m: Mnemonic) -> bool {
+pub(super) fn writes_fpu_control(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
@@ -1564,16 +1564,17 @@ impl<'a> CodeGen<'a> {
     }
 
     /// After a call: reload the registers the callee may change (`changes`) that this
-    /// function keeps in locals.
-    fn reload_after(&self, mode: &FnMode, changes: u8) -> String {
+    /// function keeps in locals, and `x87p` unless the callee `keeps` the control word
+    /// (x87cw.rs).
+    fn reload_after(&self, mode: &FnMode, changes: u8, keeps: bool) -> String {
         let Some((local, _)) = &mode.regs else {
-            return self.reload(mode);
+            return self.reload(mode, keeps);
         };
         let mut s = format!("regs.reload_m::<{:#x}>(&ctx.cpu.regs);", changes & local);
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
         }
-        if mode.x87p {
+        if mode.x87p && !keeps {
             s.push(' ');
             s.push_str(X87P_REFRESH);
         }
@@ -1612,8 +1613,8 @@ impl<'a> CodeGen<'a> {
     }
 
     /// After a call. TC_ABI=check (survey for --abi-trust): reload everything, keeping the
-    /// callee-saved registers for abi_after to compare.
-    fn reload(&self, mode: &FnMode) -> String {
+    /// callee-saved registers for abi_after to compare; `x87p` as in reload_after.
+    fn reload(&self, mode: &FnMode, keeps: bool) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
         if long_mode() {
             s = "regs.reload64(&ctx.cpu64.regs);".to_string();
@@ -1627,7 +1628,7 @@ impl<'a> CodeGen<'a> {
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
         }
-        if mode.x87p {
+        if mode.x87p && !keeps {
             s.push(' ');
             s.push_str(X87P_REFRESH);
         }
@@ -1851,7 +1852,11 @@ impl<'a> CodeGen<'a> {
         }
         let (spill, reload) = (
             self.spill_at(mode, instr.iced.ip32()),
-            self.reload_after(mode, super::regmask::builtin_writes(func)),
+            self.reload_after(
+                mode,
+                super::regmask::builtin_writes(func),
+                super::x87cw::builtin_keeps(func),
+            ),
         );
         let w = if long_mode() { "64" } else { "" };
         let call = match self.builtin_addrs.get(func) {
@@ -1992,7 +1997,7 @@ impl<'a> CodeGen<'a> {
         a: u32,
         part: &Partition,
         blocks: &HashMap<u32, Block>,
-    ) -> Option<(u32, String, u8)> {
+    ) -> Option<(u32, String, u8, bool)> {
         let other = self
             .layout
             .and_then(|(l, me)| guards::module_at(l, a).filter(|m| m != me));
@@ -2004,7 +2009,7 @@ impl<'a> CodeGen<'a> {
             let name = guards::crate_name(&l.modules[m].stem);
             let call = format!("m_{name}::exports::x_{a:x}(ctx)");
             self.deps_used.insert(name);
-            return Some((a, call, 0xff));
+            return Some((a, call, 0xff, false));
         }
         // Translated code of this module, past jmp thunks (as for direct calls).
         let CallTarget::Code(c) = resolve_call(blocks, a) else {
@@ -2019,7 +2024,8 @@ impl<'a> CodeGen<'a> {
         } else {
             self.reg_writes.get(&o).copied().unwrap_or(0xff)
         };
-        Some((a, format!("{}(ctx, {c:#x})", Self::func_name(o)), w))
+        let keeps = c == o && self.cw_keeps.contains(&o);
+        Some((a, format!("{}(ctx, {c:#x})", Self::func_name(o)), w, keeps))
     }
 
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
@@ -2387,14 +2393,17 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                // Guarded direct calls (guards.rs): (expected target, call, registers it changes).
-                let mut guards: Vec<(u32, String, u8)> = Vec::new();
-                let (call, changes) = match (
+                // Guarded direct calls (guards.rs): (expected target, call, registers it
+                // changes, whether it keeps the x87 control word).
+                let mut guards: Vec<(u32, String, u8, bool)> = Vec::new();
+                let (call, changes, keeps) = match (
                     flow,
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) if self.cold_target(o) => (format!("ctx.dispatch({t:#x})"), 0xff),
+                        Some(&o) if self.cold_target(o) => {
+                            (format!("ctx.dispatch({t:#x})"), 0xff, false)
+                        }
                         Some(&o) => {
                             if call_profile_on() {
                                 self.line(format!(
@@ -2410,9 +2419,10 @@ impl<'a> CodeGen<'a> {
                                 } else {
                                     self.reg_writes.get(&o).copied().unwrap_or(0xff)
                                 },
+                                t == o && self.cw_keeps.contains(&o),
                             )
                         }
-                        None => (format!("ctx.dispatch({t:#x})"), 0xff),
+                        None => (format!("ctx.dispatch({t:#x})"), 0xff, false),
                     },
                     _ => {
                         let t = self.indirect_target(last);
@@ -2441,16 +2451,16 @@ impl<'a> CodeGen<'a> {
                                 guards.push(g);
                             }
                         }
-                        ("ctx.dispatch(target)".to_string(), 0xff)
+                        ("ctx.dispatch(target)".to_string(), 0xff, false)
                     }
                 };
-                let mut reload = self.reload_after(mode, changes);
+                let mut reload = self.reload_after(mode, changes, keeps);
                 let mut check = self.regmask_check(mode, last.iced.ip32(), changes);
                 let mut call = call;
                 if !guards.is_empty() {
                     // Each arm reloads what its callee may change.
                     let ip = last.iced.ip32();
-                    let arm = |call: &str, w: u8| {
+                    let arm = |call: &str, w: u8, keeps: bool| {
                         let check = self.regmask_check(mode, ip, w);
                         let check = if check.is_empty() {
                             check
@@ -2459,14 +2469,17 @@ impl<'a> CodeGen<'a> {
                         };
                         format!(
                             "{{ let r = {call}; {} {check} r }}",
-                            self.reload_after(mode, w)
+                            self.reload_after(mode, w, keeps)
                         )
                     };
                     let arms: String = guards
                         .iter()
-                        .map(|(a, c, w)| format!("{a:#x} => {}, ", arm(c, *w)))
+                        .map(|(a, c, w, k)| format!("{a:#x} => {}, ", arm(c, *w, *k)))
                         .collect();
-                    call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
+                    call = format!(
+                        "match target {{ {arms}_ => {} }}",
+                        arm(&call, changes, keeps)
+                    );
                     (reload, check) = (String::new(), String::new());
                 }
                 let far = last.iced.op0_kind() == OpKind::Memory
