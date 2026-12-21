@@ -324,21 +324,39 @@ fn arith_m64_rounds_by_pc_and_rc() {
     assert!(bad.is_empty(), "{} wrong: {}", bad.len(), bad.join("; "));
 }
 
-/// The notices given (area: what), recorded by `record` while a test has set it.
-static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The notices given (the thread, "area: what"), recorded by `record` once a test has set it.
+/// The other tests' regions run on their own threads and give their own notices (the default
+/// control word 0x037f gives the 64-bit one), so a test reads only its own thread's (`mine`).
+static NOTES: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn record(_kind: &'static str, area: &'static str, what: &str) {
     NOTES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(format!("{area}: {what}"));
+        .push((std::thread::current().id(), format!("{area}: {what}")));
+}
+
+/// The notices this thread has been given since `NOTES` was last cleared.
+fn mine() -> Vec<String> {
+    let me = std::thread::current().id();
+    NOTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(t, _)| *t == me)
+        .map(|(_, w)| w.clone())
+        .collect()
 }
 
 /// fldcw under the JIT reports what the x87 model approximates as the interpreter's
 /// FPU::set_control does (runtime note_control; deusex-web issue 2552): the region loads a
 /// control word, runs an x87 op and loads 0x027f back, so its exit leaves the one it started
 /// with and only the one recorded at fldcw (ir::S_FCWNOTE) can give the notice. PC = 24
-/// (0x007f) gives it; 0x027f (53 bits, nearest) doesn't.
+/// (0x007f) gives exactly that notice; 0x027f (53 bits, nearest) gives no x87 notice at all,
+/// also right after a PC = 24 run (a slot the host didn't clear would give it again there).
+/// Deterministic under a parallel run: only this thread's notices are read, and the tests
+/// that load PC = 24 (this file's) hold `serial`.
 #[test]
 fn fldcw_notice_fires_under_the_jit() {
     let _serial = crate::tests_exec::serial();
@@ -393,18 +411,20 @@ fn fldcw_notice_fires_under_the_jit() {
                 1.5f64.to_bits(),
                 "fstp m64"
             );
-            let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let notes = mine();
+            let x87: Vec<&String> = notes.iter().filter(|w| w.starts_with("x87: ")).collect();
             let tag = format!("{cw:#06x}");
-            let got = notes
-                .iter()
-                .any(|w| w.starts_with("x87: ") && w.contains(&tag));
-            assert_eq!(got, fires, "canon {canon}, fldcw {tag}: notices {notes:?}");
             if fires {
                 assert!(
-                    notes
-                        .iter()
-                        .any(|w| w.contains("precision control 24 bits")),
-                    "{notes:?}"
+                    x87.len() == 1
+                        && x87[0].contains("precision control 24 bits")
+                        && x87[0].contains(&tag),
+                    "canon {canon}, fldcw {tag}: want the one 24-bit notice, got {notes:?}"
+                );
+            } else {
+                assert!(
+                    x87.is_empty(),
+                    "canon {canon}, fldcw {tag}: want no x87 notice, got {notes:?}"
                 );
             }
             n += 1;
