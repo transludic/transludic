@@ -299,7 +299,7 @@ fn prem_cases() -> Vec<(String, Asm)> {
         a.mov(dword_ptr(edi + 0x3c), 0)?;
         a.fld(qword_ptr(edi + 0x3c))?;
         a.mov(dword_ptr(edi + 0x40), 0x7e37_e43c)?;
-        a.mov(dword_ptr(edi + 0x3c), 0x8800_759c)?;
+        a.mov(dword_ptr(edi + 0x3c), 0x8800_759cu32)?;
         a.fld(qword_ptr(edi + 0x3c))?;
         a.set_label(&mut again)?;
         a.inc(ecx)?;
