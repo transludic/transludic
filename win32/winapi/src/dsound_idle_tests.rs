@@ -12,6 +12,49 @@ fn queued() -> u32 {
     lock().stream().queued_bytes()
 }
 
+/// Bytes the host plays in `ms` (16-bit stereo at HOST_RATE), rounded up.
+fn bytes_in_ms(ms: u32) -> u32 {
+    (u64::from(ms) * u64::from(HOST_RATE * HOST_FRAME_BYTES)).div_ceil(1000) as u32
+}
+
+/// Wait for the host to play the queue below `below` bytes. Headless (test_util's context) there
+/// is no audio device: the queue drains by the host's clock (host::Drain, whole ms), so this
+/// waits on the queue itself, not a fixed sleep (issue 2569). The 60 s bound is only a hang
+/// guard for a queue that never drains.
+fn wait_until_played(below: u32) {
+    let start = std::time::Instant::now();
+    while queued() >= below {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "the host played none in 60 s: queue {} of {below}",
+            queued()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Pump, then check it filled the host's queue to its target (less than a frame short). The
+/// queue keeps draining by the clock after the pump's last look, more so on a loaded machine
+/// (buildq: nice 10, CPUWeight=1) that descheduled this thread in between (issue 2569): what
+/// can have played from before the pump to after the check is allowed for, plus a ms for the
+/// clock's whole ms. A pump that didn't fill leaves the queue short by what played before it
+/// as well, which the callers make tens of ms.
+fn pump_fills(ctx: &mut Context, what: &str) {
+    let target = target_queue_bytes();
+    let before = host::host().time();
+    pump(ctx);
+    let q = queued();
+    let ms = host::host().time().wrapping_sub(before) + 1;
+    assert!(
+        !lock().stream().is_open(),
+        "headless: the host's queue drains by the clock"
+    );
+    assert!(
+        q + HOST_FRAME_BYTES + bytes_in_ms(ms) > target,
+        "{what}: queue {q} of {target}, {ms} ms"
+    );
+}
+
 #[test]
 fn idle_device_keeps_the_queue_at_its_target() {
     in_own_process(
@@ -35,22 +78,16 @@ fn idle_device_keeps_the_queue_at_its_target() {
                 b.addr = 0;
             }
             device::adopt(DS, 0x7200);
-            pump(ctx);
+            pump_fills(ctx, "filled while playing");
             let target = target_queue_bytes();
-            assert!(queued() + HOST_FRAME_BYTES > target, "filled while playing");
 
             // The program releases its last buffer: the output plays on, on silence.
             assert_eq!(IDirectSoundBuffer::Release(ctx, 0x7200), 0);
             assert!(lock().buffers.is_empty());
             for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                assert!(queued() < target, "the host played some");
-                pump(ctx);
-                assert!(
-                    queued() + HOST_FRAME_BYTES > target,
-                    "idle device: queue {} of {target}",
-                    queued()
-                );
+                // 60 ms played, as the sleep this was: well over what pump_fills allows for.
+                wait_until_played(target - bytes_in_ms(60));
+                pump_fills(ctx, "idle device");
             }
             // The mixer thread's top-up takes the same test (a host stream that plays: the
             // page's ring, a real device; the null device here doesn't).
@@ -94,7 +131,8 @@ fn device_released_by_a_timer_mid_pump_opens_no_stream() {
             device::adopt(DS, 0x7200);
             pump(ctx);
             assert!(lock().stream.is_some(), "playing: a stream");
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            // The pump runs the timer only between chunks, so only once the host has played some.
+            wait_until_played(target_queue_bytes());
             crate::winmm::add_test_audio_timer(0x7300_0001, crate::test_util::CALLBACK_A);
             let calls = std::rc::Rc::new(std::cell::Cell::new(0));
             let c = calls.clone();
