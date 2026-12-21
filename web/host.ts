@@ -1593,8 +1593,9 @@ class Host implements exe.WasmHost {
     return 1;
   }
 
-  /** Each GL frame (renderscale.ts watchScale), with the worker's time for it if known. */
-  onFrame: ((workerMs: number | undefined) => void) | undefined;
+  /** Each GL frame (renderscale.ts watchScale), with the worker's time for it, and its waits
+   * inside the program (which that leaves out: host/src/frameclock.rs FrameTimes), if known. */
+  onFrame: ((workerMs: number | undefined, guestWaitMs: number | undefined) => void) | undefined;
   /** The program's WebGL (webgl.ts), on the game's canvas, made when its first commands come. */
   webgl: WebGL | undefined;
   /** The program's WebGPU (webgpu.ts: d3d9's WebGPU backend), and the device made for it at
@@ -1626,7 +1627,7 @@ class Host implements exe.WasmHost {
    * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
    * end a frame; with ?fps=N, frames' buffers go back at most N times a second, which paces the
    * program (and the page shows each frame as soon as it comes). */
-  gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
+  gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number, guestWaitMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
     if (gpuLoss().dropping()) {
       // Recorded for a lost GPU device (gpuloss.ts): not run (its objects are the lost device's),
@@ -1709,7 +1710,7 @@ class Host implements exe.WasmHost {
         ps.frameMade = 0;
       }
       if (frame) this.renderStats.workerMs += workerMs ?? 0;
-      if (frame) this.onFrame?.(workerMs);
+      if (frame) this.onFrame?.(workerMs, guestWaitMs);
       // For test harnesses: GL frames run (renderStats counts 2D ones).
       if (frame) (globalThis as any).glFrames = ((globalThis as any).glFrames ?? 0) + 1;
       if (frame) frameShown();

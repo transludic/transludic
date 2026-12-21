@@ -1148,7 +1148,7 @@ mod plock {
         crate::trace::note_state(1);
         // Counted as waiting, not as the thread's work (the web's per-frame worker time, host
         // frameclock.rs; issue 2641). Only past the spins: the fast path pays nothing.
-        host::waiting(|| {
+        host::waiting_in_guest(|| {
             while WORD.swap(2, Ordering::Acquire) != 0 {
                 wait(2);
             }
@@ -1400,7 +1400,7 @@ pub fn wait_until<T>(
         // Counted as waiting, as the single-thread wait above is (issue 2641); taking the lock
         // back afterwards counts its own wait (plock::lock_slow).
         blocking(|| {
-            host::waiting(|| {
+            host::waiting_in_guest(|| {
                 let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
                 match cap {
                     None => drop(

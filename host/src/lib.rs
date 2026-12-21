@@ -25,7 +25,7 @@ pub use single_thread::SingleThreader;
 
 #[cfg(target_family = "wasm")]
 mod wasm;
-pub use frameclock::frame_busy_ms;
+pub use frameclock::{FrameTimes, frame_busy_ms, frame_times};
 #[cfg(target_family = "wasm")]
 pub use wasm::*;
 
@@ -44,21 +44,32 @@ pub fn sleep(duration: std::time::Duration) {
     frameclock::note_wait(wasm::now_ms() - start);
 }
 
-/// Blocks so far through `waiting` (on every target; the web also counts their time).
+/// Blocks so far through `waiting` and `waiting_in_guest` (on every target; the web also counts their time).
 static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Run `f`, a block until another thread does something (a condvar wait), counted as time the
 /// program waited rather than worked, as `sleep` is.
 pub fn waiting<R>(f: impl FnOnce() -> R) -> R {
+    timed_wait(f, frameclock::note_wait)
+}
+
+/// `waiting`, for a block inside the guest program (winapi's wait_until with other threads, the
+/// winapi lock), whatever ends it: also counted apart (`FrameTimes::guest_wait`; issue 2739).
+pub fn waiting_in_guest<R>(f: impl FnOnce() -> R) -> R {
+    timed_wait(f, frameclock::note_guest_wait)
+}
+
+/// Run `f`, a block, and count its time with `note`.
+fn timed_wait<R>(f: impl FnOnce() -> R, note: fn(f64)) -> R {
     // On every target (natively for the tests: issue 2641).
     let start = frameclock::now_ms();
     let r = f();
-    frameclock::note_wait(frameclock::now_ms() - start);
+    note(frameclock::now_ms() - start);
     WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     r
 }
 
-/// How many blocks `waiting` has counted (for tests: a wait that blocks is counted as one).
+/// How many blocks `waiting` and `waiting_in_guest` have counted (for tests: a wait that blocks is counted as one).
 pub fn waits_counted() -> u64 {
     WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
