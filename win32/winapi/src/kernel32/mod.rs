@@ -129,6 +129,7 @@ mod console_rect;
 pub use console_rect::*;
 mod console_cp;
 pub use console_cp::*;
+mod console_echo;
 mod console_inherit;
 pub use console_inherit::seed_inherited_console;
 mod sysinfo2;
@@ -165,9 +166,15 @@ mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
+mod tests_console_child;
+#[cfg(test)]
 mod tests_console_cp;
 #[cfg(test)]
 mod tests_console_cp_nocon;
+#[cfg(test)]
+mod tests_console_cp_windows;
+#[cfg(test)]
+mod tests_console_echo;
 #[cfg(test)]
 mod tests_console_fixes;
 #[cfg(test)]

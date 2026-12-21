@@ -532,6 +532,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let _ = long_mode;
     lock.init_process(&mut ctx);
     drop(lock);
+    // A child's console, copied from its parent's, as program::run's (kernel32/console_inherit.rs).
+    kernel32::seed_inherited_console(&mut ctx);
     #[cfg(feature = "x64")]
     data_imports::bind(&mut ctx);
     ctx

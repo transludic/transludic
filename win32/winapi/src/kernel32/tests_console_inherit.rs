@@ -37,7 +37,12 @@ fn child_console_is_the_parents() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
-            assert_eq!(super::console_inherit::for_child(0), None, "no console");
+            // No console here: a new one (Wine: CONSOLE_HANDLE_ALLOC).
+            assert_eq!(
+                super::console_inherit::for_child(0).as_deref(),
+                Some(super::console_inherit::NEW),
+                "no console"
+            );
             assert!(AllocConsole(&mut ctx));
             let out = GetStdHandle(&mut ctx, STD_OUTPUT_HANDLE);
             let inp = GetStdHandle(&mut ctx, STD_INPUT_HANDLE);
@@ -48,7 +53,8 @@ fn child_console_is_the_parents() {
             assert!(SetConsoleCP(&mut ctx, 850));
             assert!(SetConsoleOutputCP(&mut ctx, 1252));
             let parent = state(&mut ctx);
-            for flags in [0x8, 0x10, 0x0800_0000] {
+            // (CREATE_NEW_CONSOLE and CREATE_NO_WINDOW pass "new": tests_console_child.rs.)
+            for flags in [0x8, 0x0800_0008] {
                 assert_eq!(super::console_inherit::for_child(flags), None, "{flags:#x}");
             }
             let v = super::console_inherit::for_child(0).expect("the console passed");
@@ -86,7 +92,10 @@ fn create_process_passes_the_console() {
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
             set_spawner(|_exe| {
                 let mut cmd = std::process::Command::new("sh");
-                cmd.args(["-c", r#"[ -n "$THESEUS_CONSOLE" ] && exit 7; exit 9"#]);
+                cmd.args([
+                    "-c",
+                    r#"[ "$THESEUS_CONSOLE" = new ] && exit 5; [ -n "$THESEUS_CONSOLE" ] && exit 7; exit 9"#,
+                ]);
                 Some(cmd)
             });
             assert!(AllocConsole(&mut ctx));
@@ -108,7 +117,8 @@ fn create_process_passes_the_console() {
             assert_eq!(run(&mut ctx, 0), 7, "attached: the console passed");
             assert_eq!(run(&mut ctx, 0x8), 9, "DETACHED_PROCESS: none");
             assert!(FreeConsole(&mut ctx));
-            assert_eq!(run(&mut ctx, 0), 9, "no console: none");
+            // (Wine: CONSOLE_HANDLE_ALLOC, a console of its own for a console program.)
+            assert_eq!(run(&mut ctx, 0), 5, "no console: a new one");
             let _ = std::fs::remove_dir_all(&dir);
         },
     );

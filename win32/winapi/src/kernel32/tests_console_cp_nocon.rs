@@ -20,7 +20,8 @@ fn console_cp_without_console_is_soft_under_strict() {
         ),
         || {
             // SAFETY: this child process runs only this test, on one thread, before any read.
-            unsafe { std::env::set_var("THESEUS_STRICT", "1") };
+            // (envvar::set_var clears the other spelling, UTSUSHI_STRICT, which is read first.)
+            unsafe { envvar::set_var("THESEUS_STRICT", "1") };
             assert!(crate::faked::strict());
             let mut ctx = context();
             init_state(0x40_0000, 0..0);

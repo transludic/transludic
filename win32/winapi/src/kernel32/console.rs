@@ -296,6 +296,7 @@ pub fn AllocConsole(ctx: &mut Context) -> bool {
 pub fn FreeConsole(ctx: &mut Context) -> bool {
     let old = console().take();
     super::console_inherit::set_peb_console(ctx, 0);
+    super::console_echo::set_inherited(false);
     if let Some(old) = old {
         log::info!("console: freed");
         buffers().clear();
@@ -641,8 +642,9 @@ pub fn WriteConsoleOutputCharacterA(
     true
 }
 
-/// WriteConsoleW: on the console's screen buffer, the text goes to the log (as WriteConsoleA) and
-/// the count is `nNumberOfCharsToWrite`; another handle is FALSE with ERROR_INVALID_HANDLE.
+/// WriteConsoleW: on the console's screen buffer, the text goes to the host's stdout (an
+/// inherited console's own buffer: console_echo.rs) or the log, as WriteConsoleA's, and the
+/// count is `nNumberOfCharsToWrite`; another handle is FALSE with ERROR_INVALID_HANDLE.
 // provenance: wine-informed dlls/kernelbase/console.c WriteConsoleW
 // Wine: dlls/kernelbase/console.c WriteConsoleW (*written = ret ? length : 0)
 #[win32_derive::dllexport]
@@ -671,12 +673,15 @@ pub fn WriteConsoleW(
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes(c.try_into().unwrap_or([0, 0])))
         .collect();
-    log::info!("console: {}", String::from_utf16_lossy(&units).trim_end());
     let cells: Vec<u8> = units.iter().map(|&u| to_oem(u)).collect();
     with_console(ctx, hConsoleOutput, Kind::Output, |c| {
         console_wine::write_console(c, &cells);
         Ok(())
     });
+    // An inherited console's own screen buffer: the host's stdout (console_echo.rs); else the log.
+    if !super::console_echo::echo_wide(hConsoleOutput, &units) {
+        log::info!("console: {}", String::from_utf16_lossy(&units).trim_end());
+    }
     if lpNumberOfCharsWritten != 0 {
         crate::guest::write_bytes(
             &mut ctx.memory,
