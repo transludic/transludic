@@ -113,7 +113,8 @@ assert.deepEqual(runEnv(undefined), []);
   await fails("env.THESEUS_INPUT_URL=r.input", answer(200, "<!doctype html><title>x</title>"), /r\.input: an HTML page, not a route/);
   // With the platform's fetch and a real server: a redirect (even one ending in a good route), an
   // answer or a body that never comes, and a file too long for a route are refused; a route in
-  // several chunks, split inside a character, is read whole.
+  // several chunks, split inside a character, is read whole, and one cut inside a character ends
+  // in U+FFFD (the decoder's last flush), not silently short.
   {
     const { createServer } = await import("node:http");
     const { ROUTE_MAX_BYTES } = await import("./envname.ts");
@@ -124,11 +125,18 @@ assert.deepEqual(runEnv(undefined), []);
       else if (req.url === "/hangbody") res.writeHead(200).write("wait:1 ");
       else if (req.url === "/endless") {
         const more = () => {
-          while (!res.destroyed && res.write(Buffer.alloc(65536, "a"))) sent += 65536;
+          // Counted as handed over, before write() says whether to wait for "drain": counting only
+          // writes that returned true counted nothing once the socket was full (issue 2755).
+          while (!res.destroyed) {
+            const more = res.write(Buffer.alloc(65536, "a"));
+            sent += 65536;
+            if (!more) break;
+          }
         };
         res.on("drain", more);
         more();
       } else if (req.url === "/max") res.end("a".repeat(ROUTE_MAX_BYTES));
+      else if (req.url === "/cutend") res.end(Buffer.concat([Buffer.from("wait:1 key:A "), Buffer.from([0xc3])]));
       else {
         const b = Buffer.from("wait:1 type:\u00e9 key:A");
         const cut = b.indexOf(0xc3) + 1;
@@ -139,14 +147,27 @@ assert.deepEqual(runEnv(undefined), []);
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
     const at = `http://127.0.0.1:${server.address().port}`;
     const get = (path, ms) => inputFromUrl([["THESEUS_INPUT_URL", path]], `${at}/play.html`, (u, init) => fetch(u, init), ms);
+    // A wait that must end by itself (inputFromUrl's own timeout) fails the test after `ms`
+    // instead of hanging it when it doesn't (issue 2755).
+    const within = (promise, ms, what) => {
+      let timer;
+      const late = new Promise((_, no) => {
+        timer = setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms);
+      });
+      return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+    };
     try {
       assert.deepEqual(await get("good"), [["THESEUS_INPUT", "wait:1 type:\u00e9 key:A"]]);
       assert.equal((await get("max"))[0][1].length, ROUTE_MAX_BYTES);
       await assert.rejects(get("moved"), /THESEUS_INPUT_URL http.*\/moved: TypeError/);
-      await assert.rejects(get("hang", 200), /\/hang: TimeoutError/);
-      await assert.rejects(get("hangbody", 200), /\/hangbody: TimeoutError/);
-      await assert.rejects(get("endless"), /\/endless: Error: longer than 1048576 bytes, not a route/);
-      assert.ok(sent < 64 * ROUTE_MAX_BYTES, "the rest isn't read");
+      assert.deepEqual(await get("cutend"), [["THESEUS_INPUT", "wait:1 key:A \ufffd"]]);
+      await assert.rejects(within(get("hang", 200), 5000, "hang"), /\/hang: TimeoutError/);
+      await assert.rejects(within(get("hangbody", 200), 5000, "hangbody"), /\/hangbody: TimeoutError/);
+      await assert.rejects(within(get("endless"), 20000, "endless"), /\/endless: Error: longer than 1048576 bytes, not a route/);
+      // The server got past the cap (so `sent` counts), and the page stopped reading soon after
+      // it: the socket's buffers hold a few MB at most, far below 16 MB.
+      assert.ok(sent > ROUTE_MAX_BYTES, `the server sent past the cap (${sent} bytes)`);
+      assert.ok(sent < 16 * ROUTE_MAX_BYTES, `the rest isn't read (${sent} bytes sent)`);
     } finally {
       server.closeAllConnections();
       server.close();
