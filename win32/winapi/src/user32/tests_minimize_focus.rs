@@ -86,12 +86,16 @@ fn killfocus_first(calls: &Calls, w: u32) {
     assert!(!c[kill].2, "minimized before WM_KILLFOCUS: {c:x?}");
 }
 
+/// SW_SHOWMINIMIZED (2), SW_MINIMIZE (6), SW_SHOWMINNOACTIVE (7) and SW_FORCEMINIMIZE (11)
+/// all leave the focus on no window; SW_SHOWMINIMIZED's activation of the already active
+/// window doesn't give it back (Windows: dlls/user32/tests/win.c test_minimize_window
+/// 12029-12031, check_active_state(hwnd2, hwnd2, 0); test_SetFocus 3797-3801).
 #[test]
 fn minimize_drops_the_focus_before_the_move() {
     in_own_process(
         concat!(module_path!(), "::minimize_drops_the_focus_before_the_move"),
         || {
-            for cmd in [SW_MINIMIZE, SW_SHOWMINIMIZED] {
+            for cmd in [SW_SHOWMINIMIZED, SW_MINIMIZE, 7, 11] {
                 let mut ctx = context();
                 let ctx = &mut ctx;
                 let calls: Calls = Default::default();
@@ -103,12 +107,89 @@ fn minimize_drops_the_focus_before_the_move() {
                 calls.borrow_mut().clear();
                 ShowWindow(ctx, w, cmd);
                 killfocus_first(&calls, w.to_raw());
-                // SW_SHOWMINIMIZED activates again (show_window's set_window_pos), which may
-                // set the focus back; SW_MINIMIZE leaves it on no window.
-                if cmd == SW_MINIMIZE {
-                    assert_eq!(super::wnd::focus_window(), 0);
-                }
+                assert_eq!(super::wnd::focus_window(), 0, "cmd {cmd}");
             }
+        },
+    );
+}
+
+/// A window already minimized keeps the focus: Wine's window_min_maximize returns for an
+/// iconic window before the focus change (no WM_KILLFOCUS). Issue 2489.
+#[test]
+fn minimizing_a_minimized_focus_window_keeps_the_focus() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::minimizing_a_minimized_focus_window_keeps_the_focus"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls: Calls = Default::default();
+            wndproc(&calls);
+            let w = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, HWND::null());
+            SetFocus(ctx, w);
+            assert_eq!(super::wnd::focus_window(), w.to_raw());
+            // SetFocus refuses a minimized window (Wine: NtUserSetFocus), so the focus window
+            // is minimized under it: WS_MINIMIZE put in its style.
+            super::wnd::with_window(w, |w| w.style |= 0x2000_0000);
+            calls.borrow_mut().clear();
+            ShowWindow(ctx, w, SW_MINIMIZE);
+            assert_eq!(super::wnd::focus_window(), w.to_raw());
+            let c = calls.borrow();
+            assert!(!c.iter().any(|m| m.1 == WM_KILLFOCUS), "{c:x?}");
+        },
+    );
+}
+
+/// The window's procedure: counts its WM_WINDOWPOSCHANGING with SWP_STATECHANGED and
+/// minimizes the window on WM_KILLFOCUS. Each nested guest callback runs with ON_CALLBACK
+/// taken: a copy is put back for it.
+fn minimize_on_killfocus(
+    window: u32,
+    state_changes: std::rc::Rc<std::cell::Cell<u32>>,
+) -> crate::test_util::OnCallback {
+    const SWP_STATECHANGED: u32 = 0x8000;
+    Box::new(move |ctx: &mut Context, _addr, a| {
+        ON_CALLBACK
+            .with(|c| *c.borrow_mut() = Some(minimize_on_killfocus(window, state_changes.clone())));
+        if a[0] == window && a[1] == WM_WINDOWPOSCHANGING {
+            let flags = ctx.memory.read::<u32>(a[3].wrapping_add(24));
+            if flags & SWP_STATECHANGED != 0 {
+                state_changes.set(state_changes.get() + 1);
+            }
+        }
+        if a[0] == window && a[1] == WM_KILLFOCUS {
+            ShowWindow(ctx, HWND::from_raw(window), SW_MINIMIZE);
+        }
+        ctx.cpu.regs.eax = 0;
+    })
+}
+
+/// A WM_KILLFOCUS handler that minimizes the window itself: the outer ShowWindow sees the
+/// window minimized after the focus change (Wine's old_style, set_window_style_bits after
+/// the focus change), so only one move carries SWP_STATECHANGED. Issue 2490.
+#[test]
+fn killfocus_handler_minimizing_makes_one_state_change() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::killfocus_handler_minimizing_makes_one_state_change"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls: Calls = Default::default();
+            wndproc(&calls);
+            let w = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, HWND::null());
+            SetFocus(ctx, w);
+            let state_changes: std::rc::Rc<std::cell::Cell<u32>> = Default::default();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(minimize_on_killfocus(w.to_raw(), state_changes.clone()))
+            });
+            ShowWindow(ctx, w, SW_MINIMIZE);
+            assert_eq!(state_changes.get(), 1);
+            assert_eq!(super::wnd::focus_window(), 0);
         },
     );
 }
