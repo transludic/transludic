@@ -691,7 +691,7 @@ fn deterministic_init(bot: bool) -> bool {
         .ok()
         .is_some_and(|v| !v.is_empty() && v != "0");
     if !bot && !asked {
-        log::info!("deterministic turns off (THESEUS_DETERMINISTIC unset)");
+        log::info!("deterministic turns off (THESEUS_DETERMINISTIC unset or 0)");
         return false;
     }
     let why = if bot {
@@ -1118,7 +1118,9 @@ mod tests {
     /// interpreter's back-edge check, runtime interp.rs SPIN_EVERY). A and B were created in
     /// that order, but A's host thread starts late, so B's asks for the turn first: host order
     /// B A (as host-scheduled turns would run them), creation order A B. By the definition the
-    /// log is M A B repeated, in every round and every run.
+    /// log is M A B repeated, in every round and every run. The sleeps only vary the host's
+    /// timing; nothing is asserted about time. A deadlock ends at in_own_process's watchdog
+    /// (THESEUS_OWN_PROCESS_TIMEOUT).
     #[test]
     fn deterministic_switch_fixes_the_turn_order() {
         in_own_process(
@@ -1128,11 +1130,6 @@ mod tests {
                     envvar::set_var("THESEUS_DETERMINISTIC", "1");
                     envvar::set_var("THESEUS_VCLOCK", "1");
                 }
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(60));
-                    eprintln!("deadlocked");
-                    std::process::exit(3);
-                });
                 assert!(super::deterministic_init(false));
                 assert!(crate::gil::deterministic());
                 assert!(!super::on(), "no bot without THESEUS_BOT");
