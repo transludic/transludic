@@ -9,7 +9,10 @@
 // The wait checks every STEP_MS, and each check counts at most STEP_MS of the time since the last,
 // so a jump counts as one step. A step counts only if the page ran at both of its checks: the first
 // check after the page shows again (a hidden tab's interval is throttled to a second or more) counts
-// none of the hidden time. So a running-time wait can end late, never early.
+// none of the hidden time. Nor does a step across a hide that no check saw: a hidden tab may run no
+// timers at all (Safari; Chrome's intensive throttling, its back/forward cache), so the checks before
+// and after it both find the page running; a hide count (hideCounter) breaks that step. So a
+// running-time wait can end late, never early.
 //
 // Not the program's clock (pauseclock.ts): that one stops only once the program has a call held while
 // paused (lifecycle.ts hold), so a page frozen while visible, before the program starts or between
@@ -23,6 +26,8 @@ export const STEP_MS = 250;
 export interface RunEnv {
   now(): number;
   running(): boolean;
+  /** How many times the page has gone hidden so far (hideCounter): a step across a hide doesn't count. */
+  hides(): number;
   setInterval(f: () => void, ms: number): unknown;
   clearInterval(id: unknown): void;
 }
@@ -34,10 +39,26 @@ export function pageRunning(): boolean {
   return (g.document?.visibilityState ?? "visible") === "visible" && !(g.pauseState?.().paused ?? false);
 }
 
+/** Counts the page's hides: `doc`'s visibilitychange to hidden and its freeze (Chrome's page
+ * lifecycle), `win`'s pagehide (the back/forward cache). Without them (a worker, node), none. */
+export function hideCounter(doc: any, win: any): () => number {
+  let n = 0;
+  doc?.addEventListener?.("visibilitychange", () => {
+    if (doc.visibilityState === "hidden") n++;
+  });
+  doc?.addEventListener?.("freeze", () => n++);
+  win?.addEventListener?.("pagehide", () => n++);
+  return () => n;
+}
+
+/** The page's hides since this module loaded (with the page: gpuloss.ts imports it). */
+export const pageHides: () => number = hideCounter((globalThis as any).document, globalThis);
+
 /** The page's own clock, state and timers. */
 export const pageEnv: RunEnv = {
   now: () => performance.now(),
   running: pageRunning,
+  hides: pageHides,
   setInterval: (f, ms) => setInterval(f, ms),
   clearInterval: (id) => clearInterval(id as any),
 };
@@ -48,20 +69,24 @@ export class RunningTime {
   ran = 0;
   private last: number;
   private wasRunning: boolean;
+  private hides: number;
 
   constructor(private env: RunEnv) {
     this.last = env.now();
     this.wasRunning = env.running();
+    this.hides = env.hides();
   }
 
-  /** Counts the time since the last check (at most STEP_MS of it) if the page ran at both checks.
-   * Returns the running time so far. */
+  /** Counts the time since the last check (at most STEP_MS of it) if the page ran at both checks and
+   * didn't go hidden between them. Returns the running time so far. */
   check(): number {
     const now = this.env.now();
     const running = this.env.running();
-    if (this.wasRunning && running) this.ran += Math.min(Math.max(0, now - this.last), STEP_MS);
+    const hides = this.env.hides();
+    if (this.wasRunning && running && hides === this.hides) this.ran += Math.min(Math.max(0, now - this.last), STEP_MS);
     this.last = now;
     this.wasRunning = running;
+    this.hides = hides;
     return this.ran;
   }
 }

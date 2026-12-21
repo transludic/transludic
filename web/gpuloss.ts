@@ -23,7 +23,7 @@
  * RunningTime). A program
  * that makes no d3d9 calls (paused, waiting for focus) is idle, not stuck: it's waited for. */
 
-import { afterRunning, pageEnv, pageRunning, RunningTime, type RunEnv } from "./runningtime.js";
+import { afterRunning, pageEnv, RunningTime, type RunEnv } from "./runningtime.js";
 
 export const DEVICE_OK = 0;
 export const DEVICE_LOST = 1;
@@ -43,6 +43,8 @@ export interface LossEnv {
   /** Whether the program can run now (the page visible, not paused): the time it is given to
    * Reset counts only then. */
   running(): boolean;
+  /** The page's hides so far (runningtime.ts hideCounter): no running time counts across one. */
+  hides(): number;
   setInterval(f: () => void, ms: number): unknown;
   clearInterval(id: unknown): void;
   /** The times of this tab's recent reloads for a lost device (sessionStorage). */
@@ -438,10 +440,7 @@ function browserEnv(): LossEnv {
         location.replace(url.href);
       }, 1500);
     },
-    now: () => performance.now(),
-    running: pageRunning,
-    setInterval: (f, ms) => setInterval(f, ms),
-    clearInterval: (id) => clearInterval(id as any),
+    ...pageEnv, // the page's clock, running state, hides and timers (runningtime.ts)
     reloads: {
       get() {
         try {

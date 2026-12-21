@@ -11,11 +11,19 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 
 const dir = mkdtempSync(join(tmpdir(), "runningtime-test-"));
-{
-  const src = readFileSync(new URL("./runningtime.ts", import.meta.url), "utf8");
-  writeFileSync(join(dir, "runningtime.js"), (await transformWithOxc(src, "runningtime.ts", { lang: "ts" })).code);
-}
-const { RunningTime, afterRunning, pageRunning, pageEnv, STEP_MS } = await import(join(dir, "runningtime.js"));
+const ts = async (name) => {
+  const src = readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8");
+  writeFileSync(join(dir, `${name}.js`), (await transformWithOxc(src, `${name}.ts`, { lang: "ts" })).code);
+};
+await ts("runningtime");
+// The page's document and window, there before runningtime.ts loads: its hide count (pageHides)
+// listens to them from then on, as on the page.
+const listeners = new Map();
+const on = (type, f) => (listeners.get(type) ?? listeners.set(type, []).get(type)).push(f);
+const fire = (type) => (listeners.get(type) ?? []).forEach((f) => f());
+const doc = { visibilityState: "visible", addEventListener: on };
+Object.assign(globalThis, { document: doc, window: { addEventListener: on }, addEventListener: on, location: { search: "", href: "http://x/" } });
+const { RunningTime, afterRunning, pageRunning, pageEnv, pageHides, hideCounter, STEP_MS } = await import(join(dir, "runningtime.js"));
 
 // ---- a fake page: time moves by hand, intervals run when it does
 function env({ running = true } = {}) {
@@ -23,9 +31,17 @@ function env({ running = true } = {}) {
     t: 0, timers: new Map(), next: 1,
     now: () => e.t,
     running: () => running,
+    hideCount: 0,
+    hides: () => e.hideCount,
     setRunning: (r) => (running = r),
     setInterval: (f, ms) => { const id = e.next++; e.timers.set(id, { f, ms, due: e.t + ms }); return id; },
     clearInterval: (id) => e.timers.delete(id),
+  };
+  // Hidden and shown again with no timer run between (Safari runs none in a hidden tab).
+  e.hideUnseen = (ms) => {
+    e.hideCount++;
+    e.t += ms;
+    for (const tm of e.timers.values()) tm.due = Math.max(tm.due, e.t);
   };
   e.advance = async (ms) => {
     const end = e.t + ms;
@@ -92,6 +108,66 @@ assert.equal(STEP_MS, 250);
   assert.equal(rh.check(), 0, "made hidden, shown by the first check: nothing");
   h.t = 1250;
   assert.equal(rh.check(), 250);
+}
+{
+  // A hide no check saw (ffp-owner's review of 07db6c349): a visible check, the page hidden with no
+  // timer run (Safari; Chrome's intensive throttling, its back/forward cache), shown, then a check:
+  // both checks found it running, but the step across the hide counts nothing.
+  const e = env(), r = new RunningTime(e);
+  e.t = 250;
+  assert.equal(r.check(), 250);
+  e.hideCount++;
+  e.t = 100_250;
+  assert.equal(r.check(), 250, "a step across an unseen hide counts nothing");
+  e.t = 100_500;
+  assert.equal(r.check(), 500, "the next step counts");
+  // Hides before the running time began don't matter.
+  const z = env();
+  z.hideCount = 3;
+  const rz = new RunningTime(z);
+  z.t = 250;
+  assert.equal(rz.check(), 250, "hides before it was made count nothing against it");
+  // afterRunning across an unseen hide: one step late, never early.
+  const a = env();
+  let fired = false;
+  afterRunning(a, 1000).done.then(() => (fired = true));
+  await a.advance(750);
+  a.hideUnseen(60_000);
+  await a.advance(0);
+  assert.equal(fired, false, "750 ms, and the step across the hide counts nothing");
+  await a.advance(250);
+  assert.equal(fired, true, "one step late");
+}
+{
+  // hideCounter: a visibilitychange to hidden, a freeze, a pagehide each count; a show doesn't.
+  const l = new Map();
+  const add = (type, f) => (l.get(type) ?? l.set(type, []).get(type)).push(f);
+  const fireTo = (type) => (l.get(type) ?? []).forEach((f) => f());
+  const d = { visibilityState: "visible", addEventListener: add };
+  const n = hideCounter(d, { addEventListener: add });
+  assert.equal(n(), 0);
+  d.visibilityState = "hidden";
+  fireTo("visibilitychange");
+  assert.equal(n(), 1, "hidden");
+  d.visibilityState = "visible";
+  fireTo("visibilitychange");
+  assert.equal(n(), 1, "a show isn't a hide");
+  fireTo("freeze");
+  assert.equal(n(), 2, "Chrome's freeze");
+  fireTo("pagehide");
+  assert.equal(n(), 3, "pagehide (the back/forward cache)");
+  assert.equal(hideCounter(undefined, undefined)(), 0, "no document or window (a worker, node): none");
+  // The page's own (pageHides, pageEnv.hides): listening to the page's document and window.
+  assert.equal(pageEnv.hides, pageHides);
+  const h0 = pageHides();
+  doc.visibilityState = "hidden";
+  fire("visibilitychange");
+  doc.visibilityState = "visible";
+  fire("visibilitychange");
+  assert.equal(pageHides(), h0 + 1, "the page's visibilitychange");
+  fire("freeze");
+  fire("pagehide");
+  assert.equal(pageHides(), h0 + 3, "the page's freeze and pagehide");
 }
 {
   // afterRunning: done after `ms` of running time; its check stops then, or when cancelled.
@@ -179,6 +255,31 @@ assert.equal(STEP_MS, 250);
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
   }
+}
+
+{
+  // lifecycle.ts's pause, through its globalThis.pauseState (the contract pageRunning reads): paused,
+  // the page doesn't run. A rename of pauseState or its `paused` fails here.
+  writeFileSync(join(dir, "audio.js"), "export function setAudioPaused() {}\n");
+  await ts("pauseclock");
+  await ts("lifecycle");
+  const { Pause } = await import(join(dir, "lifecycle.js"));
+  globalThis.document = doc;
+  doc.visibilityState = "visible";
+  const pause = new Pause(() => {});
+  assert.equal(pageRunning(), true);
+  globalThis.pauseGame(true);
+  assert.equal(pause.paused, true);
+  assert.equal(pageRunning(), false, "lifecycle.ts paused: the page doesn't run");
+  globalThis.pauseGame(false);
+  assert.equal(pageRunning(), true);
+  doc.visibilityState = "hidden";
+  fire("visibilitychange");
+  assert.equal(pause.paused, true, "lifecycle.ts pauses a hidden page");
+  doc.visibilityState = "visible";
+  assert.equal(pageRunning(), false, "paused for the hide until lifecycle.ts sees the show");
+  fire("visibilitychange");
+  assert.equal(pageRunning(), true);
 }
 
 console.log("runningtime_test: ok");

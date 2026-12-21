@@ -33,6 +33,8 @@ function env({ running = true, reloads = [] } = {}) {
     log: (s) => e.logs.push(s),
     reload: (notice, params) => e.reloaded.push({ notice, params }),
     now: () => e.t,
+    hideCount: 0, // runningtime.ts hideCounter: a test's hides by hand
+    hides: () => e.hideCount,
     setInterval: (f, ms) => { const id = e.next++; e.timers.set(id, { f, ms, due: e.t + ms }); return id; },
     clearInterval: (id) => e.timers.delete(id),
     reloads: { get: () => e.stored, set: (t) => (e.stored = t) },
