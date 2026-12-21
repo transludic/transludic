@@ -1513,15 +1513,22 @@ impl Fe<'_> {
         }
         let d = xr(i.op0_register());
         match m {
-            Addss | Subss | Mulss => {
+            Addss | Subss | Mulss | Divss => {
                 let a = self.xget(d, 0);
                 let op = match m {
                     Addss => Bin::FAdd,
                     Subss => Bin::FSub,
+                    // irsimd: divss.
+                    Divss => Bin::FDiv,
                     _ => Bin::FMul,
                 };
                 // Not `bin`: no integer folding.
                 let r = self.emit(Op::Bin(op, a, src[0]));
+                self.xset(d, 0, r);
+            }
+            // irsimd: sqrtss, the source's low single; lanes 1-3 kept (ir::Op::F32Sqrt).
+            Sqrtss => {
+                let r = self.emit(Op::F32Sqrt(src[0]));
                 self.xset(d, 0, r);
             }
             // Each lane all ones or 0 by the predicate (runtime sse.rs cmpps, cmp_pred): eq, lt,
@@ -2123,6 +2130,15 @@ impl Fe<'_> {
                     X87Rt::Yl2xp1
                 })));
                 self.emit(Op::X87(X87::Pop));
+            }
+            // irsimd: fxam, fprem, fprem1: the condition codes to S_FCC (ir::X87::Xam, Prem).
+            Fxam => {
+                let cc = self.emit(Op::X87(X87::Xam));
+                self.emit(Op::StoreState(S_FCC, cc));
+            }
+            Fprem | Fprem1 => {
+                let cc = self.emit(Op::X87(X87::Prem(c == Fprem1)));
+                self.emit(Op::StoreState(S_FCC, cc));
             }
             // No exception flags in the model (runtime interp_isa.rs: Fnclex | Fnop => {}).
             Fnclex | Fnop => {}
@@ -3071,15 +3087,19 @@ impl Fe<'_> {
                 vec![d[m & 3], d[m >> 2 & 3], s[m >> 4 & 3], s[m >> 6 & 3]]
             }
             // Bin::FAdd..: x86's NaN per lane, as the interpreter's (issue 2278).
-            Addps_xmm_xmmm128 | Subps_xmm_xmmm128 | Mulps_xmm_xmmm128 => {
+            Addps_xmm_xmmm128 | Subps_xmm_xmmm128 | Mulps_xmm_xmmm128 | Divps_xmm_xmmm128 => {
                 let op = match c {
                     Addps_xmm_xmmm128 => Bin::FAdd,
                     Subps_xmm_xmmm128 => Bin::FSub,
+                    // irsimd: divps.
+                    Divps_xmm_xmmm128 => Bin::FDiv,
                     _ => Bin::FMul,
                 };
                 // Not `bin`: no integer folding.
                 (0..n).map(|l| self.emit(Op::Bin(op, d[l], s[l]))).collect()
             }
+            // irsimd: sqrtps, each of the source's lanes (ir::Op::F32Sqrt).
+            Sqrtps_xmm_xmmm128 => (0..n).map(|l| self.emit(Op::F32Sqrt(s[l]))).collect(),
             c => unreachable!("vector form {c:?} (vec_code admits it)"),
         }
     }
@@ -4398,6 +4418,14 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Cvttps2dq
                 | Mnemonic::Cvtps2dq
                 | Mnemonic::Cvtss2si
+                // irsimd: lowered for tc first.
+                | Mnemonic::Divss
+                | Mnemonic::Divps
+                | Mnemonic::Sqrtss
+                | Mnemonic::Sqrtps
+                | Mnemonic::Fxam
+                | Mnemonic::Fprem
+                | Mnemonic::Fprem1
         )
         && i.code() != Code::Fld_m80fp
         && i.code() != Code::Packssdw_xmm_xmmm128
@@ -4722,6 +4750,9 @@ fn packed_code(c: Code) -> bool {
             | Addps_xmm_xmmm128
             | Subps_xmm_xmmm128
             | Mulps_xmm_xmmm128
+            // irsimd:
+            | Divps_xmm_xmmm128
+            | Sqrtps_xmm_xmmm128
             | Paddsw_mm_mmm64
             | Paddsw_xmm_xmmm128
             | Psubsw_mm_mmm64
@@ -4923,6 +4954,10 @@ fn x87_code(c: Code) -> bool {
             | Fsave_m108byte
             | Frstor_m94byte
             | Frstor_m108byte
+            // irsimd:
+            | Fxam
+            | Fprem
+            | Fprem1
     )
 }
 
@@ -4954,6 +4989,9 @@ fn is_sse_scalar(m: Mnemonic) -> bool {
     matches!(
         m,
         Movss | Addss | Subss | Mulss | Minss | Maxss | Rcpss | Rsqrtss | Cmpss
+            // irsimd:
+            | Divss
+            | Sqrtss
     )
 }
 

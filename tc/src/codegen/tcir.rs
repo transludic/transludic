@@ -174,7 +174,9 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Dec
             | Div
             | Divpd
+            | Divps
             | Divsd
+            | Divss
             | Emms
             | F2xm1
             | Fabs
@@ -219,6 +221,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fnstenv
             | Fnstsw
             | Fpatan
+            | Fprem
+            | Fprem1
             | Fptan
             | Frndint
             | Frstor
@@ -238,6 +242,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fucom
             | Fucomp
             | Fucompp
+            | Fxam
             | Fxch
             | Fyl2x
             | Fyl2xp1
@@ -401,7 +406,9 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Shrd
             | Shufps
             | Sqrtpd
+            | Sqrtps
             | Sqrtsd
+            | Sqrtss
             | Stc
             | Std
             | Stmxcsr

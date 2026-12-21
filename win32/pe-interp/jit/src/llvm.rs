@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -333,6 +333,31 @@ impl Lx<'_> {
                     );
                 }
                 let _ = writeln!(self.body, "  store double {me}r, ptr {out}, align 8");
+            }
+            // irsimd: fxam (ir::X87::Xam): physical register top & 7 (st[0] when empty), its
+            // class by the double's bits: zero C3, finite (a subnormal too: Normal in 80 bits)
+            // C2, infinity C2|C0, NaN C0; empty C3|C0; the sign bit to C1.
+            X87::Xam => {
+                let top = self.load_state(S_FTOP);
+                let (base, bias) = self.sbase(S_ST);
+                let (abs, inf) = (i64::MAX, 0x7ff0_0000_0000_0000i64);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}t = and i32 {top}, 7\n  {me}tx = zext i32 {me}t to i64\n  {me}ty = shl i64 {me}tx, 3\n  {me}tz = add i64 {me}ty, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}tz\n  {me}x = load i64, ptr {me}p, align 8\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
+                );
+            }
+            // irsimd: fprem, fprem1 (ir::X87::Prem): runtime fpu.rs FPU::remainder through its
+            // two externs, st(0) and st(1) in, the remainder to st(0), the condition codes the
+            // value.
+            X87::Prem(nearest) => {
+                let (p0, p1) = (format!("{me}p0"), format!("{me}p1"));
+                self.st_ptr(0, &p0);
+                self.st_ptr(1, &p1);
+                let n = nearest as u32;
+                let _ = writeln!(
+                    self.body,
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {p1}, align 8\n  {me}r = call double @tcir_fprem(double {me}x, double {me}y, i32 {n})\n  {me} = call i32 @tcir_fprem_cc(double {me}x, double {me}y, i32 {n})\n  store double {me}r, ptr {p0}, align 8"
+                );
             }
             X87::Pop => {
                 let top = self.load_state(S_FTOP);
@@ -717,6 +742,8 @@ impl Lx<'_> {
                         Bin::FAdd => Some("fadd"),
                         Bin::FSub => Some("fsub"),
                         Bin::FMul => Some("fmul"),
+                        // irsimd: divss, divps.
+                        Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
                         // ir::Bin::FAdd: x86's NaN when the result is one (LLVM leaves it open).
@@ -901,6 +928,14 @@ impl Lx<'_> {
                         self.body,
                         "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
                         self.bi
+                    );
+                }
+                // irsimd: sqrtss, sqrtps: x86's NaN when the result is one (ir::Op::F32Sqrt).
+                Op::F32Sqrt(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me}r = bitcast float {me}q to i32\n  {me}ra = and i32 {me}r, 2147483647\n  {me}rn = icmp ugt i32 {me}ra, 2139095040\n  {me}xa = and i32 {x}, 2147483647\n  {me}xn = icmp ugt i32 {me}xa, 2139095040\n  {me}xq = or i32 {x}, 4194304\n  {me}d = select i1 {me}xn, i32 {me}xq, i32 -4194304\n  {me} = select i1 {me}rn, i32 {me}d, i32 {me}r"
                     );
                 }
                 Op::RtF32(f, x) => {

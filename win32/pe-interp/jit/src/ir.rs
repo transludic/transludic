@@ -59,6 +59,10 @@ pub enum Bin {
     FAdd,
     FSub,
     FMul,
+    // irsimd: divss, divps (jit_supported keeps them out of the JIT's regions for now).
+    /// Single-precision a / b, as FAdd (x / 0 is a signed infinity, 0 / 0 and inf / inf the
+    /// default NaN).
+    FDiv,
     /// Single-precision ordered compares on the bit patterns, 1 or 0: a == b, a < b, a <= b
     /// (each false on a NaN), and unordered (either is a NaN).
     FEq,
@@ -230,6 +234,11 @@ pub enum Op {
     RdtscHi(V),
     /// The value: a runtime function of a single's bits (`RtF32`). tc only (its `tcir_*` extern).
     RtF32(RtF32, V),
+    // irsimd: sqrtss, sqrtps (tc only).
+    /// The value: the single's square root (bits), round to nearest, by SSE's NaN rules as
+    /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
+    /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
+    F32Sqrt(V),
     /// The value: 1 or 0 by a compare (`Bin::FEq`, `FLt`, `FLe`, `FUno`) of two doubles given
     /// by their halves: [a low, a high, b low, b high]. tc only (cmppd).
     FCmp64(Bin, [V; 4]),
@@ -336,6 +345,16 @@ pub enum X87 {
     /// default NaN 0xfff8_0000_0000_0000; -0 stays -0).
     /// The condition codes are left as they are.
     Un(FUn),
+    // irsimd: fxam, fprem, fprem1 (tc only).
+    /// The value: fxam's condition codes for st(0) (runtime fpu.rs FPU::examine_st0): its
+    /// class as an 80-bit register holds the double (a double's subnormal is Normal there),
+    /// C1 its sign; for an empty stack (top 8) C3|C0, C1 the sign of physical register 0's
+    /// stale contents, st[0]. The front end stores it in S_FCC.
+    Xam,
+    /// fprem (`false`) or fprem1 (`true`): st(0) = the partial remainder of st(0) by st(1);
+    /// the value: the condition codes (runtime fpu.rs FPU::remainder, native-exact) through
+    /// `tcir_fprem` and `tcir_fprem_cc`. The front end stores them in S_FCC.
+    Prem(bool),
 }
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
@@ -490,6 +509,9 @@ impl X87 {
                 | X87::St0I64Lo
                 | X87::St0I64Hi
                 | X87::Com(_)
+                // irsimd:
+                | X87::Xam
+                | X87::Prem(_)
         )
     }
 }
@@ -526,7 +548,7 @@ pub struct Region {
 
 impl Region {
     /// tc's coverage columns: the ops lowered as a call to the runtime helper Rust mode uses
-    /// (rdtsc, rcp/rsqrt, f2xm1 .. fyl2xp1, the x87 images, the atomic swap), and the exits
+    /// (rdtsc, rcp/rsqrt, f2xm1 .. fyl2xp1, fprem, the x87 images, the atomic swap), and the exits
     /// for the interpreter to step one instruction where Rust mode has a translation gap
     /// (EXIT_GAP: a trap, a divide error first in a block).
     pub fn helper_ops(&self) -> (u32, u32) {
@@ -538,7 +560,9 @@ impl Region {
                 | Op::RtF32(..)
                 | Op::FpuImage(..)
                 | Op::Swap { .. }
-                | Op::X87(X87::Rt(_)) => helpers += 1,
+                | Op::X87(X87::Rt(_))
+                // irsimd: fprem, fprem1 (tcir_fprem).
+                | Op::X87(X87::Prem(_)) => helpers += 1,
                 Op::Br(t) | Op::BrIf(_, t) if gap(t) => steps += 1,
                 _ => {}
             }
@@ -658,7 +682,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 | Op::Popcnt(x)
                 | Op::F32ToI32(x)
                 | Op::F32ToI32Near(x)
-                | Op::I32ToF32(x) => ok_v(*x, i),
+                | Op::I32ToF32(x)
+                // irsimd:
+                | Op::F32Sqrt(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),
@@ -684,7 +710,10 @@ pub fn verify(r: &Region) -> Result<(), String> {
                     | X87::St0I16
                     | X87::St0I32
                     | X87::St0I64Lo
-                    | X87::St0I64Hi,
+                    | X87::St0I64Hi
+                    // irsimd:
+                    | X87::Xam
+                    | X87::Prem(_),
                 ) => true,
                 Op::Load { addr, .. } => ok_v(*addr, i),
                 Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
