@@ -1,0 +1,481 @@
+//! Writes into compiled code from each path that can make one, each followed by an entry of the
+//! region holding that code: the new bytes must run (Intel SDM vol. 3A 11.6, self-modifying code:
+//! a write to a code byte takes effect for the instructions fetched after it). The programs run
+//! through the interpreter's block loop with the JIT as its block hook, as in a game, so what
+//! happens between two region entries (hook_exit, builtins, interpreted blocks, a turn hand-over)
+//! is the real path, not a test's stand-in.
+//!
+//! The target region B is `mov eax, imm32; ret` (B8 imm32 C3); each writer copies the dword at
+//! SRC into B's imm32 and then jumps to B through a register (so B is a region of its own, not a
+//! block of the writer's). Expected value: by MOV's definition (SDM vol. 2), eax is the dword
+//! the writer wrote. Each case writes a sequence of values that changes B's code, leaves it
+//! unchanged and restores an earlier value, recompiling B whenever a stale entry retired it, so
+//! that every round enters a compiled B.
+
+use std::cell::Cell;
+use std::sync::atomic::Ordering::Relaxed;
+
+use iced_x86::code_asm::*;
+use runtime::interp_api::{BlockExit, Flow, add_code_range, resume, set_block_hook, set_enabled};
+use runtime::{CPU, Cont, ContFn, Context, Memory};
+
+use crate::tests_exec::{DATA, DONE, STACK};
+use crate::tests_spin::{ARMED, BASE, BUMP, SPINS, other_thread};
+use crate::{EPOCH_MISSES, EPOCH_MODE, EPOCH_SKIPS, Ent, JIT, Jit, install_jit};
+
+const A: u32 = 0x2000;
+const B: u32 = 0x2100;
+const W: u32 = 0x2200;
+const THUNK: u32 = 0x2300;
+/// The dword the writers copy into B's imm32.
+const SRC: u32 = DATA + 0x200;
+const IAT: u32 = DATA + 0x300;
+/// B's code for the hand-over case: its imm32 is the dword at DATA, which tests_spin's "other
+/// thread" bumps at each hand-over.
+const BD: u32 = DATA - 1;
+const ORIG: u32 = 0x1111_1111;
+const BWRITE: u32 = 0x7100_0000;
+
+/// A builtin that writes B's imm32 from SRC through the guest memory slice (as winapi's
+/// memcpy-like builtins and loaders do), not through `Memory::write`.
+fn bwrite(ctx: &mut Context) -> Cont {
+    ctx.pop32(); // call_builtin's marker return address
+    let v = ctx.memory.read::<u32>(SRC).to_le_bytes();
+    let at = B as usize + 1;
+    ctx.memory.bytes[at..at + 4].copy_from_slice(&v);
+    Cont(Context::return_from_x86, 0)
+}
+
+static BLOCKS: &[(u32, ContFn)] = &[(BWRITE, bwrite)];
+
+thread_local! {
+    /// This thread's runs go through the JIT (the block hook is process-wide).
+    static ON: Cell<bool> = const { Cell::new(false) };
+}
+
+fn e2e_hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
+    if ON.with(Cell::get) {
+        crate::hook(ctx, pc)
+    } else {
+        None
+    }
+}
+
+type AsmFn = dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+fn put(ctx: &mut Context, at: u32, f: &AsmFn) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap();
+    for (o, b) in a.assemble(at as u64).unwrap().iter().enumerate() {
+        ctx.memory.write::<u8>(at + o as u32, *b);
+    }
+}
+
+fn new_ctx() -> Context {
+    set_enabled(true);
+    add_code_range(A, THUNK + 0x100, true);
+    add_code_range(BD, BD + 0x10, true);
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[])
+}
+
+/// `mov eax, imm32; ret` at `at`.
+fn put_b(ctx: &mut Context, at: u32, imm: u32) {
+    put(ctx, at, &move |a| {
+        a.mov(eax, imm)?;
+        a.ret()
+    });
+}
+
+/// Compile every head in `heads` that isn't compiled (a fresh Jit for this thread first).
+fn compile(ctx: &Context, heads: &[u32]) {
+    JIT.with(|j| {
+        let mut j = j.borrow_mut();
+        if j.is_none() {
+            let mut n = Jit::new(ctx).expect("a state slot");
+            n.sync = true;
+            install_jit(&mut *j, n);
+        }
+        let j = j.as_mut().unwrap();
+        let want: Vec<u32> = heads
+            .iter()
+            .copied()
+            .filter(|h| !matches!(j.map.get(h), Some(Ent::Done(_))))
+            .collect();
+        if want.is_empty() {
+            return;
+        }
+        for h in &want {
+            j.map.remove(h);
+            j.fast[crate::fast_slot(*h)] = (0, 0);
+        }
+        j.pending = want.clone();
+        j.compile_batch(ctx);
+        j.collect(true);
+        for h in &want {
+            assert!(
+                matches!(j.map.get(h), Some(Ent::Done(_))),
+                "{h:#x} not compiled"
+            );
+        }
+    });
+}
+
+/// Executions of the region at `pc` so far (0 if none is compiled there).
+fn execs(pc: u32) -> u64 {
+    JIT.with(|j| {
+        let j = j.borrow();
+        let j = j.as_ref().unwrap();
+        match j.map.get(&pc) {
+            Some(&Ent::Done(i)) => j.regions[i]
+                .as_ref()
+                .map_or(0, |r| r.counts.execs.load(Relaxed)),
+            _ => 0,
+        }
+    })
+}
+
+/// Run from `entry` through the block loop until it returns to DONE: eax.
+fn run(ctx: &mut Context, entry: u32) -> u32 {
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ecx, r.edx, r.esp) = (0, 0, 0, STACK);
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(0x2);
+    ctx.memory.write::<u32>(STACK, DONE);
+    let x = BlockExit {
+        at: entry,
+        next: entry,
+        flow: Flow::Next,
+        instrs: 0,
+    };
+    assert_eq!(resume(ctx, x), DONE, "returned elsewhere");
+    ctx.cpu.regs.eax
+}
+
+/// The values each case writes, in order: a change, the same again, another, the original back.
+const SEQ: [u32; 6] = [ORIG, 0x2222_2222, 0x2222_2222, 0x3333_3333, ORIG, 0x2222_2222];
+
+/// Run `setup`'s program from `entry` once per value of SEQ, `jit_heads` compiled before each
+/// round and `never` interpreted for good: eax must be the value written. `ran` are the regions
+/// that must have run in the JIT in every round (the writer, where the write is the JIT's).
+fn case(
+    name: &str,
+    setup: fn(&mut Context),
+    entry: u32,
+    heads: &[u32],
+    never: &[u32],
+    ran: &[u32],
+) {
+    let _serial = crate::tests_exec::serial();
+    set_block_hook(e2e_hook);
+    let name = name.to_string();
+    let (heads, never, ran) = (heads.to_vec(), never.to_vec(), ran.to_vec());
+    modes(&|_| std::thread::scope(|s| {
+        s.spawn(|| {
+            ON.with(|o| o.set(true));
+            let mut ctx = new_ctx();
+            setup(&mut ctx);
+            put_b(&mut ctx, B, ORIG);
+            for (k, &v) in SEQ.iter().enumerate() {
+                compile(&ctx, &heads);
+                JIT.with(|j| {
+                    let mut j = j.borrow_mut();
+                    let j = j.as_mut().unwrap();
+                    for h in &never {
+                        j.map.insert(*h, Ent::Never);
+                        j.fast[crate::fast_slot(*h)] = (0, 0);
+                    }
+                });
+                let before: Vec<u64> = ran.iter().map(|&h| execs(h)).collect();
+                ctx.memory.write::<u32>(SRC, v);
+                let eax = run(&mut ctx, entry);
+                assert_eq!(eax, v, "{name}: round {k}: ran B's old code");
+                assert_eq!(ctx.memory.read::<u32>(B + 1), v, "{name}: round {k}: not written");
+                for (h, b) in ran.iter().zip(before) {
+                    assert!(execs(*h) > b, "{name}: round {k}: {h:#x} didn't run in the JIT");
+                }
+            }
+            JIT.with(|j| j.borrow_mut().take());
+            ON.with(|o| o.set(false));
+        });
+    }));
+}
+
+/// `f` with each THESEUS_JIT_CODE_EPOCH mode: every entry checked (0), checks the epoch makes
+/// needless skipped (1, the default), skipped ones checked anyway (2: none may have changed).
+fn modes(f: &dyn Fn(u32)) {
+    for mode in [0, 1, 2] {
+        EPOCH_MODE.store(mode, Relaxed);
+        let missed = EPOCH_MISSES.load(Relaxed);
+        f(mode);
+        assert_eq!(EPOCH_MISSES.load(Relaxed), missed, "mode {mode}: a change the epoch missed");
+    }
+    EPOCH_MODE.store(1, Relaxed);
+}
+
+/// Unwritten code: a loop's region entered again at each poll exit (POLL back edges) skips its
+/// code check once the epoch has been checked at, and stays right (eax counts the loop).
+#[test]
+fn codewrite_epoch_skips_unwritten() {
+    let _serial = crate::tests_exec::serial();
+    set_block_hook(e2e_hook);
+    modes(&|mode| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ON.with(|o| o.set(true));
+                let mut ctx = new_ctx();
+                put(&mut ctx, A, &|a| {
+                    let mut l = a.create_label();
+                    a.mov(ecx, 64u32 * 20)?;
+                    a.xor(eax, eax)?;
+                    a.set_label(&mut l)?;
+                    a.add(eax, 3)?;
+                    a.dec(ecx)?;
+                    a.jnz(l)?;
+                    a.ret()
+                });
+                compile(&ctx, &[A, A + 7]);
+                let skips = EPOCH_SKIPS.load(Relaxed);
+                assert_eq!(run(&mut ctx, A), 3 * 64 * 20);
+                if mode == 1 {
+                    assert!(EPOCH_SKIPS.load(Relaxed) >= skips + 10, "no check skipped");
+                }
+                JIT.with(|j| j.borrow_mut().take());
+                ON.with(|o| o.set(false));
+            });
+        })
+    });
+}
+
+/// `mov edx, B; jmp edx`: on to B as a region exit (an indirect jump ends the region).
+fn to_b(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(edx, B)?;
+    a.jmp(edx)
+}
+
+/// A JIT store (a compiled region's `mov [mem], reg`) into another region's code, entered
+/// straight after the writer's exit.
+#[test]
+fn codewrite_jit_store() {
+    case(
+        "jit store",
+        |ctx| {
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(B + 1), ecx)?;
+                to_b(a)
+            })
+        },
+        A,
+        &[A, B],
+        &[],
+        &[A],
+    );
+}
+
+/// A JIT store a byte at a time, the last byte of B's imm32 first (the page check must see
+/// each store, wherever in the word it lands).
+#[test]
+fn codewrite_jit_store_bytes() {
+    case(
+        "jit store bytes",
+        |ctx| {
+            put(ctx, A, &|a| {
+                for k in (0..4).rev() {
+                    a.mov(cl, byte_ptr(SRC + k))?;
+                    a.mov(byte_ptr(B + 1 + k), cl)?;
+                }
+                to_b(a)
+            })
+        },
+        A,
+        &[A, B],
+        &[],
+        &[A],
+    );
+}
+
+/// An interpreted store (W is never compiled) into a compiled region's code.
+#[test]
+fn codewrite_interp_store() {
+    case(
+        "interpreted store",
+        |ctx| {
+            put(ctx, W, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(B + 1), ecx)?;
+                to_b(a)
+            })
+        },
+        W,
+        &[B],
+        &[W],
+        &[],
+    );
+}
+
+/// A builtin, called from a region (`call [IAT]` leaves it), writes the code through the
+/// memory slice; the call's return point is a region too, so nothing is interpreted between
+/// the builtin and B's entry.
+#[test]
+fn codewrite_builtin_from_region_exit() {
+    case(
+        "builtin after a region's call exit",
+        |ctx| {
+            ctx.memory.write::<u32>(IAT, BWRITE);
+            put(ctx, A, &|a| {
+                a.call(dword_ptr(IAT))?; // FF 15 imm32: 6 bytes
+                to_b(a)
+            })
+        },
+        A,
+        &[A, A + 6, B],
+        &[],
+        &[A],
+    );
+}
+
+/// The same builtin run in place from a region (`call THUNK`, `THUNK: jmp [IAT]`: lib.rs `ext`).
+#[test]
+fn codewrite_builtin_ext() {
+    case(
+        "builtin run in place (ext)",
+        |ctx| {
+            ctx.memory.write::<u32>(IAT, BWRITE);
+            put(ctx, THUNK, &|a| a.jmp(dword_ptr(IAT)));
+            put(ctx, A, &|a| {
+                a.call(THUNK as u64)?;
+                to_b(a)
+            })
+        },
+        A,
+        &[A, B],
+        &[],
+        &[A],
+    );
+}
+
+/// A store the region leaves to the interpreter (movsd: a string op, a fallback).
+#[test]
+fn codewrite_fallback_movsd() {
+    case(
+        "fallback movsd",
+        |ctx| {
+            put(ctx, A, &|a| {
+                a.mov(esi, SRC)?;
+                a.mov(edi, B + 1)?;
+                a.movsd()?;
+                to_b(a)
+            })
+        },
+        A,
+        &[A, B],
+        &[],
+        &[A],
+    );
+}
+
+/// A rep stosb fallback that writes B's imm32 one byte value at a time (all four bytes the
+/// low byte of SRC's dword, so SEQ's values, whose bytes repeat, come out whole).
+#[test]
+fn codewrite_fallback_rep_stosb() {
+    case(
+        "fallback rep stosb",
+        |ctx| {
+            put(ctx, A, &|a| {
+                a.mov(eax, dword_ptr(SRC))?;
+                a.mov(edi, B + 1)?;
+                a.mov(ecx, 4u32)?;
+                a.rep().stosb()?;
+                to_b(a)
+            })
+        },
+        A,
+        &[A, B],
+        &[],
+        &[A],
+    );
+}
+
+/// Another guest thread writes the code while this one hands the turn over (a `pause` in the
+/// region: the spin hook, tests_spin's other thread, adds BUMP to the dword at DATA, B's imm32
+/// here). B must run with each hand-over's write.
+#[test]
+fn codewrite_other_thread_at_hand_over() {
+    let _serial = crate::tests_exec::serial();
+    runtime::interrupt::set_spin_hook(other_thread);
+    set_block_hook(e2e_hook);
+    modes(&|_| std::thread::scope(|s| {
+        s.spawn(|| {
+            ON.with(|o| o.set(true));
+            let mut ctx = new_ctx();
+            put_b(&mut ctx, BD, ORIG);
+            put(&mut ctx, A, &|a| {
+                a.pause()?;
+                a.mov(edx, BD)?;
+                a.jmp(edx)
+            });
+            BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
+            for k in 0..4 {
+                compile(&ctx, &[A, BD]);
+                let want = ctx.memory.read::<u32>(DATA);
+                let a0 = execs(A);
+                SPINS.store(0, Relaxed);
+                ARMED.store(true, Relaxed);
+                let eax = run(&mut ctx, A);
+                ARMED.store(false, Relaxed);
+                let spins = SPINS.load(Relaxed);
+                assert!(spins >= 1, "round {k}: no hand-over");
+                assert!(execs(A) > a0, "round {k}: A didn't run in the JIT");
+                assert_eq!(
+                    eax,
+                    want.wrapping_add(spins * BUMP),
+                    "round {k}: ran B's code from before the other thread's write"
+                );
+            }
+            JIT.with(|j| j.borrow_mut().take());
+            ON.with(|o| o.set(false));
+        });
+    }));
+}
+
+/// The hand-over at a loop's back edge (every SPIN_EVERY back edges: runtime interp.rs), with
+/// the loop in a region: the other thread's write lands between the loop's polls.
+#[test]
+fn codewrite_other_thread_at_back_edge() {
+    let _serial = crate::tests_exec::serial();
+    runtime::interrupt::set_spin_hook(other_thread);
+    set_block_hook(e2e_hook);
+    modes(&|_| std::thread::scope(|s| {
+        s.spawn(|| {
+            ON.with(|o| o.set(true));
+            let mut ctx = new_ctx();
+            put_b(&mut ctx, BD, ORIG);
+            put(&mut ctx, A, &|a| {
+                let mut l = a.create_label();
+                a.mov(ecx, 4096u32 + 64)?;
+                a.set_label(&mut l)?;
+                a.dec(ecx)?;
+                a.jnz(l)?;
+                a.mov(edx, BD)?;
+                a.jmp(edx)
+            });
+            BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
+            for k in 0..4 {
+                compile(&ctx, &[A, A + 5, BD]);
+                let want = ctx.memory.read::<u32>(DATA);
+                SPINS.store(0, Relaxed);
+                ARMED.store(true, Relaxed);
+                let eax = run(&mut ctx, A);
+                ARMED.store(false, Relaxed);
+                let spins = SPINS.load(Relaxed);
+                assert!(spins >= 1, "round {k}: no hand-over");
+                assert_eq!(
+                    eax,
+                    want.wrapping_add(spins * BUMP),
+                    "round {k}: ran B's code from before the other thread's write"
+                );
+            }
+            JIT.with(|j| j.borrow_mut().take());
+            ON.with(|o| o.set(false));
+        });
+    }));
+}

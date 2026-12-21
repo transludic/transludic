@@ -74,6 +74,7 @@ pub fn serve(ctx: &mut Context) {
     if let Some(f) = HANDLER.get() {
         f(ctx);
     }
+    crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 }
 
 static PREEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -106,6 +107,7 @@ pub fn quantum_end() {
         Some(f) => f(),
         None => preempt(),
     }
+    crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 }
 
 static SPIN_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -125,6 +127,7 @@ pub fn spin_wait() {
             return;
         }
         f();
+        crate::code_epoch::bump(crate::code_epoch::Site::Turn);
     }
 }
 
@@ -285,6 +288,7 @@ pub fn loop_barrier() {
 fn safepoint() {
     if let Some(f) = SAFEPOINT_HOOK.get() {
         f();
+        crate::code_epoch::bump(crate::code_epoch::Site::Turn);
     }
 }
 

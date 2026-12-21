@@ -1185,6 +1185,9 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             }
             continue;
         }
+        // An interpreted block may write anything (code_epoch); none of its stores can reach
+        // a JIT region entered before it ends, so moving the epoch first is as good.
+        crate::code_epoch::bump(crate::code_epoch::Site::Interp);
         let blk = match last.take() {
             Some(b) => successor(ctx, &b, pc),
             None => block(ctx, pc),
