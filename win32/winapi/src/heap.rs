@@ -386,6 +386,12 @@ impl Heap {
             .is_some_and(|n| n.range().contains(&at))
     }
 
+    /// Whether `addr` is in one of the LFH's groups (tests).
+    #[cfg(test)]
+    pub fn is_lfh(&self, addr: u32) -> bool {
+        self.lfh_is_live(addr).is_some()
+    }
+
     /// Whether the block at `addr` is a large block (Wine's: a region of its own): a big block,
     /// or one the free list placed as a large block (LARGE_BLOCK).
     pub fn is_large(&self, addr: u32) -> bool {
@@ -724,6 +730,10 @@ struct FreeList {
     top: u32,
     /// The first block's header (`summary`'s walk of the first segment starts there).
     first: u32,
+    /// The data addresses of the busy blocks this list handed out, kept from the first
+    /// HeapValidate of a pointer on (Heap::is_busy_block builds it with one walk): None, and no
+    /// cost, for a heap that is never validated.
+    busy: Option<std::collections::BTreeSet<u32>>,
 }
 
 /// Largest block (with its header) kept in a bin.
@@ -758,6 +768,7 @@ impl FreeList {
             size,
             top: addr,
             first: start,
+            busy: None,
         }
     }
 
@@ -775,6 +786,9 @@ impl FreeList {
         let header = size | (size - 4 - requested);
         if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
             mem.write::<u32>(addr, header);
+            if let Some(busy) = &mut self.busy {
+                busy.insert(addr.wrapping_add(4));
+            }
             return Some(addr + 4);
         }
         // A large block's data is 32-byte aligned, at 32 mod 64 (pad: the free bytes left before
@@ -845,6 +859,9 @@ impl FreeList {
         mem.write::<u32>(addr, header);
         if size >= LARGE_BLOCK {
             self.large.insert(addr);
+        }
+        if let Some(busy) = &mut self.busy {
+            busy.insert(addr.wrapping_add(4));
         }
         Some(addr + 4)
     }
@@ -917,6 +934,9 @@ impl FreeList {
         if header & BINNED != 0 {
             log::warn!("ignoring double free");
             return;
+        }
+        if let Some(busy) = &mut self.busy {
+            busy.remove(&addr.wrapping_add(4));
         }
         if !self.large.is_empty() {
             self.large.remove(&addr);

@@ -375,7 +375,13 @@ fn draw_plan(
                 super::fill::set_px(dst_row, x, 1, bit);
                 continue;
             }
-            let mut px = if bmp_dst.bgrx {
+            // A BI_BITFIELDS destination packs each colour through its masks (Wine:
+            // dlls/win32u/dibdrv/primitives.c convert_to_32's put_field path), the X bits 0.
+            let mut px = if bmp_dst.bitfields {
+                super::fill::colorref_to_pixel(bmp_dst, [r, g, b])
+                    .unwrap_or(0)
+                    .to_le_bytes()
+            } else if bmp_dst.bgrx {
                 [b, g, r, if raw32 { a } else { 0 }]
             } else {
                 [r, g, b, 0xff]
@@ -453,10 +459,15 @@ pub fn SetDIBitsToDevice(
     };
     let bmp_dst = dc.bitmap.1.clone();
     let mode = dc.stretch_mode;
-    let dst_pt = dc.mapping.lp_to_dp(crate::POINT {
+    let mut dst_pt = dc.mapping.lp_to_dp(crate::POINT {
         x: xDest as i32,
         y: yDest as i32,
     });
+    // Wine: nulldrv_SetDIBitsToDevice: under LAYOUT_RTL the mirrored point is the right edge
+    // (dst.x -= cx - 1); the image itself isn't flipped.
+    if dc.mapping.layout & super::LAYOUT_RTL != 0 {
+        dst_pt.x = dst_pt.x.wrapping_sub((w as i32).wrapping_sub(1));
+    }
     drop(state);
     if lpvBits.addr == 0 {
         return 0;
@@ -625,8 +636,12 @@ fn put_rle(
         return 0;
     }
     let (iw, ih) = (iw.unsigned_abs(), ih.unsigned_abs());
-    // Wine callocs the decoded image (NULL: 0); one byte per pixel here.
+    // Wine callocs the decoded image (NULL: 0); one byte per pixel here, capped.
     let Some(len) = iw.checked_mul(ih).filter(|&n| n <= 0x400_0000) else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image larger than 0x4000000 decoded pixels: refused (0), where Wine tries the allocation"
+        );
         return 0;
     };
     // src.visrect: (x_src, 0, cx, cy) cut to the decoded image.
@@ -695,6 +710,10 @@ fn put_rle(
         .process_heap
         .try_alloc(&mut ctx.memory, scratch_len.max(1))
     else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image: no guest-heap room for the decoded scratch image: refused (0)"
+        );
         return 0;
     };
     for y in 0..ih {
@@ -1065,6 +1084,7 @@ pub fn StretchDIBits(
         return 0;
     };
     let bmp_dst = dc.bitmap.1.clone();
+    let layout = dc.mapping.layout;
     let mode = dc.stretch_mode;
     let p0 = dc.mapping.lp_to_dp(crate::POINT { x: xDest, y: yDest });
     let p1 = dc.mapping.lp_to_dp(crate::POINT {
@@ -1084,14 +1104,19 @@ pub fn StretchDIBits(
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    // (No DC here has a right-to-left layout, so NOMIRRORBITMAP has nothing to undo.)
-    let rop = rop & !NOMIRRORBITMAP;
-    let dst = (
+    // Wine: dlls/win32u/dib.c nulldrv_StretchDIBits: under LAYOUT_RTL with NOMIRRORBITMAP the
+    // mirrored destination (a negative width) is un-flipped (x += width, width = -width).
+    let mut dst = (
         p0.x,
         p0.y,
         p1.x.saturating_sub(p0.x),
         p1.y.saturating_sub(p0.y),
     );
+    if layout & super::LAYOUT_RTL != 0 && rop & NOMIRRORBITMAP != 0 {
+        dst.0 = dst.0.saturating_add(dst.2);
+        dst.2 = dst.2.saturating_neg();
+    }
+    let rop = rop & !NOMIRRORBITMAP;
     let Some((dst, src)) = super::stretch_wine::stretch_dibits_coords(
         dst,
         (xSrc, ySrc, wSrc, hSrc),

@@ -113,6 +113,7 @@ in their comments.
     pixelformat.rs (when present)
   win32/winapi/src/user32/:
     combo.rs
+    cursoricon.rs (when present)
     dce.rs
     dialog.rs
     dialog_wine.rs
