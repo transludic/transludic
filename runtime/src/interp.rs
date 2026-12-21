@@ -1308,6 +1308,8 @@ mod tests_exit_flags;
 mod tests_hook_heads;
 #[cfg(test)]
 mod tests_locked;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_maskmov;
 #[cfg(test)]
 mod tests_mfence;
 #[cfg(test)]
