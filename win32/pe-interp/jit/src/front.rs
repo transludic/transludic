@@ -86,6 +86,14 @@ impl Formed {
     pub fn blocks(&self) -> usize {
         self.blocks.len()
     }
+
+    /// Each block's address, instruction count and inline frame (0: the region's own level).
+    pub fn block_list(&self) -> Vec<(u32, u32, u32)> {
+        self.blocks
+            .iter()
+            .map(|b| (b.pc, (b.to - b.from) as u32, b.frame))
+            .collect()
+    }
 }
 
 fn is_jcc_or_jmp(m: Mnemonic) -> bool {

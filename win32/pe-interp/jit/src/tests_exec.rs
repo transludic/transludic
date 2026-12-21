@@ -4,12 +4,14 @@
 //! wrote), from many starting states. The interpreter is the oracle here, as in THESEUS_JIT=2.
 
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use runtime::interp_api::{add_code_range, set_enabled};
 use runtime::{CPU, Context, Flags, Memory};
 
+use crate::{CompLog, KEEP_RETIRED, NAMES, RETIRED_RECS, dump};
 use crate::{
     Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, SLOT, SLOTS, Slots, diff_run, form_region, front,
     hook, install_jit, thread_gone,
@@ -1365,6 +1367,60 @@ fn hook_stale_retire_and_cap() {
     with_jit(|j| assert!(matches!(j.map.get(&CODE), Some(Ent::Never))));
     assert!(!hook_until_run(&mut ctx), "compiled again past MAX_STALE");
     JIT.with(|j| j.borrow_mut().take());
+}
+
+/// THESEUS_JIT_COMPLOG and THESEUS_JIT_DUMP: a line per published region (its head, blocks and
+/// batch), and the dump keeps a retired region, by the same id. The perf map's name is the head.
+#[test]
+fn complog_dump_and_names() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(format!("jit-complog-{}", std::process::id()));
+    let log: &'static CompLog = Box::leak(Box::new(
+        CompLog::create(path.as_os_str()).expect("the log"),
+    ));
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    KEEP_RETIRED.store(true, Relaxed);
+    NAMES.store(true, Relaxed);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.log_to = Some(log);
+    j.ever_covered.insert(CODE);
+    j.pending = vec![CODE];
+    let (batch, bytes) = j.form_batch(&ctx).expect("formed");
+    NAMES.store(false, Relaxed);
+    let sym = format!("r_{CODE:x}");
+    assert!(
+        bytes.windows(sym.len()).any(|w| w == sym.as_bytes()),
+        "no function name {sym}"
+    );
+    let (blocks, instrs) = (batch.regions[0].blocks, batch.regions[0].instrs.len());
+    j.publish(batch, wasmtime::Module::new(crate::engine(), &bytes));
+    drop(j); // its thread is gone: the region is retired
+    KEEP_RETIRED.store(false, Relaxed);
+    let text = std::fs::read_to_string(&path).expect("the log's text");
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let c: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!(c.len(), 14, "{text}");
+    assert_eq!(c[9], format!("{CODE:x}"));
+    assert_eq!(c[10], "1", "was_covered");
+    assert!(c[11].parse::<u32>().expect("wasm bytes") > 0);
+    assert_eq!(c[12], instrs.to_string());
+    let list: Vec<Vec<&str>> = c[13].split(',').map(|b| b.split(':').collect()).collect();
+    assert_eq!(list.len() as u32, blocks);
+    assert_eq!(list[0][0], format!("{CODE:x}"));
+    let sum: usize = list.iter().map(|b| b[1].parse::<usize>().expect("n")).sum();
+    assert_eq!(sum, instrs, "the blocks' instructions aren't the region's");
+    let recs = std::mem::take(&mut *RETIRED_RECS.lock().unwrap_or_else(|e| e.into_inner()));
+    let id = format!(" id={} retired", c[0]);
+    let d = dump(&[], &recs);
+    assert!(
+        d.lines()
+            .any(|l| l.starts_with(&format!("{CODE:#x} ")) && l.ends_with(&id)),
+        "{id} not in {d}"
+    );
 }
 
 /// A pending interrupt: `hook` declines, so the interpreter serves it where it would.

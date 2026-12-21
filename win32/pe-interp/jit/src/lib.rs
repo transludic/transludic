@@ -7,7 +7,10 @@
 //! THESEUS_JIT_HOT (default HOT_DEFAULT, 1000) is the compile threshold, THESEUS_JIT_BATCH (default 8) the
 //! regions per module, THESEUS_JIT_POLL (default 64) the back edges a region takes before it
 //! lets the host poll. THESEUS_JIT_PERFMAP=1 writes /tmp/perf-<pid>.map (feature `perfmap`).
-//! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first.
+//! Its symbols end in `r_<head pc>`.
+//! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first, the retired ones
+//! (stale, or their thread gone: the guest's main thread is by then) too, marked `retired`.
+//! THESEUS_JIT_COMPLOG=<file> logs each region as it is published (`complog_line`).
 //!
 //! Compiles run in the background: a batch is formed, lowered and emitted on the guest thread
 //! (with its code bytes captured), and `Module::new` runs on THESEUS_JIT_THREADS (default 1)
@@ -61,8 +64,8 @@ mod tests_x87;
 mod tests_x87nan;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
@@ -140,6 +143,8 @@ const FLUSH_DEAD: u32 = 64;
 
 /// One compiled region, for the report and the dump.
 struct Rec {
+    /// Its number in publish order, over all threads (the compile log's and the dump's `id`).
+    id: u64,
     pc: u32,
     blocks: u32,
     instrs_static: u32,
@@ -178,6 +183,10 @@ static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static COMPILE_FAILS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_DECLINES: AtomicU64 = AtomicU64::new(0);
 
+/// With THESEUS_JIT_DUMP, the retired regions' records, for the dump (issue 2633).
+static RETIRED_RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
+static KEEP_RETIRED: AtomicBool = AtomicBool::new(false);
+
 /// Take the record whose counts are `counts` out of RECS, its numbers into RETIRED.
 fn retire_rec(counts: &Arc<Counts>) {
     let mut recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,7 +205,64 @@ fn retire_rec(counts: &Arc<Counts>) {
     t.2.xmm |= r.stats.xmm;
     t.3 += r.counts.execs.load(Relaxed);
     t.4 += r.counts.instrs.load(Relaxed);
+    drop(t);
+    if KEEP_RETIRED.load(Relaxed) {
+        RETIRED_RECS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(r);
+    }
 }
+
+/// THESEUS_JIT_COMPLOG's file, and the time its times count from.
+struct CompLog {
+    file: Mutex<std::fs::File>,
+    start: Instant,
+}
+
+impl CompLog {
+    fn create(path: &std::ffi::OsStr) -> std::io::Result<CompLog> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        let start = Instant::now();
+        let unix = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        writeln!(
+            file,
+            "# start_unix={:.6}\n#id\tasked_ms\tstarted_ms\tpublished_ms\tthread\tslot\tbatch\tin_batch\tmodule_ns\thead\twas_covered\twasm_bytes\tinstrs\tblocks(pc:instrs:frame)",
+            unix.as_secs_f64()
+        )?;
+        Ok(CompLog {
+            file: Mutex::new(file),
+            start,
+        })
+    }
+
+    fn write(&self, s: &str) {
+        use std::io::Write;
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = f.write_all(s.as_bytes()) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("jit: THESEUS_JIT_COMPLOG: {e}"));
+        }
+    }
+
+    fn ms(&self, t: Instant) -> f64 {
+        t.saturating_duration_since(self.start).as_secs_f64() * 1e3
+    }
+}
+
+/// None unless THESEUS_JIT_COMPLOG names a file that can be written.
+fn complog() -> Option<&'static CompLog> {
+    static LOG: OnceLock<Option<CompLog>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = envvar::var_os("THESEUS_JIT_COMPLOG")?;
+        CompLog::create(&path)
+            .inspect_err(|e| eprintln!("jit: THESEUS_JIT_COMPLOG: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
 static COMPILES: AtomicU64 = AtomicU64::new(0);
 static MODULES: AtomicU64 = AtomicU64::new(0);
 static NS_LOWER: AtomicU64 = AtomicU64::new(0);
@@ -263,6 +329,8 @@ static Q_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static COVERED: AtomicU64 = AtomicU64::new(0);
 static COVERED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static STATS: AtomicU32 = AtomicU32::new(0);
+/// Name the regions' functions by their head pc (THESEUS_JIT_PERFMAP: the map's symbols).
+static NAMES: AtomicBool = AtomicBool::new(false);
 /// THESEUS_JIT_STATS=1: exits at the region's own level by flow (next, jump, call, ret), and
 /// those whose target is itself a compiled region (what linking regions would keep in wasm).
 static EXITS_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -300,6 +368,9 @@ pub fn install() {
         u32::from(env_u32("THESEUS_JIT_EXT_VERIFY").unwrap_or(0) != 0),
         Relaxed,
     );
+    KEEP_RETIRED.store(envvar::var_os("THESEUS_JIT_DUMP").is_some(), Relaxed);
+    NAMES.store(envvar::var_os("THESEUS_JIT_PERFMAP").is_some(), Relaxed);
+    complog();
     MODE.store(mode, Relaxed);
     if mode == 2 {
         diffwin::configure();
@@ -517,6 +588,12 @@ struct Ready {
     code: Vec<(u32, Box<[u8]>)>,
     /// Its blocks' addresses but its own: heads it covers (`Ent::Covered`).
     covers: Vec<u32>,
+    /// For the compile log (empty without it): its blocks, and whether its head was ever
+    /// `Ent::Covered` on this thread.
+    block_list: Vec<(u32, u32, u32)>,
+    was_covered: bool,
+    /// Its function's wasm bytes.
+    wasm_bytes: u32,
 }
 
 /// One module's regions, in export order, and when it was requested.
@@ -525,6 +602,9 @@ struct Batch {
     /// The heads made `Ent::Covered` while it is in flight.
     covered: Vec<u32>,
     asked: Instant,
+    /// When its `Module::new` started, and how long that took.
+    started: Instant,
+    module_ns: u64,
 }
 
 // ---- The compile queue.
@@ -539,6 +619,8 @@ struct Job {
 struct Built {
     id: u64,
     module: wasmtime::Result<Module>,
+    started: Instant,
+    module_ns: u64,
 }
 
 /// The queue in front of the compile threads, which are started on first use: bounded at
@@ -563,9 +645,15 @@ fn queue() -> &'static mpsc::SyncSender<Job> {
                         Q_LEN.fetch_sub(1, Relaxed);
                         let t = Instant::now();
                         let module = Module::new(engine(), &job.bytes);
-                        NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                        let ns = t.elapsed().as_nanos() as u64;
+                        NS_MODULE.fetch_add(ns, Relaxed);
                         // The guest thread may have gone: its module is dropped.
-                        let _ = job.reply.send(Built { id: job.id, module });
+                        let _ = job.reply.send(Built {
+                            id: job.id,
+                            module,
+                            started: t,
+                            module_ns: ns,
+                        });
                     }
                 })
                 .expect("JIT compile thread");
@@ -618,6 +706,10 @@ struct Jit {
     built: (mpsc::Sender<Built>, mpsc::Receiver<Built>),
     /// Compile with the difftest's store log (THESEUS_JIT=2; the tests set it).
     log_stores: bool,
+    /// The compile log (`complog`; the tests set their own), and with it the heads that were
+    /// ever `Ent::Covered` here.
+    log_to: Option<&'static CompLog>,
+    ever_covered: HashSet<u32>,
     /// The back edges the last `exec` counted (`back_edges`), for the difftest.
     back: u32,
 }
@@ -661,8 +753,40 @@ fn thread_gone() {
     });
 }
 
+/// Region `r`'s line in the compile log (columns: `CompLog::create`): `times` are when its batch
+/// was asked for, started compiling and was published (ms); `of` its thread's state slot, its
+/// batch's number on that thread, the regions in the batch and the batch's `Module::new` ns.
+fn complog_line(id: u64, times: [f64; 3], of: (u32, u64, usize, u64), r: &Ready) -> String {
+    let [asked, started, published] = times;
+    let (slot, batch, in_batch, ns) = of;
+    let thread = std::thread::current();
+    let blocks: Vec<String> = r
+        .block_list
+        .iter()
+        .map(|(pc, n, frame)| format!("{pc:x}:{n}:{frame}"))
+        .collect();
+    format!(
+        "{id}\t{asked:.3}\t{started:.3}\t{published:.3}\t{}\t{slot}\t{batch}\t{in_batch}\t{ns}\t{:x}\t{}\t{}\t{}\t{}\n",
+        thread.name().unwrap_or("?"),
+        r.pc,
+        u32::from(r.was_covered),
+        r.wasm_bytes,
+        r.instrs.len(),
+        blocks.join(",")
+    )
+}
+
 impl Drop for Jit {
     fn drop(&mut self) {
+        if let Some(log) = self.log_to
+            && !self.inflight.is_empty()
+        {
+            log.write(&format!(
+                "# slot {} gone with {} batches in flight\n",
+                self.slot,
+                self.inflight.len()
+            ));
+        }
         for r in self.regions.iter().flatten() {
             retire_rec(&r.counts);
         }
@@ -1066,6 +1190,8 @@ impl Jit {
             next_id: 0,
             built: mpsc::channel(),
             log_stores: MODE.load(Relaxed) == 2,
+            log_to: complog(),
+            ever_covered: HashSet::new(),
             back: 0,
         })
     }
@@ -1078,13 +1204,15 @@ impl Jit {
             Q_FULL.fetch_add(1, Relaxed);
             return;
         }
-        let Some((batch, bytes)) = self.form_batch(ctx) else {
+        let Some((mut batch, bytes)) = self.form_batch(ctx) else {
             return;
         };
         if self.sync {
             let t = Instant::now();
             let module = Module::new(self.store.engine(), &bytes);
-            NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            batch.started = t;
+            batch.module_ns = t.elapsed().as_nanos() as u64;
+            NS_MODULE.fetch_add(batch.module_ns, Relaxed);
             self.publish(batch, module);
             return;
         }
@@ -1110,7 +1238,6 @@ impl Jit {
         for r in &batch.regions {
             self.map.insert(r.pc, Ent::InFlight(0));
         }
-        let mut batch = batch;
         for r in &batch.regions {
             for &h in &r.covers {
                 let e = self.map.entry(h).or_insert(Ent::Count(0));
@@ -1121,6 +1248,9 @@ impl Jit {
             }
         }
         COVERED.fetch_add(batch.covered.len() as u64, Relaxed);
+        if self.log_to.is_some() {
+            self.ever_covered.extend(&batch.covered);
+        }
         self.inflight.insert(id, batch);
     }
 
@@ -1151,7 +1281,11 @@ impl Jit {
                 .collect();
             covers.sort_unstable();
             covers.dedup();
+            let logged = self.log_to.is_some();
             regions.push(Ready {
+                block_list: if logged { f.block_list() } else { Vec::new() },
+                was_covered: logged && self.ever_covered.contains(&pc),
+                wasm_bytes: 0,
                 covers,
                 pc: r.pc,
                 blocks: r.blocks.len() as u32,
@@ -1169,15 +1303,22 @@ impl Jit {
             guest_off: 0,
             shared: false,
             log_stores: self.log_stores,
+            names: NAMES.load(Relaxed),
         };
         let refs: Vec<&ir::Region> = irs.iter().collect();
-        let bytes = wasm::emit_module(&refs, &opts);
+        let (bytes, sizes) = wasm::emit_module(&refs, &opts);
+        for (r, n) in regions.iter_mut().zip(sizes) {
+            r.wasm_bytes = n;
+        }
         NS_LOWER.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         WASM_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+        let now = Instant::now();
         let batch = Batch {
             regions,
             covered: Vec::new(),
-            asked: Instant::now(),
+            asked: now,
+            started: now,
+            module_ns: 0,
         };
         Some((batch, bytes))
     }
@@ -1212,6 +1353,9 @@ impl Jit {
         let id = self.next_mod;
         self.next_mod += 1;
         let mut live = 0;
+        let mut lines = String::new();
+        let (asked, started, module_ns) = (batch.asked, batch.started, batch.module_ns);
+        let in_batch = batch.regions.len();
         let mut info = InstructionInfoFactory::new();
         for (k, r) in batch.regions.into_iter().enumerate() {
             let func = match inst.get_typed_func::<i32, i32>(&mut self.store, &format!("r{k}")) {
@@ -1222,7 +1366,14 @@ impl Jit {
                 }
             };
             let counts = Arc::new(Counts::default());
+            let rec_id = COMPILES.fetch_add(1, Relaxed);
+            if let Some(log) = self.log_to {
+                let times = [asked, started, t].map(|x| log.ms(x));
+                let of = (self.slot, id, in_batch, module_ns);
+                lines += &complog_line(rec_id, times, of, &r);
+            }
             RECS.lock().unwrap_or_else(|e| e.into_inner()).push(Rec {
+                id: rec_id,
                 pc: r.pc,
                 blocks: r.blocks,
                 instrs_static: r.instrs.len() as u32,
@@ -1255,8 +1406,12 @@ impl Jit {
             };
             self.map.insert(r.pc, Ent::Done(i));
             self.fast[fast_slot(r.pc)] = (r.pc, i as u32 + 1);
-            COMPILES.fetch_add(1, Relaxed);
             live += 1;
+        }
+        if let Some(log) = self.log_to
+            && !lines.is_empty()
+        {
+            log.write(&lines);
         }
         if live > 0 {
             self.mods.insert(id, (module, live));
@@ -1357,9 +1512,11 @@ impl Jit {
                 self.built.1.try_recv().ok()
             };
             let Some(b) = b else { return };
-            let Some(batch) = self.inflight.remove(&b.id) else {
+            let Some(mut batch) = self.inflight.remove(&b.id) else {
                 continue;
             };
+            batch.started = b.started;
+            batch.module_ns = b.module_ns;
             NS_WAIT.fetch_add(batch.asked.elapsed().as_nanos() as u64, Relaxed);
             Q_DONE.fetch_add(1, Relaxed);
             self.publish(batch, b.module);
@@ -2289,12 +2446,22 @@ extern "C" fn report() {
         COVERED_ENTRIES.load(Relaxed)
     );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
-        let mut v: Vec<&Rec> = recs.iter().collect();
-        v.sort_by_key(|r| std::cmp::Reverse(r.counts.instrs.load(Relaxed)));
-        let mut s = String::new();
-        for r in v {
-            s += &format!(
-                "{:#x} execs={} instrs={} blocks={} n={} lowered={} fallbacks={} ops={}\n",
+        let retired = RETIRED_RECS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = std::fs::write(&path, dump(&recs, &retired)) {
+            eprintln!("jit: THESEUS_JIT_DUMP {path:?}: {e}");
+        }
+    }
+}
+
+/// THESEUS_JIT_DUMP's lines: a region each, by guest instructions run.
+fn dump(live: &[Rec], retired: &[Rec]) -> String {
+    let mut v: Vec<(&Rec, &str)> = live.iter().map(|r| (r, "")).collect();
+    v.extend(retired.iter().map(|r| (r, " retired")));
+    v.sort_by_key(|(r, _)| std::cmp::Reverse(r.counts.instrs.load(Relaxed)));
+    v.iter()
+        .map(|(r, note)| {
+            format!(
+                "{:#x} execs={} instrs={} blocks={} n={} lowered={} fallbacks={} ops={} id={}{note}\n",
                 r.pc,
                 r.counts.execs.load(Relaxed),
                 r.counts.instrs.load(Relaxed),
@@ -2303,8 +2470,8 @@ extern "C" fn report() {
                 r.stats.lowered,
                 r.stats.fallbacks,
                 r.stats.ops,
-            );
-        }
-        let _ = std::fs::write(path, s);
-    }
+                r.id,
+            )
+        })
+        .collect()
 }
