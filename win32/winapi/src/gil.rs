@@ -1697,7 +1697,10 @@ mod tests {
     fn yields_move_when_handing_over(parked: bool) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        watchdog(20);
+        // A hang guard only (issue 2548): nothing below is timed, the waits are for states,
+        // and at a load of about nproc (buildq's nice 10, CPUWeight=1) a thread can go
+        // unscheduled for seconds. Below in_own_process's 300 s limit.
+        watchdog(60);
         if parked {
             crate::tfork::enable();
         }
@@ -1721,18 +1724,24 @@ mod tests {
         let y = runtime::yields();
         super::blocking(|| ());
         assert_ne!(runtime::yields(), y, "blocking");
-        // A waiter for yield_now (parked: a queued ticket; else WAITING).
-        let mut handed = false;
-        for _ in 0..10_000 {
-            let y = runtime::yields();
-            if super::yield_now() {
-                assert_ne!(runtime::yields(), y, "yield_now");
-                handed = true;
-                break;
-            }
+        // A waiter for yield_now (parked: a queued ticket, held from thread_created on; else
+        // WAITING, once the other thread is back from its sleep and asks for the turn or lock).
+        // Waited for, not tried for a fixed time (issue 2548: 10 000 x 100 us tries could pass
+        // with the other thread never scheduled). This thread keeps the turn or lock meanwhile,
+        // so a waiter, once there, stays until yield_now lets it in: one call must hand over.
+        while !(if parked {
+            super::others_queued()
+        } else {
+            super::WAITING.load(SeqCst) != 0
+        }) {
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
-        assert!(handed, "yield_now never found a waiter");
+        let y = runtime::yields();
+        assert!(
+            super::yield_now(),
+            "yield_now didn't hand over to a waiting thread"
+        );
+        assert_ne!(runtime::yields(), y, "yield_now");
         stop.store(true, SeqCst);
         while !ended.load(SeqCst) {
             super::blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)));
