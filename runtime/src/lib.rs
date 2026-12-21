@@ -15,6 +15,7 @@ mod interp;
 #[cfg(not(feature = "interp"))]
 #[path = "interp_off.rs"]
 mod interp;
+mod ir_mode;
 mod machine;
 mod mapping;
 mod memory;

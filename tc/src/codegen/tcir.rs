@@ -61,6 +61,21 @@ pub(super) fn ir_allowed(b: IrBlockers) -> bool {
     !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
 }
 
+/// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
+/// (`var`: the environment).
+fn unchecked(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let on: Vec<&str> = ["TC_ABI", "TC_REGMASK", "TC_CMP"]
+        .into_iter()
+        .filter(|k| var(k).as_deref() == Some("check"))
+        .collect();
+    (!on.is_empty()).then(|| {
+        format!(
+            "tc IR: {}=check: the functions compiled through the IR aren't checked, only the Rust ones",
+            on.join("=check, ")
+        )
+    })
+}
+
 /// TC_IR's selection, or None (Rust mode only).
 pub fn selection() -> Option<&'static Selection> {
     static SEL: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
@@ -161,6 +176,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cmpsd
             | Cmpss
             | Cmpsw
+            | Cmpxchg
+            | Cmpxchg8b
             | Comisd
             | Cpuid
             | Cvtdq2pd
@@ -176,8 +193,6 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvttss2si
             | Cwd
             | Cwde
-            | Cmpxchg
-            | Cmpxchg8b
             | Daa
             | Das
             | Dec
@@ -436,6 +451,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Unpcklpd
             | Unpcklps
             | Wait
+            | Xadd
             | Xchg
             | Xlatb
             | Xor
@@ -451,7 +467,6 @@ pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 /// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
 /// front end only as the latter: the interrupt flag, the ports, and a far return's selector
 /// (ignored in a flat DOS module).
-            | Xadd
 pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
@@ -722,6 +737,11 @@ impl CodeGen<'_> {
                 }
             }
         }
+        // A compile error with a runtime whose features IR functions would ignore.
+        self.line("runtime::ir_mode_check!();");
+        if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
+            log::warn!("{w}");
+        }
         for o in called.into_inner() {
             let name = Self::func_name(o);
             self.line(format!(
@@ -834,6 +854,25 @@ const BUILD_RS_MARK: &str = "// Written by tc (IR mode)";
 
 #[cfg(test)]
 mod tests {
+    /// The Rust-only self-checks are named in one warning; their other settings aren't.
+    #[test]
+    fn unchecked_diagnostics() {
+        let with = |vars: &[(&str, &str)]| {
+            super::unchecked(|k| {
+                let v = vars.iter().find(|(n, _)| *n == k)?;
+                Some(v.1.to_string())
+            })
+        };
+        assert_eq!(with(&[]), None);
+        assert_eq!(with(&[("TC_REGMASK", "0"), ("TC_ABI", "trust")]), None);
+        for k in ["TC_ABI", "TC_REGMASK", "TC_CMP"] {
+            let w = with(&[(k, "check")]).unwrap();
+            assert!(w.contains(&format!("{k}=check: ")), "{w}");
+        }
+        let w = with(&[("TC_CMP", "check"), ("TC_ABI", "check")]).unwrap();
+        assert!(w.contains("TC_ABI=check, TC_CMP=check: "), "{w}");
+    }
+
     /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
     #[test]
     fn ir_blockers() {
