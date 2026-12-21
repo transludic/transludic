@@ -571,7 +571,10 @@ pub fn SetFileTime(
 }
 
 /// BY_HANDLE_FILE_INFORMATION for an open file: its size, a normal file's attributes, one
-/// link, and zero times (GetFileTime), volume serial number and file index.
+/// link, zero times, and the volume serial number and file index GetVolumeInformation and
+/// GetFileInformationByHandleEx FileIdInfo report (byhandle_info.rs).
+// Wine: dlls/kernelbase/file.c GetFileInformationByHandle (FileAllInformation and
+// FileFsVolumeInformation: dwVolumeSerialNumber, nFileIndexHigh/Low from IndexNumber)
 #[win32_derive::dllexport]
 pub fn GetFileInformationByHandle(
     ctx: &mut Context,
@@ -607,16 +610,23 @@ pub fn GetFileInformationByHandle(
     // Wine: a regular file is FILE_ATTRIBUTE_ARCHIVE (tools/wineprobe/kernel32_k32cov.c); a
     // directory (opened with FILE_FLAG_BACKUP_SEMANTICS) FILE_ATTRIBUTE_DIRECTORY, size 0
     // (kernel32 tests file.c test_CreateFileA 1436-1442).
-    let dir = super::file::handle_path(hFile.to_raw()).is_some_and(|p| host::fs::is_dir(&p));
+    let path = super::file::handle_path(hFile.to_raw());
+    let dir = path.as_deref().is_some_and(host::fs::is_dir);
     let (attrs, len) = if dir {
         (FILE_ATTRIBUTE_DIRECTORY, 0)
     } else {
         (FILE_ATTRIBUTE_ARCHIVE, len)
     };
     put(0, attrs); // dwFileAttributes; then three FILETIMEs
-    put(32, (len >> 32) as u32); // nFileSizeHigh (after dwVolumeSerialNumber)
+    // ntdll tests file.c test_file_id_information 4446-4456 (passes on Windows): the serial
+    // and index are FileIdInfo's VolumeSerialNumber and FileId (issue 2536).
+    put(28, super::byhandle_info::volume_serial(path.as_deref())); // dwVolumeSerialNumber
+    put(32, (len >> 32) as u32); // nFileSizeHigh
     put(36, len as u32);
     put(40, 1); // nNumberOfLinks
+    let index = path.as_deref().map_or(1, super::byhandle_info::file_id);
+    put(44, (index >> 32) as u32); // nFileIndexHigh
+    put(48, index as u32); // nFileIndexLow
     true
 }
 

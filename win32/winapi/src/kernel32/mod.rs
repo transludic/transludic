@@ -132,6 +132,10 @@ mod sysinfo2;
 pub use sysinfo2::*;
 mod waitreg;
 pub use waitreg::*;
+mod hardlink;
+pub use hardlink::*;
+mod ntquery_file;
+pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_k32c;
 #[cfg(test)]
@@ -204,6 +208,8 @@ mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_info;
 #[cfg(test)]
+mod tests_hardlink;
+#[cfg(test)]
 mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
@@ -220,6 +226,8 @@ mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_k32byhandle;
 #[cfg(test)]
+mod tests_k32byhandle2;
+#[cfg(test)]
 mod tests_k32con;
 #[cfg(test)]
 mod tests_k32e;
@@ -229,6 +237,8 @@ mod tests_k32e_cov;
 mod tests_k32e_r1;
 #[cfg(test)]
 mod tests_k32e_refused;
+#[cfg(test)]
+mod tests_k32ntquery;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]
