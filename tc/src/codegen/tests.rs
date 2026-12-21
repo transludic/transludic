@@ -747,3 +747,55 @@ fn ir_split_chunks() {
         "{w}"
     );
 }
+
+#[test]
+fn ir_tc_allowlist() {
+    // Every mnemonic the front end's shared gate (front::supported) admits, over the one-byte,
+    // 0f, 0f 38 and 0f 3a maps with no, 66, f2, f3 and 9b (wait) prefixes, every ModRM byte and
+    // immediates/displacements of 0, 1 and all ones: tc lowers it only with a tc-mode test
+    // (tcir::tc_supported) or refuses it (tcir::JIT_ONLY); none may be neither, so a JIT
+    // lowering added later can't reach tc untested (issue 2592). JIT_ONLY lists only admitted
+    // mnemonics, none of them in tc_supported.
+    use super::tcir::{JIT_ONLY, tc_supported};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    use std::collections::BTreeSet;
+    let mut admitted: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<Mnemonic> = BTreeSet::new();
+    let mut bytes = Vec::with_capacity(20);
+    for pre in [&[][..], &[0x66], &[0xf2], &[0xf3], &[0x9b]] {
+        for map in [&[][..], &[0x0f], &[0x0f, 0x38], &[0x0f, 0x3a]] {
+            for op in 0..=255u8 {
+                for modrm in 0..=255u8 {
+                    for fill in [0x00u8, 0x01, 0xff] {
+                        bytes.clear();
+                        bytes.extend_from_slice(pre);
+                        bytes.extend_from_slice(map);
+                        bytes.extend_from_slice(&[op, modrm]);
+                        bytes.extend_from_slice(&[fill; 12]);
+                        let i = Decoder::with_ip(32, &bytes, 0x1000, DecoderOptions::NONE).decode();
+                        if i.is_invalid() || !crate::front::supported(&i) {
+                            continue;
+                        }
+                        let m = i.mnemonic();
+                        seen.insert(m);
+                        if !tc_supported(m) && !JIT_ONLY.contains(&m) {
+                            admitted.insert(format!("{m:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "front::supported() admits these, with no tc-mode test (tcir::tc_supported) and not \
+         listed as JIT only (tcir::JIT_ONLY): {admitted:?}"
+    );
+    let stale: Vec<_> = JIT_ONLY.iter().filter(|m| !seen.contains(m)).collect();
+    assert!(
+        stale.is_empty(),
+        "JIT_ONLY entries front::supported() never admits: {stale:?}"
+    );
+    let both: Vec<_> = JIT_ONLY.iter().filter(|&&m| tc_supported(m)).collect();
+    assert!(both.is_empty(), "both tc-tested and JIT only: {both:?}");
+}

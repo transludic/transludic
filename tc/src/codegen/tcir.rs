@@ -100,6 +100,339 @@ pub struct Ir {
     pub blockers: HashMap<u32, Vec<String>>,
 }
 
+/// The instructions tc lowers to the IR (with front::supported(), the front end's gate, which the
+/// JIT shares): only mnemonics a tc-mode executed test runs (theseus-jit tests_tcexec*.rs: the
+/// compiled function against the interpreter). A form the JIT lowers is tc's only once such a
+/// test covers it; until then the function stays Rust ("no tc test"), so a new JIT lowering
+/// never reaches tc untested (issue 2592: the JIT's scalar doubles did, on the JIT's state
+/// layout). ir_tc_allowlist (codegen tests.rs) fails on a mnemonic front::supported() admits
+/// that is neither here nor in JIT_ONLY.
+pub(super) fn tc_supported(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Adc | Add
+            | Addpd
+            | Addps
+            | Addsd
+            | Addss
+            | And
+            | Andnpd
+            | Andnps
+            | Andpd
+            | Andps
+            | Bsf
+            | Bsr
+            | Bt
+            | Btc
+            | Btr
+            | Bts
+            | Call
+            | Cbw
+            | Cdq
+            | Clc
+            | Cld
+            | Cmc
+            | Cmova
+            | Cmovae
+            | Cmovb
+            | Cmovbe
+            | Cmove
+            | Cmovg
+            | Cmovge
+            | Cmovl
+            | Cmovle
+            | Cmovne
+            | Cmovno
+            | Cmovnp
+            | Cmovns
+            | Cmovo
+            | Cmovp
+            | Cmovs
+            | Cmp
+            | Cmppd
+            | Cmpps
+            | Cmpsb
+            | Cmpsd
+            | Cmpss
+            | Cmpsw
+            | Comisd
+            | Cpuid
+            | Cvtdq2pd
+            | Cvtps2dq
+            | Cvtps2pi
+            | Cvtsd2si
+            | Cvtsi2sd
+            | Cvtsi2ss
+            | Cvtss2si
+            | Cvttps2dq
+            | Cvttps2pi
+            | Cvttsd2si
+            | Cvttss2si
+            | Cwd
+            | Cwde
+            | Dec
+            | Div
+            | Divpd
+            | Divsd
+            | Emms
+            | F2xm1
+            | Fabs
+            | Fadd
+            | Faddp
+            | Fchs
+            | Fcom
+            | Fcomp
+            | Fcompp
+            | Fcos
+            | Fdiv
+            | Fdivp
+            | Fdivr
+            | Fdivrp
+            | Fiadd
+            | Ficom
+            | Ficomp
+            | Fidiv
+            | Fidivr
+            | Fild
+            | Fimul
+            | Fist
+            | Fistp
+            | Fisub
+            | Fisubr
+            | Fld
+            | Fld1
+            | Fldcw
+            | Fldenv
+            | Fldl2e
+            | Fldl2t
+            | Fldlg2
+            | Fldln2
+            | Fldpi
+            | Fldz
+            | Fmul
+            | Fmulp
+            | Fnclex
+            | Fnop
+            | Fnsave
+            | Fnstcw
+            | Fnstenv
+            | Fnstsw
+            | Fpatan
+            | Fptan
+            | Frndint
+            | Frstor
+            | Fsave
+            | Fscale
+            | Fsin
+            | Fsincos
+            | Fsqrt
+            | Fst
+            | Fstenv
+            | Fstp
+            | Fsub
+            | Fsubp
+            | Fsubr
+            | Fsubrp
+            | Ftst
+            | Fucom
+            | Fucomp
+            | Fucompp
+            | Fxch
+            | Fyl2x
+            | Fyl2xp1
+            | Haddps
+            | Hsubps
+            | Idiv
+            | Imul
+            | Inc
+            | Int
+            | Int3
+            | Ja
+            | Jb
+            | Jbe
+            | Je
+            | Jecxz
+            | Jmp
+            | Jne
+            | Lds
+            | Lea
+            | Leave
+            | Les
+            | Lfence
+            | Lfs
+            | Lgs
+            | Lodsb
+            | Lodsd
+            | Lodsw
+            | Loop
+            | Loope
+            | Loopne
+            | Lss
+            | Maxpd
+            | Maxps
+            | Maxsd
+            | Maxss
+            | Mfence
+            | Minpd
+            | Minps
+            | Minsd
+            | Minss
+            | Mov
+            | Movapd
+            | Movaps
+            | Movd
+            | Movdqa
+            | Movdqu
+            | Movhlps
+            | Movhpd
+            | Movhps
+            | Movlhps
+            | Movlpd
+            | Movlps
+            | Movmskpd
+            | Movmskps
+            | Movntq
+            | Movq
+            | Movsb
+            | Movsd
+            | Movss
+            | Movsw
+            | Movsx
+            | Movupd
+            | Movups
+            | Movzx
+            | Mul
+            | Mulpd
+            | Mulps
+            | Mulsd
+            | Mulss
+            | Neg
+            | Nop
+            | Not
+            | Or
+            | Orpd
+            | Orps
+            | Packssdw
+            | Paddd
+            | Paddq
+            | Paddsw
+            | Paddw
+            | Pand
+            | Pandn
+            | Pause
+            | Pcmpeqd
+            | Pextrw
+            | Pinsrw
+            | Pmaxsw
+            | Pminsw
+            | Pmovmskb
+            | Pmulhuw
+            | Pmulhw
+            | Pmullw
+            | Pop
+            | Popad
+            | Popfd
+            | Por
+            | Prefetchnta
+            | Prefetcht0
+            | Prefetcht1
+            | Prefetcht2
+            | Pshufd
+            | Pslld
+            | Psllq
+            | Psllw
+            | Psrad
+            | Psraw
+            | Psrld
+            | Psrlq
+            | Psrlw
+            | Psubd
+            | Psubq
+            | Psubsw
+            | Psubusw
+            | Psubw
+            | Punpckhbw
+            | Punpckhdq
+            | Punpckhwd
+            | Punpcklbw
+            | Punpckldq
+            | Punpcklwd
+            | Push
+            | Pushad
+            | Pushfd
+            | Pxor
+            | Rcpps
+            | Rcpss
+            | Rcr
+            | Rdtsc
+            | Ret
+            | Rol
+            | Ror
+            | Rsqrtps
+            | Rsqrtss
+            | Sahf
+            | Sal
+            | Sar
+            | Sbb
+            | Scasb
+            | Scasd
+            | Scasw
+            | Seta
+            | Setae
+            | Setb
+            | Setbe
+            | Sete
+            | Setg
+            | Setge
+            | Setl
+            | Setle
+            | Setne
+            | Setno
+            | Setnp
+            | Setns
+            | Seto
+            | Setp
+            | Sets
+            | Sfence
+            | Shl
+            | Shld
+            | Shr
+            | Shrd
+            | Shufps
+            | Sqrtpd
+            | Sqrtsd
+            | Stc
+            | Std
+            | Stmxcsr
+            | Stosb
+            | Stosd
+            | Stosw
+            | Sub
+            | Subpd
+            | Subps
+            | Subsd
+            | Subss
+            | Test
+            | Tzcnt
+            | Ucomisd
+            | Ud2
+            | Unpckhpd
+            | Unpckhps
+            | Unpcklpd
+            | Unpcklps
+            | Wait
+            | Xchg
+            | Xor
+            | Xorpd
+            | Xorps
+    )
+}
+
+/// Mnemonics front::supported() admits that tc refuses (the JIT lowers them; tc mode has no
+/// test of them): a function with one stays Rust.
+pub(super) const JIT_ONLY: &[Mnemonic] = &[];
+
 /// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, which
 /// Rust mode's goto returns to the trampoline instead of entering (func.rs goto); the IR leaves
 /// there with EXIT_RET (front::Formed::with_siblings). None: `entry` isn't a chunk.
@@ -164,6 +497,18 @@ impl CodeGen<'_> {
             }
             if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+            }
+            if let Some(i) = is
+                .iter()
+                .find(|i| front::supported(&i.iced) && !tc_supported(i.iced.mnemonic()))
+            {
+                let m = i.iced.mnemonic();
+                let why = if JIT_ONLY.contains(&m) {
+                    "jit only"
+                } else {
+                    "no tc test"
+                };
+                return Err((why, Some((i.ip.to_addr(), m))));
             }
             // A flat DOS program's pushfd/popfd carry runtime::dos's IF (Rust mode's
             // codegen/misc.rs); the front end's carry the flags word alone.

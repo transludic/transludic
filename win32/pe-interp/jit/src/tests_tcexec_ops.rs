@@ -447,6 +447,65 @@ fn tc_packed_double() {
     );
 }
 
+/// addsd .. sqrtsd, comisd, ucomisd, cvtsi2sd, cvttsd2si and cvtsd2si (ir::Sd, in place on a tc
+/// function's xmm locals) on the starting XMM bits and on DVALS: register and m64 sources,
+/// results left in registers no other instruction reads (the exit's copy back must hold them:
+/// llvm.rs vec_mask), the compare flags as setcc values and at the exit.
+#[test]
+fn tc_scalar_double() {
+    run(
+        "tc_scalar_double",
+        vec![
+            // xmm7 only a source: copied in for the Sd ops alone.
+            case("addsd .. sqrtsd, registers, left in them", |a| {
+                a.addsd(xmm1, xmm2)?;
+                a.subsd(xmm3, xmm0)?;
+                a.mulsd(xmm4, xmm5)?;
+                a.divsd(xmm5, xmm6)?;
+                a.minsd(xmm6, xmm7)?;
+                a.maxsd(xmm1, xmm7)?;
+                a.sqrtsd(xmm0, xmm2)?;
+                a.mulsd(xmm2, xmm2)?;
+                a.ret()
+            }),
+            case("the same on DVALS from m64", |a| {
+                a.movsd_2(xmm0, qword_ptr(esi + 0x80))?;
+                a.movsd_2(xmm1, qword_ptr(esi + 0x98))?;
+                a.addsd(xmm0, qword_ptr(esi + 0x88))?;
+                a.subsd(xmm1, qword_ptr(esi + 0x90))?;
+                a.mulsd(xmm2, qword_ptr(esi + 0xa0))?;
+                a.divsd(xmm3, qword_ptr(esi + 0xa8))?;
+                a.minsd(xmm4, qword_ptr(esi + 0xb0))?;
+                a.maxsd(xmm5, qword_ptr(esi + 0xb8))?;
+                a.sqrtsd(xmm6, qword_ptr(esi + 0x88))?;
+                a.movsd_2(qword_ptr(edi), xmm0)?;
+                a.movsd_2(qword_ptr(edi + 8), xmm1)?;
+                a.ret()
+            }),
+            case("comisd ucomisd cvtsi2sd cvttsd2si cvtsd2si", |a| {
+                a.movsd_2(xmm4, qword_ptr(esi + 0x90))?;
+                a.comisd(xmm0, xmm1)?;
+                a.setb(al)?;
+                a.sete(ah)?;
+                a.setp(cl)?;
+                a.comisd(xmm4, qword_ptr(esi + 0x98))?;
+                a.setb(ch)?;
+                a.sete(dl)?;
+                a.setp(dh)?;
+                a.cvtsi2sd(xmm3, ebx)?;
+                a.cvtsi2sd(xmm5, dword_ptr(esi + 4))?;
+                a.cvttsd2si(ebx, xmm4)?;
+                a.cvtsd2si(ebp, qword_ptr(esi + 0xa0))?;
+                a.cvttsd2si(edi, qword_ptr(esi + 0xa8))?;
+                a.cvtsd2si(esi, xmm3)?;
+                a.ucomisd(xmm4, xmm5)?;
+                a.ret()
+            }),
+        ],
+        16,
+    );
+}
+
 /// The SSE2 integer forms the CRT's SSE2 math uses: pshufd, pcmpeqd, paddq, psubq, pmaxsw,
 /// pminsw, pextrw, pinsrw, pmovmskb.
 #[test]

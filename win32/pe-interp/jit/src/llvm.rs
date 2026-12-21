@@ -179,10 +179,10 @@ impl Lx<'_> {
     fn sd_src(&mut self, src: SdSrc, me: &str, lane: u32) {
         match src {
             SdSrc::Xmm(k) => {
-                let off = xmm_off(k, lane);
+                let (base, off) = self.sbase(xmm_off(k, lane));
                 let _ = writeln!(
                     self.body,
-                    "  {me}yp = getelementptr inbounds i8, ptr %st, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
+                    "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
                 );
             }
             SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi), me),
@@ -196,7 +196,8 @@ impl Lx<'_> {
         }
     }
 
-    /// The scalar double ops (ir::Sd) on the state struct's XMM registers.
+    /// The scalar double ops (ir::Sd) on the state struct's XMM registers (a tc function's
+    /// locals: `sbase`).
     fn sd(&mut self, x: &Sd, me: &str) {
         let (abs, inf, qb, dn) = (
             i64::MAX,
@@ -205,10 +206,10 @@ impl Lx<'_> {
             0xfff8_0000_0000_0000u64 as i64,
         );
         let load_d = |s: &mut Self, d: u32, lane: u32| {
-            let off = xmm_off(d, lane);
+            let (base, off) = s.sbase(xmm_off(d, lane));
             let _ = writeln!(
                 s.body,
-                "  {me}p = getelementptr inbounds i8, ptr %st, i64 {off}\n  {me}x = load i64, ptr {me}p, align 8\n  {me}xf = bitcast i64 {me}x to double"
+                "  {me}p = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}x = load i64, ptr {me}p, align 8\n  {me}xf = bitcast i64 {me}x to double"
             );
         };
         match *x {
@@ -1061,6 +1062,20 @@ pub fn vec_mask(r: &Region) -> u32 {
             }
             Op::LoadState(o) | Op::StoreState(o, _) if *o >= S_FTOP => m |= TC_X87,
             Op::X87(_) | Op::FpuImage(..) => m |= TC_X87,
+            // The XMM registers Sd ops read and write in place (`sd`), not through
+            // LoadState/StoreState.
+            Op::Sd(x) => {
+                let (d, src) = match *x {
+                    Sd::Arith(_, d, s) | Sd::ArithHi(_, d, s) | Sd::Cmp(d, s) => (Some(d), s),
+                    Sd::ToI32(s, _) => (None, s),
+                };
+                for r in d.into_iter().chain(match src {
+                    SdSrc::Xmm(k) => Some(k),
+                    _ => None,
+                }) {
+                    m |= 1 << r;
+                }
+            }
             _ => {}
         }
     }
