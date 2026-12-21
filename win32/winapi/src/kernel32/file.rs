@@ -893,6 +893,7 @@ pub(crate) fn nt_create_file(
     // FILE_OVERWRITE truncates whatever the access (open_fd opens the host file with
     // FILE_WRITE_DATA added; CreateFile's TRUNCATE_EXISTING wants GENERIC_WRITE itself). The
     // handle keeps only the access asked for there; here it can write too.
+    let asked = access;
     let access = if matches!(disp, D::TRUNCATE_EXISTING) {
         if access & WRITE_ACCESS == 0 {
             crate::faked::faked!(
@@ -912,6 +913,8 @@ pub(crate) fn nt_create_file(
     if h.is_invalid() {
         return (error_to_status(error), 0, 0);
     }
+    // The handle's access and mode are the NT open's (NtQueryInformationFile).
+    super::ntquery_file::note_nt_open(h.to_raw(), asked, options);
     let info = match (disposition, exists) {
         (0, true) => SUPERSEDED,
         (4 | 5, true) => OVERWRITTEN,
@@ -1289,7 +1292,7 @@ pub(super) fn create_file(
             // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
-            let handle = add_file_handle(file, &path, dwDesiredAccess);
+            let handle = add_file_handle(file, &path, dwDesiredAccess, dwFlagsAndAttributes);
             if dwFlagsAndAttributes & 0x4000_0000 != 0 {
                 // FILE_FLAG_OVERLAPPED: BindIoCompletionCallback takes only these (issue 1571).
                 super::iocb::note_overlapped(handle.to_raw());
@@ -1355,8 +1358,14 @@ pub(super) fn create_file(
     }
 }
 
-/// A handle to host file `file`, opened at `path` with `access` (handle_path, FILE_ACCESS).
-fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) -> crate::HANDLE {
+/// A handle to host file `file`, opened at `path` with `access` and `flags` (handle_path,
+/// FILE_ACCESS; the access and mode NtQueryInformationFile reports: ntquery_file.rs).
+fn add_file_handle(
+    file: host::fs::File,
+    path: &std::path::Path,
+    access: u32,
+    flags: u32,
+) -> crate::HANDLE {
     let handle = lock().objects.add(Object::File(file));
     FILE_PATHS
         .lock()
@@ -1368,6 +1377,7 @@ fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) ->
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
         .insert(handle.to_raw(), access);
+    super::ntquery_file::note_create_file(handle.to_raw(), access, flags);
     handle
 }
 
@@ -1435,7 +1445,7 @@ fn open_directory(
         Some((dir, Ok(file))) => {
             let opened_always = matches!(disposition, CreationDisposition::OPEN_ALWAYS);
             super::set_last_error(if opened_always { 183 } else { 0 });
-            add_file_handle(file, dir, access)
+            add_file_handle(file, dir, access, flags)
         }
         other => {
             if let Some((dir, Err(e))) = other {
@@ -2119,6 +2129,7 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     }
     if lock().objects.get(hObject).is_none() {
         super::share::forget(hObject.to_raw());
+        super::ntquery_file::forget(hObject.to_raw());
         // Outstanding directory change requests complete first: their completion packet or
         // BindIoCompletionCallback call needs the port/callback binding iocb::forget drops.
         super::dirchanges::forget(ctx, hObject.to_raw());

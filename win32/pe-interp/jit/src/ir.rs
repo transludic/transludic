@@ -380,6 +380,9 @@ pub const S_NEXT: u32 = 72;
 pub const S_POLL: u32 = 76;
 /// `Op::Ext`: the address the builtin returned to.
 pub const S_RES: u32 = 80;
+/// Nonzero once the region stored into a page of compiled code (wasm.rs, Options::code_map):
+/// the host moves runtime::code_epoch on and clears it (lib.rs `exec`).
+pub const S_CW: u32 = 84;
 /// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
 /// the registers such a region uses in and out around it (front.rs Stats::xmm).
 pub const S_XMM: u32 = 128;
