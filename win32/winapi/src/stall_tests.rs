@@ -13,25 +13,67 @@ fn stall_secs_parse() {
     assert_eq!(parse_secs(None), None);
 }
 
+/// Ticks once a second from `from_ms` to `to_ms` (both included) with `frames` presented, as the
+/// watch thread does; the (time, no-frame ms) of each report.
+fn every_second(w: &mut Watch, frames: u64, from_ms: u64, to_ms: u64) -> Vec<(u64, u64)> {
+    (from_ms..=to_ms)
+        .step_by(1_000)
+        .filter_map(|t| w.tick(frames, t, 30).map(|ms| (t, ms)))
+        .collect()
+}
+
 /// No report before the first frame; the first `secs` after the last frame, then every `secs`
 /// while none comes; a new frame ends the stall and the next one is timed from it.
 #[test]
 fn stall_due_after_secs_then_every_secs() {
     let mut w = Watch::default();
     // Start-up: nothing presented for minutes is no stall.
-    for t in [1_000, 60_000, 300_000] {
-        assert_eq!(w.tick(0, t, 30), None);
-    }
-    assert_eq!(w.tick(5, 300_000, 30), None);
-    assert_eq!(w.tick(5, 329_999, 30), None);
-    assert_eq!(w.tick(5, 330_000, 30), Some(30_000));
-    assert_eq!(w.tick(5, 331_000, 30), None);
-    assert_eq!(w.tick(5, 359_999, 30), None);
-    assert_eq!(w.tick(5, 360_000, 30), Some(60_000));
+    assert_eq!(every_second(&mut w, 0, 1_000, 300_000), vec![]);
+    assert_eq!(w.tick(5, 301_000, 30), None);
+    assert_eq!(
+        every_second(&mut w, 5, 302_000, 361_000),
+        vec![(331_000, 30_000), (361_000, 60_000)]
+    );
     // Frames again: the stall is over, the next is timed from the new frame.
-    assert_eq!(w.tick(6, 361_000, 30), None);
-    assert_eq!(w.tick(6, 390_999, 30), None);
-    assert_eq!(w.tick(6, 391_000, 30), Some(30_000));
+    assert_eq!(w.tick(6, 362_000, 30), None);
+    assert_eq!(
+        every_second(&mut w, 6, 363_000, 392_000),
+        vec![(392_000, 30_000)]
+    );
+}
+
+/// Issue 2478: a 40 s gap between ticks is the process frozen (tools/quiet.sh froze the run's
+/// cgroup for 39 s and the old watch reported "no frame for 49 s"), not 40 s without a frame.
+#[test]
+fn stall_not_counting_a_suspended_process() {
+    let mut w = Watch::default();
+    assert_eq!(w.tick(1, 0, 30), None);
+    assert_eq!(w.tick(1, 1_000, 30), None);
+    assert_eq!(w.tick(1, 2_000, 30), None);
+    assert_eq!(w.tick(1, 42_000, 30), None);
+    // Only the running time counts: 2 s before the freeze, 1 s after, then 27 s more.
+    assert_eq!(
+        every_second(&mut w, 1, 43_000, 70_000),
+        vec![(69_000, 30_000)]
+    );
+    // A freeze in the middle of a reported stall delays the next report by the frozen time.
+    assert_eq!(every_second(&mut w, 1, 71_000, 80_000), vec![]);
+    assert_eq!(w.tick(1, 380_000, 30), None);
+    assert_eq!(
+        every_second(&mut w, 1, 381_000, 401_000),
+        vec![(398_000, 60_000)]
+    );
+}
+
+/// A real wedge still ticks every second, so it is reported after `secs`, freeze or not.
+#[test]
+fn stall_reports_a_wedge_ticking_every_second() {
+    let mut w = Watch::default();
+    assert_eq!(w.tick(1, 0, 30), None);
+    assert_eq!(
+        every_second(&mut w, 1, 1_000, 61_000),
+        vec![(30_000, 30_000), (60_000, 60_000)]
+    );
 }
 
 /// Each thread's line names its last call whole (natively LastCall::name holds only the low half

@@ -30,13 +30,34 @@ pub(crate) struct Watch {
     since_ms: u64,
     /// When the current stall was last reported (ms).
     reported_ms: Option<u64>,
+    /// When the previous tick ran (ms); None before the first.
+    last_tick_ms: Option<u64>,
 }
+
+/// How often the watch thread ticks (ms).
+pub(crate) const TICK_MS: u64 = 1_000;
+
+/// A gap between two ticks longer than this (ms) means the whole process was suspended, not that
+/// the game stopped presenting: issue 2478, tools/quiet.sh freezes other runs' cgroups for up to
+/// ~16 min while CLOCK_MONOTONIC runs on, and SIGSTOP does the same. The watch thread only sleeps
+/// TICK_MS, so a real wedge still ticks about once a second and is reported; the time past
+/// TICK_MS in a longer gap is left out of the no-frame time.
+pub(crate) const SUSPEND_GAP_MS: u64 = 5_000;
 
 impl Watch {
     /// `frames` presented so far, at `now_ms` (a monotonic clock): Some(how long no frame came,
     /// in ms) when a report is due: `secs` after the last frame, then every `secs` while no new
     /// one comes. Before the first frame there is no stall (start-up, a loading screen not drawn).
+    /// Time the process spent suspended (a tick gap over SUSPEND_GAP_MS) does not count.
     pub(crate) fn tick(&mut self, frames: u64, now_ms: u64, secs: u64) -> Option<u64> {
+        if let Some(last) = self.last_tick_ms.replace(now_ms) {
+            let gap = now_ms.saturating_sub(last);
+            if gap > SUSPEND_GAP_MS {
+                let excess = gap.saturating_sub(TICK_MS); // gap > SUSPEND_GAP_MS > TICK_MS
+                self.since_ms = self.since_ms.saturating_add(excess);
+                self.reported_ms = self.reported_ms.map(|r| r.saturating_add(excess));
+            }
+        }
         if frames != self.frames {
             self.frames = frames;
             self.since_ms = now_ms;
@@ -103,8 +124,8 @@ pub(crate) fn start(secs: u64) {
             let mut watch = Watch::default();
             let mut prev = [0u32; LAST_CALL_SLOTS];
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                let frames = crate::user32::script::FRAMES.load(Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+                let frames = crate::hooks::frames();
                 let now = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Some(ms) = watch.tick(frames, now, secs) {
                     log::warn!(

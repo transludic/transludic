@@ -27,11 +27,15 @@ mod tests_clipper_vtable;
 #[cfg(test)]
 mod tests_color_key;
 #[cfg(test)]
+mod tests_coop_versions;
+#[cfg(test)]
 mod tests_cubemap;
 #[cfg(test)]
 mod tests_cubemap_release;
 #[cfg(test)]
 mod tests_dc_pitch;
+#[cfg(test)]
+mod tests_ddraw2;
 #[cfg(test)]
 mod tests_depth_fill;
 #[cfg(test)]
@@ -56,6 +60,8 @@ mod tests_getdc;
 mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_lock_desc_size;
+#[cfg(test)]
+mod tests_lock_rect;
 #[cfg(test)]
 mod tests_lost_device;
 #[cfg(test)]

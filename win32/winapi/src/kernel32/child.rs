@@ -3,7 +3,8 @@
 //! process and thread handles are waitable (signalled when it exits), with its exit code.
 //!
 //! What a child shares with its parent here: the C: drive (the same host directory), the
-//! guest environment, the console (the host's stdout and stderr). Not shared: named objects
+//! guest environment, the console (the host's stdout and stderr; an in-memory console is copied
+//! to the child, console_inherit.rs). Not shared: named objects
 //! (events, mutexes, file mappings), windows and handles, which live in each process's own
 //! kernel32 state (counted as faked when a child starts). With no spawner registered (the web
 //! build, translated games), CreateProcess fails with ERROR_FILE_NOT_FOUND as before.
@@ -439,6 +440,17 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         )
         .stdin(std::process::Stdio::null());
     pass_environment(&mut cmd, req.environment.as_deref());
+    // The console it attaches to: a copy of this one (console_inherit.rs), never this process's
+    // own from its parent.
+    for name in envvar::names(super::console_inherit::VAR)
+        .into_iter()
+        .flatten()
+    {
+        cmd.env_remove(name);
+    }
+    if let Some(v) = super::console_inherit::for_child(req.flags) {
+        cmd.env(super::console_inherit::VAR, v);
+    }
     if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
         crate::faked::faked!(
             kind: "differs",
