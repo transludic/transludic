@@ -566,14 +566,12 @@ d3d9/glsl.rs::Gen::tex::index::self.texm_regs[row] 1
 d3d9/glsl.rs::new_gen::index::g.ps_key.tex_types[d.reg.numasusize&15] 1
 d3d9/glsl.rs::pixel::index::g.ps_key.tex_types[n] 1
 d3d9/glsl.rs::swz_str::index::c[kasusize] 1
-d3d9/mod.rs::IDirect3DDevice9::ColorFill::arith::data+y*pitch+4*x 1
 d3d9/mod.rs::IDirect3DDevice9::CreatePixelShader::slice::blob[..4] 1
 d3d9/mod.rs::IDirect3DDevice9::CreateVertexShader::slice::blob[..4] 1
 d3d9/mod.rs::IDirect3DDevice9::DrawIndexedPrimitive::arith::st.draws+=1 1
 d3d9/mod.rs::IDirect3DDevice9::DrawIndexedPrimitiveUP::arith::st.draws+=1 1
 d3d9/mod.rs::IDirect3DDevice9::DrawPrimitive::arith::st.draws+=1 1
 d3d9/mod.rs::IDirect3DDevice9::DrawPrimitiveUP::arith::st.draws+=1 1
-d3d9/mod.rs::IDirect3DDevice9::GetClipStatus::guest-mem::ctx.memory[pClipStatus..][..8] 1
 d3d9/mod.rs::IDirect3DDevice9::GetGammaRamp::arith::(i*257) 1
 d3d9/mod.rs::IDirect3DDevice9::GetGammaRamp::arith::pRamp+512*c+2*i 1
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantB::arith::(StartRegister+i) 1
@@ -629,8 +627,6 @@ d3d9/mod.rs::drop_copies::index::st.uploaded[0] 1
 d3d9/mod.rs::drop_copies::slice-api::.drain(..ready) 1
 d3d9/mod.rs::frame_done::arith::state.frames+=1 1
 d3d9/mod.rs::full_chain::arith::32-width.max(height).max(depth).max(1).leading_zeros() 1
-d3d9/mod.rs::image_size::arith::pitch*height.div_ceil(block).max(1) 1
-d3d9/mod.rs::image_size::arith::width.div_ceil(block).max(1)*bytes 1
 d3d9/mod.rs::level::arith::(face*levels+level) 1
 d3d9/mod.rs::level::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
