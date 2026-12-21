@@ -1326,3 +1326,5 @@ mod tests_smc;
 mod tests_x87pc;
 #[cfg(test)]
 mod tests_x87pc_vectors;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_xadd;

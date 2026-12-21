@@ -1386,8 +1386,15 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let (old, other) = (get(ctx, i, 0), get(ctx, i, 1));
             let f = &mut ctx.cpu.flags;
             let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, f));
-            set(ctx, i, 1, old);
-            set(ctx, i, 0, sum);
+            // Memory first: the source register may be in its address, which the processor
+            // forms once. A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
+            if i.op_kind(0) == OpKind::Memory {
+                set(ctx, i, 0, sum);
+                set(ctx, i, 1, old);
+            } else {
+                set(ctx, i, 1, old);
+                set(ctx, i, 0, sum);
+            }
         }
         Cmpxchg => {
             let acc = match size_of(i, 0) {

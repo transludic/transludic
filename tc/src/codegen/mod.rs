@@ -63,6 +63,8 @@ mod tests_tcir_cache;
 mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87pc;
+#[cfg(test)]
+mod tests_xadd;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
