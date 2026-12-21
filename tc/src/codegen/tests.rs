@@ -853,3 +853,84 @@ fn ir_interp_exit() {
     assert_eq!(check(ir::EXIT_TRAP, 0x1010), None);
     assert_eq!(check(ir::EXIT_RET, 0x1003), None);
 }
+
+#[test]
+fn ir_patched_operands() {
+    // In a writable range (a writable section's code, or detect_smc's patched instructions),
+    // Rust mode reads displacements and immediates from the code bytes at run time
+    // (smc_offsets), so the IR loads them too (front::Formed::with_patched): 0x1800 `shl eax,
+    // 1; add eax, [ebx+10h]; ret` loads its count at 0x1802 and its displacement at 0x1805,
+    // and outside the range bakes both; 0x1820 `rol eax, 1` (c1 c0 01) its count at 0x1822.
+    use crate::{Block, BlockType, Instr, ir};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let code: [(u32, &[u8]); 2] = [
+        (0x1800, &[0xc1, 0xe0, 0x01, 0x03, 0x43, 0x10, 0xc3]),
+        (0x1820, &[0xc1, 0xc0, 0x01, 0xc3]),
+    ];
+    let lower = |writable: Vec<std::ops::Range<u32>>, entry: u32| {
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                writable,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x1000, 0x1000);
+        let mut blocks = HashMap::new();
+        for (at, bytes) in code {
+            state.mem.write_bytes(at, bytes);
+            let instrs: Vec<Instr> =
+                iced_x86::Decoder::with_ip(32, bytes, at as u64, iced_x86::DecoderOptions::NONE)
+                    .into_iter()
+                    .map(|iced| Instr {
+                        ip: state.module.local_addr(iced.ip32()),
+                        iced,
+                        hint: None,
+                    })
+                    .collect();
+            blocks.insert(
+                at,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(instrs),
+                },
+            );
+        }
+        let part = super::func::Partition {
+            jump_targets: HashMap::new(),
+            funcs: vec![super::func::Func {
+                entry,
+                blocks: BTreeSet::from([entry]),
+            }],
+            owner: BTreeMap::from([(entry, entry)]),
+            emitted_blocks: 1,
+            split: HashMap::new(),
+        };
+        let cg = CodeGen::new(&state, false, false, false);
+        cg.try_ir(&part.funcs[0], &part, &blocks)
+    };
+    // The region's loads from constant addresses: (address, size).
+    let loads = |r: &ir::Region| {
+        let mut v = Vec::new();
+        for b in &r.blocks {
+            for op in &b.ops {
+                if let ir::Op::Load { size, addr, .. } = op
+                    && let Some(ir::Op::Const(a)) = b.ops.get(*addr as usize)
+                {
+                    v.push((*a, *size));
+                }
+            }
+        }
+        v.sort();
+        v
+    };
+    let r = lower(Vec::from_iter(Some(0x1800..0x1830)), 0x1800).expect("lowered");
+    assert_eq!(loads(&r), vec![(0x1802, 1), (0x1805, 1)]);
+    let r = lower(Vec::new(), 0x1800).expect("lowered");
+    assert_eq!(loads(&r), vec![]);
+    let r = lower(Vec::from_iter(Some(0x1800..0x1830)), 0x1820).expect("lowered");
+    assert_eq!(loads(&r), vec![(0x1822, 1)]);
+    let r = lower(Vec::new(), 0x1820).expect("lowered");
+    assert_eq!(loads(&r), vec![]);
+}

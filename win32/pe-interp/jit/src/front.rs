@@ -111,6 +111,37 @@ pub struct Formed {
     /// tc: TC_IR_COUNT, the counted build: each straight run of code adds its guest
     /// instructions to the runtime's executed-instruction counters (`ir::Op::Count`).
     count: bool,
+    /// tc: the instructions whose operands the program may patch, by address (Rust mode's
+    /// smc_offsets: a writable section's, and detect_smc's): their displacement and first
+    /// immediate are read from the code bytes at run time, as Rust mode reads them (get_op,
+    /// the address's displacement), not baked.
+    patched: HashMap<u32, Patched>,
+}
+
+/// Where a patchable instruction's constants sit (iced ConstantOffsets): its displacement's
+/// and its first immediate's offset within it and size in bytes; size 0: none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Patched {
+    pub disp: (u8, u8),
+    pub imm: (u8, u8),
+}
+
+impl Patched {
+    pub fn of(co: &iced_x86::ConstantOffsets) -> Self {
+        let at = |has: bool, o: usize, n: usize| if has { (o as u8, n as u8) } else { (0, 0) };
+        Patched {
+            disp: at(
+                co.has_displacement(),
+                co.displacement_offset(),
+                co.displacement_size(),
+            ),
+            imm: at(
+                co.has_immediate(),
+                co.immediate_offset(),
+                co.immediate_size(),
+            ),
+        }
+    }
 }
 
 impl Formed {
@@ -123,6 +154,18 @@ impl Formed {
     /// A block of a sibling chunk starts at `pc`.
     fn sibling(&self, pc: u32) -> bool {
         self.siblings.as_ref().is_some_and(|s| s.contains(&pc))
+    }
+
+    /// The instructions whose displacement and immediate are read from the code bytes at run
+    /// time (tc: Rust mode's smc_offsets), by address.
+    pub fn with_patched(mut self, patched: HashMap<u32, Patched>) -> Self {
+        self.patched = patched;
+        self
+    }
+
+    /// `i`'s immediate is read from the code bytes (with_patched).
+    fn imm_patched(&self, i: &Instruction) -> bool {
+        self.patched.get(&i.ip32()).is_some_and(|p| p.imm.1 != 0)
     }
 
     /// xchg with memory and mfence as Rust mode's TC_ATOMICS code (gen_locked, misc.rs).
@@ -292,6 +335,7 @@ pub fn form(
         atomics: false,
         siblings: None,
         count: false,
+        patched: HashMap::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -443,7 +487,7 @@ fn liveness(f: &Formed) -> Vec<u32> {
                 u |= TRACKED & !d;
             }
             // (A rep form defines nothing: it may run no iteration. flags_defined.)
-            d |= flags_defined(i);
+            d |= flags_defined(i, f.imm_patched(i));
         }
         if let (Some(x), Some(y)) = (used.get_mut(bi), def.get_mut(bi)) {
             (*x, *y) = (u, d);
@@ -568,7 +612,7 @@ impl Formed {
 /// the flags the SDM leaves undefined (the interpreter keeps some of those: imul's SF ZF PF),
 /// nothing for a shift or rotate whose count may be 0 (no flag changes then), and nothing for
 /// a rep/repe/repne-prefixed instruction (a repe cmps or repne scas with ecx 0 writes none).
-fn flags_defined(i: &Instruction) -> u32 {
+fn flags_defined(i: &Instruction, count_patched: bool) -> u32 {
     use Mnemonic::*;
     if i.has_rep_prefix() || i.has_repne_prefix() {
         return 0;
@@ -578,7 +622,8 @@ fn flags_defined(i: &Instruction) -> u32 {
         Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Shld | Shrd
     );
     let last = i.op_count().saturating_sub(1);
-    if shift && (i.op_kind(last) != OpKind::Immediate8 || i.immediate8() & 31 == 0) {
+    if shift && (count_patched || i.op_kind(last) != OpKind::Immediate8 || i.immediate8() & 31 == 0)
+    {
         return 0;
     }
     i.rflags_modified() & !i.rflags_undefined() & TRACKED
@@ -1413,7 +1458,15 @@ impl Fe<'_> {
     /// The operand's offset within its segment: what `lea` computes (it ignores segment
     /// overrides, so `lea eax, fs:[ebx+4]` is ebx + 4; the interpreter's ea_offset).
     fn ea_offset(&mut self, i: &Instruction) -> V {
-        let mut a = self.c(i.memory_displacement32());
+        let mut a = match self.f.patched.get(&i.ip32()).map(|p| p.disp) {
+            // Patched (Formed::patched): read as Rust mode's address does, 4 bytes or one
+            // sign-extended; another size stays baked.
+            Some((o, n @ (1 | 4))) => {
+                let at = self.c(i.ip32().wrapping_add(o as u32));
+                self.load(n, n == 1, at)
+            }
+            _ => self.c(i.memory_displacement32()),
+        };
         if i.memory_base() != Register::None {
             let b = self.reg32(i.memory_base());
             a = if self.const_of(a) == Some(0) {
@@ -3333,6 +3386,15 @@ impl Fe<'_> {
         match i.op_kind(n) {
             OpKind::Register => self.get_reg(i.op_register(n)),
             OpKind::Memory => self.load(size, false, addr.unwrap()),
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+                if self.f.imm_patched(i) =>
+            {
+                self.patched_imm(i, n, size)
+            }
             OpKind::Immediate8 => self.c(i.immediate8() as u32),
             OpKind::Immediate16 => self.c(i.immediate16() as u32),
             OpKind::Immediate32 => self.c(i.immediate32()),
@@ -3342,6 +3404,30 @@ impl Fe<'_> {
                 self.c(v & mask_of(size))
             }
             k => unreachable!("operand kind {k:?} (supported() admits it)"),
+        }
+    }
+
+    /// A patched instruction's immediate (Formed::patched), from its code bytes as Rust mode's
+    /// get_op reads it: imm8, imm16, imm32 as they are, an imm8 sign-extended to the operand.
+    fn patched_imm(&mut self, i: &Instruction, n: u32, size: u8) -> V {
+        let o = self.f.patched[&i.ip32()].imm.0;
+        let at = self.c(i.ip32().wrapping_add(o as u32));
+        match i.op_kind(n) {
+            OpKind::Immediate8 => self.load(1, false, at),
+            OpKind::Immediate16 => self.load(2, false, at),
+            OpKind::Immediate32 => self.load(4, false, at),
+            OpKind::Immediate8to16 => {
+                let v = self.load(1, true, at);
+                self.binc(Bin::And, v, 0xffff)
+            }
+            _ => {
+                let v = self.load(1, true, at);
+                if size < 4 {
+                    self.binc(Bin::And, v, mask_of(size))
+                } else {
+                    v
+                }
+            }
         }
     }
 
@@ -3647,7 +3733,7 @@ impl Fe<'_> {
                 let cnt = if i.op2_kind() == OpKind::Register {
                     self.get_reg(Register::CL)
                 } else {
-                    self.c(i.immediate8() as u32)
+                    self.read(i, 2, 1, addr)
                 };
                 let n = self.binc(Bin::And, cnt, 31);
                 let (zero, one, w) = (self.c(0), self.c(1), self.c(32));
@@ -3703,7 +3789,7 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
-            Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
+            Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register || self.f.imm_patched(i) => {
                 // A 32-bit operand by cl (supported()), so the count n = cl & 31 is below the
                 // width. Flags as runtime ops/shift.rs sets them (CF the last bit out; OF shl's
                 // top two operand bits, shr's top bit, sar's 0; SF, ZF, PF from the result; AF
@@ -3819,6 +3905,64 @@ impl Fe<'_> {
                     n,
                 });
             }
+            Rcr if self.f.imm_patched(i) => {
+                // The immediate form below with its count n read from the code: n & 31 modulo
+                // the width + 1 (9: x * 57 >> 9 is x / 9 for x < 32), all kept when that is 0.
+                let bits = size as u32 * 8;
+                let cnt = self.read(i, 1, 1, addr);
+                let n = self.binc(Bin::And, cnt, 31);
+                let n = if size == 4 {
+                    n
+                } else {
+                    let q = match size {
+                        1 => {
+                            let q = self.binc(Bin::Mul, n, 57);
+                            self.binc(Bin::ShrU, q, 9)
+                        }
+                        _ => {
+                            let w = self.c(17);
+                            self.bin(Bin::GeU, n, w)
+                        }
+                    };
+                    let q = self.binc(Bin::Mul, q, bits + 1);
+                    self.bin(Bin::Sub, n, q)
+                };
+                let a = self.read(i, 0, size, addr);
+                let f = self.cur_flags();
+                let c = self.binc(Bin::And, f, CF);
+                let zero = self.c(0);
+                let nz = self.bin(Bin::Ne, n, zero);
+                // Counts stay below 32 at n = 0 too, whose results are dropped.
+                let w = self.c(bits);
+                let up = self.bin(Bin::Sub, w, n);
+                let up = self.binc(Bin::And, up, 31);
+                let down = self.binc(Bin::Sub, n, 1);
+                let down = self.binc(Bin::And, down, 31);
+                let lo = self.bin(Bin::ShrU, a, n);
+                let top = self.bin(Bin::Shl, c, up);
+                // The bits rotated past CF: a << (width + 1 - n), in two steps (32 at n = 1).
+                let wrap = self.bin(Bin::Shl, a, up);
+                let wrap = self.binc(Bin::Shl, wrap, 1);
+                let r = self.bin(Bin::Or, lo, top);
+                let r = self.bin(Bin::Or, r, wrap);
+                let r = self.mask(r, size);
+                let r = self.emit(Op::Select(nz, r, a));
+                self.write(i, 0, size, addr, r);
+                let out = self.bin(Bin::ShrU, a, down);
+                let cf = self.binc(Bin::And, out, 1);
+                let r1 = self.binc(Bin::ShrU, r, bits - 1);
+                let r2 = self.binc(Bin::ShrU, r, bits - 2);
+                let x = self.bin(Bin::Xor, r1, r2);
+                let of = self.binc(Bin::And, x, 1);
+                let of = self.binc(Bin::Shl, of, 11);
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let nf = self.bin(Bin::Or, kept, cf);
+                let nf = self.bin(Bin::Or, nf, of);
+                let f = self.emit(Op::Select(nz, nf, f));
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
             Rcr => {
                 // An immediate count, masked to 5 bits, then taken modulo width + 1 (runtime
                 // ops/shift.rs rcr): 0 changes nothing, flags included. Else n, 1 <= n <= the
@@ -3862,9 +4006,9 @@ impl Fe<'_> {
             // changes nothing (the flags neither). Else the rotation by n modulo the width, and
             // CF and OF as the immediate form sets them, even when that rotation is a whole
             // turn. The shift counts stay below the width, so k = 0 rotates to the value itself.
-            Rol | Ror if i.op1_kind() == OpKind::Register => {
+            Rol | Ror if i.op1_kind() == OpKind::Register || self.f.imm_patched(i) => {
                 let bits = size as u32 * 8;
-                let cl = self.get_reg(Register::CL);
+                let cl = self.read(i, 1, 1, addr);
                 let n = self.binc(Bin::And, cl, 31);
                 let k = self.binc(Bin::And, n, bits - 1);
                 let a = self.read(i, 0, size, addr);
@@ -4314,7 +4458,7 @@ impl Fe<'_> {
             // pointers copied from [ebp - 4], [ebp - 8] .., each read before its push, then
             // the frame's own pushed; ebp = the frame, esp less `size`.
             Enter => {
-                let size = i.immediate16() as u32;
+                let size = self.read(i, 0, 2, addr);
                 let level = i.immediate8_2nd() as u32 % 32;
                 let ebp = self.reg32(Register::EBP);
                 let esp = self.reg32(Register::ESP);
@@ -4331,7 +4475,7 @@ impl Fe<'_> {
                     sp = self.binc(Bin::Sub, sp, 4);
                     self.store(4, sp, frame);
                 }
-                let sp = self.binc(Bin::Sub, sp, size);
+                let sp = self.bin(Bin::Sub, sp, size);
                 self.set_reg32(Register::EBP, frame);
                 self.set_reg32(Register::ESP, sp);
             }
@@ -4358,7 +4502,7 @@ impl Fe<'_> {
             // (tc codegen/tcir.rs).
             In => {
                 let port = if i.op1_kind() == OpKind::Immediate8 {
-                    self.c(i.immediate8() as u32)
+                    self.read(i, 1, 1, addr)
                 } else {
                     self.get_reg(Register::DX)
                 };
@@ -5679,6 +5823,7 @@ pub mod tcfn {
             atomics: false,
             siblings: None,
             count: false,
+            patched: HashMap::new(),
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),

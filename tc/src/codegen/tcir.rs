@@ -633,6 +633,18 @@ impl CodeGen<'_> {
         if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
             return Err(("loop barrier", None));
         }
+        // Rust mode reads a patchable instruction's displacement and immediate from the code
+        // bytes at run time (smc_offsets: a writable section's, detect_smc's patched ones); so
+        // does the IR (front::Formed::with_patched).
+        let mut patched = HashMap::new();
+        for (_, is) in &code {
+            for i in is.iter() {
+                let Some(co) = self.smc_offsets(&i.iced) else {
+                    continue;
+                };
+                patched.insert(i.iced.ip32(), front::Patched::of(&co));
+            }
+        }
         let iced: Vec<(u32, Vec<iced_x86::Instruction>)> = code
             .iter()
             .map(|(b, is)| (*b, is.iter().map(|i| i.iced).collect()))
@@ -644,6 +656,7 @@ impl CodeGen<'_> {
             .with_jumps(jumps)
             .with_spins(spins)
             .with_atomics(self.atomics_on())
+            .with_patched(patched)
             .with_count(super::func::count_on());
         let formed = match siblings {
             Some(s) => formed.with_siblings(s),

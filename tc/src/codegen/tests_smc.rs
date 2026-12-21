@@ -402,3 +402,58 @@ fn patch_table_lone_pointer_is_missed() {
     let text = block_text(&s, 0x1840);
     assert!(text.contains(first) && text.contains(second), "{text}");
 }
+
+/// An operand only a patch table marks (issue 2573; `patch_table_operand_is_read`'s span) is
+/// read from the code bytes in the IR too, and baked without the table.
+#[test]
+fn patch_table_operand_is_read_in_ir() {
+    use crate::ir::Op;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
+    let span: &[u8] = &[
+        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
+    ];
+    let table: Vec<u8> = [0x1842u32, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: vec![super::func::Func {
+            entry: 0x1840,
+            blocks: BTreeSet::from([0x1840]),
+        }],
+        owner: BTreeMap::from([(0x1840, 0x1840)]),
+        emitted_blocks: 1,
+        split: HashMap::new(),
+    };
+    // The constants, and the loads from constant addresses.
+    let ops = |s: &State| {
+        let cg = super::CodeGen::new(s, false, false, false);
+        let r = cg
+            .try_ir(&part.funcs[0], &part, &s.blocks)
+            .expect("lowered");
+        let mut loads = Vec::new();
+        let mut consts = BTreeSet::new();
+        for b in &r.blocks {
+            for op in &b.ops {
+                match op {
+                    Op::Const(k) => {
+                        consts.insert(*k);
+                    }
+                    Op::Load { size, addr, .. } => {
+                        if let Some(Op::Const(a)) = b.ops.get(*addr as usize) {
+                            loads.push((*a, *size));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (loads, consts.contains(&0x1234_5678))
+    };
+    let with = state_with(writer, &[(0x1840, span)], &[(0x2010, &table)]);
+    assert_eq!(ops(&with), (vec![(0x1842, 4), (0x1848, 4)], false));
+    let without = state_with(writer, &[(0x1840, span)], &[(0x2010, &[0; 8])]);
+    assert_eq!(ops(&without), (vec![], true));
+}

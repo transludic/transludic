@@ -169,6 +169,10 @@ pub(crate) struct Fun {
     /// callees' (interpreted), are the ones the interpreter steps from the same start, and this
     /// many of them ran through a helper.
     pub count: Option<u64>,
+    /// In a writable section (tc's smc_offsets; front::Formed::with_patched): every
+    /// instruction's displacement and immediate are read from the code bytes at run time, so
+    /// code its callees patch runs patched.
+    pub writable: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -187,6 +191,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         atomics: false,
         notice: None,
         count: None,
+        writable: false,
     }
 }
 
@@ -699,6 +704,15 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
             }
             assert!(!spins.is_empty(), "{}: no loop head", f.name);
         }
+        let mut patched = std::collections::HashMap::new();
+        if f.writable {
+            for i in blocks.iter().flat_map(|(_, v)| v) {
+                let o = (i.ip32() - at) as usize;
+                let mut d = Decoder::with_ip(32, &b[o..], i.ip32() as u64, DecoderOptions::NONE);
+                let x = d.decode();
+                patched.insert(i.ip32(), front::Patched::of(&d.get_constant_offsets(&x)));
+            }
+        }
         let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
         let formed = front::tcfn::form(at, &refs)
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
@@ -707,6 +721,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
             // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
             .with_cpuid(true)
             .with_atomics(f.atomics)
+            .with_patched(patched)
             .with_count(f.count.is_some());
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
@@ -2270,6 +2285,7 @@ fn tc_jump_table() {
         atomics: false,
         notice: None,
         count: None,
+        writable: false,
     }];
     check("tc_jump_table", cases, 32);
 }
