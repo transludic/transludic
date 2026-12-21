@@ -18,10 +18,12 @@ fn watchdog(secs: u64) {
     });
 }
 
-/// The main thread waits (20 s); a second thread pulses the event once the main thread is
-/// blocked. The wait must end with the event, and the event is reset after.
+/// The main thread waits; a second thread pulses the event once the main thread is blocked.
+/// The wait must end with the event, and the event is reset after. The wait's timeout (90 s) is
+/// past the second thread's 60 s hang guard, and the watchdog past both, so on a loaded machine
+/// neither cuts the other short (issue 2569; the wait was 20 s, the watchdog 30 s).
 fn pulse_wakes_a_blocked_waiter(manual: bool) {
-    watchdog(30);
+    watchdog(120);
     let mut ctx = context_of(0x20_0000);
     init_state(0, 0..0);
     lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
@@ -55,7 +57,7 @@ fn pulse_wakes_a_blocked_waiter(manual: bool) {
             assert!(PulseEvent(&mut worker, ev));
         })
     });
-    assert_eq!(WaitForSingleObject(ctx, ev, 20000), WAIT_OBJECT_0);
+    assert_eq!(WaitForSingleObject(ctx, ev, 90_000), WAIT_OBJECT_0);
     crate::gil::blocking(|| t.join().unwrap());
     assert_eq!(WaitForSingleObject(ctx, ev, 0), WAIT_TIMEOUT);
 }
