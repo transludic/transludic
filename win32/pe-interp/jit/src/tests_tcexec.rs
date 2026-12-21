@@ -46,9 +46,22 @@ const RTLD_NOW: c_int = 2;
 type TFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> u64;
 
 /// Run the interpreter from `pc` until a `ret` at depth 0 (returns its target) or `limit` steps.
-fn interp(ctx: &mut Context, mut pc: u32, limit: usize) -> Result<u32, String> {
+fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
+    interp_until(ctx, pc, limit, None)
+}
+
+/// `interp`, stopping before `stop` (returns it) if it gets there first.
+fn interp_until(
+    ctx: &mut Context,
+    mut pc: u32,
+    limit: usize,
+    stop: Option<u32>,
+) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
+        if Some(pc) == stop {
+            return Ok(pc);
+        }
         let bytes = ctx.memory.read::<[u8; 15]>(pc);
         let ins = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
         if ins.is_invalid() {
@@ -89,8 +102,9 @@ fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)
     let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
     while d.can_decode() {
         let i = d.decode();
-        // int3 pads the end.
-        if i.mnemonic() == iced_x86::Mnemonic::Int3 {
+        // int3 pads the end (an int3 with code after it is the code's).
+        let rest = &code[(i.ip32() - at) as usize..];
+        if i.mnemonic() == iced_x86::Mnemonic::Int3 && rest.iter().all(|&x| x == 0xcc) {
             break;
         }
         all.push(i);
@@ -517,7 +531,9 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
         let formed = front::tcfn::form(at, &refs)
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
             .with_jumps(jumps)
-            .with_spins(spins);
+            .with_spins(spins)
+            // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
+            .with_cpuid(true);
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
         ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
@@ -539,6 +555,8 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
     for ((f, starts), (&e, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
         let mut left = 0;
         for k in 0..runs {
+            // EXIT_GAP: the interpreter's state at the trap is the one to match.
+            let mut gap = None;
             init(&mut ctx, k);
             unsafe { *m.spins = 0 };
             let x = unsafe { t(stp, mem, e) };
@@ -559,11 +577,30 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
                     interp(&mut ctx, pc, 100_000)
                         .unwrap_or_else(|er| panic!("{}, run {k}: after the exit: {er}", f.name))
                 }
+                ir::EXIT_GAP if f.leaves => {
+                    let bytes = ctx.memory.read::<[u8; 15]>(pc);
+                    let i = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
+                    assert!(
+                        starts.contains(&pc)
+                            && (front::tcfn::is_trap(&i)
+                                || matches!(
+                                    i.mnemonic(),
+                                    iced_x86::Mnemonic::Div | iced_x86::Mnemonic::Idiv
+                                )),
+                        "{}, run {k}: EXIT_GAP at {pc:#x} ({:?}), not a trap or div starting a block",
+                        f.name,
+                        i.mnemonic()
+                    );
+                    left += 1;
+                    gap = Some(pc);
+                    pc
+                }
                 _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
             };
             let c = out(&ctx, pc);
             init(&mut ctx, k);
-            let ret = interp(&mut ctx, e, 100_000).unwrap_or_else(|er| panic!("{}: {er}", f.name));
+            let ret = interp_until(&mut ctx, e, 100_000, gap)
+                .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             let i = out(&ctx, ret);
             let bad = diff(&c, &i, ARITH);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
@@ -574,6 +611,45 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
 
 fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
     case("", f).1
+}
+
+/// cpuid: Rust mode's table row for eax's leaf (runtime::cpuid_leaves), any other leaf's
+/// zeros; ecx in is ignored, the flags stay.
+#[test]
+fn tc_cpuid() {
+    let leaf = |name: &str, l: u32| {
+        fun(
+            name,
+            b(move |a| {
+                a.cmp(esi, edi)?;
+                a.mov(eax, l)?;
+                a.cpuid()?;
+                a.setb(byte_ptr(edi + 16))?;
+                a.ret()
+            }),
+            Vec::new(),
+        )
+    };
+    let v = vec![
+        leaf("leaf 0", 0),
+        leaf("leaf 1", 1),
+        leaf("leaf 2", 2),
+        leaf("leaf 0x80000000", 0x8000_0000),
+        fun(
+            "leaf from data, twice",
+            b(|a| {
+                a.mov(eax, dword_ptr(esi))?;
+                a.and(eax, 1)?;
+                a.cpuid()?;
+                a.mov(dword_ptr(edi), edx)?;
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.cpuid()?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+    ];
+    check("tc_cpuid", v, 8);
 }
 
 /// Spin checks at loop heads (tc's func::spin_heads, Rust mode's `spin_wait`): every time
@@ -836,6 +912,52 @@ fn tc_x87_trig() {
 #[test]
 fn jit_x87_int() {
     crate::tests_exec::check(x87_int_cases(), true);
+}
+
+/// fldpi, fldl2e, fldln2, fldl2t, fldlg2 (the interpreter's doubles), and ftst against +0.0 on
+/// loaded doubles (NaNs, zeros, infinities among them): its condition codes through fnstsw.
+fn x87_const_cases() -> Vec<(String, Asm)> {
+    let mut v = vec![case("fldpi fldl2e fldln2 fldl2t fldlg2", |a| {
+        a.fldpi()?;
+        a.fstp(qword_ptr(edi))?;
+        a.fldl2e()?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.fldln2()?;
+        a.fstp(qword_ptr(edi + 16))?;
+        a.fldl2t()?;
+        a.fldlg2()?;
+        a.faddp(st1, st0)?;
+        a.fstp(qword_ptr(edi + 24))?;
+        a.ret()
+    })];
+    for k in 0..4u32 {
+        v.push(case(&format!("ftst on loaded double {k}"), move |a| {
+            a.fld(qword_ptr(esi + 0x80 + 8 * k as i32))?;
+            a.ftst()?;
+            a.fnstsw(ax)?;
+            a.fstp(st0)?;
+            a.fld(qword_ptr(esi + 0xa0 + 8 * k as i32))?;
+            a.ftst()?;
+            a.fnstsw(word_ptr(edi + 8))?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }));
+    }
+    v
+}
+
+#[test]
+fn tc_x87_const() {
+    let v = x87_const_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_x87_const", v, 32);
+}
+
+#[test]
+fn jit_x87_const() {
+    crate::tests_exec::check(x87_const_cases(), true);
 }
 
 /// The memory and register forms of the x87 arithmetic, loads and stores (m32, m64, st(i),
@@ -1183,6 +1305,62 @@ fn jit_shift_cl() {
     crate::tests_exec::check(shift_cl_cases(), true);
 }
 
+/// shld/shrd r/m32, r32 by imm8 (0, 1, 4, 31, 33) and by cl (from the data: 0, 1, 32, any),
+/// after a computation whose flags a count of 0 (and OF, past 1) must keep.
+fn shld_cases() -> Vec<(String, Asm)> {
+    let mut v = Vec::new();
+    for n in [0u32, 1, 4, 31, 33] {
+        v.push(case(&format!("shld shrd imm {n}"), move |a| {
+            a.sub(eax, ebx)?;
+            a.shld(ecx, edx, n)?;
+            a.seto(byte_ptr(edi + 0x40))?;
+            a.setb(byte_ptr(edi + 0x41))?;
+            a.setp(byte_ptr(edi + 0x42))?;
+            a.cmp(ebx, eax)?;
+            a.shrd(dword_ptr(esi + 8), edx, n)?;
+            a.seto(byte_ptr(edi + 0x43))?;
+            a.setb(byte_ptr(edi + 0x44))?;
+            a.sets(byte_ptr(edi + 0x45))?;
+            a.ret()
+        }));
+    }
+    for (k, mask) in [(0, 0u32), (1, 1), (2, 32), (3, 0xff)] {
+        v.push(case(&format!("shld shrd cl {k}"), move |a| {
+            a.mov(ecx, dword_ptr(esi + 12))?;
+            a.and(ecx, mask)?;
+            if k == 1 {
+                a.or(ecx, 1)?;
+            }
+            a.cmp(eax, edx)?;
+            a.shrd(ebx, eax, cl)?;
+            a.seto(byte_ptr(edi + 0x40))?;
+            a.setb(byte_ptr(edi + 0x41))?;
+            a.sete(byte_ptr(edi + 0x42))?;
+            a.add(edx, ebx)?;
+            a.shld(dword_ptr(esi + 4), edx, cl)?;
+            a.seto(byte_ptr(edi + 0x43))?;
+            a.setb(byte_ptr(edi + 0x44))?;
+            a.setp(byte_ptr(edi + 0x45))?;
+            a.ret()
+        }));
+    }
+    v
+}
+
+#[test]
+fn tc_shld() {
+    let v = shld_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_shld", v, 32);
+}
+
+#[test]
+fn jit_shld() {
+    crate::tests_exec::check(shld_cases(), true);
+}
+
 /// movlps/movhps both ways, movhlps/movlhps, cvtsi2ss (exact and rounded), stmxcsr.
 fn sse_move_cases() -> Vec<(String, Asm)> {
     vec![
@@ -1257,6 +1435,44 @@ fn rotate_cases() -> Vec<(String, Asm)> {
             a.ror(ecx, 7)?;
             a.adc(ebx, 0)?;
             a.seto(dh)?;
+            a.ret()
+        }),
+        case(
+            "xchg [esp] eax (the _chkstk return), xchg m16 m8 with registers",
+            |a| {
+                a.push(ebx)?;
+                a.xchg(dword_ptr(esp), eax)?;
+                a.pop(ecx)?;
+                a.xchg(word_ptr(esi + 4), dx)?;
+                a.xchg(byte_ptr(esi + 9), bl)?;
+                a.xchg(byte_ptr(edi + 2), ah)?;
+                a.ret()
+            },
+        ),
+        case("clc stc cmc between adc, setcc", |a| {
+            a.add(eax, ebx)?;
+            a.cmc()?;
+            a.adc(ecx, 0)?;
+            a.setb(dl)?;
+            a.sete(dh)?;
+            a.stc()?;
+            a.adc(ebx, eax)?;
+            a.clc()?;
+            a.sbb(eax, ecx)?;
+            a.stc()?;
+            a.seto(byte_ptr(edi + 4))?;
+            a.setb(byte_ptr(edi + 5))?;
+            a.sets(byte_ptr(edi + 6))?;
+            a.ret()
+        }),
+        // OF of a 1-bit ror: the result's top two bits differ (Intel SDM RCL/RCR/ROL/ROR).
+        case("ror r32, r16, r8 by 1: seto", |a| {
+            a.ror(ecx, 1)?;
+            a.seto(dl)?;
+            a.ror(bx, 1)?;
+            a.seto(dh)?;
+            a.ror(al, 1)?;
+            a.seto(ah)?;
             a.ret()
         }),
         case("rol r8 a whole turn, ror ah 12, rol m16 3", |a| {
@@ -1374,8 +1590,9 @@ fn jit_imul1() {
 }
 
 /// A trap (ud2, int n) mid-block stops the block before it: the function lowers and runs when
-/// the trap's path isn't taken. One at the start of a block is refused (its address is a
-/// dispatch entry of the function: leaving there would come straight back).
+/// the trap's path isn't taken. One at the start of a block (a dispatch entry of the function,
+/// where EXIT_NEXT would come straight back) leaves with EXIT_GAP, in the state the
+/// interpreter reaches it in.
 #[test]
 fn tc_trap() {
     let v = vec![fun(
@@ -1400,47 +1617,67 @@ fn tc_trap() {
         Vec::new(),
     )];
     check("tc_trap", v, 8);
-    let code = assemble(
-        &b(|a| {
-            let mut l = a.create_label();
-            a.cmp(esp, 0)?;
-            a.jne(l)?;
-            a.set_label(&mut l)?;
-            a.ud2()?;
-            a.ret()
-        }),
-        CODE,
-        "trap first",
-    );
-    let blocks = blocks_of(&code, CODE, &[]);
-    let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
-    let e = front::tcfn::form(CODE, &refs)
-        .err()
-        .expect("formed a trap at a block's start");
-    assert_eq!(e.why, "trap at a block's start");
+    let first = |name: &str, trap: fn(&mut CodeAssembler) -> Result<(), IcedError>| Fun {
+        leaves: true,
+        ..fun(
+            name,
+            b(move |a| {
+                let mut l = a.create_label();
+                a.mov(eax, dword_ptr(esi))?;
+                a.add(dword_ptr(edi), eax)?;
+                a.test(al, 1)?;
+                a.jnz(l)?;
+                a.sub(eax, ecx)?;
+                a.ret()?;
+                a.set_label(&mut l)?;
+                trap(a)?;
+                a.ret()
+            }),
+            Vec::new(),
+        )
+    };
+    let v = vec![
+        first("ud2 first in a block, on odd data", |a| a.ud2()),
+        first("int3 first in a block, on odd data", |a| a.int3()),
+    ];
+    check("tc_trap_first", v, 16);
 }
 
-/// A div first in a block is refused, as a trap is (its divide error would leave there).
+/// A div first in a block: its divide error leaves with EXIT_GAP, as a trap there does.
 #[test]
 fn tc_div_first() {
-    let code = assemble(
-        &b(|a| {
-            let mut l = a.create_label();
-            a.cmp(esp, 0)?;
-            a.jne(l)?;
-            a.set_label(&mut l)?;
-            a.div(ecx)?;
-            a.ret()
-        }),
-        CODE,
-        "div first",
+    let mk = |name: &str, signed: bool| Fun {
+        leaves: true,
+        ..fun(
+            name,
+            b(move |a| {
+                let mut l = a.create_label();
+                a.mov(eax, dword_ptr(esi))?;
+                a.mov(ecx, dword_ptr(esi + 8))?;
+                a.and(ecx, 1)?;
+                a.xor(edx, edx)?;
+                a.cmp(esp, 0)?;
+                a.jne(l)?;
+                a.set_label(&mut l)?;
+                if signed {
+                    a.idiv(ecx)?
+                } else {
+                    a.div(ecx)?
+                }
+                a.add(dword_ptr(edi), eax)?;
+                a.ret()
+            }),
+            Vec::new(),
+        )
+    };
+    check(
+        "tc_div_first",
+        vec![
+            mk("div first, by 0 or 1", false),
+            mk("idiv first, by 0 or 1", true),
+        ],
+        16,
     );
-    let blocks = blocks_of(&code, CODE, &[]);
-    let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
-    let e = front::tcfn::form(CODE, &refs)
-        .err()
-        .expect("formed a div at a block's start");
-    assert_eq!(e.why, "div at a block's start");
 }
 
 /// The rep string forms (tc's End::Rep blocks): counts 0-5 from ecx, both directions, repe

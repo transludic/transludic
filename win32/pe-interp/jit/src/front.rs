@@ -63,6 +63,8 @@ enum End {
     /// tc: a rep-prefixed string instruction, alone in its block, which loops on itself: ecx
     /// == 0 (or repe/repne's ZF) goes on to the next instruction.
     Rep,
+    /// tc: an empty block stopped before the trap at its own start, `pc`: leaves with EXIT_GAP.
+    Gap(u32),
 }
 
 struct SBlock {
@@ -92,12 +94,21 @@ pub struct Formed {
     jumps: HashMap<u32, Vec<u32>>,
     /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
     spins: HashMap<u32, bool>,
+    /// tc: cpuid's leaves, as Rust mode's (`runtime::cpuid_leaves`, sse or not); none, it stays
+    /// a fallback (the JIT's, 64-bit code's).
+    cpuid: Option<bool>,
 }
 
 impl Formed {
     /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
     pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
         self.spins = spins;
+        self
+    }
+
+    /// cpuid's results: Rust mode's for 32-bit code, `runtime::cpuid_leaves(sse)` (tc).
+    pub fn with_cpuid(mut self, sse: bool) -> Self {
+        self.cpuid = Some(sse);
         self
     }
 
@@ -240,6 +251,7 @@ pub fn form(
         tc: false,
         jumps: HashMap::new(),
         spins: HashMap::new(),
+        cpuid: None,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -385,6 +397,11 @@ fn liveness(f: &Formed) -> Vec<u32> {
         let (mut u, mut d) = (0u32, 0u32);
         for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
             u |= i.rflags_read() & TRACKED & !d;
+            // A divide error leaves at the div (Op::Div) with the flags it came in with (the
+            // exception's context has them).
+            if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
+                u |= TRACKED & !d;
+            }
             // (A rep form defines nothing: it may run no iteration. flags_defined.)
             d |= flags_defined(i);
         }
@@ -937,6 +954,12 @@ impl Fe<'_> {
     /// The block's control-flow instruction (its last), `n` instructions into the block.
     fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
         let frame = self.frame;
+        if let End::Gap(pc) = end {
+            let t = self.c(pc);
+            let x = self.exit(EXIT_GAP, pc, n, t, frame, 0);
+            self.emit(Op::Br(Target::Out(x)));
+            return;
+        }
         let Some(i) = last.filter(|_| !matches!(end, End::Stop(_))) else {
             // Stopped before `pc`: the interpreter carries on there. An empty block (stopped
             // before its first instruction, never the head) exits to its own pc.
@@ -1114,7 +1137,7 @@ impl Fe<'_> {
                 let again = self.target(pc, frame, EXIT_JUMP, pc, n);
                 self.emit(Op::Br(again));
             }
-            End::Stop(_) => {}
+            End::Stop(_) | End::Gap(_) => {}
         }
     }
 
@@ -1742,8 +1765,14 @@ impl Fe<'_> {
             | Mnemonic::Fcompp
             | Mnemonic::Fucompp
             | Mnemonic::Ficom
-            | Mnemonic::Ficomp) => {
+            | Mnemonic::Ficomp
+            | Mnemonic::Ftst) => {
                 let src = match i.op_count() {
+                    // ftst: against +0.0 (interp_isa.rs: st0.partial_cmp(&0.0)).
+                    0 if m == Mnemonic::Ftst => {
+                        let z = self.c(0);
+                        FSrc::F64(z, z)
+                    }
                     0 => FSrc::St(1),
                     1 => mem_src(self),
                     _ => FSrc::St(sti(1)),
@@ -1820,6 +1849,21 @@ impl Fe<'_> {
             Fldz | Fld1 => {
                 let lo = self.c(0);
                 let hi = self.c(if c == Fld1 { 0x3ff0_0000 } else { 0 });
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            // The constants as doubles (runtime interp_isa.rs: push(std::f64::consts::PI) ..).
+            Fldpi | Fldl2e | Fldln2 | Fldl2t | Fldlg2 => {
+                use std::f64::consts::*;
+                let v = match c {
+                    Fldpi => PI,
+                    Fldl2e => LOG2_E,
+                    Fldln2 => LN_2,
+                    Fldl2t => LOG2_10,
+                    _ => LOG10_2,
+                }
+                .to_bits();
+                let lo = self.c(v as u32);
+                let hi = self.c((v >> 32) as u32);
                 self.emit(Op::X87(X87::PushF64(lo, hi)));
             }
             Fchs => {
@@ -2706,6 +2750,73 @@ impl Fe<'_> {
                     n: 0,
                 });
             }
+            // Double shifts, 32-bit, by imm8 or cl (runtime ops/shift.rs shld, shrd): n = count
+            // & 31; n = 0 changes nothing. Else CF the last bit out of the destination, SF ZF
+            // PF from the result, AF kept, and OF only at n = 1 (shld: the destination's top two
+            // bits differ; shrd: its sign changed), kept at other counts. Counts masked to 5
+            // bits, so the shifts stay defined at n = 0 (whose result is then dropped).
+            Shld | Shrd => {
+                let x = self.read(i, 0, 4, addr);
+                let y = self.read(i, 1, 4, addr);
+                let cnt = if i.op2_kind() == OpKind::Register {
+                    self.get_reg(Register::CL)
+                } else {
+                    self.c(i.immediate8() as u32)
+                };
+                let n = self.binc(Bin::And, cnt, 31);
+                let (zero, one, w) = (self.c(0), self.c(1), self.c(32));
+                let inv = self.bin(Bin::Sub, w, n);
+                let inv = self.binc(Bin::And, inv, 31);
+                let (r, cf, of) = if m == Shld {
+                    let h = self.bin(Bin::Shl, x, n);
+                    let l = self.bin(Bin::ShrU, y, inv);
+                    let r = self.bin(Bin::Or, h, l);
+                    let out = self.bin(Bin::ShrU, x, inv);
+                    let cf = self.binc(Bin::And, out, 1);
+                    let t1 = self.binc(Bin::ShrU, x, 31);
+                    let t2 = self.binc(Bin::ShrU, x, 30);
+                    let t = self.bin(Bin::Xor, t1, t2);
+                    (r, cf, self.binc(Bin::And, t, 1))
+                } else {
+                    let l = self.bin(Bin::ShrU, x, n);
+                    let h = self.bin(Bin::Shl, y, inv);
+                    let r = self.bin(Bin::Or, l, h);
+                    let k = self.bin(Bin::Sub, n, one);
+                    let k = self.binc(Bin::And, k, 31);
+                    let out = self.bin(Bin::ShrU, x, k);
+                    let cf = self.binc(Bin::And, out, 1);
+                    let t = self.bin(Bin::Xor, x, r);
+                    (r, cf, self.binc(Bin::ShrU, t, 31))
+                };
+                let nz = self.bin(Bin::Ne, n, zero);
+                let r = self.emit(Op::Select(nz, r, x));
+                self.write(i, 0, 4, addr, r);
+                let zf = self.bin(Bin::Eq, r, zero);
+                let sf = self.binc(Bin::ShrU, r, 31);
+                let lo = self.binc(Bin::And, r, 0xff);
+                let pc = self.emit(Op::Popcnt(lo));
+                let podd = self.binc(Bin::And, pc, 1);
+                let pf = self.emit(Op::Eqz(podd));
+                let is1 = self.bin(Bin::Eq, n, one);
+                let (ofb, none) = (self.c(OF), self.c(0));
+                let ofm = self.emit(Op::Select(is1, ofb, none));
+                let mut nf = cf;
+                for (v, b) in [(pf, 2), (zf, 6), (sf, 7), (of, 11)] {
+                    let t = self.binc(Bin::Shl, v, b);
+                    nf = self.bin(Bin::Or, nf, t);
+                }
+                let base = self.c(CF | PF | ZF | SF);
+                let mask = self.bin(Bin::Or, base, ofm);
+                let nf = self.bin(Bin::And, nf, mask);
+                let f = self.cur_flags();
+                let keep = self.binc(Bin::Xor, mask, u32::MAX);
+                let kept = self.bin(Bin::And, f, keep);
+                let nf = self.bin(Bin::Or, kept, nf);
+                let f = self.emit(Op::Select(nz, nf, f));
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
             Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
                 // A 32-bit operand by cl (supported()), so the count n = cl & 31 is below the
                 // width. Flags as runtime ops/shift.rs sets them (CF the last bit out; OF shl's
@@ -3023,7 +3134,9 @@ impl Fe<'_> {
                 let bad = self.emit(Op::Eqz(ok));
                 let (frame, n) = (self.frame, self.n);
                 let t = self.c(i.ip32());
-                let x = self.exit(EXIT_NEXT, i.ip32(), n, t, frame, 0);
+                // First in a block (a dispatch entry of the function): EXIT_GAP, as for traps.
+                let kind = if n == 0 { EXIT_GAP } else { EXIT_NEXT };
+                let x = self.exit(kind, i.ip32(), n, t, frame, 0);
                 self.emit(Op::BrIf(bad, Target::Out(x)));
                 match size {
                     4 => {
@@ -3097,12 +3210,14 @@ impl Fe<'_> {
                 let v = self.emit(Op::Select(c, s, d));
                 self.write(i, 0, size, addr, v);
             }
+            // Registers or memory with a register (runtime interp_isa.rs Xchg: operand 0 is
+            // written first). The memory form's implied lock has no other agent to order
+            // against: threads take turns (winapi gil.rs).
             Xchg => {
-                let (r0, r1) = (i.op0_register(), i.op1_register());
-                let a = self.get_reg(r0);
-                let b = self.get_reg(r1);
-                self.set_reg(r0, b);
-                self.set_reg(r1, a);
+                let a = self.read(i, 0, size, addr);
+                let b = self.read(i, 1, size, addr);
+                self.write(i, 0, size, addr, b);
+                self.write(i, 1, size, addr, a);
             }
             Leave => {
                 let ebp = self.reg32(Register::EBP);
@@ -3136,6 +3251,24 @@ impl Fe<'_> {
             // The interpreter's wait does nothing (no pending x87 exceptions); pause is a hint
             // (the spin check, ir::Op::Spin, is the loop head's).
             Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            // eax's leaf picks a row of Rust mode's table; the flags stay.
+            Cpuid => {
+                let sse = self.f.cpuid.unwrap_or(false);
+                let leaf = self.reg32(Register::EAX);
+                let rows: Vec<(V, [u32; 4])> = runtime::cpuid_leaves(sse)
+                    .iter()
+                    .map(|&(l, r)| (self.binc(Bin::Eq, leaf, l), r))
+                    .collect();
+                let regs = [Register::EAX, Register::EBX, Register::ECX, Register::EDX];
+                for (n, &reg) in regs.iter().enumerate() {
+                    let mut v = self.c(runtime::CPUID_OTHER[n]);
+                    for &(is, r) in rows.iter().rev() {
+                        let k = self.c(r[n]);
+                        v = self.emit(Op::Select(is, k, v));
+                    }
+                    self.set_reg(reg, v);
+                }
+            }
             // DF is outside the pending computation's flags (CF PF ZF SF OF): the word it applies
             // to is cleared or set, and the computation stays pending.
             Cld | Std => {
@@ -3156,6 +3289,18 @@ impl Fe<'_> {
                 let ah = self.binc(Bin::ShrU, eax, 8);
                 let bits = self.binc(Bin::And, ah, SF | ZF | PF | CF);
                 self.flags = Some(self.bin(Bin::Or, kept, bits));
+                self.pending = None;
+                self.applied = false;
+            }
+            // CF cleared, set or flipped, the others kept (runtime interp_isa.rs Clc, Stc, Cmc).
+            Clc | Stc | Cmc => {
+                let f = self.cur_flags();
+                let f = match m {
+                    Clc => self.binc(Bin::And, f, !CF),
+                    Stc => self.binc(Bin::Or, f, CF),
+                    _ => self.binc(Bin::Xor, f, CF),
+                };
+                self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
             }
@@ -3273,14 +3418,19 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         }
         let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
         let body = match b.end {
-            End::Stop(_) => instrs,
+            End::Stop(_) | End::Gap(_) => instrs,
             _ => instrs.split_last().map_or(&[][..], |(_, rest)| rest),
         };
         for (k, i) in body.iter().enumerate() {
             st.instrs += 1;
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
-            if if f.tc { supported(i) } else { jit_supported(i) } {
+            let ok = if f.tc {
+                supported(i) && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
+            } else {
+                jit_supported(i)
+            };
+            if ok {
                 st.lowered += 1;
                 fe.n = k as u32;
                 fe.lower(i);
@@ -3290,7 +3440,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
                 fe.fallback((b.from + k) as u32, k as u32 + 1);
             }
         }
-        if !matches!(b.end, End::Stop(_)) {
+        if !matches!(b.end, End::Stop(_) | End::Gap(_)) {
             st.instrs += 1;
             st.lowered += 1;
         }
@@ -3409,6 +3559,7 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Fptan
                 | Mnemonic::Fsincos
                 | Mnemonic::Fpatan
+                | Mnemonic::Cpuid
         )
         && i.code() != Code::Fld_m80fp
 }
@@ -3477,6 +3628,12 @@ pub fn supported(i: &Instruction) -> bool {
             | Cbw
             | Nop
             | Pause
+            | Clc
+            | Stc
+            | Cmc
+            | Shld
+            | Shrd
+            | Cpuid
             | Wait
             | Cld
             | Std
@@ -3528,6 +3685,12 @@ pub fn supported(i: &Instruction) -> bool {
                     || i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32())
         }
         Lea => i.op0_register().is_gpr32(),
+        // r/m32, r32, imm8 or cl (the interpreter has no 16-bit form).
+        Shld | Shrd => {
+            op_size(i, 0) == 4
+                && (i.op2_kind() == OpKind::Immediate8
+                    || i.op2_kind() == OpKind::Register && i.op2_register() == Register::CL)
+        }
         Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
             // By cl, at any size (8 and 16-bit counts can pass the width).
             i.op_count() == 2 && i.op1_register() == Register::CL
@@ -3564,7 +3727,7 @@ pub fn supported(i: &Instruction) -> bool {
                         || i.memory_size().size() == if is_sse_scalar(m) { 4 } else { 16 }
                 })
         }
-        Xchg => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register,
+        Xchg => i.op1_kind() == OpKind::Register || i.op0_kind() == OpKind::Register,
         // A memory source too: the processor reads it whatever the condition (Intel SDM vol. 2
         // CMOVcc, Operation: temp := SRC first), so a program that runs natively has it
         // mapped. (The interpreter reads it only when the condition holds: the same values.)
@@ -3815,6 +3978,12 @@ fn x87_code(c: Code) -> bool {
             | Fnstcw_m2byte
             | Fldz
             | Fld1
+            | Fldpi
+            | Fldl2e
+            | Fldln2
+            | Fldl2t
+            | Fldlg2
+            | Ftst
             | Fchs
             | Fabs
             | Fsqrt
@@ -3954,7 +4123,7 @@ pub mod tcfn {
     }
 
     /// int3, int n, ud2, hlt: exceptions (or a privileged stop) the interpreter delivers.
-    fn is_trap(i: &Instruction) -> bool {
+    pub fn is_trap(i: &Instruction) -> bool {
         matches!(
             i.mnemonic(),
             Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt
@@ -3993,6 +4162,7 @@ pub mod tcfn {
             tc: true,
             jumps: HashMap::new(),
             spins: HashMap::new(),
+            cpuid: None,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
@@ -4009,19 +4179,12 @@ pub mod tcfn {
             let mut at = pc;
             let mut from = f.instrs.len();
             for (k, i) in ins.iter().enumerate() {
-                // A divide error leaves at the div (Op::Div): as for traps, not at a dispatch
-                // entry of this function.
-                if k == 0 && matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
-                    return Err(reject(i, "div at a block's start"));
-                }
                 if is_trap(i) {
                     // The block stops before it: the interpreter runs it (the exception's
                     // delivery). The code after it, where a handler may resume, starts a block.
-                    // Not at the start of one of tc's blocks: that address is a dispatch entry
-                    // of this function (tc's FUNCS), so leaving there would come straight back.
-                    if k == 0 {
-                        return Err(reject(i, "trap at a block's start"));
-                    }
+                    // At the start of one of tc's blocks, that address is a dispatch entry of
+                    // this function (tc's FUNCS): an EXIT_NEXT there would come straight back,
+                    // so the block leaves with EXIT_GAP (End::Gap), for the runtime to run it.
                     if f.index.insert((at, 0), f.blocks.len()).is_some() {
                         return Err(reject(i, "block twice"));
                     }
@@ -4030,7 +4193,11 @@ pub mod tcfn {
                         frame: 0,
                         from,
                         to: f.instrs.len(),
-                        end: End::Stop(i.ip32()),
+                        end: if k == 0 {
+                            End::Gap(i.ip32())
+                        } else {
+                            End::Stop(i.ip32())
+                        },
                     });
                     at = i.next_ip32();
                     from = f.instrs.len();

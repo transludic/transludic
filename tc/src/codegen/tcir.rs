@@ -166,6 +166,12 @@ impl CodeGen<'_> {
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins);
+        // Rust mode's cpuid (misc.rs); 64-bit code's stays a fallback (cpuid64).
+        let formed = if super::long_mode() {
+            formed
+        } else {
+            formed.with_cpuid(super::sse())
+        };
         let (r, st) = front::tcfn::lower(&formed);
         if st.fallbacks != 0 {
             return Err(("fallback", None));

@@ -16,7 +16,7 @@ pub use control_flow::{BuiltinHook, set_builtin_hook};
 pub use divide::*;
 pub use flags::*;
 pub use math::*;
-pub use misc::{pop32, pop64, push32, push64};
+pub use misc::{CPUID_OTHER, cpuid_leaf, cpuid_leaves, pop32, pop64, push32, push64};
 pub use mmx::*;
 pub use shift::*;
 pub use string::*;

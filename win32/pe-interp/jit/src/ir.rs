@@ -106,6 +106,10 @@ pub const EXIT_RET: u32 = 4;
 /// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
 /// (5 and 6 are front.rs's EXIT_POLL and EXIT_SMC.)
 pub const EXIT_ENTRY: u32 = 7;
+/// tc: the instruction at `pc` starts a block of the function and the compiled code doesn't run
+/// it (a trap): the runtime runs it in the interpreter, as Rust mode's translation gap does, and
+/// goes on where that ends. (EXIT_NEXT there would dispatch straight back into the function.)
+pub const EXIT_GAP: u32 = 8;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
