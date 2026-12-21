@@ -21,7 +21,7 @@ use runtime::{CPU, Cont, ContFn, Context, Memory};
 
 use crate::tests_exec::{DATA, DONE, STACK};
 use crate::tests_spin::{ARMED, BASE, BUMP, SPINS, other_thread};
-use crate::{EPOCH_MISSES, EPOCH_MODE, EPOCH_SKIPS, Ent, JIT, Jit, install_jit};
+use crate::{EPOCH_CHECKS, EPOCH_MISSES, EPOCH_MODE, Ent, JIT, Jit, install_jit};
 
 const A: u32 = 0x2000;
 const B: u32 = 0x2100;
@@ -90,10 +90,15 @@ fn put(ctx: &mut Context, at: u32, f: &AsmFn) {
 }
 
 fn new_ctx() -> Context {
+    new_ctx_sized(1 << 20)
+}
+
+/// A context whose guest memory is `size` bytes (the allocation always covers 4 GiB).
+fn new_ctx_sized(size: usize) -> Context {
     set_enabled(true);
     add_code_range(A, THUNK + 0x100, true);
     add_code_range(BD, BD + 0x10, true);
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[])
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(size), BLOCKS, &[])
 }
 
 /// `mov eax, imm32; ret` at `at`.
@@ -189,6 +194,21 @@ fn case(
     never: &[u32],
     ran: &[u32],
 ) {
+    case_at(name, setup, entry, heads, never, ran, B, 1 << 20);
+}
+
+/// `case` with the target region at `b` (not B) in a guest memory of `size` bytes.
+#[allow(clippy::too_many_arguments)]
+fn case_at(
+    name: &str,
+    setup: fn(&mut Context),
+    entry: u32,
+    heads: &[u32],
+    never: &[u32],
+    ran: &[u32],
+    b: u32,
+    size: usize,
+) {
     let _serial = crate::tests_exec::serial();
     set_block_hook(e2e_hook);
     let name = name.to_string();
@@ -197,9 +217,9 @@ fn case(
         std::thread::scope(|s| {
             s.spawn(|| {
                 ON.with(|o| o.set(true));
-                let mut ctx = new_ctx();
+                let mut ctx = new_ctx_sized(size);
                 setup(&mut ctx);
-                put_b(&mut ctx, B, ORIG);
+                put_b(&mut ctx, b, ORIG);
                 for (k, &v) in SEQ.iter().enumerate() {
                     compile(&ctx, &heads);
                     JIT.with(|j| {
@@ -215,7 +235,7 @@ fn case(
                     let got = run(&mut ctx, entry);
                     assert_eq!(got, v, "{name}: round {k}: ran B's old code");
                     assert_eq!(
-                        ctx.memory.read::<u32>(B + 1),
+                        ctx.memory.read::<u32>(b + 1),
                         v,
                         "{name}: round {k}: not written"
                     );
@@ -274,8 +294,10 @@ fn codewrite_epoch_skips_unwritten() {
                 assert_eq!(run(&mut ctx, A), 3 * 64 * 20);
                 if mode == 1 {
                     // A check that matched records the epoch (valid_at), and an entry at that
-                    // epoch skips the check. Other tests' threads may move the process-wide
-                    // epoch at any time, so look for two entries that see the same one.
+                    // epoch skips the check: it makes none (EPOCH_CHECKS; skips are counted
+                    // only under THESEUS_JIT_STATS). Other tests' threads may move the
+                    // process-wide epoch at any time, so look for two entries that see the same
+                    // one.
                     let skipped = JIT.with(|j| {
                         let mut j = j.borrow_mut();
                         let j = j.as_mut().unwrap();
@@ -286,11 +308,11 @@ fn codewrite_epoch_skips_unwritten() {
                             let g = runtime::code_epoch::get();
                             assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
                             let at = j.regions[i].as_ref().map(|r| r.valid_at);
-                            let skips = EPOCH_SKIPS.load(Relaxed);
+                            let checks = EPOCH_CHECKS.load(Relaxed);
                             assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
                             runtime::code_epoch::get() == g
                                 && at == Some(g)
-                                && EPOCH_SKIPS.load(Relaxed) > skips
+                                && EPOCH_CHECKS.load(Relaxed) == checks
                         })
                     });
                     assert!(skipped, "no check skipped at an unmoved epoch");
@@ -300,6 +322,56 @@ fn codewrite_epoch_skips_unwritten() {
             });
         })
     });
+}
+
+/// THESEUS_JIT_CODE_EPOCH=2 makes a skipped check anyway: code changed by a write that moved
+/// no epoch (the test's own write into guest memory, standing for a write path the epoch
+/// misses) is refused at an entry the epoch would skip, and counted as a miss.
+#[test]
+fn codewrite_epoch_verify_finds_unmoved_change() {
+    let _serial = crate::tests_exec::serial();
+    set_block_hook(e2e_hook);
+    EPOCH_MODE.store(2, Relaxed);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            ON.with(|o| o.set(true));
+            let mut ctx = new_ctx();
+            put_b(&mut ctx, B, ORIG);
+            compile(&ctx, &[B]);
+            let at = B as usize + 1;
+            let found = JIT.with(|j| {
+                let mut j = j.borrow_mut();
+                let j = j.as_mut().unwrap();
+                let Some(&Ent::Done(i)) = j.map.get(&B) else {
+                    panic!("B not compiled");
+                };
+                // Other tests' threads may move the process-wide epoch at any time: look for
+                // an entry that saw the epoch its region's last check recorded.
+                (0..1000).any(|_| {
+                    let g = runtime::code_epoch::get();
+                    assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
+                    let recorded = j.regions[i].as_ref().map(|r| r.valid_at) == Some(g);
+                    let missed = EPOCH_MISSES.load(Relaxed);
+                    ctx.memory.bytes[at..at + 4].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+                    let ok = j.entry_code_ok(&ctx, i);
+                    ctx.memory.bytes[at..at + 4].copy_from_slice(&ORIG.to_le_bytes());
+                    if !recorded || runtime::code_epoch::get() != g {
+                        return false;
+                    }
+                    assert!(!ok, "changed code entered under CODE_EPOCH=2");
+                    assert!(
+                        EPOCH_MISSES.load(Relaxed) > missed,
+                        "the change the epoch missed went uncounted"
+                    );
+                    true
+                })
+            });
+            JIT.with(|j| j.borrow_mut().take());
+            ON.with(|o| o.set(false));
+            assert!(found, "no entry at an unmoved epoch");
+        });
+    });
+    EPOCH_MODE.store(1, Relaxed);
 }
 
 /// Threads turned to parallel after regions exist (only tests do: gil.rs `install` sets
@@ -405,6 +477,32 @@ fn codewrite_jit_store_bytes() {
         &[A, B],
         &[],
         &[A],
+    );
+}
+
+/// The target region in the top page of guest memory (GUEST_SIZE - 4 KiB), the highest
+/// code-page map index a guest page has (every low bit of it set): a JIT store into its code is
+/// caught as one low down (wasm.rs ORs the page number into the map's address).
+#[test]
+fn codewrite_jit_store_top_page() {
+    const TB: u32 = (runtime::GUEST_SIZE - 0x100) as u32;
+    case_at(
+        "jit store top page",
+        |ctx| {
+            add_code_range(TB, TB + 0x10, true);
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(TB + 1), ecx)?;
+                a.mov(edx, TB)?;
+                a.jmp(edx)
+            })
+        },
+        A,
+        &[A, TB],
+        &[],
+        &[A],
+        TB,
+        runtime::GUEST_SIZE,
     );
 }
 

@@ -34,7 +34,8 @@ pub struct Options {
     /// Call "log" before each store (the difftest undoes them).
     pub log_stores: bool,
     /// The guest address of the code-page map (a byte per 4 KiB page, nonzero for a page of
-    /// compiled code or the one before it): a store into such a page sets S_CW.
+    /// compiled code or the one before it): a store into such a page sets S_CW. Its low 20 bits
+    /// must be 0 (a store's page number is ORed into it).
     pub code_map: Option<u32>,
 }
 
@@ -1029,11 +1030,17 @@ impl Fx<'_> {
                     });
                     // Into a page of compiled code (or the page before one, for a store that
                     // runs into it): flag it for the host (S_CW).
+                    // The map's address goes into the index (`cm | page`), not the load's
+                    // offset: an offset past the memory's guard costs Cranelift a bounds check
+                    // at every store; a 32-bit index at the store's own offset needs none.
                     if let Some(cm) = self.o.code_map {
+                        debug_assert_eq!(cm & 0xF_FFFF, 0, "code map not 1 MiB aligned");
                         self.i(I::LocalGet(la));
                         self.i(I::I32Const(12));
                         self.i(I::I32ShrU);
-                        self.i(I::I32Load8U(ma(go + cm as u64, 0)));
+                        self.i(I::I32Const(cm as i32));
+                        self.i(I::I32Or);
+                        self.i(I::I32Load8U(ma(go, 0)));
                         self.i(I::If(BlockType::Empty));
                         self.i(I::LocalGet(0));
                         self.i(I::I32Const(1));
