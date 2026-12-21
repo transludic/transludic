@@ -5218,7 +5218,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
             let ok = if f.tc {
-                supported(i)
+                (supported(i) || tcfn::is_rep_bulk(i))
                     && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
                     // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (the
                     // interpreter runs no other: the model has no tags).

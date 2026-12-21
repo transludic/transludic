@@ -772,7 +772,16 @@ impl CodeGen<'_> {
         };
         let (r, st) = front::tcfn::lower(&formed);
         if st.fallbacks != 0 {
-            return Err(("fallback", None));
+            // The first instruction lowering left to the interpreter, for the report.
+            let at = r
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .find_map(|op| match op {
+                    ir::Op::Fallback { k, .. } => formed.instrs.get(*k as usize),
+                    _ => None,
+                });
+            return Err(("fallback", at.map(|i| (i.ip32(), i.mnemonic()))));
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
