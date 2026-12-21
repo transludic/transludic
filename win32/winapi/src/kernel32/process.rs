@@ -191,6 +191,7 @@ impl kernel32::State {
             self.ldr_data = ldr_data;
             self.list_exe(ctx);
         }
+        super::session::seed_peb(&mut ctx.memory, peb_addr);
         self.init_thread(ctx, peb_addr);
         // A child process answers its parent's requests from here on (xproc.rs).
         super::xproc::serve_parent(ctx);
@@ -647,13 +648,19 @@ pub fn CreateProcessA(
     lpCommandLine: u32,
     _lpProcessAttributes: u32,
     _lpThreadAttributes: u32,
-    _bInheritHandles: bool,
+    bInheritHandles: bool,
     dwCreationFlags: u32,
     lpEnvironment: u32,
     lpCurrentDirectory: u32,
     lpStartupInfo: u32,
     lpProcessInformation: u32,
 ) -> bool {
+    if let Err(code) = super::attrlist::check_extended(ctx, dwCreationFlags, lpStartupInfo) {
+        kernel32::set_last_error(code);
+        return false;
+    }
+    let startup_info =
+        super::startinfo::encode(ctx, lpStartupInfo, false, dwCreationFlags, bInheritHandles);
     let s = |p: u32| (p != 0).then(|| ctx.memory.read_str(p).to_string());
     let req = super::child::Request {
         application: s(lpApplicationName),
@@ -662,6 +669,7 @@ pub fn CreateProcessA(
         environment: read_environment(ctx, lpEnvironment, dwCreationFlags),
         flags: dwCreationFlags,
         startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
+        startup_info,
     };
     create_process(ctx, &req, lpProcessInformation)
 }
@@ -674,13 +682,19 @@ pub fn CreateProcessW(
     lpCommandLine: u32,
     _lpProcessAttributes: u32,
     _lpThreadAttributes: u32,
-    _bInheritHandles: bool,
+    bInheritHandles: bool,
     dwCreationFlags: u32,
     lpEnvironment: u32,
     lpCurrentDirectory: u32,
     lpStartupInfo: u32,
     lpProcessInformation: u32,
 ) -> bool {
+    if let Err(code) = super::attrlist::check_extended(ctx, dwCreationFlags, lpStartupInfo) {
+        kernel32::set_last_error(code);
+        return false;
+    }
+    let startup_info =
+        super::startinfo::encode(ctx, lpStartupInfo, true, dwCreationFlags, bInheritHandles);
     let s = |p: u32| (p != 0).then(|| ctx.memory.read_wstr(p).to_string_lossy());
     let req = super::child::Request {
         application: s(lpApplicationName),
@@ -689,6 +703,7 @@ pub fn CreateProcessW(
         environment: read_environment(ctx, lpEnvironment, dwCreationFlags),
         flags: dwCreationFlags,
         startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
+        startup_info,
     };
     create_process(ctx, &req, lpProcessInformation)
 }

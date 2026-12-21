@@ -53,6 +53,16 @@ pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
     environment_copy(ctx, false)
 }
 
+/// GetEnvironmentStringsA: the ANSI copy under its A name, which kernel32 exports beside
+/// GetEnvironmentStrings (a program built without UNICODE imports the A name).
+// provenance: wine-informed dlls/kernelbase/process.c GetEnvironmentStringsA
+// Wine: dlls/kernel32/kernel32.spec (GetEnvironmentStrings and GetEnvironmentStringsA, both
+// -import from kernelbase)
+#[win32_derive::dllexport]
+pub fn GetEnvironmentStringsA(ctx: &mut Context) -> u32 {
+    GetEnvironmentStrings(ctx)
+}
+
 /// GetEnvironmentStringsW. Wine: dlls/kernelbase/process.c GetEnvironmentStringsW: a copy of
 /// the environment on the process heap (the UCRT needs one: it has no ANSI fallback).
 #[win32_derive::dllexport]

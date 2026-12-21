@@ -125,7 +125,14 @@ pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+mod attrlist;
+pub use attrlist::*;
+mod handleinfo;
+pub use handleinfo::*;
+mod session;
+pub use session::*;
 mod console_rect;
+mod startinfo;
 pub use console_rect::*;
 mod console_cp;
 pub use console_cp::*;
@@ -149,6 +156,8 @@ mod sort_locale_tests;
 mod test_tmpdir;
 #[cfg(test)]
 mod tests_atom;
+#[cfg(test)]
+mod tests_attrlist;
 #[cfg(test)]
 mod tests_barrier;
 #[cfg(test)]
@@ -210,6 +219,8 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_env_a;
+#[cfg(test)]
 mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
@@ -219,6 +230,8 @@ mod tests_format_eaten;
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
+#[cfg(test)]
+mod tests_handle_flags;
 #[cfg(test)]
 mod tests_handle_info;
 #[cfg(test)]
@@ -282,9 +295,13 @@ mod tests_rmdir;
 #[cfg(test)]
 mod tests_rsrc_bounds;
 #[cfg(test)]
+mod tests_session;
+#[cfg(test)]
 mod tests_share;
 #[cfg(test)]
 mod tests_stack_guarantee;
+#[cfg(test)]
+mod tests_startup_child;
 #[cfg(test)]
 mod tests_startupinfo;
 #[cfg(test)]

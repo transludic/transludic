@@ -918,10 +918,15 @@ pub fn NtQueryInformationProcess(
         .flatten()
     {
         r
+    } else if let Some(r) = (class == 24)
+        .then(|| crate::kernel32::query_session(ctx, handle.to_raw(), info, size))
+        .flatten()
+    {
+        r // ProcessSessionInformation (kernel32/session.rs)
     } else {
         crate::faked::faked!(
             "ntdll",
-            "NtQueryInformationProcess: only ProcessVmCounters of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
+            "NtQueryInformationProcess: only ProcessVmCounters and ProcessSessionInformation of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
         );
         (STATUS_INVALID_INFO_CLASS, 0)
     };

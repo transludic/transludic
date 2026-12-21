@@ -369,6 +369,8 @@ pub(crate) struct Request {
     pub environment: Option<Vec<(String, String)>>,
     pub flags: u32,
     pub startf_usestdhandles: bool,
+    /// The child's startup information (startinfo.rs VAR).
+    pub startup_info: String,
 }
 
 pub(crate) struct Started {
@@ -451,6 +453,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     if let Some(v) = super::console_inherit::for_child(req.flags) {
         cmd.env(super::console_inherit::VAR, v);
     }
+    cmd.env(super::startinfo::VAR, &req.startup_info);
     if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
         crate::faked::faked!(
             kind: "differs",
@@ -551,6 +554,14 @@ pub(crate) fn init_ids(own: u32) {
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// Whether `pid` is an id this process's CreateProcess handed a child (init_ids' base, then
+/// steps of 8), running or gone.
+pub(crate) fn is_child_process_id(pid: u32) -> bool {
+    let next = NEXT_ID.load(std::sync::atomic::Ordering::Relaxed);
+    let base = super::extra::current_process_id().wrapping_add(0x100);
+    next != 0 && pid >= base && pid < next && pid.wrapping_sub(base) & 7 == 0
 }
 
 /// The child's guest environment: the parent's (its THESEUS_ENV_ variables and what the program
