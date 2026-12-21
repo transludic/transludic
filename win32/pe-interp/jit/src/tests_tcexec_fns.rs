@@ -322,7 +322,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 11] = [
+const EXTERNS: [(&str, &str, &[&str]); 13] = [
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -334,10 +334,12 @@ const EXTERNS: [(&str, &str, &[&str]); 11] = [
     ("tcir_xchg", "i32", &["ptr", "i32", "i32", "i32"]),
     ("tcir_x87", "double", &["i32", "i32", "double", "double"]),
     ("tcir_fcw_note", "void", &["i32"]),
+    ("tcir_bcd", "i64", &["i32", "i32", "i32", "i32"]),
+    ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 11] {
+fn extern_fns() -> [usize; 13] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -351,6 +353,8 @@ fn extern_fns() -> [usize; 11] {
         t::tcir_xchg as *const () as usize,
         t::tcir_x87 as *const () as usize,
         t::tcir_fcw_note as *const () as usize,
+        runtime::tcir_bcd as *const () as usize,
+        t::tcir_locked as *const () as usize,
     ]
 }
 

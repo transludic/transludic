@@ -202,12 +202,26 @@ impl Context {
         r.set_ax(ax);
     }
 
+    /// `enter size, level` in 32-bit code (Intel SDM vol. 2A ENTER, operand and stack size
+    /// 32): ebp pushed; for level L > 0 (mod 32), L - 1 enclosing frame pointers copied from
+    /// [ebp - 4], [ebp - 8] .. and then the new frame's pushed; ebp = the frame, esp less `size`.
     #[inline]
     pub fn enter(&mut self, bytes: u16, nesting: u8) {
-        assert_eq!(nesting, 0);
+        let level = nesting % 32;
         self.push32(self.cpu.regs.ebp);
-        self.cpu.regs.ebp = self.cpu.regs.esp;
-        self.cpu.regs.esp -= bytes as u32;
+        let frame = self.cpu.regs.esp;
+        if level > 0 {
+            // irops: the nesting levels.
+            let mut bp = self.cpu.regs.ebp;
+            for _ in 1..level {
+                bp = bp.wrapping_sub(4);
+                let v = self.memory.read::<u32>(bp);
+                self.push32(v);
+            }
+            self.push32(frame);
+        }
+        self.cpu.regs.ebp = frame;
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(bytes as u32);
     }
 
     #[inline]

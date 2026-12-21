@@ -813,6 +813,25 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
             Flow::Ret(t)
         }
+        // irops: a far return (Intel SDM vol. 2B RET, same privilege level): eip, then the
+        // selector's dword. Flat code segments only: in a flat DOS program every selector is
+        // flat and the popped one is ignored (tc func.rs); elsewhere a selector other than cs
+        // is a failure (`retf_far`).
+        Retf => {
+            let esp = ctx.cpu.regs.esp;
+            let sel = ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16;
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                retf_far(ctx, i, sel);
+            }
+            let t = ctx.pop32();
+            let n = if i.op_count() == 1 {
+                i.immediate16() as u32
+            } else {
+                0
+            };
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4).wrapping_add(n);
+            Flow::Ret(t)
+        }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
             if cond(ctx, i.condition_code()) {
                 Flow::Jump(i.near_branch32())
@@ -864,6 +883,52 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     })
 }
 
+// irops: retf, aam/aad and aaa/aas/daa/das (runtime ops/bcd.rs).
+
+/// retf to selector `sel`, not cs, in a Win32 program: other code segments aren't modelled, so
+/// it is reported (THESEUS_FAIL kind `retf-far`) and stops, as `unimplemented` does.
+#[cold]
+#[inline(never)]
+fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+    ctx.dump();
+    let ip = i.ip32();
+    crate::note_failure("retf-far", ip);
+    panic!(
+        "interp: retf at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
+         not modelled",
+        ctx.cpu.regs.cs
+    );
+}
+
+/// The decimal adjusts (runtime ops/bcd.rs). aam with imm8 0 is a divide error, which goes to
+/// the program's handler as div's does; with none, nothing changes.
+fn bcd(ctx: &mut Context, i: &Dec) -> Option<Flow> {
+    use Mnemonic::*;
+    let eax = ctx.cpu.regs.eax;
+    let flags = ctx.cpu.flags.bits();
+    let (eax, flags) = match i.mnemonic() {
+        Aam => match crate::aam(eax, i.immediate8(), flags) {
+            Some(v) => v,
+            None => {
+                let (ip, next) = (i.ip32(), i.next_ip32());
+                return Some(match ctx.divide_error(ip, next, true) {
+                    Some(to) if to != next => Flow::Jump(to),
+                    _ => Flow::Next,
+                });
+            }
+        },
+        Aad => crate::aad(eax, i.immediate8(), flags),
+        Aaa => crate::bcd(crate::BCD_AAA, eax, flags, i.ip32()),
+        Aas => crate::bcd(crate::BCD_AAS, eax, flags, i.ip32()),
+        Daa => crate::bcd(crate::BCD_DAA, eax, flags, i.ip32()),
+        Das => crate::bcd(crate::BCD_DAS, eax, flags, i.ip32()),
+        _ => return None,
+    };
+    ctx.cpu.regs.eax = eax;
+    ctx.cpu.flags = Flags::from_bits_retain(flags);
+    Some(Flow::Next)
+}
+
 /// div and idiv (tc math.rs): a divide error goes to the program's handler
 /// (Context::divide_error), which resumes after the instruction or somewhere else; with none,
 /// an overflowing quotient is truncated as the translation has it.
@@ -871,7 +936,7 @@ fn divide(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     let signed = match i.mnemonic() {
         Mnemonic::Div => false,
         Mnemonic::Idiv => true,
-        _ => return None,
+        _ => return bcd(ctx, i), // irops
     };
     let y = get(ctx, i, 0);
     let r = &ctx.cpu.regs;
@@ -1425,12 +1490,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             set(ctx, i, 0, v);
         }
         Leave => ctx.leave(),
-        Enter => {
-            if i.immediate8_2nd() != 0 {
-                unimplemented(ctx, i, "nesting level");
-            }
-            ctx.enter(i.immediate16(), 0);
-        }
+        // irops: any nesting level (runtime ops/misc.rs enter).
+        Enter => ctx.enter(i.immediate16(), i.immediate8_2nd()),
         Xchg => {
             let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
             set(ctx, i, 0, b);

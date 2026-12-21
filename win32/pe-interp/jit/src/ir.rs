@@ -186,6 +186,15 @@ pub enum Op {
         addr: V,
         val: V,
     },
+    /// irops: the value: guest memory's `size` bytes at `addr` before a lock-prefixed add, sub,
+    /// and, or or xor (`op`, runtime::tcir::LOCKED_*) of `val` into them, done atomically (TC_ATOMICS:
+    /// Rust mode's gen_locked CAS loop, through `tcir_locked`). tc only.
+    Locked {
+        op: u32,
+        size: u8,
+        addr: V,
+        val: V,
+    },
     /// The i32 as a single (bits), rounded to nearest even (Rust's `as f32`).
     I32ToF32(V),
     /// c ? a : b
@@ -228,6 +237,18 @@ pub enum Op {
     Rdtsc,
     /// The value: the high 32 bits of the reading that `Rdtsc` op `V` (earlier in the block) took.
     RdtscHi(V),
+    /// irops: the value: eax after aaa, aas, daa or das (`op`: runtime BCD_AAA ..) on `eax`
+    /// and the flags word `flags`, the instruction at guest `at` (runtime ops/bcd.rs, which
+    /// notes each execution: AF isn't modelled). `BcdHi` takes the same call's flags. tc only
+    /// (`tcir_bcd`).
+    Bcd {
+        op: u32,
+        eax: V,
+        flags: V,
+        at: u32,
+    },
+    /// The value: the flags word from the `Bcd` op `V` (earlier in the block).
+    BcdHi(V),
     /// The value: a runtime function of a single's bits (`RtF32`). tc only (its `tcir_*` extern).
     RtF32(RtF32, V),
     /// The value: 1 or 0 by a compare (`Bin::FEq`, `FLt`, `FLe`, `FUno`) of two doubles given
@@ -535,9 +556,11 @@ impl Region {
         for op in self.blocks.iter().flat_map(|b| &b.ops) {
             match op {
                 Op::Rdtsc
+                | Op::Bcd { .. }
                 | Op::RtF32(..)
                 | Op::FpuImage(..)
                 | Op::Swap { .. }
+                | Op::Locked { .. }
                 | Op::X87(X87::Rt(_)) => helpers += 1,
                 Op::Br(t) | Op::BrIf(_, t) if gap(t) => steps += 1,
                 _ => {}
@@ -645,7 +668,22 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }
+                Op::Locked {
+                    op,
+                    size,
+                    addr,
+                    val,
+                } => {
+                    *op <= runtime::tcir::LOCKED_XOR
+                        && matches!(size, 1 | 2 | 4)
+                        && ok_v(*addr, i)
+                        && ok_v(*val, i)
+                }
                 Op::RdtscHi(x) => ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::Rdtsc)),
+                Op::Bcd { eax, flags, .. } => ok_v(*eax, i) && ok_v(*flags, i),
+                Op::BcdHi(x) => {
+                    ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::Bcd { .. }))
+                }
                 Op::RtF32(_, x) | Op::FpuImage(_, x) => ok_v(*x, i),
                 Op::FCmp64(b, v) => {
                     matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)

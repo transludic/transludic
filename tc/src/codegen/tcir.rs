@@ -111,7 +111,11 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Adc | Add
+        Aaa | Aad
+            | Aam
+            | Aas
+            | Adc
+            | Add
             | Addpd
             | Addps
             | Addsd
@@ -171,11 +175,14 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvttss2si
             | Cwd
             | Cwde
+            | Daa
+            | Das
             | Dec
             | Div
             | Divpd
             | Divsd
             | Emms
+            | Enter
             | F2xm1
             | Fabs
             | Fadd
@@ -423,6 +430,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Unpcklps
             | Wait
             | Xchg
+            | Xlatb
             | Xor
             | Xorpd
             | Xorps

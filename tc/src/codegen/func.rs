@@ -2433,6 +2433,28 @@ impl<'a> CodeGen<'a> {
                     4 + n
                 ));
             }
+            // irops: a far return in a Win32 program, to cs itself (Intel SDM vol. 2B RET):
+            // eip popped, then the selector's dword. Another selector is a translation gap,
+            // whose interpreter step reports it (runtime interp_isa.rs retf_far).
+            FlowControl::Return if m == Mnemonic::Retf && !long_mode() => {
+                let n = if last.iced.op_count() == 1 {
+                    last.iced.immediate16() as u32
+                } else {
+                    0
+                };
+                let exit = self.gap_exit(mode, last.ip.to_addr(), "retf to another code segment");
+                self.line(format!(
+                    "if mem.read::<u32>(regs.esp.wrapping_add(4)) as u16 != regs.cs {{ {exit}; }}"
+                ));
+                if let Some(d) = self.fpu_depth.get() {
+                    self.line(Self::fpu_to_ctx(d));
+                }
+                self.line(format!(
+                    "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({}); \
+                     {spill} {spill_df} return ret;",
+                    4 + n
+                ));
+            }
             FlowControl::Return if m == Mnemonic::Iretd => {
                 if let Some(d) = self.fpu_depth.get() {
                     self.line(Self::fpu_to_ctx(d));

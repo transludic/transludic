@@ -275,3 +275,54 @@ pub unsafe extern "C-unwind" fn tcir_xchg(st: *mut u8, size: u32, addr: u32, val
 pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
     unsafe { ctx_of(st) }.dispatch(target)
 }
+
+// irops: lock-prefixed read-modify-write (ticket 2421).
+
+/// `tcir_locked`'s operations: what Rust mode's gen_locked computes in its CAS loop.
+pub const LOCKED_ADD: u32 = 0;
+pub const LOCKED_SUB: u32 = 1;
+pub const LOCKED_AND: u32 = 2;
+pub const LOCKED_OR: u32 = 3;
+pub const LOCKED_XOR: u32 = 4;
+
+/// The guest word at `addr` read, `f` applied and written back atomically: a CAS loop, as
+/// Rust mode's gen_locked runs it. The old value back.
+fn locked_rmw<T: crate::memory::AtomicWord>(m: &crate::Memory, addr: u32, f: impl Fn(T) -> T) -> T {
+    let mut old = m.atomic_load::<T>(addr);
+    loop {
+        match m.atomic_cas::<T>(addr, old, f(old)) {
+            Ok(_) => return old,
+            Err(cur) => old = cur,
+        }
+    }
+}
+
+/// A lock-prefixed add, sub, and, or or xor (`op`, LOCKED_*; inc and dec are add and sub of 1)
+/// of `val`'s low `size` bytes into guest memory at `addr`, atomically (TC_ATOMICS: Rust mode's
+/// gen_locked, a CAS loop on `ctx.memory`). The old value back, zero-extended: compiled code
+/// computes the result and the flags from it, as Rust mode does after its loop.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_locked(
+    st: *mut u8,
+    op: u32,
+    size: u32,
+    addr: u32,
+    val: u32,
+) -> u32 {
+    let m = &unsafe { ctx_of(st) }.memory;
+    let f = move |a: u32| match op {
+        LOCKED_ADD => a.wrapping_add(val),
+        LOCKED_SUB => a.wrapping_sub(val),
+        LOCKED_AND => a & val,
+        LOCKED_OR => a | val,
+        _ => a ^ val,
+    };
+    match size {
+        1 => locked_rmw::<u8>(m, addr, |a| f(a as u32) as u8) as u32,
+        2 => locked_rmw::<u16>(m, addr, |a| f(a as u32) as u16) as u32,
+        _ => locked_rmw::<u32>(m, addr, f),
+    }
+}

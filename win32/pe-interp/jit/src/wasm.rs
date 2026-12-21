@@ -1216,14 +1216,17 @@ impl Fx<'_> {
                 Op::Spin(_) => unreachable!("wasm: spin checks are tc only"),
                 Op::Rdtsc
                 | Op::RdtscHi(_)
+                | Op::Bcd { .. }
+                | Op::BcdHi(_)
                 | Op::RtF32(..)
                 | Op::FCmp64(..)
                 | Op::FpuImage(..)
                 | Op::F32ToI32Near(_)
                 | Op::Fence
-                | Op::Swap { .. } => {
+                | Op::Swap { .. }
+                | Op::Locked { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg are tc only"
+                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg and locked ops are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {
