@@ -2002,7 +2002,6 @@ msvcrt/startup.rs::args::arith::run-1 1
 msvcrt/startup.rs::args::arith::run/2 1
 msvcrt/startup.rs::args::slice::rest[1..] 2
 msvcrt/startup.rs::args::slice::rest[run-1..] 1
-msvcrt/startup.rs::tests::getenv_and_putenv_share_kernel32_env::slice-api::.copy_from_slice(text.as_bytes()) 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
 msvcrt/stdio.rs::_getcwd::arith::buf+bytes.len()asu32 1
