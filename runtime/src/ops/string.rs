@@ -170,6 +170,18 @@ impl Context {
         }
     }
 
+    /// maskmovq, maskmovdqu (Intel SDM vol. 2B): the first `n` bytes of `v` whose byte in
+    /// `mask` has its top bit set, stored at the linear address `at`; the other bytes of memory
+    /// aren't touched.
+    pub fn maskmov(&mut self, at: u32, v: u128, mask: u128, n: u32) {
+        for k in 0..n {
+            if mask >> (8 * k + 7) & 1 != 0 {
+                self.memory
+                    .write::<u8>(at.wrapping_add(k), (v >> (8 * k)) as u8);
+            }
+        }
+    }
+
     fn lods<S: StringInt>(&mut self, segment: u16) {
         self.memory
             .read::<S>(self.addr(segment, self.cpu.regs.esi))

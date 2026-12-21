@@ -165,13 +165,19 @@ pub fn ea_any(ctx: &Context, i: &Instruction) -> u32 {
     if i.memory_index() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
     }
-    match i.memory_segment() {
-        Register::FS if ctx.cpu.regs.fs_base != 0 => a.wrapping_add(ctx.cpu.regs.fs_base),
-        Register::FS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.fs)),
-        Register::ES => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.es)),
-        Register::GS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.gs)),
-        Register::DS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.ds)),
-        _ => a,
+    a.wrapping_add(segment_base(ctx, i.memory_segment()))
+}
+
+/// The base a protected-mode address in segment `r` adds (see `ea_any`).
+fn segment_base(ctx: &Context, r: Register) -> u32 {
+    let g = &ctx.cpu.regs;
+    match r {
+        Register::FS if g.fs_base != 0 => g.fs_base,
+        Register::FS => crate::dos::seg_base_of(g.fs),
+        Register::ES => crate::dos::seg_base_of(g.es),
+        Register::GS => crate::dos::seg_base_of(g.gs),
+        Register::DS => crate::dos::seg_base_of(g.ds),
+        _ => 0,
     }
 }
 
@@ -2157,12 +2163,32 @@ macro_rules! vector_unpackl {
     }};
 }
 
+/// maskmovq and maskmovdqu's destination: edi, or di under a 16-bit address size, in ds or the
+/// prefix's segment (Intel SDM vol. 2B MASKMOVQ); its linear address, as `ea_any`'s.
+fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
+    let edi = ctx.cpu.regs.edi;
+    let at = match i.op0_kind() {
+        OpKind::MemorySegDI => edi & 0xffff,
+        _ => edi,
+    };
+    let seg = i.memory_segment();
+    if ctx.cpu.real_mode {
+        return crate::segofs::segofs(reg_get(ctx, seg) as u16, 0).wrapping_add(at);
+    }
+    at.wrapping_add(segment_base(ctx, seg))
+}
+
 /// The MMX forms; the XMM forms are `xmm_int`'s.
 fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     // The SSE1 conversions between singles and an MMX register have an XMM operand too.
-    if is_wide(i) && !matches!(m, Cvttps2pi | Cvtps2pi | Cvtpi2ps) {
+    if is_wide(i)
+        && !matches!(
+            m,
+            Cvttps2pi | Cvtps2pi | Cvtpi2ps | Movdq2q | Movq2dq | Maskmovdqu
+        )
+    {
         return xmm_int(ctx, i);
     }
     match m {
@@ -2198,6 +2224,30 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
         Pmovmskb => {
             let v = pmovmskb(mget(ctx, i, 1));
             set(ctx, i, 0, v);
+        }
+        Maskmovq => {
+            let (v, mask) = (m64_to_u64(mget(ctx, i, 1)), m64_to_u64(mget(ctx, i, 2)));
+            let at = maskmov_at(ctx, i);
+            ctx.maskmov(at, v as u128, mask as u128, 8);
+        }
+        #[cfg(feature = "x64")]
+        Maskmovdqu => {
+            let (v, mask) = (
+                xmm_reg(ctx, i.op1_register()),
+                xmm_reg(ctx, i.op_register(2)),
+            );
+            let at = maskmov_at(ctx, i);
+            ctx.maskmov(at, v, mask, 16);
+        }
+        #[cfg(feature = "x64")]
+        Movdq2q => {
+            let v = m64(xmm_reg(ctx, i.op1_register()) as u64);
+            mset(ctx, i, 0, v);
+        }
+        #[cfg(feature = "x64")]
+        Movq2dq => {
+            let v = m64_to_u64(mget(ctx, i, 1)) as u128;
+            xmm_set_reg(ctx, i.op0_register(), v);
         }
         #[cfg(feature = "x64")]
         Cvttps2pi | Cvtps2pi => {

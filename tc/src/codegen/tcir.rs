@@ -120,6 +120,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Addps
             | Addsd
             | Addss
+            | Addsubpd
+            | Addsubps
             | And
             | Andnpd
             | Andnps
@@ -162,14 +164,23 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cmpss
             | Cmpsw
             | Comisd
+            | Comiss
             | Cpuid
             | Cvtdq2pd
+            | Cvtdq2ps
+            | Cvtpd2dq
+            | Cvtpd2ps
+            | Cvtpi2ps
             | Cvtps2dq
+            | Cvtps2pd
             | Cvtps2pi
             | Cvtsd2si
+            | Cvtsd2ss
             | Cvtsi2sd
             | Cvtsi2ss
+            | Cvtss2sd
             | Cvtss2si
+            | Cvttpd2dq
             | Cvttps2dq
             | Cvttps2pi
             | Cvttsd2si
@@ -272,7 +283,9 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fxsave
             | Fyl2x
             | Fyl2xp1
+            | Haddpd
             | Haddps
+            | Hsubpd
             | Hsubps
             | Idiv
             | Imul
@@ -287,6 +300,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Jecxz
             | Jmp
             | Jne
+            | Lddqu
+            | Ldmxcsr
             | Lds
             | Lea
             | Leave
@@ -301,6 +316,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Loope
             | Loopne
             | Lss
+            | Maskmovdqu
+            | Maskmovq
             | Maxpd
             | Maxps
             | Maxsd
@@ -314,6 +331,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Movapd
             | Movaps
             | Movd
+            | Movddup
+            | Movdq2q
             | Movdqa
             | Movdqu
             | Movhlps
@@ -324,10 +343,16 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Movlps
             | Movmskpd
             | Movmskps
+            | Movntdq
+            | Movntpd
+            | Movntps
             | Movntq
             | Movq
+            | Movq2dq
             | Movsb
             | Movsd
+            | Movshdup
+            | Movsldup
             | Movss
             | Movsw
             | Movsx
@@ -347,22 +372,39 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Orpd
             | Orps
             | Packssdw
+            | Packsswb
+            | Packuswb
+            | Paddb
             | Paddd
             | Paddq
+            | Paddsb
             | Paddsw
+            | Paddusb
+            | Paddusw
             | Paddw
             | Pand
             | Pandn
             | Pause
+            | Pavgb
+            | Pavgw
+            | Pcmpeqb
             | Pcmpeqd
+            | Pcmpeqw
+            | Pcmpgtb
+            | Pcmpgtd
+            | Pcmpgtw
             | Pextrw
             | Pinsrw
+            | Pmaddwd
             | Pmaxsw
+            | Pmaxub
             | Pminsw
+            | Pminub
             | Pmovmskb
             | Pmulhuw
             | Pmulhw
             | Pmullw
+            | Pmuludq
             | Pop
             | Popad
             | Popfd
@@ -371,25 +413,36 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Prefetcht0
             | Prefetcht1
             | Prefetcht2
+            | Psadbw
             | Pshufd
+            | Pshufhw
+            | Pshuflw
+            | Pshufw
             | Pslld
+            | Pslldq
             | Psllq
             | Psllw
             | Psrad
             | Psraw
             | Psrld
+            | Psrldq
             | Psrlq
             | Psrlw
+            | Psubb
             | Psubd
             | Psubq
+            | Psubsb
             | Psubsw
+            | Psubusb
             | Psubusw
             | Psubw
             | Punpckhbw
             | Punpckhdq
+            | Punpckhqdq
             | Punpckhwd
             | Punpcklbw
             | Punpckldq
+            | Punpcklqdq
             | Punpcklwd
             | Push
             | Pushad
@@ -433,6 +486,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Shld
             | Shr
             | Shrd
+            | Shufpd
             | Shufps
             | Sqrtpd
             | Sqrtps
@@ -453,6 +507,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Test
             | Tzcnt
             | Ucomisd
+            | Ucomiss
             | Ud2
             | Unpckhpd
             | Unpckhps

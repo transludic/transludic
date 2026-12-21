@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -196,6 +196,12 @@ impl Lx<'_> {
                     "  {me}yf = sitofp i32 {v} to double\n  {me}y = bitcast double {me}yf to i64"
                 );
             }
+            // irsimd: cvtss2sd, cvtps2pd.
+            SdSrc::F32(v) => {
+                let v = self.val(v);
+                self.widen32(&v, &format!("{me}c"));
+                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+            }
         }
     }
 
@@ -269,6 +275,15 @@ impl Lx<'_> {
                     self.body,
                     "  {me}yd = bitcast i64 {me}y to double\n  {me}r = call double @llvm.{f}.f64(double {me}yd)\n  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt\n  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {}",
                     i32::MIN
+                );
+            }
+            // irsimd: fptrunc, or for a NaN quiet(y) narrowed (sign, 0x7fc00000, the payload's
+            // bits 29-50).
+            Sd::ToF32(src) => {
+                self.sd_src(src, me, 0);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yd = bitcast i64 {me}y to double\n  {me}f = fptrunc double {me}yd to float\n  {me}b = bitcast float {me}f to i32\n  {me}m = and i64 {me}y, {abs}\n  {me}nan = icmp ugt i64 {me}m, {inf}\n  {me}s = lshr i64 {me}y, 32\n  {me}s1 = trunc i64 {me}s to i32\n  {me}s2 = and i32 {me}s1, -2147483648\n  {me}pl = lshr i64 {me}y, 29\n  {me}p1 = trunc i64 {me}pl to i32\n  {me}p2 = and i32 {me}p1, 4194303\n  {me}q0 = or i32 {me}s2, 2143289344\n  {me}q = or i32 {me}q0, {me}p2\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
                 );
             }
         }
@@ -1011,6 +1026,19 @@ impl Lx<'_> {
                         "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me}r = bitcast float {me}q to i32\n  {me}ra = and i32 {me}r, 2147483647\n  {me}rn = icmp ugt i32 {me}ra, 2139095040\n  {me}xa = and i32 {x}, 2147483647\n  {me}xn = icmp ugt i32 {me}xa, 2139095040\n  {me}xq = or i32 {x}, 4194304\n  {me}d = select i1 {me}xn, i32 {me}xq, i32 -4194304\n  {me} = select i1 {me}rn, i32 {me}d, i32 {me}r"
                     );
                 }
+                // irsimd: maskmovq, maskmovdqu.
+                Op::MaskMov { addr, val, mask } => {
+                    let (a, v, m) = (self.val(*addr), self.val(*val), self.val(*mask));
+                    let _ = writeln!(
+                        self.body,
+                        "  call void @tcir_maskmov(ptr %st, i32 {a}, i32 {v}, i32 {m})"
+                    );
+                }
+                // irsimd: ldmxcsr.
+                Op::Ldmxcsr(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(self.body, "  call void @tcir_ldmxcsr(i32 {x})");
+                }
                 Op::RtF32(f, x) => {
                     let x = self.val(*x);
                     let name = match f {
@@ -1018,6 +1046,24 @@ impl Lx<'_> {
                         RtF32::Rsqrt => "tcir_rsqrtss",
                     };
                     let _ = writeln!(self.body, "  {me} = call i32 @{name}(i32 {x})");
+                }
+                // irsimd: the packed byte and word forms, on LLVM vectors.
+                Op::Packed { op, wide, a, b } => {
+                    let a = a.map(|x| self.val(x));
+                    let b = b.map(|x| self.val(x));
+                    packed(&mut self.body, &me, *op, *wide, &a, &b);
+                }
+                Op::PackedLane { of, lane } => {
+                    // The result vector `packed` named after its op: verify checks it is one.
+                    let n = match self.r.blocks[self.bi].ops.get(*of as usize) {
+                        Some(Op::Packed { wide: true, .. }) => 4,
+                        _ => 2,
+                    };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me} = extractelement <{n} x i32> %b{}_v{of}v, i32 {lane}",
+                        self.bi
+                    );
                 }
                 Op::FCmp64(bo, v) => {
                     let p = match bo {
@@ -1282,6 +1328,116 @@ fn tc_offset_ok(off: u32) -> bool {
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
+// irsimd:
+/// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their bytes or words, its
+/// result as dwords in `{me}v` and dword 0 in `{me}` (`PackedLane` reads the rest). LLVM keeps a
+/// chain of these in vector registers: an insert of every extracted lane folds away.
+fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: &[String; 4]) {
+    use crate::ir::Packed::*;
+    let n = if wide { 4usize } else { 2 };
+    let dv = format!("<{n} x i32>");
+    // Lanes: bytes or words.
+    let (m, e) = match op {
+        AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW => (2 * n, "i16"),
+        _ => (4 * n, "i8"),
+    };
+    let t = format!("<{m} x {e}>");
+    for (name, x) in [("a", a), ("b", b)] {
+        let mut prev = "poison".to_string();
+        for (l, v) in x.iter().take(n).enumerate() {
+            let _ = writeln!(
+                s,
+                "  {me}{name}{l} = insertelement {dv} {prev}, i32 {v}, i32 {l}"
+            );
+            prev = format!("{me}{name}{l}");
+        }
+        let _ = writeln!(s, "  {me}{name}t = bitcast {dv} {prev} to {t}");
+    }
+    let (p, q) = (format!("{me}at"), format!("{me}bt"));
+    let splat = |k: usize, ty: &str, v: i32| -> String {
+        format!("<{}>", vec![format!("{ty} {v}"); k].join(", "))
+    };
+    // Shuffle mask of lanes `f(0..k)`.
+    let mask = |k: usize, f: &dyn Fn(usize) -> usize| -> String {
+        let v: Vec<String> = (0..k).map(|i| format!("i32 {}", f(i))).collect();
+        format!("<{k} x i32> <{}>", v.join(", "))
+    };
+    // The result, of type `rt`.
+    let mut rt = t.clone();
+    match op {
+        AddB | SubB => {
+            let o = if op == AddB { "add" } else { "sub" };
+            let _ = writeln!(s, "  {me}r = {o} {t} {p}, {q}");
+        }
+        AddSB | SubSB | AddUB | SubUB | AddUW | MinUB | MaxUB => {
+            let f = match op {
+                AddSB => "sadd.sat",
+                SubSB => "ssub.sat",
+                AddUB | AddUW => "uadd.sat",
+                SubUB => "usub.sat",
+                MinUB => "umin",
+                _ => "umax",
+            };
+            let _ = writeln!(s, "  {me}r = call {t} @llvm.{f}.v{m}{e}({t} {p}, {t} {q})");
+        }
+        AvgB | AvgW => {
+            let we = if op == AvgB { "i16" } else { "i32" };
+            let w = format!("<{m} x {we}>");
+            let one = splat(m, we, 1);
+            let _ = writeln!(
+                s,
+                "  {me}wa = zext {t} {p} to {w}\n  {me}wb = zext {t} {q} to {w}\n  {me}ws = add {w} {me}wa, {me}wb\n  {me}w1 = add {w} {me}ws, {one}\n  {me}wr = lshr {w} {me}w1, {one}\n  {me}r = trunc {w} {me}wr to {t}"
+            );
+        }
+        EqB | EqW | GtB | GtW => {
+            let c = if matches!(op, EqB | EqW) { "eq" } else { "sgt" };
+            let _ = writeln!(
+                s,
+                "  {me}c = icmp {c} {t} {p}, {q}\n  {me}r = sext <{m} x i1> {me}c to {t}"
+            );
+        }
+        PackSS | PackUS => {
+            let (lo, hi) = if op == PackSS { (-128, 127) } else { (0, 255) };
+            let w = format!("<{} x i16>", 2 * m);
+            let (lo, hi) = (splat(2 * m, "i16", lo), splat(2 * m, "i16", hi));
+            rt = format!("<{} x i8>", 2 * m);
+            let all = mask(2 * m, &|i| i);
+            let k = 2 * m;
+            let _ = writeln!(
+                s,
+                "  {me}w = shufflevector {t} {p}, {t} {q}, {all}\n  {me}x = call {w} @llvm.smin.v{k}i16({w} {me}w, {w} {hi})\n  {me}y = call {w} @llvm.smax.v{k}i16({w} {me}x, {w} {lo})\n  {me}r = trunc {w} {me}y to {rt}"
+            );
+        }
+        MaddW => {
+            let w = format!("<{m} x i32>");
+            let (ev, od) = (mask(n, &|i| 2 * i), mask(n, &|i| 2 * i + 1));
+            rt = dv.clone();
+            let _ = writeln!(
+                s,
+                "  {me}wa = sext {t} {p} to {w}\n  {me}wb = sext {t} {q} to {w}\n  {me}wm = mul {w} {me}wa, {me}wb\n  {me}we = shufflevector {w} {me}wm, {w} poison, {ev}\n  {me}wo = shufflevector {w} {me}wm, {w} poison, {od}\n  {me}r = add {rt} {me}we, {me}wo"
+            );
+        }
+        SadB => {
+            rt = dv.clone();
+            let mut prev = "zeroinitializer".to_string();
+            for g in 0..n / 2 {
+                let sel = mask(8, &|i| 8 * g + i);
+                let _ = writeln!(
+                    s,
+                    "  {me}p{g} = shufflevector {t} {p}, {t} poison, {sel}\n  {me}q{g} = shufflevector {t} {q}, {t} poison, {sel}\n  {me}i{g} = zext <8 x i8> {me}p{g} to <8 x i32>\n  {me}j{g} = zext <8 x i8> {me}q{g} to <8 x i32>\n  {me}d{g} = sub nsw <8 x i32> {me}i{g}, {me}j{g}\n  {me}k{g} = call <8 x i32> @llvm.abs.v8i32(<8 x i32> {me}d{g}, i1 true)\n  {me}s{g} = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> {me}k{g})\n  {me}n{g} = insertelement {rt} {prev}, i32 {me}s{g}, i32 {}",
+                    2 * g
+                );
+                prev = format!("{me}n{g}");
+            }
+            let _ = writeln!(s, "  {me}r = bitcast {rt} {prev} to {rt}");
+        }
+    }
+    let _ = writeln!(
+        s,
+        "  {me}v = bitcast {rt} {me}r to {dv}\n  {me} = extractelement {dv} {me}v, i32 0"
+    );
+}
+
 /// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r; bit 8 + r: mm r).
 pub const TC_X87: u32 = 1 << 16;
 /// `tcir_x87`'s operations (runtime tcir.rs: x87_add .. x87_sqrt).
@@ -1324,7 +1480,8 @@ pub fn vec_mask(r: &Region) -> u32 {
             Op::Sd(x) => {
                 let (d, src) = match *x {
                     Sd::Arith(_, d, s) | Sd::ArithHi(_, d, s) | Sd::Cmp(d, s) => (Some(d), s),
-                    Sd::ToI32(s, _) => (None, s),
+                    // irsimd: + ToF32.
+                    Sd::ToI32(s, _) | Sd::ToF32(s) => (None, s),
                 };
                 for r in d.into_iter().chain(match src {
                     SdSrc::Xmm(k) => Some(k),

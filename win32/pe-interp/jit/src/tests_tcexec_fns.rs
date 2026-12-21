@@ -349,7 +349,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 18] = [
+const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -373,10 +373,12 @@ const EXTERNS: [(&str, &str, &[&str]); 18] = [
     // irsimd:
     ("tcir_fprem", "double", &["double", "double", "i32"]),
     ("tcir_fprem_cc", "i32", &["double", "double", "i32"]),
+    ("tcir_ldmxcsr", "void", &["i32"]),
+    ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 18] {
+fn extern_fns() -> [usize; EXTERNS.len()] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -398,6 +400,8 @@ fn extern_fns() -> [usize; 18] {
         // irsimd:
         t::tcir_fprem as *const () as usize,
         t::tcir_fprem_cc as *const () as usize,
+        t::tcir_ldmxcsr as *const () as usize,
+        t::tcir_maskmov as *const () as usize,
     ]
 }
 
@@ -415,7 +419,7 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_off,
         runtime::tcir::tcir_mmx_stride
     );
-    for (name, ret, params) in EXTERNS {
+    for (name, ret, params) in EXTERNS.iter().copied() {
         let decl: Vec<String> = params
             .iter()
             .enumerate()

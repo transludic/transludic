@@ -448,6 +448,8 @@ impl Fx<'_> {
                 self.i(I::I64Load(ma(xmm_off(k, 0) as u64, 3)));
             }
             SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi)),
+            // irsimd:
+            SdSrc::F32(_) => unreachable!("wasm: cvtss2sd, cvtps2pd are tc only"),
             SdSrc::I32(v) => {
                 let lx = self.l(v);
                 self.i(I::LocalGet(lx));
@@ -542,7 +544,10 @@ impl Fx<'_> {
                 self.i(I::LocalGet(r));
                 self.i(I::I64Store(ma(at, 3)));
             }
-            Sd::ArithHi(..) => unreachable!("wasm: packed doubles are tc only"),
+            // irsimd: + ToF32.
+            Sd::ArithHi(..) | Sd::ToF32(_) => {
+                unreachable!("wasm: packed doubles, cvtsd2ss are tc only")
+            }
             Sd::Cmp(d, src) => {
                 self.i(I::LocalGet(0));
                 self.i(I::I64Load(ma(xmm_off(d, 0) as u64, 3)));
@@ -1236,14 +1241,18 @@ impl Fx<'_> {
                 | Op::F32ToI32Near(_)
                 // irsimd: sqrtss, sqrtps.
                 | Op::F32Sqrt(_)
+                | Op::Packed { .. }
+                | Op::PackedLane { .. }
+                | Op::Ldmxcsr(_)
                 | Op::Fence
                 | Op::Count(_)
                 | Op::Swap { .. }
                 | Op::Locked { .. }
                 | Op::PortIn(_)
+                | Op::MaskMov { .. }
                 | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, fences, atomic xchg and locked ops, port reads, divide errors, counts are tc only"
+                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, divide errors, counts are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {

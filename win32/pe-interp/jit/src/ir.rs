@@ -191,6 +191,13 @@ pub enum Op {
     /// The single (bits) rounded to an integer, to nearest with ties to even (MXCSR's reset
     /// rounding), then as F32ToI32. tc only (cvtps2dq, cvtps2pi, cvtss2si).
     F32ToI32Near(V),
+    /// irsimd: the bytes of `val` whose byte in `mask` has its top bit set, stored at `addr`
+    /// (maskmovq, maskmovdqu: a dword each, runtime `tcir_maskmov`). tc only.
+    MaskMov {
+        addr: V,
+        val: V,
+        mask: V,
+    },
     /// A sequentially consistent fence (mfence where Rust mode emits one: TC_ATOMICS, codegen
     /// misc.rs). tc only.
     Fence,
@@ -280,6 +287,26 @@ pub enum Op {
     /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
     /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
     F32Sqrt(V),
+    /// ldmxcsr of the value: MXCSR isn't modelled, so the runtime only reports a mode it would
+    /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
+    /// (`tcir_ldmxcsr`).
+    Ldmxcsr(V),
+    // irsimd: the packed byte and word forms (tc only).
+    /// A packed operation on two registers' dwords, `a` the destination's: all four (`wide`:
+    /// xmm), or the first two (mm; the others are ignored). The value: the result's dword 0;
+    /// `PackedLane` takes the others.
+    Packed {
+        op: Packed,
+        wide: bool,
+        a: [V; 4],
+        b: [V; 4],
+    },
+    /// The value: dword `lane` (1-3; 1 for mm) of the result of `Packed` op `of` (earlier in
+    /// the block).
+    PackedLane {
+        of: V,
+        lane: u8,
+    },
     /// The value: 1 or 0 by a compare (`Bin::FEq`, `FLt`, `FLe`, `FUno`) of two doubles given
     /// by their halves: [a low, a high, b low, b high]. tc only (cmppd).
     FCmp64(Bin, [V; 4]),
@@ -331,6 +358,42 @@ pub enum Op {
     /// Terminators.
     Br(Target),
     Call(Box<Call>),
+}
+
+// irsimd:
+/// `Op::Packed`'s operation (Intel SDM vol. 2B, by the mnemonic; runtime ops/mmx.rs). `B` lanes
+/// are bytes, `W` words, `D` dwords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Packed {
+    /// paddb, psubb: wrapping.
+    AddB,
+    SubB,
+    /// paddsb, psubsb: signed saturation.
+    AddSB,
+    SubSB,
+    /// paddusb, psubusb, paddusw: unsigned saturation.
+    AddUB,
+    SubUB,
+    AddUW,
+    /// pavgb, pavgw: (a + b + 1) >> 1, unsigned, no overflow.
+    AvgB,
+    AvgW,
+    /// pminub, pmaxub.
+    MinUB,
+    MaxUB,
+    /// pcmpeqb, pcmpeqw, pcmpgtb, pcmpgtw (signed): all ones or 0.
+    EqB,
+    EqW,
+    GtB,
+    GtW,
+    /// packsswb, packuswb: `a`'s signed words to bytes, saturated signed or unsigned, then
+    /// `b`'s.
+    PackSS,
+    PackUS,
+    /// pmaddwd: the signed word products of each dword, added (wrapping: only four 0x8000 do).
+    MaddW,
+    /// psadbw: per 8 bytes, the sum of |a - b| of the unsigned bytes, in 16 bits, the rest 0.
+    SadB,
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
@@ -446,6 +509,11 @@ pub enum Sd {
     /// toward zero; the "integer indefinite" 0x8000_0000 when that is out of range or NaN
     /// (runtime sse.rs cvt_i32: cvtsd2si, cvttsd2si).
     ToI32(SdSrc, bool),
+    // irsimd: cvtsd2ss, cvtpd2ps (tc only).
+    /// The value: the source narrowed to a single's bits, to nearest even (MXCSR isn't
+    /// modelled); a NaN comes back quiet with its sign and its payload's top 22 bits (Intel SDM
+    /// vol. 1, 4.8.3.4; runtime interp_isa.rs Cvtsd2ss).
+    ToF32(SdSrc),
 }
 
 /// Sd::Arith's operation.
@@ -470,6 +538,9 @@ pub enum SdSrc {
     Mem(V, V),
     /// The signed 32-bit integer, converted (exact: cvtsi2sd).
     I32(V),
+    // irsimd: cvtss2sd, cvtps2pd (tc only).
+    /// The single with these bits, widened (exact; a NaN comes back quiet, its payload kept).
+    F32(V),
 }
 
 /// X87::Rt's step (runtime x87_fns.rs; the interpreter's interp_isa.rs fpu calls the same).
@@ -632,6 +703,8 @@ impl Op {
                 | Op::Locked { .. }
                 | Op::PortIn(_)
                 | Op::X87(X87::Rt(_) | X87::Prem(_))
+                | Op::MaskMov { .. }
+                | Op::Ldmxcsr(_)
         )
     }
 }
@@ -759,7 +832,8 @@ pub fn verify(r: &Region) -> Result<(), String> {
         };
         let sdsrc_ok = |src: SdSrc, at: usize| match src {
             SdSrc::Xmm(k) => k < 8,
-            SdSrc::I32(x) => ok_v(x, at),
+            // irsimd: + F32.
+            SdSrc::I32(x) | SdSrc::F32(x) => ok_v(x, at),
             SdSrc::Mem(x, y) => ok_v(x, at) && ok_v(y, at),
         };
         let ok_t = |t: &Target, at: usize| match t {
@@ -810,6 +884,16 @@ pub fn verify(r: &Region) -> Result<(), String> {
                     matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)
                         && v.iter().all(|x| ok_v(*x, i))
                 }
+                // irsimd:
+                Op::Packed { a, b, .. } => a.iter().chain(b).all(|x| ok_v(*x, i)),
+                Op::MaskMov { addr, val, mask } => ok_v(*addr, i) && ok_v(*val, i) && ok_v(*mask, i),
+                Op::PackedLane { of, lane } => {
+                    ok_v(*of, i)
+                        && match b.ops.get(*of as usize) {
+                            Some(Op::Packed { wide, .. }) => *lane < if *wide { 4 } else { 2 },
+                            _ => false,
+                        }
+                }
                 Op::LoadSlot(s) => *s < r.slots,
                 Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
                 Op::StoreState(_, x)
@@ -819,7 +903,8 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 | Op::F32ToI32Near(x)
                 | Op::I32ToF32(x)
                 // irsimd:
-                | Op::F32Sqrt(x) => ok_v(*x, i),
+                | Op::F32Sqrt(x)
+                | Op::Ldmxcsr(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),
@@ -836,7 +921,8 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Sd(Sd::Arith(_, d, src) | Sd::ArithHi(_, d, src) | Sd::Cmp(d, src)) => {
                     *d < 8 && sdsrc_ok(*src, i)
                 }
-                Op::Sd(Sd::ToI32(src, _)) => sdsrc_ok(*src, i),
+                // irsimd: + ToF32.
+                Op::Sd(Sd::ToI32(src, _) | Sd::ToF32(src)) => sdsrc_ok(*src, i),
                 Op::X87(
                     X87::Pop
                     | X87::Patan

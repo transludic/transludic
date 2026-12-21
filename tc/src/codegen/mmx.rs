@@ -123,6 +123,46 @@ impl<'a> CodeGen<'a> {
                 instr.op1_register() as usize - iced_x86::Register::XMM0 as usize
             )),
 
+            // movq2dq xmm, mm (SSE2): the high 64 bits cleared.
+            Movq2dq => self.line(format!(
+                "ctx.cpu64.xmm[{}] = m64_to_u64({}) as u128;",
+                instr.op0_register() as usize - iced_x86::Register::XMM0 as usize,
+                mmx_reg(instr.op1_register())
+            )),
+            // maskmovq, maskmovdqu [edi]: the bytes the mask selects (runtime ops/string.rs).
+            Maskmovq | Maskmovdqu => {
+                let reg = |n: u32| {
+                    let r = instr.op_register(n);
+                    if instr.mnemonic() == Maskmovq {
+                        format!("m64_to_u64({}) as u128", mmx_reg(r))
+                    } else {
+                        format!(
+                            "ctx.cpu64.xmm[{}]",
+                            r as usize - iced_x86::Register::XMM0 as usize
+                        )
+                    }
+                };
+                // The implicit operand's address, as a mod r/m operand [edi]'s in the same
+                // segment: fs's base, a flat DOS program's selectors, 16-bit addressing.
+                let mut m = iced_x86::Instruction::default();
+                m.set_code(iced_x86::Code::Movq_mmm64_mm);
+                m.set_op0_kind(iced_x86::OpKind::Memory);
+                m.set_op1_register(iced_x86::Register::MM0);
+                m.set_memory_base(match instr.op0_kind() {
+                    iced_x86::OpKind::MemorySegDI => iced_x86::Register::DI,
+                    iced_x86::OpKind::MemorySegRDI => iced_x86::Register::RDI,
+                    _ => iced_x86::Register::EDI,
+                });
+                m.set_segment_prefix(instr.segment_prefix());
+                self.line(format!(
+                    "ctx.maskmov({}, {}, {}, {});",
+                    self.gen_addr(&m),
+                    reg(1),
+                    reg(2),
+                    if instr.mnemonic() == Maskmovq { 8 } else { 16 }
+                ));
+            }
+
             // The SSE1 conversions between two singles and an MMX register's two dwords
             // (runtime sse.rs). The XMM side is the low 64 bits; memory is always 64 bits.
             // Only with tc --sse, like the rest of SSE: the XMM registers live in
@@ -246,5 +286,41 @@ mod tests {
         assert!(!is_wide(&decode(&[0x0f, 0xef, 0xc1]))); // pxor mm0, mm1
         assert!(!is_wide(&decode(&[0x0f, 0x6f, 0x00]))); // movq mm0, [eax]
         assert!(!is_wide(&decode(&[0x0f, 0x62, 0x00]))); // punpckldq mm0, [eax]
+    }
+
+    fn statement(bytes: &[u8]) -> String {
+        super::super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+        let (state, i) = super::super::tests_tcdos::instrs32(bytes);
+        let mut cg = super::super::CodeGen::new(&state, false, false, false);
+        cg.gen_instr(&i[0]).unwrap();
+        cg.buf.trim().to_string()
+    }
+
+    /// maskmovq, maskmovdqu, movdq2q and movq2dq: the statements the runtime's native tests run
+    /// (runtime interp/tests_maskmov.rs), word for word, so those tests cover this codegen.
+    #[test]
+    fn maskmov_statements() {
+        let tested = include_str!("../../../runtime/src/interp/tests_maskmov.rs");
+        let edi = "ctx.maskmov(ctx.cpu.regs.edi, ";
+        let fs = "ctx.maskmov(ctx.cpu.regs.fs_base.wrapping_add(ctx.cpu.regs.edi), ";
+        let forms: [(&[u8], &str); 8] = [
+            (&[0x0f, 0xf7, 0xca], edi),                         // maskmovq mm1, mm2
+            (&[0x3e, 0x0f, 0xf7, 0xca], edi),                   // ds:
+            (&[0x64, 0x0f, 0xf7, 0xca], fs),                    // fs:
+            (&[0x66, 0x0f, 0xf7, 0xca], edi),                   // maskmovdqu xmm1, xmm2
+            (&[0x3e, 0x66, 0x0f, 0xf7, 0xca], edi),             // ds:
+            (&[0x64, 0x66, 0x0f, 0xf7, 0xca], fs),              // fs:
+            (&[0xf2, 0x0f, 0xd6, 0xca], "ctx.cpu.mmx.mm1 = "),  // movdq2q mm1, xmm2
+            (&[0xf3, 0x0f, 0xd6, 0xca], "ctx.cpu64.xmm[1] = "), // movq2dq xmm1, mm2
+        ];
+        for (bytes, start) in forms {
+            let s = statement(bytes);
+            assert!(s.starts_with(start), "{bytes:02x?}: {s}");
+            let lines: Vec<&str> = tested.lines().map(str::trim).collect();
+            assert!(
+                lines.contains(&s.as_str()),
+                "{bytes:02x?}: not in the native tests: {s}"
+            );
+        }
     }
 }

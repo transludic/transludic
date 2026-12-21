@@ -71,13 +71,13 @@ fn tc_patched_operands() {
         let i = d.decode();
         let co = d.get_constant_offsets(&i);
         if *size != 0 {
-            assert_eq!(i.len(), b.len(), "section {n}: {i}");
+            assert_eq!(i.len(), b.len(), "section {n}: {i:?}");
             let got = if *disp {
                 (co.displacement_offset(), co.displacement_size())
             } else {
                 (co.immediate_offset(), co.immediate_size())
             };
-            assert_eq!(got, (*o as usize, *size), "section {n}: {i}");
+            assert_eq!(got, (*o as usize, *size), "section {n}: {i:?}");
         }
         ip += b.len() as u64;
     }

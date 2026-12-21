@@ -62,6 +62,8 @@ mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_gate;
 #[cfg(test)]
+mod tests_tcexec_native;
+#[cfg(test)]
 mod tests_tcexec_ops;
 #[cfg(test)]
 mod tests_tcexec_ops2;
