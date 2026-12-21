@@ -56,13 +56,11 @@ pub fn LocalHandle(ctx: &mut Context, pMem: u32) -> u32 {
 
 // ---- The console window id Tech 4 opens for its log: output goes to the log.
 
-#[win32_derive::dllexport]
-pub fn GetConsoleCP(_ctx: &mut Context) -> u32 {
-    437
-}
+// GetConsoleCP: console_cp.rs.
 
 /// WriteConsoleA: the text (code page 437, the console's output code page) written into the
-/// screen buffer at its cursor (console_wine::write_console) and logged; the count written is
+/// screen buffer at its cursor (console_wine::write_console), and to the host's stdout on an
+/// inherited console's own screen buffer (console_echo.rs; else logged); the count written is
 /// all of it. A handle that isn't a screen buffer (or no console) is FALSE with
 /// ERROR_INVALID_HANDLE and *written 0 (C runtimes then use WriteFile).
 // provenance: wine-informed dlls/kernelbase/console.c WriteConsoleA
@@ -83,9 +81,13 @@ pub fn WriteConsoleA(
         super::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    let shown: String = bytes.iter().take(1 << 16).map(|&b| b as char).collect();
-    log::info!("console: {}", shown.trim_end());
     let ok = super::console::write_console_a(ctx, hConsoleOutput, &bytes);
+    // On an inherited console's own screen buffer the text goes to the host's stdout
+    // (console_echo.rs), with no log line between its pieces; elsewhere to the log.
+    if !(ok && super::console_echo::echo(hConsoleOutput, &bytes)) {
+        let shown: String = bytes.iter().take(1 << 16).map(|&b| b as char).collect();
+        log::info!("console: {}", shown.trim_end());
+    }
     if lpNumberOfCharsWritten != 0 {
         let n = if ok { nNumberOfCharsToWrite } else { 0 };
         ctx.memory.write::<u32>(lpNumberOfCharsWritten, n);

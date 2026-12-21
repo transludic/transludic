@@ -160,7 +160,7 @@ fn mb(bytes: usize) -> f64 {
 
 pub fn report(ctx: &Context) {
     let mem = &ctx.memory.bytes;
-    let mappings = crate::kernel32::mappings().vec().clone();
+    let mappings = crate::hooks::mappings().vec().clone();
     // By kind: (count, reserved, nonzero pages, resident pages).
     let mut kinds: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
     let mut total = (0, 0, 0, 0);
@@ -227,24 +227,22 @@ pub fn report(ctx: &Context) {
         );
     }
     {
-        let k = crate::kernel32::lock();
-        let mut heaps: Vec<(u32, &crate::heap::Heap)> =
-            vec![(k.process_heap.addr, &k.process_heap)];
-        heaps.extend(k.heaps.iter().map(|(a, h)| (*a, h)));
-        heaps.sort_by_key(|h| h.0);
-        for (addr, h) in heaps {
-            let (size, free, top) = h.stats();
+        let mut heaps = crate::hooks::heaps();
+        heaps.sort_by_key(|h| h.addr);
+        for h in heaps {
+            let addr = h.addr;
+            let (size, free, top) = h.stats;
             if size < 1 << 20 {
                 continue;
             }
-            let segs = h.segments();
+            let segs = &h.segments;
             let nz: usize = segs
                 .iter()
                 .map(|(r, _)| r.clone())
-                .chain(h.big_ranges())
+                .chain(h.big_ranges.iter().cloned())
                 .map(|r| nonzero_pages(&mem[r.start as usize..(r.end as usize).min(mem.len())]))
                 .sum();
-            let (nbig, big) = h.big_blocks();
+            let (nbig, big) = h.big_blocks;
             let seglist: Vec<String> = segs
                 .iter()
                 .map(|(r, free)| {
@@ -260,7 +258,7 @@ pub fn report(ctx: &Context) {
 
             log::info!(
                 "memstat:   heap {addr:#010x} {:<14} {} segments, {nbig} big blocks ({:.1} MB), reserved {:7.1} MB, in use {:7.1} MB, free {:7.1} MB, nonzero {:7.1} MB, top {top:#x}",
-                h.desc(),
+                h.desc,
                 segs.len(),
                 mb(big as usize),
                 mb(size as usize),
@@ -270,12 +268,12 @@ pub fn report(ctx: &Context) {
             );
         }
     }
-    let (pool, ranges) = crate::heap::pool_stats();
+    let (pool, ranges) = crate::hooks::heap_pool_stats();
     log::info!(
         "memstat:   heaps' pool of freed big blocks: {:.1} MB in {ranges} ranges",
         mb(pool as usize)
     );
-    for line in crate::d3d9::memstat() {
+    for line in crate::hooks::d3d9_memstat() {
         log::info!("memstat:   d3d9 {line}");
     }
     #[cfg(target_family = "wasm")]

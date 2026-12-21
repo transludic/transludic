@@ -66,6 +66,7 @@ mod handle;
 pub mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
+pub mod hooks;
 pub mod host_texture;
 pub mod idle;
 pub mod iids;
@@ -489,6 +490,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    program::hooks::install_all();
     crate::trace::init(&host::trace_spec());
 
     // Room for the program's image, its heaps and the flat pool games of this
@@ -530,6 +532,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let _ = long_mode;
     lock.init_process(&mut ctx);
     drop(lock);
+    // A child's console, copied from its parent's, as program::run's (kernel32/console_inherit.rs).
+    kernel32::seed_inherited_console(&mut ctx);
     #[cfg(feature = "x64")]
     data_imports::bind(&mut ctx);
     ctx

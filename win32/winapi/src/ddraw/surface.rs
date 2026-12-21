@@ -339,12 +339,24 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
             crate::guest::bad_pointer("IDirectDrawSurface::Lock", rect);
             return DD::ERR_INVALIDPARAMS;
         };
-        if r.left < 0
-            || r.top < 0
-            || r.left > r.right
-            || r.right as u32 > width
-            || r.top > r.bottom
-            || r.bottom as u32 > height
+        // Windows doesn't check the rectangle of a version-7 system-memory or managed texture:
+        // every invalid one locks (ddraw7.c test_lock_rect 13370/13372, todo_wine: Wine's
+        // surface_lock refuses it; ddraw4.c 13121/13123 refuse it, so version 7 only). Windows'
+        // lpSurface for such a rectangle is untested: it points where the rectangle's top-left
+        // would be, as for a valid one. DDSCAPS2_D3DTEXTUREMANAGE isn't in the test, so checked.
+        let s = s.borrow();
+        let unchecked = s.dd_version == 7
+            && caps_has(&s, DDSCAPS::TEXTURE)
+            && (caps_has(&s, DDSCAPS::SYSTEMMEMORY)
+                || s.desc.ddsCaps.dwCaps2 & DDSCAPS2_TEXTUREMANAGE != 0);
+        drop(s);
+        if !unchecked
+            && (r.left < 0
+                || r.top < 0
+                || r.left > r.right
+                || r.right as u32 > width
+                || r.top > r.bottom
+                || r.bottom as u32 > height)
         {
             return DD::ERR_INVALIDPARAMS;
         }
@@ -374,9 +386,9 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
     // map of a box in a block format, (top / block height) x row pitch + (left / block width)
     // x block bytes).
     let offset = r.map_or(0, |r| match dxt {
-        Some(block) => (r.top as u32 >> 2)
+        Some(block) => ((r.top >> 2) as u32)
             .wrapping_mul(pitch)
-            .wrapping_add((r.left as u32 >> 2).wrapping_mul(block)),
+            .wrapping_add(((r.left >> 2) as u32).wrapping_mul(block)),
         None => (r.top as u32)
             .wrapping_mul(pitch)
             .wrapping_add((r.left as u32).wrapping_mul(bpp)),

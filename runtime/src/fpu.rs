@@ -24,8 +24,9 @@ pub struct FPU {
     pub st_top: usize,
     /// The status word's condition codes (C0-C3), as the last fcom/ftst/fxam set them.
     pub cc: u16,
-    /// Control word, as managed by fldcw/fnstcw. We only round-trip the value;
-    /// precision/rounding control bits are not honored.
+    /// Control word, as managed by fldcw/fnstcw. Rounding control is honoured by fist and
+    /// frndint (`round`), precision and rounding control by arithmetic and fst m32 (fpu_pc.rs,
+    /// issue 2463). Loads go through `set_control`, which reports what stays approximate.
     pub control: u16,
 }
 
@@ -166,6 +167,13 @@ impl FPU {
             None => Status::C0 | Status::C2 | Status::C3,
         };
         status.bits()
+    }
+
+    /// A control word loaded by the guest (fldcw, fldenv, frstor, fxrstor, fninit).
+    #[inline]
+    pub fn set_control(&mut self, cw: u16) {
+        self.control = cw;
+        crate::note_control(cw);
     }
 
     /// Round to an integer per the control word's rounding-control field.
@@ -593,7 +601,7 @@ impl FPU {
     fn load_env(&mut self, b: &[u8], wide: bool) -> (usize, u16) {
         let step = if wide { 4 } else { 2 };
         let (control, status, tags) = (get16(b, 0), get16(b, step), get16(b, 2 * step));
-        self.control = control;
+        self.set_control(control);
         self.cc = status & Status::all().bits();
         let top = (status >> 11 & 7) as usize;
         (top, tags)
@@ -601,7 +609,7 @@ impl FPU {
 
     /// fninit's state, which fnsave leaves.
     fn init(&mut self) {
-        self.control = 0x037f;
+        self.set_control(0x037f);
         self.cc = 0;
         self.st_top = 8;
     }
@@ -684,7 +692,7 @@ impl crate::Context {
             std::array::from_fn(|k| b[32 + 16 * k..][..10].try_into().unwrap());
         let cpu = &mut self.cpu;
         let (control, status, tags) = (get16(&b, 0), get16(&b, 2), b[4]);
-        cpu.fpu.control = control;
+        cpu.fpu.set_control(control);
         cpu.fpu.cc = status & Status::all().bits();
         let top = (status >> 11 & 7) as usize;
         cpu.fpu

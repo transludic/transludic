@@ -55,6 +55,7 @@ mod tests_registry_mode;
 mod window_tree_tests;
 pub use mfc::*;
 pub use rawinput::*;
+mod cursoricon;
 #[cfg(test)]
 mod fillrect_tests;
 pub(crate) mod guestmem;
@@ -88,6 +89,7 @@ mod menu_tests;
 mod menu_track_tests;
 mod menubar;
 mod message;
+pub use cursoricon::*;
 mod misc;
 #[cfg(test)]
 mod monitorinfo_tests;
@@ -138,6 +140,8 @@ mod tests_cursor_info;
 #[cfg(test)]
 mod tests_cursor_thread;
 #[cfg(test)]
+mod tests_cursoricon;
+#[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
 mod tests_dialog_canvas;
@@ -184,6 +188,8 @@ mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_minimize_focus;
+#[cfg(test)]
 mod tests_monitor_from;
 #[cfg(test)]
 mod tests_mouse_ll;
@@ -197,6 +203,8 @@ mod tests_msgwait_grants;
 mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
+#[cfg(test)]
+mod tests_present_shown;
 #[cfg(test)]
 mod tests_raw_input_buffer;
 #[cfg(test)]

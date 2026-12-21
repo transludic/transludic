@@ -482,6 +482,12 @@ impl MainThread {
                 height as i32,
                 sdl::video::SDL_WindowFlags::HIGH_PIXEL_DENSITY,
             );
+            // The display's refresh rate, for pacing natively (refresh.rs).
+            let mode =
+                sdl::video::SDL_GetCurrentDisplayMode(sdl::video::SDL_GetDisplayForWindow(window));
+            if !mode.is_null() {
+                crate::refresh::note_display_hz((*mode).refresh_rate);
+            }
             let renderer = sdl::render::SDL_CreateRenderer(window, std::ptr::null());
             check(sdl::render::SDL_RenderClear(renderer));
             check(sdl::render::SDL_SetDefaultTextureScaleMode(
@@ -663,8 +669,11 @@ impl Host {
     pub fn word(&self, _name: &str, _word: &'static std::sync::atomic::AtomicU32) {}
 
     /// Runtime interrupts (see runtime::interrupt): store 0 to `*request` whenever the time in
-    /// `*due` (this host's `time()` + 1, or 0 for none) is `grace_ms` past, checked every
-    /// millisecond from a thread of its own (under the virtual clock, by crate::vclock instead).
+    /// `*due` (this host's `time()` + 1, or 0 for none) is `grace_ms` past, from a thread of its
+    /// own (under the virtual clock, by crate::vclock instead). The thread sleeps until then, or
+    /// until `due` moves earlier (crate::set_ticker_due wakes it), and with nothing due until it
+    /// is set: it used to look every millisecond, 1000 wakeups a second of an idle program.
+    /// While an interrupt is overdue it asks again every millisecond, as before.
     pub fn start_ticker(
         &self,
         request: &'static std::sync::atomic::AtomicU32,
@@ -676,12 +685,23 @@ impl Host {
         }
         use std::sync::atomic::Ordering::Relaxed;
         let ticker = move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(1));
             let d = due.load(Relaxed);
             let now = unsafe { sdl::timer::SDL_GetTicks() as u32 };
-            if d != 0 && now.wrapping_sub(d.wrapping_sub(1)) as i32 >= grace_ms as i32 {
-                request.store(0, Relaxed);
+            let t = crate::refresh::now_ns();
+            if d == 0 {
+                // Nothing due: until something is (a long wait, looked at again once a second).
+                crate::refresh::wait_word_until(due, 0, t + 1_000_000_000);
+                continue;
             }
+            let past = now.wrapping_sub(d.wrapping_sub(1)) as i32;
+            if past >= grace_ms as i32 {
+                request.store(0, Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            // Until the due time plus the grace, or until `due` changes (moved earlier).
+            let left_ms = (grace_ms as i32 - past) as u64;
+            crate::refresh::wait_word_until(due, d, t + left_ms * 1_000_000);
         };
         if let Err(err) = std::thread::Builder::new()
             .name("ticker".into())
@@ -695,6 +715,10 @@ impl Host {
 #[cfg(test)]
 #[path = "sdl_tests_headless.rs"]
 mod tests_headless;
+
+#[cfg(test)]
+#[path = "sdl_tests_ticker.rs"]
+mod tests_ticker;
 
 #[cfg(test)]
 #[path = "sdl_tests_elsewhere.rs"]

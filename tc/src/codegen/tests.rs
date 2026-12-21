@@ -10,7 +10,7 @@ pub(super) fn gen32(bytes: &[u8]) -> String {
 }
 
 /// gen32 with function mode's statically known x87 stack depth `depth` (None: dynamic).
-fn gen32_fpu(bytes: &[u8], depth: Option<usize>) -> String {
+pub(super) fn gen32_fpu(bytes: &[u8], depth: Option<usize>) -> String {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let state = State {
         module: Module::Windows(WindowsModule {

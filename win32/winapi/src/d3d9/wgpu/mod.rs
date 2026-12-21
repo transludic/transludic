@@ -3151,10 +3151,18 @@ impl Backend for WebGpu {
             g.core.flush_run();
             g.core.rec.send(true);
         });
-        Frame::None
+        // In the browser the page shows the frame; natively `show` reads it back.
+        if cfg!(target_family = "wasm") {
+            Frame::Shown
+        } else {
+            Frame::None
+        }
     }
 
-    fn show(_ctx: &mut Context, _frame: Frame) {
+    fn show(_ctx: &mut Context, frame: Frame) {
+        if let Frame::Shown = frame {
+            crate::user32::present_shown();
+        }
         // Natively the player read the frame back at Present (webgpu/native.rs).
         #[cfg(not(target_family = "wasm"))]
         crate::webgpu::native::show(_ctx);

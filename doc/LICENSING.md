@@ -107,6 +107,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/file.rs (when present) | the FindFirstFile pattern-matching functions `fixup_mask` and `match_filename_part` (in part; issue 628). They come with the branch reviewfix-fixes. Whichever of utsushi-fixes and reviewfix-fixes merges second adds the `// provenance: wine-port dlls/kernelbase/file.c dlls/ntdll/unix/file.c [...] (LGPL-2.1-or-later)` marker beside each function, and the file's SPDX header | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
 | win32/winapi/src/user32/dialog.rs | `restore_focus`: DEFDLG_RestoreFocus with DEFDLG_SetFocus, step by step (port, in part; dlgconf review) | dlls/user32/defdlg.c |
 | win32/winapi/src/user32/dialog_wine.rs | the message box: MSGBOX template, MSGBOX_OnInit's buttons and layout, MSGBOX_DlgProc (port) | dlls/user32/msgbox.c, dlls/user32/user32.rc |
+| win32/winapi/src/user32/cursoricon.rs (when present) | icons from bitmaps: CreateIconIndirect, stretch_blt_icon, create_color_bitmap; GetIconInfo's copies (NtUserGetIconInfo, copy_bitmap) (port; issue 2295) | dlls/user32/cursoricon.c, dlls/win32u/cursoricon.c |
 | win32/winapi/src/user32/combo.rs | the ComboBox control: part creation, text area/button/list layout, drop-down and roll-up, CBN_* notifications, CB_* handlers, GetComboBoxInfo (port) | dlls/user32/combo.c |
 | win32/winapi/src/user32/edit.rs | the Edit control: creation style fix-ups, format rectangle, limit, replace-selection, WM_CHAR editing, EM_* handlers (port) | dlls/user32/edit.c |
 | win32/winapi/src/user32/listbox.rs | the ListBox control: selection, caret and anchor rules, creation style fix-ups, LB_* handlers (port) | dlls/user32/listbox.c |
@@ -160,7 +161,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/rtti.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/cxx.h, dlls/msvcrt/undname.c |
 | win32/winapi/src/msvcrt/startup.rs (when present) | `exception_filter` (port; comes with todo2-fixes) | dlls/msvcrt/except.c |
 | win32/winapi/src/msvcrt/strftime.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/time.c |
-| win32/winapi/src/opengl32/pixelformat.rs (when present) | `choose` (port; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
+| win32/winapi/src/opengl32/pixelformat.rs (when present) | `best_format` (port; `choose` is the wine-informed wrapper; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
 | win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
 | win32/winapi/src/user32/dce.rs (when present) | (port; comes with u32wl2-fixes) | dlls/win32u/dce.c |
 | win32/winapi/src/advapi32/sddl.rs (when present) | (port; comes with advsddl-fixes) | dlls/sechost/security.c, dlls/advapi32/security.c |
@@ -214,7 +215,7 @@ file-level summary.
     wgpu files, and d3dx9_27's compile, mod, sdk and store.
   - **Input and sound:** dinput, dinput8, dsound, dsound8, dsound_propset, xinput1_3, winmm/.
   - **GDI:** gdi32/ (except font.rs and text.rs), msimg32.
-  - **Kernel and user:** kernel32/ (except format_msg.rs and hlocal.rs), user32/ (except text.rs, dialog_wine.rs, combo.rs, edit.rs, listbox.rs, wnd.rs's `min_max_info` and dialog.rs's `restore_focus`).
+  - **Kernel and user:** kernel32/ (except format_msg.rs and hlocal.rs), user32/ (except text.rs, dialog_wine.rs, cursoricon.rs, combo.rs, edit.rs, listbox.rs, wnd.rs's `min_max_info` and dialog.rs's `restore_focus`).
   - **C runtime:** msvcrt/'s heap, math, mod, setjmp, startup, stdio, time and version.
   - **Other small DLLs:** advapi32, avifil32, comctl32, comdlg32, crypt32, imagehlp, iphlpapi, ole32,
     oleaut32, shell32, shlwapi, urlmon, version, wininet, wintrust, ws2_32, wsock32 and the rest.

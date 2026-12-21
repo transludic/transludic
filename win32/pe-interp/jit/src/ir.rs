@@ -283,7 +283,8 @@ pub enum X87 {
     /// st(i) = st(0).
     SetSt(u32),
     Pop,
-    /// The value: st(0) narrowed to a single's bits, round to nearest (a NaN comes back quiet
+    /// The value: st(0) narrowed to a single's bits, rounded by the control word's RC (S_FCW
+    /// bits 10-11; runtime fpu_pc.rs x87_to_f32, deusex-web issue 2463; a NaN comes back quiet
     /// with its payload's top bits, as cvtsd2ss and fst m32 do).
     St0F32,
     /// The value: st(0)'s low or high 32 bits, as is (fst m64's quieting is the front end's).
@@ -314,12 +315,14 @@ pub enum X87 {
     St0I64Lo,
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
-    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; no precision or
-    /// rounding control, the condition codes untouched). A NaN result takes the x87's bits
-    /// (runtime sse.rs x87_nan64, probed on hardware; not SSE's first-operand rule): of two
-    /// NaNs a QNaN over an SNaN, else the larger significand, quieted (equal significands: the
-    /// positive one); one NaN quieted; none, the default NaN 0xfff8_0000_0000_0000 (Intel SDM
-    /// vol. 1 table 4-7, x87 column).
+    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
+    /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
+    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs calls
+    /// the host's when the control word isn't plain; llvm.rs doesn't yet, issue 2511). A NaN
+    /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
+    /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
+    /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
+    /// 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table 4-7, x87 column).
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
@@ -328,8 +331,9 @@ pub enum X87 {
     Com(FSrc),
     /// st(0) = op st(0) (fchs, fabs, fsqrt), as the interpreter's (runtime interp_isa.rs fpu):
     /// fchs flips and fabs clears the sign bit of the double's bits (a NaN too); fsqrt is the
-    /// f64 square root with x86's NaN (Intel SDM vol. 1 table 4-7: a NaN operand comes back
-    /// quiet, a negative non-zero one gives the default NaN 0xfff8_0000_0000_0000; -0 stays -0).
+    /// f64 square root, by the control word's PC and RC as X87::Arith, with x86's NaN (Intel
+    /// SDM vol. 1 table 4-7: a NaN operand comes back quiet, a negative non-zero one gives the
+    /// default NaN 0xfff8_0000_0000_0000; -0 stays -0).
     /// The condition codes are left as they are.
     Un(FUn),
 }
@@ -578,6 +582,10 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
+/// The last control word fldcw loaded in the region whose PC isn't 53 bits, | 0x10000 (0: none),
+/// for the host's notice at the exit (lib.rs xmm_out -> runtime note_control, as the
+/// interpreter's FPU::set_control; deusex-web issue 2552). The host clears it.
+pub const S_FCWNOTE: u32 = 396;
 pub const STATE_SIZE: u32 = 400;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7

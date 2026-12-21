@@ -379,6 +379,12 @@ pub(crate) fn walk(mut result: std::path::PathBuf, comps: &[String]) -> std::pat
                 }
             }
         }
+        // A short name (LONGDI~1) names the entry it is generated for, numbered over the merged
+        // view (overlay-only entries too), as GetShortPathName and FindFirstFile number them.
+        if let Some(long) = super::shortname::long_in_dir(&result, comp) {
+            result = result.join(long);
+            continue;
+        }
         result = direct; // may not exist, e.g. a file about to be created
     }
     result
@@ -727,6 +733,192 @@ pub(super) fn create_file_with_attributes(
         super::wide::set_read_only(&resolve_path(name), read_only);
     }
     h
+}
+
+/// NTSTATUS of the Win32 errors create_file sets (the inverse of RtlNtStatusToDosError for
+/// those: values from Wine's include/ntstatus.h and dlls/ntdll/error.c's table).
+fn error_to_status(error: u32) -> u32 {
+    match error {
+        2 => 0xc000_0034,        // ERROR_FILE_NOT_FOUND: STATUS_OBJECT_NAME_NOT_FOUND
+        3 => 0xc000_003a,        // ERROR_PATH_NOT_FOUND: STATUS_OBJECT_PATH_NOT_FOUND
+        5 => 0xc000_0022,        // ERROR_ACCESS_DENIED: STATUS_ACCESS_DENIED
+        6 => 0xc000_0008,        // ERROR_INVALID_HANDLE: STATUS_INVALID_HANDLE
+        32 => 0xc000_0043,       // ERROR_SHARING_VIOLATION: STATUS_SHARING_VIOLATION
+        80 | 183 => 0xc000_0035, // ERROR_FILE_EXISTS/ALREADY_EXISTS: STATUS_OBJECT_NAME_COLLISION
+        87 => 0xc000_000d,       // ERROR_INVALID_PARAMETER: STATUS_INVALID_PARAMETER
+        123 => 0xc000_0033,      // ERROR_INVALID_NAME: STATUS_OBJECT_NAME_INVALID
+        _ => 0xc000_0001,        // STATUS_UNSUCCESSFUL
+    }
+}
+
+/// NtCreateFile's open of a DOS path (`name`: its "\??\" NT name with the prefix taken off),
+/// through create_file as CreateFileW opens it, with NtCreateFile's own checks first. Returns
+/// (NTSTATUS, handle, IO_STATUS_BLOCK.Information). The caller's last error is kept.
+///
+/// - `disposition` FILE_SUPERSEDE..FILE_OVERWRITE_IF maps to the CreateFile one; past it
+///   STATUS_INVALID_PARAMETER. `options`: FILE_DELETE_ON_CLOSE, the cache hints and no
+///   FILE_SYNCHRONOUS_IO_* (overlapped) map to the FILE_FLAG_* ones as kernelbase's CreateFileW
+///   maps them the other way; FILE_DIRECTORY_FILE / FILE_OPEN_FOR_BACKUP_INTENT to
+///   FILE_FLAG_BACKUP_SEMANTICS (a directory opens).
+/// - Order (Wine: server/fd.c open_fd): an existing read-only file opened for writing is
+///   STATUS_ACCESS_DENIED (the host open's EACCES); FILE_DIRECTORY_FILE on a file
+///   STATUS_NOT_A_DIRECTORY, FILE_NON_DIRECTORY_FILE on a directory STATUS_FILE_IS_A_DIRECTORY;
+///   then the share check; then FILE_DELETE_ON_CLOSE on an existing read-only file
+///   STATUS_CANNOT_DELETE. Wine gives that only for FILE_OPEN and FILE_OVERWRITE; Windows for
+///   FILE_OPEN_IF too (kernel32 tests file.c 384-386, todo_wine), followed here.
+/// - FILE_DELETE_ON_CLOSE without DELETE access, and FILE_DIRECTORY_FILE with FILE_SUPERSEDE or
+///   FILE_OVERWRITE(_IF), are STATUS_INVALID_PARAMETER; a directory opens without
+///   FILE_DIRECTORY_FILE; FILE_OVERWRITE truncates without write access.
+/// - Not modelled (faked!): FILE_DIRECTORY_FILE creating a directory (STATUS_NOT_IMPLEMENTED).
+// provenance: wine-informed server/fd.c open_fd, dlls/kernelbase/file.c CreateFileW
+// Wine: server/fd.c open_fd; dlls/kernelbase/file.c CreateFileW (flag and disposition mapping)
+pub(crate) fn nt_create_file(
+    name: &str,
+    access: u32,
+    attributes: u32,
+    sharing: u32,
+    disposition: u32,
+    options: u32,
+) -> (u32, u32, u32) {
+    const FILE_DIRECTORY_FILE: u32 = 0x1;
+    const FILE_WRITE_THROUGH: u32 = 0x2;
+    const FILE_SEQUENTIAL_ONLY: u32 = 0x4;
+    const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x8;
+    const FILE_SYNCHRONOUS_IO: u32 = 0x10 | 0x20; // _ALERT, _NONALERT
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+    const FILE_RANDOM_ACCESS: u32 = 0x800;
+    const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
+    const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
+    // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
+    const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
+    const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
+    const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
+    const STATUS_SHARING_VIOLATION: u32 = 0xc000_0043;
+    const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xc000_00ba;
+    const STATUS_NOT_A_DIRECTORY: u32 = 0xc000_0103;
+    const STATUS_CANNOT_DELETE: u32 = 0xc000_0121;
+    // FILE_SUPERSEDED, FILE_OPENED, FILE_CREATED, FILE_OVERWRITTEN.
+    const SUPERSEDED: u32 = 0;
+    const OPENED: u32 = 1;
+    const CREATED: u32 = 2;
+    const OVERWRITTEN: u32 = 3;
+    use CreationDisposition as D;
+    let disp = match disposition {
+        0 | 5 => D::CREATE_ALWAYS, // FILE_SUPERSEDE, FILE_OVERWRITE_IF
+        1 => D::OPEN_EXISTING,     // FILE_OPEN
+        2 => D::CREATE_NEW,        // FILE_CREATE
+        3 => D::OPEN_ALWAYS,       // FILE_OPEN_IF
+        4 => D::TRUNCATE_EXISTING, // FILE_OVERWRITE
+        _ => return (STATUS_INVALID_PARAMETER, 0, 0),
+    };
+    let real = resolve_real(name);
+    let is_dir = is_merged_dir(&real);
+    let path = resolve_path(name);
+    let exists = is_dir || host::fs::exists(&path);
+    let read_only = exists && !is_dir && super::wide::read_only_attr(&path) != 0;
+    // FILE_DELETE_ON_CLOSE needs DELETE access (GENERIC_ALL includes it): open_fd's first check,
+    // after NtCreateFile's name lookup has failed a missing FILE_OPEN / FILE_OVERWRITE target.
+    if options & FILE_DELETE_ON_CLOSE != 0
+        && access & (0x1_0000 | 0x1000_0000) == 0
+        && (exists || !matches!(disposition, 1 | 4))
+    {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
+    }
+    // (FILE_OVERWRITE and FILE_OVERWRITE_IF open for writing whatever the access asked:
+    // open_fd adds FILE_WRITE_DATA to the host open.)
+    if read_only && (access & WRITE_ACCESS != 0 || matches!(disposition, 4 | 5)) && disposition != 2
+    {
+        return (STATUS_ACCESS_DENIED, 0, 0);
+    }
+    // FILE_DIRECTORY_FILE can't supersede or overwrite (open_fd: STATUS_INVALID_PARAMETER); a
+    // missing name for FILE_OVERWRITE is not found before that (NtCreateFile's name lookup).
+    if options & FILE_DIRECTORY_FILE != 0
+        && matches!(disposition, 0 | 4 | 5)
+        && (exists || disposition != 4)
+    {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
+    }
+    if exists && disposition != 2 {
+        if options & FILE_DIRECTORY_FILE != 0 && !is_dir {
+            return (STATUS_NOT_A_DIRECTORY, 0, 0);
+        }
+        if options & FILE_NON_DIRECTORY_FILE != 0 && is_dir {
+            return (STATUS_FILE_IS_A_DIRECTORY, 0, 0);
+        }
+    }
+    if options & FILE_DIRECTORY_FILE != 0 && !exists && !matches!(disposition, 1 | 4) {
+        crate::faked::faked!(
+            "ntdll",
+            "NtCreateFile(FILE_DIRECTORY_FILE) creating a directory: STATUS_NOT_IMPLEMENTED"
+        );
+        return (STATUS_NOT_IMPLEMENTED, 0, 0);
+    }
+    if exists && !is_dir && disposition != 2 {
+        let share_access = if options & FILE_DELETE_ON_CLOSE != 0 {
+            access | 0x1_0000 // DELETE
+        } else {
+            access
+        };
+        if super::share::conflicts(&super::share::key_of(&real), share_access, sharing) {
+            return (STATUS_SHARING_VIOLATION, 0, 0);
+        }
+        if options & FILE_DELETE_ON_CLOSE != 0 && read_only && matches!(disposition, 1 | 3 | 4) {
+            return (STATUS_CANNOT_DELETE, 0, 0);
+        }
+    }
+    let mut flags = attributes & 0xffff;
+    for (option, flag) in [
+        (FILE_DELETE_ON_CLOSE, 0x0400_0000), // FILE_FLAG_DELETE_ON_CLOSE
+        (FILE_WRITE_THROUGH, 0x8000_0000),   // FILE_FLAG_WRITE_THROUGH
+        (FILE_NO_INTERMEDIATE_BUFFERING, 0x2000_0000), // FILE_FLAG_NO_BUFFERING
+        (FILE_RANDOM_ACCESS, 0x1000_0000),   // FILE_FLAG_RANDOM_ACCESS
+        (FILE_SEQUENTIAL_ONLY, 0x0800_0000), // FILE_FLAG_SEQUENTIAL_SCAN
+        (
+            FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT,
+            0x0200_0000,
+        ), // BACKUP_SEMANTICS
+    ] {
+        if options & option != 0 {
+            flags |= flag;
+        }
+    }
+    // A directory opens without FILE_DIRECTORY_FILE too (open_fd's open_file_or_dir).
+    if is_dir {
+        flags |= 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    if options & FILE_SYNCHRONOUS_IO == 0 {
+        flags |= 0x4000_0000; // FILE_FLAG_OVERLAPPED
+    }
+    // FILE_OVERWRITE truncates whatever the access (open_fd opens the host file with
+    // FILE_WRITE_DATA added; CreateFile's TRUNCATE_EXISTING wants GENERIC_WRITE itself). The
+    // handle keeps only the access asked for there; here it can write too.
+    let access = if matches!(disp, D::TRUNCATE_EXISTING) {
+        if access & WRITE_ACCESS == 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtCreateFile(FILE_OVERWRITE) without write access: the handle can write too"
+            );
+        }
+        access | 0x4000_0000
+    } else {
+        access
+    };
+    let saved = super::last_error();
+    let h = create_file_with_attributes(name, access, sharing, disp, flags);
+    let error = super::last_error();
+    super::set_last_error(saved);
+    if h.is_invalid() {
+        return (error_to_status(error), 0, 0);
+    }
+    let info = match (disposition, exists) {
+        (0, true) => SUPERSEDED,
+        (4 | 5, true) => OVERWRITTEN,
+        (_, true) => OPENED,
+        (_, false) => CREATED,
+    };
+    (0, h.to_raw(), info)
 }
 
 /// THESEUS_ECHO_FILE=<file name>: what the program writes to files of that name (in any
@@ -1815,15 +2007,47 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     ok
 }
 
+/// FlushFileBuffers (issue 2250):
+/// - a file: its host file flushed;
+/// - the console's input: its pending input dropped, as FlushConsoleInputBuffer (kernel32 tests
+///   console.c 2692-2697);
+/// - a pipe's write end: TRUE at once (faked!: Windows waits until the reader has read what is
+///   buffered); its read end: FALSE, ERROR_ACCESS_DENIED (the flush needs FILE_WRITE_DATA or
+///   FILE_APPEND_DATA access, which a read end hasn't: Wine ntdll/unix/file.c
+///   NtFlushBuffersFileEx's server_get_unix_fd calls);
+/// - anything else, a console screen buffer included: FALSE, ERROR_INVALID_HANDLE (console.c
+///   2703-2705).
 // Wine: dlls/kernelbase/file.c FlushFileBuffers (NtFlushBuffersFile; I/O on a synchronous handle
-// is serialized: lock_io)
+// is serialized: lock_io); dlls/ntdll/unix/file.c NtFlushBuffersFileEx (non-file handles: the
+// server's flush, condrv's IOCTL_CONDRV_FLUSH for console input, server/named_pipe.c
+// pipe_end_flush waits for the reader)
 #[win32_derive::dllexport]
-pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
+pub fn FlushFileBuffers(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
+    if super::console::kind(hFile.to_raw()) == super::console::Kind::Input {
+        return super::FlushConsoleInputBuffer(ctx, hFile.to_raw());
+    }
     let mut kernel32 = lock_io(hFile.to_raw());
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
-        return false;
-    };
-    file.flush().is_ok()
+    match kernel32.objects.get_mut(hFile) {
+        Some(Object::File(file)) => file.flush().is_ok(),
+        Some(Object::Pipe(p)) if !p.is_write_end() => {
+            drop(kernel32);
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
+            false
+        }
+        Some(Object::Pipe(_)) => {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "FlushFileBuffers on a pipe: TRUE without waiting for the reader to drain it"
+            );
+            true
+        }
+        _ => {
+            drop(kernel32);
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            false
+        }
+    }
 }
 
 /// Handles that are open without an object in the handle table: the pseudo-handles -1 to -6
@@ -2014,6 +2238,9 @@ pub struct FindEntry {
     /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
     /// directory.
     pub times: [u64; 3],
+    /// The 8.3 short name (cAlternateFileName, shortname.rs); empty for a name that is a legal
+    /// 8.3 name already, and for "." and "..".
+    pub alt: String,
 }
 
 /// A FILETIME as WIN32_FIND_DATA's two DWORDs (low, high).
@@ -2058,9 +2285,20 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         dwReserved0: 0,
         dwReserved1: 0,
         cFileName,
-        cAlternateFileName: [0; 14],
+        cAlternateFileName: alt_name(&entry.alt),
         _pad: [0; 2],
     }
+}
+
+/// WIN32_FIND_DATAA's cAlternateFileName: the short name (ASCII, at most 12 characters), NUL
+/// terminated. Wine: dlls/kernelbase/file.c FindNextFileW copies the directory entry's ShortName
+/// (FindFirstFileA converts it, FILE_name_WtoA).
+fn alt_name(alt: &str) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    for (slot, b) in out.iter_mut().zip(alt.bytes().take(13)) {
+        *slot = b;
+    }
+    out
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c FindFirstFileExA
@@ -2333,10 +2571,23 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let root = named_root || (on_cd && guest.comps.is_empty());
     let dir = guest.host();
     let mut entries = Vec::new();
-    for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
-        if !dos_match(file_pattern, &entry.name) {
-            continue;
-        }
+    let listing = list_dir(&dir, overlay().map(|ov| (ov, initial_cwd())));
+    // A pattern that is a short name (LONGDI~1) finds the entry it names.
+    let alias = super::shortname::long_for_pattern(file_pattern, &listing);
+    let matched: Vec<&host::fs::DirEntry> = listing
+        .iter()
+        .filter(|e| dos_match(file_pattern, &e.name) || alias.as_deref() == Some(e.name.as_str()))
+        .collect();
+    // The short names (cAlternateFileName), numbered over the whole listing as GetShortPathName
+    // and opens number them (shortname.rs; Wine: dlls/ntdll/unix/file.c get_dir_data_entry's
+    // ShortName for a name that isn't 8.3), when a listed entry needs one.
+    let short = if matched.iter().any(|e| !super::lfile::is_8dot3(&e.name)) {
+        let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
+        super::shortname::short_names(&names)
+    } else {
+        Default::default()
+    };
+    for entry in matched {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
@@ -2347,7 +2598,8 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
             super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
         };
         entries.push(FindEntry {
-            name: entry.name,
+            alt: short.get(&entry.name).cloned().unwrap_or_default(),
+            name: entry.name.clone(),
             size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
             times,
@@ -2369,6 +2621,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         size: 0,
                         is_dir: true,
                         times: [0; 3],
+                        alt: String::new(),
                     },
                 );
             }
