@@ -173,6 +173,10 @@ pub(crate) struct Fun {
     /// instruction's displacement and immediate are read from the code bytes at run time, so
     /// code its callees patch runs patched.
     pub writable: bool,
+    /// Rewritten instructions (tc's smc sites; front::Formed::with_checks): the code bytes to
+    /// compare before each of these addresses, and how many of the runs must leave there
+    /// (EXIT_GUARD), in the state the interpreter reaches it in; the other runs return.
+    pub site: Option<(Vec<(u32, Vec<front::ByteCheck>)>, usize)>,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -192,6 +196,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         notice: None,
         count: None,
         writable: false,
+        site: None,
     }
 }
 
@@ -722,6 +727,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
             .with_cpuid(true)
             .with_atomics(f.atomics)
             .with_patched(patched)
+            .with_checks(f.site.iter().flat_map(|(c, _)| c.iter().cloned()).collect())
             .with_count(f.count.is_some());
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
@@ -835,6 +841,13 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
                     gap = Some(pc);
                     pc
                 }
+                ir::EXIT_GUARD
+                    if (f.site.iter()).any(|(c, _)| c.iter().any(|(at, _)| *at == pc)) =>
+                {
+                    left += 1;
+                    gap = Some(pc);
+                    pc
+                }
                 _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
             };
             let c = out(&ctx, pc);
@@ -846,7 +859,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
             let ret = interp_until(&mut ctx, e, 100_000, gap)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(h) = f.count
-                && kind == ir::EXIT_RET
+                && matches!(kind, ir::EXIT_RET | ir::EXIT_GUARD)
             {
                 let [inline, helper, ..] = counted;
                 assert_eq!(
@@ -868,6 +881,9 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
             );
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
+        if let Some((_, n)) = &f.site {
+            assert_eq!(left, *n, "{}: runs that left at a guard", f.name);
+        }
     }
 }
 
@@ -2286,6 +2302,7 @@ fn tc_jump_table() {
         notice: None,
         count: None,
         writable: false,
+        site: None,
     }];
     check("tc_jump_table", cases, 32);
 }

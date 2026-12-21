@@ -631,6 +631,7 @@ fn tc_helper_columns() {
         divide,
         traps,
         steps,
+        guards: 0,
     };
     assert_eq!(r.helper_ops(), h(2, 0, 1, 0));
     // mov eax, [ebx] / ud2

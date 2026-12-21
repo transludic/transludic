@@ -116,6 +116,20 @@ pub struct Formed {
     /// immediate are read from the code bytes at run time, as Rust mode reads them (get_op,
     /// the address's displacement), not baked.
     patched: HashMap<u32, Patched>,
+    /// tc: the instructions the program may rewrite (Rust mode's sites, tc codegen smc.rs), by
+    /// address: the code bytes to compare before each runs. Others than these leave with
+    /// `EXIT_GUARD` there.
+    checks: HashMap<u32, Vec<ByteCheck>>,
+}
+
+/// Code bytes that must be as they were when the code was compiled: the `size` (1, 2 or 4) at
+/// `addr` and `mask` are `val`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteCheck {
+    pub addr: u32,
+    pub size: u8,
+    pub mask: u32,
+    pub val: u32,
 }
 
 /// Where a patchable instruction's constants sit (iced ConstantOffsets): its displacement's
@@ -160,6 +174,13 @@ impl Formed {
     /// time (tc: Rust mode's smc_offsets), by address.
     pub fn with_patched(mut self, patched: HashMap<u32, Patched>) -> Self {
         self.patched = patched;
+        self
+    }
+
+    /// The code bytes to compare before an instruction runs (tc: a rewritten site's), by
+    /// address.
+    pub fn with_checks(mut self, checks: HashMap<u32, Vec<ByteCheck>>) -> Self {
+        self.checks = checks;
         self
     }
 
@@ -336,6 +357,7 @@ pub fn form(
         siblings: None,
         count: false,
         patched: HashMap::new(),
+        checks: HashMap::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -480,6 +502,10 @@ fn liveness(f: &Formed) -> Vec<u32> {
     for (bi, b) in f.blocks.iter().enumerate() {
         let (mut u, mut d) = (0u32, 0u32);
         for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
+            // The guard before a rewritten instruction leaves with the flags as they are.
+            if f.checks.contains_key(&i.ip32()) {
+                u |= TRACKED & !d;
+            }
             u |= i.rflags_read() & TRACKED & !d;
             // A divide error leaves at the div (Op::Div) with the flags it came in with (the
             // exception's context has them).
@@ -1006,6 +1032,31 @@ impl Fe<'_> {
                 Target::Out(self.exit(kind, at, count, t, frame, 0))
             }
         }
+    }
+
+    /// The guard before the instruction at `ip`, `n` instructions into the block
+    /// (`Formed::checks`): out with EXIT_GUARD unless its code bytes are the compiled ones.
+    fn guard(&mut self, ip: u32, n: u32, checks: &[ByteCheck]) {
+        let mut bad = None;
+        for c in checks {
+            let at = self.c(c.addr);
+            let v = self.load(c.size, false, at);
+            let v = if c.mask == mask_of(c.size) {
+                v
+            } else {
+                self.binc(Bin::And, v, c.mask)
+            };
+            let b = self.binc(Bin::Ne, v, c.val);
+            bad = Some(match bad {
+                Some(p) => self.bin(Bin::Or, p, b),
+                None => b,
+            });
+        }
+        let Some(bad) = bad else { return };
+        let frame = self.frame;
+        let t = self.c(ip);
+        let x = self.exit(EXIT_GUARD, ip, n, t, frame, 0);
+        self.emit(Op::BrIf(bad, Target::Out(x)));
     }
 
     fn fallback(&mut self, k: u32, count: u32) {
@@ -4709,6 +4760,12 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         // The counted build: the straight run's Op::Count (its index) and its counts so far.
         let mut run: Option<(usize, [u32; 2])> = None;
         for (k, i) in body.iter().enumerate() {
+            // Before the instruction's own count: what the guard hands to the interpreter,
+            // the interpreter counts.
+            if let Some(c) = f.checks.get(&i.ip32()) {
+                fe.guard(i.ip32(), k as u32, c);
+                run = None;
+            }
             if f.count && run.is_none() {
                 run = Some((fe.ops.len(), [0, 0]));
                 fe.emit(Op::Count([0, 0]));
@@ -5824,6 +5881,7 @@ pub mod tcfn {
             siblings: None,
             count: false,
             patched: HashMap::new(),
+            checks: HashMap::new(),
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),

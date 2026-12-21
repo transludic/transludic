@@ -482,14 +482,30 @@ pub(super) fn dos_only(m: Mnemonic) -> bool {
     )
 }
 
+/// The addresses `r` has a self-modified code guard at (EXIT_GUARD), in order.
+pub(super) fn guard_addrs(r: &ir::Region) -> std::collections::BTreeSet<u32> {
+    let ops = r.blocks.iter().flat_map(|b| &b.ops);
+    ops.filter_map(|op| match op {
+        ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e))
+            if e.kind == ir::EXIT_GUARD =>
+        {
+            Some(e.at)
+        }
+        _ => None,
+    })
+    .collect()
+}
+
 /// The first exit of `r` that would have the interpreter run this function's own code where
 /// Rust mode runs it compiled (none, if the IR is at parity): an EXIT_NEXT or EXIT_JUMP to an
 /// instruction inside one of its blocks (`code`: the function's blocks), where dispatch finds
 /// no function and interprets, any EXIT_GAP (the interpreter running on; traps leave with
-/// EXIT_TRAP, the interpreter's step in place), or an EXIT_TRAP anywhere but a trap or retf. The exit's instruction and its mnemonic.
+/// EXIT_TRAP, the interpreter's step in place), an EXIT_GUARD anywhere but at a site Rust mode
+/// checks too (`checked`), or an EXIT_TRAP anywhere but a trap or retf. The exit's instruction and its mnemonic.
 pub(super) fn interp_exit(
     r: &ir::Region,
     code: &[(u32, Vec<iced_x86::Instruction>)],
+    checked: &HashSet<u32>,
 ) -> Option<(u32, Mnemonic)> {
     let mut mid = HashSet::new();
     let mut traps = HashSet::new();
@@ -517,6 +533,7 @@ pub(super) fn interp_exit(
             };
             let bad = match (e.kind, pc) {
                 (ir::EXIT_GAP, _) => true,
+                (ir::EXIT_GUARD, p) => !p.is_some_and(|p| checked.contains(&p)),
                 (ir::EXIT_TRAP, p) => !p.is_some_and(|p| traps.contains(&p)),
                 (ir::EXIT_NEXT | ir::EXIT_JUMP, Some(p)) => mid.contains(&p),
                 _ => false,
@@ -585,12 +602,23 @@ impl CodeGen<'_> {
         } else {
             HashMap::new()
         };
+        let mut checks: HashMap<u32, Vec<front::ByteCheck>> = HashMap::new();
         for &(b, is) in &code {
-            if let Some(i) = is.iter().find(|i| {
-                let a = i.ip.to_addr();
-                self.smc_sites.iter().any(|s| (s.start..s.end).contains(&a))
-            }) {
-                return Err(("smc site", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+            // Code the program rewrites (smc.rs): where Rust mode compares a site's bytes, so
+            // does the IR (front::Formed::with_checks), other bytes running in the interpreter.
+            // A site with variants Rust mode translates stays Rust.
+            for (k, i) in is.iter().enumerate() {
+                use super::smc::SiteEmit;
+                let (SiteEmit::Check(site) | SiteEmit::Full(site, _)) = self.smc_emit(is, k) else {
+                    continue;
+                };
+                if site.variants.len() > 1 {
+                    return Err(("smc site", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+                }
+                let c = self.smc_byte_checks(site, i.iced.ip32());
+                if !c.is_empty() {
+                    checks.insert(i.iced.ip32(), c);
+                }
             }
             if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
@@ -657,6 +685,7 @@ impl CodeGen<'_> {
             .with_spins(spins)
             .with_atomics(self.atomics_on())
             .with_patched(patched)
+            .with_checks(checks.clone())
             .with_count(super::func::count_on());
         let formed = match siblings {
             Some(s) => formed.with_siblings(s),
@@ -674,7 +703,19 @@ impl CodeGen<'_> {
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
-        if let Some((at, m)) = interp_exit(&r, &iced) {
+        // Every site guarded: a block's last instruction (a jump, call, ret or rep string
+        // instruction) has no guard in the IR, and the function stays Rust.
+        let guarded = guard_addrs(&r);
+        for (_, is) in &iced {
+            if let Some(i) = is
+                .iter()
+                .find(|i| checks.contains_key(&i.ip32()) && !guarded.contains(&i.ip32()))
+            {
+                return Err(("smc site", Some((i.ip32(), i.mnemonic()))));
+            }
+        }
+        let checked: HashSet<u32> = checks.keys().copied().collect();
+        if let Some((at, m)) = interp_exit(&r, &iced, &checked) {
             return Err(("interpreter exit", Some((at, m))));
         }
         Ok(r)
@@ -828,6 +869,24 @@ impl CodeGen<'_> {
             trap,
             step,
             ir.unlowered.len()
+        );
+        // The guards on their own line: a lowered function may still run rewritten code in the
+        // interpreter (runtime ircount's `guard` line counts how often).
+        let guards: Vec<(u32, u32)> = ir
+            .regions
+            .iter()
+            .flat_map(|r| guard_addrs(r).into_iter().map(|a| (r.pc, a)))
+            .collect();
+        log::info!(
+            "tc IR: self-modified code guards: {} in {} functions (function/address): {}",
+            guards.len(),
+            guards.iter().map(|g| g.0).collect::<HashSet<u32>>().len(),
+            guards
+                .iter()
+                .take(40)
+                .map(|(f, a)| format!("{f:x}/{a:x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
         let mut sole: Vec<(usize, &str)> = sole.into_iter().map(|(k, v)| (v, k)).collect();
         sole.sort_unstable_by(|a, b| b.cmp(a));

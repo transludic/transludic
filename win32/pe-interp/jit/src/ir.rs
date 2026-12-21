@@ -125,6 +125,10 @@ pub const EXIT_GAP: u32 = 9;
 /// instruction run), and leaves with the exit it returns. llvm.rs turns it into that call: the
 /// kind never reaches the runtime.
 pub const EXIT_TRAP: u32 = 10;
+/// tc: the program rewrote the instruction at `pc` (front::Formed::with_checks): its code bytes
+/// aren't the ones the compiled code was made from. The runtime runs it in the interpreter, as
+/// for EXIT_GAP, and counts it (runtime ircount::guard).
+pub const EXIT_GUARD: u32 = 11;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -646,6 +650,9 @@ pub struct HelperOps {
     /// Exits for the interpreter to step one instruction where Rust mode has a translation gap
     /// (EXIT_GAP).
     pub steps: u32,
+    /// Self-modified code guards (EXIT_GUARD): compares of code bytes the program rewrites,
+    /// with an exit for the interpreter when they changed.
+    pub guards: u32,
 }
 
 impl Region {
@@ -653,6 +660,7 @@ impl Region {
     pub fn helper_ops(&self) -> HelperOps {
         let gap = |t: &Target| matches!(t, Target::Out(e) if e.kind == EXIT_GAP);
         let trap = |t: &Target| matches!(t, Target::Out(e) if e.kind == EXIT_TRAP);
+        let guard = |t: &Target| matches!(t, Target::Out(e) if e.kind == EXIT_GUARD);
         let mut h = HelperOps::default();
         for op in self.blocks.iter().flat_map(|b| &b.ops) {
             match op {
@@ -666,6 +674,7 @@ impl Region {
                     h.traps += 1;
                 }
                 Op::Br(t) | Op::BrIf(_, t) if gap(t) => h.steps += 1,
+                Op::Br(t) | Op::BrIf(_, t) if guard(t) => h.guards += 1,
                 _ => {}
             }
         }

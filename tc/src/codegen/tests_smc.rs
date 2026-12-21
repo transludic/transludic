@@ -457,3 +457,107 @@ fn patch_table_operand_is_read_in_ir() {
     let without = state_with(writer, &[(0x1840, span)], &[(0x2010, &[0; 8])]);
     assert_eq!(ops(&without), (vec![], true));
 }
+
+/// `s`'s function of the one block at `entry`, lowered to the IR.
+fn lower_ir(s: &State, entry: u32) -> Result<crate::ir::Region, &'static str> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: vec![super::func::Func {
+            entry,
+            blocks: BTreeSet::from([entry]),
+        }],
+        owner: BTreeMap::from([(entry, entry)]),
+        emitted_blocks: 1,
+        split: HashMap::new(),
+    };
+    super::CodeGen::new(s, false, false, false)
+        .try_ir(&part.funcs[0], &part, &s.blocks)
+        .map_err(|e| e.0)
+}
+
+/// Instructions the program rewrites, in the IR: a guard compares the bytes that decide them
+/// (codegen smc_byte_checks, as smc_cond does for Rust mode) and leaves for the interpreter on
+/// others (jit ir::EXIT_GUARD). What Rust mode runs a variant for stays Rust.
+#[test]
+fn rewritten_site_in_ir() {
+    use crate::front::ByteCheck;
+    let c = |addr, size, mask, val| ByteCheck {
+        addr,
+        size,
+        mask,
+        val,
+    };
+    let guards = |s: &State, e: u32| {
+        lower_ir(s, e).map(|r| {
+            super::tcir::guard_addrs(&r)
+                .into_iter()
+                .collect::<Vec<u32>>()
+        })
+    };
+    // mov [1801h], al: the ModRM of `add ebx, 12345678h`, whose operand isn't compared.
+    let s = state(
+        &[0xa2, 0x01, 0x18, 0x00, 0x00, 0xc3],
+        &[(
+            0x1800,
+            &[0x81, 0xc3, 0x78, 0x56, 0x34, 0x12, 0x01, 0xc8, 0xc3],
+        )],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    assert_eq!(s.smc_sites[0].variants.len(), 1, "{:x?}", s.smc_sites);
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1800),
+        vec![c(0x1800, 4, 0xffff, 0xc381)]
+    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
+    // mov [1802h], eax over `lea eax, [ecx+edx+5]; mov ecx, eax; inc edx`, from 1801h: 6 bytes
+    // in two compares, the displacement (1804h) left out; from inside the site, the
+    // instructions from there on.
+    let s = state(
+        &[0xa3, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[
+            (
+                0x1800,
+                &[0x41, 0x8d, 0x44, 0x11, 0x05, 0x8b, 0xc8, 0x42, 0xc3],
+            ),
+            (0x1805, &[0x8b, 0xc8, 0x42, 0xc3]),
+        ],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let site = &s.smc_sites[0];
+    assert_eq!((site.start, site.end), (0x1801, 0x1807));
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(site, 0x1801),
+        vec![
+            c(0x1801, 4, 0x00ff_ffff, 0x0011_448d),
+            c(0x1805, 2, 0xffff, 0xc88b),
+        ]
+    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1801]));
+    assert_eq!(guards(&s, 0x1805), Ok(vec![0x1805]));
+    let odd = crate::SmcSite {
+        start: 0x1800,
+        end: 0x1803,
+        variants: vec![vec![0x90, 0x01, 0xc8]],
+    };
+    assert_eq!(
+        cg.smc_byte_checks(&odd, 0x1800),
+        vec![c(0x1800, 2, 0xffff, 0x0190), c(0x1802, 1, 0xff, 0xc8)]
+    );
+    // A constant store: Rust mode has the variant's translation; the function stays Rust.
+    let s = state(
+        &[0xc6, 0x05, 0x00, 0x18, 0x00, 0x00, 0x29, 0xc3], // mov byte [1800h], 29h
+        &[(0x1800, &[0x01, 0xc8, 0xc3])],
+    );
+    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+    // A rewritten terminator (ret): no guard for it in the IR.
+    let s = state(
+        &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x01, 0xc8, 0xc3])],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+}

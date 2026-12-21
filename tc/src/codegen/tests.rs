@@ -842,12 +842,16 @@ fn ir_interp_exit() {
         }],
         ..Default::default()
     };
-    let check = |kind: u32, pc: u32| super::tcir::interp_exit(&region(kind, pc), &code);
+    // 0x1003 is a rewritten site (Rust mode checks its bytes and interprets others).
+    let sites = std::collections::HashSet::from([0x1003]);
+    let check = |kind: u32, pc: u32| super::tcir::interp_exit(&region(kind, pc), &code, &sites);
     assert_eq!(check(ir::EXIT_NEXT, 0x1003), Some((0x1003, Mnemonic::Add)));
     assert_eq!(check(ir::EXIT_JUMP, 0x1006), Some((0x1006, Mnemonic::Ret)));
     assert_eq!(check(ir::EXIT_GAP, 0x1003), Some((0x1003, Mnemonic::Add)));
     assert_eq!(check(ir::EXIT_GAP, 0x1010), Some((0x1010, Mnemonic::Int3)));
     assert_eq!(check(ir::EXIT_TRAP, 0x1003), Some((0x1003, Mnemonic::Add)));
+    assert_eq!(check(ir::EXIT_GUARD, 0x1003), None);
+    assert_eq!(check(ir::EXIT_GUARD, 0x1000), Some((0x1000, Mnemonic::Add)));
     assert_eq!(check(ir::EXIT_NEXT, 0x1000), None);
     assert_eq!(check(ir::EXIT_NEXT, 0x2000), None);
     assert_eq!(check(ir::EXIT_TRAP, 0x1010), None);

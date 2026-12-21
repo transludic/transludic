@@ -23,6 +23,20 @@ pub const HEAP: usize = 4;
 #[unsafe(no_mangle)]
 pub static tcir_count: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Times a self-modified code guard found rewritten bytes and left for the interpreter (jit
+/// ir::EXIT_GUARD): exits, not instructions (those are `STEP`s).
+static GUARDS: AtomicU64 = AtomicU64::new(0);
+
+/// A self-modified code guard left for the interpreter.
+pub(crate) fn guard() {
+    GUARDS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How often a self-modified code guard left for the interpreter so far.
+pub fn guards() -> u64 {
+    GUARDS.load(Ordering::Relaxed)
+}
+
 /// The interpreter counts its steps: THESEUS_IRCOUNT is set.
 static ON: AtomicBool = AtomicBool::new(false);
 static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -66,13 +80,14 @@ pub(crate) fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-/// The totals, as written at exit: one `<class> <count>` line each.
+/// The totals, as written at exit: one `<class> <count>` line each, then the guards' exits.
 pub fn report() -> String {
     let names = ["inline", "helper", "step", "rust", "heap"];
     names
         .iter()
         .zip(&tcir_count)
         .map(|(n, c)| format!("{n} {}\n", c.load(Ordering::Relaxed)))
+        .chain([format!("guard {}\n", guards())])
         .collect()
 }
 
@@ -109,7 +124,7 @@ mod tests {
         add(RUST, 0);
         let r = report();
         let names: Vec<&str> = r.lines().filter_map(|l| l.split(' ').next()).collect();
-        assert_eq!(names, ["inline", "helper", "step", "rust", "heap"]);
+        assert_eq!(names, ["inline", "helper", "step", "rust", "heap", "guard"]);
         assert!(r.lines().all(|l| {
             l.split(' ')
                 .nth(1)

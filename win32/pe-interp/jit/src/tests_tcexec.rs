@@ -517,9 +517,15 @@ unsafe extern "C-unwind" fn gap_fn(_st: *mut u8, _mem: *mut u8, _entry: u32) -> 
     (ir::EXIT_GAP as u64) << 32 | GAP_AT as u64
 }
 
+/// The same with EXIT_GUARD, as a guard that found rewritten code bytes does.
+unsafe extern "C-unwind" fn guard_fn(_st: *mut u8, _mem: *mut u8, _entry: u32) -> u64 {
+    (ir::EXIT_GUARD as u64) << 32 | GAP_AT as u64
+}
+
 /// EXIT_GAP through `enter`: the interpreter runs on from the gap until the function returns,
 /// and `enter` returns where it returned to (DONE), as EXIT_RET does, the Context not
-/// unwinding; the state is the interpreter's from the gap.
+/// unwinding; the state is the interpreter's from the gap. So does EXIT_GUARD, which alone
+/// adds to the guards' count (runtime ircount::guards).
 #[test]
 fn tc_ir_gap_returns() {
     let _serial = serial();
@@ -539,10 +545,17 @@ fn tc_ir_gap_returns() {
     assert_eq!(want_pc, DONE);
     let want = snap(&ctx, want_pc);
 
-    reset(&mut ctx);
-    let got_pc = tcir::enter(&mut ctx, F_VEC, F_VEC, gap_fn);
-    assert_eq!(snap(&ctx, got_pc), want, "EXIT_GAP vs the interpreter");
-    assert!(!ctx.unwinding, "EXIT_GAP: unwinding");
+    for (name, f, n) in [
+        ("EXIT_GAP", gap_fn as tcir::TFn, 0),
+        ("EXIT_GUARD", guard_fn as tcir::TFn, 1),
+    ] {
+        reset(&mut ctx);
+        let before = runtime::ircount::guards();
+        let got_pc = tcir::enter(&mut ctx, F_VEC, F_VEC, f);
+        assert_eq!(snap(&ctx, got_pc), want, "{name} vs the interpreter");
+        assert!(!ctx.unwinding, "{name}: unwinding");
+        assert_eq!(runtime::ircount::guards() - before, n, "{name}: guards");
+    }
 }
 
 /// What the tests' divide-error handler does on this thread (`with_div_mode`).

@@ -70,6 +70,8 @@ mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_simd;
 #[cfg(test)]
+mod tests_tcexec_site;
+#[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
 mod tests_x87;

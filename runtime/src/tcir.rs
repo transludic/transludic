@@ -17,6 +17,7 @@ const EXIT_ENTRY: u32 = 7;
 /// (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and the Context unwinding.
 const EXIT_UNWIND: u32 = 8;
 const EXIT_GAP: u32 = 9;
+const EXIT_GUARD: u32 = 11;
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
 const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
@@ -136,7 +137,17 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
         // A trap (or a divide error) at the start of one of the function's blocks: the
         // interpreter runs it (the exception's delivery) and on, as Rust mode's translation gap
         // there would, until the function returns: where to go on, as for EXIT_RET.
-        EXIT_GAP => gap(ctx, pc),
+        EXIT_GAP => gap(ctx, pc, "tc IR: a trap or divide error at a block's start"),
+        // Code the program rewrote: the bytes there aren't the compiled ones (jit
+        // ir::EXIT_GUARD), as at Rust mode's smc sites.
+        EXIT_GUARD => {
+            crate::ircount::guard();
+            gap(
+                ctx,
+                pc,
+                "smc: instruction bytes rewritten to ones tc didn't translate",
+            )
+        }
         _ => panic!("tcir: function {func:#x}: exit kind {kind} at {pc:#x}"),
     }
 }
@@ -147,10 +158,10 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 /// would see a return elsewhere.)
 #[cold]
 #[inline(never)]
-fn gap(ctx: &mut Context, pc: u32) -> u32 {
+fn gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     let depth = ctx.depth;
     ctx.depth = depth.min(crate::interrupt::max_depth().saturating_sub(1));
-    let ret = crate::translation_gap(ctx, pc, "tc IR: a trap or divide error at a block's start");
+    let ret = crate::translation_gap(ctx, pc, what);
     ctx.depth = depth;
     ret
 }
