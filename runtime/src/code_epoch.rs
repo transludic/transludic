@@ -15,13 +15,17 @@
 //!   a return address pushed onto a code page.
 //!
 //! Another guest thread's writes move it on that thread's sites, and in turn mode it runs only
-//! at the hand-overs above. Host threads that write guest memory by themselves (I/O
-//! completion, audio) write data the guest learns of through a builtin, which moves it once it
-//! returns. With threads in parallel (THESEUS_THREADS=parallel, `interrupt::atomic_locked`), or
+//! at the hand-overs above. A host thread's write the guest learns of through a builtin (a
+//! wait) is covered by that builtin's return. A host thread that wrote code the guest then ran
+//! with no builtin between would be missed; none does (winapi, December 2026): file I/O, with
+//! an OVERLAPPED too, completes inside the call (kernel32 apc.rs); the dsound mixer only reads
+//! the buffers; d3d9's command-stream thread writes guest memory only for read-backs the calling
+//! builtin waits for (d3d9 cs.rs `call`); a child process's xproc reader only maps and unmaps
+//! memory (VM_ALLOC, VM_FREE) for its parent's VirtualAllocEx/VirtualFreeEx. With threads in parallel (THESEUS_THREADS=parallel, `interrupt::atomic_locked`), or
 //! with translated code (whose stores move nothing), the JIT doesn't use it.
 
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -54,14 +58,16 @@ static BY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// The current epoch.
 #[inline(always)]
 pub fn get() -> u64 {
-    EPOCH.load(Relaxed)
+    EPOCH.load(Acquire)
 }
 
-/// Guest memory may have changed (`site`). Not an atomic add: in turn mode one guest thread
-/// runs at a time, and the hand-over orders the threads' accesses.
+/// Guest memory may have changed (`site`). An atomic add (Release, `get` Acquire): bumps on
+/// two threads at once (a host thread's builtin beside a guest thread, test threads) neither
+/// lose one nor move the epoch back to a value a region recorded, and a check that reads the
+/// bumped epoch sees the writes made before the bump.
 #[inline(always)]
 pub fn bump(site: Site) {
-    EPOCH.store(EPOCH.load(Relaxed).wrapping_add(1), Relaxed);
+    EPOCH.fetch_add(1, Release);
     if COUNT.load(Relaxed) {
         BY[site as usize].fetch_add(1, Relaxed);
     }
