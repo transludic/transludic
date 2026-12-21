@@ -210,6 +210,8 @@ mod tests_handle_info;
 #[cfg(test)]
 mod tests_hardlink;
 #[cfg(test)]
+mod tests_hardlink2;
+#[cfg(test)]
 mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
@@ -239,6 +241,8 @@ mod tests_k32e_r1;
 mod tests_k32e_refused;
 #[cfg(test)]
 mod tests_k32ntquery;
+#[cfg(test)]
+mod tests_k32ntquery2;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]

@@ -16,6 +16,7 @@ use super::set_last_error;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_NOT_SAME_DEVICE: u32 = 17;
 
 /// CreateHardLinkW(new name, existing file, security attributes): see the module comment. The
 /// security attributes are unused (Wine ignores them too: only traced).
@@ -74,7 +75,9 @@ fn finish(ctx: &mut Context, what: &str, new: &str, existing: &str) -> bool {
 }
 
 /// Give guest file `existing` the second name `new`, or the Win32 error, checked in the order
-/// Wine's path takes (each step's NTSTATUS as RtlNtStatusToDosError maps it).
+/// Wine's path takes: kernelbase's names, NtOpenFile(existing), NtSetInformationFile's
+/// get_nt_and_unix_names of the new name, then the server's set_fd_name (each step's NTSTATUS
+/// as RtlNtStatusToDosError maps it).
 fn link(new: &str, existing: &str) -> Result<(), u32> {
     // RtlDosPathNameToNtPathName_U refuses an empty name (a NULL one is empty after
     // file_name_AtoW): kernelbase's ERROR_PATH_NOT_FOUND.
@@ -86,6 +89,17 @@ fn link(new: &str, existing: &str) -> Result<(), u32> {
     let src_is_dir = super::file::overlay_only_dir(existing) || super::file::is_merged_dir(&src);
     if !src_is_dir && !host::fs::exists(&src) {
         return Err(super::wide::not_found_code(&src));
+    }
+    // NtSetInformationFile(FileLinkInformation) resolves the new name (get_nt_and_unix_names,
+    // FILE_OPEN_IF) before the server's set_fd_name looks at the file: a directory for it that
+    // neither layer has (or a file there) is STATUS_OBJECT_PATH_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    // for a directory being linked too. Checked without making anything (resolve_for_create
+    // below makes the overlay's directories real).
+    if super::file::resolve_real(new)
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty() && !super::file::is_merged_dir(p))
+    {
+        return Err(ERROR_PATH_NOT_FOUND);
     }
     // set_fd_name: a directory gets no second name, STATUS_FILE_IS_A_DIRECTORY
     // (ERROR_ACCESS_DENIED), before the new name is looked at (kernel32 tests file.c 6473-6481;
@@ -126,7 +140,7 @@ fn link(new: &str, existing: &str) -> Result<(), u32> {
             );
             return Err(ERROR_ACCESS_DENIED);
         }
-        return Err(super::io_error_code(&e));
+        return Err(link_error(&e));
     }
     // One file, two names: on NTFS its attributes and times are the file's. winapi keeps the
     // read-only mark and the times per path, so the new name starts with the file's and they
@@ -140,4 +154,16 @@ fn link(new: &str, existing: &str) -> Result<(), u32> {
     super::ftime::set(&dst, super::ftime::get(&src).map(Some));
     super::change::notify(&dst, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
     Ok(())
+}
+
+/// The Win32 error of a failed host link: EXDEV (the two names on different file systems) is
+/// Wine's STATUS_NOT_SAME_DEVICE, ERROR_NOT_SAME_DEVICE (server/file.c file_set_error,
+/// dlls/ntdll/error.h); the others as any host error maps (io_error_code).
+// Wine: server/file.c file_set_error
+pub(super) fn link_error(e: &std::io::Error) -> u32 {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        ERROR_NOT_SAME_DEVICE
+    } else {
+        super::io_error_code(e)
+    }
 }
