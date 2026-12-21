@@ -108,22 +108,26 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
         // made by the compiled code itself: never EXIT_CALL.)
         EXIT_JUMP | EXIT_NEXT => ctx.dispatch(pc),
         EXIT_ENTRY => ctx.dispatch_cold(pc),
-        // A trap at the start of one of the function's blocks: the interpreter runs it (the
-        // exception's delivery) and on, as Rust mode's translation gap there would.
+        // A trap (or a divide error) at the start of one of the function's blocks: the
+        // interpreter runs it (the exception's delivery) and on, as Rust mode's translation gap
+        // there would, until the function returns: where to go on, as for EXIT_RET.
         EXIT_GAP => gap(ctx, pc),
         _ => panic!("tcir: function {func:#x}: exit kind {kind} at {pc:#x}"),
     }
 }
 
-/// `Context::translation_gap_cont`'s interpreter run, then on to where it ended.
+/// `Context::translation_gap_cont`'s interpreter run: it goes on from `pc` as `jmp` would and
+/// returns where the function returned to (Rust mode's gap_exit returns the same), which is
+/// `enter`'s result. (Dispatching there would run the caller's code nested, and its caller
+/// would see a return elsewhere.)
 #[cold]
 #[inline(never)]
 fn gap(ctx: &mut Context, pc: u32) -> u32 {
     let depth = ctx.depth;
     ctx.depth = depth.min(crate::interrupt::max_depth().saturating_sub(1));
-    let ret = crate::translation_gap(ctx, pc, "tc IR: a trap at a block's start");
+    let ret = crate::translation_gap(ctx, pc, "tc IR: a trap or divide error at a block's start");
     ctx.depth = depth;
-    ctx.dispatch(ret)
+    ret
 }
 
 /// A C entry for a translated function (`tcc_X` calls it with its f_X): what a call from

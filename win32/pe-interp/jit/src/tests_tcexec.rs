@@ -1,2025 +1,526 @@
-//! tc IR mode's compiled functions, run (deusex-web issue 2444; 2424: the t_X boundary had no
-//! executed test). Each case is a whole function: `tcfn::form` and `lower`, `llvm::module_tc`,
-//! rustup's opt and llc (-relocation-model=pic) and the host's cc into a shared object, loaded
-//! with dlopen; its `t_<entry>` runs on a test Context as `runtime::tcir::enter` runs it. The
-//! interpreter (`step_instr`) runs the same code from the same state: the oracle. Compared: the
-//! GPRs, the flags, the x87 stack (top, st[0..8] bits, control word, condition codes), xmm0-7
-//! and the bytes of the data and stack windows.
-//!
-//! Calls go to C entries (`tcc_<target>`, `tcir_dispatch`) that a second object defines: they run
-//! the callee in the interpreter on the same Context, so the x87/xmm copies around a call
-//! (llvm.rs `vec_copy`: out before it, in after it) are executed too.
-//!
-//! Skipped with a note when the toolchain has no llvm-tools or the host no cc.
+//! tc IR mode executed (issue 2424): tc functions (front::tcfn) through `llvm::module_tc`,
+//! compiled by rustup's opt and llc into a shared object, run through `runtime::tcir::enter` on
+//! a real Context, and compared with the interpreter stepping the same code: registers, the x87
+//! stack, top and control word, xmm0-7, the data and the stack, and the address returned. The
+//! callees run in the interpreter (Context::dispatch) behind the C entries, so a call's return
+//! address push, its unwind-or-continue compare, enter's exit kinds and vec_copy's copies at
+//! entry, before and after calls and at exits all show in the state. Unlike tests_ir's `llc`,
+//! a missing opt, llc or cc fails the test.
 
-use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::rc::Rc;
 
-use iced_x86::IcedError;
 use iced_x86::code_asm::*;
-use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use iced_x86::{Decoder, DecoderOptions, Instruction};
+use runtime::Context;
 use runtime::interp_api::{Flow, step_instr};
-use runtime::{CPU, Context, Flags, Memory};
+use runtime::tcir::{self, TFn};
 
-use crate::tests_exec::{Asm, case};
-use crate::tests_ir::tool;
+use crate::tests_exec::{DATA, STACK, serial, test_ctx};
 use crate::{front, ir, llvm};
 
-const CODE: u32 = 0x1000;
-const SPAN: u32 = 0x200;
-const DATA: u32 = 0xC_0000;
-const STACK: u32 = 0xF_0000;
+/// The return address the runs start with (no code: the interpreter stops there).
 const DONE: u32 = 0xE_E000;
-/// The windows compared byte for byte: DATA.., and the stack below STACK (and its top word).
-const DATA_LEN: u32 = 0x200;
-const STACK_LO: u32 = STACK - 0x200;
+
+// The functions (lowered to IR) and their callees (interpreted).
+/// x87, SSE and the control word across a direct and an indirect call.
+const F_VEC: u32 = 0x1000;
+/// A direct call whose callee returns elsewhere (RESUME): the unwind.
+const F_UNWIND: u32 = 0x1100;
+/// A tail jump out of the function (EXIT_JUMP).
+const F_TAIL: u32 = 0x1200;
+/// A call whose return address is no block of the function (EXIT_NEXT).
+const F_NEXT: u32 = 0x1300;
+/// Reads the x87 state and xmm0 the caller left, changes them, sets a new control word.
+const C_DIRECT: u32 = 0x1400;
+/// Reached through `call ecx` (tcir_dispatch).
+const C_INDIRECT: u32 = 0x1480;
+/// Returns to RESUME instead of its caller.
+const C_UNWIND: u32 = 0x1500;
+/// F_TAIL's target.
+const C_TAIL: u32 = 0x1540;
+/// C_UNWIND's return address (never run).
+const RESUME: u32 = 0x1580;
+
+type Code = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
+
+fn code() -> Vec<(u32, Code)> {
+    let d = |o: i32| dword_ptr(esi + o);
+    let w = |o: i32| word_ptr(esi + o);
+    vec![
+        (
+            F_VEC,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(0))?;
+                a.fld(d(4))?;
+                a.fxch(st0, st1)?;
+                a.fldcw(w(8))?;
+                a.addss(xmm0, d(12))?;
+                a.mov(eax, 7)?;
+                a.call(C_DIRECT as u64)?;
+                a.fstp(d(0x20))?;
+                a.fnstcw(w(0x24))?;
+                a.movss(d(0x28), xmm0)?;
+                a.mov(ecx, C_INDIRECT)?;
+                a.call(ecx)?;
+                a.fld(d(0x30))?;
+                a.addss(xmm1, d(0))?;
+                a.add(eax, ebx)?;
+                a.ret()
+            }) as Code,
+        ),
+        (
+            F_UNWIND,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(0))?;
+                a.fild(d(0x10))?;
+                a.addss(xmm2, d(12))?;
+                a.mov(eax, 1)?;
+                a.call(C_UNWIND as u64)?;
+                a.fstp(d(0x60))?;
+                a.ret()
+            }),
+        ),
+        (
+            F_TAIL,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(4))?;
+                a.addss(xmm3, d(0))?;
+                a.add(eax, 9)?;
+                a.jmp(C_TAIL as u64)
+            }),
+        ),
+        (
+            F_NEXT,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(0))?;
+                a.mov(eax, 4)?;
+                a.call(C_INDIRECT as u64)?;
+                // Not given to tcfn: what EXIT_NEXT resumes at.
+                a.fstp(d(0x78))?;
+                a.add(eax, ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_DIRECT,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fst(d(0x40))?;
+                a.fnstcw(w(0x44))?;
+                a.movss(d(0x48), xmm0)?;
+                a.fxch(st0, st1)?;
+                a.fld(d(12))?;
+                a.fldcw(w(0x4c))?;
+                a.mulss(xmm0, d(4))?;
+                a.add(eax, 3)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_INDIRECT,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fst(d(0x50))?;
+                a.movss(d(0x54), xmm1)?;
+                a.add(eax, 100)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_UNWIND,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fstp(d(0x64))?;
+                a.movss(d(0x68), xmm2)?;
+                a.addss(xmm2, d(4))?;
+                a.add(eax, 2)?;
+                a.mov(dword_ptr(esp), RESUME)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_TAIL,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fstp(d(0x70))?;
+                a.movss(d(0x74), xmm3)?;
+                a.add(eax, 5)?;
+                a.ret()
+            }),
+        ),
+    ]
+}
+
+fn assemble(at: u32, f: &Code) -> Vec<u8> {
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap();
+    a.assemble(at as u64).unwrap()
+}
+
+fn decode(at: u32, bytes: &[u8]) -> Vec<Instruction> {
+    let mut d = Decoder::with_ip(32, bytes, at as u64, DecoderOptions::NONE);
+    let mut v = Vec::new();
+    while d.can_decode() {
+        v.push(d.decode());
+    }
+    v
+}
+
+fn tool(name: &str) -> std::path::PathBuf {
+    let out = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("rustc");
+    let root = String::from_utf8(out.stdout).unwrap();
+    let p = std::path::Path::new(root.trim())
+        .join("lib/rustlib/x86_64-unknown-linux-gnu/bin")
+        .join(name);
+    assert!(
+        p.exists(),
+        "{}: rustup's llvm-tools are needed (rustup component add llvm-tools)",
+        p.display()
+    );
+    p
+}
+
+fn run(cmd: &mut std::process::Command, what: &str) {
+    let o = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{what}: {e} (opt, llc and cc are needed)"));
+    assert!(
+        o.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
 
 unsafe extern "C" {
-    fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
-    fn dlsym(h: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
 }
-const RTLD_NOW: c_int = 2;
 
-type TFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> u64;
-
-/// Run the interpreter from `pc` until a `ret` at depth 0 (returns its target) or `limit` steps.
-fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
-    interp_until(ctx, pc, limit, None)
+/// What compiled code's direct calls (`tcc_X`) run: the callee in the interpreter, as tc's
+/// generated `tcc_X` runs its f_X.
+extern "C-unwind" fn tcc(st: *mut u8, entry: u32) -> u32 {
+    unsafe { tcir::shim(st, entry, |ctx, e| ctx.dispatch(e)) }
 }
 
-/// `interp`, stopping before `stop` (returns it) if it gets there first.
-fn interp_until(
-    ctx: &mut Context,
-    mut pc: u32,
-    limit: usize,
-    stop: Option<u32>,
-) -> Result<u32, String> {
-    let mut depth = 0u32;
-    for _ in 0..limit {
-        if Some(pc) == stop {
-            return Ok(pc);
-        }
-        let bytes = ctx.memory.read::<[u8; 15]>(pc);
-        let ins = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
-        if ins.is_invalid() {
-            return Err(format!("interpreter: invalid code at {pc:#x}"));
-        }
-        let next = ins.next_ip32();
-        match step_instr(ctx, &ins) {
-            Flow::Next => pc = next,
-            Flow::Jump(t) => pc = t,
-            Flow::Call(t) => {
-                ctx.push32(next);
-                depth += 1;
-                pc = t;
-            }
-            Flow::Ret(t) => {
-                if depth == 0 {
-                    return Ok(t);
-                }
-                depth -= 1;
-                pc = t;
-            }
-        }
-    }
-    Err(format!("interpreter: no return in {limit} steps"))
+/// A direct callee that panics (issue 2429).
+extern "C-unwind" fn tcc_panic(st: *mut u8, entry: u32) -> u32 {
+    unsafe { tcir::shim(st, entry, |_, e| panic!("tcexec: callee {e:#x} panicked")) }
 }
 
-/// The C entry every `tcc_X` and `tcir_dispatch` forwards to: the callee in the interpreter.
-unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
-    let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
-    interp(ctx, target, 100_000).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
-}
-
-/// The function's blocks as tc's partition gives them: starts at the entry, each branch target
-/// inside it and after each jcc/jmp/ret; a block runs on past calls.
-/// `extra`: more leaders (a jump table's targets).
-fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)> {
-    let mut all = Vec::new();
-    let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
-    while d.can_decode() {
-        let i = d.decode();
-        // int3 pads the end (an int3 with code after it is the code's).
-        let rest = &code[(i.ip32() - at) as usize..];
-        if i.mnemonic() == iced_x86::Mnemonic::Int3 && rest.iter().all(|&x| x == 0xcc) {
-            break;
-        }
-        all.push(i);
-    }
-    let mut leaders = BTreeSet::from([at]);
-    for i in &all {
-        match i.flow_control() {
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
-                if i.op0_kind() == OpKind::NearBranch32 {
-                    leaders.insert(i.near_branch32());
-                }
-                leaders.insert(i.next_ip32());
-            }
-            FlowControl::Return | FlowControl::IndirectBranch => {
-                leaders.insert(i.next_ip32());
-            }
-            _ => {}
-        }
-    }
-    leaders.extend(extra.iter().copied());
-    let mut out: Vec<(u32, Vec<Instruction>)> = Vec::new();
-    for i in all {
-        if leaders.contains(&i.ip32()) || out.is_empty() {
-            out.push((i.ip32(), Vec::new()));
-        }
-        out.last_mut().unwrap().1.push(i);
-    }
-    out
-}
-
-/// A case: the function (at its slot) and the callees it calls (each at a slot of its own,
-/// run only by the interpreter).
-pub(crate) struct Fun {
-    pub name: String,
-    pub body: Asm,
-    pub callees: Vec<Asm>,
-    /// A jump table at this address (outside the compared windows): the body pushes its
-    /// targets' labels here, in table order, after placing them; the harness writes their addresses there and
-    /// hands them to `Formed::with_jumps` for the `jmp [..+addr]` that reads it.
-    pub table: Option<(u32, Labels)>,
-    /// Some runs leave mid-way (EXIT_NEXT, EXIT_JUMP: a divide error, a jump the function
-    /// doesn't know) and the interpreter carries on there, as `runtime::tcir::enter`'s dispatch
-    /// does; at least one run must. Otherwise every run returns (EXIT_RET).
-    pub leaves: bool,
-    /// Spin checks (front::Formed::with_spins) at the loop heads (blocks a branch jumps back
-    /// to), every time round or not; every run must call `tcir_spin` this many times.
-    pub spin: Option<(bool, u32)>,
-}
-
-pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
-
-/// Where jump tables go: past the data window, never reset by `init` nor compared.
-const TABLE: u32 = DATA + 0x400;
-
-pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
-    Fun {
-        name: name.into(),
-        body,
-        callees,
-        table: None,
-        leaves: false,
-        spin: None,
-    }
-}
-
-fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
-    assemble_labels(f, at, what, None).0
-}
-
-/// The code, and the addresses of the labels `f` pushed onto `labels`.
-fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Vec<u8>, Vec<u32>) {
-    if let Some(l) = labels {
-        l.borrow_mut().clear();
-    }
-    let mut a = CodeAssembler::new(32).unwrap();
-    f(&mut a).unwrap_or_else(|e| panic!("{what}: {e}"));
-    let r = a
-        .assemble_options(
-            at as u64,
-            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+/// The C entries and offsets the module needs, which the test binary doesn't export: defined
+/// here, forwarding to the runtime's (and `tcc`).
+fn stubs(decls: &[String], tcc: usize) -> String {
+    let fwd = |name: &str, to: usize| {
+        format!(
+            "define i32 @{name}(ptr %st, i32 %t) {{\n  %f = inttoptr i64 {to} to ptr\n  %r = call i32 %f(ptr %st, i32 %t)\n  ret i32 %r\n}}\n"
         )
-        .unwrap_or_else(|e| panic!("{what}: {e}"));
-    let ips = labels.map_or(Vec::new(), |l| {
-        l.borrow()
-            .iter()
-            .map(|x| r.label_ip(x).unwrap_or_else(|e| panic!("{what}: {e}")) as u32)
-            .collect()
-    });
-    let mut b = r.inner.code_buffer;
-    assert!(b.len() < SPAN as usize, "{what}: {} bytes", b.len());
-    b.resize(SPAN as usize, 0xcc);
-    (b, ips)
-}
-
-/// The compiled module, loaded: each function's t_X.
-struct Loaded {
-    fns: Vec<TFn>,
-    /// The stubs' count of `tcir_spin` calls.
-    spins: *mut u32,
-}
-
-fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
-    let o = c.output().map_err(|e| format!("{what}: {e}"))?;
-    if o.status.success() {
-        Ok(())
-    } else {
-        Err(format!("{what}: {}", String::from_utf8_lossy(&o.stderr)))
-    }
-}
-
-/// opt + llc each module, cc -shared, dlopen; None when the tools are missing.
-fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
-    let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
-        eprintln!("{name}: no llvm-tools in the toolchain; skipped");
-        return None;
     };
-    if std::process::Command::new("cc")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("{name}: no cc; skipped");
-        return None;
-    }
-    let dir = std::env::temp_dir().join(format!("theseus-tcexec-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut objs = Vec::new();
-    for (k, text) in [ll, stubs].iter().enumerate() {
-        let src = dir.join(format!("m{k}.ll"));
-        std::fs::write(&src, text).unwrap();
-        let bc = dir.join(format!("m{k}.bc"));
-        let obj = dir.join(format!("m{k}.o"));
-        let r = run_cmd(
-            std::process::Command::new(&opt)
-                .args(["-O2", "-o"])
-                .arg(&bc)
-                .arg(&src),
-            "opt",
-        )
-        .and_then(|_| {
-            run_cmd(
-                std::process::Command::new(&llc)
-                    .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
-                    .arg(&obj)
-                    .arg(&bc),
-                "llc",
-            )
-        });
-        if let Err(e) = r {
-            panic!("{name}: {e}\n{text}");
-        }
-        objs.push(obj);
-    }
-    let so = dir.join("t.so");
-    run_cmd(
-        std::process::Command::new("cc")
-            .args(["-shared", "-o"])
-            .arg(&so)
-            .args(&objs)
-            .arg("-lm"),
-        "cc",
-    )
-    .unwrap_or_else(|e| panic!("{name}: {e}"));
-    let path = CString::new(so.to_str().unwrap()).unwrap();
-    let h = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
-    if h.is_null() {
-        let e = unsafe { std::ffi::CStr::from_ptr(dlerror()) };
-        panic!("{name}: dlopen: {e:?}");
-    }
-    let cb = CString::new("tcx_cb").unwrap();
-    let slot = unsafe { dlsym(h, cb.as_ptr()) } as *mut usize;
-    assert!(!slot.is_null(), "{name}: no tcx_cb");
-    unsafe { *slot = callee as *const () as usize };
-    let fns = entries
-        .iter()
-        .map(|e| {
-            let s = CString::new(format!("t_{e:x}")).unwrap();
-            let p = unsafe { dlsym(h, s.as_ptr()) };
-            assert!(!p.is_null(), "{name}: no t_{e:x}");
-            unsafe { std::mem::transmute::<*mut c_void, TFn>(p) }
-        })
-        .collect();
-    // The object stays loaded (the test process ends soon); the files go.
-    let _ = std::fs::remove_dir_all(&dir);
-    let sname = CString::new("tcx_spins").unwrap();
-    let spins = unsafe { dlsym(h, sname.as_ptr()) } as *mut u32;
-    assert!(!spins.is_null(), "{name}: no tcx_spins");
-    Some(Loaded { fns, spins })
-}
-
-/// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
-/// test points at `callee`), and the runtime's tcir_xmm_off and tcir_fpu_cw_off.
-fn stubs(callees: &BTreeSet<u32>) -> String {
-    let mut s = String::from("@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n");
-    s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
-    s += &format!(
+    let mut s = format!(
         "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n",
-        runtime::tcir::tcir_xmm_off,
-        runtime::tcir::tcir_fpu_cw_off
+        tcir::tcir_xmm_off,
+        tcir::tcir_fpu_cw_off
     );
-    let names = callees
-        .iter()
-        .map(|t| format!("tcc_{t:x}"))
-        .chain(["tcir_dispatch".to_string()]);
-    for n in names {
-        s += &format!(
-            "define i32 @{n}(ptr %st, i32 %e) {{\n  %p = load ptr, ptr @tcx_cb\n  %r = call i32 %p(ptr %st, i32 %e)\n  ret i32 %r\n}}\n"
-        );
+    s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
+    for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
+        s += &fwd(d, tcc);
     }
     s
 }
 
-/// Doubles of interest for the x87 stack: signs, zeros, infinities, quiet NaNs, denormals,
-/// values that round (as integers and to singles), the int16/int32 edges.
-const DVALS: [f64; 16] = [
-    1.0,
-    -1.5,
-    0.0,
-    -0.0,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    2.5,
-    -3.5,
-    1e-310,
-    123456.789,
-    -2147483648.5,
-    32767.5,
-    0.1,
-    1e300,
-    -7.0,
-    3.0,
-];
-
-/// Words of interest for the data window: singles, the halves of doubles, integers.
-const WVALS: [u32; 16] = [
-    0x3f80_0000,
-    0xbfc0_0000,
-    0x0000_0000,
-    0x8000_0000,
-    0x7f80_0000,
-    0x4049_0fdb,
-    0x7fc0_0000,
-    0x0000_0001,
-    0x4000_0000,
-    0x3ff8_0000,
-    0xffff_ffff,
-    0x0000_7fff,
-    0x1234_5678,
-    0x4120_0000,
-    0xc2c8_0000,
-    0x3eaa_aaab,
-];
-
-/// The state a run starts from (`k`: the variant): GPRs (esi, edi at DATA), the x87 stack at
-/// depth k % 4 (top 8 - depth) with DVALS, the control word's rounding mode by k / 4 % 4, the
-/// condition codes, xmm0-7, and the data window.
-fn init(ctx: &mut Context, k: usize) {
-    let r = &mut ctx.cpu.regs;
-    (r.eax, r.ecx, r.edx, r.ebx) = (
-        WVALS[k % 16],
-        (k as u32 % 5) + 1,
-        WVALS[(k + 3) % 16],
-        k as u32,
+/// The module's .ll compiled with the stubs into a shared object, loaded.
+fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
+    let dir =
+        std::env::temp_dir().join(format!("theseus-jit-tcexec-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let decls: Vec<String> = ll
+        .lines()
+        .filter_map(|l| l.strip_prefix("declare i32 @"))
+        .filter_map(|l| l.split('(').next())
+        .map(str::to_string)
+        .collect();
+    let mut objs = Vec::new();
+    for (stem, text) in [("r", ll.to_string()), ("stubs", stubs(&decls, tcc))] {
+        let src = dir.join(format!("{stem}.ll"));
+        std::fs::write(&src, &text).unwrap();
+        let bc = dir.join(format!("{stem}.bc"));
+        let o = dir.join(format!("{stem}.o"));
+        run(
+            std::process::Command::new(tool("opt"))
+                .args(["-O2", "-o"])
+                .arg(&bc)
+                .arg(&src),
+            &format!("opt {stem}.ll"),
+        );
+        run(
+            std::process::Command::new(tool("llc"))
+                .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                .arg(&o)
+                .arg(&bc),
+            &format!("llc {stem}.ll"),
+        );
+        objs.push(o);
+    }
+    let so = dir.join("tc.so");
+    run(
+        std::process::Command::new("cc")
+            .arg("-shared")
+            .arg("-o")
+            .arg(&so)
+            .args(&objs),
+        "cc -shared",
     );
-    (r.esi, r.edi, r.ebp) = (DATA, DATA + 0x100, 0x0bad_f00d);
+    let path = CString::new(so.to_str().unwrap()).unwrap();
+    // RTLD_NOW | RTLD_LOCAL.
+    let h = unsafe { dlopen(path.as_ptr(), 2) };
+    assert!(!h.is_null(), "dlopen: {:?}", unsafe {
+        std::ffi::CStr::from_ptr(dlerror())
+    });
+    h
+}
+
+fn sym(h: *mut c_void, pc: u32) -> TFn {
+    let name = CString::new(format!("t_{pc:x}")).unwrap();
+    let p = unsafe { dlsym(h, name.as_ptr()) };
+    assert!(!p.is_null(), "no t_{pc:x}");
+    unsafe { std::mem::transmute::<*mut c_void, TFn>(p) }
+}
+
+/// The state compared after a run.
+#[derive(PartialEq, Debug)]
+struct Snap {
+    pc: u32,
+    regs: [u32; 8],
+    top: usize,
+    st: [u64; 8],
+    cw: u16,
+    xmm: [u128; 8],
+    data: Vec<u32>,
+    stack: Vec<u32>,
+}
+
+fn snap(ctx: &Context, pc: u32) -> Snap {
+    let r = &ctx.cpu.regs;
+    let f = &ctx.cpu.fpu;
+    Snap {
+        pc,
+        regs: [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi],
+        top: f.st_top,
+        st: f.st.map(f64::to_bits),
+        cw: f.control,
+        xmm: std::array::from_fn(|k| ctx.cpu64.xmm[k]),
+        data: (0..0x20)
+            .map(|k| ctx.memory.read::<u32>(DATA + 4 * k))
+            .collect(),
+        stack: (0..0x10)
+            .map(|k| ctx.memory.read::<u32>(STACK - 0x3c + 4 * k))
+            .collect(),
+    }
+}
+
+/// The starting state: non-default x87 (two values on the stack, a control word of its own),
+/// xmm0-7 and the data.
+fn reset(ctx: &mut Context) {
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi) =
+        (0x10, 0x20, 0x30, 0x4000, 0x5000, DATA, DATA + 0x100);
     r.esp = STACK;
-    // The flags at a tc function's own entry (runtime tcir::enter).
-    ctx.cpu.flags = Flags::empty();
+    ctx.cpu.flags = runtime::Flags::empty();
     let f = &mut ctx.cpu.fpu;
-    *f = runtime::FPU::default();
-    let depth = k % 4;
-    for d in 0..depth {
-        f.push(DVALS[(k + 5 * d) % 16]);
+    f.st = [0.0; 8];
+    f.st_top = 6;
+    f.st[6] = 10.0;
+    f.st[7] = -20.5;
+    f.control = 0x037f;
+    for (k, x) in ctx.cpu64.xmm.iter_mut().take(8).enumerate() {
+        let l = |i: u32| (1.0f32 + k as f32 + i as f32 / 4.0).to_bits() as u128;
+        *x = l(0) | l(1) << 32 | l(2) << 64 | l(3) << 96;
     }
-    f.control = 0x037f | (((k / 4 % 4) as u16) << 10);
-    f.cc = [0x0000, 0x4100, 0x0100, 0x4500][k % 4];
-    for (n, x) in ctx.cpu64.xmm.iter_mut().take(8).enumerate() {
-        let lane = |l: usize| WVALS[(k + 3 * n + l) % 16] as u128;
-        *x = lane(0) | lane(1) << 32 | lane(2) << 64 | lane(3) << 96;
+    for k in 0..0x40 {
+        ctx.memory.write::<u32>(DATA + 4 * k, 0);
     }
-    for w in 0..DATA_LEN / 4 {
-        let v = WVALS[(k + w as usize * 7) % 16];
-        ctx.memory.write::<u32>(DATA + w * 4, v);
-    }
-    // Doubles at DATA+0x80.. (8 of them).
-    for d in 0..8u32 {
-        let v = DVALS[(k + 3 * d as usize) % 16].to_bits();
-        ctx.memory.write::<u64>(DATA + 0x80 + 8 * d, v);
-    }
-    for a in (STACK_LO..STACK).step_by(4) {
-        ctx.memory.write::<u32>(a, 0x5a5a_5a5a);
+    for k in 0..0x10 {
+        ctx.memory.write::<u32>(STACK - 0x3c + 4 * k, 0);
     }
     ctx.memory.write::<u32>(STACK, DONE);
+    let mut fl = |a: u32, v: f32| ctx.memory.write::<u32>(a, v.to_bits());
+    fl(DATA, 1.5);
+    fl(DATA + 4, 2.25);
+    fl(DATA + 12, 0.5);
+    fl(DATA + 0x30, 3.0);
+    ctx.memory.write::<u32>(DATA + 0x10, 7);
+    ctx.memory.write::<u16>(DATA + 8, 0x027f);
+    ctx.memory.write::<u16>(DATA + 0x4c, 0x0e7f);
+    ctx.depth = 0;
+    ctx.unwinding = false;
 }
 
-#[derive(PartialEq, Debug)]
-struct Out {
-    ret: u32,
-    regs: [u32; 8],
-    flags: u32,
-    fpu: (usize, [u64; 8], u16, u16),
-    xmm: [u128; 8],
-    mem: Vec<u8>,
+/// The interpreter from `pc` until it reaches DONE or RESUME.
+fn interp(ctx: &mut Context, mut pc: u32) -> u32 {
+    for _ in 0..1000 {
+        if pc == DONE || pc == RESUME {
+            return pc;
+        }
+        let bytes = ctx.memory.read::<[u8; 15]>(pc);
+        let ins = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
+        let next = ins.next_ip32();
+        match step_instr(ctx, &ins) {
+            Flow::Next => pc = next,
+            Flow::Jump(t) | Flow::Ret(t) => pc = t,
+            Flow::Call(t) => {
+                ctx.push32(next);
+                pc = t;
+            }
+        }
+    }
+    panic!("interpreter: no end at {pc:#x}");
 }
 
-fn out(ctx: &Context, ret: u32) -> Out {
-    let g = &ctx.cpu.regs;
-    let f = &ctx.cpu.fpu;
-    let mut mem = Vec::new();
-    for a in (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4) {
-        mem.push(ctx.memory.read::<u8>(a));
-    }
-    let mut xmm = [0u128; 8];
-    xmm.copy_from_slice(&ctx.cpu64.xmm[..8]);
-    Out {
-        ret,
-        regs: [g.eax, g.ecx, g.edx, g.ebx, g.esi, g.edi, g.esp, g.ebp],
-        flags: ctx.cpu.flags.bits(),
-        fpu: (f.st_top, f.st.map(f64::to_bits), f.control, f.cc),
-        xmm,
-        mem,
+/// An --abi-trust Rust caller's frame after its call returned `to` instead of `next`
+/// (tc func.rs: `if !ctx.unwinding { regs.spill(..); ctx.unwinding = true; }`): its locals
+/// (`stale`) go back only if nobody below wrote theirs.
+fn abi_trust_caller(ctx: &mut Context, to: u32, next: u32, stale: runtime::Regs) {
+    if to != next && !ctx.unwinding {
+        ctx.cpu.regs = stale;
+        ctx.unwinding = true;
     }
 }
 
-/// What differs between the compiled run (`c`) and the interpreter's (`i`).
-fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
-    let mut bad = Vec::new();
-    if c.ret != i.ret {
-        bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
-    }
-    if c.regs != i.regs {
-        bad.push(format!("regs {:x?} interp {:x?}", c.regs, i.regs));
-    }
-    if c.flags & flags_mask != i.flags & flags_mask {
-        bad.push(format!("flags {:#x} interp {:#x}", c.flags, i.flags));
-    }
-    if c.fpu != i.fpu {
-        bad.push(format!("x87 {:x?} interp {:x?}", c.fpu, i.fpu));
-    }
-    if c.xmm != i.xmm {
-        bad.push(format!("xmm {:x?} interp {:x?}", c.xmm, i.xmm));
-    }
-    if let Some(o) = (0..c.mem.len()).find(|&o| c.mem[o] != i.mem[o]) {
-        let a = if (o as u32) < DATA_LEN {
-            DATA + o as u32
-        } else {
-            STACK_LO + (o as u32 - DATA_LEN)
-        };
-        bad.push(format!(
-            "byte {a:#x}: {:#x} interp {:#x}",
-            c.mem[o], i.mem[o]
-        ));
-    }
-    bad
-}
-
-/// The flags the IR models (CF PF ZF SF OF; front.rs has no AF): what a function leaves for its
-/// caller is compared (fcomi, sahf).
-const ARITH: u32 = 0x8c5;
-
-/// Lower and compile every case into one module, then run each from `runs` starting states,
-/// compiled against the interpreter. Panics on a case that doesn't lower whole or differs.
-pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
-    let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    let mut slot = 0u32;
-    let mut entries = Vec::new();
+/// The functions lowered into one module (their code put in `ctx`).
+fn module(ctx: &mut Context) -> String {
     let mut regions = Vec::new();
-    let mut callees = BTreeSet::new();
-    // Each case's block starts: its dispatch entries in the runtime (tc's FUNCS), where an
-    // exit to the interpreter (EXIT_NEXT) would come straight back into the function.
-    let mut starts = Vec::new();
-    for f in &cases {
-        let at = CODE + slot * SPAN;
-        slot += 1;
-        let mut cal_at = Vec::new();
-        for c in &f.callees {
-            let a = CODE + slot * SPAN;
-            slot += 1;
-            let b = assemble(c, a, &f.name);
-            for (o, x) in b.iter().enumerate() {
-                ctx.memory.write::<u8>(a + o as u32, *x);
-            }
-            cal_at.push(a);
+    for (at, f) in code() {
+        let bytes = assemble(at, &f);
+        for (o, b) in bytes.iter().enumerate() {
+            ctx.memory.write::<u8>(at + o as u32, *b);
         }
-        assert!(CODE + slot * SPAN <= DATA, "too many cases");
-        let (b, targets) = assemble_labels(&f.body, at, &f.name, f.table.as_ref().map(|t| &t.1));
-        for (o, x) in b.iter().enumerate() {
-            ctx.memory.write::<u8>(at + o as u32, *x);
+        if at >= C_DIRECT {
+            continue;
         }
-        let blocks = blocks_of(&b, at, &targets);
-        starts.push(blocks.iter().map(|(p, _)| *p).collect::<BTreeSet<u32>>());
-        let mut jumps = std::collections::HashMap::new();
-        if let Some((t, _)) = &f.table {
-            for (o, x) in targets.iter().enumerate() {
-                ctx.memory.write::<u32>(t + 4 * o as u32, *x);
-            }
-            for i in blocks.iter().flat_map(|(_, v)| v) {
-                if i.mnemonic() == iced_x86::Mnemonic::Jmp
-                    && i.op0_kind() == OpKind::Memory
-                    && i.memory_displacement32() == *t
-                {
-                    jumps.insert(i.ip32(), targets.clone());
-                }
-            }
-            assert!(!jumps.is_empty(), "{}: no jmp reads the table", f.name);
+        let mut ins = decode(at, &bytes);
+        if at == F_NEXT {
+            // Up to its call: the call's return address is no block of the function.
+            let k = ins.iter().position(|i| i.is_call_near()).unwrap();
+            ins.truncate(k + 1);
         }
-        let mut spins = std::collections::HashMap::new();
-        if let Some((every, _)) = f.spin {
-            for i in blocks.iter().flat_map(|(_, v)| v) {
-                let fc = i.flow_control();
-                if matches!(
-                    fc,
-                    iced_x86::FlowControl::ConditionalBranch
-                        | iced_x86::FlowControl::UnconditionalBranch
-                ) && i.op0_kind() == OpKind::NearBranch32
-                    && i.near_branch32() <= i.ip32()
-                {
-                    spins.insert(i.near_branch32(), every);
-                }
-            }
-            assert!(!spins.is_empty(), "{}: no loop head", f.name);
-        }
-        let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
-        let formed = front::tcfn::form(at, &refs)
-            .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
-            .with_jumps(jumps)
-            .with_spins(spins)
-            // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
-            .with_cpuid(true);
-        let (r, st) = front::tcfn::lower(&formed);
-        assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
-        ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
-        llvm::tc_check(&r).unwrap_or_else(|e| panic!("{}: tc_check: {e}", f.name));
-        callees.extend(cal_at);
-        entries.push(at);
+        let blocks: Vec<(u32, &[Instruction])> = vec![(at, &ins[..])];
+        let tf = front::tcfn::form(at, &blocks).unwrap_or_else(|e| panic!("{at:#x}: {e:?}"));
+        let (r, st) = front::tcfn::lower(&tf);
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0, "{at:#x}");
         regions.push(r);
     }
-    let known = callees.clone();
-    let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
+    assert_eq!(llvm::vec_mask(&regions[0]), llvm::TC_X87 | 0b11);
+    let resolve = |t: u32| {
+        [C_DIRECT, C_UNWIND]
+            .contains(&t)
+            .then(|| format!("tcc_{t:x}"))
+    };
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let ll = llvm::module_tc(&refs, &resolve);
-    let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
-        return;
-    };
-    let mem = ctx.memory.base_ptr();
-    let stp =
-        unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for ((f, starts), (&e, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
-        let mut left = 0;
-        for k in 0..runs {
-            // EXIT_GAP: the interpreter's state at the trap is the one to match.
-            let mut gap = None;
-            init(&mut ctx, k);
-            unsafe { *m.spins = 0 };
-            let x = unsafe { t(stp, mem, e) };
-            if let Some((_, n)) = f.spin {
-                let got = unsafe { *m.spins };
-                assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
-            }
-            let (kind, pc) = ((x >> 32) as u32, x as u32);
-            let pc = match kind {
-                ir::EXIT_RET => pc,
-                ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
-                    assert!(
-                        kind != ir::EXIT_NEXT || !starts.contains(&pc),
-                        "{}, run {k}: leaves at {pc:#x}, a block start (dispatch would re-enter)",
-                        f.name
-                    );
-                    left += 1;
-                    interp(&mut ctx, pc, 100_000)
-                        .unwrap_or_else(|er| panic!("{}, run {k}: after the exit: {er}", f.name))
-                }
-                ir::EXIT_GAP if f.leaves => {
-                    let bytes = ctx.memory.read::<[u8; 15]>(pc);
-                    let i = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
-                    assert!(
-                        starts.contains(&pc)
-                            && (front::tcfn::is_trap(&i)
-                                || matches!(
-                                    i.mnemonic(),
-                                    iced_x86::Mnemonic::Div | iced_x86::Mnemonic::Idiv
-                                )),
-                        "{}, run {k}: EXIT_GAP at {pc:#x} ({:?}), not a trap or div starting a block",
-                        f.name,
-                        i.mnemonic()
-                    );
-                    left += 1;
-                    gap = Some(pc);
-                    pc
-                }
-                _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
-            };
-            let c = out(&ctx, pc);
-            init(&mut ctx, k);
-            let ret = interp_until(&mut ctx, e, 100_000, gap)
-                .unwrap_or_else(|er| panic!("{}: {er}", f.name));
-            let i = out(&ctx, ret);
-            let bad = diff(&c, &i, ARITH);
-            assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
-        }
-        assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
-    }
-}
-
-fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
-    case("", f).1
-}
-
-/// cpuid: Rust mode's table row for eax's leaf (runtime::cpuid_leaves), any other leaf's
-/// zeros; ecx in is ignored, the flags stay.
-#[test]
-fn tc_cpuid() {
-    let leaf = |name: &str, l: u32| {
-        fun(
-            name,
-            b(move |a| {
-                a.cmp(esi, edi)?;
-                a.mov(eax, l)?;
-                a.cpuid()?;
-                a.setb(byte_ptr(edi + 16))?;
-                a.ret()
-            }),
-            Vec::new(),
-        )
-    };
-    let v = vec![
-        leaf("leaf 0", 0),
-        leaf("leaf 1", 1),
-        leaf("leaf 2", 2),
-        leaf("leaf 0x80000000", 0x8000_0000),
-        fun(
-            "leaf from data, twice",
-            b(|a| {
-                a.mov(eax, dword_ptr(esi))?;
-                a.and(eax, 1)?;
-                a.cpuid()?;
-                a.mov(dword_ptr(edi), edx)?;
-                a.mov(eax, dword_ptr(esi + 4))?;
-                a.cpuid()?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-    ];
-    check("tc_cpuid", v, 8);
-}
-
-/// Spin checks at loop heads (tc's func::spin_heads, Rust mode's `spin_wait`): every time
-/// round, or every 4096th by a count that starts at 0 on entry and the function's loops share.
-#[test]
-fn tc_spin() {
-    let mk = |name: &str, every: bool, n: u32, body: Asm| Fun {
-        spin: Some((every, n)),
-        ..fun(name, body, Vec::new())
-    };
-    let v = vec![
-        mk(
-            "pause loop, every time",
-            true,
-            300,
-            b(|a| {
-                let mut l = a.create_label();
-                a.mov(ecx, 300)?;
-                a.set_label(&mut l)?;
-                a.pause()?;
-                a.add(dword_ptr(edi), ecx)?;
-                a.dec(ecx)?;
-                a.jnz(l)?;
-                a.ret()
-            }),
-        ),
-        mk(
-            "10000 round, every 4096th",
-            false,
-            2,
-            b(|a| {
-                let mut l = a.create_label();
-                a.mov(ecx, 10000)?;
-                a.set_label(&mut l)?;
-                a.add(dword_ptr(edi), ecx)?;
-                a.dec(ecx)?;
-                a.jnz(l)?;
-                a.ret()
-            }),
-        ),
-        // Two loops: 3000 + 5192 = 8192 rounds share the count, so the second calls twice.
-        mk(
-            "two loops share the count",
-            false,
-            2,
-            b(|a| {
-                let mut l1 = a.create_label();
-                let mut l2 = a.create_label();
-                a.mov(ecx, 3000)?;
-                a.set_label(&mut l1)?;
-                a.add(dword_ptr(edi), ecx)?;
-                a.dec(ecx)?;
-                a.jnz(l1)?;
-                a.mov(ecx, 5192)?;
-                a.set_label(&mut l2)?;
-                a.xor(dword_ptr(edi + 4), ecx)?;
-                a.dec(ecx)?;
-                a.jnz(l2)?;
-                a.ret()
-            }),
-        ),
-        mk(
-            "4095 rounds, none",
-            false,
-            0,
-            b(|a| {
-                let mut l = a.create_label();
-                a.mov(ecx, 4095)?;
-                a.set_label(&mut l)?;
-                a.add(dword_ptr(edi), ecx)?;
-                a.dec(ecx)?;
-                a.jnz(l)?;
-                a.ret()
-            }),
-        ),
-    ];
-    check("tc_spin", v, 4);
-}
-
-/// The integer-operand x87 forms (fiadd .. fidivr, ficom, ficomp; m16int and m32int) on the
-/// starting stack and on loaded doubles (NaNs, infinities, zeros among them).
-fn x87_int_cases() -> Vec<(String, Asm)> {
-    vec![
-        case("fiadd fisub fimul m32, m16", |a| {
-            a.fld(qword_ptr(esi + 0x80))?;
-            a.fiadd(dword_ptr(esi))?;
-            a.fisub(word_ptr(esi + 6))?;
-            a.fimul(dword_ptr(esi + 8))?;
-            a.fimul(word_ptr(esi + 12))?;
-            a.fstp(qword_ptr(edi))?;
-            a.ret()
-        }),
-        case("fisubr fidiv fidivr", |a| {
-            a.fld(qword_ptr(esi + 0x88))?;
-            a.fisubr(dword_ptr(esi + 4))?;
-            a.fidiv(word_ptr(esi + 2))?;
-            a.fidivr(dword_ptr(esi + 16))?;
-            a.fidivr(word_ptr(esi + 20))?;
-            a.fisubr(word_ptr(esi + 22))?;
-            a.fstp(qword_ptr(edi))?;
-            a.ret()
-        }),
-        case("frndint (every RC by run); fnclex, fnop", |a| {
-            a.fld(qword_ptr(esi + 0x80))?;
-            a.frndint()?;
-            a.fnclex()?;
-            a.fld(qword_ptr(esi + 0x98))?;
-            a.fmul(qword_ptr(esi + 0x88))?;
-            a.frndint()?;
-            a.fnop()?;
-            a.fstp(qword_ptr(edi))?;
-            a.fstp(qword_ptr(edi + 8))?;
-            a.ret()
-        }),
-        case("ficom ficomp; fnstsw", |a| {
-            a.fld(qword_ptr(esi + 0x90))?;
-            a.fild(dword_ptr(esi + 24))?;
-            a.ficom(dword_ptr(esi + 24))?;
-            a.fnstsw(ax)?;
-            a.mov(ebx, eax)?;
-            a.ficomp(word_ptr(esi + 28))?;
-            a.fnstsw(ax)?;
-            a.ficomp(dword_ptr(esi + 32))?;
-            a.fnstsw(word_ptr(edi + 8))?;
-            a.ret()
-        }),
-    ]
-}
-
-#[test]
-fn tc_x87_int() {
-    let v = x87_int_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_x87_int", v, 32);
-}
-
-/// fstp m80 (tc and the JIT) on loaded doubles, a denormal, a zero, the starting stack.
-fn f80_store_cases() -> Vec<(String, Asm)> {
-    vec![case("fstp m80: doubles, a denormal, signed zeros", |a| {
-        a.fld(qword_ptr(esi + 0x80))?;
-        a.fstp(tword_ptr(edi))?;
-        a.fld(qword_ptr(esi + 0x88))?;
-        a.fmul(qword_ptr(esi + 0x90))?;
-        a.fstp(tword_ptr(edi + 0x10))?;
-        // The denormals 2^-1074 * (k + 1), and 2^-1074 * 0x8_0000_0000 (a top bit in the
-        // high half).
-        a.lea(eax, dword_ptr(ebx + 1))?;
-        a.mov(dword_ptr(edi + 0x40), eax)?;
-        a.mov(dword_ptr(edi + 0x44), 0)?;
-        a.fld(qword_ptr(edi + 0x40))?;
-        a.fstp(tword_ptr(edi + 0x20))?;
-        a.mov(dword_ptr(edi + 0x40), 0)?;
-        a.mov(dword_ptr(edi + 0x44), 8)?;
-        a.fld(qword_ptr(edi + 0x40))?;
-        a.fstp(tword_ptr(edi + 0x30))?;
-        a.fldz()?;
-        a.fchs()?;
-        a.fstp(tword_ptr(edi + 0x50))?;
-        a.fstp(tword_ptr(edi + 0x60))?;
-        a.ret()
-    })]
-}
-
-#[test]
-fn tc_f80_store() {
-    let v = f80_store_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_f80_store", v, 32);
-}
-
-#[test]
-fn jit_f80_store() {
-    crate::tests_exec::check(f80_store_cases(), true);
-}
-
-/// fld m80 (tc only): raw 80-bit patterns from the data (any exponent, sign, integer bit),
-/// and fstp m80's own output read back.
-#[test]
-fn tc_f80_load() {
-    let v = vec![fun(
-        "fld m80 raw and round trip",
-        b(|a| {
-            a.fld(tword_ptr(esi))?;
-            a.fstp(qword_ptr(edi))?;
-            a.fld(tword_ptr(esi + 0x16))?;
-            a.fstp(qword_ptr(edi + 8))?;
-            // A small exponent (a denormal or zero double), then a large one (inf).
-            a.mov(ax, word_ptr(esi + 0x28))?;
-            a.and(ax, 0x803f)?;
-            a.or(ax, 0x3bc0)?;
-            a.mov(word_ptr(edi + 0x48), ax)?;
-            a.mov(eax, dword_ptr(esi + 0x2c))?;
-            a.mov(dword_ptr(edi + 0x40), eax)?;
-            a.mov(eax, dword_ptr(esi + 0x30))?;
-            a.mov(dword_ptr(edi + 0x44), eax)?;
-            a.fld(tword_ptr(edi + 0x40))?;
-            a.fstp(qword_ptr(edi + 0x10))?;
-            a.or(word_ptr(edi + 0x48), 0x4400)?;
-            a.fld(tword_ptr(edi + 0x40))?;
-            a.fstp(qword_ptr(edi + 0x18))?;
-            a.fld(qword_ptr(esi + 0x98))?;
-            a.fstp(tword_ptr(edi + 0x20))?;
-            a.fld(tword_ptr(edi + 0x20))?;
-            a.fstp(qword_ptr(edi + 0x30))?;
-            a.ret()
-        }),
-        Vec::new(),
-    )];
-    check("tc_f80_load", v, 32);
-}
-
-/// fsin, fcos (tc only): the host's libm on loaded doubles and the starting stack.
-#[test]
-fn tc_x87_trig() {
-    let v = vec![
-        fun(
-            "fsin fcos",
-            b(|a| {
-                a.fld(qword_ptr(esi + 0x80))?;
-                a.fsin()?;
-                a.fld(qword_ptr(esi + 0x90))?;
-                a.fcos()?;
-                a.fadd_2(st0, st1)?;
-                a.fsin()?;
-                a.fstp(qword_ptr(edi))?;
-                a.fstp(qword_ptr(edi + 8))?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "fptan fsincos fpatan",
-            b(|a| {
-                a.fld(qword_ptr(esi + 0x80))?;
-                a.fptan()?;
-                a.fstp(qword_ptr(edi))?;
-                a.fsincos()?;
-                a.fstp(qword_ptr(edi + 8))?;
-                a.fstp(qword_ptr(edi + 0x10))?;
-                a.fld(qword_ptr(esi + 0x88))?;
-                a.fld(qword_ptr(esi + 0x90))?;
-                a.fpatan()?;
-                a.fld(qword_ptr(esi + 0x98))?;
-                a.fsincos()?;
-                a.fpatan()?;
-                a.fpatan()?;
-                a.fstp(qword_ptr(edi + 0x18))?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-    ];
-    check("tc_x87_trig", v, 32);
-}
-
-#[test]
-fn jit_x87_int() {
-    crate::tests_exec::check(x87_int_cases(), true);
-}
-
-/// fldpi, fldl2e, fldln2, fldl2t, fldlg2 (the interpreter's doubles), and ftst against +0.0 on
-/// loaded doubles (NaNs, zeros, infinities among them): its condition codes through fnstsw.
-fn x87_const_cases() -> Vec<(String, Asm)> {
-    let mut v = vec![case("fldpi fldl2e fldln2 fldl2t fldlg2", |a| {
-        a.fldpi()?;
-        a.fstp(qword_ptr(edi))?;
-        a.fldl2e()?;
-        a.fstp(qword_ptr(edi + 8))?;
-        a.fldln2()?;
-        a.fstp(qword_ptr(edi + 16))?;
-        a.fldl2t()?;
-        a.fldlg2()?;
-        a.faddp(st1, st0)?;
-        a.fstp(qword_ptr(edi + 24))?;
-        a.ret()
-    })];
-    for k in 0..4u32 {
-        v.push(case(&format!("ftst on loaded double {k}"), move |a| {
-            a.fld(qword_ptr(esi + 0x80 + 8 * k as i32))?;
-            a.ftst()?;
-            a.fnstsw(ax)?;
-            a.fstp(st0)?;
-            a.fld(qword_ptr(esi + 0xa0 + 8 * k as i32))?;
-            a.ftst()?;
-            a.fnstsw(word_ptr(edi + 8))?;
-            a.fstp(qword_ptr(edi))?;
-            a.ret()
-        }));
-    }
-    v
-}
-
-#[test]
-fn tc_x87_const() {
-    let v = x87_const_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_x87_const", v, 32);
-}
-
-#[test]
-fn jit_x87_const() {
-    crate::tests_exec::check(x87_const_cases(), true);
-}
-
-/// The memory and register forms of the x87 arithmetic, loads and stores (m32, m64, st(i),
-/// popping), from every depth 0-3 and rounding mode.
-#[test]
-fn tc_x87_arith() {
-    let mut v = Vec::new();
-    v.push(fun(
-        "fld fmul fadd fstp m32",
-        b(|a| {
-            a.fld(dword_ptr(esi))?;
-            a.fmul(dword_ptr(esi + 4))?;
-            a.fadd(dword_ptr(esi + 8))?;
-            a.fstp(dword_ptr(edi))?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    v.push(fun(
-        "m64 sub subr div divr",
-        b(|a| {
-            a.fld(qword_ptr(esi + 0x80))?;
-            a.fsub(qword_ptr(esi + 0x88))?;
-            a.fsubr(qword_ptr(esi + 0x90))?;
-            a.fdiv(qword_ptr(esi + 0x98))?;
-            a.fdivr(qword_ptr(esi + 0xa0))?;
-            a.fst(qword_ptr(edi))?;
-            a.fstp(qword_ptr(edi + 8))?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    v.push(fun(
-        "st(i) forms and pops",
-        b(|a| {
-            a.fld(dword_ptr(esi))?;
-            a.fld(dword_ptr(esi + 4))?;
-            a.fld(qword_ptr(esi + 0x80))?;
-            a.fmul_2(st0, st2)?;
-            a.fadd_2(st1, st0)?;
-            a.fsubp(st2, st0)?;
-            a.fdivrp(st1, st0)?;
-            a.fxch(st0, st1)?;
-            a.fsubr_2(st0, st1)?;
-            a.fdiv_2(st1, st0)?;
-            a.fstp(dword_ptr(edi))?;
-            a.fstp(qword_ptr(edi + 8))?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    v.push(fun(
-        "unary and constants",
-        b(|a| {
-            a.fld1()?;
-            a.fldz()?;
-            a.fld(dword_ptr(esi + 12))?;
-            a.fabs()?;
-            a.fsqrt()?;
-            a.fchs()?;
-            a.faddp(st1, st0)?;
-            a.fmulp(st1, st0)?;
-            a.fstp(qword_ptr(edi))?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    v.push(fun(
-        "integers in and out",
-        b(|a| {
-            a.fild(dword_ptr(esi + 0x2c))?;
-            a.fild(word_ptr(esi + 0x2c))?;
-            a.fild(qword_ptr(esi + 0x80))?;
-            a.fmulp(st1, st0)?;
-            a.faddp(st1, st0)?;
-            a.fist(word_ptr(edi))?;
-            a.fist(dword_ptr(edi + 4))?;
-            a.fld(qword_ptr(esi + 0x88))?;
-            a.fistp(dword_ptr(edi + 8))?;
-            a.fistp(qword_ptr(edi + 16))?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    v.push(fun(
-        "leaves a result in st0",
-        b(|a| {
-            a.fld(dword_ptr(esi))?;
-            a.fmul_2(st0, st0)?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    check("tc_x87_arith", v, 32);
-}
-
-/// The compare idioms: fcom/fcomp/fcompp/fucom*/ftst-free MSVC patterns through fnstsw ax and
-/// test ah / sahf, branches on the result, and fnstsw m16.
-#[test]
-fn tc_x87_compare() {
-    let mut v = Vec::new();
-    for (k, test) in [0x41u32, 0x01, 0x05, 0x44, 0x40].into_iter().enumerate() {
-        v.push(fun(
-            &format!("fcomp m32; fnstsw ax; test ah, {test:#x}; jcc ({k})"),
-            b(move |a| {
-                let mut yes = a.create_label();
-                let mut end = a.create_label();
-                a.fld(dword_ptr(esi + 4 * k as i32))?;
-                a.fcomp(dword_ptr(esi + 0x10))?;
-                a.fnstsw(ax)?;
-                a.test(ah, test)?;
-                a.jne(yes)?;
-                a.mov(eax, 1)?;
-                a.jmp(end)?;
-                a.set_label(&mut yes)?;
-                a.mov(eax, 2)?;
-                a.set_label(&mut end)?;
-                a.ret()
-            }),
-            vec![],
-        ));
-    }
-    v.push(fun(
-        "fucompp; fnstsw ax; sahf; ja",
-        b(|a| {
-            let mut yes = a.create_label();
-            a.fld(qword_ptr(esi + 0x80))?;
-            a.fld(qword_ptr(esi + 0x88))?;
-            a.fucompp()?;
-            a.fnstsw(ax)?;
-            a.sahf()?;
-            a.mov(ecx, 0)?;
-            a.ja(yes)?;
-            a.mov(ecx, 7)?;
-            a.set_label(&mut yes)?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    v.push(fun(
-        "fcom st(1); fcomp m64; fucom; fucomp; fnstsw m16",
-        b(|a| {
-            a.fld(dword_ptr(esi))?;
-            a.fld(dword_ptr(esi + 8))?;
-            a.fcom_2(st0, st1)?;
-            a.fnstsw(word_ptr(edi))?;
-            a.fcomp(qword_ptr(esi + 0x80))?;
-            a.fnstsw(word_ptr(edi + 2))?;
-            a.fld(dword_ptr(esi + 0x18))?;
-            a.fucom(st0, st1)?;
-            a.fnstsw(word_ptr(edi + 4))?;
-            a.fucomp(st0, st1)?;
-            a.fnstsw(ax)?;
-            a.fcompp()?;
-            a.fnstsw(word_ptr(edi + 6))?;
-            a.ret()
-        }),
-        vec![],
-    ));
-    check("tc_x87_compare", v, 32);
-}
-
-/// The call boundary (llvm.rs vec_copy): x87 values live across a call, a callee that returns
-/// a float in st0 (pushes), one that takes st0 (pops), one that changes the control word, and
-/// xmm across a call.
-/// div and idiv, 8, 16 and 32 bits, register and memory divisors (never 0: the interpreter's
-/// default handler panics there): defined divisions in place, and divide errors (quotients
-/// too wide, idiv's INT_MIN / -1) leaving at the instruction for the interpreter to deliver.
-#[test]
-fn tc_divide() {
-    let v = divide_cases()
-        .into_iter()
-        .map(|(name, leaves, body)| Fun {
-            leaves,
-            ..fun(&name, body, Vec::new())
-        })
-        .collect();
-    check("tc_divide", v, 32);
-}
-
-/// (name, whether some runs leave, body).
-fn divide_cases() -> Vec<(String, bool, Asm)> {
-    let ok = |name: &str, body: Asm| (name.to_string(), false, body);
-    let leaves = |name: &str, body: Asm| (name.to_string(), true, body);
-    vec![
-        ok(
-            "xor edx; div ecx; div m32",
-            b(|a| {
-                a.xor(edx, edx)?;
-                a.div(ecx)?;
-                a.mov(ebx, dword_ptr(esi + 4))?;
-                a.or(ebx, 0x10)?;
-                a.mov(dword_ptr(edi), ebx)?;
-                a.xor(edx, edx)?;
-                a.div(dword_ptr(edi))?;
-                a.ret()
-            }),
-        ),
-        ok(
-            "cdq; idiv ecx, -ecx, m32",
-            b(|a| {
-                a.cdq()?;
-                a.idiv(ecx)?;
-                a.neg(ecx)?;
-                a.cdq()?;
-                a.idiv(ecx)?;
-                a.mov(ebx, dword_ptr(esi + 8))?;
-                a.or(ebx, 3)?;
-                a.mov(dword_ptr(edi + 4), ebx)?;
-                a.cdq()?;
-                a.idiv(dword_ptr(edi + 4))?;
-                a.ret()
-            }),
-        ),
-        ok(
-            "div, idiv 16 and 8 bits that fit",
-            b(|a| {
-                a.mov(ebx, eax)?;
-                a.xor(edx, edx)?;
-                a.or(cx, -0x8000)?;
-                a.div(cx)?;
-                a.mov(dword_ptr(edi), eax)?;
-                a.mov(dword_ptr(edi + 4), edx)?;
-                a.mov(eax, ebx)?;
-                a.cwd()?;
-                a.or(cx, 0x4002)?;
-                a.idiv(cx)?;
-                a.mov(dword_ptr(edi + 8), eax)?;
-                a.mov(dword_ptr(edi + 12), edx)?;
-                a.movzx(eax, bl)?;
-                a.mov(cl, byte_ptr(esi + 5))?;
-                a.or(cl, 0x80)?;
-                a.div(cl)?;
-                a.mov(dword_ptr(edi + 16), eax)?;
-                a.movsx(ax, byte_ptr(esi + 6))?;
-                a.mov(cl, byte_ptr(esi + 7))?;
-                a.or(cl, 2)?;
-                a.idiv(cl)?;
-                a.mov(dword_ptr(edi + 20), eax)?;
-                // A memory divisor of magnitude 4 or more (an unconstrained one may be 0).
-                a.mov(cl, byte_ptr(esi + 9))?;
-                a.or(cl, 4)?;
-                a.mov(byte_ptr(edi + 24), cl)?;
-                a.movsx(ax, bh)?;
-                a.idiv(byte_ptr(edi + 24))?;
-                a.ret()
-            }),
-        ),
-        leaves(
-            "div ecx with edx as is",
-            b(|a| {
-                a.mov(ebx, ecx)?;
-                a.div(ebx)?;
-                a.add(eax, 1)?;
-                a.ret()
-            }),
-        ),
-        leaves(
-            "idiv by -1 and edx as is",
-            b(|a| {
-                a.mov(ebx, edx)?;
-                a.cdq()?;
-                a.or(ecx, -1)?;
-                a.idiv(ecx)?;
-                a.mov(edx, ebx)?;
-                a.mov(ecx, 7)?;
-                a.idiv(ecx)?;
-                a.ret()
-            }),
-        ),
-        leaves(
-            "div/idiv cx, cl (16, 8 bits)",
-            b(|a| {
-                a.mov(ebx, eax)?;
-                a.div(cx)?;
-                a.mov(dword_ptr(edi), eax)?;
-                a.mov(dword_ptr(edi + 4), edx)?;
-                a.mov(eax, ebx)?;
-                a.idiv(cx)?;
-                a.mov(dword_ptr(edi + 8), eax)?;
-                a.mov(eax, ebx)?;
-                a.div(cl)?;
-                a.mov(dword_ptr(edi + 12), eax)?;
-                a.mov(eax, ebx)?;
-                a.idiv(cl)?;
-                a.mov(dword_ptr(edi + 16), eax)?;
-                a.mov(dl, byte_ptr(esi + 3))?;
-                a.or(dl, 1)?;
-                a.mov(byte_ptr(edi + 20), dl)?;
-                a.movsx(eax, bl)?;
-                a.idiv(byte_ptr(edi + 20))?;
-                a.ret()
-            }),
-        ),
-    ]
-}
-
-/// One-operand imul, 8, 16 and 32 bits, register and memory: the products and CF = OF.
-/// shl/shr/sar of 8 and 16-bit operands by cl, at counts below, at and past the width (and
-/// 0): CF and OF as setcc bytes after each, the rest from the results and the final flags.
-fn shift_cl_cases() -> Vec<(String, Asm)> {
-    [[3u32, 8], [9, 31], [0, 16], [17, 15]]
-        .into_iter()
-        .map(|ks| {
-            case(format!("shl/shr/sar r8, m16 by cl {ks:?}"), move |a| {
-                let mut o = 0x40;
-                for k in ks {
-                    a.mov(ecx, k)?;
-                    a.cmp(eax, ebx)?;
-                    a.shl(dl, cl)?;
-                    a.setb(byte_ptr(edi + o))?;
-                    a.seto(byte_ptr(edi + o + 1))?;
-                    a.sar(word_ptr(esi + 6), cl)?;
-                    a.setb(byte_ptr(edi + o + 2))?;
-                    a.sets(byte_ptr(edi + o + 3))?;
-                    a.shr(dh, cl)?;
-                    a.setb(byte_ptr(edi + o + 4))?;
-                    a.seto(byte_ptr(edi + o + 5))?;
-                    a.shl(word_ptr(esi + 4), cl)?;
-                    a.setb(byte_ptr(edi + o + 6))?;
-                    a.seto(byte_ptr(edi + o + 7))?;
-                    a.sar(bl, cl)?;
-                    a.setb(byte_ptr(edi + o + 8))?;
-                    a.setp(byte_ptr(edi + o + 9))?;
-                    a.shr(word_ptr(esi + 8), cl)?;
-                    o += 10;
-                }
-                a.ret()
-            })
-        })
-        .collect()
-}
-
-#[test]
-fn tc_shift_cl() {
-    let v = shift_cl_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_shift_cl", v, 32);
-}
-
-#[test]
-fn jit_shift_cl() {
-    crate::tests_exec::check(shift_cl_cases(), true);
-}
-
-/// shld/shrd r/m32, r32 by imm8 (0, 1, 4, 31, 33) and by cl (from the data: 0, 1, 32, any),
-/// after a computation whose flags a count of 0 (and OF, past 1) must keep.
-fn shld_cases() -> Vec<(String, Asm)> {
-    let mut v = Vec::new();
-    for n in [0u32, 1, 4, 31, 33] {
-        v.push(case(&format!("shld shrd imm {n}"), move |a| {
-            a.sub(eax, ebx)?;
-            a.shld(ecx, edx, n)?;
-            a.seto(byte_ptr(edi + 0x40))?;
-            a.setb(byte_ptr(edi + 0x41))?;
-            a.setp(byte_ptr(edi + 0x42))?;
-            a.cmp(ebx, eax)?;
-            a.shrd(dword_ptr(esi + 8), edx, n)?;
-            a.seto(byte_ptr(edi + 0x43))?;
-            a.setb(byte_ptr(edi + 0x44))?;
-            a.sets(byte_ptr(edi + 0x45))?;
-            a.ret()
-        }));
-    }
-    for (k, mask) in [(0, 0u32), (1, 1), (2, 32), (3, 0xff)] {
-        v.push(case(&format!("shld shrd cl {k}"), move |a| {
-            a.mov(ecx, dword_ptr(esi + 12))?;
-            a.and(ecx, mask)?;
-            if k == 1 {
-                a.or(ecx, 1)?;
-            }
-            a.cmp(eax, edx)?;
-            a.shrd(ebx, eax, cl)?;
-            a.seto(byte_ptr(edi + 0x40))?;
-            a.setb(byte_ptr(edi + 0x41))?;
-            a.sete(byte_ptr(edi + 0x42))?;
-            a.add(edx, ebx)?;
-            a.shld(dword_ptr(esi + 4), edx, cl)?;
-            a.seto(byte_ptr(edi + 0x43))?;
-            a.setb(byte_ptr(edi + 0x44))?;
-            a.setp(byte_ptr(edi + 0x45))?;
-            a.ret()
-        }));
-    }
-    v
-}
-
-#[test]
-fn tc_shld() {
-    let v = shld_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_shld", v, 32);
-}
-
-#[test]
-fn jit_shld() {
-    crate::tests_exec::check(shld_cases(), true);
-}
-
-/// movlps/movhps both ways, movhlps/movlhps, cvtsi2ss (exact and rounded), stmxcsr.
-fn sse_move_cases() -> Vec<(String, Asm)> {
-    vec![
-        case("movlps movhps movhlps movlhps", |a| {
-            a.movups(xmm0, xmmword_ptr(esi))?;
-            a.movups(xmm1, xmmword_ptr(esi + 0x10))?;
-            a.movlps(xmm0, qword_ptr(esi + 0x20))?;
-            a.movhps(xmm1, qword_ptr(esi + 0x28))?;
-            a.movhlps(xmm2, xmm0)?;
-            a.movlhps(xmm3, xmm1)?;
-            a.movhlps(xmm1, xmm1)?;
-            a.movlps(qword_ptr(edi), xmm0)?;
-            a.movhps(qword_ptr(edi + 8), xmm1)?;
-            a.movups(xmmword_ptr(edi + 0x10), xmm2)?;
-            a.movups(xmmword_ptr(edi + 0x20), xmm3)?;
-            a.movups(xmmword_ptr(edi + 0x30), xmm1)?;
-            a.ret()
-        }),
-        case("cmpps every predicate, register and memory", |a| {
-            a.movups(xmm1, xmmword_ptr(esi + 0x10))?;
-            // Equal lanes too: lane 1 of the first operand copied from the second.
-            a.movups(xmm2, xmmword_ptr(esi))?;
-            a.movss(xmm3, xmm1)?;
-            a.unpcklps(xmm3, xmm2)?;
-            for p in 0..8u32 {
-                a.movaps(xmm0, xmm3)?;
-                if p % 2 == 0 {
-                    a.cmpps(xmm0, xmm1, p)?;
-                } else {
-                    a.cmpps(xmm0, xmmword_ptr(esi + 0x10), p)?;
-                }
-                a.movups(xmmword_ptr(edi + p * 16), xmm0)?;
-            }
-            a.ret()
-        }),
-        case("cvtsi2ss r32 m32, stmxcsr", |a| {
-            a.movups(xmm0, xmmword_ptr(esi))?;
-            a.cvtsi2ss(xmm0, eax)?;
-            a.cvtsi2ss(xmm1, dword_ptr(esi + 0x14))?;
-            a.cvtsi2ss(xmm2, edx)?;
-            a.mulss(xmm2, xmm0)?;
-            a.movups(xmmword_ptr(edi), xmm0)?;
-            a.movss(dword_ptr(edi + 0x10), xmm1)?;
-            a.movss(dword_ptr(edi + 0x14), xmm2)?;
-            a.stmxcsr(dword_ptr(edi + 0x18))?;
-            a.ret()
-        }),
-    ]
-}
-
-#[test]
-fn tc_sse_move() {
-    let v = sse_move_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_sse_move", v, 32);
-}
-
-#[test]
-fn jit_sse_move() {
-    crate::tests_exec::check(sse_move_cases(), true);
-}
-
-/// rol/ror by immediates at every size, a whole turn, flags kept and changed.
-fn rotate_cases() -> Vec<(String, Asm)> {
-    vec![
-        case("rol r32 1, ror r32 7; adc, seto", |a| {
-            a.cmp(eax, ecx)?;
-            a.rol(eax, 1)?;
-            a.seto(dl)?;
-            a.ror(ecx, 7)?;
-            a.adc(ebx, 0)?;
-            a.seto(dh)?;
-            a.ret()
-        }),
-        case(
-            "xchg [esp] eax (the _chkstk return), xchg m16 m8 with registers",
-            |a| {
-                a.push(ebx)?;
-                a.xchg(dword_ptr(esp), eax)?;
-                a.pop(ecx)?;
-                a.xchg(word_ptr(esi + 4), dx)?;
-                a.xchg(byte_ptr(esi + 9), bl)?;
-                a.xchg(byte_ptr(edi + 2), ah)?;
-                a.ret()
-            },
-        ),
-        case("clc stc cmc between adc, setcc", |a| {
-            a.add(eax, ebx)?;
-            a.cmc()?;
-            a.adc(ecx, 0)?;
-            a.setb(dl)?;
-            a.sete(dh)?;
-            a.stc()?;
-            a.adc(ebx, eax)?;
-            a.clc()?;
-            a.sbb(eax, ecx)?;
-            a.stc()?;
-            a.seto(byte_ptr(edi + 4))?;
-            a.setb(byte_ptr(edi + 5))?;
-            a.sets(byte_ptr(edi + 6))?;
-            a.ret()
-        }),
-        // OF of a 1-bit ror: the result's top two bits differ (Intel SDM RCL/RCR/ROL/ROR).
-        case("ror r32, r16, r8 by 1: seto", |a| {
-            a.ror(ecx, 1)?;
-            a.seto(dl)?;
-            a.ror(bx, 1)?;
-            a.seto(dh)?;
-            a.ror(al, 1)?;
-            a.seto(ah)?;
-            a.ret()
-        }),
-        case("rol r8 a whole turn, ror ah 12, rol m16 3", |a| {
-            a.cmp(ecx, eax)?;
-            a.rol(bl, 8)?;
-            a.setb(dl)?;
-            a.seto(dh)?;
-            a.ror(ah, 12)?;
-            a.rol(word_ptr(esi + 4), 3)?;
-            a.mov(cx, word_ptr(esi + 4))?;
-            a.ret()
-        }),
-        case("jecxz loop, flags through it", |a| {
-            let mut top = a.create_label();
-            let mut done = a.create_label();
-            a.and(ecx, 3)?;
-            a.cmp(eax, ebx)?;
-            a.set_label(&mut top)?;
-            a.jecxz(done)?;
-            a.adc(eax, ebx)?;
-            a.dec(ecx)?;
-            a.jmp(top)?;
-            a.set_label(&mut done)?;
-            a.setb(dl)?;
-            a.ret()
-        }),
-        case("pop m32, pop [esp+4] (esp already incremented)", |a| {
-            a.push(eax)?;
-            a.pop(dword_ptr(esi + 8))?;
-            a.push(ebx)?;
-            a.push(ecx)?;
-            a.push(edx)?;
-            a.pop(dword_ptr(esp + 4))?;
-            a.pop(eax)?;
-            a.pop(ecx)?;
-            a.ret()
-        }),
-        case("cmovl r32 m32, cmovge r16 m16, cmovb r32 m32", |a| {
-            a.cmp(eax, ebx)?;
-            a.cmovl(ecx, dword_ptr(esi + 0x10))?;
-            a.cmovge(dx, word_ptr(esi + 0x14))?;
-            a.cmovb(ebx, dword_ptr(esi + 0x18))?;
-            a.ret()
-        }),
-        case("ror m32 31, rol cx 15, ror r32 32 (a count of 0)", |a| {
-            a.sub(eax, ebx)?;
-            a.ror(dword_ptr(esi + 8), 31)?;
-            a.rol(cx, 15)?;
-            a.ror(edx, 32)?;
-            a.mov(ebx, dword_ptr(esi + 8))?;
-            a.ret()
-        }),
-    ]
-}
-
-#[test]
-fn tc_rotate() {
-    let v = rotate_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_rotate", v, 32);
-}
-
-#[test]
-fn jit_rotate() {
-    crate::tests_exec::check(rotate_cases(), true);
-}
-
-fn imul1_cases() -> Vec<(String, Asm)> {
-    vec![
-        case("imul ecx; adc", |a| {
-            a.imul(ecx)?;
-            a.adc(ebx, 0)?;
-            a.ret()
-        }),
-        case("imul m32; seto", |a| {
-            a.imul(dword_ptr(esi + 4))?;
-            a.seto(bl)?;
-            a.ret()
-        }),
-        case("imul cx; setc", |a| {
-            a.imul(cx)?;
-            a.setb(bl)?;
-            a.ret()
-        }),
-        case("imul m16", |a| {
-            a.imul(word_ptr(esi + 8))?;
-            a.ret()
-        }),
-        case("imul cl; adc", |a| {
-            a.imul(cl)?;
-            a.adc(ebx, 0)?;
-            a.ret()
-        }),
-        case("imul m8", |a| {
-            a.imul(byte_ptr(esi + 1))?;
-            a.ret()
-        }),
-    ]
-}
-
-#[test]
-fn tc_imul1() {
-    let v = imul1_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_imul1", v, 32);
-}
-
-#[test]
-fn jit_imul1() {
-    crate::tests_exec::check(imul1_cases(), true);
-}
-
-/// A trap (ud2, int n) mid-block stops the block before it: the function lowers and runs when
-/// the trap's path isn't taken. One at the start of a block (a dispatch entry of the function,
-/// where EXIT_NEXT would come straight back) leaves with EXIT_GAP, in the state the
-/// interpreter reaches it in.
-#[test]
-fn tc_trap() {
-    let v = vec![fun(
-        "jne past ud2, int 0x2e",
-        b(|a| {
-            let mut past = a.create_label();
-            let mut past2 = a.create_label();
-            a.cmp(esp, 0)?;
-            a.jne(past)?;
-            a.mov(eax, 1)?;
-            a.ud2()?;
-            a.set_label(&mut past)?;
-            a.add(eax, ecx)?;
-            a.cmp(esp, 0)?;
-            a.jne(past2)?;
-            a.inc(eax)?;
-            a.int(0x2e)?;
-            a.mov(ecx, 2)?;
-            a.set_label(&mut past2)?;
-            a.ret()
-        }),
-        Vec::new(),
-    )];
-    check("tc_trap", v, 8);
-    let first = |name: &str, trap: fn(&mut CodeAssembler) -> Result<(), IcedError>| Fun {
-        leaves: true,
-        ..fun(
-            name,
-            b(move |a| {
-                let mut l = a.create_label();
-                a.mov(eax, dword_ptr(esi))?;
-                a.add(dword_ptr(edi), eax)?;
-                a.test(al, 1)?;
-                a.jnz(l)?;
-                a.sub(eax, ecx)?;
-                a.ret()?;
-                a.set_label(&mut l)?;
-                trap(a)?;
-                a.ret()
-            }),
-            Vec::new(),
-        )
-    };
-    let v = vec![
-        first("ud2 first in a block, on odd data", |a| a.ud2()),
-        first("int3 first in a block, on odd data", |a| a.int3()),
-    ];
-    check("tc_trap_first", v, 16);
-}
-
-/// A div first in a block: its divide error leaves with EXIT_GAP, as a trap there does.
-#[test]
-fn tc_div_first() {
-    let mk = |name: &str, signed: bool| Fun {
-        leaves: true,
-        ..fun(
-            name,
-            b(move |a| {
-                let mut l = a.create_label();
-                a.mov(eax, dword_ptr(esi))?;
-                a.mov(ecx, dword_ptr(esi + 8))?;
-                a.and(ecx, 1)?;
-                a.xor(edx, edx)?;
-                a.cmp(esp, 0)?;
-                a.jne(l)?;
-                a.set_label(&mut l)?;
-                if signed {
-                    a.idiv(ecx)?
-                } else {
-                    a.div(ecx)?
-                }
-                a.add(dword_ptr(edi), eax)?;
-                a.ret()
-            }),
-            Vec::new(),
-        )
-    };
-    check(
-        "tc_div_first",
-        vec![
-            mk("div first, by 0 or 1", false),
-            mk("idiv first, by 0 or 1", true),
-        ],
-        16,
+    assert!(ll.contains("call i32 @tcc_1400(ptr %st"), "{ll}");
+    assert!(ll.contains("call i32 @tcir_dispatch(ptr %st"), "{ll}");
+    // t_X may unwind (a panic below it, issue 2429).
+    assert!(
+        !ll.contains("@t_1000(ptr %st, ptr %mem, i32 %pc_in) nounwind"),
+        "{ll}"
     );
+    ll
 }
 
-/// The rep string forms (tc's End::Rep blocks): counts 0-5 from ecx, both directions, repe
-/// and repne stopping on ZF or the count, the flags kept through a rep that runs no iteration,
-/// a rep first in the function, code before and after.
+/// Every function lowered, compiled, entered through `enter`, against the interpreter.
 #[test]
-fn tc_rep_string() {
-    let v = vec![
-        fun(
-            "rep stosb first; rep movsd",
-            b(|a| {
-                a.rep().stosb()?;
-                a.mov(esi, DATA as i32)?;
-                a.mov(edi, (DATA + 0x100) as i32)?;
-                a.mov(ecx, ebx)?;
-                a.and(ecx, 7)?;
-                a.rep().movsd()?;
-                a.add(eax, ecx)?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "rep stosd, stosw; zero count",
-            b(|a| {
-                a.rep().stosd()?;
-                a.mov(ecx, 3)?;
-                a.rep().stosw()?;
-                a.mov(ecx, 0)?;
-                a.rep().movsd()?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "std; rep movsb; cld",
-            b(|a| {
-                a.add(esi, 0x20)?;
-                a.add(edi, 0x20)?;
-                a.std()?;
-                a.rep().movsb()?;
-                a.cld()?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "repe cmpsb (memcmp)",
-            b(|a| {
-                a.push(ecx)?;
-                a.mov(ecx, 8)?;
-                a.rep().movsb()?;
-                a.and(ebx, 7)?;
-                a.mov(edi, (DATA + 0x100) as i32)?;
-                a.mov(byte_ptr(edi + ebx), 0x77)?;
-                a.mov(esi, DATA as i32)?;
-                a.pop(ecx)?;
-                a.add(ecx, 4)?;
-                a.repe().cmpsb()?;
-                a.setb(bl)?;
-                a.setz(bh)?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "repne scasb (strlen)",
-            b(|a| {
-                a.and(ebx, 0x1f)?;
-                a.mov(byte_ptr(esi + ebx + 3), 0)?;
-                a.mov(edi, esi)?;
-                a.or(ecx, -1)?;
-                a.xor(eax, eax)?;
-                a.repne().scasb()?;
-                a.not(ecx)?;
-                a.dec(ecx)?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "rep last in a block; overlapping movsb (a smear)",
-            b(|a| {
-                let mut top = a.create_label();
-                let mut after = a.create_label();
-                a.and(ebx, 3)?;
-                a.inc(ebx)?;
-                a.mov(esi, DATA as i32)?;
-                // Never taken: makes the code after the rep a block of its own.
-                a.cmp(esp, 0)?;
-                a.je(after)?;
-                a.set_label(&mut top)?;
-                a.lea(edi, dword_ptr(esi + 1))?;
-                a.mov(ecx, 9)?;
-                a.rep().movsb()?;
-                a.set_label(&mut after)?;
-                a.dec(ebx)?;
-                a.jne(top)?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "std in a block before the string ops",
-            b(|a| {
-                let mut l = a.create_label();
-                a.add(esi, 0x20)?;
-                a.add(edi, 0x20)?;
-                a.std()?;
-                a.cmp(esp, 0)?;
-                a.jne(l)?;
-                a.nop()?;
-                a.set_label(&mut l)?;
-                a.lodsd()?;
-                a.stosb()?;
-                a.mov(ecx, 3)?;
-                a.rep().movsw()?;
-                a.cld()?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-        fun(
-            "flags through a rep of no iteration",
-            b(|a| {
-                a.cmp(eax, edx)?;
-                a.mov(ecx, 0)?;
-                a.repe().cmpsd()?;
-                a.setb(bl)?;
-                a.setz(bh)?;
-                a.cmp(edx, eax)?;
-                a.mov(ecx, 0)?;
-                a.repne().scasd()?;
-                a.ret()
-            }),
-            Vec::new(),
-        ),
-    ];
-    check("tc_rep_string", v, 32);
-}
+fn tc_ir_executed() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let ll = module(&mut ctx);
+    let h = load(&ll, "all", tcc as *const () as usize);
 
-/// One iteration of each string instruction, both directions (tc and the JIT).
-fn string1_cases() -> Vec<(String, Asm)> {
-    let mut v = Vec::new();
-    for down in [false, true] {
-        v.push(case(format!("lods stos movs, df {down}"), move |a| {
-            if down {
-                a.std()?;
-            }
-            a.lodsd()?;
-            a.stosw()?;
-            a.movsb()?;
-            a.lodsw()?;
-            a.stosb()?;
-            a.movsd()?;
-            a.lodsb()?;
-            a.stosd()?;
-            a.movsw()?;
-            a.cld()?;
-            a.ret()
-        }));
-        v.push(case(format!("cmps scas; flags, df {down}"), move |a| {
-            if down {
-                a.std()?;
-            }
-            a.cmpsb()?;
-            a.setb(bl)?;
-            a.scasd()?;
-            a.seto(bh)?;
-            a.cmpsw()?;
-            a.adc(ecx, 0)?;
-            a.cmpsd()?;
-            a.sets(dl)?;
-            a.scasb()?;
-            a.cld()?;
-            a.ret()
-        }));
+    let cases = [
+        (F_VEC, DONE),
+        (F_UNWIND, RESUME),
+        (F_TAIL, DONE),
+        (F_NEXT, DONE),
+    ];
+    for (f, end) in cases {
+        reset(&mut ctx);
+        let want_pc = interp(&mut ctx, f);
+        let want = snap(&ctx, want_pc);
+        assert_eq!(want_pc, end, "{f:#x}: interpreter");
+
+        reset(&mut ctx);
+        let got_pc = tcir::enter(&mut ctx, f, f, sym(h, f));
+        let got = snap(&ctx, got_pc);
+        assert_eq!(got, want, "{f:#x}: tc IR vs interpreter");
+        // Only an unwind leaves the Context unwinding (issue 2433).
+        assert_eq!(ctx.unwinding, end == RESUME, "{f:#x}: unwinding");
+
+        // An --abi-trust Rust frame above: after the unwind it must leave the state alone.
+        let stale = runtime::Regs {
+            esp: 0xdead_0000,
+            ebx: 0xdead_0001,
+            ..Default::default()
+        };
+        abi_trust_caller(&mut ctx, got_pc, DONE, stale);
+        assert_eq!(
+            snap(&ctx, got_pc),
+            want,
+            "{f:#x}: an abi-trust caller above"
+        );
     }
-    v
 }
 
+/// A panic in a callee of compiled code unwinds through its frames and `enter` to the caller
+/// (catch_unwind here, the thread's handler in a game) instead of aborting (issue 2429).
 #[test]
-fn tc_string1() {
-    let v = string1_cases()
-        .into_iter()
-        .map(|(n, body)| fun(&n, body, Vec::new()))
-        .collect();
-    check("tc_string1", v, 32);
+fn tc_ir_panic_unwinds() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let ll = module(&mut ctx);
+    let h = load(&ll, "panic", tcc_panic as *const () as usize);
+    reset(&mut ctx);
+    let t = sym(h, F_VEC);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tcir::enter(&mut ctx, F_VEC, F_VEC, t)
+    }));
+    let e = r.expect_err("the callee's panic reaches the caller");
+    let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("callee 0x1400 panicked"), "{msg}");
 }
 
-#[test]
-fn jit_string1() {
-    crate::tests_exec::check(string1_cases(), true);
+/// Where `GAP_FN` leaves (EXIT_GAP): ordinary code, which the interpreter runs to its `ret`.
+const GAP_AT: u32 = 0x1600;
+
+/// A compiled function that leaves at once with EXIT_GAP at GAP_AT, as a trap or divide error
+/// first in a block does.
+unsafe extern "C-unwind" fn gap_fn(_st: *mut u8, _mem: *mut u8, _entry: u32) -> u64 {
+    (ir::EXIT_GAP as u64) << 32 | GAP_AT as u64
 }
 
-/// A jump table: every index (ebx & 7) through `cmp; ja; jmp [eax*4+table]`, cases that return,
-/// fall into the next, run x87 code, jump back to the dispatch (back edges into the table's
-/// block) or to the default; one target twice in the table.
+/// EXIT_GAP through `enter`: the interpreter runs on from the gap until the function returns,
+/// and `enter` returns where it returned to (DONE), as EXIT_RET does, the Context not
+/// unwinding; the state is the interpreter's from the gap.
 #[test]
-fn tc_jump_table() {
-    let labels: Labels = Rc::new(RefCell::new(Vec::new()));
-    let l = labels.clone();
-    let body: Asm = Box::new(move |a| {
-        let mut top = a.create_label();
-        let mut dflt = a.create_label();
-        let mut c: Vec<CodeLabel> = (0..6).map(|_| a.create_label()).collect();
-        a.mov(eax, ebx)?;
-        a.and(eax, 7)?;
-        a.set_label(&mut top)?;
-        a.cmp(eax, 6)?;
-        a.ja(dflt)?;
-        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
-        a.set_label(&mut c[0])?;
-        a.add(edx, 1)?;
-        a.ret()?;
-        a.set_label(&mut c[1])?;
-        a.fld(qword_ptr(esi + 0x80))?;
-        a.fadd(qword_ptr(esi + 0x88))?;
-        a.fstp(qword_ptr(edi + 8))?;
-        a.set_label(&mut c[2])?;
-        a.xor(edx, ecx)?;
-        a.mov(dword_ptr(edi), edx)?;
-        a.ret()?;
-        a.set_label(&mut c[3])?;
-        a.dec(ecx)?;
-        a.mov(eax, ecx)?;
-        a.and(eax, 1)?;
-        a.jmp(top)?;
-        a.set_label(&mut c[4])?;
-        a.lea(edx, edx + eax * 2)?;
-        a.jmp(dflt)?;
-        a.set_label(&mut c[5])?;
-        a.mov(eax, 4)?;
-        a.jmp(top)?;
-        a.set_label(&mut dflt)?;
-        a.sub(edx, 7)?;
-        a.ret()?;
-        // The table, once the labels are placed (a CodeLabel copy taken earlier stays unset).
-        let mut v = l.borrow_mut();
-        v.extend(c.iter().copied());
-        v.push(c[2]);
-        Ok(())
+fn tc_ir_gap_returns() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let gap: Code = Box::new(|a: &mut CodeAssembler| {
+        a.add(eax, 5)?;
+        a.mov(dword_ptr(esi + 0x20), eax)?;
+        a.fld(dword_ptr(esi))?;
+        a.ret()
     });
-    let cases = vec![Fun {
-        name: "switch".into(),
-        body,
-        callees: Vec::new(),
-        table: Some((TABLE, labels)),
-        leaves: false,
-        spin: None,
-    }];
-    check("tc_jump_table", cases, 32);
-}
+    let bytes = assemble(GAP_AT, &gap);
+    for (o, b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(GAP_AT + o as u32, *b);
+    }
+    reset(&mut ctx);
+    let want_pc = interp(&mut ctx, GAP_AT);
+    assert_eq!(want_pc, DONE);
+    let want = snap(&ctx, want_pc);
 
-#[test]
-fn tc_x87_calls() {
-    let mut v = Vec::new();
-    v.push(fun(
-        "st live across a call; the callee's st0 result",
-        b(|a| {
-            a.fld(dword_ptr(esi))?;
-            a.call(CODE as u64 + SPAN as u64)?;
-            a.faddp(st1, st0)?;
-            a.fstp(dword_ptr(edi))?;
-            a.ret()
-        }),
-        vec![b(|a| {
-            a.fld(dword_ptr(esi + 4))?;
-            a.fmul(dword_ptr(esi + 8))?;
-            a.ret()
-        })],
-    ));
-    v.push(fun(
-        "the callee pops st0 and sets the control word",
-        b(|a| {
-            a.fld(qword_ptr(esi + 0x80))?;
-            a.fld(qword_ptr(esi + 0x88))?;
-            a.call(CODE as u64 + 3 * SPAN as u64)?;
-            a.fistp(dword_ptr(edi))?;
-            a.ret()
-        }),
-        vec![b(|a| {
-            a.fstp(qword_ptr(edi + 8))?;
-            a.mov(word_ptr(edi + 0x40), 0x0f7f)?;
-            a.fldcw(word_ptr(edi + 0x40))?;
-            a.fucom(st0, st0)?;
-            a.ret()
-        })],
-    ));
-    v.push(fun(
-        "compare codes across a call",
-        b(|a| {
-            a.fld(dword_ptr(esi))?;
-            a.fcomp(dword_ptr(esi + 4))?;
-            a.call(CODE as u64 + 5 * SPAN as u64)?;
-            a.fnstsw(ax)?;
-            a.ret()
-        }),
-        vec![b(|a| {
-            a.fnstsw(ax)?;
-            a.mov(word_ptr(edi), ax)?;
-            a.fld(dword_ptr(esi + 8))?;
-            a.fcomp(dword_ptr(esi + 12))?;
-            a.ret()
-        })],
-    ));
-    check("tc_x87_calls", v, 32);
-}
-
-/// sahf on the JIT's own engine (wasm) against the interpreter, from every flags/ah pairing
-/// the inits give (eax's second byte), the flags it leaves read by jcc/setcc/adc.
-#[test]
-fn jit_sahf() {
-    let cases = vec![
-        case("sahf; setcc", |a| {
-            a.sahf()?;
-            a.setb(cl)?;
-            a.sete(ch)?;
-            a.setp(dl)?;
-            a.sets(dh)?;
-            a.seto(bl)?;
-            a.ret()
-        }),
-        case("add; sahf; adc", |a| {
-            a.add(ebx, eax)?;
-            a.sahf()?;
-            a.adc(ecx, 5)?;
-            a.ret()
-        }),
-        case("fnstsw ax; sahf; jbe", |a| {
-            let mut l = a.create_label();
-            a.fld(dword_ptr(esi))?;
-            a.fcomp(dword_ptr(esi + 4))?;
-            a.fnstsw(ax)?;
-            a.sahf()?;
-            a.mov(ecx, 3)?;
-            a.jbe(l)?;
-            a.mov(ecx, 4)?;
-            a.set_label(&mut l)?;
-            a.ret()
-        }),
-    ];
-    crate::tests_exec::check(cases, true);
+    reset(&mut ctx);
+    let got_pc = tcir::enter(&mut ctx, F_VEC, F_VEC, gap_fn);
+    assert_eq!(snap(&ctx, got_pc), want, "EXIT_GAP vs the interpreter");
+    assert!(!ctx.unwinding, "EXIT_GAP: unwinding");
 }
