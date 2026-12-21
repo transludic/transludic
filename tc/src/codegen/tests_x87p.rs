@@ -12,6 +12,8 @@ use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 use std::collections::HashMap;
 
 const DECL: &str = "let mut x87p = x87_cw_plain(ctx.cpu.fpu.control);";
+/// The declaration in a function nothing may change the control word in (func.rs x87p_generic).
+const GENERIC: &str = "let x87p = P;";
 const REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
 const MUL: &str = "x87_mul_p(x87p, &ctx.cpu.fpu.control, ";
 const SEGMENT: &str = "if x87p {";
@@ -113,16 +115,28 @@ fn every_entry_sets_x87p_and_arithmetic_tests_it() {
         "{text}"
     );
     assert!(decls[0] < all(&text, MUL)[0], "{text}");
-    // So does each entry before a segment's one test.
+    // So does each entry before a segment's one test: here, in a function nothing changes the
+    // control word in, to the wrapper's test (x87p_generic).
     let c = [&FLD1[..], &FMUL, &FMUL, &FSTP, &RET].concat();
     let text = function_text(&state(false, &[(0x1000, &c)]));
-    let decls = all(&text, DECL);
+    let decls = all(&text, GENERIC);
     assert_eq!(
         decls.len(),
         all(&text, "let mut pc = entry;").len(),
         "{text}"
     );
     assert!(decls[0] < all(&text, SEGMENT)[0], "{text}");
+    // A function with a refresh point declares it from the control word at each entry.
+    let c = [&FLD1[..], &FMUL, &[0xd9, 0x28], &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    let decls = all(&text, DECL);
+    assert!(!decls.is_empty(), "{text}");
+    assert_eq!(
+        decls.len(),
+        all(&text, "let mut pc = entry;").len(),
+        "{text}"
+    );
+    assert!(decls[0] < all(&text, MUL)[0], "{text}");
     // A function without x87 arithmetic has none.
     let text = function_text(&state(false, &[(0x1000, &[0x90, 0xc3])]));
     assert!(!text.contains("x87p"), "{text}");
@@ -276,4 +290,61 @@ fn a_refresh_point_ends_a_segment() {
     let set = between.find("ctx.cpu.fpu.set_control(cw);").unwrap();
     assert!(between[set..].contains(REFRESH), "{text}");
     segment(&text, tests[1], 2);
+}
+
+#[test]
+fn a_function_nothing_changes_the_control_word_in_is_generic_over_x87p() {
+    // fld1; fmul; fmul; fstp; ret: no refresh point. The wrapper tests the control word once and
+    // runs the body's plain instance; the other is a cold function of its own.
+    let c = [&FLD1[..], &FMUL, &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    for want in [
+        "if x87_cw_plain(ctx.cpu.fpu.control) { f_1000_b::<true>(ctx, entry) } else { f_1000_s(ctx, entry) }",
+        "fn f_1000_b<const P: bool>(ctx: &mut Context, entry: u32) -> u32 {",
+        "#[cold]\n#[inline(never)]\nfn f_1000_s(ctx: &mut Context, entry: u32) -> u32 { f_1000_b::<false>(ctx, entry) }",
+    ] {
+        assert!(text.contains(want), "{want:?} not in:\n{text}");
+    }
+    assert!(!text.contains(REFRESH), "{text}");
+    assert_eq!(all(&text, SEGMENT).len(), 1, "{text}");
+    // A function with single operations only keeps one body: fld1; fmul; fstp; ret.
+    let c = [&FLD1[..], &FMUL, &FSTP, &RET].concat();
+    let text = function_text(&state(false, &[(0x1000, &c)]));
+    assert!(text.contains(DECL), "{text}");
+    assert!(
+        !text.contains("const P") && !text.contains("f_1000_s"),
+        "{text}"
+    );
+    // Each refresh point between two segments keeps x87p a variable of the one function:
+    // fldcw, a callee (0x1006 + 5 + 0xf5 = 0x1100), a resumable divide error.
+    let call: [u8; 5] = [0xe8, 0xf5, 0x00, 0x00, 0x00];
+    let two = [&FLD1[..], &FMUL, &FMUL].concat();
+    let tail = [&FMUL[..], &FMUL, &FSTP, &RET].concat();
+    for (dos, blocks) in [
+        (
+            false,
+            vec![(0x1000, [&two[..], &[0xd9, 0x28], &tail].concat())],
+        ),
+        (
+            false,
+            vec![
+                (0x1000, [&two[..], &call].concat()),
+                (0x100b, tail.clone()),
+                (0x1100, RET.to_vec()),
+            ],
+        ),
+        (
+            true,
+            vec![(0x1000, [&two[..], &[0xf7, 0xfd], &tail].concat())],
+        ),
+    ] {
+        let blocks: Vec<(u32, &[u8])> = blocks.iter().map(|(a, c)| (*a, &c[..])).collect();
+        let text = function_text(&state(dos, &blocks));
+        assert_eq!(all(&text, SEGMENT).len(), 2, "{text}");
+        assert!(text.contains(DECL), "{text}");
+        assert!(
+            !text.contains("const P") && !text.contains("f_1000_s"),
+            "{text}"
+        );
+    }
 }

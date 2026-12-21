@@ -1505,6 +1505,9 @@ const X87P_REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
 /// An x87 operation testing `x87p` (localize), as version_x87_segment finds it.
 const X87P_OP: &str = "_p(x87p, ";
 
+/// The start of a versioned segment (version_x87_segment), as x87p_generic finds it.
+const X87P_SEGMENT: &str = "if x87p {\n";
+
 /// The x87 instructions that set the control word: fldcw, and the state loads and resets.
 fn writes_fpu_control(m: Mnemonic) -> bool {
     use Mnemonic::*;
@@ -1891,7 +1894,7 @@ impl<'a> CodeGen<'a> {
         let text = self.buf.split_off(start);
         let plain = text.replace(X87P_OP, "_p(true, ");
         let other = text.replace(X87P_OP, "_p(false, ");
-        self.line(format!("if x87p {{\n{plain}}} else {{\n{other}}}"));
+        self.line(format!("{X87P_SEGMENT}{plain}}} else {{\n{other}}}"));
         self.buf.push_str(&rest);
     }
 
@@ -3018,6 +3021,59 @@ impl<'a> CodeGen<'a> {
                 );
             self.buf.push_str(&text);
         }
+        if mode.x87p {
+            self.x87p_generic(f.entry, start);
+        }
+    }
+
+    /// x87 (deusex-web issue 2620): in a function where nothing may change the control word
+    /// (its only X87P_REFRESH are the declarations at its entries: no call, fldcw, resumable
+    /// fault or interrupt serve), `x87p` is the entry's throughout. If it has a versioned
+    /// segment (version_x87_segment), the body, from `start`, becomes generic over it (`P`).
+    /// The wrapper tests the control word once and runs the plain instance, where every
+    /// segment's other version and every single operation's test fold away, so a caller
+    /// inlines about base's code. The other instance is a cold function of its own (f_X_s).
+    /// Versioning the segments inside the one body had doubled small functions' code, and LLVM
+    /// stopped inlining them: app_ray +10.8% instructions. A function with single operations
+    /// only keeps one body: its tests are cheap, and a second instance would double its code.
+    fn x87p_generic(&mut self, entry: u32, start: usize) {
+        let decl = format!("let mut {X87P_REFRESH}");
+        let text = &self.buf[start..];
+        if !text.contains(X87P_SEGMENT)
+            || text.matches(X87P_REFRESH).count() != text.matches(decl.as_str()).count()
+        {
+            return;
+        }
+        let name = Self::func_name(entry);
+        let text = self
+            .buf
+            .split_off(start)
+            .replacen(
+                &format!("{name}_b(ctx, entry)"),
+                &format!(
+                    "if x87_cw_plain(ctx.cpu.fpu.control) {{ {name}_b::<true>(ctx, entry) }} \
+                     else {{ {name}_s(ctx, entry) }}"
+                ),
+                1,
+            )
+            .replace(&decl, "let x87p = P;")
+            .replace(
+                &format!("fn {name}_b(ctx"),
+                &format!("fn {name}_b<const P: bool>(ctx"),
+            )
+            .replace(
+                &format!("fn {name}_r(ctx"),
+                &format!("fn {name}_r<const P: bool>(ctx"),
+            )
+            .replace(
+                &format!("return {name}_r(ctx, entry)"),
+                &format!("return {name}_r::<P>(ctx, entry)"),
+            );
+        self.buf.push_str(&text);
+        self.line(format!(
+            "#[cold]\n#[inline(never)]\nfn {name}_s(ctx: &mut Context, entry: u32) -> u32 {{ \
+             {name}_b::<false>(ctx, entry) }}\n"
+        ));
     }
 
     /// f_X itself, around its body f_X_b: the depth check (Context::depth, interrupt.rs). A call
