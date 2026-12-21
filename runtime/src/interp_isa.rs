@@ -38,19 +38,27 @@ thread_local! {
 thread_local! {
     /// The orderings of the host fences guest fence instructions have run on this thread, in
     /// order (issues 2439, 2646): tests_mfence checks the Mfence arm's without needing the host to
-    /// show a reordering, which a loaded machine may not do. Per thread, so other tests can't move it.
-    pub(crate) static HOST_FENCES: std::cell::RefCell<Vec<std::sync::atomic::Ordering>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// show a reordering, which a loaded machine may not do. Per thread, so other tests can't move
+    /// it. Noted only while a test has set it to Some (issue 2669): the litmus leaves it None, so
+    /// its mfence half runs no Vec push (and no regrowth copy) between the guest store and load
+    /// that its lfence half doesn't, only this check.
+    pub(crate) static HOST_FENCES: std::cell::RefCell<Option<Vec<std::sync::atomic::Ordering>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A guest fence's host ordering, passed through to the host fence and, under cfg(test), noted
-/// in HOST_FENCES (issue 2646). The ordering noted is the one the fence gets, as it is the
-/// fence's own argument; whether a fence runs at all with it (not deleted, not a compiler fence)
-/// a recorder can't see, and only tests_mfence's release litmus checks that.
+/// in HOST_FENCES while a test asks (issue 2646). The ordering noted is the one the fence gets,
+/// as it is the fence's own argument. What a recorder can't see, and only tests_mfence's
+/// release litmus checks (issue 2669), is whether a fence then runs with it: a deleted fence
+/// call, a compiler-only fence, or this helper noting SeqCst but returning a weaker ordering.
 #[inline(always)]
 fn host_fence_order(order: std::sync::atomic::Ordering) -> std::sync::atomic::Ordering {
     #[cfg(test)]
-    HOST_FENCES.with(|f| f.borrow_mut().push(order));
+    HOST_FENCES.with(|f| {
+        if let Some(noted) = f.borrow_mut().as_mut() {
+            noted.push(order);
+        }
+    });
     order
 }
 
