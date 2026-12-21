@@ -103,9 +103,13 @@ pub fn tick(ctx: &Context) {
     report(ctx);
 }
 
+/// The counting unit on wasm (no residency query there), and the fallback natively.
+const PAGE_FALLBACK: usize = 4096;
+
 /// The host's page size: mincore's unit (4 KB on x86-64 Linux, 16 KB on Apple silicon macOS and
-/// iOS). Natively from sysconf(_SC_PAGESIZE), once; a power of two, else 4096. On wasm, where
-/// there is no residency query, 4096 is just the counting unit.
+/// iOS). Natively from sysconf(_SC_PAGESIZE), checked once on first use: it must be a power of
+/// two of at least 4 KB (callers mask with `page.wrapping_neg()` and shift by its log2); anything
+/// else is logged and 4 KB is used. On wasm 4 KB is just the counting unit.
 fn page() -> usize {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -113,15 +117,20 @@ fn page() -> usize {
         *PAGE.get_or_init(|| {
             // SAFETY: sysconf only reads a system constant.
             let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            usize::try_from(p)
-                .ok()
-                .filter(|p| p.is_power_of_two())
-                .unwrap_or(4096)
+            match usize::try_from(p) {
+                Ok(p) if p.is_power_of_two() && p >= PAGE_FALLBACK => p,
+                _ => {
+                    log::warn!(
+                        "memstat: sysconf(_SC_PAGESIZE) = {p}: not a power of two >= 4096; counting 4 KB pages"
+                    );
+                    PAGE_FALLBACK
+                }
+            }
         })
     }
     #[cfg(target_family = "wasm")]
     {
-        4096
+        PAGE_FALLBACK
     }
 }
 
@@ -136,44 +145,52 @@ fn page_nonzero(p: &[u8]) -> bool {
 #[cfg(not(target_family = "wasm"))]
 fn pages(bytes: &[u8]) -> (usize, usize) {
     // Host pages: the guest memory's base needn't be page-aligned natively.
+    // page() is a power of two, so `page.wrapping_neg()` is the mask `!(page - 1)`.
     let page = page();
     let addr = bytes.as_ptr() as usize;
-    let start = addr & !(page - 1);
-    let end = (addr + bytes.len() + page - 1) & !(page - 1);
     if bytes.is_empty() {
         return (0, 0);
     }
-    let mut v = vec![0u8; (end - start) >> page.trailing_zeros()];
-    let r = unsafe {
-        libc::mincore(
-            start as *mut libc::c_void,
-            end - start,
-            v.as_mut_ptr().cast(),
-        )
+    // A slice never wraps the address space; these checks only keep the arithmetic total.
+    let Some(last) = addr.checked_add(bytes.len()) else {
+        return (0, 0);
     };
+    let start = addr & page.wrapping_neg();
+    let Some(end) = last.checked_next_multiple_of(page) else {
+        return (0, 0);
+    };
+    let len = end.saturating_sub(start);
+    let mut v = vec![0u8; len >> page.trailing_zeros()];
+    let r = unsafe { libc::mincore(start as *mut libc::c_void, len, v.as_mut_ptr().cast()) };
     if r != 0 {
         return (0, 0);
     }
-    let mut res = 0;
-    let mut nz = 0;
-    for (i, &b) in v.iter().enumerate() {
-        if b & 1 == 0 {
-            continue;
+    let mut res = 0usize;
+    let mut nz = 0usize;
+    // Host page i covers [start + i*page, start + (i+1)*page), clipped to the slice.
+    let mut lo_host = start;
+    for &b in &v {
+        let hi_host = lo_host.saturating_add(page);
+        if b & 1 != 0 {
+            res = res.saturating_add(1);
+            let lo = lo_host.max(addr).saturating_sub(addr);
+            let hi = hi_host.min(last).saturating_sub(addr);
+            if bytes.get(lo..hi).is_some_and(page_nonzero) {
+                nz = nz.saturating_add(1);
+            }
         }
-        res += 1;
-        let lo = (start + i * page).max(addr) - addr;
-        let hi = (start + (i + 1) * page).min(addr + bytes.len()) - addr;
-        if page_nonzero(&bytes[lo..hi]) {
-            nz += 1;
-        }
+        lo_host = hi_host;
     }
     (res, nz)
 }
 #[cfg(target_family = "wasm")]
 fn pages(bytes: &[u8]) -> (usize, usize) {
     (
-        bytes.len().div_ceil(page()),
-        bytes.chunks(page()).filter(|p| page_nonzero(p)).count(),
+        bytes.len().div_ceil(PAGE_FALLBACK),
+        bytes
+            .chunks(PAGE_FALLBACK)
+            .filter(|p| page_nonzero(p))
+            .count(),
     )
 }
 
@@ -230,17 +247,20 @@ pub fn report(ctx: &Context) {
         }
         prev = prev.max((m.addr as usize + m.size as usize).min(top));
     }
-    let resident_all = pages(&mem[..mem.len() & !(page() - 1)]).0;
+    let resident_all = mem
+        .get(..mem.len() & page().wrapping_neg())
+        .map_or(0, |m| pages(m).0);
+    let mb_pages = |n: usize| mb(n.saturating_mul(page()));
     log::info!(
         "memstat: guest top {:.1} MB; mapped {:.1} MB in {} mappings, nonzero {:.1} MB, resident {:.1} MB (whole guest {:.1} MB); outside mappings nonzero {:.1} MB resident {:.1} MB",
         mb(top),
         mb(total.1),
         total.0,
-        mb(total.2 * page()),
-        mb(total.3 * page()),
-        mb(resident_all * page()),
-        mb(outside.0 * page()),
-        mb(outside.1 * page()),
+        mb_pages(total.2),
+        mb_pages(total.3),
+        mb_pages(resident_all),
+        mb_pages(outside.0),
+        mb_pages(outside.1),
     );
     for (k, (n, size, nz, res)) in &kinds {
         if *size < 1 << 20 && *nz < 64 {
@@ -249,8 +269,8 @@ pub fn report(ctx: &Context) {
         log::info!(
             "memstat:   {k:<28} x{n:<4} reserved {:8.1} MB  nonzero {:8.1} MB  resident {:8.1} MB",
             mb(*size),
-            mb(nz * page()),
-            mb(res * page())
+            mb_pages(*nz),
+            mb_pages(*res)
         );
     }
     {
@@ -291,7 +311,7 @@ pub fn report(ctx: &Context) {
                 mb(size as usize),
                 mb((size - free) as usize),
                 mb(free as usize),
-                mb(nz * page()),
+                mb_pages(nz),
             );
         }
     }
