@@ -34,6 +34,26 @@ thread_local! {
     static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The orderings of the host fences guest fence instructions have run on this thread, in
+    /// order (issues 2439, 2646): tests_mfence checks the Mfence arm's without needing the host to
+    /// show a reordering, which a loaded machine may not do. Per thread, so other tests can't move it.
+    pub(crate) static HOST_FENCES: std::cell::RefCell<Vec<std::sync::atomic::Ordering>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A guest fence's host ordering, passed through to the host fence and, under cfg(test), noted
+/// in HOST_FENCES (issue 2646). The ordering noted is the one the fence gets, as it is the
+/// fence's own argument; whether a fence runs at all with it (not deleted, not a compiler fence)
+/// a recorder can't see, and only tests_mfence's release litmus checks that.
+#[inline(always)]
+fn host_fence_order(order: std::sync::atomic::Ordering) -> std::sync::atomic::Ordering {
+    #[cfg(test)]
+    HOST_FENCES.with(|f| f.borrow_mut().push(order));
+    order
+}
+
 /// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
 /// `interp-unimplemented`) and stop, naming it.
 #[cold]
@@ -1399,7 +1419,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
         // runs between them.
         Mfence if crate::interrupt::atomic_locked() => {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
+            std::sync::atomic::fence(host_fence_order(std::sync::atomic::Ordering::SeqCst))
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
@@ -1682,10 +1702,7 @@ fn fpu_set(ctx: &mut Context, i: &Dec, n: u32, v: f64) {
         OpKind::Memory => {
             let a = ea(ctx, i);
             match i.memory_size() {
-                MemorySize::Float32 => {
-                    let f = crate::x87_to_f32(ctx.cpu.fpu.control, v);
-                    ctx.memory.write::<f32>(a, f)
-                }
+                MemorySize::Float32 => ctx.memory.write::<f32>(a, v as f32),
                 MemorySize::Float64 => ctx.memory.write::<f64>(a, quiet_f64(v)),
                 MemorySize::Float80 => ctx.memory.write::<[u8; 10]>(a, crate::f64_to_f80(v)),
                 _ => unimplemented(ctx, i, "x87 memory operand"),
@@ -1771,13 +1788,11 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             } else {
                 (a, b)
             };
-            // PC and RC (fpu_pc.rs, issue 2463).
-            let cw = ctx.cpu.fpu.control;
             let v = match m {
-                Fadd | Faddp => crate::x87_add(cw, a, b),
-                Fsub | Fsubp | Fsubr | Fsubrp => crate::x87_sub(cw, a, b),
-                Fmul | Fmulp => crate::x87_mul(cw, a, b),
-                _ => crate::x87_div(cw, a, b),
+                Fadd | Faddp => a + b,
+                Fsub | Fsubp | Fsubr | Fsubrp => a - b,
+                Fmul | Fmulp => a * b,
+                _ => a / b,
             };
             // A NaN result is the x87's, not the host's or the build's (sse.rs x87_nan64).
             let v = if v.is_nan() {
@@ -1797,14 +1812,13 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fimul | Fiadd | Fisub | Fisubr | Fidiv | Fidivr => {
             let n = get_int(ctx, i, 0) as f64;
             let s = st0(ctx);
-            let cw = ctx.cpu.fpu.control;
             let v = match m {
-                Fimul => crate::x87_mul(cw, s, n),
-                Fiadd => crate::x87_add(cw, s, n),
-                Fisub => crate::x87_sub(cw, s, n),
-                Fisubr => crate::x87_sub(cw, n, s),
-                Fidiv => crate::x87_div(cw, s, n),
-                _ => crate::x87_div(cw, n, s),
+                Fimul => s * n,
+                Fiadd => s + n,
+                Fisub => s - n,
+                Fisubr => n - s,
+                Fidiv => s / n,
+                _ => n / s,
             };
             let v = if v.is_nan() {
                 f64::from_bits(x87_nan64(s.to_bits(), n.to_bits()))
@@ -1850,12 +1864,12 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.set(0, x.sin());
             ctx.cpu.fpu.push(x.cos());
         }
-        // PC and RC (fpu_pc.rs, issue 2463). A NaN result is x86's, not the host's or the build's:
-        // quiet(x) for a NaN, else the default NaN (fsqrt of a negative); probed with the host's
-        // fsqrt (theseus-jit tests_lowered3 x87_sqrt_hardware).
+        // A NaN result is x86's, not the host's or the build's: quiet(x) for a NaN, else the
+        // default NaN (fsqrt of a negative); probed with the host's fsqrt (theseus-jit
+        // tests_lowered3 x87_sqrt_hardware).
         Fsqrt => {
             let x = st0(ctx);
-            let r = crate::x87_sqrt(ctx.cpu.fpu.control, x);
+            let r = x.sqrt();
             let r = if r.is_nan() {
                 f64::from_bits(x86_nan64(x.to_bits(), x.to_bits()))
             } else {
@@ -1934,7 +1948,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Ffree => {}
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
         Fninit => {
-            ctx.cpu.fpu.set_control(0x037f);
+            ctx.cpu.fpu.control = 0x037f;
             ctx.cpu.fpu.cc = 0;
             ctx.cpu.fpu.st_top = 8;
         }
@@ -1962,10 +1976,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             let v = ctx.cpu.fpu.control as u32;
             set(ctx, i, 0, v);
         }
-        Fldcw => {
-            let cw = get(ctx, i, 0) as u16;
-            ctx.cpu.fpu.set_control(cw);
-        }
+        Fldcw => ctx.cpu.fpu.control = get(ctx, i, 0) as u16,
         Fpatan => {
             let t = st0(ctx);
             ctx.cpu.fpu.pop();

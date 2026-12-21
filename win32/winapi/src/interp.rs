@@ -23,9 +23,6 @@ use runtime::{Memory, ModuleData};
 /// Read the configuration from the environment (the page's on the web).
 pub fn configure() {
     use runtime::interp_api::*;
-    // What the x87 model computes differently (PC = 64 at 53 bits, the extended exponent range
-    // at PC = 24; runtime fpu_pc.rs, issue 2463) goes to the faked registry, kind "differs".
-    runtime::set_x87_notice(crate::faked::hit_dyn);
     let var = |k: &str| host::env_var(k);
     if var("THESEUS_INTERP").as_deref() == Some("0") {
         set_enabled(false);
