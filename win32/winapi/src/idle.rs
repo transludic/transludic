@@ -269,8 +269,40 @@ thread_local! {
     static STATS: RefCell<Stats> = RefCell::new(Stats::default());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's clock for this thread (host µs), in place of the host's (idle_tests_yield.rs
+    /// on_test_clock): now_us reads it, a wait moves it on by the wait's length (sleep_us), and
+    /// yields may wait however coarse the host clock read when CONFIG was made (limits). On the
+    /// host's clock, a loaded test machine's preemptions decide what waits (issue 2532).
+    static TEST_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 fn now_us() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_CLOCK.get() {
+        return now;
+    }
     host::host().time_ns() / 1000
+}
+
+/// CONFIG's limits; on a test's clock (TEST_CLOCK), those of a fine (1 µs) host clock.
+fn limits() -> Limits {
+    #[cfg(test)]
+    if TEST_CLOCK.get().is_some() {
+        let mut l = CONFIG.limits;
+        l.with_step(1);
+        return l;
+    }
+    CONFIG.limits
+}
+
+/// A spinning poll's or yield's wait: `wait` µs with the GIL let go. A test's clock
+/// (TEST_CLOCK) moves on by as much.
+fn sleep_us(wait: u64) {
+    crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
+    #[cfg(test)]
+    TEST_CLOCK.set(TEST_CLOCK.get().map(|now| now.saturating_add(wait)));
 }
 
 /// The program did something besides polling (see the module comment). Not counted from a
@@ -407,7 +439,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
     }
     let mut streak = STREAK.get();
     let gap = entered.saturating_sub(streak.last);
-    let l = config.limits;
+    let l = limits();
     let gap_limit = match what {
         Poll::Peek => l.gap_us,
         Poll::Yield => l.yield_gap_us,
@@ -428,7 +460,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
             config.wait_us,
         );
         if wait > 0 {
-            crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
+            sleep_us(wait);
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
             streak.after_wait(what, now_us());
             waited = true;
@@ -473,20 +505,16 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
         return false;
     }
     let now = now_us();
+    let limits = limits();
     let mut streak = YIELD_STREAK.get();
     let gap = now.saturating_sub(streak.last);
-    let (spinning, ended) = streak.poll(now, config.limits.spin_us, config.limits.yield_gap_us);
+    let (spinning, ended) = streak.poll(now, limits.spin_us, limits.yield_gap_us);
     if config.stats {
         record(Poll::Yield, now, gap, ended.unwrap_or(0));
     }
     // Not under THESEUS_IDLE=clock (only clock reads wait there: see the module comment).
     let mut waited = false;
-    if config.on
-        && config.limits.yields_wait
-        && spinning
-        && config.peek_waits
-        && !messages_waiting(ctx)
-    {
+    if config.on && limits.yields_wait && spinning && config.peek_waits && !messages_waiting(ctx) {
         let due = crate::hooks::next_timer_in(now.div_euclid(1000) as u32);
         let wait = wait_us(Poll::Yield, now, due, config.wait_us);
         if wait > 0 {
@@ -498,7 +526,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
                 "Sleep(0)/SwitchToThread: a loop of yields with nothing else to run sleeps up to \
                  0.5 ms (Wine and Windows return at once and keep the core busy)"
             );
-            crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
+            sleep_us(wait);
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
             streak.after_wait(Poll::Yield, now_us());
             waited = true;
