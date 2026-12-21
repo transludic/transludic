@@ -385,3 +385,77 @@ pub fn Module32FirstW(ctx: &mut Context, hSnapshot: u32, lpme: u32) -> bool {
 pub fn Module32NextW(ctx: &mut Context, hSnapshot: u32, lpme: u32) -> bool {
     module_next(ctx, hSnapshot, lpme, false, true)
 }
+
+/// sizeof(SYSTEM_PROCESS_INFORMATION) up to its ti[] array and sizeof(SYSTEM_THREAD_INFORMATION),
+/// 32-bit (winternl.h offsets: ti at 0xb8, ClientId at 0x20 of a 0x40-byte thread entry).
+const SPI_HEADER_SIZE: u32 = 0xb8;
+const STI_SIZE: u32 = 0x40;
+
+/// NtQuerySystemInformation(SystemProcessInformation, 5): this process's
+/// SYSTEM_PROCESS_INFORMATION, its threads (ti[]) in creation order as the TH32CS_SNAPTHREAD
+/// snapshot lists them (toolhelp.c get_id_thread compares the two), then its image name
+/// (ProcessName.Buffer points there). Returns (status, the bytes needed); a buffer smaller than
+/// that is STATUS_INFO_LENGTH_MISMATCH with nothing written (a NULL buffer of size 0 included,
+/// the size query get_id_thread starts with).
+// Wine: dlls/ntdll/unix/system.c get_system_process_info (entry size rounded up to 8;
+// NextEntryOffset 0 for the last; dwThreadCount, dwBasePriority, the pid and parent pid, each
+// thread's ClientId and priorities; the name after the threads, NUL-terminated)
+pub(crate) fn system_process_info(ctx: &mut Context, info: u32, size: u32) -> (u32, u32) {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+    crate::faked::faked!(
+        kind: "differs",
+        "ntdll",
+        "NtQuerySystemInformation(SystemProcessInformation): only this process and its threads (no idle, System or other processes); times, VM/IO counters and handle count 0"
+    );
+    let me = super::extra::current_process_id();
+    let threads = live_threads();
+    let name: Vec<u16> = super::dll::module_path(0)
+        .map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_string())
+        .unwrap_or_default()
+        .encode_utf16()
+        .collect();
+    let count = u32::try_from(threads.len()).unwrap_or(u32::MAX);
+    let name_len = u32::try_from(name.len()).unwrap_or(0);
+    let names_at = SPI_HEADER_SIZE.saturating_add(count.saturating_mul(STI_SIZE));
+    let len = names_at
+        .saturating_add(name_len.saturating_add(1).saturating_mul(2))
+        .saturating_add(7)
+        & !7;
+    if size < len {
+        return (STATUS_INFO_LENGTH_MISMATCH, len);
+    }
+    // The header's u32 words (SPI_HEADER_SIZE / 4), then each thread's (STI_SIZE / 4), then the
+    // name and the padding to `len`.
+    let mut hdr = [0u32; 46];
+    for (word, v) in [
+        (1, count), // dwThreadCount (NextEntryOffset 0: the only entry)
+        // ProcessName: Length, MaximumLength (u16s), then Buffer
+        (14, (name_len << 1) | (name_len.wrapping_add(1) << 17)),
+        (15, info.wrapping_add(names_at)),
+        (16, NORMAL_BASE_PRIORITY),              // dwBasePriority
+        (17, me),                                // UniqueProcessId
+        (18, super::child::parent_process_id()), // ParentProcessId
+        (20, 1), // SessionId: Windows' interactive session (Vista on; 0 is the services')
+    ] {
+        if let Some(w) = hdr.get_mut(word) {
+            *w = v;
+        }
+    }
+    let mut out: Vec<u8> = hdr.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for &tid in &threads {
+        // KernelTime, UserTime, CreateTime, dwTickCount, StartAddress (8 words), ClientId
+        // (UniqueProcess, UniqueThread), dwCurrentPriority, dwBasePriority, then 4 more words.
+        let words = std::iter::repeat_n(0u32, 8)
+            .chain([me, tid, NORMAL_BASE_PRIORITY, NORMAL_BASE_PRIORITY])
+            .chain(std::iter::repeat_n(0, 4));
+        out.extend(words.flat_map(u32::to_le_bytes));
+    }
+    out.extend(name.iter().chain(&[0]).flat_map(|u| u.to_le_bytes()));
+    out.resize(len as usize, 0);
+    if info == 0 || !crate::guest::write_bytes(&mut ctx.memory, info, &out) {
+        return (STATUS_ACCESS_VIOLATION, len);
+    }
+    (STATUS_SUCCESS, len)
+}

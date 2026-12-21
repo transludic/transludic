@@ -62,6 +62,7 @@ mod profile_wine;
 mod resource;
 mod seh;
 mod share;
+mod shortname;
 mod state;
 mod strings;
 mod sync;
@@ -215,6 +216,8 @@ mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
 #[cfg(test)]
+mod tests_find_altname;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
@@ -287,6 +290,10 @@ mod tests_rsrc_bounds;
 #[cfg(test)]
 mod tests_share;
 #[cfg(test)]
+mod tests_shortname;
+#[cfg(test)]
+mod tests_shortname_overlay;
+#[cfg(test)]
 mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startupinfo;
@@ -302,6 +309,8 @@ mod tests_sweep3;
 mod tests_sync_alias;
 #[cfg(test)]
 mod tests_sync_open;
+#[cfg(test)]
+mod tests_sysproc;
 #[cfg(test)]
 mod tests_teblocale;
 #[cfg(test)]
@@ -322,6 +331,10 @@ mod tests_tlj6;
 mod tests_tlj_review;
 #[cfg(test)]
 mod tests_toolhelp;
+#[cfg(test)]
+mod tests_unc_long;
+#[cfg(test)]
+mod tests_unc_short;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]
