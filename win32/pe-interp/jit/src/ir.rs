@@ -110,13 +110,21 @@ pub const EXIT_RET: u32 = 4;
 /// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
 /// (5 and 6 are front.rs's EXIT_POLL and EXIT_SMC.)
 pub const EXIT_ENTRY: u32 = 7;
-/// tc's flavour only: a call returned to `pc`, not its return address; out as EXIT_RET would
-/// (`pc` is where to go on), the runtime marking the unwind (runtime tcir.rs, issue 2433).
+/// tc's flavour only: a call returned to `pc`, not its return address, or a divide error's
+/// handler goes on at `pc` (Op::DivError); out as EXIT_RET would (`pc` is where to go on), the
+/// runtime marking the unwind (runtime tcir.rs, issue 2433).
 pub const EXIT_UNWIND: u32 = 8;
 /// tc: the instruction at `pc` starts a block of the function and the compiled code doesn't run
 /// it (a trap): the runtime runs it in the interpreter, as Rust mode's translation gap does, and
 /// goes on where that ends. (EXIT_NEXT there would dispatch straight back into the function.)
 pub const EXIT_GAP: u32 = 9;
+/// tc: the instruction at `pc` is a trap (int3, int1, ud2, hlt, int n; a retf to another code
+/// segment), which the compiled code leaves to the runtime as Rust mode's translation gap
+/// does: the state written back, it calls `tcir_trap(st, pc)`, which does what the
+/// interpreter's step there does (the `interp-unimplemented` report and panic, or the
+/// instruction run), and leaves with the exit it returns. llvm.rs turns it into that call: the
+/// kind never reaches the runtime.
+pub const EXIT_TRAP: u32 = 10;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -247,6 +255,22 @@ pub enum Op {
     /// (the one Rust mode's codegen/fpu.rs calls), and the locals come back. tc only
     /// (`tcir_fpu_image`: a helper call, as in Rust mode).
     FpuImage(FpuImage, V),
+    /// A divide error at the div/idiv `at` when `bad` is nonzero, as Rust mode delivers it (tc
+    /// func.rs func_divide_error): `state` and the x87/vector locals go to the runtime CPU and
+    /// `tcir_divide_error(st, at, next, y, op)` calls Context::divide_error. Its result: `next`,
+    /// the state (the handler's, or the truncated quotient and remainder written with no
+    /// handler) comes back and the block carries on, the front end selecting the state
+    /// struct's registers and flags where `bad`; any other address, the function leaves with
+    /// EXIT_UNWIND there. `y`: the divisor (operand size, zero-extended); `op`: the operand size
+    /// in bytes, bit 8 set for idiv. tc only.
+    DivError {
+        bad: V,
+        y: V,
+        op: u32,
+        at: u32,
+        next: u32,
+        state: [V; NP],
+    },
     /// A promoted local slot (tc: a guest stack slot).
     LoadSlot(u32),
     StoreSlot(u32, V),
@@ -355,6 +379,14 @@ pub enum X87 {
     /// the value: the condition codes (runtime fpu.rs FPU::remainder, native-exact) through
     /// `tcir_fprem` and `tcir_fprem_cc`. The front end stores them in S_FCC.
     Prem(bool),
+    // irsimd: fcomi, fucomi (and their popping forms), fcmovcc (tc only).
+    /// The value: st(0) compared with st(i) as flag bits, as runtime sse.rs ucomi (fcomi,
+    /// fucomi): ZF|PF|CF (0x45) unordered, CF (1) less, ZF (0x40) equal, 0 greater. The front
+    /// end merges them into the flags (OF SF cleared, the rest kept) and pops for fcomip.
+    Comi(u32),
+    /// st(0) = st(i) when the condition (non-zero) holds (fcmovcc; st(i) past the end is
+    /// st[7], as FPU::get).
+    Cmov(V, u32),
 }
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
@@ -438,17 +470,22 @@ pub enum FpuImage {
     Ldenv(bool),
     Save(bool),
     Rstor(bool),
+    // irsimd: fxsave, fxrstor's 512-byte image (x87, MMX, xmm0-7, MXCSR): operation words 8, 9.
+    FxSave,
+    FxRstor,
 }
 
 impl FpuImage {
     /// `tcir_fpu_image`'s operation word: bits 0-1 the operation in the order above, bit 2 the
-    /// 32-bit image.
+    /// 32-bit image; fxsave 8, fxrstor 9.
     pub fn code(self) -> u32 {
         let (k, wide) = match self {
             FpuImage::Stenv(w) => (0, w),
             FpuImage::Ldenv(w) => (1, w),
             FpuImage::Save(w) => (2, w),
             FpuImage::Rstor(w) => (3, w),
+            FpuImage::FxSave => return 8,
+            FpuImage::FxRstor => return 9,
         };
         k | (wide as u32) << 2
     }
@@ -512,6 +549,7 @@ impl X87 {
                 // irsimd:
                 | X87::Xam
                 | X87::Prem(_)
+                | X87::Comi(_)
         )
     }
 }
@@ -546,14 +584,28 @@ pub struct Region {
     pub entries: Vec<(u32, B)>,
 }
 
+/// tc's coverage columns for one region (`Region::helper_ops`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HelperOps {
+    /// Ops lowered as a call to the runtime helper Rust mode uses: rdtsc, rcp/rsqrt, f2xm1 ..
+    /// fyl2xp1, fprem, the x87 images, the atomic swap, divide errors.
+    pub helpers: u32,
+    /// Of `helpers`, the divide errors (`Op::DivError`, Context::divide_error in place).
+    pub divide: u32,
+    /// Of `helpers`, the traps (EXIT_TRAP: `tcir_trap`, the interpreter step's report in
+    /// place).
+    pub traps: u32,
+    /// Exits for the interpreter to step one instruction where Rust mode has a translation gap
+    /// (EXIT_GAP).
+    pub steps: u32,
+}
+
 impl Region {
-    /// tc's coverage columns: the ops lowered as a call to the runtime helper Rust mode uses
-    /// (rdtsc, rcp/rsqrt, f2xm1 .. fyl2xp1, fprem, the x87 images, the atomic swap), and the exits
-    /// for the interpreter to step one instruction where Rust mode has a translation gap
-    /// (EXIT_GAP: a trap, a divide error first in a block).
-    pub fn helper_ops(&self) -> (u32, u32) {
+    /// tc's coverage columns (`HelperOps`).
+    pub fn helper_ops(&self) -> HelperOps {
         let gap = |t: &Target| matches!(t, Target::Out(e) if e.kind == EXIT_GAP);
-        let (mut helpers, mut steps) = (0, 0);
+        let trap = |t: &Target| matches!(t, Target::Out(e) if e.kind == EXIT_TRAP);
+        let mut h = HelperOps::default();
         for op in self.blocks.iter().flat_map(|b| &b.ops) {
             match op {
                 Op::Rdtsc
@@ -562,12 +614,20 @@ impl Region {
                 | Op::Swap { .. }
                 | Op::X87(X87::Rt(_))
                 // irsimd: fprem, fprem1 (tcir_fprem).
-                | Op::X87(X87::Prem(_)) => helpers += 1,
-                Op::Br(t) | Op::BrIf(_, t) if gap(t) => steps += 1,
+                | Op::X87(X87::Prem(_)) => h.helpers += 1,
+                Op::DivError { .. } => {
+                    h.helpers += 1;
+                    h.divide += 1;
+                }
+                Op::Br(t) | Op::BrIf(_, t) if trap(t) => {
+                    h.helpers += 1;
+                    h.traps += 1;
+                }
+                Op::Br(t) | Op::BrIf(_, t) if gap(t) => h.steps += 1,
                 _ => {}
             }
         }
-        (helpers, steps)
+        h
     }
 }
 
@@ -671,6 +731,15 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 }
                 Op::RdtscHi(x) => ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::Rdtsc)),
                 Op::RtF32(_, x) | Op::FpuImage(_, x) => ok_v(*x, i),
+                Op::DivError {
+                    bad, y, op, state, ..
+                } => {
+                    matches!(op & 0xff, 1 | 2 | 4)
+                        && op >> 9 == 0
+                        && ok_v(*bad, i)
+                        && ok_v(*y, i)
+                        && state.iter().all(|&a| ok_v(a, i))
+                }
                 Op::FCmp64(b, v) => {
                     matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)
                         && v.iter().all(|x| ok_v(*x, i))
@@ -693,6 +762,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF80(x, y, z)) => ok_v(*x, i) && ok_v(*y, i) && ok_v(*z, i),
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
+                // irsimd:
+                Op::X87(X87::Comi(k)) => *k < 8,
+                Op::X87(X87::Cmov(c, k)) => ok_v(*c, i) && *k < 8,
                 Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
                 Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
                 Op::Sd(Sd::Arith(_, d, src) | Sd::ArithHi(_, d, src) | Sd::Cmp(d, src)) => {

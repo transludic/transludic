@@ -40,6 +40,12 @@ pub fn set_entry_hook(_: EntryHookFn) {}
 pub fn set_thread_exit_hook(_: fn()) {}
 pub fn thread_exiting() {}
 
+/// tc IR's trap helper (see interp.rs): without the interpreter, Rust mode's translation gap
+/// at the trap, a failure naming it.
+pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
+    crate::tcir::TrapGo::Ret(translation_gap(ctx, pc, "a trap (tc IR)"))
+}
+
 /// tc's translation gap (see interp.rs): without the interpreter, a failure naming the
 /// instruction tc couldn't translate.
 #[cold]

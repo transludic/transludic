@@ -285,7 +285,11 @@ impl<'a> CodeGen<'a> {
             }
             // MXCSR: round-to-nearest with all exceptions masked is all we model.
             Stmxcsr => self.line(set_mem("u32".into(), self.gen_addr(instr), "0x1f80".into())),
-            Ldmxcsr => {}
+            // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
+            Ldmxcsr => {
+                let v = self.read_mem(instr, "u32");
+                self.line(format!("ldmxcsr({v});"));
+            }
             _ => return false,
         }
         true

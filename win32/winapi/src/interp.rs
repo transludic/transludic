@@ -26,6 +26,8 @@ pub fn configure() {
     // What the x87 model computes differently (PC = 64 at 53 bits, the extended exponent range
     // at PC = 24; runtime fpu_pc.rs, issue 2463) goes to the faked registry, kind "differs".
     runtime::set_x87_notice(crate::faked::hit_dyn);
+    // Faked features the runtime finds (an MXCSR mode ldmxcsr asks for) go to the registry too.
+    runtime::set_faked(crate::faked::hit_dyn);
     let var = |k: &str| host::env_var(k);
     if var("THESEUS_INTERP").as_deref() == Some("0") {
         set_enabled(false);

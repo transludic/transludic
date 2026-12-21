@@ -29,6 +29,8 @@ mod sse;
 /// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_fpu_native;
 pub mod vga_planar;
 // Used by the interpreter and tcir; unused only in a build with neither.
 #[cfg_attr(
@@ -109,7 +111,8 @@ pub use exe::{register_data_import, take_data_imports};
 pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
-    FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
+    FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
+    ldmxcsr, set_faked,
 };
 pub use fpu_pc::{
     NoticeFn, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw, set_x87_notice,

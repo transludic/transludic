@@ -14,7 +14,8 @@
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use crate::fpu::FPU;
+use crate::fault::{divide_truncated, set_quotient};
+use crate::fpu::{FPU, ldmxcsr};
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;
@@ -895,47 +896,11 @@ fn divide(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             match ctx.divide_error(ip, next, y == 0) {
                 Some(to) if to == next => return Some(Flow::Next),
                 Some(to) => return Some(Flow::Jump(to)),
-                None => match (size, signed) {
-                    (1, false) => {
-                        let (q, m) = div8_truncated(ax, y as u8);
-                        (q as u32, m as u32)
-                    }
-                    (2, false) => {
-                        let (q, m) = div16_truncated(dx_ax, y as u16);
-                        (q as u32, m as u32)
-                    }
-                    (_, false) => div32_truncated(edx_eax, y),
-                    (1, true) => {
-                        let (q, m) = idiv8_truncated(ax as i16, y as i8);
-                        (q as u8 as u32, m as u8 as u32)
-                    }
-                    (2, true) => {
-                        let (q, m) = idiv16_truncated(dx_ax as i32, y as i16);
-                        (q as u16 as u32, m as u16 as u32)
-                    }
-                    (_, true) => {
-                        let (q, m) = idiv32_truncated(edx_eax as i64, y as i32);
-                        (q as u32, m as u32)
-                    }
-                },
+                None => divide_truncated(size, signed, (ax, dx_ax, edx_eax), y),
             }
         }
     };
-    let r = &mut ctx.cpu.regs;
-    match size {
-        1 => {
-            r.set_al(q as u8);
-            r.set_ah(m as u8);
-        }
-        2 => {
-            r.set_ax(q as u16);
-            r.set_dx(m as u16);
-        }
-        _ => {
-            r.eax = q;
-            r.edx = m;
-        }
-    }
+    set_quotient(&mut ctx.cpu.regs, size, q, m);
     Some(Flow::Next)
 }
 
@@ -1914,7 +1879,8 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Ftst => ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&0.0)),
-        Fxam => ctx.cpu.fpu.cc = FPU::examine(st0(ctx)),
+        // st(0) as an 80-bit register holds it, or empty (runtime fpu.rs examine_st0).
+        Fxam => ctx.cpu.fpu.cc = ctx.cpu.fpu.examine_st0(),
         Fcompp | Fucompp => {
             ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&ctx.cpu.fpu.get(1)));
             ctx.cpu.fpu.pop();
@@ -2643,7 +2609,11 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
             let a = ea(ctx, i);
             ctx.memory.write::<u32>(a, 0x1f80);
         }
-        Ldmxcsr => {}
+        // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
+        Ldmxcsr => {
+            let v = get(ctx, i, 0);
+            ldmxcsr(v);
+        }
         _ => return false,
     }
     true

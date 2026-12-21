@@ -667,6 +667,28 @@ fn cache_budget_stats(budget: usize) -> (usize, u64) {
     (CACHE_BYTES.get(), FLUSHES.get())
 }
 
+/// tc IR's trap helper (tcir.rs `tcir_trap`): the interpreter's step at `pc`. An instruction
+/// it has no arm for here (int3, int1, ud2, hlt; int n outside a DOS program) gets the same
+/// report (THESEUS_FAIL kind `interp-unimplemented`) and the same panic, from the same function
+/// (interp_isa.rs `unimplemented`); one it runs (retf to another code segment) is run, and
+/// where to go on returned. int n in a DOS program is left for a translation gap to run.
+pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
+    use crate::tcir::TrapGo;
+    use iced_x86::Mnemonic;
+    let (i, _) = decode_at(ctx, pc);
+    match i.mnemonic() {
+        Mnemonic::Int if crate::dos::installed() => TrapGo::Gap,
+        Mnemonic::Int | Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt => {
+            isa::unimplemented(ctx, &i, "")
+        }
+        _ => match isa::step(ctx, &i) {
+            Flow::Next => TrapGo::Jump(i.next_ip32()),
+            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
+            Flow::Ret(t) => TrapGo::Ret(t),
+        },
+    }
+}
+
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
     let bytes = ctx.memory.read::<[u8; 15]>(pc);
     let mut d = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE);
