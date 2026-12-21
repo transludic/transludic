@@ -173,8 +173,18 @@ impl<'a> CodeGen<'a> {
                 let (op0, op1) = (self.get_op(instr, 0), self.get_op(instr, 1));
                 self.line(format!("let (old, other) = ({op0}, {op1});"));
                 self.line(format!("let sum = add(old, other, &mut ctx.cpu.flags);"));
-                self.line(self.set_op(instr, 1, "old".into()));
-                self.line(self.set_op(instr, 0, "sum".into()));
+                let mut sets = [
+                    self.set_op(instr, 1, "old".into()),
+                    self.set_op(instr, 0, "sum".into()),
+                ];
+                // Memory first: the source register may be in its address, which the processor
+                // forms once. A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
+                if instr.op0_kind() == iced_x86::OpKind::Memory {
+                    sets.reverse();
+                }
+                for s in sets {
+                    self.line(s);
+                }
             }
 
             // cmpxchg: compare the accumulator with dest; equal: dest = src, else acc = dest.

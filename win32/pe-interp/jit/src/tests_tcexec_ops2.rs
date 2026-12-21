@@ -893,6 +893,477 @@ fn locked_is_atomic() {
     }
 }
 
+// ---- xadd, cmpxchg, cmpxchg8b (host CPU).
+
+/// The native runs' copy of the data window: a misaligned locked operand stays inside one cache
+/// line (a locked access across two is slow, or refused, on some hosts).
+#[repr(align(64))]
+struct Window([u8; DATA_LEN as usize]);
+
+/// Where the aligned and the misaligned memory operands are, in the data window.
+const CX_AT: u32 = 0x100;
+const CX_OFF: u32 = 0x143;
+
+/// `CX_FORMS`' instructions: a the accumulator (eax), c the source (ecx), d the register
+/// destination (edx). The rest use one register twice, a high byte, or a register that is in the
+/// address too (issue 2738: the processor forms it once; `cx_setup` gives those registers).
+const CX_FORMS: [&str; 17] = [
+    "xadd [m], c",
+    "cmpxchg [m], c",
+    "xadd [m+3], c",
+    "cmpxchg [m+3], c",
+    "xadd a, a",
+    "cmpxchg a, c",
+    "cmpxchg d, a",
+    "xadd d, c",
+    "cmpxchg d, c",
+    "cmpxchg [a], c",
+    "xadd al, ah",
+    "cmpxchg ah, cl",
+    "cmpxchg cl, ch",
+    "cmpxchg [m], a",
+    "xadd [c], c",
+    "xadd [c], ch",
+    "xadd [a+c*4], c",
+];
+
+/// The host's `CX_FORMS[form]` of `bytes`-byte operands, a memory one at `p`, on eax, ecx and
+/// edx from flags `f`: the registers and the flags after it.
+fn native_cx(form: usize, bytes: u32, p: *mut u8, r: [u32; 3], f: u32) -> ([u32; 3], u32) {
+    use std::arch::asm;
+    let f = (f & SETTABLE) as u64;
+    let [mut a, mut c, mut d] = r;
+    let out: u64;
+    macro_rules! go {
+        ($ins:literal) => {
+            // SAFETY: `p` points at `bytes` writable bytes; the flags are put back (DF clear).
+            unsafe {
+                asm!("pushfq", "push {f}", "popfq", $ins, "pushfq", "pop {o}", "popfq",
+                    f = in(reg) f, o = out(reg) out, in("rsi") p,
+                    inout("eax") a, inout("ecx") c, inout("edx") d)
+            }
+        };
+    }
+    match (form, bytes) {
+        (0 | 2 | 14 | 16, 1) => go!("lock xadd byte ptr [rsi], cl"),
+        (0 | 2 | 14 | 16, 2) => go!("lock xadd word ptr [rsi], cx"),
+        (0 | 2 | 14 | 16, _) => go!("lock xadd dword ptr [rsi], ecx"),
+        (1 | 3 | 9, 1) => go!("lock cmpxchg byte ptr [rsi], cl"),
+        (1 | 3 | 9, 2) => go!("lock cmpxchg word ptr [rsi], cx"),
+        (1 | 3 | 9, _) => go!("lock cmpxchg dword ptr [rsi], ecx"),
+        (4, 1) => go!("xadd al, al"),
+        (4, 2) => go!("xadd ax, ax"),
+        (4, _) => go!("xadd eax, eax"),
+        (5, 1) => go!("cmpxchg al, cl"),
+        (5, 2) => go!("cmpxchg ax, cx"),
+        (5, _) => go!("cmpxchg eax, ecx"),
+        (6, 1) => go!("cmpxchg dl, al"),
+        (6, 2) => go!("cmpxchg dx, ax"),
+        (6, _) => go!("cmpxchg edx, eax"),
+        (7, 1) => go!("xadd dl, cl"),
+        (7, 2) => go!("xadd dx, cx"),
+        (7, _) => go!("xadd edx, ecx"),
+        (8, 1) => go!("cmpxchg dl, cl"),
+        (8, 2) => go!("cmpxchg dx, cx"),
+        (8, _) => go!("cmpxchg edx, ecx"),
+        (10, _) => go!("xadd al, ah"),
+        (11, _) => go!("cmpxchg ah, cl"),
+        (12, _) => go!("cmpxchg cl, ch"),
+        (15, _) => go!("lock xadd byte ptr [rsi], ch"),
+        (_, 1) => go!("lock cmpxchg byte ptr [rsi], al"),
+        (_, 2) => go!("lock cmpxchg word ptr [rsi], ax"),
+        _ => go!("lock cmpxchg dword ptr [rsi], eax"),
+    }
+    ([a, c, d], out as u32)
+}
+
+/// Where a form's memory operand is, in the data window.
+fn cx_off(form: usize) -> u32 {
+    if matches!(form, 2 | 3) { CX_OFF } else { CX_AT }
+}
+
+/// The registers in a form's address (arithmetic flags lost).
+fn cx_setup(a: &mut CodeAssembler, form: usize) -> Result<(), IcedError> {
+    match form {
+        9 => a.lea(eax, dword_ptr(esi + CX_AT)),
+        14 | 15 => a.lea(ecx, dword_ptr(esi + CX_AT)),
+        16 => {
+            a.and(ecx, 0x3f)?;
+            a.imul_3(eax, ecx, -4)?;
+            a.lea(eax, dword_ptr(eax + esi + CX_AT))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// eax and ecx after `cx_setup`, from those before it.
+fn cx_regs(form: usize, [a, c]: [u32; 2]) -> [u32; 2] {
+    let at = DATA + CX_AT;
+    match form {
+        9 => [at, c],
+        14 | 15 => [a, at],
+        16 => [at - 4 * (c & 0x3f), c & 0x3f],
+        _ => [a, c],
+    }
+}
+
+/// `CX_FORMS[form]` in guest code, `lock`-prefixed or not.
+fn cx_body(a: &mut CodeAssembler, form: usize, bytes: u32, lock: bool) -> Result<(), IcedError> {
+    let at = match form {
+        2 | 3 => esi + CX_OFF,
+        9 => eax + 0,
+        14 | 15 => ecx + 0,
+        16 => eax + ecx * 4,
+        _ => esi + CX_AT,
+    };
+    let (m8, m16, m32) = (byte_ptr(at), word_ptr(at), dword_ptr(at));
+    let a = if lock { a.lock() } else { a };
+    match (form, bytes) {
+        (0 | 2 | 14 | 16, 1) => a.xadd(m8, cl),
+        (0 | 2 | 14 | 16, 2) => a.xadd(m16, cx),
+        (0 | 2 | 14 | 16, _) => a.xadd(m32, ecx),
+        (1 | 3 | 9, 1) => a.cmpxchg(m8, cl),
+        (1 | 3 | 9, 2) => a.cmpxchg(m16, cx),
+        (1 | 3 | 9, _) => a.cmpxchg(m32, ecx),
+        (4, 1) => a.xadd(al, al),
+        (4, 2) => a.xadd(ax, ax),
+        (4, _) => a.xadd(eax, eax),
+        (5, 1) => a.cmpxchg(al, cl),
+        (5, 2) => a.cmpxchg(ax, cx),
+        (5, _) => a.cmpxchg(eax, ecx),
+        (6, 1) => a.cmpxchg(dl, al),
+        (6, 2) => a.cmpxchg(dx, ax),
+        (6, _) => a.cmpxchg(edx, eax),
+        (7, 1) => a.xadd(dl, cl),
+        (7, 2) => a.xadd(dx, cx),
+        (7, _) => a.xadd(edx, ecx),
+        (8, 1) => a.cmpxchg(dl, cl),
+        (8, 2) => a.cmpxchg(dx, cx),
+        (8, _) => a.cmpxchg(edx, ecx),
+        (10, _) => a.xadd(al, ah),
+        (11, _) => a.cmpxchg(ah, cl),
+        (12, _) => a.cmpxchg(cl, ch),
+        (15, _) => a.xadd(m8, ch),
+        (_, 1) => a.cmpxchg(m8, al),
+        (_, 2) => a.cmpxchg(m16, ax),
+        _ => a.cmpxchg(m32, eax),
+    }
+}
+
+/// The lock variants of a memory form: a compare-and-swap (TC_ATOMICS), the lock ignored
+/// (TC_ATOMICS off), and no lock.
+const CX_LOCKS: [(&str, bool); 3] = [("lock atomic", true), ("lock plain", true), ("none", false)];
+
+/// xadd and cmpxchg, memory and register forms at each size, locked and not, after popfd of
+/// random flags; the compared operands equal in a quarter of the runs, in their low byte or word
+/// only in another.
+#[test]
+fn tc_ops2_xadd_cmpxchg() {
+    let mut cases = Vec::new();
+    for (form, m) in CX_FORMS.iter().enumerate() {
+        let high = matches!(form, 10..=12 | 15);
+        for bytes in if high { &[1u32][..] } else { &[1, 2, 4] } {
+            let bytes = *bytes;
+            let off = cx_off(form);
+            let locks = if m.contains('[') {
+                &CX_LOCKS[..]
+            } else {
+                &CX_LOCKS[2..]
+            };
+            for &(l, lock) in locks {
+                cases.push(case(format!("{form}:{bytes}:{m} {l}"), move |a| {
+                    cx_setup(a, form)?;
+                    a.push(dword_ptr(esi + 0x1f0))?;
+                    a.popfd()?;
+                    // Read before and after: a value kept from the first would be stale.
+                    a.mov(edi, dword_ptr(esi + off))?;
+                    cx_body(a, form, bytes, lock)?;
+                    a.mov(ebx, dword_ptr(esi + off))?;
+                    a.ret()
+                }));
+            }
+        }
+    }
+    run(
+        "tc_ops2_xadd_cmpxchg",
+        cases,
+        |k, ctx| {
+            let r = mix(k, 21);
+            let mut acc = match k % 8 {
+                0 => 0x8000_0000,
+                1 => 0x7fff_7f7f,
+                _ => r as u32,
+            };
+            let mut src = mix(k, 22) as u32;
+            if k % 16 == 5 {
+                // Forms 11 and 12: ah and cl as al.
+                acc = acc & !0xff00 | (acc & 0xff) << 8;
+                src = src & !0xff | acc & 0xff;
+            }
+            let other = match k % 4 {
+                0 => acc,
+                1 => acc ^ [0x100, 0x1_0000][k / 4 % 2],
+                // Form 9 compares its own address.
+                2 => DATA + CX_AT,
+                // As an address (forms 14 .. again after the source is written): another word
+                // of the window, or of its index.
+                _ if k % 8 == 3 => DATA + 0x180 + (r >> 32) as u32 % 0x40,
+                _ => (r >> 32) as u32,
+            };
+            let g = &mut ctx.cpu.regs;
+            (g.eax, g.ecx, g.edx) = (acc, src, other);
+            ctx.memory.write::<u32>(DATA + CX_AT, other);
+            ctx.memory.write::<u32>(DATA + CX_OFF, other);
+            ctx.memory
+                .write::<u32>(IN, mix(k, 23) as u32 & (CF | PF | AF | ZF | SF | OF));
+        },
+        |name, p, c| {
+            let mut bad = Vec::new();
+            let mut it = name.split(':');
+            let (Some(Ok(form)), Some(Ok(bytes))) = (
+                it.next().map(str::parse::<usize>),
+                it.next().map(str::parse::<u32>),
+            ) else {
+                return vec![format!("case name {name}")];
+            };
+            let Some(Ok(w)) = p.mem.get(..DATA_LEN as usize).map(TryInto::try_into) else {
+                return vec!["window".into()];
+            };
+            let mut buf = Window(w);
+            let f0 = word(&p.mem, IN).unwrap_or(0);
+            let [acc, src] = cx_regs(form, [p.regs[0], p.regs[1]]);
+            let off = cx_off(form);
+            let at = buf.0.as_mut_ptr().wrapping_add(off as usize);
+            let (r, f) = native_cx(form, bytes, at, [acc, src, p.regs[2]], f0);
+            want(
+                &mut bad,
+                "data window",
+                c.mem.get(..DATA_LEN as usize),
+                Some(&buf.0[..]),
+            );
+            let v = word(&buf.0, DATA + off).unwrap_or(0);
+            want(
+                &mut bad,
+                "eax, ecx, edx, ebx (the word reloaded)",
+                &c.regs[..4],
+                &[r[0], r[1], r[2], v][..],
+            );
+            let arith = CF | PF | ZF | SF | OF;
+            want(&mut bad, "flags", c.flags & arith, f & arith);
+            bad
+        },
+    );
+}
+
+/// The host's `lock cmpxchg8b [p]` on eax, ecx, edx, ebx from flags `f`: eax, edx, the flags.
+fn native_cx8(p: *mut u8, [a, c, d, b]: [u32; 4], f: u32) -> (u32, u32, u32) {
+    let (mut a, mut d) = (a, d);
+    let mut f = (f & SETTABLE) as u64;
+    // SAFETY: `p` points at 8 writable bytes; rbx (LLVM's) and the flags are put back.
+    unsafe {
+        std::arch::asm!(
+            "xchg r8, rbx", "pushfq", "push rdi", "popfq", "lock cmpxchg8b qword ptr [rsi]",
+            "pushfq", "pop rdi", "popfq", "xchg r8, rbx",
+            in("rsi") p, inout("rdi") f, inout("r8") b as u64 => _,
+            inout("eax") a, inout("edx") d, in("ecx") c)
+    }
+    (a, d, f as u32)
+}
+
+/// cmpxchg8b, locked and not, aligned, misaligned and at an address held in eax: edx:eax equal
+/// to the 8 bytes, or to one half of them, or neither.
+#[test]
+fn tc_ops2_cmpxchg8b() {
+    let mut cases = Vec::new();
+    for (form, m) in ["[m]", "[m+3]", "[a]"].iter().enumerate() {
+        for (l, lock) in CX_LOCKS {
+            cases.push(case(format!("{form}:cmpxchg8b {m} {l}"), move |a| {
+                a.push(dword_ptr(esi + 0x1f0))?;
+                a.popfd()?;
+                let at = match form {
+                    0 => esi + CX_AT,
+                    1 => esi + CX_OFF,
+                    _ => {
+                        a.lea(eax, dword_ptr(esi + CX_AT))?;
+                        eax + 0
+                    }
+                };
+                let at = qword_ptr(at);
+                if lock {
+                    a.lock().cmpxchg8b(at)?;
+                } else {
+                    a.cmpxchg8b(at)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    run(
+        "tc_ops2_cmpxchg8b",
+        cases,
+        |k, ctx| {
+            let (r, n) = (mix(k, 24), mix(k, 25));
+            let g = &mut ctx.cpu.regs;
+            (g.eax, g.edx) = (r as u32, (r >> 32) as u32);
+            (g.ebx, g.ecx) = (n as u32, (n >> 32) as u32);
+            // Form 2 compares its own address in the low half.
+            let lo = if k % 8 < 4 { r as u32 } else { DATA + CX_AT };
+            let hi = (r >> 32) as u32;
+            let (lo, hi) = match k % 4 {
+                0 => (lo, hi),
+                1 => (lo, hi ^ 0x8000_0000),
+                2 => (lo ^ 1, hi),
+                _ => (!lo, !hi),
+            };
+            for at in [CX_AT, CX_OFF] {
+                ctx.memory.write::<u32>(DATA + at, lo);
+                ctx.memory.write::<u32>(DATA + at + 4, hi);
+            }
+            ctx.memory
+                .write::<u32>(IN, mix(k, 26) as u32 & (CF | PF | AF | ZF | SF | OF));
+        },
+        |name, p, c| {
+            let mut bad = Vec::new();
+            let Some(Ok(form)) = name.split(':').next().map(str::parse::<usize>) else {
+                return vec![format!("case name {name}")];
+            };
+            let Some(Ok(w)) = p.mem.get(..DATA_LEN as usize).map(TryInto::try_into) else {
+                return vec!["window".into()];
+            };
+            let mut buf = Window(w);
+            let f0 = word(&p.mem, IN).unwrap_or(0);
+            let acc = if form == 2 { DATA + CX_AT } else { p.regs[0] };
+            let off = if form == 1 { CX_OFF } else { CX_AT };
+            let at = buf.0.as_mut_ptr().wrapping_add(off as usize);
+            let r = [acc, p.regs[1], p.regs[2], p.regs[3]];
+            let (a, d, f) = native_cx8(at, r, f0);
+            want(
+                &mut bad,
+                "data window",
+                c.mem.get(..DATA_LEN as usize),
+                Some(&buf.0[..]),
+            );
+            want(
+                &mut bad,
+                "eax, ecx, edx, ebx",
+                &c.regs[..4],
+                &[a, r[1], d, r[3]][..],
+            );
+            // The flags but ZF are kept (AF too).
+            let all = CF | PF | AF | ZF | SF | OF;
+            want(&mut bad, "flags", c.flags & all, f & all);
+            bad
+        },
+    );
+}
+
+/// Under TC_ATOMICS a locked xadd, cmpxchg or cmpxchg8b is one runtime call (a helper in tc's
+/// coverage columns) and stores no other way; without the lock, or without TC_ATOMICS, none.
+/// A lock prefix on a form not lowered with it is refused, by that name.
+#[test]
+fn tc_ops2_cmpxchg_emits() {
+    use crate::{front, ir::Op, ir::verify, llvm};
+    use iced_x86::{Decoder, Instruction, Mnemonic};
+    let decode = |bytes: &[u8]| -> Vec<Instruction> {
+        Decoder::with_ip(32, bytes, 0x1000, 0).iter().collect()
+    };
+    // <op> [ebx], ecx (cmpxchg8b [ebx]) / ret.
+    let forms: [(&[u8], &str); 3] = [
+        (&[0x0f, 0xc1, 0x0b, 0xc3], "call i32 @tcir_locked("),
+        (&[0x0f, 0xb1, 0x0b, 0xc3], "call i32 @tcir_cmpxchg("),
+        (&[0x0f, 0xc7, 0x0b, 0xc3], "call i64 @tcir_cmpxchg8b("),
+    ];
+    for (bytes, call) in forms {
+        for (lock, on) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut b = if lock { vec![0xf0] } else { Vec::new() };
+            b.extend_from_slice(bytes);
+            let v = decode(&b);
+            let f = front::tcfn::form(0x1000, &[(0x1000, &v[..])])
+                .unwrap_or_else(|e| panic!("{call}: not formed: {e:?}"))
+                .with_atomics(on);
+            let (r, st) = front::tcfn::lower(&f);
+            verify(&r).unwrap_or_else(|e| panic!("{call}: {e}"));
+            assert_eq!(st.fallbacks, 0, "{call}");
+            let atomic = lock && on;
+            assert_eq!(r.helper_ops().helpers, atomic as u32, "{call} {lock} {on}");
+            assert_eq!(r.helper_ops().steps, 0, "{call}");
+            let stores = r
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .filter(|o| matches!(o, Op::Store { .. }))
+                .count();
+            assert!(!atomic || stores == 0, "{call}: {stores} stores");
+            let ll = llvm::module_tc(&[&r], &|_| None);
+            assert_eq!(ll.contains(call), atomic, "{lock} {on}: {ll}");
+        }
+    }
+    // lock not dword ptr [ebx] / ret.
+    let v = decode(&[0xf0, 0xf7, 0x13, 0xc3]);
+    let e = front::tcfn::form(0x1000, &[(0x1000, &v[..])])
+        .err()
+        .expect("refused");
+    assert_eq!(
+        (e.at, e.mnemonic, e.why),
+        (0x1000, Mnemonic::Not, "unsupported lock")
+    );
+    assert_eq!(
+        front::tcfn::blockers(&[(0x1000, &v[..])]),
+        [("unsupported lock", Mnemonic::Not)]
+    );
+}
+
+/// tcir_cmpxchg and tcir_cmpxchg8b lose no update: two threads each add 1 to one guest word
+/// with a compare-and-swap loop.
+#[test]
+fn cmpxchg_is_atomic() {
+    use runtime::tcir::{tcir_cmpxchg, tcir_cmpxchg8b};
+    const N: u32 = 100_000;
+    let mut ctx = crate::tests_exec::test_ctx(0);
+    for (size, mask) in [
+        (1u32, 0xffu64),
+        (2, 0xffff),
+        (4, u32::MAX as u64),
+        (8, u64::MAX),
+    ] {
+        // 8 bytes: from just below a carry into the high half.
+        let from = if size == 8 { u32::MAX as u64 - 5 } else { 0 };
+        ctx.memory.write::<u64>(DATA, from);
+        // SAFETY: `st` is the context's CPU, as compiled code is entered with; the helpers only
+        // share its memory, through atomics.
+        let st = unsafe {
+            (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
+        } as usize;
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    gate.wait();
+                    let mut old = from;
+                    for _ in 0..N {
+                        loop {
+                            let new = old.wrapping_add(1) & mask;
+                            let st = st as *mut u8;
+                            let got = if size == 8 {
+                                unsafe { tcir_cmpxchg8b(st, DATA, old, new) }
+                            } else {
+                                (unsafe { tcir_cmpxchg(st, size, DATA, old as u32, new as u32) })
+                                    as u64
+                            };
+                            if got == old {
+                                break;
+                            }
+                            old = got;
+                        }
+                    }
+                });
+            }
+        });
+        let want = from.wrapping_add(2 * N as u64) & mask;
+        assert_eq!(ctx.memory.read::<u64>(DATA) & mask, want, "size {size}");
+    }
+}
+
 // ---- rol and ror by cl (host CPU).
 
 /// The host's rol/ror (`rol`) by cl of the `bytes`-byte `x` from flags `f`: the result and the

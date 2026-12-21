@@ -39,6 +39,33 @@ fn texts(rs: &[ir::Region]) -> std::collections::BTreeMap<String, String> {
     modules(rs, &resolve).collect()
 }
 
+/// A module with an IR function asks the runtime whether it may have one (ir_mode.rs: the
+/// features such functions would ignore), once; one without doesn't.
+#[test]
+fn ir_modules_check_the_runtime_features() {
+    let d = std::env::temp_dir().join(format!("tc-ir-mode-check-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (state, _) = super::tests_tcdos::instrs32(&[]);
+    let part = super::func::Partition {
+        jump_targets: Default::default(),
+        funcs: Vec::new(),
+        owner: Default::default(),
+        emitted_blocks: 0,
+        split: Default::default(),
+    };
+    for (regions, n) in [(vec![], 0), (vec![a(), c()], 1)] {
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        let ir = super::tcir::Ir {
+            regions,
+            ..Default::default()
+        };
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+        let checks = cg.buf.matches("runtime::ir_mode_check!();\n").count();
+        assert_eq!(checks, n, "{}", cg.buf);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 #[test]
 fn modules_one_per_function_by_entry() {
     let m = texts(&[a(), b(), c()]);

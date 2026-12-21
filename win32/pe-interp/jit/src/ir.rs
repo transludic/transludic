@@ -226,6 +226,26 @@ pub enum Op {
         addr: V,
         val: V,
     },
+    /// irops: cmpxchg with memory: the value is guest memory's `size` bytes at `addr`; they
+    /// become `new` if they were `expect` (both zero-extended). `locked` (a lock prefix under
+    /// TC_ATOMICS): a compare-and-swap, Rust mode's gen_locked, through `tcir_cmpxchg`; else a
+    /// load and, on a match only, a store, as Rust mode's codegen/misc.rs. tc only.
+    CmpXchg {
+        locked: bool,
+        size: u8,
+        addr: V,
+        expect: V,
+        new: V,
+    },
+    /// irops: cmpxchg8b: as CmpXchg with 8 bytes, `expect` and `new` low half first; the value
+    /// is the old low half, `CmpXchg8Hi` of it the high one. tc only.
+    CmpXchg8 {
+        locked: bool,
+        addr: V,
+        expect: [V; 2],
+        new: [V; 2],
+    },
+    CmpXchg8Hi(V),
     /// The i32 as a single (bits), rounded to nearest even (Rust's `as f32`).
     I32ToF32(V),
     /// c ? a : b
@@ -329,6 +349,19 @@ pub enum Op {
         op: u32,
         at: u32,
         next: u32,
+        state: [V; NP],
+    },
+    /// irops: `rep movs` (`movs`; the source through segment register `seg`, its number in the
+    /// instruction encoding) or `rep stos` of `size`-byte elements: `state` goes to the state
+    /// struct and `tcir_rep_movs` or `tcir_rep_stos` runs the whole instruction on it, as Rust
+    /// mode does (Context::rep_movs32, rep_stos32): one bulk copy where the element loop would
+    /// do the same, and the note of code copied to run elsewhere (runtime code_copy.rs). esi,
+    /// edi and ecx come back in the state struct; no other register and no flag changes. A
+    /// guest fault part way leaves the state as those functions have it. tc only.
+    RepStr {
+        movs: bool,
+        size: u8,
+        seg: u8,
         state: [V; NP],
     },
     /// A promoted local slot (tc: a guest stack slot).
@@ -701,6 +734,9 @@ impl Op {
                 | Op::FpuImage(..)
                 | Op::Swap { .. }
                 | Op::Locked { .. }
+                | Op::CmpXchg { locked: true, .. }
+                | Op::CmpXchg8 { locked: true, .. }
+                | Op::RepStr { .. }
                 | Op::PortIn(_)
                 | Op::X87(X87::Rt(_) | X87::Prem(_))
                 | Op::MaskMov { .. }
@@ -713,7 +749,8 @@ impl Op {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HelperOps {
     /// Ops lowered as a call to the runtime helper Rust mode uses: rdtsc, rcp/rsqrt, f2xm1 ..
-    /// fyl2xp1, fprem, the x87 images, the atomic swap, divide errors.
+    /// fyl2xp1, fprem, the x87 images, the locked read-modify-writes, rep movs and rep stos,
+    /// maskmov, ldmxcsr, divide errors.
     pub helpers: u32,
     /// Of `helpers`, the divide errors (`Op::DivError`, Context::divide_error in place).
     pub divide: u32,
@@ -865,6 +902,19 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && ok_v(*addr, i)
                         && ok_v(*val, i)
                 }
+                Op::CmpXchg {
+                    size,
+                    addr,
+                    expect,
+                    new,
+                    ..
+                } => matches!(size, 1 | 2 | 4) && [addr, expect, new].iter().all(|&&v| ok_v(v, i)),
+                Op::CmpXchg8 {
+                    addr, expect, new, ..
+                } => ok_v(*addr, i) && expect.iter().chain(new).all(|&v| ok_v(v, i)),
+                Op::CmpXchg8Hi(x) => {
+                    ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::CmpXchg8 { .. }))
+                }
                 Op::RdtscHi(x) => ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::Rdtsc)),
                 Op::Bcd { eax, flags, .. } => ok_v(*eax, i) && ok_v(*flags, i),
                 Op::BcdHi(x) => {
@@ -880,6 +930,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && ok_v(*y, i)
                         && state.iter().all(|&a| ok_v(a, i))
                 }
+                Op::RepStr {
+                    size, seg, state, ..
+                } => matches!(size, 1 | 2 | 4) && *seg < 6 && state.iter().all(|&a| ok_v(a, i)),
                 Op::FCmp64(b, v) => {
                     matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)
                         && v.iter().all(|x| ok_v(*x, i))

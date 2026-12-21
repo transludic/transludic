@@ -1248,11 +1248,15 @@ impl Fx<'_> {
                 | Op::Count(_)
                 | Op::Swap { .. }
                 | Op::Locked { .. }
+                | Op::CmpXchg { .. }
+                | Op::CmpXchg8 { .. }
+                | Op::CmpXchg8Hi(_)
                 | Op::PortIn(_)
                 | Op::MaskMov { .. }
+                | Op::RepStr { .. }
                 | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, divide errors, counts are tc only"
+                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, rep movs and stos, divide errors, counts are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {
