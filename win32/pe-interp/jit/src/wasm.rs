@@ -1221,9 +1221,10 @@ impl Fx<'_> {
                 | Op::FpuImage(..)
                 | Op::F32ToI32Near(_)
                 | Op::Fence
-                | Op::Swap { .. } => {
+                | Op::Swap { .. }
+                | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg are tc only"
+                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg, divide errors are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {

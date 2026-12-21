@@ -233,6 +233,14 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         "define void @tcir_fcw_note(i32 %c) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(i32 %c)\n  ret void\n}}\n",
         tcir::tcir_fcw_note as *const () as usize
     );
+    s += &format!(
+        "define i32 @tcir_divide_error(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i32 %f(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o)\n  ret i32 %r\n}}\n",
+        tcir::tcir_divide_error as *const () as usize
+    );
+    s += &format!(
+        "define i64 @tcir_trap(ptr %st, i32 %a) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i64 %f(ptr %st, i32 %a)\n  ret i64 %r\n}}\n",
+        tcir::tcir_trap as *const () as usize
+    );
     for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
         s += &fwd(d, tcc);
     }
@@ -503,8 +511,8 @@ fn tc_ir_panic_unwinds() {
 /// Where `GAP_FN` leaves (EXIT_GAP): ordinary code, which the interpreter runs to its `ret`.
 const GAP_AT: u32 = 0x1600;
 
-/// A compiled function that leaves at once with EXIT_GAP at GAP_AT, as a trap or divide error
-/// first in a block does.
+/// A compiled function that leaves at once with EXIT_GAP at GAP_AT, as a trap first in a block
+/// does.
 unsafe extern "C-unwind" fn gap_fn(_st: *mut u8, _mem: *mut u8, _entry: u32) -> u64 {
     (ir::EXIT_GAP as u64) << 32 | GAP_AT as u64
 }
@@ -535,6 +543,157 @@ fn tc_ir_gap_returns() {
     let got_pc = tcir::enter(&mut ctx, F_VEC, F_VEC, gap_fn);
     assert_eq!(snap(&ctx, got_pc), want, "EXIT_GAP vs the interpreter");
     assert!(!ctx.unwinding, "EXIT_GAP: unwinding");
+}
+
+/// What the tests' divide-error handler does on this thread (`with_div_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DivMode {
+    /// No handler: the runtime's default (an overflow truncates, a zero divisor panics).
+    Default,
+    /// The handler changes eax, edx, ebx, CF, st0, xmm0 and the dword at esi + 0x34, then
+    /// resumes after the instruction.
+    Resume,
+    /// The handler goes on at this address instead (an `__except` block, say).
+    Unwind(u32),
+}
+
+thread_local! {
+    static DIV_MODE: std::cell::Cell<DivMode> = const { std::cell::Cell::new(DivMode::Default) };
+    static DIV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The tests' divide-error hook. The process has one (runtime::set_divide_error_hook, first
+/// caller wins), so it is the runtime's default except on a thread inside `with_div_mode`:
+/// tests that never ask for a mode see no difference, whichever runs first.
+fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
+    DIV_CALLS.set(DIV_CALLS.get() + 1);
+    match DIV_MODE.get() {
+        DivMode::Default => runtime::default_divide_error(ctx, ip, next, zero),
+        DivMode::Resume => {
+            let r = &mut ctx.cpu.regs;
+            r.eax = 0x600d_0000 | (ip & 0xffff);
+            r.edx = next;
+            r.ebx = r.ebx.wrapping_add(0x10);
+            let data = r.esi.wrapping_add(0x34);
+            ctx.cpu.flags.toggle(runtime::Flags::CF);
+            *ctx.cpu.fpu.st0() = 2.5;
+            ctx.cpu64.xmm[0] = 0x4040_0000;
+            ctx.memory.write::<u32>(data, 9);
+            Some(next)
+        }
+        DivMode::Unwind(to) => Some(to),
+    }
+}
+
+/// `f` with this thread's divide errors handled as `mode` says (the hook installed first): the
+/// handler's calls meanwhile.
+pub(crate) fn with_div_mode(mode: DivMode, f: impl FnOnce()) -> u32 {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| runtime::set_divide_error_hook(div_hook));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIV_MODE.set(DivMode::Default);
+        }
+    }
+    let _reset = Reset;
+    DIV_CALLS.set(0);
+    DIV_MODE.set(mode);
+    f();
+    DIV_CALLS.get()
+}
+
+/// Where the divide-error function is.
+const DIV_AT: u32 = 0x1900;
+
+/// A divide error (a quotient too wide for eax) in IR-compiled code, delivered in place as
+/// Rust mode does (tc func.rs func_divide_error) through `tcir_divide_error`, with an x87
+/// value, xmm0, CF and a stored dword live across it, under handler `mode`, against the interpreter under the same
+/// handler: the address `enter` returned, which must be the interpreter's, and whether the
+/// Context was left unwinding. Each run calls the handler once.
+fn div_run(mode: DivMode, name: &str) -> (u32, bool) {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let d = |o: i32| dword_ptr(esi + o);
+    let code: Code = Box::new(move |a: &mut CodeAssembler| {
+        a.fld(d(0))?;
+        a.addss(xmm0, d(12))?;
+        a.mov(d(0x34), 5)?;
+        a.mov(ecx, 2)?;
+        a.mov(edx, 0x10)?;
+        a.add(ebx, 1)?;
+        a.div(ecx)?;
+        a.adc(eax, 0)?;
+        a.mov(d(0x20), eax)?;
+        a.mov(d(0x24), edx)?;
+        a.mov(d(0x28), ebx)?;
+        a.fstp(d(0x2c))?;
+        a.movss(d(0x30), xmm0)?;
+        a.mov(ecx, d(0x34))?;
+        a.mov(d(0x38), ecx)?;
+        a.ret()
+    });
+    let bytes = assemble(DIV_AT, &code);
+    for (o, b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(DIV_AT + o as u32, *b);
+    }
+    let ins = decode(DIV_AT, &bytes);
+    let blocks = split_blocks(DIV_AT, &ins);
+    let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let tf = front::tcfn::form(DIV_AT, &refs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let (r, st) = front::tcfn::lower(&tf);
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0, "{name}");
+    assert_eq!(r.helper_ops().divide, 1, "{name}: the Op::DivError");
+    let ll = llvm::module_tc(&[&r], &|_| None);
+    let h = load(&ll, name, tcc as *const () as usize);
+    let t = sym(h, DIV_AT);
+
+    let mut want = None;
+    let calls = with_div_mode(mode, || {
+        reset(&mut ctx);
+        let pc = interp(&mut ctx, DIV_AT);
+        want = Some(snap(&ctx, pc));
+    });
+    assert_eq!(calls, 1, "{name}: the interpreter's handler calls");
+    let want = want.unwrap();
+
+    let mut got = None;
+    let calls = with_div_mode(mode, || {
+        reset(&mut ctx);
+        let pc = tcir::enter(&mut ctx, DIV_AT, DIV_AT, t);
+        got = Some(snap(&ctx, pc));
+    });
+    assert_eq!(calls, 1, "{name}: the compiled code's handler calls");
+    let got = got.unwrap();
+    assert_eq!(got, want, "{name}: compiled vs the interpreter");
+    assert_eq!(ctx.depth, 0, "{name}: depth");
+    (got.pc, ctx.unwinding)
+}
+
+/// No handler: the quotient and remainder truncated, on after the div, as Rust mode
+/// (`trunc(x, y)`) and the interpreter have it.
+#[test]
+fn tc_ir_divide_error_truncates() {
+    assert_eq!(div_run(DivMode::Default, "div-none"), (DONE, false));
+}
+
+/// A handler that resumes after the div: the registers, flags and x87 stack it left carry on
+/// (Rust mode's reload), not the compiled code's.
+#[test]
+fn tc_ir_divide_error_resumes() {
+    assert_eq!(div_run(DivMode::Resume, "div-resume"), (DONE, false));
+}
+
+/// A handler that goes elsewhere: `enter` returns its address with the Context unwinding, as
+/// Rust mode's `ctx.unwinding = true; return to`, the state the one at the div.
+#[test]
+fn tc_ir_divide_error_unwinds() {
+    assert_eq!(
+        div_run(DivMode::Unwind(RESUME), "div-unwind"),
+        (RESUME, true)
+    );
 }
 
 /// The split function's code (chunk A from SPLIT_AT, chunk B from the call's return address on)

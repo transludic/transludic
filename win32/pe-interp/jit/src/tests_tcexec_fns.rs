@@ -145,9 +145,9 @@ pub(crate) struct Fun {
     /// targets' labels here, in table order, after placing them; the harness writes their addresses there and
     /// hands them to `Formed::with_jumps` for the `jmp [..+addr]` that reads it.
     pub table: Option<(u32, Labels)>,
-    /// Some runs leave mid-way (EXIT_NEXT, EXIT_JUMP: a divide error, a jump the function
-    /// doesn't know) and the interpreter carries on there, as `runtime::tcir::enter`'s dispatch
-    /// does; at least one run must. Otherwise every run returns (EXIT_RET).
+    /// Some runs leave mid-way (EXIT_NEXT, EXIT_JUMP: a jump the function doesn't know) and
+    /// the interpreter carries on there, as `runtime::tcir::enter`'s dispatch does; at least
+    /// one run must. Otherwise every run returns (EXIT_RET).
     pub leaves: bool,
     /// Spin checks (front::Formed::with_spins) at the loop heads (blocks a branch jumps back
     /// to), every time round or not; every run must call `tcir_spin` this many times.
@@ -322,7 +322,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 11] = [
+const EXTERNS: [(&str, &str, &[&str]); 13] = [
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -334,10 +334,16 @@ const EXTERNS: [(&str, &str, &[&str]); 11] = [
     ("tcir_xchg", "i32", &["ptr", "i32", "i32", "i32"]),
     ("tcir_x87", "double", &["i32", "i32", "double", "double"]),
     ("tcir_fcw_note", "void", &["i32"]),
+    (
+        "tcir_divide_error",
+        "i32",
+        &["ptr", "i32", "i32", "i32", "i32"],
+    ),
+    ("tcir_trap", "i64", &["ptr", "i32"]),
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 11] {
+fn extern_fns() -> [usize; 13] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -351,6 +357,8 @@ fn extern_fns() -> [usize; 11] {
         t::tcir_xchg as *const () as usize,
         t::tcir_x87 as *const () as usize,
         t::tcir_fcw_note as *const () as usize,
+        t::tcir_divide_error as *const () as usize,
+        t::tcir_trap as *const () as usize,
     ]
 }
 
@@ -673,7 +681,42 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
                 runtime::x87_notice_reset();
                 NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
-            let x = unsafe { t(stp, mem, e) };
+            runtime::take_failure();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                t(stp, mem, e)
+            }));
+            let x = match run {
+                Ok(x) => x,
+                Err(p) => {
+                    // A trap (EXIT_TRAP, tcir_trap): the interpreter's step there, run from
+                    // the same start, must report and panic alike, in the same state.
+                    let got = (panic_text(&*p), runtime::take_failure());
+                    let at = got.1.map_or(0, |(_, a)| a);
+                    let c = out(&ctx, at);
+                    init(&mut ctx, k);
+                    let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        interp(&mut ctx, e, 100_000)
+                    }));
+                    let want = match want {
+                        Err(p) => (panic_text(&*p), runtime::take_failure()),
+                        Ok(r) => panic!(
+                            "{}, run {k}: the compiled code panicked ({got:?}), the interpreter \
+                             didn't ({r:?})",
+                            f.name
+                        ),
+                    };
+                    assert_eq!(got, want, "{}, run {k}: trap vs the interpreter", f.name);
+                    let bad = diff(&c, &out(&ctx, at), ARITH);
+                    assert!(
+                        bad.is_empty(),
+                        "{}, run {k}: at the trap: {}",
+                        f.name,
+                        bad.join("; ")
+                    );
+                    left += 1;
+                    continue;
+                }
+            };
             if let Some(want) = f.notice {
                 let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let got: Vec<&String> = notes.iter().filter(|w| w.starts_with("x87: ")).collect();
@@ -704,14 +747,10 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
                 ir::EXIT_GAP if f.leaves => {
                     let bytes = ctx.memory.read::<[u8; 15]>(pc);
                     let i = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
+                    // Never a divide error: those are delivered in place (Op::DivError).
                     assert!(
-                        starts.contains(&pc)
-                            && (front::tcfn::is_trap(&i)
-                                || matches!(
-                                    i.mnemonic(),
-                                    iced_x86::Mnemonic::Div | iced_x86::Mnemonic::Idiv
-                                )),
-                        "{}, run {k}: EXIT_GAP at {pc:#x} ({:?}), not a trap or div starting a block",
+                        starts.contains(&pc) && front::tcfn::is_trap(&i),
+                        "{}, run {k}: EXIT_GAP at {pc:#x} ({:?}), not a trap starting a block",
                         f.name,
                         i.mnemonic()
                     );
@@ -731,6 +770,14 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
     }
+}
+
+/// A panic's message (a `String` or `&str` payload).
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
 }
 
 fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
@@ -1247,25 +1294,79 @@ fn tc_x87_compare() {
 /// The call boundary (llvm.rs vec_copy): x87 values live across a call, a callee that returns
 /// a float in st0 (pushes), one that takes st0 (pops), one that changes the control word, and
 /// xmm across a call.
-/// div and idiv, 8, 16 and 32 bits, register and memory divisors (never 0: the interpreter's
-/// default handler panics there): defined divisions in place, and divide errors (quotients
-/// too wide, idiv's INT_MIN / -1) leaving at the instruction for the interpreter to deliver.
+/// div and idiv, 8, 16 and 32 bits, register and memory divisors (never 0: the default
+/// handler panics there), all in place, as Rust mode runs them: defined divisions, and divide
+/// errors (quotients too wide, idiv's INT_MIN / -1, one first in a block) through
+/// Context::divide_error (Op::DivError) with no handler, so the truncated quotient and
+/// remainder, as the interpreter has them. No run may leave (`Fun::leaves` false).
 #[test]
 fn tc_divide() {
     let v = divide_cases()
         .into_iter()
-        .map(|(name, leaves, body)| Fun {
-            leaves,
-            ..fun(&name, body, Vec::new())
-        })
+        .map(|(name, body)| fun(&name, body, Vec::new()))
         .collect();
     check("tc_divide", v, 32);
 }
 
-/// (name, whether some runs leave, body).
-fn divide_cases() -> Vec<(String, bool, Asm)> {
-    let ok = |name: &str, body: Asm| (name.to_string(), false, body);
-    let leaves = |name: &str, body: Asm| (name.to_string(), true, body);
+/// No divide error goes back to the interpreter, as Rust mode never does: every div and idiv
+/// of the divide cases lowers with its Op::DivError, no exit of the region is an EXIT_NEXT or
+/// EXIT_GAP at one (the interpreter fallback the IR had), and helper_ops counts each in its
+/// divide column.
+#[test]
+fn tc_divide_never_interpreted() {
+    for (name, body) in divide_cases() {
+        let (b, targets) = assemble_labels(&body, CODE, &name, None);
+        let blocks = blocks_of(&b, CODE, &targets);
+        let divs: BTreeSet<u32> = blocks
+            .iter()
+            .flat_map(|(_, v)| v)
+            .filter(|i| {
+                matches!(
+                    i.mnemonic(),
+                    iced_x86::Mnemonic::Div | iced_x86::Mnemonic::Idiv
+                )
+            })
+            .map(|i| i.ip32())
+            .collect();
+        assert!(!divs.is_empty(), "{name}: no div");
+        let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = front::tcfn::form(CODE, &refs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (r, _) = front::tcfn::lower(&formed);
+        let mut seen = BTreeSet::new();
+        for (bi, blk) in r.blocks.iter().enumerate() {
+            for op in &blk.ops {
+                let out = match op {
+                    ir::Op::DivError { at, .. } => {
+                        seen.insert(*at);
+                        continue;
+                    }
+                    ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e)) => e,
+                    ir::Op::Call(c) => &c.exit,
+                    _ => continue,
+                };
+                assert!(
+                    !(divs.contains(&out.at) && matches!(out.kind, ir::EXIT_NEXT | ir::EXIT_GAP)),
+                    "{name}: block {bi} leaves for the interpreter at the div {:#x} (kind {})",
+                    out.at,
+                    out.kind
+                );
+            }
+        }
+        assert_eq!(seen, divs, "{name}: the divs with an Op::DivError");
+        let h = r.helper_ops();
+        assert_eq!(
+            h.divide as usize,
+            divs.len(),
+            "{name}: helper_ops' divide column"
+        );
+        assert_eq!(h.steps, 0, "{name}: steps");
+    }
+}
+
+/// (name, body).
+fn divide_cases() -> Vec<(String, Asm)> {
+    let ok = |name: &str, body: Asm| (name.to_string(), body);
+    let errs = ok;
     vec![
         ok(
             "xor edx; div ecx; div m32",
@@ -1330,7 +1431,7 @@ fn divide_cases() -> Vec<(String, bool, Asm)> {
                 a.ret()
             }),
         ),
-        leaves(
+        errs(
             "div ecx with edx as is",
             b(|a| {
                 a.mov(ebx, ecx)?;
@@ -1339,7 +1440,7 @@ fn divide_cases() -> Vec<(String, bool, Asm)> {
                 a.ret()
             }),
         ),
-        leaves(
+        errs(
             "idiv by -1 and edx as is",
             b(|a| {
                 a.mov(ebx, edx)?;
@@ -1352,7 +1453,7 @@ fn divide_cases() -> Vec<(String, bool, Asm)> {
                 a.ret()
             }),
         ),
-        leaves(
+        errs(
             "div/idiv cx, cl (16, 8 bits)",
             b(|a| {
                 a.mov(ebx, eax)?;
@@ -1373,6 +1474,21 @@ fn divide_cases() -> Vec<(String, bool, Asm)> {
                 a.mov(byte_ptr(edi + 20), dl)?;
                 a.movsx(eax, bl)?;
                 a.idiv(byte_ptr(edi + 20))?;
+                a.ret()
+            }),
+        ),
+        errs(
+            "div first in a block, edx as is",
+            b(|a| {
+                let mut l = a.create_label();
+                a.mov(ebx, ecx)?;
+                a.or(ebx, 1)?;
+                a.cmp(eax, ebx)?;
+                a.jb(l)?;
+                a.add(eax, 3)?;
+                a.set_label(&mut l)?;
+                a.div(ebx)?;
+                a.add(eax, 1)?;
                 a.ret()
             }),
         ),
@@ -1714,9 +1830,9 @@ fn jit_imul1() {
 }
 
 /// A trap (ud2, int n) mid-block stops the block before it: the function lowers and runs when
-/// the trap's path isn't taken. One at the start of a block (a dispatch entry of the function,
-/// where EXIT_NEXT would come straight back) leaves with EXIT_GAP, in the state the
-/// interpreter reaches it in.
+/// the trap's path isn't taken. One taken (first in a block, a dispatch entry of the function)
+/// leaves with EXIT_TRAP: tcir_trap reports and panics as the interpreter's step there does,
+/// in the state the interpreter reaches it in (`check` compares both).
 #[test]
 fn tc_trap() {
     let v = vec![fun(
@@ -1763,16 +1879,28 @@ fn tc_trap() {
     let v = vec![
         first("ud2 first in a block, on odd data", |a| a.ud2()),
         first("int3 first in a block, on odd data", |a| a.int3()),
+        first("int1 first in a block, on odd data", |a| a.int1()),
+        first("hlt first in a block, on odd data", |a| a.hlt()),
+        first("int 3 after code in its block, on odd data", |a| {
+            a.add(eax, 7)?;
+            a.mov(dword_ptr(edi + 4), eax)?;
+            a.int(3)
+        }),
+        first("int3 after code in its block, on odd data", |a| {
+            a.xor(ecx, eax)?;
+            a.int3()
+        }),
     ];
     check("tc_trap_first", v, 16);
 }
 
-/// A div first in a block: its divide error leaves with EXIT_GAP, as a trap there does.
+/// A div first in a block, by 0 or 1: the zero divisor's error goes to a handler that
+/// resumes after the div (DivMode::Resume), in place (Op::DivError) as Rust mode, never to
+/// the interpreter; the harness compares with the interpreter under the same handler.
 #[test]
 fn tc_div_first() {
-    let mk = |name: &str, signed: bool| Fun {
-        leaves: true,
-        ..fun(
+    let mk = |name: &str, signed: bool| {
+        fun(
             name,
             b(move |a| {
                 let mut l = a.create_label();
@@ -1794,14 +1922,17 @@ fn tc_div_first() {
             Vec::new(),
         )
     };
-    check(
-        "tc_div_first",
-        vec![
-            mk("div first, by 0 or 1", false),
-            mk("idiv first, by 0 or 1", true),
-        ],
-        16,
-    );
+    let calls = crate::tests_tcexec::with_div_mode(crate::tests_tcexec::DivMode::Resume, || {
+        check(
+            "tc_div_first",
+            vec![
+                mk("div first, by 0 or 1", false),
+                mk("idiv first, by 0 or 1", true),
+            ],
+            16,
+        )
+    });
+    assert!(calls > 0, "no run divided by 0");
 }
 
 /// The rep string forms (tc's End::Rep blocks): counts 0-5 from ecx, both directions, repe

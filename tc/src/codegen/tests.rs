@@ -799,3 +799,57 @@ fn ir_tc_allowlist() {
     let both: Vec<_> = JIT_ONLY.iter().filter(|&&m| tc_supported(m)).collect();
     assert!(both.is_empty(), "both tc-tested and JIT only: {both:?}");
 }
+
+#[test]
+fn ir_interp_exit() {
+    // 0x1000: add eax, 1 / 0x1003: add eax, 2 / 0x1006: ret, and 0x1010: int3. An IR exit for
+    // the interpreter into the middle of a block, any EXIT_GAP (traps leave with EXIT_TRAP) or
+    // an EXIT_TRAP anywhere but a trap, is one Rust mode doesn't have (tcir.rs interp_exit: such
+    // a function stays Rust); a block start, code outside the function or a trap's is not.
+    use crate::ir;
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    let dec = |at: u32, bytes: &[u8]| {
+        let mut d = Decoder::with_ip(32, bytes, at as u64, DecoderOptions::NONE);
+        let mut v = Vec::new();
+        while d.can_decode() {
+            v.push(d.decode());
+        }
+        v
+    };
+    let code = vec![
+        (
+            0x1000,
+            dec(0x1000, &[0x83, 0xc0, 0x01, 0x83, 0xc0, 0x02, 0xc3]),
+        ),
+        (0x1010, dec(0x1010, &[0xcc])),
+    ];
+    let region = |kind: u32, pc: u32| ir::Region {
+        pc: 0x1000,
+        blocks: vec![ir::Block {
+            pc: 0x1000,
+            ops: vec![
+                ir::Op::Const(pc),
+                ir::Op::Br(ir::Target::Out(ir::Exit {
+                    kind,
+                    at: pc,
+                    count: 0,
+                    pc: 0,
+                    frame: 0,
+                    next: 0,
+                    state: [0; ir::NP],
+                })),
+            ],
+        }],
+        ..Default::default()
+    };
+    let check = |kind: u32, pc: u32| super::tcir::interp_exit(&region(kind, pc), &code);
+    assert_eq!(check(ir::EXIT_NEXT, 0x1003), Some((0x1003, Mnemonic::Add)));
+    assert_eq!(check(ir::EXIT_JUMP, 0x1006), Some((0x1006, Mnemonic::Ret)));
+    assert_eq!(check(ir::EXIT_GAP, 0x1003), Some((0x1003, Mnemonic::Add)));
+    assert_eq!(check(ir::EXIT_GAP, 0x1010), Some((0x1010, Mnemonic::Int3)));
+    assert_eq!(check(ir::EXIT_TRAP, 0x1003), Some((0x1003, Mnemonic::Add)));
+    assert_eq!(check(ir::EXIT_NEXT, 0x1000), None);
+    assert_eq!(check(ir::EXIT_NEXT, 0x2000), None);
+    assert_eq!(check(ir::EXIT_TRAP, 0x1010), None);
+    assert_eq!(check(ir::EXIT_RET, 0x1003), None);
+}
