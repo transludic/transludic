@@ -436,3 +436,226 @@ fn interp_one(code: &[u8], x: u128, y: u128) -> u128 {
     step_instr(&mut ctx, &ins);
     ctx.cpu64.xmm[0]
 }
+
+// ---- Group 2: the rest of x87.
+
+/// fcomi, fucomi, fcomip, fucomip on the stack as entered (0-3 deep: st[7] past the end) and on
+/// loaded specials (NaN: unordered), the flags read by setcc and a branch.
+fn comi_cases() -> Vec<(String, Asm)> {
+    let mut v = Vec::new();
+    for (n, k) in [("fcomi", 0u8), ("fucomi", 1), ("fcomip", 2), ("fucomip", 3)] {
+        v.push(case(&format!("{n} as entered"), move |a| {
+            match k {
+                0 => a.fcomi(st0, st1)?,
+                1 => a.fucomi(st0, st2)?,
+                2 => a.fcomip(st0, st1)?,
+                _ => a.fucomip(st0, st3)?,
+            }
+            a.setb(al)?;
+            a.sete(ah)?;
+            a.setp(cl)?;
+            a.ret()
+        }));
+        v.push(case(&format!("{n} of specials"), move |a| {
+            put64(a)?;
+            for j in 0..8u32 {
+                a.fld(qword_ptr(edi + 0x80 + 8 * ((j + 3) % 8)))?;
+                a.fld(qword_ptr(edi + 0x80 + 8 * j))?;
+                match k {
+                    0 => a.fcomi(st0, st1)?,
+                    1 => a.fucomi(st0, st1)?,
+                    2 => a.fcomip(st0, st1)?,
+                    _ => a.fucomip(st0, st1)?,
+                }
+                a.pushfd()?;
+                a.pop(eax)?;
+                a.mov(dword_ptr(edi + 4 * j), eax)?;
+                a.fstp(st0)?;
+                if k < 2 {
+                    a.fstp(st0)?;
+                }
+            }
+            a.ret()
+        }));
+    }
+    v.push(case("fcomip then ja/jp", |a| {
+        let mut above = a.create_label();
+        let mut done = a.create_label();
+        a.fld(qword_ptr(esi + 0x88))?;
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fcomip(st0, st1)?;
+        a.jp(done)?;
+        a.ja(above)?;
+        a.mov(ecx, 3)?;
+        a.jmp(done)?;
+        a.set_label(&mut above)?;
+        a.mov(ecx, 4)?;
+        a.set_label(&mut done)?;
+        a.fstp(st0)?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_fcomi() {
+    run("tc_simd_fcomi", comi_cases(), 16);
+}
+
+/// Every fcmovcc under flags from sahf (the data's bytes: CF, PF, ZF, SF in combination) and
+/// from fucomi, st(i) within the stack and past its end.
+fn cmov_cases() -> Vec<(String, Asm)> {
+    let mut v = Vec::new();
+    for k in 0..8u8 {
+        v.push(case(&format!("fcmov {k} after sahf"), move |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fld(qword_ptr(esi + 0x88))?;
+            for j in 0..4u32 {
+                a.mov(ah, byte_ptr(esi + 4 * j + 1))?;
+                a.sahf()?;
+                match k {
+                    0 => a.fcmovb(st0, st1)?,
+                    1 => a.fcmovnb(st0, st1)?,
+                    2 => a.fcmove(st0, st1)?,
+                    3 => a.fcmovne(st0, st1)?,
+                    4 => a.fcmovbe(st0, st2)?,
+                    5 => a.fcmovnbe(st0, st2)?,
+                    6 => a.fcmovu(st0, st3)?,
+                    _ => a.fcmovnu(st0, st7)?,
+                }
+                a.fst(qword_ptr(edi + 8 * j))?;
+                a.fxch(st1)?;
+            }
+            a.ret()
+        }));
+    }
+    v.push(case("fucomi then fcmovnbe (max) and fcmovu", |a| {
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fld(qword_ptr(esi + 0x90))?;
+        a.fucomi(st0, st1)?;
+        a.fcmovnbe(st0, st1)?;
+        a.fcmovu(st0, st1)?;
+        a.fstp(qword_ptr(edi))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_fcmov() {
+    run("tc_simd_fcmov", cmov_cases(), 16);
+}
+
+/// fninit (the stack as entered, then pushes after it), ffree st(0) with and without the
+/// fincstp that completes the idiom, ffree st(i) (nothing), fisttp to m16/m32/m64 under every
+/// RC (the harness varies it) of DVALS (halves, int16/int32 edges, infinities, 1e300).
+fn misc_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("fninit as entered", |a| {
+            a.fninit()?;
+            a.fnstsw(ax)?;
+            a.fnstcw(word_ptr(edi))?;
+            a.ret()
+        }),
+        case("fninit then pushes", |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fninit()?;
+            a.fld1()?;
+            a.fld(qword_ptr(esi + 0x88))?;
+            a.fadd(st0, st1)?;
+            a.fistp(dword_ptr(edi))?;
+            a.fnstsw(word_ptr(edi + 4))?;
+            a.ret()
+        }),
+        case("ffree st(0); fincstp", |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fld(qword_ptr(esi + 0x88))?;
+            a.ffree(st0)?;
+            a.fincstp()?;
+            a.fstp(qword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        case("ffree st(0), ffree st(2)", |a| {
+            a.ffree(st2)?;
+            a.ffree(st0)?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        case("fisttp m16, m32, m64", |a| {
+            for j in 0..8u32 {
+                a.fld(qword_ptr(esi + 0x80 + 8 * j))?;
+                a.fld(st0)?;
+                a.fld(st0)?;
+                a.fisttp(word_ptr(edi + 2 * j))?;
+                a.fisttp(dword_ptr(edi + 0x10 + 4 * j))?;
+                a.fisttp(qword_ptr(edi + 0x30 + 8 * j))?;
+            }
+            a.fnstcw(word_ptr(edi + 0x70))?;
+            a.ret()
+        }),
+        case("fisttp of halves and edges", |a| {
+            for (j, v) in [
+                0x4004_0000_0000_0000u64,
+                0xc004_0000_0000_0000,
+                0x40df_ffe0_0000_0000,
+                0x40e0_0000_0000_0000,
+                0x41df_ffff_ffe0_0000,
+                0xc1e0_0000_0010_0000,
+                0x43e0_0000_0000_0000,
+                0xfff8_0000_0000_0000,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let at = 0x80 + 8 * j as u32;
+                a.mov(dword_ptr(edi + at), *v as u32)?;
+                a.mov(dword_ptr(edi + at + 4), (*v >> 32) as u32)?;
+                a.fld(qword_ptr(edi + at))?;
+                a.fld(st0)?;
+                a.fld(st0)?;
+                a.fisttp(word_ptr(edi + 2 * j as u32))?;
+                a.fisttp(dword_ptr(edi + 0x10 + 4 * j as u32))?;
+                a.fisttp(qword_ptr(edi + 0x30 + 8 * j as u32))?;
+            }
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_x87_misc() {
+    run("tc_simd_x87_misc", misc_cases(), 16);
+}
+
+/// fxsave of the state as entered (the x87 stack, xmm0-7, MMX), then changes and fxrstor back,
+/// with xmm values the front end held across both.
+fn fx_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("fxsave", |a| {
+            a.addps(xmm1, xmm2)?;
+            a.fld1()?;
+            a.fxsave(ptr(esi))?;
+            a.ret()
+        }),
+        case("fxsave, change, fxrstor", |a| {
+            a.movups(xmm3, xmm0)?;
+            a.fxsave(ptr(esi))?;
+            a.addps(xmm0, xmm1)?;
+            a.movaps(xmm2, xmm0)?;
+            a.fld1()?;
+            a.fldz()?;
+            a.fxrstor(ptr(esi))?;
+            a.addps(xmm3, xmm0)?;
+            a.movups(xmmword_ptr(esi + 0x1f0), xmm2)?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_fxsave() {
+    run("tc_simd_fxsave", fx_cases(), 16);
+}

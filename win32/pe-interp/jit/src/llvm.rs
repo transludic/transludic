@@ -346,6 +346,27 @@ impl Lx<'_> {
                     "  {me}t = and i32 {top}, 7\n  {me}tx = zext i32 {me}t to i64\n  {me}ty = shl i64 {me}tx, 3\n  {me}tz = add i64 {me}ty, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}tz\n  {me}x = load i64, ptr {me}p, align 8\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
                 );
             }
+            // irsimd: fcomi, fucomi (ir::X87::Comi): st(0) against st(i), as Sd::Cmp's bits.
+            X87::Comi(k) => {
+                let (p0, pk) = (format!("{me}p0"), format!("{me}pk"));
+                self.st_ptr(0, &p0);
+                self.st_ptr(k, &pk);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8\n  {me}un = fcmp uno double {me}x, {me}y\n  {me}lt = fcmp olt double {me}x, {me}y\n  {me}eq = fcmp oeq double {me}x, {me}y\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
+                );
+            }
+            // irsimd: fcmovcc (ir::X87::Cmov): st(0) = st(i) when the condition holds.
+            X87::Cmov(c, k) => {
+                let c = self.val(c);
+                let (p0, pk) = (format!("{me}p0"), format!("{me}pk"));
+                self.st_ptr(0, &p0);
+                self.st_ptr(k, &pk);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}x = load i64, ptr {p0}, align 8\n  {me}y = load i64, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, i64 {me}y, i64 {me}x\n  store i64 {me}r, ptr {p0}, align 8"
+                );
+            }
             // irsimd: fprem, fprem1 (ir::X87::Prem): runtime fpu.rs FPU::remainder through its
             // two externs, st(0) and st(1) in, the remainder to st(0), the condition codes the
             // value.
@@ -970,7 +991,12 @@ impl Lx<'_> {
                     // operations touch nothing else of it).
                     let a = self.val(*a);
                     let tag = &me[1..];
-                    let x87 = self.vmask & TC_X87;
+                    // irsimd: fxsave and fxrstor's image holds the MMX and xmm registers too.
+                    let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
+                        self.vmask
+                    } else {
+                        self.vmask & TC_X87
+                    };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(
                         self.body,

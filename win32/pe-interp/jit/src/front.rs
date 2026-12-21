@@ -1935,6 +1935,22 @@ impl Fe<'_> {
         self.bin(Bin::Sub, c32, n)
     }
 
+    /// The control word `v` to S_FCW (fldcw, fninit), and recorded when PC isn't 53 bits, for
+    /// the notice of what the x87 model approximates under it (ir::S_FCWNOTE): branch-free, no
+    /// host call.
+    fn set_fcw(&mut self, v: V) {
+        self.emit(Op::StoreState(S_FCW, v));
+        let m = self.c(0x300);
+        let pc = self.bin(Bin::And, v, m);
+        let p53 = self.c(0x200);
+        let odd = self.bin(Bin::Ne, pc, p53);
+        let k = self.c(0x1_0000);
+        let tagged = self.bin(Bin::Or, v, k);
+        let old = self.emit(Op::LoadState(S_FCWNOTE));
+        let n = self.emit(Op::Select(odd, tagged, old));
+        self.emit(Op::StoreState(S_FCWNOTE, n));
+    }
+
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -1997,6 +2013,44 @@ impl Fe<'_> {
                 for _ in 0..pops {
                     self.emit(Op::X87(X87::Pop));
                 }
+                return;
+            }
+            // irsimd: fcomi, fucomi (p: then a pop): ZF PF CF from st(0) against st(i), OF SF
+            // cleared, the rest kept (runtime sse.rs ucomi, as comisd here).
+            Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
+                let v = self.emit(Op::X87(X87::Comi(sti(1))));
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                self.flags = Some(self.bin(Bin::Or, kept, v));
+                self.pending = None;
+                self.applied = false;
+                if matches!(i.mnemonic(), Mnemonic::Fcomip | Mnemonic::Fucomip) {
+                    self.emit(Op::X87(X87::Pop));
+                }
+                return;
+            }
+            // irsimd: fcmovcc: st(0) = st(i) when the integer flags' condition holds.
+            m @ (Mnemonic::Fcmovb
+            | Mnemonic::Fcmovnb
+            | Mnemonic::Fcmove
+            | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovbe
+            | Mnemonic::Fcmovnbe
+            | Mnemonic::Fcmovu
+            | Mnemonic::Fcmovnu) => {
+                use ConditionCode as C;
+                let cc = match m {
+                    Mnemonic::Fcmovb => C::b,
+                    Mnemonic::Fcmovnb => C::ae,
+                    Mnemonic::Fcmove => C::e,
+                    Mnemonic::Fcmovne => C::ne,
+                    Mnemonic::Fcmovbe => C::be,
+                    Mnemonic::Fcmovnbe => C::a,
+                    Mnemonic::Fcmovu => C::p,
+                    _ => C::np,
+                };
+                let t = self.cond(cc);
+                self.emit(Op::X87(X87::Cmov(t, sti(1))));
                 return;
             }
             // The status word: the condition codes | (top & 7) << 11 (runtime fpu.rs
@@ -2217,18 +2271,55 @@ impl Fe<'_> {
             Fldcw_m2byte => {
                 let a0 = a(self, 0);
                 let v = self.load(2, false, a0);
-                self.emit(Op::StoreState(S_FCW, v));
-                // Recorded when PC isn't 53 bits, for the notice of what the x87 model
-                // approximates under it (ir::S_FCWNOTE): branch-free, no host call.
-                let m = self.c(0x300);
-                let pc = self.bin(Bin::And, v, m);
-                let p53 = self.c(0x200);
-                let odd = self.bin(Bin::Ne, pc, p53);
-                let k = self.c(0x1_0000);
-                let tagged = self.bin(Bin::Or, v, k);
-                let old = self.emit(Op::LoadState(S_FCWNOTE));
-                let n = self.emit(Op::Select(odd, tagged, old));
-                self.emit(Op::StoreState(S_FCWNOTE, n));
+                self.set_fcw(v);
+            }
+            // irsimd: fninit: the control word 0x37f (as fldcw: FPU::set_control), the status
+            // word cleared (condition codes included, Intel SDM FNINIT; issue 908), the stack
+            // empty (runtime interp_isa.rs).
+            Fninit => {
+                let v = self.c(0x037f);
+                self.set_fcw(v);
+                let z = self.c(0);
+                self.emit(Op::StoreState(S_FCC, z));
+                let e = self.c(8);
+                self.emit(Op::StoreState(S_FTOP, e));
+            }
+            // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
+            // after `ffree st(0)` is part of that pop (runtime interp_isa.rs FFREE_ST0_END, tc
+            // fpu.rs; the model has no tags). `lower_fn` admits no other fincstp.
+            Ffree_sti => {
+                if sti(0) == 0 {
+                    self.emit(Op::X87(X87::Pop));
+                }
+            }
+            Fincstp => {}
+            // irsimd: fisttp: st(0) truncated whatever RC says (the control word's RC set to
+            // toward zero around the conversion), the integer indefinite out of range or for a
+            // NaN, as fist; then the pop (runtime interp_isa.rs).
+            Fisttp_m16int | Fisttp_m32int | Fisttp_m64int => {
+                let cw = self.emit(Op::LoadState(S_FCW));
+                let t = self.binc(Bin::Or, cw, 0x0c00);
+                self.emit(Op::StoreState(S_FCW, t));
+                let a0 = a(self, 0);
+                match c {
+                    Fisttp_m16int => {
+                        let v = self.emit(Op::X87(X87::St0I16));
+                        self.store(2, a0, v);
+                    }
+                    Fisttp_m32int => {
+                        let v = self.emit(Op::X87(X87::St0I32));
+                        self.store(4, a0, v);
+                    }
+                    _ => {
+                        let lo = self.emit(Op::X87(X87::St0I64Lo));
+                        let hi = self.emit(Op::X87(X87::St0I64Hi));
+                        self.store(4, a0, lo);
+                        let a4 = a(self, 4);
+                        self.store(4, a4, hi);
+                    }
+                }
+                self.emit(Op::StoreState(S_FCW, cw));
+                self.emit(Op::X87(X87::Pop));
             }
             Fnstcw_m2byte => {
                 let v = self.emit(Op::LoadState(S_FCW));
@@ -2256,6 +2347,21 @@ impl Fe<'_> {
                 let a0 = a(self, 0);
                 self.emit(Op::FpuImage(k, a0));
                 self.mem.clear();
+            }
+            // irsimd: fxsave, fxrstor: the 512-byte image through the same helper (runtime
+            // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7; MXCSR stored as 0x1f80, and
+            // fxrstor's reported when it asks for what the model ignores). fxrstor rewrites the
+            // xmm registers: what the front end holds of them goes.
+            Fxsave_m512byte => {
+                let a0 = a(self, 0);
+                self.emit(Op::FpuImage(FpuImage::FxSave, a0));
+                self.mem.clear();
+            }
+            Fxrstor_m512byte => {
+                let a0 = a(self, 0);
+                self.emit(Op::FpuImage(FpuImage::FxRstor, a0));
+                self.mem.clear();
+                self.xmm = [None; 64];
             }
             _ => unreachable!("x87_code admits {c:?}"),
         }
@@ -4159,7 +4265,14 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
             let ok = if f.tc {
-                supported(i) && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
+                supported(i)
+                    && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
+                    // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (the
+                    // interpreter runs no other: the model has no tags).
+                    && (i.mnemonic() != Mnemonic::Fincstp
+                        || k.checked_sub(1).and_then(|p| body.get(p)).is_some_and(|p| {
+                            p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0
+                        }))
             } else {
                 jit_supported(i)
             };
@@ -4426,6 +4539,24 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Fxam
                 | Mnemonic::Fprem
                 | Mnemonic::Fprem1
+                | Mnemonic::Fcomi
+                | Mnemonic::Fcomip
+                | Mnemonic::Fucomi
+                | Mnemonic::Fucomip
+                | Mnemonic::Fcmovb
+                | Mnemonic::Fcmovnb
+                | Mnemonic::Fcmove
+                | Mnemonic::Fcmovne
+                | Mnemonic::Fcmovbe
+                | Mnemonic::Fcmovnbe
+                | Mnemonic::Fcmovu
+                | Mnemonic::Fcmovnu
+                | Mnemonic::Fninit
+                | Mnemonic::Ffree
+                | Mnemonic::Fincstp
+                | Mnemonic::Fisttp
+                | Mnemonic::Fxsave
+                | Mnemonic::Fxrstor
         )
         && i.code() != Code::Fld_m80fp
         && i.code() != Code::Packssdw_xmm_xmmm128
@@ -4958,6 +5089,26 @@ fn x87_code(c: Code) -> bool {
             | Fxam
             | Fprem
             | Fprem1
+            | Fcomi_st0_sti
+            | Fcomip_st0_sti
+            | Fucomi_st0_sti
+            | Fucomip_st0_sti
+            | Fcmovb_st0_sti
+            | Fcmovnb_st0_sti
+            | Fcmove_st0_sti
+            | Fcmovne_st0_sti
+            | Fcmovbe_st0_sti
+            | Fcmovnbe_st0_sti
+            | Fcmovu_st0_sti
+            | Fcmovnu_st0_sti
+            | Fninit
+            | Ffree_sti
+            | Fincstp
+            | Fisttp_m16int
+            | Fisttp_m32int
+            | Fisttp_m64int
+            | Fxsave_m512byte
+            | Fxrstor_m512byte
     )
 }
 
