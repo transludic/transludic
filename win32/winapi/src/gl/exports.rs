@@ -1388,6 +1388,9 @@ pub fn glReadPixels(
 }
 
 /// SwapBuffers with the compatibility front end current.
+// Wine: dlls/opengl32/wgl.c wglSwapBuffers, the export that calls this (opengl32/pixelformat.rs):
+// the current context's back buffer is presented.
+// provenance: wine-informed dlls/opengl32/wgl.c wglSwapBuffers
 pub fn swap_buffers(ctx: &mut Context) {
     crate::idle::progress(crate::idle::Progress::Frame);
     // A frame is a point where other threads get their turn: id Tech 4's map-load wipe
