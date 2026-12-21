@@ -781,3 +781,33 @@ fn overlay_directory_handle_is_a_directory() {
         },
     );
 }
+
+/// GetFileInformationByHandle reports a read-only file's FILE_ATTRIBUTE_READONLY beside ARCHIVE
+/// (issue 2701). Wine: dlls/ntdll/unix/file.c get_file_attributes.
+#[test]
+fn by_handle_information_reports_read_only() {
+    in_own_process(
+        concat!(module_path!(), "::by_handle_information_reports_read_only"),
+        || {
+            disk_store();
+            let _drive = own_drive("ro");
+            let mut ctx = context();
+            let name = temp_name(&mut ctx);
+            let h = create(
+                &mut ctx,
+                &name,
+                GENERIC_READ,
+                CreationDisposition::OPEN_EXISTING,
+                0,
+            );
+            put_a(&mut ctx, NAME_AT, &name);
+            assert!(SetFileAttributesA(&mut ctx, Ptr::new(NAME_AT), 0x21));
+            assert!(GetFileInformationByHandle(
+                &mut ctx,
+                HANDLE::from_raw(h),
+                Ptr::new(INFO_AT)
+            ));
+            assert_eq!(r32(&ctx, INFO_AT), 0x21, "ARCHIVE | READONLY");
+        },
+    );
+}
