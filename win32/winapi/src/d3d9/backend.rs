@@ -4488,25 +4488,33 @@ fn present_here(
             );
             gl.bind_framebuffer(FRAMEBUFFER, Some(frame_fbo));
         }
-        #[cfg(target_family = "wasm")]
-        {
+        // In the browser the page's canvas shows the frame (with no back buffer to show,
+        // `framebuffer` above returned None: nothing shown, nothing counted).
+        if crate::user32::shown_by_page() {
+            #[cfg(target_family = "wasm")]
             b.r.present();
             Some(Frame::Shown)
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            use crate::opengl32::render::Late;
-            let mut frame = std::mem::take(&mut b.frame);
-            Some(match b.r.read_frame_late(&mut frame, wanted) {
-                Late::Read(w, h) => Frame::Pixels(frame, w, h),
-                late => {
-                    b.frame = frame;
-                    match late {
-                        Late::Unread(..) => Frame::Unread,
-                        _ => Frame::None,
+        } else {
+            // Never in the browser: there every frame is the page's.
+            #[cfg(target_family = "wasm")]
+            {
+                None
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                use crate::opengl32::render::Late;
+                let mut frame = std::mem::take(&mut b.frame);
+                Some(match b.r.read_frame_late(&mut frame, wanted) {
+                    Late::Read(w, h) => Frame::Pixels(frame, w, h),
+                    late => {
+                        b.frame = frame;
+                        match late {
+                            Late::Unread(..) => Frame::Unread,
+                            _ => Frame::None,
+                        }
                     }
-                }
-            })
+                })
+            }
         }
     })
     .flatten();
