@@ -18,16 +18,39 @@ const X: u32 = 0x30000;
 const Y: u32 = 0x30080;
 const OUT: u32 = 0xdead_0000;
 
-/// mov dword [mine], 1; mfence (or 3 nops); mov eax, [other]; ret
+/// mov dword [mine], 1; mfence (or lfence); mov eax, [other]; ret. The control is lfence, not
+/// nops (issue 2645): one interpreter dispatch, as mfence is, so the store gets no more time to
+/// drain before the load than it does under a broken mfence (3 nops, three dispatches, gave 0
+/// both-zero rounds in 4M in 8 of 8 loaded release runs, where lfence gave 267-2481 in 200k).
+/// LFENCE doesn't order an earlier store with a later load: Intel SDM vol. 3A 9.2.2 keeps reads
+/// from passing an earlier LFENCE but has no rule keeping LFENCE behind earlier writes, which
+/// only locked instructions, MFENCE and serializing instructions get.
 fn handshake(mine: u32, other: u32, fence: bool) -> Vec<u8> {
     let mut c = vec![0xc7, 0x05];
     c.extend(mine.to_le_bytes());
     c.extend(1u32.to_le_bytes());
-    c.extend(if fence { [0x0f, 0xae, 0xf0] } else { [0x90; 3] });
+    c.extend([0x0f, 0xae, if fence { 0xf0 } else { 0xe8 }]);
     c.push(0xa1);
     c.extend(other.to_le_bytes());
     c.push(0xc3);
     c
+}
+
+/// Guest threads in parallel (atomic_locked) until dropped, so a test that panics part way
+/// doesn't leave it set for the tests after it (issue 2647).
+struct Parallel;
+
+impl Parallel {
+    fn on() -> Parallel {
+        crate::interrupt::set_atomic_locked(true);
+        Parallel
+    }
+}
+
+impl Drop for Parallel {
+    fn drop(&mut self) {
+        crate::interrupt::set_atomic_locked(false);
+    }
 }
 
 fn call(ctx: &mut Context, at: u32, esp: u32) -> u32 {
@@ -91,31 +114,34 @@ fn both_zero(fence: bool, rounds: u32) -> u32 {
     both
 }
 
-/// The deterministic half (issues 2439, 2440): with threads in parallel a guest mfence runs
-/// exactly one host SeqCst fence, and with turns none. The parallel litmus below can only show a
-/// missing fence when the host overlaps the threads; this catches a no-op mfence on any host,
-/// in debug and release. The count is this thread's own, read around single calls.
+/// The deterministic half (issues 2439, 2440, 2646): the host fences a call runs, by ordering.
+/// With threads in parallel a guest mfence runs one SeqCst fence, lfence none, and with turns
+/// (nothing runs between a thread's store and its load) mfence runs none. Those counts are this
+/// implementation's design; the SDM asks only that mfence be a full store-load barrier, which
+/// one SeqCst fence is and the absence of one, with parallel threads and plain host stores,
+/// isn't. The orderings are recorded as the fence's own argument (interp_isa's
+/// host_fence_order), so a weaker ordering fails here on any host, in debug and release; a
+/// deleted fence call or a compiler-only fence that keeps the recorded SeqCst fails only the
+/// release litmus below. The record is this thread's own, read around single calls.
 #[test]
 fn mfence_is_a_seqcst_fence_when_parallel() {
+    use std::sync::atomic::Ordering::SeqCst;
     let _serial = serial();
-    let fences = || super::isa::MFENCE_SEQCST.with(|n| n.get());
-    let mut fenced = context(&handshake(X, Y, true));
-    let mut plain = context(&handshake(X, Y, false));
-    crate::interrupt::set_atomic_locked(true);
-    let n = fences();
-    call(&mut fenced, 0x10000, 0x80000);
-    let parallel = fences() - n;
-    let n = fences();
-    call(&mut plain, 0x10000, 0x80000);
-    let parallel_nops = fences() - n;
-    crate::interrupt::set_atomic_locked(false);
-    let n = fences();
-    call(&mut fenced, 0x10000, 0x80000);
-    let turns = fences() - n;
+    let fences = |ctx: &mut Context| {
+        super::isa::HOST_FENCES.with(|f| f.borrow_mut().clear());
+        call(ctx, 0x10000, 0x80000);
+        super::isa::HOST_FENCES.with(|f| f.take())
+    };
+    let mut mfence = context(&handshake(X, Y, true));
+    let mut lfence = context(&handshake(X, Y, false));
+    let parallel = Parallel::on();
+    let in_parallel = (fences(&mut mfence), fences(&mut lfence));
+    drop(parallel);
+    let with_turns = fences(&mut mfence);
     assert_eq!(
-        (parallel, parallel_nops, turns),
-        (1, 0, 0),
-        "host SeqCst fences per call: mfence in parallel, nops in parallel, mfence with turns"
+        (in_parallel, with_turns),
+        ((vec![SeqCst], vec![]), vec![]),
+        "host fence orderings per call: (mfence, lfence) in parallel, mfence with turns"
     );
 }
 
@@ -125,39 +151,36 @@ fn mfence_is_a_seqcst_fence_when_parallel() {
 // release (par3 mfdebug, 2026-12-20). SDM 9.2.3.4 allows the reordering but never promises it,
 // so debug can't open the window. branch_gates' step 2c runs this in release for every branch
 // touching runtime/ or win32/pe-interp; merge-fixes' debug `-p runtime --features interp` skips it.
-// Quarantined (issue 2440): under load its 3-nop control never opens the store-buffer window,
-// so the run fails though mfence works (issue 2645); mfence-fixes un-ignores it with the fix.
 #[test]
-#[ignore = "quarantined: fails under load, its 3-nop control can't show the store buffer (issues 2440, 2645); mfence-fixes un-ignores it"]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "debug interp too slow to open the store-buffer window; release gate 2c runs it (issue 2321)"
+)]
 fn mfence_orders_store_before_load_in_parallel() {
     let _serial = serial();
-    crate::interrupt::set_atomic_locked(true);
-    // Without the fence the store buffer shows: both threads read 0 in some rounds. Seeing that
-    // shows the harness can tell a fence from none (a no-op mfence would pass). It needs both
-    // threads on separate physical cores at the same moment, which a loaded host (buildq at load
-    // 30, quiet.sh's E-cores, SMT siblings) may never give in 4M rounds, so it gets up to 20
-    // batches and, if it still sees nothing, the run says so instead of failing (issues 2439,
-    // 2440: a precondition the host can't meet is not a fence bug).
-    let mut plain = 0;
-    for _ in 0..20 {
+    let _parallel = Parallel::on();
+    // Batches of the handshake with lfence (the control) and with mfence, taken in turns so both
+    // see the same host, until the control shows the store buffer: both threads read 0 in some
+    // rounds. That shows the harness can tell a fence from none (a no-op mfence would pass), so
+    // the run needs it and fails without it (issue 2645). One batch usually does it: 267-2481
+    // both-zero rounds in the first 200k at load 51, 81 for a no-op mfence at load 28-35.
+    let started = std::time::Instant::now();
+    let (mut plain, mut fenced, mut batches) = (0, 0, 0);
+    while plain == 0 && batches < 40 && started.elapsed() < std::time::Duration::from_secs(60) {
         plain += both_zero(false, 200_000);
-        if plain > 0 {
-            break;
-        }
+        fenced += both_zero(true, 200_000);
+        batches += 1;
     }
-    // The fenced half always runs and is always strict: a working mfence never lets both loads
-    // read 0, whatever the load, so a both-zero round here is a real failure.
-    let fenced = both_zero(true, 200_000);
-    crate::interrupt::set_atomic_locked(false);
-    eprintln!("dekker: both read 0 in {plain} rounds without mfence, {fenced} with it");
+    eprintln!(
+        "dekker: both read 0 in {plain} rounds with lfence, {fenced} with mfence ({batches} batches of 200k each)"
+    );
     assert_eq!(
         fenced, 0,
-        "mfence let a load pass an earlier store ({plain} without it)"
+        "mfence let a load pass an earlier store ({plain} with lfence)"
     );
-    if plain == 0 {
-        eprintln!(
-            "dekker: INCONCLUSIVE: no both-zero round in 4M without mfence (host too loaded to \
-             overlap the threads), so this run can't tell a fence from none (issue 2440)"
-        );
-    }
+    assert!(
+        plain > 0,
+        "lfence never let a load pass an earlier store in {batches} batches of 200k rounds, so \
+         this run can't tell a fence from none"
+    );
 }

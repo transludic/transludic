@@ -36,10 +36,22 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// Host SeqCst fences the Mfence arm has run on this thread (issues 2439, 2440):
-    /// tests_mfence checks that a guest mfence is a real fence without needing the host to show
-    /// a reordering, which a loaded machine may never do. Per thread, so other tests can't move it.
-    pub(crate) static MFENCE_SEQCST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The orderings of the host fences guest fence instructions have run on this thread, in
+    /// order (issues 2439, 2646): tests_mfence checks the Mfence arm's without needing the host to
+    /// show a reordering, which a loaded machine may not do. Per thread, so other tests can't move it.
+    pub(crate) static HOST_FENCES: std::cell::RefCell<Vec<std::sync::atomic::Ordering>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A guest fence's host ordering, passed through to the host fence and, under cfg(test), noted
+/// in HOST_FENCES (issue 2646). The ordering noted is the one the fence gets, as it is the
+/// fence's own argument; whether a fence runs at all with it (not deleted, not a compiler fence)
+/// a recorder can't see, and only tests_mfence's release litmus checks that.
+#[inline(always)]
+fn host_fence_order(order: std::sync::atomic::Ordering) -> std::sync::atomic::Ordering {
+    #[cfg(test)]
+    HOST_FENCES.with(|f| f.borrow_mut().push(order));
+    order
 }
 
 /// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
@@ -1407,9 +1419,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
         // runs between them.
         Mfence if crate::interrupt::atomic_locked() => {
-            #[cfg(test)]
-            MFENCE_SEQCST.with(|n| n.set(n.get() + 1));
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
+            std::sync::atomic::fence(host_fence_order(std::sync::atomic::Ordering::SeqCst))
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
