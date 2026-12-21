@@ -295,14 +295,15 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     Some(Loaded { fns, spins })
 }
 
-/// The second module: tcc_X for the callees, tcir_dispatch, and tcir_xmm_off, all through
-/// `tcx_cb` (which the test points at `callee`).
+/// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
+/// test points at `callee`), and the runtime's tcir_xmm_off and tcir_fpu_cw_off.
 fn stubs(callees: &BTreeSet<u32>) -> String {
     let mut s = String::from("@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n");
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     s += &format!(
-        "@tcir_xmm_off = global i64 {}\n",
-        runtime::tcir::tcir_xmm_off
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n",
+        runtime::tcir::tcir_xmm_off,
+        runtime::tcir::tcir_fpu_cw_off
     );
     let names = callees
         .iter()

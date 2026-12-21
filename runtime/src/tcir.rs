@@ -1,6 +1,6 @@
 //! tc IR mode's host side (deusex-web traces/jit-NOTES.md, "tc IR v1"): a translated function
 //! tc lowered into the JIT's region IR and compiled by its LLVM back end is an
-//! `extern "C" fn t_X(st, mem, entry) -> u64`, where `st` is the thread's `CPU` itself (the
+//! `extern "C-unwind" fn t_X(st, mem, entry) -> u64`, where `st` is the thread's `CPU` itself (the
 //! GPRs, then the flags word at offset 52, as the IR's state struct lays them out) and `mem`
 //! the guest memory's base. Its `FuncFn` (f_X, generated Rust) calls `enter`; calls between
 //! functions go through the C entries (`shim`, `tcir_dispatch`) on the same `st`: the state is
@@ -13,7 +13,10 @@ const EXIT_NEXT: u32 = 0;
 const EXIT_JUMP: u32 = 1;
 const EXIT_RET: u32 = 4;
 const EXIT_ENTRY: u32 = 7;
-const EXIT_GAP: u32 = 8;
+/// A call in compiled code returned elsewhere (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and
+/// the Context unwinding.
+const EXIT_UNWIND: u32 = 8;
+const EXIT_GAP: u32 = 9;
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
 const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
@@ -24,18 +27,24 @@ const _: () =
 const _: () = assert!(std::mem::size_of::<crate::Flags>() == 4);
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
-// llvm.rs TC_FPU_*): st[0..8] as f64 bits, st_top's low 32 bits, the condition codes and the
-// control word (u16s).
-// Native only (a 64-bit usize st_top); wasm32 puts control elsewhere.
-#[cfg(target_pointer_width = "64")]
+// llvm.rs TC_FPU_*): st[0..8] as f64 bits at 56, st_top's low 32 bits at 120, on every target;
+// the control word (u16) where `tcir_fpu_cw_off` says (st_top is a usize: 130 natively, 126 on
+// wasm32; issue 2427), the condition codes (u16) just before it (llvm.rs TC_FPU_CC_FROM_CW).
 const _: () = {
     use crate::fpu::FPU;
     use std::mem::offset_of;
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
-    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, cc) == 128);
-    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, control) == 130);
+    assert!(cfg!(target_endian = "little"));
+    assert!(offset_of!(FPU, cc) + 2 == offset_of!(FPU, control));
 };
+
+/// The offset of the x87 control word in the CPU (`st`), which differs between targets: the
+/// compiled code (target-independent .ll) reads it from here (theseus-jit llvm.rs).
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_fpu_cw_off: u64 =
+    (std::mem::offset_of!(CPU, fpu) + std::mem::offset_of!(crate::fpu::FPU, control)) as u64;
 
 /// The offset of `Context::cpu64.xmm` from `Context::cpu`: the compiled code's xmm0-7, which it
 /// copies into its own locals at entry and after calls and back before calls and exits
@@ -49,7 +58,11 @@ pub static tcir_xmm_off: u64 = (std::mem::offset_of!(Context, cpu64)
     - std::mem::offset_of!(Context, cpu)) as u64;
 
 /// A compiled function: (st, mem, entry) -> (exit kind << 32) | pc.
-pub type TFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> u64;
+///
+/// `C-unwind`, as are the C entries (`tcc_X`, `tcir_dispatch`): a panic below compiled code
+/// unwinds through its frames (no `nounwind`, so llc gives them unwind tables) to the thread's
+/// handler instead of aborting the process (issue 2429).
+pub type TFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u64;
 
 #[inline(always)]
 fn cpu_ptr(ctx: &mut Context) -> *mut u8 {
@@ -83,6 +96,13 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let (kind, pc) = ((r >> 32) as u32, r as u32);
     match kind {
         EXIT_RET => pc,
+        // A call returned elsewhere: up to the trampoline, as Rust mode's calls do. The compiled
+        // code's state is in the Context already, so it is the first frame to write its state
+        // back: frames above (an --abi-trust Rust caller) must not write theirs (issue 2433).
+        EXIT_UNWIND => {
+            ctx.unwinding = true;
+            pc
+        }
         // A jump out of the function (a tail call, an indirect jmp), or on past a call whose
         // return address is no block of it: on there, as Rust mode's `goto` does. (Calls are
         // made by the compiled code itself: never EXIT_CALL.)
@@ -128,6 +148,6 @@ pub extern "C" fn tcir_spin() {
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
+pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
     unsafe { ctx_of(st) }.dispatch(target)
 }

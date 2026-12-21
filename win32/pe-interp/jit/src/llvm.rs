@@ -16,8 +16,8 @@
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
 //! **Their x87 and xmm state** lives in locals (`%vs`: xmm0-7 and the x87 top and control word at
 //! their ir.rs offsets; `%vst`: st[0..8]), so LLVM keeps the fixed-offset ones in registers
-//! across blocks: copied in from the runtime (`TC_FPU_*` from `%st`, xmm from
-//! `%st + @tcir_xmm_off`, runtime tcir.rs) at entry and after each call, and back before each
+//! across blocks: copied in from the runtime (`TC_FPU_*` from `%st`, the control word from
+//! `%st + @tcir_fpu_cw_off`, xmm from `%st + @tcir_xmm_off`, runtime tcir.rs) at entry and after each call, and back before each
 //! call and exit (`vec_copy`). Only the registers the function uses (`vec_mask`). No mm.
 
 use std::collections::HashMap;
@@ -887,9 +887,10 @@ impl Lx<'_> {
             self.body,
             "  {me}r = call i32 @{callee}(ptr %st, i32 {t})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
         );
-        // Unwinding: the callee left the runtime's state as it should be; nothing to copy.
+        // Unwinding: the callee left the runtime's state as it should be; nothing to copy. Out
+        // as EXIT_UNWIND, so that `enter` marks the Context unwinding (issue 2433).
         self.label(stop);
-        self.ret_tc(EXIT_RET, &format!("{me}r"));
+        self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
         vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
         match c.cont {
@@ -922,12 +923,14 @@ fn tc_offset_ok(off: u32) -> bool {
         || (S_ST..S_ST + 64).contains(&off)
 }
 
-/// The runtime CPU's x87 fields (runtime tcir.rs asserts them; native layout): st[0..8] as f64,
-/// st_top (a usize; its low 32 bits), cc (u16: the compares' C0-C3, fnstsw's), control (u16).
+/// The runtime CPU's x87 fields (runtime tcir.rs asserts them on every target): st[0..8] as
+/// f64, st_top (a usize; its low 32 bits). The control word (u16) follows st_top, so it moves
+/// with the pointer width (130 natively, 126 on wasm32): the module reads its offset from the
+/// runtime's `@tcir_fpu_cw_off` (issue 2427). The condition codes (u16: the compares' C0-C3,
+/// fnstsw's) sit just before it (`TC_FPU_CC_FROM_CW`, asserted there too).
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
-pub const TC_FPU_CC: u32 = 128;
-pub const TC_FPU_CW: u32 = 130;
+pub const TC_FPU_CC_FROM_CW: i64 = -2;
 /// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r).
 pub const TC_X87: u32 = 1 << 16;
 
@@ -966,8 +969,8 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
     let mut words: Vec<(&str, u32, &str, u32, &str)> = Vec::new();
     if mask & TC_X87 != 0 {
         words.push(("%st", TC_FPU_TOP, "%vs", S_FTOP, "i32"));
-        words.push(("%st", TC_FPU_CC, "%vs", S_FCC, "i16"));
-        words.push(("%st", TC_FPU_CW, "%vs", S_FCW, "i16"));
+        words.push(("%fccb", 0, "%vs", S_FCC, "i16"));
+        words.push(("%fcwb", 0, "%vs", S_FCW, "i16"));
         for k in 0..8 {
             words.push(("%st", TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
         }
@@ -1014,8 +1017,9 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
     }
 }
 
-/// Whether tc's flavour can take the region: no fallbacks, host calls, polls, x87 or vector
-/// state, nor state words beyond the parameters (`%st` is the runtime's CPU).
+/// Whether tc's flavour can take the region: no fallbacks, host calls or polls, and no state
+/// words but those `tc_offset_ok` takes (the parameters and fs_base in `%st`, the runtime's
+/// CPU; xmm0-7, the x87 stack, top and control word in locals; not mm0-7).
 pub fn tc_check(r: &Region) -> Result<(), String> {
     for (bi, b) in r.blocks.iter().enumerate() {
         for (i, op) in b.ops.iter().enumerate() {
@@ -1041,6 +1045,9 @@ pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
         s += "@tcir_xmm_off = external global i64\n";
+    }
+    if regions.iter().any(|r| vec_mask(r) & TC_X87 != 0) {
+        s += "@tcir_fpu_cw_off = external global i64\n";
     }
     for r in regions {
         emit_with(&mut s, r, Some(resolve), &mut decls);
@@ -1094,6 +1101,12 @@ fn emit_with<'a>(
             let _ = writeln!(
                 entry,
                 "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+            );
+        }
+        if vmask & TC_X87 != 0 {
+            let _ = writeln!(
+                entry,
+                "  %fcwo = load i64, ptr @tcir_fpu_cw_off, align 8\n  %fcwb = getelementptr inbounds i8, ptr %st, i64 %fcwo\n  %fccb = getelementptr inbounds i8, ptr %fcwb, i64 {TC_FPU_CC_FROM_CW}"
             );
         }
         vec_copy(&mut entry, vmask, true, "vin");

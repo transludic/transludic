@@ -606,6 +606,22 @@ fn tc_function_rejects() {
     );
 }
 
+/// tc_check takes only the state words tc_offset_ok names: an MMX register (mm0, past xmm0-7)
+/// is refused (tcir-fixes review mutant M3: tc_offset_ok accepting any offset).
+///   0x1000: movq mm0, [ebx] / movq [ebx+8], mm0 / ret
+#[test]
+fn tc_check_rejects_mmx() {
+    let code = tc_blocks(&[(0x1000, &[0x0f, 0x6f, 0x03, 0x0f, 0x7f, 0x43, 0x08, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    let e = llvm::tc_check(&r).expect_err("mm0 refused");
+    assert!(e.contains("State"), "{e}");
+}
+
 /// A tc function with `fs:` operands (the SEH prologue's shape): fs_base (S_FS) is read from the
 /// runtime CPU (`%st` + 44), and tc_check takes it.
 ///   0x1000: mov eax, fs:[0] / mov [ebx], eax / mov fs:[0], ebx / ret
@@ -655,6 +671,18 @@ fn tc_function_vec() {
     let ll = llvm::module_tc(&[&r], &resolve);
     assert!(ll.contains("%vst = alloca [64 x i8]"), "{ll}");
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
+    // The control word's offset is the runtime's (130 natively, 126 on wasm32; issue 2427).
+    assert!(
+        ll.contains("@tcir_fpu_cw_off = external global i64"),
+        "{ll}"
+    );
+    assert!(!ll.contains("ptr %st, i64 130"), "{ll}");
+    // The condition codes are just before it, wherever that is (128 natively, 124 on wasm32).
+    assert!(!ll.contains("ptr %st, i64 128"), "{ll}");
+    assert!(
+        ll.contains("%fccb = getelementptr inbounds i8, ptr %fcwb, i64 -2"),
+        "{ll}"
+    );
     // st[0..8] copied in at entry, out before the call and the exit, in after the call: 4 x 8.
     assert!(ll.matches("load i64, ptr %").count() >= 16, "{ll}");
     llc(&ll, "tc_function_x87");

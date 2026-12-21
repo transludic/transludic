@@ -43,6 +43,24 @@ fn read_list(path: &str) -> HashSet<u32> {
         .collect()
 }
 
+/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
+/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
+/// IR code adds guest addresses to `mem` unfolded; issue 2425).
+#[derive(Clone, Copy, Default)]
+pub(super) struct IrBlockers {
+    pub long: bool,
+    pub flat_dos: bool,
+    pub coverage: bool,
+    pub call_profile: bool,
+    pub trace: bool,
+    pub fold_low: bool,
+}
+
+/// Whether a module may lower functions to IR.
+pub(super) fn ir_allowed(b: IrBlockers) -> bool {
+    !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
+}
+
 /// TC_IR's selection, or None (Rust mode only).
 pub fn selection() -> Option<&'static Selection> {
     static SEL: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
@@ -217,7 +235,7 @@ impl CodeGen<'_> {
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func) {
         let name = Self::func_name(f.entry);
         self.line(format!(
-            "unsafe extern \"C\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
+            "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
              pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
              if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
              let r = runtime::tcir::enter(ctx, entry, {e:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
@@ -229,8 +247,7 @@ impl CodeGen<'_> {
     pub(super) fn finish_ir(&mut self, outdir: &str, ir: &Ir, part: &Partition) -> Result<()> {
         let dir = format!("{outdir}/ir");
         if ir.regions.is_empty() {
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_file(format!("{outdir}/build.rs"));
+            clear_ir(outdir);
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
@@ -263,7 +280,7 @@ impl CodeGen<'_> {
         for o in called.into_inner() {
             let name = Self::func_name(o);
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
+                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
                  unsafe {{ runtime::tcir::shim(st, entry, {name}) }} }}"
             ));
         }
@@ -330,3 +347,59 @@ pub(crate) fn modules<'a>(
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
 const BUILD_RS: &str = include_str!("tcir_build.rs");
+
+/// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
+/// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.
+pub(super) fn clear_ir(outdir: &str) {
+    let _ = std::fs::remove_dir_all(format!("{outdir}/ir"));
+    let b = format!("{outdir}/build.rs");
+    if std::fs::read_to_string(&b).is_ok_and(|t| t.starts_with(BUILD_RS_MARK)) {
+        let _ = std::fs::remove_file(b);
+    }
+}
+
+/// How the build.rs tc writes starts (clear_ir removes only that one).
+const BUILD_RS_MARK: &str = "// Written by tc (IR mode)";
+
+#[cfg(test)]
+mod tests {
+    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
+    #[test]
+    fn ir_blockers() {
+        use super::{IrBlockers, ir_allowed};
+        assert!(ir_allowed(IrBlockers::default()));
+        let each: [fn(&mut IrBlockers); 6] = [
+            |b| b.long = true,
+            |b| b.flat_dos = true,
+            |b| b.coverage = true,
+            |b| b.call_profile = true,
+            |b| b.trace = true,
+            |b| b.fold_low = true,
+        ];
+        for (k, set) in each.iter().enumerate() {
+            let mut b = IrBlockers::default();
+            set(&mut b);
+            assert!(!ir_allowed(b), "blocker {k}");
+        }
+    }
+
+    /// F3: a Rust-mode run (or one with nothing lowered) removes an earlier IR run's `ir/` and
+    /// tc's build.rs, and keeps a build.rs tc didn't write.
+    #[test]
+    fn clear_ir_removes_stale_ir_only() {
+        let d = std::env::temp_dir().join(format!("tc-clear-ir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("ir")).unwrap();
+        std::fs::write(d.join("ir/part_000.ll"), "define").unwrap();
+        std::fs::write(d.join("build.rs"), super::BUILD_RS).unwrap();
+        let out = d.to_str().unwrap();
+        super::clear_ir(out);
+        assert!(!d.join("ir").exists());
+        assert!(!d.join("build.rs").exists());
+        std::fs::write(d.join("build.rs"), "fn main() {}\n").unwrap();
+        super::clear_ir(out);
+        assert!(d.join("build.rs").exists(), "not tc's: kept");
+        assert!(super::BUILD_RS.starts_with(super::BUILD_RS_MARK));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
