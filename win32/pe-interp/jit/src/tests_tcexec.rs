@@ -216,9 +216,11 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         )
     };
     let mut s = format!(
-        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n",
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
         tcir::tcir_xmm_off,
-        tcir::tcir_fpu_cw_off
+        tcir::tcir_fpu_cw_off,
+        tcir::tcir_mmx_off,
+        tcir::tcir_mmx_stride
     );
     s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
     for d in decls.iter().filter(|d| d.starts_with("tcc_")) {

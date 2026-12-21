@@ -27,8 +27,8 @@ use crate::tests_exec::{Asm, case};
 use crate::tests_ir::tool;
 use crate::{front, ir, llvm};
 
-const CODE: u32 = 0x1000;
-const SPAN: u32 = 0x200;
+pub(crate) const CODE: u32 = 0x1000;
+pub(crate) const SPAN: u32 = 0x200;
 const DATA: u32 = 0xC_0000;
 const STACK: u32 = 0xF_0000;
 const DONE: u32 = 0xE_E000;
@@ -152,6 +152,8 @@ pub(crate) struct Fun {
     /// Spin checks (front::Formed::with_spins) at the loop heads (blocks a branch jumps back
     /// to), every time round or not; every run must call `tcir_spin` this many times.
     pub spin: Option<(bool, u32)>,
+    /// TC_ATOMICS (front::Formed::with_atomics): xchg with memory as the atomic swap.
+    pub atomics: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -167,6 +169,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         table: None,
         leaves: false,
         spin: None,
+        atomics: false,
     }
 }
 
@@ -278,6 +281,12 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     let slot = unsafe { dlsym(h, cb.as_ptr()) } as *mut usize;
     assert!(!slot.is_null(), "{name}: no tcx_cb");
     unsafe { *slot = callee as *const () as usize };
+    for ((name, ..), f) in EXTERNS.iter().zip(extern_fns()) {
+        let n = CString::new(format!("tcx_p_{name}")).unwrap();
+        let p = unsafe { dlsym(h, n.as_ptr()) } as *mut usize;
+        assert!(!p.is_null(), "{name}: no tcx_p_{name}");
+        unsafe { *p = f };
+    }
     let fns = entries
         .iter()
         .map(|e| {
@@ -295,16 +304,64 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     Some(Loaded { fns, spins })
 }
 
+/// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
+/// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
+/// runtime's own function (`extern_fns`).
+const EXTERNS: [(&str, &str, &[&str]); 9] = [
+    ("tcir_rdtsc", "i64", &[]),
+    ("tcir_rcpss", "i32", &["i32"]),
+    ("tcir_rsqrtss", "i32", &["i32"]),
+    ("tcir_f2xm1", "double", &["double"]),
+    ("tcir_fscale", "double", &["double", "double"]),
+    ("tcir_fyl2x", "double", &["double", "double"]),
+    ("tcir_fyl2xp1", "double", &["double", "double"]),
+    ("tcir_fpu_image", "void", &["ptr", "i32", "i32"]),
+    ("tcir_xchg", "i32", &["ptr", "i32", "i32", "i32"]),
+];
+
+/// `EXTERNS`' functions, in its order.
+fn extern_fns() -> [usize; 9] {
+    use runtime::tcir as t;
+    [
+        t::tcir_rdtsc as *const () as usize,
+        t::tcir_rcpss as *const () as usize,
+        t::tcir_rsqrtss as *const () as usize,
+        t::tcir_f2xm1 as *const () as usize,
+        t::tcir_fscale as *const () as usize,
+        t::tcir_fyl2x as *const () as usize,
+        t::tcir_fyl2xp1 as *const () as usize,
+        t::tcir_fpu_image as *const () as usize,
+        t::tcir_xchg as *const () as usize,
+    ]
+}
+
 /// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
 /// test points at `callee`), and the runtime's tcir_xmm_off and tcir_fpu_cw_off.
 fn stubs(callees: &BTreeSet<u32>) -> String {
     let mut s = String::from("@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n");
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     s += &format!(
-        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n",
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
         runtime::tcir::tcir_xmm_off,
-        runtime::tcir::tcir_fpu_cw_off
+        runtime::tcir::tcir_fpu_cw_off,
+        runtime::tcir::tcir_mmx_off,
+        runtime::tcir::tcir_mmx_stride
     );
+    for (name, ret, params) in EXTERNS {
+        let decl: Vec<String> = params
+            .iter()
+            .enumerate()
+            .map(|(k, t)| format!("{t} %a{k}"))
+            .collect();
+        let decl = decl.join(", ");
+        let (call, back) = match ret {
+            "void" => ("", "ret void".to_string()),
+            _ => ("%r = ", format!("ret {ret} %r")),
+        };
+        s += &format!(
+            "@tcx_p_{name} = global ptr null\ndefine {ret} @{name}({decl}) {{\n  %p = load ptr, ptr @tcx_p_{name}\n  {call}call {ret} %p({decl})\n  {back}\n}}\n"
+        );
+    }
     let names = callees
         .iter()
         .map(|t| format!("tcc_{t:x}"))
@@ -371,8 +428,14 @@ fn init(ctx: &mut Context, k: usize) {
     );
     (r.esi, r.edi, r.ebp) = (DATA, DATA + 0x100, 0x0bad_f00d);
     r.esp = STACK;
+    // Selectors (tc's segment register moves): Win32's cs, ds and ss, es and gs by k. No base
+    // in either run (runtime dos::seg_base_of: none without seg-bases' DOS table).
+    (r.cs, r.ds, r.es, r.gs, r.ss) = (0x1b, 0x23, 0x23 ^ (k as u16) << 3, 0x2b + k as u16, 0x23);
     // The flags at a tc function's own entry (runtime tcir::enter).
     ctx.cpu.flags = Flags::empty();
+    // rdtsc's state, the same for both runs: no clock read for 31 calls (runtime::rdtsc), the
+    // low half 2 short of wrapping.
+    runtime::set_tsc_state((1, 0x12_ffff_fffe + k as u64));
     let f = &mut ctx.cpu.fpu;
     *f = runtime::FPU::default();
     let depth = k % 4;
@@ -384,6 +447,17 @@ fn init(ctx: &mut Context, k: usize) {
     for (n, x) in ctx.cpu64.xmm.iter_mut().take(8).enumerate() {
         let lane = |l: usize| WVALS[(k + 3 * n + l) % 16] as u128;
         *x = lane(0) | lane(1) << 32 | lane(2) << 64 | lane(3) << 96;
+    }
+    let m = &mut ctx.cpu.mmx;
+    for (n, x) in [
+        &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+        &mut m.mm7,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lane = |l: usize| WVALS[(k + 5 * n + l + 2) % 16] as u64;
+        *x = lane(0) | lane(1) << 32;
     }
     for w in 0..DATA_LEN / 4 {
         let v = WVALS[(k + w as usize * 7) % 16];
@@ -404,9 +478,11 @@ fn init(ctx: &mut Context, k: usize) {
 struct Out {
     ret: u32,
     regs: [u32; 8],
+    sregs: [u16; 6],
     flags: u32,
     fpu: (usize, [u64; 8], u16, u16),
     xmm: [u128; 8],
+    mmx: [u64; 8],
     mem: Vec<u8>,
 }
 
@@ -419,12 +495,16 @@ fn out(ctx: &Context, ret: u32) -> Out {
     }
     let mut xmm = [0u128; 8];
     xmm.copy_from_slice(&ctx.cpu64.xmm[..8]);
+    let m = &ctx.cpu.mmx;
+    let mmx = [m.mm0, m.mm1, m.mm2, m.mm3, m.mm4, m.mm5, m.mm6, m.mm7];
     Out {
         ret,
         regs: [g.eax, g.ecx, g.edx, g.ebx, g.esi, g.edi, g.esp, g.ebp],
+        sregs: [g.cs, g.ds, g.es, g.fs, g.gs, g.ss],
         flags: ctx.cpu.flags.bits(),
         fpu: (f.st_top, f.st.map(f64::to_bits), f.control, f.cc),
         xmm,
+        mmx,
         mem,
     }
 }
@@ -438,6 +518,9 @@ fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     if c.regs != i.regs {
         bad.push(format!("regs {:x?} interp {:x?}", c.regs, i.regs));
     }
+    if c.sregs != i.sregs {
+        bad.push(format!("cs..ss {:x?} interp {:x?}", c.sregs, i.sregs));
+    }
     if c.flags & flags_mask != i.flags & flags_mask {
         bad.push(format!("flags {:#x} interp {:#x}", c.flags, i.flags));
     }
@@ -446,6 +529,9 @@ fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     }
     if c.xmm != i.xmm {
         bad.push(format!("xmm {:x?} interp {:x?}", c.xmm, i.xmm));
+    }
+    if c.mmx != i.mmx {
+        bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
     if let Some(o) = (0..c.mem.len()).find(|&o| c.mem[o] != i.mem[o]) {
         let a = if (o as u32) < DATA_LEN {
@@ -534,7 +620,8 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             .with_jumps(jumps)
             .with_spins(spins)
             // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
-            .with_cpuid(true);
+            .with_cpuid(true)
+            .with_atomics(f.atomics);
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
         ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
@@ -1929,6 +2016,7 @@ fn tc_jump_table() {
         table: Some((TABLE, labels)),
         leaves: false,
         spin: None,
+        atomics: false,
     }];
     check("tc_jump_table", cases, 32);
 }

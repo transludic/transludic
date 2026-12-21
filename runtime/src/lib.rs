@@ -29,6 +29,15 @@ mod sse;
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir;
 pub mod vga_planar;
+// Used by the interpreter and tcir; unused only in a build with neither.
+#[cfg_attr(
+    all(
+        not(feature = "interp"),
+        any(feature = "guest-fold", feature = "null_page_check")
+    ),
+    allow(dead_code)
+)]
+mod x87_fns;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
     CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure, set_cov_quantum,

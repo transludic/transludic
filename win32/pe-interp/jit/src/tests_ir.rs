@@ -586,7 +586,8 @@ fn tc_function() {
 }
 
 /// tc functions are all or nothing: an instruction the front end would fall back on, or
-/// control flow it has no block end for, rejects the function.
+/// control flow it has no block end for (loop on cx, a 16-bit address size), rejects the
+/// function.
 #[test]
 fn tc_function_rejects() {
     let bsf = tc_blocks(&[(0x1000, &[0x0f, 0xbc, 0xd8, 0xc3])]);
@@ -597,7 +598,7 @@ fn tc_function_rejects() {
         (e.at, e.mnemonic, e.why),
         (0x1000, iced_x86::Mnemonic::Bsf, "unsupported")
     );
-    let lp = tc_blocks(&[(0x1000, &[0xe2, 0xfe]), (0x1002, &[0xc3])]);
+    let lp = tc_blocks(&[(0x1000, &[0x67, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> = lp.iter().map(|(p, v)| (*p, &v[..])).collect();
     let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
     assert_eq!(
@@ -606,11 +607,58 @@ fn tc_function_rejects() {
     );
 }
 
-/// tc_check takes only the state words tc_offset_ok names: an MMX register (mm0, past xmm0-7)
-/// is refused (tcir-fixes review mutant M3: tc_offset_ok accepting any offset).
+/// Region::helper_ops (tc's coverage columns): rdtsc is a runtime helper call; a ud2 first in
+/// a block leaves for the interpreter to step it (EXIT_GAP); a plain function has neither.
+///   0x1000: rdtsc / jnz 0x1005 / 0x1004: ret / 0x1005: ud2
+#[test]
+fn tc_helper_columns() {
+    let code = tc_blocks(&[
+        (0x1000, &[0x0f, 0x31, 0x75, 0x01]),
+        (0x1004, &[0xc3]),
+        (0x1005, &[0x0f, 0x0b]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(r.helper_ops(), (1, 1));
+    let plain = tc_blocks(&[(0x1000, &[0x8b, 0x03, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        plain.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
+    assert_eq!(r.helper_ops(), (0, 0));
+}
+
+/// TC_ATOMICS (issue 2529): with it on, xchg with memory lowers to the atomic swap (Op::Swap)
+/// and mfence to a fence, as Rust mode emits them; off (the JIT's), to plain moves and nothing.
+///   0x1000: xchg [ebx], eax / mfence / ret
+#[test]
+fn tc_atomics() {
+    let code = tc_blocks(&[(0x1000, &[0x87, 0x03, 0x0f, 0xae, 0xf0, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    for on in [false, true] {
+        let f = front::tcfn::form(0x1000, &refs)
+            .expect("formed")
+            .with_atomics(on);
+        let (r, st) = front::tcfn::lower(&f);
+        verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0);
+        let has = |p: fn(&Op) -> bool| r.blocks.iter().flat_map(|b| &b.ops).any(p);
+        assert_eq!(has(|o| matches!(o, Op::Swap { .. })), on);
+        assert_eq!(has(|o| matches!(o, Op::Fence)), on);
+    }
+}
+
+/// tc_check takes only the state words tc_offset_ok names: mm0-7 (tc's locals since MMX was
+/// lowered) pass; the JIT's own words and half a segment word are refused (tcir-fixes review
+/// mutant M3: tc_offset_ok accepting any offset).
 ///   0x1000: movq mm0, [ebx] / movq [ebx+8], mm0 / ret
 #[test]
-fn tc_check_rejects_mmx() {
+fn tc_check_state_words() {
     let code = tc_blocks(&[(0x1000, &[0x0f, 0x6f, 0x03, 0x0f, 0x7f, 0x43, 0x08, 0xc3])]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> =
         code.iter().map(|(p, v)| (*p, &v[..])).collect();
@@ -618,8 +666,13 @@ fn tc_check_rejects_mmx() {
     let (r, st) = front::tcfn::lower(&f);
     verify(&r).unwrap();
     assert_eq!(st.fallbacks, 0);
-    let e = llvm::tc_check(&r).expect_err("mm0 refused");
-    assert!(e.contains("State"), "{e}");
+    llvm::tc_check(&r).expect("mm0 taken");
+    for off in [S_KIND, S_FRAME, S_POLL, S_RES, TC_SREGS + 2] {
+        let mut bad = r.clone();
+        bad.blocks[0].ops.push(Op::LoadState(off));
+        let e = llvm::tc_check(&bad).expect_err("refused");
+        assert!(e.contains("State"), "{off}: {e}");
+    }
 }
 
 /// A tc function with `fs:` operands (the SEH prologue's shape): fs_base (S_FS) is read from the

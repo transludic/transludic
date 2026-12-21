@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -175,10 +175,11 @@ impl Lx<'_> {
     }
 
     /// An Sd op's source double (bits) as `{me}y`.
-    fn sd_src(&mut self, src: SdSrc, me: &str) {
+    /// `lane`: 0, or 2 for an xmm source's high double (Sd::ArithHi).
+    fn sd_src(&mut self, src: SdSrc, me: &str, lane: u32) {
         match src {
             SdSrc::Xmm(k) => {
-                let off = xmm_off(k, 0);
+                let off = xmm_off(k, lane);
                 let _ = writeln!(
                     self.body,
                     "  {me}yp = getelementptr inbounds i8, ptr %st, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
@@ -203,17 +204,18 @@ impl Lx<'_> {
             1i64 << 51,
             0xfff8_0000_0000_0000u64 as i64,
         );
-        let load_d = |s: &mut Self, d: u32| {
-            let off = xmm_off(d, 0);
+        let load_d = |s: &mut Self, d: u32, lane: u32| {
+            let off = xmm_off(d, lane);
             let _ = writeln!(
                 s.body,
                 "  {me}p = getelementptr inbounds i8, ptr %st, i64 {off}\n  {me}x = load i64, ptr {me}p, align 8\n  {me}xf = bitcast i64 {me}x to double"
             );
         };
         match *x {
-            Sd::Arith(op, d, src) => {
-                load_d(self, d);
-                self.sd_src(src, me);
+            Sd::Arith(op, d, src) | Sd::ArithHi(op, d, src) => {
+                let lane = if matches!(x, Sd::ArithHi(..)) { 2 } else { 0 };
+                load_d(self, d, lane);
+                self.sd_src(src, me, lane);
                 let _ = writeln!(self.body, "  {me}yd = bitcast i64 {me}y to double");
                 match op {
                     SdOp::Add | SdOp::Sub | SdOp::Mul | SdOp::Div => {
@@ -248,15 +250,15 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  store i64 {me}r, ptr {me}p, align 8");
             }
             Sd::Cmp(d, src) => {
-                load_d(self, d);
-                self.sd_src(src, me);
+                load_d(self, d, 0);
+                self.sd_src(src, me, 0);
                 let _ = writeln!(
                     self.body,
                     "  {me}yd = bitcast i64 {me}y to double\n  {me}un = fcmp uno double {me}xf, {me}yd\n  {me}lt = fcmp olt double {me}xf, {me}yd\n  {me}eq = fcmp oeq double {me}xf, {me}yd\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                 );
             }
             Sd::ToI32(src, round) => {
-                self.sd_src(src, me);
+                self.sd_src(src, me, 0);
                 let f = if round { "roundeven" } else { "trunc" };
                 let (lo, hi) = ((-2147483648.0f64).to_bits(), 2147483648.0f64.to_bits());
                 let _ = writeln!(
@@ -304,6 +306,29 @@ impl Lx<'_> {
                     self.body,
                     "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {p1}, align 8\n  {me}r = call double @atan2(double {me}y, double {me}x)\n  store double {me}r, ptr {p1}, align 8"
                 );
+            }
+            X87::Rt(f) => {
+                // The runtime's step (ir::X87Rt): st(0) in, st(1) too for all but f2xm1; the
+                // result to st(0), or to st(1) for fyl2x(p1).
+                let (p0, p1) = (format!("{me}p0"), format!("{me}p1"));
+                self.st_ptr(0, &p0);
+                let _ = writeln!(self.body, "  {me}x = load double, ptr {p0}, align 8");
+                let (name, out) = match f {
+                    X87Rt::F2xm1 => ("tcir_f2xm1", &p0),
+                    X87Rt::Scale => ("tcir_fscale", &p0),
+                    X87Rt::Yl2x => ("tcir_fyl2x", &p1),
+                    X87Rt::Yl2xp1 => ("tcir_fyl2xp1", &p1),
+                };
+                if f == X87Rt::F2xm1 {
+                    let _ = writeln!(self.body, "  {me}r = call double @{name}(double {me}x)");
+                } else {
+                    self.st_ptr(1, &p1);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}y = load double, ptr {p1}, align 8\n  {me}r = call double @{name}(double {me}x, double {me}y)"
+                    );
+                }
+                let _ = writeln!(self.body, "  store double {me}r, ptr {out}, align 8");
             }
             X87::Pop => {
                 let top = self.load_state(S_FTOP);
@@ -659,6 +684,23 @@ impl Lx<'_> {
                         "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
                     );
                 }
+                Op::F32ToI32Near(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = bitcast i32 {x} to float\n  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
+                    );
+                }
+                Op::Fence => {
+                    let _ = writeln!(self.body, "  fence seq_cst");
+                }
+                Op::Swap { size, addr, val } => {
+                    let (a, v) = (self.val(*addr), self.val(*val));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
+                    );
+                }
                 Op::I32ToF32(x) => {
                     let x = self.val(*x);
                     let _ = writeln!(
@@ -754,6 +796,61 @@ impl Lx<'_> {
                 }
                 Op::Spin(true) => {
                     let _ = writeln!(self.body, "  call void @tcir_spin()");
+                }
+                Op::Rdtsc => {
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}t = call i64 @tcir_rdtsc()\n  {me} = trunc i64 {me}t to i32"
+                    );
+                }
+                Op::RdtscHi(x) => {
+                    // The reading's helper value (`Rdtsc`'s `t`): verify checks it is one.
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
+                        self.bi
+                    );
+                }
+                Op::RtF32(f, x) => {
+                    let x = self.val(*x);
+                    let name = match f {
+                        RtF32::Rcp => "tcir_rcpss",
+                        RtF32::Rsqrt => "tcir_rsqrtss",
+                    };
+                    let _ = writeln!(self.body, "  {me} = call i32 @{name}(i32 {x})");
+                }
+                Op::FCmp64(bo, v) => {
+                    let p = match bo {
+                        Bin::FEq => "oeq",
+                        Bin::FLt => "olt",
+                        Bin::FLe => "ole",
+                        _ => "uno",
+                    };
+                    let [al, ah, bl, bh] = v.map(|x| self.val(x));
+                    for (n, lo, hi) in [("a", al, ah), ("b", bl, bh)] {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}{n}l = zext i32 {lo} to i64\n  {me}{n}h = zext i32 {hi} to i64\n  {me}{n}s = shl i64 {me}{n}h, 32\n  {me}{n}i = or i64 {me}{n}s, {me}{n}l\n  {me}{n}f = bitcast i64 {me}{n}i to double"
+                        );
+                    }
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = fcmp {p} double {me}af, {me}bf\n  {me} = zext i1 {me}c to i32"
+                    );
+                }
+                Op::FpuImage(k, a) => {
+                    // As around a call: the x87 locals to the runtime CPU and back (the image
+                    // operations touch nothing else of it).
+                    let a = self.val(*a);
+                    let tag = &me[1..];
+                    let x87 = self.vmask & TC_X87;
+                    vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
+                    let _ = writeln!(
+                        self.body,
+                        "  call void @tcir_fpu_image(ptr %st, i32 {}, i32 {a})",
+                        k.code()
+                    );
+                    vec_copy(&mut self.body, x87, true, &format!("{tag}fi"));
                 }
                 Op::Spin(false) => {
                     let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
@@ -910,13 +1007,15 @@ pub fn emit(out: &mut String, r: &Region) {
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
-/// xmm0-7 and the x87 stack, condition codes and control word (in its locals, `tc_base`). Not
-/// mm0-7.
-/// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`.
+/// xmm0-7, mm0-7 and the x87 stack, condition codes and control word (in its locals,
+/// `tc_base`).
+/// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`;
+/// and the segment registers' words (TC_SREGS), Regs' own too.
 fn tc_offset_ok(off: u32) -> bool {
     (0..NP as u32).any(|k| param_off(k) == off)
         || off == S_FS
-        || (S_XMM..S_MM).contains(&off)
+        || [TC_SREGS, TC_SREGS + 4, TC_SREGS + 8].contains(&off)
+        || (S_XMM..S_MM + 64).contains(&off)
         || off == S_FTOP
         || off == S_FCC
         || off == S_FCW
@@ -931,8 +1030,10 @@ fn tc_offset_ok(off: u32) -> bool {
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
-/// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r).
+/// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r; bit 8 + r: mm r).
 pub const TC_X87: u32 = 1 << 16;
+/// `vec_mask`'s bits for mm0-7.
+const TC_MM: u32 = 0xff00;
 
 /// Where a tc function keeps state word `off`: `%st` (the runtime CPU) for the GPRs and flags,
 /// its locals for the rest (`%vst`: st[0..8], `%vs`: the others at their ir.rs offsets).
@@ -946,7 +1047,8 @@ fn tc_base(off: u32) -> (&'static str, u32) {
     }
 }
 
-/// The vector and x87 state a tc function uses: bit r for xmm r, TC_X87 for the x87 stack.
+/// The vector and x87 state a tc function uses: bit r for xmm r, 8 + r for mm r, TC_X87 for
+/// the x87 stack.
 pub fn vec_mask(r: &Region) -> u32 {
     let mut m = 0;
     for op in r.blocks.iter().flat_map(|b| &b.ops) {
@@ -954,8 +1056,11 @@ pub fn vec_mask(r: &Region) -> u32 {
             Op::LoadState(o) | Op::StoreState(o, _) if (S_XMM..S_MM).contains(o) => {
                 m |= 1 << ((o - S_XMM) / 16)
             }
+            Op::LoadState(o) | Op::StoreState(o, _) if (S_MM..S_MM + 64).contains(o) => {
+                m |= 1 << (8 + (o - S_MM) / 8)
+            }
             Op::LoadState(o) | Op::StoreState(o, _) if *o >= S_FTOP => m |= TC_X87,
-            Op::X87(_) => m |= TC_X87,
+            Op::X87(_) | Op::FpuImage(..) => m |= TC_X87,
             _ => {}
         }
     }
@@ -966,19 +1071,31 @@ pub fn vec_mask(r: &Region) -> u32 {
 /// the locals (entry, after a call), or back (before a call or exit). `tag` names the values.
 fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
     // (runtime base, runtime offset, local, local offset, runtime type)
-    let mut words: Vec<(&str, u32, &str, u32, &str)> = Vec::new();
+    let mut words: Vec<(String, u32, &str, u32, &str)> = Vec::new();
     if mask & TC_X87 != 0 {
-        words.push(("%st", TC_FPU_TOP, "%vs", S_FTOP, "i32"));
-        words.push(("%fccb", 0, "%vs", S_FCC, "i16"));
-        words.push(("%fcwb", 0, "%vs", S_FCW, "i16"));
+        words.push(("%st".into(), TC_FPU_TOP, "%vs", S_FTOP, "i32"));
+        words.push(("%fccb".into(), 0, "%vs", S_FCC, "i16"));
+        words.push(("%fcwb".into(), 0, "%vs", S_FCW, "i16"));
         for k in 0..8 {
-            words.push(("%st", TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
+            words.push(("%st".into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
         }
     }
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         for l in 0..4 {
             let o = 16 * r + 4 * l;
-            words.push(("%xmmb", o, "%vs", S_XMM + o, "i32"));
+            words.push(("%xmmb".into(), o, "%vs", S_XMM + o, "i32"));
+        }
+    }
+    // mm r: the low 8 bytes of its M64 (`%mmb<r>`, the prologue's).
+    for r in (0..8).filter(|r| mask & 1 << (8 + r) != 0) {
+        for l in 0..2 {
+            words.push((
+                format!("%mmb{r}"),
+                4 * l,
+                "%vs",
+                S_MM + 8 * r + 4 * l,
+                "i32",
+            ));
         }
     }
     for (n, (rb, ro, lb, lo, ty)) in words.into_iter().enumerate() {
@@ -1046,6 +1163,9 @@ pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
         s += "@tcir_xmm_off = external global i64\n";
     }
+    if regions.iter().any(|r| vec_mask(r) & TC_MM != 0) {
+        s += "@tcir_mmx_off = external global i64\n@tcir_mmx_stride = external global i64\n";
+    }
     if regions.iter().any(|r| vec_mask(r) & TC_X87 != 0) {
         s += "@tcir_fpu_cw_off = external global i64\n";
     }
@@ -1102,6 +1222,18 @@ fn emit_with<'a>(
                 entry,
                 "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
             );
+        }
+        if vmask & TC_MM != 0 {
+            let _ = writeln!(
+                entry,
+                "  %mmo = load i64, ptr @tcir_mmx_off, align 8\n  %mms = load i64, ptr @tcir_mmx_stride, align 8"
+            );
+            for r in (0..8).filter(|r| vmask & 1 << (8 + r) != 0) {
+                let _ = writeln!(
+                    entry,
+                    "  %mmk{r} = mul i64 %mms, {r}\n  %mmq{r} = add i64 %mmo, %mmk{r}\n  %mmb{r} = getelementptr inbounds i8, ptr %st, i64 %mmq{r}"
+                );
+            }
         }
         if vmask & TC_X87 != 0 {
             let _ = writeln!(

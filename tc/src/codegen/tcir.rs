@@ -100,16 +100,12 @@ pub struct Ir {
     pub blockers: HashMap<u32, Vec<String>>,
 }
 
-/// Whether `i` uses vector state IR mode doesn't take: MMX (front.rs's mm registers; llvm.rs
-/// keeps only xmm and the x87 stack in a tc function's locals), or SSE when Rust mode leaves it
-/// untranslated (no tc --sse in 32-bit code). x87 and translated SSE are lowered (llvm.rs
-/// vec_copy).
+/// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
+/// untranslated (no tc --sse in 32-bit code). x87, MMX (Rust mode's codegen/mmx.rs, always)
+/// and translated SSE are lowered (llvm.rs vec_copy: a tc function's locals).
 fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
     (0..i.op_count()).any(|k| {
-        i.op_kind(k) == iced_x86::OpKind::Register && {
-            let r = i.op_register(k);
-            r.is_mm() || r.is_xmm() && !super::sse()
-        }
+        i.op_kind(k) == iced_x86::OpKind::Register && i.op_register(k).is_xmm() && !super::sse()
     })
 }
 
@@ -157,6 +153,17 @@ impl CodeGen<'_> {
             if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
+            // A flat DOS program's pushfd/popfd carry runtime::dos's IF (Rust mode's
+            // codegen/misc.rs); the front end's carry the flags word alone.
+            if let Some(i) = is
+                .iter()
+                .find(|i| dos && matches!(i.iced.mnemonic(), Mnemonic::Pushfd | Mnemonic::Popfd))
+            {
+                return Err((
+                    "dos pushfd/popfd",
+                    Some((i.ip.to_addr(), i.iced.mnemonic())),
+                ));
+            }
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
                 jumps.insert(last.ip.to_addr(), ts.clone());
@@ -183,7 +190,8 @@ impl CodeGen<'_> {
         let formed = front::tcfn::form(f.entry, &refs)
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
-            .with_spins(spins);
+            .with_spins(spins)
+            .with_atomics(self.atomics_on());
         // Rust mode's cpuid (misc.rs); 64-bit code's stays a fallback (cpuid64).
         let formed = if super::long_mode() {
             formed
@@ -193,10 +201,6 @@ impl CodeGen<'_> {
         let (r, st) = front::tcfn::lower(&formed);
         if st.fallbacks != 0 {
             return Err(("fallback", None));
-        }
-        // mm0-7 (bits 8-15): not in llvm.rs's locals.
-        if st.xmm & 0xff00 != 0 {
-            return Err(("mmx", None));
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
@@ -321,6 +325,24 @@ impl CodeGen<'_> {
             ir.lowered.len() + ir.unlowered.len(),
             why,
             &top[..top.len().min(12)]
+        );
+        // The columns: inline, through Rust mode's runtime helpers, with an interpreter step
+        // where Rust mode has a translation gap (a function counts in the last that applies).
+        let (mut helper, mut step) = (0, 0);
+        for r in &ir.regions {
+            match r.helper_ops() {
+                (_, s) if s > 0 => step += 1,
+                (h, _) if h > 0 => helper += 1,
+                _ => {}
+            }
+        }
+        log::info!(
+            "tc IR: columns: lowered {} (inline {}, helper-call {}, step {}), not lowered {}",
+            ir.lowered.len(),
+            ir.lowered.len() - helper - step,
+            helper,
+            step,
+            ir.unlowered.len()
         );
         let mut sole: Vec<(usize, &str)> = sole.into_iter().map(|(k, v)| (v, k)).collect();
         sole.sort_unstable_by(|a, b| b.cmp(a));

@@ -97,9 +97,18 @@ pub struct Formed {
     /// tc: cpuid's leaves, as Rust mode's (`runtime::cpuid_leaves`, sse or not); none, it stays
     /// a fallback (the JIT's, 64-bit code's).
     cpuid: Option<bool>,
+    /// tc: TC_ATOMICS, as Rust mode has it for the module (codegen atomics_on): xchg with
+    /// memory is an atomic swap (`Op::Swap`) and mfence a fence; off, the plain instruction.
+    atomics: bool,
 }
 
 impl Formed {
+    /// xchg with memory and mfence as Rust mode's TC_ATOMICS code (gen_locked, misc.rs).
+    pub fn with_atomics(mut self, on: bool) -> Self {
+        self.atomics = on;
+        self
+    }
+
     /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
     pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
         self.spins = spins;
@@ -252,6 +261,7 @@ pub fn form(
         jumps: HashMap::new(),
         spins: HashMap::new(),
         cpuid: None,
+        atomics: false,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -987,6 +997,25 @@ impl Fe<'_> {
                 let c = if i.mnemonic() == Mnemonic::Jecxz {
                     let ecx = self.reg32(Register::ECX);
                     self.emit(Op::Eqz(ecx))
+                } else if tc_loop(i) {
+                    // tc: loop, loope, loopne (ecx, 32-bit addressing): ecx -= 1, no flags;
+                    // taken while ecx != 0 (and ZF set, or clear), as runtime interp_isa.rs.
+                    let ecx = self.reg32(Register::ECX);
+                    let ecx = self.binc(Bin::Sub, ecx, 1);
+                    self.set_reg32(Register::ECX, ecx);
+                    let zero = self.c(0);
+                    let go = self.bin(Bin::Ne, ecx, zero);
+                    match i.mnemonic() {
+                        Mnemonic::Loope | Mnemonic::Loopne => {
+                            let zf = self.cond(if i.mnemonic() == Mnemonic::Loope {
+                                ConditionCode::e
+                            } else {
+                                ConditionCode::ne
+                            });
+                            self.bin(Bin::And, go, zf)
+                        }
+                        _ => go,
+                    }
                 } else {
                     self.cond(i.condition_code())
                 };
@@ -1453,11 +1482,12 @@ impl Fe<'_> {
             }
             // Each lane all ones or 0 by the predicate (runtime sse.rs cmpps, cmp_pred): eq, lt,
             // le, unord, and their negations from 4.
-            Cmpps => {
+            // cmpss: lane 0 alone, the others kept (runtime interp_isa.rs Cmpss).
+            Cmpps | Cmpss => {
                 let p = i.immediate8() & 7;
                 let base = [Bin::FEq, Bin::FLt, Bin::FLe, Bin::FUno][(p & 3) as usize];
-                let a: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
-                for l in 0..4 {
+                let a: Vec<V> = (0..lanes).map(|l| self.xget(d, l)).collect();
+                for l in 0..lanes as usize {
                     let mut c = self.emit(Op::Bin(base, a[l], src[l]));
                     if p >= 4 {
                         c = self.emit(Op::Eqz(c));
@@ -1466,6 +1496,80 @@ impl Fe<'_> {
                     let m = self.bin(Bin::Sub, z, c);
                     self.xset(d, l as u32, m);
                 }
+            }
+            // cmpps's predicates on the two doubles, each lane pair all ones or 0 (runtime sse.rs
+            // cmppd).
+            Cmppd => {
+                let p = i.immediate8() & 7;
+                let base = [Bin::FEq, Bin::FLt, Bin::FLe, Bin::FUno][(p & 3) as usize];
+                let a: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
+                for q in 0..2 {
+                    let h = [a[2 * q], a[2 * q + 1], src[2 * q], src[2 * q + 1]];
+                    let mut c = self.emit(Op::FCmp64(base, h));
+                    if p >= 4 {
+                        c = self.emit(Op::Eqz(c));
+                    }
+                    let z = self.c(0);
+                    let m = self.bin(Bin::Sub, z, c);
+                    self.xset(d, 2 * q as u32, m);
+                    self.xset(d, 2 * q as u32 + 1, m);
+                }
+            }
+            // d < s ? d : s (min), d > s ? d : s (max) in each lane, so the source as it is when
+            // either is a NaN or both are zeros (runtime sse.rs minps, maxps, interp_isa.rs
+            // Minss, Maxss; Intel SDM vol. 2B MINPS, MINSS).
+            Minss | Maxss | Minps | Maxps => {
+                for (l, &b) in src.iter().enumerate() {
+                    let a = self.xget(d, l as u32);
+                    let c = if matches!(m, Minss | Minps) {
+                        self.emit(Op::Bin(Bin::FLt, a, b))
+                    } else {
+                        self.emit(Op::Bin(Bin::FLt, b, a))
+                    };
+                    let r = self.emit(Op::Select(c, a, b));
+                    self.xset(d, l as u32, r);
+                }
+            }
+            // Intel's approximations, by runtime sse.rs's tables (ir::RtF32, tc only).
+            Rcpss | Rsqrtss | Rcpps | Rsqrtps => {
+                let f = if matches!(m, Rcpss | Rcpps) {
+                    RtF32::Rcp
+                } else {
+                    RtF32::Rsqrt
+                };
+                for (l, &b) in src.iter().enumerate() {
+                    let r = self.emit(Op::RtF32(f, b));
+                    self.xset(d, l as u32, r);
+                }
+            }
+            // SSE3's horizontal add/subtract: d0 op d1, d2 op d3, s0 op s1, s2 op s3 (runtime
+            // sse.rs haddps, hsubps). Bin::FAdd/FSub's NaNs are SSE's first-operand rule (Intel
+            // SDM vol. 2A HADDPS: the pairs' first lane is the first operand). tc only.
+            // Adjacent pairs, d's then the source's, the lower lane first (runtime sse.rs
+            // haddps; Bin::FAdd's x86 NaN, the interpreter's since issue 2528).
+            Haddps | Hsubps => {
+                let op = if m == Haddps { Bin::FAdd } else { Bin::FSub };
+                let dl: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
+                let r: Vec<V> = [
+                    (dl[0], dl[1]),
+                    (dl[2], dl[3]),
+                    (src[0], src[1]),
+                    (src[2], src[3]),
+                ]
+                .into_iter()
+                .map(|(a, b)| self.emit(Op::Bin(op, a, b)))
+                .collect();
+                for (l, &v) in r.iter().enumerate() {
+                    self.xset(d, l as u32, v);
+                }
+            }
+            // Interleaves the high lanes: d2, s2, d3, s3 (runtime sse.rs punpckhdq).
+            Unpckhps => {
+                let (d2, d3) = (self.xget(d, 2), self.xget(d, 3));
+                self.xset(d, 0, d2);
+                self.xset(d, 1, src[2]);
+                self.xset(d, 2, d3);
+                self.xset(d, 3, src[3]);
             }
             // Interleaves the low lanes: d0, s0, d1, s1.
             Unpcklps => {
@@ -1609,6 +1713,61 @@ impl Fe<'_> {
                 // The state struct holds the new low lanes: reload them where used.
                 self.xmm[(d * 4) as usize] = None;
                 self.xmm[(d * 4 + 1) as usize] = None;
+            }
+            // Both doubles, as the scalar forms (runtime sse.rs addpd .. sqrtpd, x86_nan_pd):
+            // Sd::Arith on the low, Sd::ArithHi on the high, both sources read first (the
+            // destination may be the source). tc only.
+            Addpd_xmm_xmmm128 | Subpd_xmm_xmmm128 | Mulpd_xmm_xmmm128 | Divpd_xmm_xmmm128
+            | Minpd_xmm_xmmm128 | Maxpd_xmm_xmmm128 | Sqrtpd_xmm_xmmm128 | Cvtdq2pd_xmm_xmmm64 => {
+                let d = xr(i.op0_register());
+                let op = match c {
+                    Addpd_xmm_xmmm128 => SdOp::Add,
+                    Subpd_xmm_xmmm128 => SdOp::Sub,
+                    Mulpd_xmm_xmmm128 => SdOp::Mul,
+                    Divpd_xmm_xmmm128 => SdOp::Div,
+                    Minpd_xmm_xmmm128 => SdOp::Min,
+                    Maxpd_xmm_xmmm128 => SdOp::Max,
+                    Sqrtpd_xmm_xmmm128 => SdOp::Sqrt,
+                    _ => SdOp::Mov,
+                };
+                let (lo, hi) = if c == Cvtdq2pd_xmm_xmmm64 {
+                    // The low two dwords, converted (runtime sse.rs cvtdq2pd).
+                    let (a, b) = (lane(self, 1, 0), lane(self, 1, 1));
+                    (SdSrc::I32(a), SdSrc::I32(b))
+                } else if i.op1_kind() == OpKind::Memory {
+                    let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                    (SdSrc::Mem(v[0], v[1]), SdSrc::Mem(v[2], v[3]))
+                } else {
+                    let s = src(self, 1);
+                    (s, s)
+                };
+                self.xmm_used |= 1 << d;
+                self.emit(Op::Sd(Sd::Arith(op, d, lo)));
+                self.emit(Op::Sd(Sd::ArithHi(op, d, hi)));
+                for l in 0..4 {
+                    self.xmm[(d * 4 + l) as usize] = None;
+                }
+            }
+            // unpcklpd: the source's low double to the high one; unpckhpd: the destination's
+            // high double to the low one, the source's high to the high (runtime sse.rs
+            // punpcklqdq, punpckhqdq).
+            Unpcklpd_xmm_xmmm128 | Unpckhpd_xmm_xmmm128 => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = if c == Unpcklpd_xmm_xmmm128 {
+                    let s: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                    vec![self.xget(d, 0), self.xget(d, 1), s[0], s[1]]
+                } else {
+                    let h: Vec<V> = (2..4).map(|l| self.xget(d, l)).collect();
+                    let s: Vec<V> = (2..4).map(|l| lane(self, 1, l)).collect();
+                    vec![h[0], h[1], s[0], s[1]]
+                };
+                for (l, &x) in
+                    v.iter()
+                        .enumerate()
+                        .skip(if c == Unpcklpd_xmm_xmmm128 { 2 } else { 0 })
+                {
+                    self.xset(d, l as u32, x);
+                }
             }
             // ZF PF CF from the compare, OF SF cleared, the rest kept (runtime sse.rs ucomi).
             Comisd_xmm_xmmm64 | Ucomisd_xmm_xmmm64 => {
@@ -1905,6 +2064,22 @@ impl Fe<'_> {
                 self.emit(Op::X87(X87::Patan));
                 self.emit(Op::X87(X87::Pop));
             }
+            // f2xm1, fscale: st(0) by runtime x87_fns.rs (ir::X87Rt, tc only); fyl2x, fyl2xp1:
+            // st(1), then the pop.
+            F2xm1 => {
+                self.emit(Op::X87(X87::Rt(X87Rt::F2xm1)));
+            }
+            Fscale => {
+                self.emit(Op::X87(X87::Rt(X87Rt::Scale)));
+            }
+            Fyl2x | Fyl2xp1 => {
+                self.emit(Op::X87(X87::Rt(if c == Fyl2x {
+                    X87Rt::Yl2x
+                } else {
+                    X87Rt::Yl2xp1
+                })));
+                self.emit(Op::X87(X87::Pop));
+            }
             // No exception flags in the model (runtime interp_isa.rs: Fnclex | Fnop => {}).
             Fnclex | Fnop => {}
             Fst_m32fp | Fstp_m32fp => {
@@ -1989,6 +2164,28 @@ impl Fe<'_> {
                 let a0 = a(self, 0);
                 self.store(2, a0, v);
             }
+            // The environment and state images: runtime fpu.rs's, through a helper call as in
+            // Rust mode (codegen/fpu.rs; the interpreter's too). The 16-bit operand size forms
+            // take the 14/94-byte images. fnsave/fnstenv write memory: what the front end
+            // remembers of it goes.
+            Fnstenv_m14byte | Fnstenv_m28byte | Fstenv_m14byte | Fstenv_m28byte
+            | Fldenv_m14byte | Fldenv_m28byte | Fnsave_m94byte | Fnsave_m108byte
+            | Fsave_m94byte | Fsave_m108byte | Frstor_m94byte | Frstor_m108byte => {
+                let wide = matches!(i.memory_size().size(), 28 | 108);
+                let k = match c {
+                    Fnstenv_m14byte | Fnstenv_m28byte | Fstenv_m14byte | Fstenv_m28byte => {
+                        FpuImage::Stenv(wide)
+                    }
+                    Fldenv_m14byte | Fldenv_m28byte => FpuImage::Ldenv(wide),
+                    Fnsave_m94byte | Fnsave_m108byte | Fsave_m94byte | Fsave_m108byte => {
+                        FpuImage::Save(wide)
+                    }
+                    _ => FpuImage::Rstor(wide),
+                };
+                let a0 = a(self, 0);
+                self.emit(Op::FpuImage(k, a0));
+                self.mem.clear();
+            }
             _ => unreachable!("x87_code admits {c:?}"),
         }
         if matches!(
@@ -2003,6 +2200,155 @@ impl Fe<'_> {
         ) {
             self.emit(Op::X87(X87::Pop));
         }
+    }
+
+    /// bt, bts, btr, btc (tc only), as Rust mode's codegen/misc.rs and the interpreter run
+    /// them: CF = the bit, the other flags kept; then set, cleared or flipped. A register or
+    /// immediate offset into a register or memory operand is taken modulo its width; a register
+    /// offset into memory is bit-string addressing, signed (a 16-bit register's as an i16),
+    /// the dword at the operand's address + (offset >> 5) * 4 and its bit offset & 31.
+    fn bit_test(&mut self, i: &Instruction, addr: Option<V>) {
+        let m = i.mnemonic();
+        let size = op_size(i, 0);
+        let string = i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register;
+        let (at, v, bit) = if string {
+            let r = i.op1_register();
+            let off = self.get_reg(r);
+            let off = if r.is_gpr16() {
+                let x = self.binc(Bin::Shl, off, 16);
+                self.binc(Bin::ShrS, x, 16)
+            } else {
+                off
+            };
+            let dw = self.binc(Bin::ShrS, off, 5);
+            let dw = self.binc(Bin::Shl, dw, 2);
+            let at = self.bin(Bin::Add, addr.expect("memory operand"), dw);
+            let v = self.load(4, false, at);
+            (Some(at), v, self.binc(Bin::And, off, 31))
+        } else {
+            let v = self.read(i, 0, size, addr);
+            let n = self.read(i, 1, size, addr);
+            (None, v, self.binc(Bin::And, n, size as u32 * 8 - 1))
+        };
+        let t = self.bin(Bin::ShrU, v, bit);
+        let cf = self.binc(Bin::And, t, 1);
+        let f = self.cur_flags();
+        let f = self.binc(Bin::And, f, !CF);
+        let f = self.bin(Bin::Or, f, cf);
+        self.flags = Some(f);
+        self.pending = None;
+        self.applied = false;
+        if m == Mnemonic::Bt {
+            return;
+        }
+        let one = self.c(1);
+        let b = self.bin(Bin::Shl, one, bit);
+        let new = match m {
+            Mnemonic::Bts => self.bin(Bin::Or, v, b),
+            Mnemonic::Btr => {
+                let nb = self.binc(Bin::Xor, b, u32::MAX);
+                self.bin(Bin::And, v, nb)
+            }
+            _ => self.bin(Bin::Xor, v, b),
+        };
+        match at {
+            Some(at) => self.store(4, at, new),
+            None => self.write(i, 0, size, addr, new),
+        }
+    }
+
+    /// The segment register moves `sreg_code` admits (tc only), as Rust mode's codegen/misc.rs
+    /// and the interpreter's misc run them: the selectors are u16s in the runtime CPU's Regs
+    /// (`TC_SREGS`), which 32-bit Windows code moves but addresses nothing through. push and pop
+    /// move 4 bytes (the selector zero-extended; the popped dword's low half); mov to a 32-bit
+    /// register zero-extends, to memory stores 2 bytes; les .. lss load the offset, then the
+    /// selector after it (Intel SDM vol. 2 LDS/LES/LFS/LGS/LSS: m16:32, or m16:16 for a 16-bit
+    /// register), the register first. Rust mode hands les .. lss to the interpreter (a
+    /// translation gap), which runs them so.
+    fn sreg(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        match i.code() {
+            Pushd_CS | Pushd_SS | Pushd_DS | Pushd_ES | Pushd_FS | Pushd_GS => {
+                let v = self.get_sreg(i.op0_register());
+                let esp = self.reg32(Register::ESP);
+                let sp = self.binc(Bin::Sub, esp, 4);
+                self.store(4, sp, v);
+                self.set_reg32(Register::ESP, sp);
+            }
+            Popd_SS | Popd_DS | Popd_ES | Popd_FS | Popd_GS => {
+                let esp = self.reg32(Register::ESP);
+                let v = self.load(4, false, esp);
+                let sp = self.binc(Bin::Add, esp, 4);
+                self.set_reg32(Register::ESP, sp);
+                self.set_sreg(i.op0_register(), v);
+            }
+            Mov_Sreg_r32m16 | Mov_Sreg_rm16 => {
+                let v = self.read(i, 1, op_size(i, 1), addr);
+                self.set_sreg(i.op0_register(), v);
+            }
+            Mov_r32m16_Sreg | Mov_rm16_Sreg => {
+                let v = self.get_sreg(i.op1_register());
+                self.write(i, 0, op_size(i, 0), addr, v);
+            }
+            _ => {
+                let size = op_size(i, 0);
+                let a = addr.expect("memory operand");
+                let off = self.load(size, false, a);
+                let at = self.binc(Bin::Add, a, size as u32);
+                let sel = self.load(2, false, at);
+                self.write(i, 0, size, addr, off);
+                let seg = match i.mnemonic() {
+                    Mnemonic::Les => Register::ES,
+                    Mnemonic::Lds => Register::DS,
+                    Mnemonic::Lfs => Register::FS,
+                    Mnemonic::Lgs => Register::GS,
+                    _ => Register::SS,
+                };
+                self.set_sreg(seg, sel);
+            }
+        }
+    }
+
+    /// Segment register `r`'s word in the state (TC_SREGS) and whether it is that word's high
+    /// half: Regs' order, cs ds es fs gs ss.
+    fn sreg_slot(r: Register) -> (u32, bool) {
+        let k = match r {
+            Register::CS => 0,
+            Register::DS => 1,
+            Register::ES => 2,
+            Register::FS => 3,
+            Register::GS => 4,
+            Register::SS => 5,
+            _ => unreachable!("segment register {r:?}"),
+        };
+        (TC_SREGS + 4 * (k / 2), k % 2 == 1)
+    }
+
+    /// Segment register `r`'s selector, zero-extended.
+    fn get_sreg(&mut self, r: Register) -> V {
+        let (off, hi) = Self::sreg_slot(r);
+        let w = self.emit(Op::LoadState(off));
+        if hi {
+            self.binc(Bin::ShrU, w, 16)
+        } else {
+            self.binc(Bin::And, w, 0xffff)
+        }
+    }
+
+    /// Segment register `r` = `v`'s low 16 bits; its neighbour in the word is kept.
+    fn set_sreg(&mut self, r: Register, v: V) {
+        let (off, hi) = Self::sreg_slot(r);
+        let w = self.emit(Op::LoadState(off));
+        let sel = self.binc(Bin::And, v, 0xffff);
+        let new = if hi {
+            let keep = self.binc(Bin::And, w, 0xffff);
+            let up = self.binc(Bin::Shl, sel, 16);
+            self.bin(Bin::Or, keep, up)
+        } else {
+            let keep = self.binc(Bin::And, w, 0xffff_0000);
+            self.bin(Bin::Or, keep, sel)
+        };
+        self.emit(Op::StoreState(off, new));
     }
 
     /// The forms `vec_code` admits, as the interpreter runs them (runtime interp_isa.rs mmx,
@@ -2048,7 +2394,8 @@ impl Fe<'_> {
                 let v = self.xget(vr(i.op1_register()), 0);
                 self.write(i, 0, 4, addr, v);
             }
-            Movq_mm_mmm64 | Movq_mmm64_mm | Movq_xmm_xmmm64 | Movq_xmmm64_xmm => {
+            // movntq: a store as movq's (the hint is no-op in the model).
+            Movq_mm_mmm64 | Movq_mmm64_mm | Movq_xmm_xmmm64 | Movq_xmmm64_xmm | Movntq_m64_mm => {
                 let (lo, hi) = (get(self, 1, 0), get(self, 1, 1));
                 if i.op0_kind() == OpKind::Memory {
                     let a = addr.expect("memory operand");
@@ -2072,14 +2419,91 @@ impl Fe<'_> {
                 let hi = self.pack16(s0, s1);
                 put(self, &[lo, hi]);
             }
-            Cvttps2pi_mm_xmmm64 => {
+            // The XMM form: d's four dwords, then the source's (runtime ops/mmx.rs packssdw).
+            // tc only.
+            Packssdw_xmm_xmmm128 => {
+                let d = vr(i.op0_register());
+                let dl: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
+                let sl: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
+                let w = [
+                    self.pack16(dl[0], dl[1]),
+                    self.pack16(dl[2], dl[3]),
+                    self.pack16(sl[0], sl[1]),
+                    self.pack16(sl[2], sl[3]),
+                ];
+                put(self, &w);
+            }
+            Cvttps2pi_mm_xmmm64 | Cvtps2pi_mm_xmmm64 => {
+                let near = i.code() == Cvtps2pi_mm_xmmm64;
                 let (a, b) = (get(self, 1, 0), get(self, 1, 1));
-                let (x, y) = (self.cvtt(a), self.cvtt(b));
+                let (x, y) = (self.cvt(a, near), self.cvt(b, near));
                 put(self, &[x, y]);
             }
-            Cvttss2si_r32_xmmm32 => {
+            // Four singles to dwords (runtime sse.rs cvttps2dq, cvtps2dq). tc only.
+            Cvttps2dq_xmm_xmmm128 | Cvtps2dq_xmm_xmmm128 => {
+                let near = i.code() == Cvtps2dq_xmm_xmmm128;
+                let v: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
+                let w: Vec<V> = v.into_iter().map(|a| self.cvt(a, near)).collect();
+                put(self, &w);
+            }
+            Cvttss2si_r32_xmmm32 | Cvtss2si_r32_xmmm32 => {
                 let a = get(self, 1, 0);
-                let v = self.cvtt(a);
+                let v = self.cvt(a, i.code() == Cvtss2si_r32_xmmm32);
+                self.set_reg(i.op0_register(), v);
+            }
+            // Word imm & 7, zero-extended (runtime ops/mmx.rs pextrw). tc only.
+            Pextrw_r32_xmm_imm8 => {
+                let w = (i.immediate8() & 7) as u32;
+                let x = get(self, 1, w / 2);
+                let v = if w % 2 == 0 {
+                    self.binc(Bin::And, x, 0xffff)
+                } else {
+                    self.binc(Bin::ShrU, x, 16)
+                };
+                self.set_reg(i.op0_register(), v);
+            }
+            // The source's low word into word imm & 7, the others kept (ops/mmx.rs pinsrw).
+            Pinsrw_xmm_r32m16_imm8 => {
+                let w = (i.immediate8() & 7) as u32;
+                let d = vr(i.op0_register());
+                let v = self.read(i, 1, 2, addr);
+                let x = self.xget(d, w / 2);
+                let (keep, sh) = if w % 2 == 0 {
+                    (0xffff_0000, 0)
+                } else {
+                    (0xffff, 16)
+                };
+                let k = self.binc(Bin::And, x, keep);
+                let v = self.binc(Bin::And, v, 0xffff);
+                let v = if sh == 0 {
+                    v
+                } else {
+                    self.binc(Bin::Shl, v, sh)
+                };
+                let r = self.bin(Bin::Or, k, v);
+                self.xset(d, w / 2, r);
+            }
+            // Each byte's top bit, byte b as bit b (ops/mmx.rs pmovmskb). tc only.
+            Pmovmskb_r32_xmm => {
+                let mut r = None;
+                for l in 0..4u32 {
+                    let x = get(self, 1, l);
+                    for b in 0..4u32 {
+                        let at = 8 * b + 7;
+                        let to = 4 * l + b;
+                        let t = if at >= to {
+                            self.binc(Bin::ShrU, x, at - to)
+                        } else {
+                            self.binc(Bin::Shl, x, to - at)
+                        };
+                        let t = self.binc(Bin::And, t, 1 << to);
+                        r = Some(match r {
+                            None => t,
+                            Some(p) => self.bin(Bin::Or, p, t),
+                        });
+                    }
+                }
+                let v = r.unwrap_or_else(|| self.c(0));
                 self.set_reg(i.op0_register(), v);
             }
             // The sign bits of the singles (lanes 0-3) or doubles (lanes 1, 3) as bits 0-3 / 0-1
@@ -2300,6 +2724,123 @@ impl Fe<'_> {
                         .collect()
                 }
             }
+            // Lane l from the source's lane (imm >> 2l) & 3 (ops/mmx.rs pshufd). tc only.
+            Pshufd_xmm_xmmm128_imm8 => {
+                let imm = i.immediate8() as usize;
+                (0..n).map(|l| s[(imm >> (2 * l)) & 3]).collect()
+            }
+            // All ones where the dwords are equal, else 0.
+            Pcmpeqd_xmm_xmmm128 => each(self, &|f, a, b| {
+                let c = f.bin(Bin::Eq, a, b);
+                let z = f.c(0);
+                f.bin(Bin::Sub, z, c)
+            }),
+            // Each qword (lane pair) wrapping, the low half's carry or borrow into the high.
+            Paddq_xmm_xmmm128 | Psubq_xmm_xmmm128 => {
+                let add = c == Paddq_xmm_xmmm128;
+                let mut r = Vec::with_capacity(n);
+                for q in 0..n / 2 {
+                    let (a0, a1, b0, b1) = (d[2 * q], d[2 * q + 1], s[2 * q], s[2 * q + 1]);
+                    let (lo, cy) = if add {
+                        let lo = self.bin(Bin::Add, a0, b0);
+                        (lo, self.bin(Bin::LtU, lo, a0))
+                    } else {
+                        (self.bin(Bin::Sub, a0, b0), self.bin(Bin::LtU, a0, b0))
+                    };
+                    let op = if add { Bin::Add } else { Bin::Sub };
+                    let hi = self.bin(op, a1, b1);
+                    let hi = self.bin(op, hi, cy);
+                    r.extend([lo, hi]);
+                }
+                r
+            }
+            // Signed words, the greater (pmaxsw) or lesser (pminsw) of each pair.
+            Pmaxsw_xmm_xmmm128 | Pminsw_xmm_xmmm128 => {
+                let cmp = if c == Pmaxsw_xmm_xmmm128 {
+                    Bin::GtS
+                } else {
+                    Bin::LtS
+                };
+                each(self, &|f, a, b| {
+                    let (al, bl) = (f.binc(Bin::Shl, a, 16), f.binc(Bin::Shl, b, 16));
+                    let (al, bl) = (f.binc(Bin::ShrS, al, 16), f.binc(Bin::ShrS, bl, 16));
+                    let cl = f.bin(cmp, al, bl);
+                    let lo = f.emit(Op::Select(cl, al, bl));
+                    let lo = f.binc(Bin::And, lo, 0xffff);
+                    let (ah, bh) = (f.binc(Bin::ShrS, a, 16), f.binc(Bin::ShrS, b, 16));
+                    let ch = f.bin(cmp, ah, bh);
+                    let hi = f.emit(Op::Select(ch, ah, bh));
+                    let hi = f.binc(Bin::Shl, hi, 16);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Each qword (lane pair lo, hi) by an immediate: past 63, 0 (runtime ops/mmx.rs psllq,
+            // psrlq).
+            Psllq_mm_imm8 | Psllq_xmm_imm8 | Psrlq_mm_imm8 | Psrlq_xmm_imm8 => {
+                let k = i.immediate8() as u32;
+                let left = matches!(c, Psllq_mm_imm8 | Psllq_xmm_imm8);
+                let mut r = Vec::with_capacity(n);
+                for q in 0..n / 2 {
+                    let (lo, hi) = (d[2 * q], d[2 * q + 1]);
+                    let z = self.c(0);
+                    let (l, h) = match (left, k) {
+                        (_, 0) => (lo, hi),
+                        (_, 64..) => (z, z),
+                        (true, 32) => (z, lo),
+                        (false, 32) => (hi, z),
+                        (true, 33..) => (z, self.binc(Bin::Shl, lo, k - 32)),
+                        (false, 33..) => (self.binc(Bin::ShrU, hi, k - 32), z),
+                        (true, _) => {
+                            let h = self.binc(Bin::Shl, hi, k);
+                            let cy = self.binc(Bin::ShrU, lo, 32 - k);
+                            (self.binc(Bin::Shl, lo, k), self.bin(Bin::Or, h, cy))
+                        }
+                        (false, _) => {
+                            let l = self.binc(Bin::ShrU, lo, k);
+                            let cy = self.binc(Bin::Shl, hi, 32 - k);
+                            (self.bin(Bin::Or, l, cy), self.binc(Bin::ShrU, hi, k))
+                        }
+                    };
+                    r.extend([l, h]);
+                }
+                r
+            }
+            // By the source's low qword: 64 or more (any high bit) gives 0. With m = count & 31,
+            // the bits crossing halves are (x >> 1) >> (31 - m), never a shift by 32.
+            Psllq_mm_mmm64 | Psllq_xmm_xmmm128 | Psrlq_mm_mmm64 | Psrlq_xmm_xmmm128 => {
+                let left = matches!(c, Psllq_mm_mmm64 | Psllq_xmm_xmmm128);
+                let hi = self.binc(Bin::Ne, s[1], 0);
+                let over = self.binc(Bin::GtU, s[0], 63);
+                let big = self.bin(Bin::Or, hi, over);
+                let ge32 = self.binc(Bin::And, s[0], 32);
+                let out = self.bin(Bin::Or, big, ge32);
+                let m = self.binc(Bin::And, s[0], 31);
+                let back = self.binc(Bin::Xor, m, 31);
+                let z = self.c(0);
+                let mut r = Vec::with_capacity(n);
+                for q in 0..n / 2 {
+                    let (lo, hi) = (d[2 * q], d[2 * q + 1]);
+                    // `near`: the half the crossing bits leave (`from`), shifted alone; `far`:
+                    // the other half shifted, with them in.
+                    let (from, to) = if left { (lo, hi) } else { (hi, lo) };
+                    let (sh, un) = if left {
+                        (Bin::Shl, Bin::ShrU)
+                    } else {
+                        (Bin::ShrU, Bin::Shl)
+                    };
+                    let near = self.bin(sh, from, m);
+                    let cy = self.binc(un, from, 1);
+                    let cy = self.bin(un, cy, back);
+                    let far = self.bin(sh, to, m);
+                    let far = self.bin(Bin::Or, far, cy);
+                    // ge32: `from`'s half gets 0, the other `near`.
+                    let a = self.emit(Op::Select(out, z, near));
+                    let b = self.emit(Op::Select(ge32, near, far));
+                    let b = self.emit(Op::Select(big, z, b));
+                    r.extend(if left { [a, b] } else { [b, a] });
+                }
+                r
+            }
             // By an immediate: past 31 the logical shifts give 0 and psrad the sign.
             Pslld_mm_imm8 | Pslld_xmm_imm8 | Psrld_mm_imm8 | Psrld_xmm_imm8 | Psrad_mm_imm8
             | Psrad_xmm_imm8 => {
@@ -2485,11 +3026,17 @@ impl Fe<'_> {
         self.binc(Bin::And, x, 0xffff)
     }
 
-    /// A single (bits) truncated to i32 as x86 does: NaN and |x| >= 2^31 give 0x80000000, the
-    /// "integer indefinite" (-2^31 itself is that too). Out of range is an exponent test on the
-    /// bits (2^31 is 0x4f000000), wasm's saturating truncation the rest.
-    fn cvtt(&mut self, x: V) -> V {
-        let t = self.emit(Op::F32ToI32(x));
+    /// A single (bits) to i32 as x86 does, truncated or (`near`: cvtps2dq, cvtps2pi, cvtss2si)
+    /// rounded to nearest even, as runtime sse.rs cvt_i32: NaN and |x| >= 2^31 give 0x80000000,
+    /// the "integer indefinite" (-2^31 itself is that too). Out of range is an exponent test on
+    /// the bits (2^31 is 0x4f000000), a saturating conversion the rest (rounding cannot reach
+    /// 2^31: a single's largest integer below it is 2^31 - 128).
+    fn cvt(&mut self, x: V, near: bool) -> V {
+        let t = if near {
+            self.emit(Op::F32ToI32Near(x))
+        } else {
+            self.emit(Op::F32ToI32(x))
+        };
         let mag = self.binc(Bin::And, x, 0x7fff_ffff);
         let ok = self.binc(Bin::LtU, mag, 0x4f00_0000);
         let indef = self.c(0x8000_0000);
@@ -2625,6 +3172,7 @@ impl Fe<'_> {
             _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
             _ if x87_code(i.code()) => self.x87(i, addr),
+            _ if sreg_code(i.code()) => self.sreg(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
             Mov => {
                 let v = self.read(i, 1, size, addr);
@@ -2934,13 +3482,18 @@ impl Fe<'_> {
                 });
             }
             Rcr => {
-                // An immediate count n, 1 <= n < the width (supported()): the operand and CF
-                // rotated right as one width+1-bit value. Only CF and OF change, OF as the
-                // interpreter sets it for every count (runtime ops/shift.rs rcr: the result's top
-                // two bits differ).
-                let n = (i.immediate8() & 31) as u32;
+                // An immediate count, masked to 5 bits, then taken modulo width + 1 (runtime
+                // ops/shift.rs rcr): 0 changes nothing, flags included. Else n, 1 <= n <= the
+                // width: the operand and CF rotated right as one width+1-bit value. Only CF and
+                // OF change, OF as the interpreter sets it for every count (the result's top two
+                // bits differ).
                 let bits = size as u32 * 8;
+                let n = (i.immediate8() & 31) as u32 % (bits + 1);
                 let a = self.read(i, 0, size, addr);
+                if n == 0 {
+                    self.write(i, 0, size, addr, a);
+                    return;
+                }
                 let f = self.cur_flags();
                 let c = self.binc(Bin::And, f, CF);
                 let lo = self.binc(Bin::ShrU, a, n);
@@ -3213,6 +3766,27 @@ impl Fe<'_> {
             // Registers or memory with a register (runtime interp_isa.rs Xchg: operand 0 is
             // written first). The memory form's implied lock has no other agent to order
             // against: threads take turns (winapi gil.rs).
+            // With memory under TC_ATOMICS: the atomic swap Rust mode does (gen_locked).
+            // xchg with memory is locked on x86: under TC_ATOMICS the atomic swap Rust mode
+            // emits (codegen/mod.rs, ctx.memory.atomic_swap; issue 2529).
+            Xchg if self.f.atomics && addr.is_some() => {
+                let r = if i.op0_kind() == OpKind::Register {
+                    0
+                } else {
+                    1
+                };
+                let v = self.read(i, r, size, addr);
+                let a = addr.unwrap();
+                let old = self.emit(Op::Swap {
+                    size,
+                    addr: a,
+                    val: v,
+                });
+                // The swap wrote memory behind the forwarding; its code check, as a store's.
+                self.mem.clear();
+                self.stores.push((a, size));
+                self.write(i, r, size, addr, old);
+            }
             Xchg => {
                 let a = self.read(i, 0, size, addr);
                 let b = self.read(i, 1, size, addr);
@@ -3251,6 +3825,14 @@ impl Fe<'_> {
             // The interpreter's wait does nothing (no pending x87 exceptions); pause is a hint
             // (the spin check, ir::Op::Spin, is the loop head's).
             Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
+            // x87's, so emms has nothing to do); mfence a fence where Rust mode emits one.
+            Sfence | Lfence | Emms => {}
+            Mfence => {
+                if self.f.atomics {
+                    self.emit(Op::Fence);
+                }
+            }
             // eax's leaf picks a row of Rust mode's table; the flags stay.
             Cpuid => {
                 let sse = self.f.cpuid.unwrap_or(false);
@@ -3292,7 +3874,38 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            // One reading of the counter: eax its low half, edx its high (runtime interp_isa.rs
+            // Rdtsc, Rust mode's `rdtsc()`); the flags stay.
+            Rdtsc => {
+                let lo = self.emit(Op::Rdtsc);
+                let hi = self.emit(Op::RdtscHi(lo));
+                self.set_reg32(Register::EAX, lo);
+                self.set_reg32(Register::EDX, hi);
+            }
+            // The flags word as the interpreter keeps it pushed, and popped back whole (runtime
+            // interp_isa.rs Pushfd, Popfd; Rust mode's ctx.cpu.flags.bits()). Not in a DOS
+            // program, whose IF is runtime::dos's: tc keeps those in Rust mode.
+            Pushfd => {
+                let f = self.cur_flags();
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+                let esp = self.reg32(Register::ESP);
+                let sp = self.binc(Bin::Sub, esp, 4);
+                self.store(4, sp, f);
+                self.set_reg32(Register::ESP, sp);
+            }
+            Popfd => {
+                let esp = self.reg32(Register::ESP);
+                let v = self.load(4, false, esp);
+                let sp = self.binc(Bin::Add, esp, 4);
+                self.set_reg32(Register::ESP, sp);
+                self.flags = Some(v);
+                self.pending = None;
+                self.applied = false;
+            }
             // CF cleared, set or flipped, the others kept (runtime interp_isa.rs Clc, Stc, Cmc).
+            Bt | Bts | Btr | Btc => self.bit_test(i, addr),
             Clc | Stc | Cmc => {
                 let f = self.cur_flags();
                 let f = match m {
@@ -3491,6 +4104,64 @@ fn mask_of(size: u8) -> u32 {
 
 /// The string instructions `string_step` lowers: 32-bit addressing, no segment override (es is
 /// ds's base in Win32 code), not the SSE movsd/cmpsd (which share the mnemonics).
+/// tc: loop, loope and loopne counting in ecx (32-bit addressing; a 0x67 prefix counts in cx),
+/// to a 32-bit target. The JIT's `decode` stops at them.
+fn tc_loop(i: &Instruction) -> bool {
+    matches!(
+        i.code(),
+        Code::Loop_rel8_32_ECX | Code::Loope_rel8_32_ECX | Code::Loopne_rel8_32_ECX
+    ) && i.op0_kind() == OpKind::NearBranch32
+}
+
+/// The segment register moves the front end lowers (tc only: `Fe::sreg`): 32-bit push
+/// and pop (not of cs), mov to (not cs) and from one, and the far pointer loads.
+fn sreg_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Pushd_CS
+            | Pushd_SS
+            | Pushd_DS
+            | Pushd_ES
+            | Pushd_FS
+            | Pushd_GS
+            | Popd_SS
+            | Popd_DS
+            | Popd_ES
+            | Popd_FS
+            | Popd_GS
+            | Mov_Sreg_r32m16
+            | Mov_Sreg_rm16
+            | Mov_r32m16_Sreg
+            | Mov_rm16_Sreg
+            | Les_r32_m1632
+            | Les_r16_m1616
+            | Lds_r32_m1632
+            | Lds_r16_m1616
+            | Lfs_r32_m1632
+            | Lfs_r16_m1616
+            | Lgs_r32_m1632
+            | Lgs_r16_m1616
+            | Lss_r32_m1632
+            | Lss_r16_m1616
+    )
+}
+
+/// tc: an explicit cs, es or gs override adds no base in 32-bit Windows code, as Rust mode
+/// addresses it (tc codegen gen_addr_offset: only fs has one, fs_base); without the override
+/// the operand is the ds/ss one `mem_ok` takes. String instructions keep theirs (their steps
+/// don't read it).
+pub fn tc_flat_segment(mut i: Instruction) -> Instruction {
+    if matches!(
+        i.segment_prefix(),
+        Register::CS | Register::ES | Register::GS
+    ) && !is_string(&i)
+    {
+        i.set_segment_prefix(Register::None);
+    }
+    i
+}
+
 fn is_string(i: &Instruction) -> bool {
     use Mnemonic::*;
     matches!(
@@ -3547,7 +4218,11 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// Whether the front end lowers `i` (else it is a fallback).
 /// What the JIT lowers: `supported` but for the tc-only forms. div and idiv: a divide error
 /// leaves at the instruction, which in a JIT region may be its first. fsin, fcos: the wasm
-/// backend has no libm.
+/// backend has no libm. rdtsc, f2xm1 .. fyl2xp1, rcp/rsqrt: runtime externs (`tcir_*`).
+/// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
+/// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
+/// state words (`TC_SREGS`). The fences, emms, bt .. btc, haddps/hsubps, movntq, the XMM
+/// packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
         && !matches!(
@@ -3560,8 +4235,70 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Fsincos
                 | Mnemonic::Fpatan
                 | Mnemonic::Cpuid
+                | Mnemonic::F2xm1
+                | Mnemonic::Fscale
+                | Mnemonic::Fyl2x
+                | Mnemonic::Fyl2xp1
+                | Mnemonic::Rdtsc
+                | Mnemonic::Pushfd
+                | Mnemonic::Popfd
+                | Mnemonic::Minss
+                | Mnemonic::Maxss
+                | Mnemonic::Minps
+                | Mnemonic::Maxps
+                | Mnemonic::Rcpss
+                | Mnemonic::Rsqrtss
+                | Mnemonic::Rcpps
+                | Mnemonic::Rsqrtps
+                | Mnemonic::Cmppd
+                | Mnemonic::Cmpss
+                | Mnemonic::Unpckhps
+                | Mnemonic::Psllq
+                | Mnemonic::Psrlq
+                | Mnemonic::Addpd
+                | Mnemonic::Subpd
+                | Mnemonic::Mulpd
+                | Mnemonic::Divpd
+                | Mnemonic::Minpd
+                | Mnemonic::Maxpd
+                | Mnemonic::Sqrtpd
+                | Mnemonic::Cvtdq2pd
+                | Mnemonic::Unpcklpd
+                | Mnemonic::Unpckhpd
+                | Mnemonic::Pshufd
+                | Mnemonic::Pcmpeqd
+                | Mnemonic::Paddq
+                | Mnemonic::Psubq
+                | Mnemonic::Pmaxsw
+                | Mnemonic::Pminsw
+                | Mnemonic::Pextrw
+                | Mnemonic::Pinsrw
+                | Mnemonic::Pmovmskb
+                | Mnemonic::Fnstenv
+                | Mnemonic::Fstenv
+                | Mnemonic::Fldenv
+                | Mnemonic::Fnsave
+                | Mnemonic::Fsave
+                | Mnemonic::Frstor
+                | Mnemonic::Sfence
+                | Mnemonic::Lfence
+                | Mnemonic::Mfence
+                | Mnemonic::Emms
+                | Mnemonic::Bt
+                | Mnemonic::Bts
+                | Mnemonic::Btr
+                | Mnemonic::Btc
+                | Mnemonic::Haddps
+                | Mnemonic::Hsubps
+                | Mnemonic::Movntq
+                | Mnemonic::Cvtps2pi
+                | Mnemonic::Cvttps2dq
+                | Mnemonic::Cvtps2dq
+                | Mnemonic::Cvtss2si
         )
         && i.code() != Code::Fld_m80fp
+        && i.code() != Code::Packssdw_xmm_xmmm128
+        && !sreg_code(i.code())
 }
 
 pub fn supported(i: &Instruction) -> bool {
@@ -3572,6 +4309,13 @@ pub fn supported(i: &Instruction) -> bool {
     // One iteration (the rep forms: tc's End::Rep blocks).
     if is_string(i) {
         return true;
+    }
+    // Segment register moves (tc only); not mov cs, (a #UD).
+    if sreg_code(i.code()) {
+        return !(i.op_kind(0) == OpKind::Register
+            && i.op0_register() == Register::CS
+            && matches!(i.code(), Code::Mov_Sreg_r32m16 | Code::Mov_Sreg_rm16))
+            && (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
     }
     // The memory forms take 2, 4 or 8 bytes, which mem_ok's address forms cover.
     if x87_code(i.code()) {
@@ -3634,10 +4378,21 @@ pub fn supported(i: &Instruction) -> bool {
             | Shld
             | Shrd
             | Cpuid
+            | Rdtsc
+            | Pushfd
+            | Popfd
             | Wait
             | Cld
             | Std
             | Sahf
+            | Sfence
+            | Lfence
+            | Mfence
+            | Emms
+            | Bt
+            | Bts
+            | Btr
+            | Btc
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -3703,24 +4458,21 @@ pub fn supported(i: &Instruction) -> bool {
         }
         // rol/ror by an immediate; a masked count of 0 changes nothing (no flags either).
         Rol | Ror => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
-        // rcr by 0 changes nothing, flags included: lowered only from 1.
-        Rcr => {
-            let n = i.immediate8() as u32 & 31;
-            i.op_count() == 2
-                && i.op1_kind() == OpKind::Immediate8
-                && n >= 1
-                && (n as usize) < op_size(i, 0) as usize * 8
-        }
+        // rcr by an immediate (a masked count of 0, or of the width + 1, changes nothing).
+        Rcr => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
         Imul if i.op_count() == 1 => matches!(op_size(i, 0), 1 | 2 | 4),
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
         Mul | Div | Idiv => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
+        // r/m16 or r/m32, by a register or an immediate.
+        Bt | Bts | Btr | Btc => i.op_count() == 2 && matches!(op_size(i, 0), 2 | 4),
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
         // cmpps xmm, xmm/m128, imm8.
         _ if sse => {
-            i.op_count() == if m == Cmpps { 3 } else { 2 }
-                && (m != Cmpps || i.op0_kind() == OpKind::Register)
+            let cmp = matches!(m, Cmpps | Cmppd | Cmpss);
+            i.op_count() == if cmp { 3 } else { 2 }
+                && (!cmp || i.op0_kind() == OpKind::Register)
                 && (0..2).all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_xmm())
                 && (0..2).all(|n| {
                     i.op_kind(n) != OpKind::Memory
@@ -3772,11 +4524,22 @@ fn sd_code(c: Code) -> bool {
             | Cvtsi2sd_xmm_rm32
             | Cvttsd2si_r32_xmmm64
             | Cvtsd2si_r32_xmmm64
+            | Addpd_xmm_xmmm128
+            | Subpd_xmm_xmmm128
+            | Mulpd_xmm_xmmm128
+            | Divpd_xmm_xmmm128
+            | Minpd_xmm_xmmm128
+            | Maxpd_xmm_xmmm128
+            | Sqrtpd_xmm_xmmm128
+            | Cvtdq2pd_xmm_xmmm64
+            | Unpcklpd_xmm_xmmm128
+            | Unpckhpd_xmm_xmmm128
     )
 }
 
-/// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
-/// conversions from singles, and `packed_code`'s.
+/// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, movntq, packssdw (MMX and,
+/// tc only, XMM), the conversions from singles (truncating; rounding, tc only), and
+/// `packed_code`'s.
 fn vec_code(c: Code) -> bool {
     use Code::*;
     packed_code(c)
@@ -3793,6 +4556,12 @@ fn vec_code(c: Code) -> bool {
                 | Packssdw_mm_mmm64
                 | Cvttps2pi_mm_xmmm64
                 | Cvttss2si_r32_xmmm32
+                | Movntq_m64_mm
+                | Packssdw_xmm_xmmm128
+                | Cvtps2pi_mm_xmmm64
+                | Cvttps2dq_xmm_xmmm128
+                | Cvtps2dq_xmm_xmmm128
+                | Cvtss2si_r32_xmmm32
                 | Movmskps_r32_xmm
                 | Movmskpd_r32_xmm
         )
@@ -3881,6 +4650,23 @@ fn packed_code(c: Code) -> bool {
             | Psrlw_xmm_xmmm128
             | Psraw_mm_mmm64
             | Psraw_xmm_xmmm128
+            | Psllq_mm_imm8
+            | Psllq_xmm_imm8
+            | Psrlq_mm_imm8
+            | Psrlq_xmm_imm8
+            | Psllq_mm_mmm64
+            | Psllq_xmm_xmmm128
+            | Psrlq_mm_mmm64
+            | Psrlq_xmm_xmmm128
+            | Pshufd_xmm_xmmm128_imm8
+            | Pcmpeqd_xmm_xmmm128
+            | Paddq_xmm_xmmm128
+            | Psubq_xmm_xmmm128
+            | Pmaxsw_xmm_xmmm128
+            | Pminsw_xmm_xmmm128
+            | Pextrw_r32_xmm_imm8
+            | Pinsrw_xmm_r32m16_imm8
+            | Pmovmskb_r32_xmm
     )
 }
 
@@ -4013,6 +4799,22 @@ fn x87_code(c: Code) -> bool {
             | Fptan
             | Fsincos
             | Fpatan
+            | F2xm1
+            | Fscale
+            | Fyl2x
+            | Fyl2xp1
+            | Fnstenv_m14byte
+            | Fnstenv_m28byte
+            | Fstenv_m14byte
+            | Fstenv_m28byte
+            | Fldenv_m14byte
+            | Fldenv_m28byte
+            | Fnsave_m94byte
+            | Fnsave_m108byte
+            | Fsave_m94byte
+            | Fsave_m108byte
+            | Frstor_m94byte
+            | Frstor_m108byte
     )
 }
 
@@ -4020,12 +4822,31 @@ fn x87_code(c: Code) -> bool {
 /// and the single-precision scalar arithmetic (`Bin::FAdd`..).
 fn is_sse(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Movaps | Movups | Movdqa | Movdqu | Unpcklps | Cmpps) || is_sse_scalar(m)
+    matches!(
+        m,
+        Movaps
+            | Movups
+            | Movdqa
+            | Movdqu
+            | Unpcklps
+            | Unpckhps
+            | Cmpps
+            | Cmppd
+            | Minps
+            | Maxps
+            | Rcpps
+            | Rsqrtps
+            | Haddps
+            | Hsubps
+    ) || is_sse_scalar(m)
 }
 
 fn is_sse_scalar(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Movss | Addss | Subss | Mulss)
+    matches!(
+        m,
+        Movss | Addss | Subss | Mulss | Minss | Maxss | Rcpss | Rsqrtss | Cmpss
+    )
 }
 
 fn is_setcc(m: Mnemonic) -> bool {
@@ -4092,6 +4913,7 @@ pub mod tcfn {
     fn end_of(i: &Instruction) -> Option<Result<End, ()>> {
         Some(Ok(match i.flow_control() {
             FlowControl::Next => return None,
+            FlowControl::ConditionalBranch if super::tc_loop(i) => End::Jcc,
             FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
                 if i.op0_kind() == OpKind::NearBranch32 && is_jcc_or_jmp(i.mnemonic()) =>
             {
@@ -4135,6 +4957,7 @@ pub mod tcfn {
     pub fn blockers(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
         let mut v = Vec::new();
         for i in blocks.iter().flat_map(|(_, is)| is.iter()) {
+            let i = &tc_flat_segment(*i);
             match end_of(i) {
                 _ if is_trap(i) || is_rep_string(i) => {}
                 None if !supported(i) => v.push(("unsupported", i.mnemonic())),
@@ -4163,6 +4986,7 @@ pub mod tcfn {
             jumps: HashMap::new(),
             spins: HashMap::new(),
             cpuid: None,
+            atomics: false,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
@@ -4179,6 +5003,7 @@ pub mod tcfn {
             let mut at = pc;
             let mut from = f.instrs.len();
             for (k, i) in ins.iter().enumerate() {
+                let i = &tc_flat_segment(*i);
                 if is_trap(i) {
                     // The block stops before it: the interpreter runs it (the exception's
                     // delivery). The code after it, where a handler may resume, starts a block.

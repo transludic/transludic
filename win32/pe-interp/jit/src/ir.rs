@@ -169,6 +169,20 @@ pub enum Op {
     /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
     /// `i32.trunc_sat_f32_s`). x86's out-of-range result is the front end's.
     F32ToI32(V),
+    /// The single (bits) rounded to an integer, to nearest with ties to even (MXCSR's reset
+    /// rounding), then as F32ToI32. tc only (cvtps2dq, cvtps2pi, cvtss2si).
+    F32ToI32Near(V),
+    /// A sequentially consistent fence (mfence where Rust mode emits one: TC_ATOMICS, codegen
+    /// misc.rs). tc only.
+    Fence,
+    /// The value: guest memory's `size` bytes at `addr` before an atomic swap with `val`
+    /// (xchg with memory where Rust mode makes it atomic, TC_ATOMICS: runtime
+    /// Memory::atomic_swap through `tcir_xchg`). tc only.
+    Swap {
+        size: u8,
+        addr: V,
+        val: V,
+    },
     /// The i32 as a single (bits), rounded to nearest even (Rust's `as f32`).
     I32ToF32(V),
     /// c ? a : b
@@ -205,6 +219,22 @@ pub enum Op {
     /// 4096th time, by a count from 0 at the function's entry that its loops share. tc only
     /// (`tcir_spin`).
     Spin(bool),
+    /// The value: rdtsc's low 32 bits from one reading of the counter (runtime::rdtsc, as Rust
+    /// mode's `rdtsc()`); `RdtscHi` takes the same reading's high 32 bits. tc only
+    /// (`tcir_rdtsc`).
+    Rdtsc,
+    /// The value: the high 32 bits of the reading that `Rdtsc` op `V` (earlier in the block) took.
+    RdtscHi(V),
+    /// The value: a runtime function of a single's bits (`RtF32`). tc only (its `tcir_*` extern).
+    RtF32(RtF32, V),
+    /// The value: 1 or 0 by a compare (`Bin::FEq`, `FLt`, `FLe`, `FUno`) of two doubles given
+    /// by their halves: [a low, a high, b low, b high]. tc only (cmppd).
+    FCmp64(Bin, [V; 4]),
+    /// The x87 environment or state image at guest address `V` (fnstenv, fldenv, fnsave,
+    /// frstor): the x87 locals go to the runtime CPU, runtime fpu.rs's Context method runs on it
+    /// (the one Rust mode's codegen/fpu.rs calls), and the locals come back. tc only
+    /// (`tcir_fpu_image`: a helper call, as in Rust mode).
+    FpuImage(FpuImage, V),
     /// A promoted local slot (tc: a guest stack slot).
     LoadSlot(u32),
     StoreSlot(u32, V),
@@ -267,6 +297,9 @@ pub enum X87 {
     /// fpatan's first step: st(1) = atan2(st(1), st(0)) by the host's libm, as the
     /// interpreter's f64::atan2 (tc only); the pop follows.
     Patan,
+    /// f2xm1, fscale, fyl2x and fyl2xp1's first step, by runtime x87_fns.rs (`X87Rt`) through
+    /// its extern, so the bits are the interpreter's (tc only).
+    Rt(X87Rt),
     /// Swap st(0) and st(i) (fxch; both past the end are st[7]).
     Xch(u32),
     /// The values: st(0) rounded to an integer by the control word's rounding mode (S_FCW bits
@@ -310,6 +343,10 @@ pub enum Sd {
     /// is a NaN or both are zeros: SDM vol. 2B MINSD, MAXSD). Sqrt: the source's square root, a
     /// NaN quiet, the default NaN for a negative non-zero. Mov: the source as is.
     Arith(SdOp, u32, SdSrc),
+    /// Arith on xmm(d)'s high double, the low 64 bits untouched: the source's high double for
+    /// `SdSrc::Xmm(k)` (xmm(k)'s bits 64-127), as given for Mem and I32. tc only (addpd ..
+    /// sqrtpd, cvtdq2pd: Arith then ArithHi, the sources read first).
+    ArithHi(SdOp, u32, SdSrc),
     /// The value: ucomisd/comisd's flags bits comparing xmm(d)'s low double with the source,
     /// as runtime sse.rs ucomi: ZF|PF|CF (0x45) unordered, CF (1) less, ZF (0x40) equal, 0
     /// greater. The front end merges them into the flags word, OF and SF cleared.
@@ -342,6 +379,53 @@ pub enum SdSrc {
     Mem(V, V),
     /// The signed 32-bit integer, converted (exact: cvtsi2sd).
     I32(V),
+}
+
+/// X87::Rt's step (runtime x87_fns.rs; the interpreter's interp_isa.rs fpu calls the same).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87Rt {
+    /// st(0) = 2^st(0) - 1 (`tcir_f2xm1`).
+    F2xm1,
+    /// st(0) = st(0) * 2^trunc(st(1)) (`tcir_fscale`).
+    Scale,
+    /// st(1) = st(1) * log2 st(0) (`tcir_fyl2x`); the pop follows.
+    Yl2x,
+    /// st(1) = st(1) * log2(st(0) + 1) (`tcir_fyl2xp1`); the pop follows.
+    Yl2xp1,
+}
+
+/// Op::RtF32's function: runtime sse.rs's, called through its extern so the bits are the
+/// interpreter's on every target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtF32 {
+    /// rcpss's approximate reciprocal (Intel's tables: `tcir_rcpss`).
+    Rcp,
+    /// rsqrtss's approximate reciprocal square root (`tcir_rsqrtss`).
+    Rsqrt,
+}
+
+/// Op::FpuImage's operation; `true`: the 32-bit operand size's 28/108-byte image (else the
+/// 16-bit one's 14/94 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpuImage {
+    Stenv(bool),
+    Ldenv(bool),
+    Save(bool),
+    Rstor(bool),
+}
+
+impl FpuImage {
+    /// `tcir_fpu_image`'s operation word: bits 0-1 the operation in the order above, bit 2 the
+    /// 32-bit image.
+    pub fn code(self) -> u32 {
+        let (k, wide) = match self {
+            FpuImage::Stenv(w) => (0, w),
+            FpuImage::Ldenv(w) => (1, w),
+            FpuImage::Save(w) => (2, w),
+            FpuImage::Rstor(w) => (3, w),
+        };
+        k | (wide as u32) << 2
+    }
 }
 
 /// X87::Un's operation.
@@ -433,11 +517,39 @@ pub struct Region {
     pub entries: Vec<(u32, B)>,
 }
 
+impl Region {
+    /// tc's coverage columns: the ops lowered as a call to the runtime helper Rust mode uses
+    /// (rdtsc, rcp/rsqrt, f2xm1 .. fyl2xp1, the x87 images, the atomic swap), and the exits
+    /// for the interpreter to step one instruction where Rust mode has a translation gap
+    /// (EXIT_GAP: a trap, a divide error first in a block).
+    pub fn helper_ops(&self) -> (u32, u32) {
+        let gap = |t: &Target| matches!(t, Target::Out(e) if e.kind == EXIT_GAP);
+        let (mut helpers, mut steps) = (0, 0);
+        for op in self.blocks.iter().flat_map(|b| &b.ops) {
+            match op {
+                Op::Rdtsc
+                | Op::RtF32(..)
+                | Op::FpuImage(..)
+                | Op::Swap { .. }
+                | Op::X87(X87::Rt(_)) => helpers += 1,
+                Op::Br(t) | Op::BrIf(_, t) if gap(t) => steps += 1,
+                _ => {}
+            }
+        }
+        (helpers, steps)
+    }
+}
+
 // ---- The state struct: Regs' first eight words, then flags and the exit's fields.
 /// The FS segment base (runtime Regs::fs_base, the thread's TEB in Win32 code), read only: an
 /// `fs:` operand's address adds it. Regs' own offset, so tc's state struct (the CPU itself) has
 /// it in place; the JIT's host copies it in (lib.rs `exec`).
 pub const S_FS: u32 = 44;
+/// tc only: the segment registers' selectors, runtime Regs' cs, ds, es, fs, gs, ss (u16s from
+/// here, after the GPRs), as three words: [cs | ds << 16, es | fs << 16, gs | ss << 16]. 32-bit
+/// Windows code moves them (push/pop, mov, les ..) but addresses nothing through them (fs's
+/// base is S_FS). The JIT's state struct has no such words.
+pub const TC_SREGS: u32 = 32;
 pub const S_FLAGS: u32 = 52;
 pub const S_KIND: u32 = 56;
 pub const S_AT: u32 = 60;
@@ -518,13 +630,23 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) => true,
+                Op::Spin(_) | Op::Rdtsc | Op::Fence => true,
+                Op::Swap { size, addr, val } => {
+                    matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
+                }
+                Op::RdtscHi(x) => ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::Rdtsc)),
+                Op::RtF32(_, x) | Op::FpuImage(_, x) => ok_v(*x, i),
+                Op::FCmp64(b, v) => {
+                    matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)
+                        && v.iter().all(|x| ok_v(*x, i))
+                }
                 Op::LoadSlot(s) => *s < r.slots,
                 Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
                 Op::StoreState(_, x)
                 | Op::Eqz(x)
                 | Op::Popcnt(x)
                 | Op::F32ToI32(x)
+                | Op::F32ToI32Near(x)
                 | Op::I32ToF32(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
@@ -536,11 +658,14 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
                 Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
                 Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
-                Op::Sd(Sd::Arith(_, d, src) | Sd::Cmp(d, src)) => *d < 8 && sdsrc_ok(*src, i),
+                Op::Sd(Sd::Arith(_, d, src) | Sd::ArithHi(_, d, src) | Sd::Cmp(d, src)) => {
+                    *d < 8 && sdsrc_ok(*src, i)
+                }
                 Op::Sd(Sd::ToI32(src, _)) => sdsrc_ok(*src, i),
                 Op::X87(
                     X87::Pop
                     | X87::Patan
+                    | X87::Rt(_)
                     | X87::Un(_)
                     | X87::St0F32
                     | X87::St0Lo

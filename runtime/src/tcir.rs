@@ -25,6 +25,15 @@ const _: () = assert!(std::mem::offset_of!(CPU, flags) == 52);
 const _: () =
     assert!(std::mem::offset_of!(CPU, regs) + std::mem::offset_of!(crate::Regs, fs_base) == 44);
 const _: () = assert!(std::mem::size_of::<crate::Flags>() == 4);
+// The segment registers (jit ir::TC_SREGS): u16s cs, ds, es, fs, gs, ss from offset 32.
+const _: () = {
+    use crate::Regs;
+    use std::mem::offset_of;
+    let r = offset_of!(CPU, regs);
+    assert!(r + offset_of!(Regs, cs) == 32 && r + offset_of!(Regs, ds) == 34);
+    assert!(r + offset_of!(Regs, es) == 36 && r + offset_of!(Regs, fs) == 38);
+    assert!(r + offset_of!(Regs, gs) == 40 && r + offset_of!(Regs, ss) == 42);
+};
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
 // llvm.rs TC_FPU_*): st[0..8] as f64 bits at 56, st_top's low 32 bits at 120, on every target;
@@ -56,6 +65,22 @@ pub static tcir_fpu_cw_off: u64 =
 pub static tcir_xmm_off: u64 = (std::mem::offset_of!(Context, cpu64)
     + std::mem::offset_of!(crate::machine::Cpu64, xmm)
     - std::mem::offset_of!(Context, cpu)) as u64;
+
+/// The offset of `CPU::mmx` from `Context::cpu` and the distance between its registers (an
+/// M64 is a u64 natively, a v128 on wasm with the value in its low 8 bytes, runtime
+/// ops/mmx.rs): the compiled code's mm0-7, copied as xmm0-7 are (theseus-jit llvm.rs).
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_mmx_off: u64 = std::mem::offset_of!(CPU, mmx) as u64;
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_mmx_stride: u64 = std::mem::size_of::<crate::M64>() as u64;
+const _: () = {
+    use crate::MMX;
+    use std::mem::{offset_of, size_of};
+    assert!(offset_of!(MMX, mm1) == size_of::<crate::M64>());
+    assert!(offset_of!(MMX, mm7) == 7 * size_of::<crate::M64>());
+};
 
 /// A compiled function: (st, mem, entry) -> (exit kind << 32) | pc.
 ///
@@ -144,6 +169,78 @@ pub unsafe fn shim(st: *mut u8, entry: u32, f: FuncFn) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_spin() {
     crate::spin_wait();
+}
+
+/// rdtsc (jit ir::Op::Rdtsc): `runtime::rdtsc`, as Rust mode's `rdtsc()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_rdtsc() -> u64 {
+    crate::rdtsc()
+}
+
+/// rcpss and rsqrtss of a single's bits (jit ir::Op::RtF32): sse.rs's, Intel's tables.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_rcpss(x: u32) -> u32 {
+    crate::sse::rcpss(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_rsqrtss(x: u32) -> u32 {
+    crate::sse::rsqrtss(x)
+}
+
+/// f2xm1, fscale, fyl2x, fyl2xp1 (jit ir::X87::Rt): x87_fns.rs's, the interpreter's copy.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_f2xm1(st0: f64) -> f64 {
+    crate::x87_fns::f2xm1(st0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fscale(st0: f64, st1: f64) -> f64 {
+    crate::x87_fns::fscale(st0, st1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fyl2x(st0: f64, st1: f64) -> f64 {
+    crate::x87_fns::fyl2x(st0, st1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fyl2xp1(st0: f64, st1: f64) -> f64 {
+    crate::x87_fns::fyl2xp1(st0, st1)
+}
+
+/// fnstenv, fldenv, fnsave, frstor (jit ir::Op::FpuImage) at guest address `addr`: the Context
+/// methods Rust mode's codegen/fpu.rs calls, on the x87 state the compiled code has just written
+/// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) {
+    let ctx = unsafe { ctx_of(st) };
+    let wide = op & 4 != 0;
+    match op & 3 {
+        0 => ctx.fnstenv(addr, wide),
+        1 => ctx.fldenv(addr, wide),
+        2 => ctx.fnsave(addr, wide),
+        _ => ctx.frstor(addr, wide),
+    }
+}
+
+/// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)
+/// bytes at `addr` with `val`'s low bytes, the old value back zero-extended: Rust mode's
+/// `ctx.memory.atomic_swap` (codegen gen_locked).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_xchg(st: *mut u8, size: u32, addr: u32, val: u32) -> u32 {
+    let m = &unsafe { ctx_of(st) }.memory;
+    match size {
+        1 => m.atomic_swap::<u8>(addr, val as u8) as u32,
+        2 => m.atomic_swap::<u16>(addr, val as u16) as u32,
+        _ => m.atomic_swap::<u32>(addr, val),
+    }
 }
 
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,

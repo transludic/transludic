@@ -434,6 +434,7 @@ impl Fx<'_> {
                 self.i(I::LocalGet(r));
                 self.i(I::I64Store(ma(at, 3)));
             }
+            Sd::ArithHi(..) => unreachable!("wasm: packed doubles are tc only"),
             Sd::Cmp(d, src) => {
                 self.i(I::LocalGet(0));
                 self.i(I::I64Load(ma(xmm_off(d, 0) as u64, 3)));
@@ -593,7 +594,9 @@ impl Fx<'_> {
                 self.i(I::LocalSet(w));
                 self.push(t, t2, w);
             }
-            X87::PushF80(..) | X87::Patan => unreachable!("wasm: fld m80, fpatan are tc only"),
+            X87::PushF80(..) | X87::Patan | X87::Rt(_) => {
+                unreachable!("wasm: fld m80, fpatan, f2xm1, fscale, fyl2x(p1) are tc only")
+            }
             X87::PushI64(lo, hi) => {
                 let (ll, lh) = (self.l(lo), self.l(hi));
                 self.i(I::LocalGet(lh));
@@ -1097,6 +1100,18 @@ impl Fx<'_> {
                     });
                 }
                 Op::Spin(_) => unreachable!("wasm: spin checks are tc only"),
+                Op::Rdtsc
+                | Op::RdtscHi(_)
+                | Op::RtF32(..)
+                | Op::FCmp64(..)
+                | Op::FpuImage(..)
+                | Op::F32ToI32Near(_)
+                | Op::Fence
+                | Op::Swap { .. } => {
+                    unreachable!(
+                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg are tc only"
+                    )
+                }
                 Op::LoadSlot(s) => {
                     self.i(I::LocalGet(L_SLOTS + s));
                     self.i(I::LocalSet(lv));

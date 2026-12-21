@@ -1817,17 +1817,18 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             let v = ctx.cpu.fpu.round(st0(ctx));
             ctx.cpu.fpu.set(0, v);
         }
+        // x87_fns.rs: the steps tc IR calls too (tcir.rs tcir_fscale ..).
         Fscale => {
-            let v = st0(ctx) * 2f64.powf(ctx.cpu.fpu.get(1).trunc());
+            let v = crate::x87_fns::fscale(st0(ctx), ctx.cpu.fpu.get(1));
             ctx.cpu.fpu.set(0, v);
         }
-        F2xm1 => ctx.cpu.fpu.set(0, st0(ctx).exp2() - 1.0),
+        F2xm1 => ctx.cpu.fpu.set(0, crate::x87_fns::f2xm1(st0(ctx))),
         Fyl2x | Fyl2xp1 => {
             let (x, y) = (st0(ctx), ctx.cpu.fpu.get(1));
             let v = if m == Fyl2x {
-                y * x.log2()
+                crate::x87_fns::fyl2x(x, y)
             } else {
-                y * (x.ln_1p() * std::f64::consts::LOG2_E)
+                crate::x87_fns::fyl2xp1(x, y)
             };
             ctx.cpu.fpu.set(1, v);
             ctx.cpu.fpu.pop();
@@ -2402,8 +2403,24 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 }
             }
         }
-        Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Minss | Minsd | Maxss
-        | Maxsd | Sqrtss | Sqrtsd => {
+        // minss/maxss: the source as it is when unordered or both zero, a signalling NaN too
+        // (Intel SDM vol. 2B MINSS: "the second operand (source operand), either a NaN or a
+        // valid floating-point value, is written to the result"); through f64 it came back
+        // quiet. As Rust mode's codegen/sse.rs and sse.rs minps lane by lane.
+        Minss | Maxss => {
+            let x = xmm_reg(ctx, i.op0_register());
+            let b = if is_xmm(1) {
+                xmm_reg(ctx, i.op1_register()) as u32
+            } else {
+                ctx.memory.read::<u32>(ea(ctx, i))
+            };
+            let (fa, fb) = (f32::from_bits(x as u32), f32::from_bits(b));
+            let first = if m == Minss { fa < fb } else { fa > fb };
+            let v = if first { x as u32 } else { b };
+            xmm_set_reg(ctx, i.op0_register(), crate::set_lo32(x, v));
+        }
+        Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Minsd | Maxsd | Sqrtss
+        | Sqrtsd => {
             let (a, b) = (xscalar(ctx, i, 0, double), xscalar(ctx, i, 1, double));
             let v = if double {
                 match m {
@@ -2433,15 +2450,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                     Subss => f32op(a, b, |x, y| x - y),
                     Mulss => f32op(a, b, |x, y| x * y),
                     Divss => f32op(a, b, |x, y| x / y),
-                    Minss => f32op(a, b, |x, y| if x < y { x } else { y }),
-                    Maxss => f32op(a, b, |x, y| if x > y { x } else { y }),
                     _ => (b as f32).sqrt() as f64,
                 }
             };
             // A NaN from add/sub/mul/div/sqrt is x86's, not the host's or the build's (issue
             // 2278). sqrt's one operand is the source (b): quiet(b), else the default NaN.
             let a = if matches!(m, Sqrtss | Sqrtsd) { b } else { a };
-            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd) {
+            let v = if v.is_nan() && !matches!(m, Minsd | Maxsd) {
                 if double {
                     f64::from_bits(x86_nan64(a.to_bits(), b.to_bits()))
                 } else {
@@ -2530,10 +2545,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 Addsubps => addsubps,
                 _ => addsubpd,
             };
-            // NaN lanes from add/sub/mul/div are x86's (issue 2278).
+            // NaN lanes from add/sub/mul/div are x86's (issue 2278), the horizontal and
+            // addsub ones too (issue 2528).
             let r = match m {
-                Addps | Subps | Mulps | Divps => x86_nan_ps(a, b, f(a, b)),
-                Addpd | Subpd | Mulpd | Divpd => x86_nan_pd(a, b, f(a, b)),
+                Addps | Subps | Mulps | Divps | Addsubps => x86_nan_ps(a, b, f(a, b)),
+                Addpd | Subpd | Mulpd | Divpd | Addsubpd => x86_nan_pd(a, b, f(a, b)),
+                Haddps | Hsubps => x86_nan_hps(a, b, f(a, b)),
+                Haddpd | Hsubpd => x86_nan_hpd(a, b, f(a, b)),
                 _ => f(a, b),
             };
             xmm_set_reg(ctx, i.op0_register(), r);
