@@ -327,8 +327,11 @@ fn send_to_a_receiver_that_ends(name: &str, inside_procedure: bool) {
             }
         });
         let w = HWND::from_raw(wait_hwnd(ctx, &hwnd));
+        // The send's own timeout (90 s) is past the hang guard below (60 s) and short of the
+        // watchdog (120 s), so a sender the thread's end didn't wake fails the guard, and a
+        // loaded machine slow to run the thread doesn't (issue 2569).
         let start = std::time::Instant::now();
-        let res = SendMessageTimeoutA(ctx, w, WM_USER, 0, 0, 0, 30_000, RES);
+        let res = SendMessageTimeoutA(ctx, w, WM_USER, 0, 0, 0, 90_000, RES);
         let err = crate::kernel32::last_error();
         let took = start.elapsed();
         returned.store(true, Ordering::SeqCst);
@@ -341,7 +344,7 @@ fn send_to_a_receiver_that_ends(name: &str, inside_procedure: bool) {
             "the ended thread's send"
         );
         assert!(
-            took < std::time::Duration::from_secs(10),
+            took < std::time::Duration::from_secs(60),
             "the sender wasn't woken when the thread ended (returned after {took:?})"
         );
         assert!(

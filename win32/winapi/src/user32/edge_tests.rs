@@ -312,7 +312,9 @@ fn get_message_gets_wm_timer() {
             }
             assert_eq!(msg[1], 0x113, "WM_TIMER"); // message
             assert_eq!(msg[2], id); // wParam
-            assert!(start.elapsed().as_secs() < 5);
+            // A hang guard only (issue 2569): without the WM_TIMER, GetMessage waits for input
+            // that never comes, so the bug this catches never returns at all.
+            assert!(start.elapsed().as_secs() < 60);
             assert!(KillTimer(&mut ctx, null, id));
             assert!(
                 !KillTimer(&mut ctx, null, id),

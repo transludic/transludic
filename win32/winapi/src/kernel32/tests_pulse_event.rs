@@ -37,15 +37,21 @@ fn pulse_wakes_a_blocked_waiter(manual: bool) {
             worker.thread_id = 2;
             // Once the main thread is blocked in its wait (registered on the event; issue 2133:
             // a fixed sleep assumed it, and a pulse before it blocks is lost).
+            // The 60 s bound is only a hang guard: a loaded machine may be slow to run the main
+            // thread into its wait (issue 2569).
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut blocked = false;
-            for _ in 0..2000 {
+            while std::time::Instant::now() < end {
                 if super::test_event_waiters(ev).contains(&MAIN) {
                     blocked = true;
                     break;
                 }
                 crate::gil::blocking(|| std::thread::sleep(std::time::Duration::from_millis(10)));
             }
-            assert!(blocked, "the main thread never blocked on the event");
+            assert!(
+                blocked,
+                "the main thread never blocked on the event in 60 s"
+            );
             assert!(PulseEvent(&mut worker, ev));
         })
     });

@@ -238,7 +238,9 @@ fn msg_wait_times_out() {
         let start = std::time::Instant::now();
         assert_eq!(msg_wait(ctx, 50, QS_ALLINPUT), WAIT_TIMEOUT);
         let took = start.elapsed().as_millis();
-        assert!((45..5_000).contains(&took), "waited {took} ms");
+        // The lower bound is the check (a wait that reported input at once); the upper one is
+        // a hang guard only, as a loaded machine stretches the wait (issue 2569).
+        assert!((45..60_000).contains(&took), "waited {took} ms");
     });
 }
 
@@ -254,10 +256,13 @@ fn msg_wait_ends_for_a_timer() {
             let ctx = &mut ctx;
             let hwnd = window(ctx);
             assert_ne!(SetTimer(ctx, hwnd, 7, 20, Ptr::new(0)), 0);
+            // The wait's own timeout (120 s) is past the hang guard (60 s), so a wait the timer
+            // didn't end fails it, and a loaded machine that stretches the wait doesn't (issue
+            // 2569).
             let start = std::time::Instant::now();
-            assert_eq!(msg_wait(ctx, 5_000, QS_TIMER), WAIT_OBJECT_0);
+            assert_eq!(msg_wait(ctx, 120_000, QS_TIMER), WAIT_OBJECT_0);
             assert!(
-                start.elapsed().as_millis() < 4_000,
+                start.elapsed().as_secs() < 60,
                 "the timer didn't end the wait"
             );
             assert_eq!(peek(ctx, PM_REMOVE), Some(WM_TIMER));
