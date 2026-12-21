@@ -47,6 +47,13 @@ fn pump_until(ctx: &mut Context, done: &AtomicBool) {
 
 /// msg.c 13552-13564: the procedure takes 200 ms, the send's timeout is 100 ms: the send fails
 /// (0, ERROR_TIMEOUT) "but still get[s] the message": the procedure ran once, to the end.
+///
+/// Here the procedure runs until the send has come back, instead of for 200 ms: a loaded
+/// machine that didn't run the sender during the 200 ms found the reply there when it did, and
+/// the send succeeded (issue 2569). Nor can a loaded machine be relied on to take the message
+/// within the 100 ms: a send that timed out still queued (it never runs:
+/// send_message_timeout_times_out) is sent again. A send that never timed out fails the
+/// procedure's 60 s hang guard, and a message never taken the sender's.
 #[test]
 fn timeout_while_running_still_runs() {
     in_own_process(
@@ -58,9 +65,22 @@ fn timeout_while_running_still_runs() {
             let ctx = &mut ctx;
             let log = log();
             let finished = Arc::new(AtomicBool::new(false));
-            let f = finished.clone();
-            install(&log, move |ctx, _, _| {
-                crate::kernel32::Sleep(ctx, 200);
+            let returned = Arc::new(AtomicBool::new(false));
+            let started = Arc::new(AtomicBool::new(false));
+            let (f, r, s) = (finished.clone(), returned.clone(), started.clone());
+            install(&log, move |_, _, _| {
+                s.store(true, Ordering::SeqCst);
+                // The turn is handed over meanwhile, so the sender runs.
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                crate::gil::blocking(|| {
+                    while !r.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < end,
+                            "the send didn't time out in 60 s"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                });
                 f.store(true, Ordering::SeqCst);
                 5
             });
@@ -69,8 +89,19 @@ fn timeout_while_running_still_runs() {
             let outcome = Arc::new(Mutex::new([0u32; 2]));
             let o = outcome.clone();
             let t = spawn(WORKER, &done, move |ctx| {
-                let r = SendMessageTimeoutA(ctx, HWND::from_raw(w), WM_USER, 0, 0, 0, 100, RES);
-                *o.lock().unwrap() = [r, crate::kernel32::last_error()];
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                loop {
+                    let r = SendMessageTimeoutA(ctx, HWND::from_raw(w), WM_USER, 0, 0, 0, 100, RES);
+                    if started.load(Ordering::SeqCst) {
+                        *o.lock().unwrap() = [r, crate::kernel32::last_error()];
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "the main thread didn't take a send in 60 s"
+                    );
+                }
+                returned.store(true, Ordering::SeqCst);
             });
             pump_until(ctx, &done);
             join(t);
@@ -327,8 +358,11 @@ fn send_to_a_receiver_that_ends(name: &str, inside_procedure: bool) {
             }
         });
         let w = HWND::from_raw(wait_hwnd(ctx, &hwnd));
+        // The send's own timeout (90 s) is past the hang guard below (60 s) and short of the
+        // watchdog (120 s), so a sender the thread's end didn't wake fails the guard, and a
+        // loaded machine slow to run the thread doesn't (issue 2569).
         let start = std::time::Instant::now();
-        let res = SendMessageTimeoutA(ctx, w, WM_USER, 0, 0, 0, 30_000, RES);
+        let res = SendMessageTimeoutA(ctx, w, WM_USER, 0, 0, 0, 90_000, RES);
         let err = crate::kernel32::last_error();
         let took = start.elapsed();
         returned.store(true, Ordering::SeqCst);
@@ -341,7 +375,7 @@ fn send_to_a_receiver_that_ends(name: &str, inside_procedure: bool) {
             "the ended thread's send"
         );
         assert!(
-            took < std::time::Duration::from_secs(10),
+            took < std::time::Duration::from_secs(60),
             "the sender wasn't woken when the thread ended (returned after {took:?})"
         );
         assert!(

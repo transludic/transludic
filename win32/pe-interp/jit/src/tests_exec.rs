@@ -1539,8 +1539,10 @@ fn hook_stale_retire_and_cap() {
     for round in 1..=MAX_STALE {
         assert!(hook_until_run(&mut ctx), "round {round}: never ran");
         with_jit(|j| assert_eq!(j.insts, 1, "round {round}: one instance"));
-        // add -> sub (opcode bit 3).
+        // add -> sub (opcode bit 3), by host code: the code epoch moves as when the builtin
+        // that wrote it returns (runtime code_epoch).
         ctx.memory.write::<u8>(CODE, b ^ 0x28);
+        runtime::code_epoch::bump(runtime::code_epoch::Site::Builtin);
         assert!(
             hook_run(&mut ctx).is_none(),
             "round {round}: the stale region ran"
@@ -1558,6 +1560,7 @@ fn hook_stale_retire_and_cap() {
         assert!(recs.iter().all(|r| r.pc != CODE), "its record kept");
         drop(recs);
         ctx.memory.write::<u8>(CODE, b);
+        runtime::code_epoch::bump(runtime::code_epoch::Site::Builtin);
     }
     with_jit(|j| assert!(matches!(j.map.get(&CODE), Some(Ent::Never))));
     assert!(!hook_until_run(&mut ctx), "compiled again past MAX_STALE");
@@ -2726,6 +2729,8 @@ fn fallback_predecode_dropped_with_code() {
     assert_eq!(ctx.cpu.regs.ecx, 1, "bsf");
     assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsf, true)]);
     ctx.memory.write::<u8>(CODE + 6, 0xBD);
+    // As the builtin that wrote it would on its return (runtime code_epoch).
+    runtime::code_epoch::bump(runtime::code_epoch::Site::Builtin);
     assert!(hook_until_run(&mut ctx), "never ran after the patch");
     assert_eq!(ctx.cpu.regs.ecx, 4, "bsr: the old predecode ran");
     assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsr, true)]);

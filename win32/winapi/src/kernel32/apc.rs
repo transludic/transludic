@@ -230,13 +230,16 @@ mod tests {
                         queue(me, CALLBACK_A, vec![42, 0, 0, 0, 0]);
                     })
                 });
+                // The sleep's own timeout (120 s) is past the hang guard (60 s), so a sleep the
+                // APC didn't end fails it, and a loaded machine that is slow to run the other
+                // thread doesn't (issue 2569).
                 let start = std::time::Instant::now();
-                let r = crate::kernel32::SleepEx(&mut ctx, 10_000, true);
+                let r = crate::kernel32::SleepEx(&mut ctx, 120_000, true);
                 let took = start.elapsed();
                 other.join().unwrap();
                 assert_eq!(r, WAIT_IO_COMPLETION);
                 assert!(
-                    took.as_millis() < 5_000,
+                    took.as_secs() < 60,
                     "the APC didn't end the sleep ({took:?})"
                 );
                 assert_eq!(*ran.lock().unwrap(), vec![(CALLBACK_A, 42)]);

@@ -1774,9 +1774,6 @@ kernel32/wide.rs::GetEnvironmentVariableW::arith::lpBuffer.addr+2*iasu32 1
 kernel32/wide.rs::GetEnvironmentVariableW::arith::units.len()asu32+1 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+28 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+32 1
-kernel32/wide.rs::GetFileInformationByHandle::arith::offset+4 1
-kernel32/wide.rs::GetFileInformationByHandle::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
-kernel32/wide.rs::GetFileInformationByHandle::slice::info[offset..offset+4] 1
 kernel32/wide.rs::find_data_w::index::cFileName[i] 1
 kernel32/wide.rs::put_str::arith::buf.addr+iasu32 1
 kernel32/wide.rs::put_str::arith::s.len()+1 1
