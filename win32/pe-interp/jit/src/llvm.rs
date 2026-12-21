@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -269,29 +269,11 @@ impl Lx<'_> {
                 let t = format!("{me}t");
                 self.store_state(S_FTOP, &t);
             }
-            // fst m32 rounds by RC (runtime fpu_pc.rs x87_to_f32, deusex-web issue 2463): the
-            // nearest single, then, when RC isn't nearest (a branch, so the common control words
-            // cost only its test: issue 2550), one single toward zero when it lies beyond st(0)
-            // and RC is chop (or floor of a positive, ceil of a negative), or one away from zero
-            // when it lies short and RC is floor of a negative or ceil of a positive.
             X87::St0F32 => {
                 self.st_ptr(0, &format!("{me}p"));
-                let cw = self.load_state(S_FCW);
-                let (fix, join) = (self.fresh("f32rc"), self.fresh("f32j"));
-                let from = self.cur.clone();
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}d = bitcast i64 {me}w to double\n  {me}f = fptrunc double {me}d to float\n  {me}b0 = bitcast float {me}f to i32\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}nz = icmp ne i32 {me}rc, 0\n  br i1 {me}nz, label %{fix}, label %{join}"
-                );
-                self.label(fix.clone());
-                let _ = writeln!(
-                    self.body,
-                    "  {me}fe = fpext float {me}f to double\n  {me}fa = call double @llvm.fabs.f64(double {me}fe)\n  {me}da = call double @llvm.fabs.f64(double {me}d)\n  {me}ab = fcmp ogt double {me}fa, {me}da\n  {me}be = fcmp olt double {me}fa, {me}da\n  {me}pos = fcmp ogt double {me}d, 0.0\n  {me}ng = fcmp olt double {me}d, 0.0\n  {me}r1 = icmp eq i32 {me}rc, 1\n  {me}r2 = icmp eq i32 {me}rc, 2\n  {me}r3 = icmp eq i32 {me}rc, 3\n  {me}t1 = and i1 {me}r1, {me}pos\n  {me}t2 = and i1 {me}r2, {me}ng\n  {me}t3 = or i1 {me}t1, {me}t2\n  {me}tz = or i1 {me}t3, {me}r3\n  {me}a1 = and i1 {me}r1, {me}ng\n  {me}a2 = and i1 {me}r2, {me}pos\n  {me}aw = or i1 {me}a1, {me}a2\n  {me}dc = and i1 {me}tz, {me}ab\n  {me}ic = and i1 {me}aw, {me}be\n  {me}di = zext i1 {me}dc to i32\n  {me}ii = zext i1 {me}ic to i32\n  {me}b1 = add i32 {me}b0, {me}ii\n  {me}b2 = sub i32 {me}b1, {me}di\n  br label %{join}"
-                );
-                self.label(join);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}b = phi i32 [ {me}b0, %{from} ], [ {me}b2, %{fix} ]\n  {me}m = and i64 {me}w, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}m, 9218868437227405312\n  {me}h = lshr i64 {me}w, 32\n  {me}h2 = trunc i64 {me}h to i32\n  {me}s = and i32 {me}h2, -2147483648\n  {me}pl = lshr i64 {me}w, 29\n  {me}p2 = trunc i64 {me}pl to i32\n  {me}p3 = and i32 {me}p2, 8388607\n  {me}q0 = or i32 {me}s, 2143289344\n  {me}q = or i32 {me}q0, {me}p3\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
+                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}d = bitcast i64 {me}w to double\n  {me}f = fptrunc double {me}d to float\n  {me}b = bitcast float {me}f to i32\n  {me}m = and i64 {me}w, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}m, 9218868437227405312\n  {me}h = lshr i64 {me}w, 32\n  {me}h2 = trunc i64 {me}h to i32\n  {me}s = and i32 {me}h2, -2147483648\n  {me}pl = lshr i64 {me}w, 29\n  {me}p2 = trunc i64 {me}pl to i32\n  {me}p3 = and i32 {me}p2, 8388607\n  {me}q0 = or i32 {me}s, 2143289344\n  {me}q = or i32 {me}q0, {me}p3\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
                 );
             }
             X87::St0Lo | X87::St0Hi => {

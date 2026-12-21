@@ -8,7 +8,6 @@ mod exe;
 mod fault;
 mod flags;
 mod fpu;
-mod fpu_pc;
 mod hooks;
 #[cfg(feature = "interp")]
 mod interp;
@@ -96,11 +95,6 @@ pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
     FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
-};
-pub use fpu_pc::{
-    NoticeFn, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw, set_x87_notice,
-    sqrt_slow, x87_add, x87_cw_plain, x87_div, x87_mul, x87_notice_reset, x87_sqrt, x87_sub,
-    x87_to_f32,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
