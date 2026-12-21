@@ -209,6 +209,29 @@ pub extern "C" fn tcir_fyl2xp1(st0: f64, st1: f64) -> f64 {
     crate::x87_fns::fyl2xp1(st0, st1)
 }
 
+/// X87::Arith and fsqrt under a control word that isn't plain (jit llvm.rs x87_pc): the
+/// runtime's x87_add .. x87_sqrt, the helpers Rust mode's codegen/fpu.rs calls. `op`: llvm.rs
+/// TC_X87_ADD (0), TC_X87_SUB, TC_X87_MUL, TC_X87_DIV, TC_X87_SQRT (4: of `a`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
+    let cw = cw as u16;
+    match op {
+        0 => crate::x87_add(cw, a, b),
+        1 => crate::x87_sub(cw, a, b),
+        2 => crate::x87_mul(cw, a, b),
+        3 => crate::x87_div(cw, a, b),
+        _ => crate::x87_sqrt(cw, a),
+    }
+}
+
+/// The last control word a tc function's fldcw loaded with PC other than 53 bits (jit
+/// ir::S_FCWNOTE: it | 0x10000), at the function's exit or call (llvm.rs fcw_note):
+/// note_control, as the interpreter's FPU::set_control and Rust mode's fldcw give it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fcw_note(cw: u32) {
+    crate::note_control(cw as u16);
+}
+
 /// fnstenv, fldenv, fnsave, frstor (jit ir::Op::FpuImage) at guest address `addr`: the Context
 /// methods Rust mode's codegen/fpu.rs calls, on the x87 state the compiled code has just written
 /// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image.

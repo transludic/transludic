@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -53,6 +53,9 @@ struct Lx<'a> {
     decls: Vec<String>,
     /// tc: the vector and x87 state the function uses (`vec_mask`).
     vmask: u32,
+    /// tc: an fldcw records its control word (ir::S_FCWNOTE) for the notice at the exit
+    /// (`fcw_note`).
+    fcwnote: bool,
 }
 
 impl Lx<'_> {
@@ -448,9 +451,24 @@ impl Lx<'_> {
                 // else the larger significand quieted (equal: quiet(a & b)); one: it quieted;
                 // none: the default NaN.
                 let fm = (1i64 << 52) - 1;
+                // tc: under the control word (`x87_pc`).
+                let rf = if self.tc.is_some() { "rq" } else { "rf" };
                 let _ = writeln!(
                     self.body,
-                    "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double\n  {me}rf = {ins} double {me}af, {me}bf\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {a}, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {b}, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {a}, {qb}\n  {me}bq = or i64 {b}, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}ab = and i64 {a}, {b}\n  {me}tq = or i64 {me}ab, {qb}\n  {me}fa = and i64 {a}, {fm}\n  {me}fb = and i64 {b}, {fm}\n  {me}gb = icmp ugt i64 {me}fb, {me}fa\n  {me}t3 = select i1 {me}gb, i64 {me}bq, i64 {me}tq\n  {me}ga = icmp ugt i64 {me}fa, {me}fb\n  {me}t2 = select i1 {me}ga, i64 {me}aq, i64 {me}t3\n  {me}qa0 = and i64 {a}, {qb}\n  {me}sa = icmp eq i64 {me}qa0, 0\n  {me}qb0 = and i64 {b}, {qb}\n  {me}sb = icmp eq i64 {me}qb0, 0\n  {me}t1 = select i1 {me}sa, i64 {me}bq, i64 {me}aq\n  {me}df = xor i1 {me}sa, {me}sb\n  {me}t0 = select i1 {me}df, i64 {me}t1, i64 {me}t2\n  {me}nn = and i1 {me}an, {me}bn\n  {me}s3 = select i1 {me}nn, i64 {me}t0, i64 {me}s2\n  {me}r = select i1 {me}rn, i64 {me}s3, i64 {me}r0\n  store i64 {me}r, ptr {p}, align 8"
+                    "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double\n  {me}{rf} = {ins} double {me}af, {me}bf"
+                );
+                if self.tc.is_some() {
+                    let op = match op {
+                        FOp::Add => TC_X87_ADD,
+                        FOp::Sub | FOp::SubR => TC_X87_SUB,
+                        FOp::Mul => TC_X87_MUL,
+                        FOp::Div | FOp::DivR => TC_X87_DIV,
+                    };
+                    self.x87_pc(me, op, &format!("{me}af"), &format!("{me}bf"));
+                }
+                let _ = writeln!(
+                    self.body,
+                    "  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {a}, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {b}, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {a}, {qb}\n  {me}bq = or i64 {b}, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}ab = and i64 {a}, {b}\n  {me}tq = or i64 {me}ab, {qb}\n  {me}fa = and i64 {a}, {fm}\n  {me}fb = and i64 {b}, {fm}\n  {me}gb = icmp ugt i64 {me}fb, {me}fa\n  {me}t3 = select i1 {me}gb, i64 {me}bq, i64 {me}tq\n  {me}ga = icmp ugt i64 {me}fa, {me}fb\n  {me}t2 = select i1 {me}ga, i64 {me}aq, i64 {me}t3\n  {me}qa0 = and i64 {a}, {qb}\n  {me}sa = icmp eq i64 {me}qa0, 0\n  {me}qb0 = and i64 {b}, {qb}\n  {me}sb = icmp eq i64 {me}qb0, 0\n  {me}t1 = select i1 {me}sa, i64 {me}bq, i64 {me}aq\n  {me}df = xor i1 {me}sa, {me}sb\n  {me}t0 = select i1 {me}df, i64 {me}t1, i64 {me}t2\n  {me}nn = and i1 {me}an, {me}bn\n  {me}s3 = select i1 {me}nn, i64 {me}t0, i64 {me}s2\n  {me}r = select i1 {me}rn, i64 {me}s3, i64 {me}r0\n  store i64 {me}r, ptr {p}, align 8"
                 );
             }
             X87::Un(op) => {
@@ -472,9 +490,17 @@ impl Lx<'_> {
                             1i64 << 51,
                             0xfff8_0000_0000_0000u64 as i64,
                         );
+                        let rf = if self.tc.is_some() { "rq" } else { "rf" };
                         let _ = writeln!(
                             self.body,
-                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @llvm.sqrt.f64(double {me}xf)\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}s1 = select i1 {me}xn, i64 {me}xq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
+                            "  {me}xf = bitcast i64 {me}x to double\n  {me}{rf} = call double @llvm.sqrt.f64(double {me}xf)"
+                        );
+                        if self.tc.is_some() {
+                            self.x87_pc(me, TC_X87_SQRT, &format!("{me}xf"), "0.0");
+                        }
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}s1 = select i1 {me}xn, i64 {me}xq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
                         );
                     }
                     FUn::Round => {
@@ -537,6 +563,52 @@ impl Lx<'_> {
         v
     }
     /// tc: return `(kind << 32) | pc`.
+    /// tc, out of the function (an exit, or before a call): the last control word its fldcw
+    /// loaded with PC other than 53 bits (ir::S_FCWNOTE; 0: none) to runtime note_control
+    /// (`tcir_fcw_note`), and cleared, as the JIT's xmm_out does: the notice of what the x87
+    /// model approximates under it, which Rust mode's fldcw gives through FPU::set_control
+    /// (deusex-web issues 2552, 2568). The control word itself goes back by `vec_copy`.
+    fn fcw_note(&mut self) {
+        if !self.fcwnote {
+            return;
+        }
+        let (t, d) = (self.fresh("fcwn"), self.fresh("fcwd"));
+        let _ = writeln!(
+            self.body,
+            "  %{t}v = load i32, ptr %fcwn, align 4\n  %{t}z = icmp ne i32 %{t}v, 0\n  br i1 %{t}z, label %{t}, label %{d}"
+        );
+        self.label(t.clone());
+        let _ = writeln!(
+            self.body,
+            "  call void @tcir_fcw_note(i32 %{t}v)\n  store i32 0, ptr %fcwn, align 4\n  br label %{d}"
+        );
+        self.label(d);
+    }
+    /// X87::Arith's and fsqrt's precision and rounding control (deusex-web issues 2463, 2568):
+    /// in a tc function the double `{me}rq` (rounded to nearest, 53 bits) becomes `{me}rf`,
+    /// replaced by the runtime's x87_add .. x87_sqrt of `a` and `b` (`tcir_x87`, the helpers
+    /// Rust mode's codegen/fpu.rs calls) when the control word isn't plain (runtime
+    /// x87_cw_plain: (cw & 0xf00) - 0x100 >= 0x300 unsigned); off the common path. A NaN result
+    /// is fixed to x86's bits after this, as on the fast path. Not tc: `{me}rf` is the op's.
+    fn x87_pc(&mut self, me: &str, op: i32, a: &str, b: &str) {
+        let cw = self.load_state(S_FCW);
+        let (slow, join) = (self.fresh("x87s"), self.fresh("x87j"));
+        let from = self.cur.clone();
+        let _ = writeln!(
+            self.body,
+            "  {me}x87m = and i32 {cw}, 3840\n  {me}x87s = sub i32 {me}x87m, 256\n  {me}x87n = icmp uge i32 {me}x87s, 768\n  br i1 {me}x87n, label %{slow}, label %{join}"
+        );
+        self.label(slow.clone());
+        let _ = writeln!(
+            self.body,
+            "  {me}x87r = call double @tcir_x87(i32 {op}, i32 {cw}, double {a}, double {b})\n  br label %{join}"
+        );
+        self.label(join);
+        let _ = writeln!(
+            self.body,
+            "  {me}rf = phi double [ {me}rq, %{from} ], [ {me}x87r, %{slow} ]"
+        );
+    }
     fn ret_tc(&mut self, kind: u32, pc: &str) {
         let r = self.fresh("rk");
         let _ = writeln!(
@@ -552,6 +624,7 @@ impl Lx<'_> {
         }
         if self.tc.is_some() {
             let pc = self.val(x.pc);
+            self.fcw_note();
             let tag = self.fresh("vo");
             vec_copy(&mut self.body, self.vmask, false, &tag);
             self.ret_tc(x.kind, &pc);
@@ -978,6 +1051,7 @@ impl Lx<'_> {
             "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
         );
         self.store_state(param_off(6), &format!("{me}sp"));
+        self.fcw_note();
         vec_copy(
             &mut self.body,
             self.vmask,
@@ -1026,8 +1100,8 @@ pub fn emit(out: &mut String, r: &Region) {
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
-/// xmm0-7, mm0-7 and the x87 stack, condition codes and control word (in its locals,
-/// `tc_base`).
+/// xmm0-7, mm0-7 and the x87 stack, condition codes and control word, and the control word
+/// fldcw recorded for the notice (S_FCWNOTE, `fcw_note`) (in its locals, `tc_base`).
 /// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`;
 /// and the segment registers' words (TC_SREGS), Regs' own too.
 fn tc_offset_ok(off: u32) -> bool {
@@ -1038,6 +1112,7 @@ fn tc_offset_ok(off: u32) -> bool {
         || off == S_FTOP
         || off == S_FCC
         || off == S_FCW
+        || off == S_FCWNOTE
         || (S_ST..S_ST + 64).contains(&off)
 }
 
@@ -1051,6 +1126,12 @@ pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
 /// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r; bit 8 + r: mm r).
 pub const TC_X87: u32 = 1 << 16;
+/// `tcir_x87`'s operations (runtime tcir.rs: x87_add .. x87_sqrt).
+pub const TC_X87_ADD: i32 = 0;
+pub const TC_X87_SUB: i32 = 1;
+pub const TC_X87_MUL: i32 = 2;
+pub const TC_X87_DIV: i32 = 3;
+pub const TC_X87_SQRT: i32 = 4;
 /// `vec_mask`'s bits for mm0-7.
 const TC_MM: u32 = 0xff00;
 
@@ -1245,6 +1326,12 @@ fn emit_with<'a>(
         );
     }
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    let fcwnote = tc.is_some()
+        && r.blocks.iter().any(|b| {
+            b.ops
+                .iter()
+                .any(|o| matches!(o, Op::StoreState(S_FCWNOTE, _)))
+        });
     if vmask != 0 {
         let _ = writeln!(
             entry,
@@ -1275,6 +1362,13 @@ fn emit_with<'a>(
             );
         }
         vec_copy(&mut entry, vmask, true, "vin");
+        // None recorded yet (the JIT's host clears its slot's at each exit).
+        if fcwnote {
+            let _ = writeln!(
+                entry,
+                "  %fcwn = getelementptr inbounds i8, ptr %vs, i64 {S_FCWNOTE}\n  store i32 0, ptr %fcwn, align 4"
+            );
+        }
     }
     if r.entries.is_empty() {
         let _ = writeln!(entry, "  br label %b0");
@@ -1322,6 +1416,7 @@ fn emit_with<'a>(
             tc,
             decls: std::mem::take(decls),
             vmask,
+            fcwnote,
         };
         lx.block();
         *decls = lx.decls;

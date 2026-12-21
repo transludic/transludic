@@ -154,6 +154,10 @@ pub(crate) struct Fun {
     pub spin: Option<(bool, u32)>,
     /// TC_ATOMICS (front::Formed::with_atomics): xchg with memory as the atomic swap.
     pub atomics: bool,
+    /// The x87 notices (runtime note_control, "x87: ...") the compiled function's run gives
+    /// (its callees' included, before the interpreter runs it), in order: each contains its
+    /// text. In every run, each notice reset first; None: not checked.
+    pub notice: Option<&'static [&'static str]>,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -170,7 +174,18 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         leaves: false,
         spin: None,
         atomics: false,
+        notice: None,
     }
+}
+
+/// The x87 notices given ("area: what") while a `Fun::notice` case runs (`record`).
+static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record(_kind: &'static str, area: &'static str, what: &str) {
+    NOTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(format!("{area}: {what}"));
 }
 
 fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
@@ -307,7 +322,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 9] = [
+const EXTERNS: [(&str, &str, &[&str]); 11] = [
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -317,10 +332,12 @@ const EXTERNS: [(&str, &str, &[&str]); 9] = [
     ("tcir_fyl2xp1", "double", &["double", "double"]),
     ("tcir_fpu_image", "void", &["ptr", "i32", "i32"]),
     ("tcir_xchg", "i32", &["ptr", "i32", "i32", "i32"]),
+    ("tcir_x87", "double", &["i32", "i32", "double", "double"]),
+    ("tcir_fcw_note", "void", &["i32"]),
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 9] {
+fn extern_fns() -> [usize; 11] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -332,6 +349,8 @@ fn extern_fns() -> [usize; 9] {
         t::tcir_fyl2xp1 as *const () as usize,
         t::tcir_fpu_image as *const () as usize,
         t::tcir_xchg as *const () as usize,
+        t::tcir_x87 as *const () as usize,
+        t::tcir_fcw_note as *const () as usize,
     ]
 }
 
@@ -647,7 +666,24 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             let mut gap = None;
             init(&mut ctx, k);
             unsafe { *m.spins = 0 };
+            // The notices are process-wide (once each): every test that loads a control word
+            // holds tests_exec::serial(), as check() does, so none fires between these lines.
+            if f.notice.is_some() {
+                runtime::set_x87_notice(record);
+                runtime::x87_notice_reset();
+                NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             let x = unsafe { t(stp, mem, e) };
+            if let Some(want) = f.notice {
+                let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let got: Vec<&String> = notes.iter().filter(|w| w.starts_with("x87: ")).collect();
+                assert!(
+                    got.len() == want.len() && got.iter().zip(want).all(|(w, s)| w.contains(s)),
+                    "{}, run {k}: x87 notices {notes:?}, want {want:?}",
+                    f.name
+                );
+                runtime::x87_notice_reset();
+            }
             if let Some((_, n)) = f.spin {
                 let got = unsafe { *m.spins };
                 assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
@@ -2017,6 +2053,7 @@ fn tc_jump_table() {
         leaves: false,
         spin: None,
         atomics: false,
+        notice: None,
     }];
     check("tc_jump_table", cases, 32);
 }

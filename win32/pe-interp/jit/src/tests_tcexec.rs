@@ -224,6 +224,15 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         tcir::tcir_mmx_stride
     );
     s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
+    // The x87 helpers a function's arithmetic and fldcw call (llvm.rs x87_pc, fcw_note).
+    s += &format!(
+        "define double @tcir_x87(i32 %o, i32 %c, double %a, double %b) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call double %f(i32 %o, i32 %c, double %a, double %b)\n  ret double %r\n}}\n",
+        tcir::tcir_x87 as *const () as usize
+    );
+    s += &format!(
+        "define void @tcir_fcw_note(i32 %c) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(i32 %c)\n  ret void\n}}\n",
+        tcir::tcir_fcw_note as *const () as usize
+    );
     for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
         s += &fwd(d, tcc);
     }
