@@ -309,6 +309,35 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
     window.show_pixels(ctx);
 }
 
+/// A frame shown in the browser's canvas (Direct3D 9 and OpenGL on WebGL or WebGPU draw there):
+/// nothing comes back here, but it counts as `present_rgba_bottom_up` counts one: the script's
+/// frame steps (THESEUS_INPUT frames:N), THESEUS_EXIT_AFTER_FRAMES, the test bots and the idle
+/// detector. Without it a page's THESEUS_INPUT never got past its first frames:N (issue 2485).
+/// The scripted pixel wait reads its pixel at the backend's Present (issue 2204), not here.
+pub fn present_shown() {
+    dump_frame(0, 0, || None);
+    crate::idle::progress(crate::idle::Progress::Frame);
+}
+
+/// Whether presented frames go to the page's canvas (WebGL or WebGPU in the browser), which
+/// shows them, rather than being read back for the window: always in the browser, never
+/// natively. The present paths (Direct3D 9 on GL and on WebGPU, opengl32, the compat GL front
+/// end) branch on this, not on the target, so a native test can take the browser's branch with
+/// `PAGE_IN_TEST` and see what it counts (issue 2558: the browser-only frame counts had no test
+/// that failed when one was reverted). Only the canvas calls themselves stay browser-only.
+pub fn shown_by_page() -> bool {
+    #[cfg(test)]
+    if PAGE_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    cfg!(target_family = "wasm")
+}
+
+/// Tests: the present paths take the browser's branch (`shown_by_page`). Process-wide (a
+/// backend may present on its render thread), so set it only in a test's own process.
+#[cfg(test)]
+pub static PAGE_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The scripted wait's pixel (`script::pixel_wanted`) in a presented frame.
 fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
     if x >= width || y >= height {
@@ -443,6 +472,7 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    super::script::frame_presented();
     // THESEUS_EXIT_AFTER_FRAMES: a normal exit (atexit handlers run) once that many are presented.
     if super::script::exit_after_frames_due(
         super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
@@ -735,6 +765,23 @@ pub fn ShowWindow(
         };
         (w.visible, w.style, parent)
     });
+    // Wine: dlls/win32u/window.c window_min_maximize: a minimize of the focus window first
+    // gives the focus to its parent (a child) or to none, before WS_MINIMIZE and the move
+    // (ddraw2.c test_coop_level_mode_set: WM_KILLFOCUS, then WM_WINDOWPOSCHANGING; issue 2412);
+    // an already minimized window returns before that (is_iconic: the focus stays; issue 2489).
+    // The state change below compares with the style after WM_KILLFOCUS (Wine's old_style is
+    // set_window_style_bits' after the focus change), so a handler that minimizes the window
+    // itself leaves no second state change (issue 2490).
+    let mut old_style = before.map(|b| b.1);
+    if let Some((_, style, parent)) = before
+        && matches!(_nCmdShow, 2 | 6 | 7 | 11)
+        && style & WS_MINIMIZE == 0
+        && super::wnd::focus_window() == hWnd.to_raw()
+    {
+        let parent = if parent == DESKTOP_HWND { 0 } else { parent };
+        super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
+        old_style = super::wnd::with_window(hWnd, |w| w.style);
+    }
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
@@ -749,7 +796,7 @@ pub fn ShowWindow(
     // Some(whether the host window was activated quietly) when it ran.
     let after = super::wnd::with_window(hWnd, |w| w.style);
     let mut state_activated = None;
-    if let (Some((visible, old, _)), Some(new)) = (before, after)
+    if let (Some((visible, _, _)), Some(old), Some(new)) = (before, old_style, after)
         && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
     {
         state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);

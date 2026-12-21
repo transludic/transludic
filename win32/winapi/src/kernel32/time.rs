@@ -30,7 +30,10 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
         if timers {
             crate::winmm::run_timers(ctx);
         }
-        crate::gil::yield_now();
+        // Nothing else ran: a loop of these spins (idle.rs yielded: after a while, a short sleep).
+        if !crate::gil::yield_now() {
+            crate::idle::yielded(ctx);
+        }
         vbench_after_sleep(ctx, 0);
         return;
     }
@@ -88,10 +91,16 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     crate::bot::tick();
 }
 
-/// True if another thread ran.
+/// True if another thread ran. A loop of these with nothing else to run sleeps a little after a
+/// while (idle.rs yielded), as Sleep(0)'s does.
+// Wine: dlls/kernelbase/thread.c SwitchToThread -> NtYieldExecution
 #[win32_derive::dllexport]
-pub fn SwitchToThread(_ctx: &mut Context) -> bool {
-    crate::gil::yield_now()
+pub fn SwitchToThread(ctx: &mut Context) -> bool {
+    let ran = crate::gil::yield_now();
+    if !ran {
+        crate::idle::yielded(ctx);
+    }
+    ran
 }
 
 #[win32_derive::dllexport]

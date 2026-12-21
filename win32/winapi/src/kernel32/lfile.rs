@@ -452,7 +452,7 @@ pub fn LocalUnlock(ctx: &mut Context, hMem: u32) -> bool {
 /// Whether a name component is a legal DOS 8.3 name (RtlIsNameLegalDOS8Dot3's rule, as far
 /// as names here go): at most 8 characters, optionally a dot and at most 3 more, no spaces and
 /// none of the characters 8.3 names forbid.
-fn is_8dot3(name: &str) -> bool {
+pub(super) fn is_8dot3(name: &str) -> bool {
     let bad = |c: char| !c.is_ascii() || c.is_ascii_control() || " \"*+,/:;<=>?[\\]|".contains(c);
     let (base, ext) = match name.split_once('.') {
         Some((b, e)) => (b, Some(e)),
@@ -465,16 +465,34 @@ fn is_8dot3(name: &str) -> bool {
 }
 
 /// GetLongPathName's walk: each component checked to exist (FindFirstFile), an 8.3-legal one
-/// replaced by the name on disk; the separators and "." / ".." kept as given. `short` keeps
-/// every component as given (GetShortPathName: no 8.3 names are generated here, as on a volume
-/// with them disabled, which returns the long names). Err is the error code.
+/// replaced by the name on disk (a short name such as LONGDI~1 by the long one it names); the
+/// separators and "." / ".." kept as given. `short` (GetShortPathName) keeps an 8.3-legal
+/// component as given and gives any other its short name (shortname.rs). Err is the error code.
 // provenance: wine-informed dlls/kernelbase/file.c GetLongPathNameW
 fn long_path(name: &str, short: bool) -> Result<String, u32> {
     if name.is_empty() {
         return Err(3); // ERROR_PATH_NOT_FOUND
     }
     if name.starts_with("\\\\") {
-        return Ok(name.to_string()); // UNC: as given (Wine's FIXME path)
+        // GetLongPathName: Windows walks \\<this computer>\<X>$\... as the X: path it names
+        // (Wine's path.c 1208-1240, todo_wine: the short components come back long). Wine
+        // returns every UNC path as given (kernelbase/file.c GetLongPathNameW's FIXME), as we
+        // do for other hosts.
+        if !short && let Some((share, drive_path)) = local_admin_share(name) {
+            let walked = long_path(&drive_path, false)?;
+            return Ok(format!("{share}{}", walked.get(2..).unwrap_or("")));
+        }
+        if short {
+            // Wine's GetShortPathNameW has no UNC case (it looks the server up as a component
+            // and fails), and no test pins Windows' answer: a UNC path is returned as given
+            // (issue 2510).
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "GetShortPathName: a UNC path (\\\\server\\share\\...) is returned as given, its components not shortened"
+            );
+        }
+        return Ok(name.to_string());
     }
     let b = name.as_bytes();
     let mut out = String::new();
@@ -509,6 +527,15 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
                 };
                 if !short && is_8dot3(comp) {
                     out.push_str(&found.name);
+                } else if short && !is_8dot3(comp) {
+                    // Wine: GetShortPathNameW takes FindFirstFileW's cAlternateFileName (none:
+                    // the name as found).
+                    let alt = if found.alt.is_empty() {
+                        &found.name
+                    } else {
+                        &found.alt
+                    };
+                    out.push_str(alt);
                 } else {
                     out.push_str(comp);
                 }
@@ -517,6 +544,25 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
         out.push_str(sep);
     }
     Ok(out)
+}
+
+/// `\\<host>\<X>$\<rest>` with <host> this computer's name (GetComputerName, any case):
+/// the share prefix `\\<host>\<X>$` as given and the drive path `X:\<rest>` it stands for.
+/// Other hosts, other shares and the bare share root are None.
+fn local_admin_share(name: &str) -> Option<(&str, String)> {
+    let after = name.strip_prefix("\\\\")?;
+    let (host, rest) = after.split_once('\\')?;
+    if !host.eq_ignore_ascii_case(super::COMPUTER_NAME) {
+        return None;
+    }
+    let b = rest.as_bytes();
+    let letter = *b.first()?;
+    if !letter.is_ascii_alphabetic() || b.get(1) != Some(&b'$') || b.get(2) != Some(&b'\\') {
+        return None;
+    }
+    let tail = rest.get(2..)?;
+    let share = name.get(..name.len().checked_sub(tail.len())?)?;
+    Some((share, format!("{}:{tail}", letter as char)))
 }
 
 fn put_path_result(
@@ -589,10 +635,11 @@ pub fn GetLongPathNameW(
     put_path_result(ctx, long_path(&name, false), lpszLongPath, cchBuffer, true)
 }
 
-/// GetShortPathName: the path checked as GetLongPathName checks it, its components as given:
-/// no 8.3 names exist here (Windows on a volume with 8.3 names disabled answers the same; Wine
-/// generates mangled ones), counted as faked.
+/// GetShortPathName: the path checked as GetLongPathName checks it; an 8.3-legal component kept
+/// as given, any other replaced by its short name (shortname.rs: NTFS's LONGDI~1 form; Wine's
+/// names are hashed).
 // provenance: wine-informed dlls/kernelbase/file.c GetShortPathNameW
+// Wine: dlls/kernelbase/file.c GetShortPathNameA, GetShortPathNameW
 #[win32_derive::dllexport]
 pub fn GetShortPathNameA(
     ctx: &mut Context,
@@ -604,10 +651,6 @@ pub fn GetShortPathNameA(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    crate::faked::faked!(
-        "kernel32",
-        "GetShortPathName: no 8.3 names, the long ones are returned"
-    );
     let name = ctx.memory.read_str(lpszLongPath).to_string();
     put_path_result(ctx, long_path(&name, true), lpszShortPath, cchBuffer, false)
 }
@@ -624,10 +667,6 @@ pub fn GetShortPathNameW(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    crate::faked::faked!(
-        "kernel32",
-        "GetShortPathName: no 8.3 names, the long ones are returned"
-    );
     let name = ctx.memory.read_wstr(lpszLongPath).to_string_lossy();
     put_path_result(ctx, long_path(&name, true), lpszShortPath, cchBuffer, true)
 }

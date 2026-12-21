@@ -692,7 +692,8 @@ const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 /// granularity, user addresses 0x10000..=0x7ffeffff (GetSystemInfo's), one processor.
 /// SystemPerformanceInformation (2): at least sizeof (312); zero but AvailablePages,
 /// TotalCommittedPages and TotalCommitLimit (Wine's get_performance_info fills only those and
-/// IdleTime). Other classes: STATUS_INVALID_INFO_CLASS, Wine's default. *ret_len is the
+/// IdleTime). SystemProcessInformation (5): kernel32 toolhelp.rs system_process_info.
+/// Other classes: STATUS_INVALID_INFO_CLASS, Wine's default. *ret_len is the
 /// class's size (0 for an unknown class), whatever the result.
 // Wine: dlls/ntdll/unix/system.c NtQuerySystemInformation, get_performance_info;
 // dlls/ntdll/unix/virtual.c virtual_get_system_info
@@ -742,10 +743,11 @@ pub fn NtQuerySystemInformation(
             };
             (status, len)
         }
+        5 => crate::kernel32::system_process_info(ctx, info, size), // SystemProcessInformation
         _ => {
             crate::faked::faked!(
                 "ntdll",
-                "NtQuerySystemInformation: only the basic and performance classes: STATUS_INVALID_INFO_CLASS"
+                "NtQuerySystemInformation: only the basic, performance and process classes: STATUS_INVALID_INFO_CLASS"
             );
             (STATUS_INVALID_INFO_CLASS, 0)
         }

@@ -28,7 +28,6 @@ use crate::{
 };
 
 const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 
 // --- pointers, lists, CPU -------------------------------------------------------------------
 
@@ -824,22 +823,28 @@ pub fn FindFirstFileExW(
     lpSearchFilter: u32,
     dwAdditionalFlags: u32,
 ) -> HANDLE {
-    kernel32::FindFirstFileW(ctx, lpFileName, Ptr::new(lpFindFileData))
+    // Wine: dlls/kernelbase/file.c FindFirstFileExW, FindNextFileW: FindExInfoBasic (1) leaves
+    // cAlternateFileName empty.
+    super::wide::find_first_w(ctx, lpFileName, Ptr::new(lpFindFileData), fInfoLevelId == 1)
 }
 
+/// GetFileInformationByHandleEx: byhandle_info.rs (issue 2464).
+// Wine: dlls/kernelbase/file.c GetFileInformationByHandleEx
 #[win32_derive::dllexport]
 pub fn GetFileInformationByHandleEx(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     hFile: u32,
     FileInformationClass: u32,
     lpFileInformation: u32,
     dwBufferSize: u32,
 ) -> bool {
-    log::warn!(
-        "GetFileInformationByHandleEx({hFile:#x}, class {FileInformationClass}): not supported"
-    );
-    set_last_error(ERROR_NOT_SUPPORTED);
-    false
+    super::byhandle_info::query(
+        ctx,
+        hFile,
+        FileInformationClass,
+        lpFileInformation,
+        dwBufferSize,
+    )
 }
 
 const TEMP_DIR: &str = "C:\\TEMP\\";
