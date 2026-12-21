@@ -47,6 +47,11 @@ fn pump_until(ctx: &mut Context, done: &AtomicBool) {
 
 /// msg.c 13552-13564: the procedure takes 200 ms, the send's timeout is 100 ms: the send fails
 /// (0, ERROR_TIMEOUT) "but still get[s] the message": the procedure ran once, to the end.
+///
+/// Here the procedure runs until the send has come back, instead of for 200 ms: a loaded
+/// machine that didn't run the sender during the 200 ms found the reply there when it did, and
+/// the send succeeded (issue 2569). A send that never timed out fails the procedure's 60 s
+/// hang guard.
 #[test]
 fn timeout_while_running_still_runs() {
     in_own_process(
@@ -58,9 +63,20 @@ fn timeout_while_running_still_runs() {
             let ctx = &mut ctx;
             let log = log();
             let finished = Arc::new(AtomicBool::new(false));
-            let f = finished.clone();
-            install(&log, move |ctx, _, _| {
-                crate::kernel32::Sleep(ctx, 200);
+            let returned = Arc::new(AtomicBool::new(false));
+            let (f, r) = (finished.clone(), returned.clone());
+            install(&log, move |_, _, _| {
+                // The turn is handed over meanwhile, so the sender runs.
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                crate::gil::blocking(|| {
+                    while !r.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < end,
+                            "the send didn't time out in 60 s"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                });
                 f.store(true, Ordering::SeqCst);
                 5
             });
@@ -71,6 +87,7 @@ fn timeout_while_running_still_runs() {
             let t = spawn(WORKER, &done, move |ctx| {
                 let r = SendMessageTimeoutA(ctx, HWND::from_raw(w), WM_USER, 0, 0, 0, 100, RES);
                 *o.lock().unwrap() = [r, crate::kernel32::last_error()];
+                returned.store(true, Ordering::SeqCst);
             });
             pump_until(ctx, &done);
             join(t);
