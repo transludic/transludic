@@ -1646,6 +1646,46 @@ impl Fe<'_> {
                     self.xset(d, l as u32, v);
                 }
             }
+            // irsimd: even lanes subtract, odd lanes add (runtime sse.rs addsubps, x86_nan_ps).
+            Addsubps => {
+                for (l, &b) in src.iter().enumerate() {
+                    let a = self.xget(d, l as u32);
+                    let op = if l % 2 == 0 { Bin::FSub } else { Bin::FAdd };
+                    let r = self.emit(Op::Bin(op, a, b));
+                    self.xset(d, l as u32, r);
+                }
+            }
+            // irsimd: the even (odd) singles, each twice (runtime sse.rs movsldup, movshdup).
+            Movsldup | Movshdup => {
+                let o = usize::from(m == Movshdup);
+                for l in 0..4 {
+                    self.xset(d, l as u32, src[(l & 2) + o]);
+                }
+            }
+            // irsimd: each dword as a single, to nearest even (runtime sse.rs cvtdq2ps).
+            Cvtdq2ps => {
+                for (l, &b) in src.iter().enumerate() {
+                    let r = self.emit(Op::I32ToF32(b));
+                    self.xset(d, l as u32, r);
+                }
+            }
+            // irsimd: ZF PF CF from the low singles' compare, OF SF cleared, the rest kept
+            // (runtime sse.rs ucomi): 0x45 unordered, 1 less, 0x40 equal, 0 greater.
+            Ucomiss | Comiss => {
+                let a = self.xget(d, 0);
+                let un = self.emit(Op::Bin(Bin::FUno, a, src[0]));
+                let lt = self.emit(Op::Bin(Bin::FLt, a, src[0]));
+                let eq = self.emit(Op::Bin(Bin::FEq, a, src[0]));
+                let (c45, c40, z) = (self.c(CF | PF | ZF), self.c(ZF), self.c(0));
+                let v = self.emit(Op::Select(eq, c40, z));
+                let v = self.emit(Op::Select(lt, lt, v));
+                let v = self.emit(Op::Select(un, c45, v));
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                self.flags = Some(self.bin(Bin::Or, kept, v));
+                self.pending = None;
+                self.applied = false;
+            }
             // Interleaves the high lanes: d2, s2, d3, s3 (runtime sse.rs punpckhdq).
             Unpckhps => {
                 let (d2, d3) = (self.xget(d, 2), self.xget(d, 3));
@@ -1830,6 +1870,125 @@ impl Fe<'_> {
                 for l in 0..4 {
                     self.xmm[(d * 4 + l) as usize] = None;
                 }
+            }
+            // irsimd: the two low singles (or the one) widened (runtime sse.rs cvtps2pd,
+            // interp_isa.rs Cvtss2sd: the high double kept).
+            Cvtss2sd_xmm_xmmm32 | Cvtps2pd_xmm_xmmm64 => {
+                let d = xr(i.op0_register());
+                let two = c == Cvtps2pd_xmm_xmmm64;
+                let v: Vec<V> = (0..1 + u32::from(two)).map(|l| lane(self, 1, l)).collect();
+                self.xmm_used |= 1 << d;
+                self.emit(Op::Sd(Sd::Arith(SdOp::Mov, d, SdSrc::F32(v[0]))));
+                if two {
+                    self.emit(Op::Sd(Sd::ArithHi(SdOp::Mov, d, SdSrc::F32(v[1]))));
+                }
+                for l in 0..v.len() as u32 * 2 {
+                    self.xmm[(d * 4 + l) as usize] = None;
+                }
+            }
+            // irsimd: the low double narrowed into lane 0, the others kept (interp_isa.rs
+            // Cvtsd2ss).
+            Cvtsd2ss_xmm_xmmm64 => {
+                let d = xr(i.op0_register());
+                let s = src(self, 1);
+                let v = self.emit(Op::Sd(Sd::ToF32(s)));
+                self.xset(d, 0, v);
+            }
+            // irsimd: both doubles to singles or i32s in the low half, the high half zeroed
+            // (runtime sse.rs cvtpd2ps, cvtpd2dq, cvttpd2dq).
+            Cvtpd2ps_xmm_xmmm128 | Cvtpd2dq_xmm_xmmm128 | Cvttpd2dq_xmm_xmmm128 => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                for q in 0..2 {
+                    let s = SdSrc::Mem(v[2 * q], v[2 * q + 1]);
+                    let r = self.emit(Op::Sd(match c {
+                        Cvtpd2ps_xmm_xmmm128 => Sd::ToF32(s),
+                        _ => Sd::ToI32(s, c == Cvtpd2dq_xmm_xmmm128),
+                    }));
+                    self.xset(d, q as u32, r);
+                }
+                let z = self.c(0);
+                self.xset(d, 2, z);
+                self.xset(d, 3, z);
+            }
+            // irsimd: low - low, high + high (runtime sse.rs addsubpd, x86_nan_pd).
+            Addsubpd_xmm_xmmm128 => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                self.xmm_used |= 1 << d;
+                let (lo, hi) = (SdSrc::Mem(v[0], v[1]), SdSrc::Mem(v[2], v[3]));
+                self.emit(Op::Sd(Sd::Arith(SdOp::Sub, d, lo)));
+                self.emit(Op::Sd(Sd::ArithHi(SdOp::Add, d, hi)));
+                for l in 0..4 {
+                    self.xmm[(d * 4 + l) as usize] = None;
+                }
+            }
+            // irsimd: d's low op its high, the source's low op its high (runtime sse.rs haddpd,
+            // hsubpd; the lower double is the first operand, x86_nan_hpd).
+            Haddpd_xmm_xmmm128 | Hsubpd_xmm_xmmm128 => {
+                let d = xr(i.op0_register());
+                let op = if c == Haddpd_xmm_xmmm128 {
+                    SdOp::Add
+                } else {
+                    SdOp::Sub
+                };
+                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                let h = SdSrc::Mem(self.xget(d, 2), self.xget(d, 3));
+                self.xmm_used |= 1 << d;
+                self.emit(Op::Sd(Sd::Arith(op, d, h)));
+                self.xset(d, 2, v[0]);
+                self.xset(d, 3, v[1]);
+                self.emit(Op::Sd(Sd::ArithHi(op, d, SdSrc::Mem(v[2], v[3]))));
+                for l in 0..4 {
+                    self.xmm[(d * 4 + l) as usize] = None;
+                }
+            }
+            // irsimd: a double of d by imm bit 0, one of the source by bit 1 (runtime sse.rs
+            // shufpd).
+            Shufpd_xmm_xmmm128_imm8 => {
+                let d = xr(i.op0_register());
+                let m = i.immediate8() as u32;
+                let (a, b) = (2 * (m & 1), 2 * (m >> 1 & 1));
+                let dv = [self.xget(d, a), self.xget(d, a + 1)];
+                let sv = [lane(self, 1, b), lane(self, 1, b + 1)];
+                for (l, x) in dv.into_iter().chain(sv).enumerate() {
+                    self.xset(d, l as u32, x);
+                }
+            }
+            // irsimd: the source's low double twice (interp_isa.rs Movddup).
+            Movddup_xmm_xmmm64 => {
+                let d = xr(i.op0_register());
+                let v = [lane(self, 1, 0), lane(self, 1, 1)];
+                for l in 0..4 {
+                    self.xset(d, l as u32, v[l % 2]);
+                }
+            }
+            // irsimd: cmppd's predicates on the low doubles, the low 64 bits all ones or 0, the
+            // high kept (runtime sse.rs cmp_pred). The SSE2 compare, not the string cmpsd.
+            Cmpsd_xmm_xmmm64_imm8 => {
+                let d = xr(i.op0_register());
+                let p = i.immediate8() & 7;
+                let base = [Bin::FEq, Bin::FLt, Bin::FLe, Bin::FUno][(p & 3) as usize];
+                let h = [
+                    self.xget(d, 0),
+                    self.xget(d, 1),
+                    lane(self, 1, 0),
+                    lane(self, 1, 1),
+                ];
+                let mut c = self.emit(Op::FCmp64(base, h));
+                if p >= 4 {
+                    c = self.emit(Op::Eqz(c));
+                }
+                let z = self.c(0);
+                let m = self.bin(Bin::Sub, z, c);
+                self.xset(d, 0, m);
+                self.xset(d, 1, m);
+            }
+            // irsimd: MXCSR isn't modelled: the runtime reports a mode it ignores.
+            Ldmxcsr_m32 => {
+                let a = at(self, 0);
+                let v = self.load(4, false, a);
+                self.emit(Op::Ldmxcsr(v));
             }
             // unpcklpd: the source's low double to the high one; unpckhpd: the destination's
             // high double to the low one, the source's high to the high (runtime sse.rs
@@ -2332,25 +2491,22 @@ impl Fe<'_> {
                 let cw = self.emit(Op::LoadState(S_FCW));
                 let t = self.binc(Bin::Or, cw, 0x0c00);
                 self.emit(Op::StoreState(S_FCW, t));
-                let a0 = a(self, 0);
-                match c {
-                    Fisttp_m16int => {
-                        let v = self.emit(Op::X87(X87::St0I16));
-                        self.store(2, a0, v);
-                    }
-                    Fisttp_m32int => {
-                        let v = self.emit(Op::X87(X87::St0I32));
-                        self.store(4, a0, v);
-                    }
+                let (lo, hi) = match c {
+                    Fisttp_m16int => (self.emit(Op::X87(X87::St0I16)), None),
+                    Fisttp_m32int => (self.emit(Op::X87(X87::St0I32)), None),
                     _ => {
                         let lo = self.emit(Op::X87(X87::St0I64Lo));
-                        let hi = self.emit(Op::X87(X87::St0I64Hi));
-                        self.store(4, a0, lo);
-                        let a4 = a(self, 4);
-                        self.store(4, a4, hi);
+                        (lo, Some(self.emit(Op::X87(X87::St0I64Hi))))
                     }
-                }
+                };
+                // Before the stores, which may fault.
                 self.emit(Op::StoreState(S_FCW, cw));
+                let a0 = a(self, 0);
+                self.store(if c == Fisttp_m16int { 2 } else { 4 }, a0, lo);
+                if let Some(hi) = hi {
+                    let a4 = a(self, 4);
+                    self.store(4, a4, hi);
+                }
                 self.emit(Op::X87(X87::Pop));
             }
             Fnstcw_m2byte => {
@@ -2704,9 +2860,45 @@ impl Fe<'_> {
                 let v = self.cvt(a, i.code() == Cvtss2si_r32_xmmm32);
                 self.set_reg(i.op0_register(), v);
             }
-            // Word imm & 7, zero-extended (runtime ops/mmx.rs pextrw). tc only.
-            Pextrw_r32_xmm_imm8 => {
-                let w = (i.immediate8() & 7) as u32;
+            // irsimd: the low qword to mm, and mm to xmm with the high qword cleared (Intel SDM
+            // vol. 2B MOVDQ2Q, MOVQ2DQ).
+            Movdq2q_mm_xmm | Movq2dq_xmm_mm => {
+                let (lo, hi) = (get(self, 1, 0), get(self, 1, 1));
+                put(self, &[lo, hi]);
+            }
+            // irsimd: the bytes the mask selects to [edi] (runtime Context::maskmov), in ds or
+            // the prefix's segment: 0-based, or fs's (`ea`).
+            Maskmovq_rDI_mm_mm | Maskmovdqu_rDI_xmm_xmm => {
+                let n = if i.op1_register().is_mm() { 2 } else { 4 };
+                let mut at = self.get_reg(Register::EDI);
+                if i.memory_segment() == Register::FS {
+                    let fs = self.emit(Op::LoadState(S_FS));
+                    at = self.bin(Bin::Add, at, fs);
+                }
+                for l in 0..n {
+                    let addr = self.binc(Bin::Add, at, 4 * l);
+                    let val = self.xget(vr(i.op_register(1)), l);
+                    let mask = self.xget(vr(i.op_register(2)), l);
+                    self.emit(Op::MaskMov { addr, val, mask });
+                    // A write behind the forwarding; its code check, as a store's.
+                    self.stores.push((addr, 4));
+                }
+                self.mem.clear();
+            }
+            // irsimd: two dwords to singles, to nearest even, in the low half; the high kept
+            // (runtime sse.rs cvtpi2ps).
+            Cvtpi2ps_xmm_mmm64 => {
+                let (a, b) = (get(self, 1, 0), get(self, 1, 1));
+                let d = vr(i.op0_register());
+                for (l, x) in [a, b].into_iter().enumerate() {
+                    let r = self.emit(Op::I32ToF32(x));
+                    self.xset(d, l as u32, r);
+                }
+            }
+            // Word imm & 7 (3 for mm), zero-extended (runtime ops/mmx.rs pextrw). tc only.
+            Pextrw_r32_mm_imm8 | Pextrw_r32_xmm_imm8 => {
+                let k = if i.op1_register().is_mm() { 3 } else { 7 };
+                let w = (i.immediate8() & k) as u32;
                 let x = get(self, 1, w / 2);
                 let v = if w % 2 == 0 {
                     self.binc(Bin::And, x, 0xffff)
@@ -2716,8 +2908,9 @@ impl Fe<'_> {
                 self.set_reg(i.op0_register(), v);
             }
             // The source's low word into word imm & 7, the others kept (ops/mmx.rs pinsrw).
-            Pinsrw_xmm_r32m16_imm8 => {
-                let w = (i.immediate8() & 7) as u32;
+            Pinsrw_mm_r32m16_imm8 | Pinsrw_xmm_r32m16_imm8 => {
+                let k = if i.op0_register().is_mm() { 3 } else { 7 };
+                let w = (i.immediate8() & k) as u32;
                 let d = vr(i.op0_register());
                 let v = self.read(i, 1, 2, addr);
                 let x = self.xget(d, w / 2);
@@ -2737,9 +2930,10 @@ impl Fe<'_> {
                 self.xset(d, w / 2, r);
             }
             // Each byte's top bit, byte b as bit b (ops/mmx.rs pmovmskb). tc only.
-            Pmovmskb_r32_xmm => {
+            Pmovmskb_r32_mm | Pmovmskb_r32_xmm => {
                 let mut r = None;
-                for l in 0..4u32 {
+                let lanes = if i.op1_register().is_mm() { 2 } else { 4 };
+                for l in 0..lanes {
                     let x = get(self, 1, l);
                     for b in 0..4u32 {
                         let at = 8 * b + 7;
@@ -2983,14 +3177,14 @@ impl Fe<'_> {
                 (0..n).map(|l| s[(imm >> (2 * l)) & 3]).collect()
             }
             // All ones where the dwords are equal, else 0.
-            Pcmpeqd_xmm_xmmm128 => each(self, &|f, a, b| {
+            Pcmpeqd_mm_mmm64 | Pcmpeqd_xmm_xmmm128 => each(self, &|f, a, b| {
                 let c = f.bin(Bin::Eq, a, b);
                 let z = f.c(0);
                 f.bin(Bin::Sub, z, c)
             }),
             // Each qword (lane pair) wrapping, the low half's carry or borrow into the high.
-            Paddq_xmm_xmmm128 | Psubq_xmm_xmmm128 => {
-                let add = c == Paddq_xmm_xmmm128;
+            Paddq_mm_mmm64 | Paddq_xmm_xmmm128 | Psubq_mm_mmm64 | Psubq_xmm_xmmm128 => {
+                let add = matches!(c, Paddq_mm_mmm64 | Paddq_xmm_xmmm128);
                 let mut r = Vec::with_capacity(n);
                 for q in 0..n / 2 {
                     let (a0, a1, b0, b1) = (d[2 * q], d[2 * q + 1], s[2 * q], s[2 * q + 1]);
@@ -3008,8 +3202,8 @@ impl Fe<'_> {
                 r
             }
             // Signed words, the greater (pmaxsw) or lesser (pminsw) of each pair.
-            Pmaxsw_xmm_xmmm128 | Pminsw_xmm_xmmm128 => {
-                let cmp = if c == Pmaxsw_xmm_xmmm128 {
+            Pmaxsw_mm_mmm64 | Pmaxsw_xmm_xmmm128 | Pminsw_mm_mmm64 | Pminsw_xmm_xmmm128 => {
+                let cmp = if matches!(c, Pmaxsw_mm_mmm64 | Pmaxsw_xmm_xmmm128) {
                     Bin::GtS
                 } else {
                     Bin::LtS
@@ -3154,6 +3348,21 @@ impl Fe<'_> {
     ) -> Vec<V> {
         use Code::*;
         let n = d.len();
+        // irsimd: a form on LLVM vectors (ir::Op::Packed).
+        let pk = |f: &mut Self, op: Packed| -> Vec<V> {
+            let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
+            let of = f.emit(Op::Packed {
+                op,
+                wide: n == 4,
+                a: four(d),
+                b: four(s),
+            });
+            let mut r = vec![of];
+            for lane in 1..n as u8 {
+                r.push(f.emit(Op::PackedLane { of, lane }));
+            }
+            r
+        };
         match c {
             // Words of the low (high) half interleaved: d, s, d, s.
             Punpcklwd_mm_mmm32
@@ -3238,6 +3447,93 @@ impl Fe<'_> {
             }
             // irsimd: sqrtps, each of the source's lanes (ir::Op::F32Sqrt).
             Sqrtps_xmm_xmmm128 => (0..n).map(|l| self.emit(Op::F32Sqrt(s[l]))).collect(),
+            Paddb_mm_mmm64 | Paddb_xmm_xmmm128 => pk(self, Packed::AddB),
+            Psubb_mm_mmm64 | Psubb_xmm_xmmm128 => pk(self, Packed::SubB),
+            Paddsb_mm_mmm64 | Paddsb_xmm_xmmm128 => pk(self, Packed::AddSB),
+            Psubsb_mm_mmm64 | Psubsb_xmm_xmmm128 => pk(self, Packed::SubSB),
+            Paddusb_mm_mmm64 | Paddusb_xmm_xmmm128 => pk(self, Packed::AddUB),
+            Psubusb_mm_mmm64 | Psubusb_xmm_xmmm128 => pk(self, Packed::SubUB),
+            Paddusw_mm_mmm64 | Paddusw_xmm_xmmm128 => pk(self, Packed::AddUW),
+            Pavgb_mm_mmm64 | Pavgb_xmm_xmmm128 => pk(self, Packed::AvgB),
+            Pavgw_mm_mmm64 | Pavgw_xmm_xmmm128 => pk(self, Packed::AvgW),
+            Pminub_mm_mmm64 | Pminub_xmm_xmmm128 => pk(self, Packed::MinUB),
+            Pmaxub_mm_mmm64 | Pmaxub_xmm_xmmm128 => pk(self, Packed::MaxUB),
+            Pcmpeqb_mm_mmm64 | Pcmpeqb_xmm_xmmm128 => pk(self, Packed::EqB),
+            Pcmpeqw_mm_mmm64 | Pcmpeqw_xmm_xmmm128 => pk(self, Packed::EqW),
+            Pcmpgtb_mm_mmm64 | Pcmpgtb_xmm_xmmm128 => pk(self, Packed::GtB),
+            Pcmpgtw_mm_mmm64 | Pcmpgtw_xmm_xmmm128 => pk(self, Packed::GtW),
+            Packsswb_mm_mmm64 | Packsswb_xmm_xmmm128 => pk(self, Packed::PackSS),
+            Packuswb_mm_mmm64 | Packuswb_xmm_xmmm128 => pk(self, Packed::PackUS),
+            Pmaddwd_mm_mmm64 | Pmaddwd_xmm_xmmm128 => pk(self, Packed::MaddW),
+            Psadbw_mm_mmm64 | Psadbw_xmm_xmmm128 => pk(self, Packed::SadB),
+            // irsimd: signed dwords, all ones where greater.
+            Pcmpgtd_mm_mmm64 | Pcmpgtd_xmm_xmmm128 => (0..n)
+                .map(|l| {
+                    let c = self.bin(Bin::GtS, d[l], s[l]);
+                    let z = self.c(0);
+                    self.bin(Bin::Sub, z, c)
+                })
+                .collect(),
+            // irsimd: each qword's low dwords, their unsigned 64-bit product.
+            Pmuludq_mm_mmm64 | Pmuludq_xmm_xmmm128 => (0..n)
+                .map(|l| {
+                    let op = if l % 2 == 0 { Bin::Mul } else { Bin::MulHU };
+                    self.bin(op, d[l & !1], s[l & !1])
+                })
+                .collect(),
+            // irsimd: word k of the four from the source's word (imm >> 2k) & 3 of the same
+            // half; the other half as it is in the source (runtime ops/mmx.rs shuffle_words).
+            Pshufw_mm_mmm64_imm8 | Pshuflw_xmm_xmmm128_imm8 | Pshufhw_xmm_xmmm128_imm8 => {
+                let imm = i.immediate8() as usize;
+                let at = if c == Pshufhw_xmm_xmmm128_imm8 { 2 } else { 0 };
+                let mut r = s.to_vec();
+                for l in 0..2 {
+                    let (a, b) = (imm >> (4 * l) & 3, imm >> (4 * l + 2) & 3);
+                    let lo = wlo(self, &s[at..at + 2], a);
+                    let hi = whi(self, &s[at..at + 2], b);
+                    r[at + l] = self.bin(Bin::Or, lo, hi);
+                }
+                r
+            }
+            // irsimd: the register shifted by imm bytes, zeros in; 16 or more clear it.
+            Pslldq_xmm_imm8 | Psrldq_xmm_imm8 => {
+                let k = i.immediate8() as usize;
+                let left = c == Pslldq_xmm_imm8;
+                let (w, b) = (k / 4, 8 * (k % 4) as u32);
+                (0..n)
+                    .map(|l| {
+                        // The dword `near` lands in lane l; `far`, its neighbour, gives the bits
+                        // that cross.
+                        let (near, far) = if left {
+                            (l.checked_sub(w), l.checked_sub(w + 1))
+                        } else {
+                            (Some(l + w), Some(l + w + 1))
+                        };
+                        let (sh, un) = if left {
+                            (Bin::Shl, Bin::ShrU)
+                        } else {
+                            (Bin::ShrU, Bin::Shl)
+                        };
+                        let near = near.and_then(|x| d.get(x).copied());
+                        let far = far.and_then(|x| d.get(x).copied());
+                        let Some(x) = near else {
+                            return self.c(0);
+                        };
+                        if b == 0 {
+                            return x;
+                        }
+                        let x = self.binc(sh, x, b);
+                        let Some(y) = far else {
+                            return x;
+                        };
+                        let y = self.binc(un, y, 32 - b);
+                        self.bin(Bin::Or, x, y)
+                    })
+                    .collect()
+            }
+            // irsimd: the low (high) qwords, d's then the source's.
+            Punpcklqdq_xmm_xmmm128 => vec![d[0], d[1], s[0], s[1]],
+            Punpckhqdq_xmm_xmmm128 => vec![d[2], d[3], s[2], s[3]],
             c => unreachable!("vector form {c:?} (vec_code admits it)"),
         }
     }
@@ -4606,7 +4902,31 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Fisttp
                 | Mnemonic::Fxsave
                 | Mnemonic::Fxrstor
+                | Mnemonic::Addsubpd
+                | Mnemonic::Addsubps
+                | Mnemonic::Comiss
+                | Mnemonic::Cvtdq2ps
+                | Mnemonic::Cvtpd2dq
+                | Mnemonic::Cvtpd2ps
+                | Mnemonic::Cvtps2pd
+                | Mnemonic::Cvtsd2ss
+                | Mnemonic::Cvtss2sd
+                | Mnemonic::Cvttpd2dq
+                | Mnemonic::Haddpd
+                | Mnemonic::Hsubpd
+                | Mnemonic::Lddqu
+                | Mnemonic::Ldmxcsr
+                | Mnemonic::Movddup
+                | Mnemonic::Movntdq
+                | Mnemonic::Movntpd
+                | Mnemonic::Movntps
+                | Mnemonic::Movshdup
+                | Mnemonic::Movsldup
+                | Mnemonic::Shufpd
+                | Mnemonic::Ucomiss
         )
+        && i.code() != Code::Cmpsd_xmm_xmmm64_imm8
+        && !vec_tc_code(i.code())
         && i.code() != Code::Fld_m80fp
         && i.code() != Code::Packssdw_xmm_xmmm128
         && !sreg_code(i.code())
@@ -4631,6 +4951,17 @@ pub fn supported(i: &Instruction) -> bool {
     // The memory forms take 2, 4 or 8 bytes, which mem_ok's address forms cover.
     if x87_code(i.code()) {
         return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
+    }
+    // irsimd: the store at [edi], in the segments mem_ok takes.
+    if matches!(
+        i.code(),
+        Code::Maskmovq_rDI_mm_mm | Code::Maskmovdqu_rDI_xmm_xmm
+    ) {
+        return i.op0_kind() == OpKind::MemorySegEDI
+            && matches!(
+                i.memory_segment(),
+                Register::DS | Register::SS | Register::FS
+            );
     }
     let m = i.mnemonic();
     // Hints, no fault and no architectural effect (runtime interp_isa.rs: no-ops).
@@ -4850,6 +5181,20 @@ fn sd_code(c: Code) -> bool {
             | Cvtdq2pd_xmm_xmmm64
             | Unpcklpd_xmm_xmmm128
             | Unpckhpd_xmm_xmmm128
+            // irsimd:
+            | Cvtss2sd_xmm_xmmm32
+            | Cvtps2pd_xmm_xmmm64
+            | Cvtsd2ss_xmm_xmmm64
+            | Cvtpd2ps_xmm_xmmm128
+            | Cvtpd2dq_xmm_xmmm128
+            | Cvttpd2dq_xmm_xmmm128
+            | Addsubpd_xmm_xmmm128
+            | Haddpd_xmm_xmmm128
+            | Hsubpd_xmm_xmmm128
+            | Shufpd_xmm_xmmm128_imm8
+            | Movddup_xmm_xmmm64
+            | Cmpsd_xmm_xmmm64_imm8
+            | Ldmxcsr_m32
     )
 }
 
@@ -4986,6 +5331,78 @@ fn packed_code(c: Code) -> bool {
             | Pextrw_r32_xmm_imm8
             | Pinsrw_xmm_r32m16_imm8
             | Pmovmskb_r32_xmm
+    ) || vec_tc_code(c)
+}
+
+// irsimd:
+/// The vector integer forms lowered for tc first (`Fe::vec`, `Fe::packed`); the JIT leaves them
+/// to the interpreter (`jit_supported`).
+fn vec_tc_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Paddb_mm_mmm64
+            | Paddb_xmm_xmmm128
+            | Psubb_mm_mmm64
+            | Psubb_xmm_xmmm128
+            | Paddsb_mm_mmm64
+            | Paddsb_xmm_xmmm128
+            | Psubsb_mm_mmm64
+            | Psubsb_xmm_xmmm128
+            | Paddusb_mm_mmm64
+            | Paddusb_xmm_xmmm128
+            | Psubusb_mm_mmm64
+            | Psubusb_xmm_xmmm128
+            | Paddusw_mm_mmm64
+            | Paddusw_xmm_xmmm128
+            | Pavgb_mm_mmm64
+            | Pavgb_xmm_xmmm128
+            | Pavgw_mm_mmm64
+            | Pavgw_xmm_xmmm128
+            | Pminub_mm_mmm64
+            | Pminub_xmm_xmmm128
+            | Pmaxub_mm_mmm64
+            | Pmaxub_xmm_xmmm128
+            | Pcmpeqb_mm_mmm64
+            | Pcmpeqb_xmm_xmmm128
+            | Pcmpeqw_mm_mmm64
+            | Pcmpeqw_xmm_xmmm128
+            | Pcmpgtb_mm_mmm64
+            | Pcmpgtb_xmm_xmmm128
+            | Pcmpgtw_mm_mmm64
+            | Pcmpgtw_xmm_xmmm128
+            | Packsswb_mm_mmm64
+            | Packsswb_xmm_xmmm128
+            | Packuswb_mm_mmm64
+            | Packuswb_xmm_xmmm128
+            | Pmaddwd_mm_mmm64
+            | Pmaddwd_xmm_xmmm128
+            | Psadbw_mm_mmm64
+            | Psadbw_xmm_xmmm128
+            | Pcmpgtd_mm_mmm64
+            | Pcmpgtd_xmm_xmmm128
+            | Pmuludq_mm_mmm64
+            | Pmuludq_xmm_xmmm128
+            | Pcmpeqd_mm_mmm64
+            | Paddq_mm_mmm64
+            | Psubq_mm_mmm64
+            | Pmaxsw_mm_mmm64
+            | Pminsw_mm_mmm64
+            | Pshufw_mm_mmm64_imm8
+            | Pshuflw_xmm_xmmm128_imm8
+            | Pshufhw_xmm_xmmm128_imm8
+            | Pslldq_xmm_imm8
+            | Psrldq_xmm_imm8
+            | Punpcklqdq_xmm_xmmm128
+            | Punpckhqdq_xmm_xmmm128
+            | Pextrw_r32_mm_imm8
+            | Pinsrw_mm_r32m16_imm8
+            | Pmovmskb_r32_mm
+            | Movdq2q_mm_xmm
+            | Movq2dq_xmm_mm
+            | Cvtpi2ps_xmm_mmm64
+            | Maskmovq_rDI_mm_mm
+            | Maskmovdqu_rDI_xmm_xmm
     )
 }
 
@@ -5181,6 +5598,15 @@ fn is_sse(m: Mnemonic) -> bool {
             | Rsqrtps
             | Haddps
             | Hsubps
+            // irsimd:
+            | Addsubps
+            | Movsldup
+            | Movshdup
+            | Cvtdq2ps
+            | Lddqu
+            | Movntps
+            | Movntpd
+            | Movntdq
     ) || is_sse_scalar(m)
 }
 
@@ -5192,6 +5618,8 @@ fn is_sse_scalar(m: Mnemonic) -> bool {
             // irsimd:
             | Divss
             | Sqrtss
+            | Ucomiss
+            | Comiss
     )
 }
 

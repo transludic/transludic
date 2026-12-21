@@ -22,4 +22,4 @@ wasmtime = { version = "47.0.4", default-features = false, features = ["cranelif
 
 [dev-dependencies]
 # The tests assemble their cases (code_asm).
-iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "code_asm", "no_evex", "no_vex", "no_xop", "no_d3now"] }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "code_asm", "op_code_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }

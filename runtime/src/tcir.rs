@@ -246,6 +246,13 @@ pub extern "C" fn tcir_fcw_note(cw: u32) {
     crate::note_control(cw as u16);
 }
 
+/// ldmxcsr of `v` (jit ir::Op::Ldmxcsr; irsimd): MXCSR isn't modelled, a mode it asks for is
+/// reported (fpu.rs ldmxcsr, which Rust mode's codegen/sse.rs calls).
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_ldmxcsr(v: u32) {
+    crate::ldmxcsr(v);
+}
+
 /// fnstenv, fldenv, fnsave, frstor (jit ir::Op::FpuImage) at guest address `addr`: the Context
 /// methods Rust mode's codegen/fpu.rs calls, on the x87 state the compiled code has just written
 /// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image; 8 fxsave, 9 fxrstor (irsimd).
@@ -344,6 +351,16 @@ pub unsafe extern "C-unwind" fn tcir_xchg(st: *mut u8, size: u32, addr: u32, val
         2 => m.atomic_swap::<u16>(addr, val as u16) as u32,
         _ => m.atomic_swap::<u32>(addr, val),
     }
+}
+
+/// Four bytes of maskmovq or maskmovdqu (jit ir::Op::MaskMov; irsimd): those of `v` whose byte in
+/// `mask` has its top bit set, stored at `addr` (Context::maskmov).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_maskmov(st: *mut u8, addr: u32, v: u32, mask: u32) {
+    unsafe { ctx_of(st) }.maskmov(addr, v as u128, mask as u128, 4);
 }
 
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,
