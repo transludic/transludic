@@ -701,9 +701,15 @@ impl Fx<'_> {
                 self.push(t, t2, w);
             }
             // irsimd: + fxam, fprem, fprem1.
-            X87::PushF80(..) | X87::Patan | X87::Rt(_) | X87::Xam | X87::Prem(_) => {
+            X87::PushF80(..)
+            | X87::Patan
+            | X87::Rt(_)
+            | X87::Xam
+            | X87::Prem(_)
+            | X87::Comi(_)
+            | X87::Cmov(..) => {
                 unreachable!(
-                    "wasm: fld m80, fpatan, f2xm1, fscale, fyl2x(p1), fxam, fprem are tc only"
+                    "wasm: fld m80, fpatan, f2xm1, fscale, fyl2x(p1), fxam, fprem, fcomi, fcmov are tc only"
                 )
             }
             X87::PushI64(lo, hi) => {

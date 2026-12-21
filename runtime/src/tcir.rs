@@ -248,7 +248,7 @@ pub extern "C" fn tcir_fcw_note(cw: u32) {
 
 /// fnstenv, fldenv, fnsave, frstor (jit ir::Op::FpuImage) at guest address `addr`: the Context
 /// methods Rust mode's codegen/fpu.rs calls, on the x87 state the compiled code has just written
-/// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image.
+/// back. `op`: bits 0-1 the operation in that order, bit 2 the 32-bit operand size's image; 8 fxsave, 9 fxrstor (irsimd).
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
@@ -256,6 +256,12 @@ pub extern "C" fn tcir_fcw_note(cw: u32) {
 pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) {
     let ctx = unsafe { ctx_of(st) };
     let wide = op & 4 != 0;
+    // irsimd: fxsave, fxrstor (ir::FpuImage::FxSave, FxRstor).
+    match op {
+        8 => return ctx.fxsave(addr),
+        9 => return ctx.fxrstor(addr),
+        _ => {}
+    }
     match op & 3 {
         0 => ctx.fnstenv(addr, wide),
         1 => ctx.fldenv(addr, wide),

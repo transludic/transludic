@@ -379,6 +379,14 @@ pub enum X87 {
     /// the value: the condition codes (runtime fpu.rs FPU::remainder, native-exact) through
     /// `tcir_fprem` and `tcir_fprem_cc`. The front end stores them in S_FCC.
     Prem(bool),
+    // irsimd: fcomi, fucomi (and their popping forms), fcmovcc (tc only).
+    /// The value: st(0) compared with st(i) as flag bits, as runtime sse.rs ucomi (fcomi,
+    /// fucomi): ZF|PF|CF (0x45) unordered, CF (1) less, ZF (0x40) equal, 0 greater. The front
+    /// end merges them into the flags (OF SF cleared, the rest kept) and pops for fcomip.
+    Comi(u32),
+    /// st(0) = st(i) when the condition (non-zero) holds (fcmovcc; st(i) past the end is
+    /// st[7], as FPU::get).
+    Cmov(V, u32),
 }
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
@@ -462,17 +470,22 @@ pub enum FpuImage {
     Ldenv(bool),
     Save(bool),
     Rstor(bool),
+    // irsimd: fxsave, fxrstor's 512-byte image (x87, MMX, xmm0-7, MXCSR): operation words 8, 9.
+    FxSave,
+    FxRstor,
 }
 
 impl FpuImage {
     /// `tcir_fpu_image`'s operation word: bits 0-1 the operation in the order above, bit 2 the
-    /// 32-bit image.
+    /// 32-bit image; fxsave 8, fxrstor 9.
     pub fn code(self) -> u32 {
         let (k, wide) = match self {
             FpuImage::Stenv(w) => (0, w),
             FpuImage::Ldenv(w) => (1, w),
             FpuImage::Save(w) => (2, w),
             FpuImage::Rstor(w) => (3, w),
+            FpuImage::FxSave => return 8,
+            FpuImage::FxRstor => return 9,
         };
         k | (wide as u32) << 2
     }
@@ -536,6 +549,7 @@ impl X87 {
                 // irsimd:
                 | X87::Xam
                 | X87::Prem(_)
+                | X87::Comi(_)
         )
     }
 }
@@ -748,6 +762,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF80(x, y, z)) => ok_v(*x, i) && ok_v(*y, i) && ok_v(*z, i),
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
+                // irsimd:
+                Op::X87(X87::Comi(k)) => *k < 8,
+                Op::X87(X87::Cmov(c, k)) => ok_v(*c, i) && *k < 8,
                 Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
                 Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
                 Op::Sd(Sd::Arith(_, d, src) | Sd::ArithHi(_, d, src) | Sd::Cmp(d, src)) => {
