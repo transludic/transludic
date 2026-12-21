@@ -524,59 +524,37 @@ fn startup_with_block(ctx: &mut runtime::Context, desktop: u32, title: u32) {
     ));
 }
 
-/// What GetStartupInfoA (at OUT_A) and GetStartupInfoW (OUT_W) report as cbReserved2 and the
-/// bytes at lpReserved2.
-fn reserved_blocks(ctx: &runtime::Context) -> [(u16, Vec<u8>); 2] {
-    [OUT_A, OUT_W].map(|out| {
-        let cb = ctx.memory.read::<u16>(out + 50);
-        let lp = u32_at(ctx, out + 52);
-        let bytes = if lp == 0 {
-            Vec::new()
-        } else {
-            crate::guest::bytes(&ctx.memory, lp, cb.into())
-                .unwrap()
-                .to_vec()
-        };
-        (cb, bytes)
-    })
-}
-
-/// lpReserved2/cbReserved2 reach the child's RuntimeInfo (PEB parameters + 136: Length and
-/// MaximumLength cbReserved2) and its GetStartupInfoA/W (Wine: dlls/kernelbase/process.c
-/// create_process_params runtimeW, GetStartupInfoW; dlls/kernel32/kernel_main.c
-/// copy_startup_info); msvcrt's child reads its descriptors there (dlls/msvcrt/tests/file.c
-/// 1650-1669). Without one both are 0.
+/// lpReserved2/cbReserved2 aren't passed to the child, unlike Wine's create_process_params
+/// (runtimeW): faked! "CreateProcess STARTUPINFO.lpReserved2/cbReserved2 (the C runtime's inherited
+/// descriptors) aren't passed to the child". Its GetStartupInfoA/W report 0 and NULL, and
+/// RuntimeInfo (PEB parameters + 136) is empty.
 #[test]
-fn the_reserved_block_reaches_the_child() {
+fn the_reserved_block_is_refused_and_logged() {
     in_own_process(
-        concat!(module_path!(), "::the_reserved_block_reaches_the_child"),
+        concat!(module_path!(), "::the_reserved_block_is_refused_and_logged"),
         || {
             let mut ctx = process();
+            let refused = || {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, _, what, _)| what.contains("STARTUPINFO.lpReserved2/cbReserved2"))
+            };
+            // None given: nothing logged.
+            startup(&mut ctx, DESKTOP, TITLE);
+            super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(!refused());
             startup_with_block(&mut ctx, DESKTOP, TITLE);
             let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(refused(), "the refusal is logged");
             assert!(super::startinfo::seed(&mut ctx, &v, true), "{v}");
             child_reads(&mut ctx);
-            for (i, (cb, bytes)) in reserved_blocks(&ctx).into_iter().enumerate() {
-                assert_eq!(cb, 14, "cbReserved2 ({i})");
-                assert_eq!(bytes, BLOCK_BYTES, "lpReserved2 ({i})");
+            for out in [OUT_A, OUT_W] {
+                assert_eq!(ctx.memory.read::<u16>(out + 48), 1, "wShowWindow");
+                assert_eq!(ctx.memory.read::<u16>(out + 50), 0, "cbReserved2");
+                assert_eq!(u32_at(&ctx, out + 52), 0, "lpReserved2");
             }
             let p = params(&ctx);
-            assert_eq!(ctx.memory.read::<u16>(p + 136), 14, "RuntimeInfo.Length");
-            assert_eq!(
-                ctx.memory.read::<u16>(p + 138),
-                14,
-                "RuntimeInfo.MaximumLength"
-            );
-            assert_eq!(u32_at(&ctx, p + 140), u32_at(&ctx, OUT_W + 52));
-            // None given: none reported.
-            startup(&mut ctx, DESKTOP, TITLE);
-            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
-            assert!(super::startinfo::seed(&mut ctx, &v, true));
-            child_reads(&mut ctx);
-            for (cb, bytes) in reserved_blocks(&ctx) {
-                assert_eq!((cb, bytes.len()), (0, 0));
-            }
-            assert_eq!(u32_at(&ctx, OUT_A + 52), 0, "lpReserved2 NULL");
+            assert_eq!(u32_at(&ctx, p + 136), 0, "RuntimeInfo lengths");
             assert_eq!(u32_at(&ctx, p + 140), 0, "RuntimeInfo.Buffer");
         },
     );
@@ -643,7 +621,7 @@ fn console_handles_reach_only_a_console_child() {
 }
 
 /// A description that wouldn't fit one environment string (Linux's MAX_ARG_STRLEN; the spawn
-/// would fail with E2BIG) drops lpReserved2, then cuts the title, and still seeds.
+/// would fail with E2BIG) has its title and desktop cut, and still seeds.
 #[test]
 fn an_oversized_description_still_fits_the_environment() {
     in_own_process(
@@ -672,13 +650,6 @@ fn an_oversized_description_still_fits_the_environment() {
                     s.len()
                 );
             }
-            assert_eq!(ctx.memory.read::<u16>(OUT_A + 50), 0, "no cbReserved2");
-            // A short one is passed whole.
-            startup_with_block(&mut ctx, DESKTOP, TITLE);
-            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
-            assert!(super::startinfo::seed(&mut ctx, &v, true));
-            child_reads(&mut ctx);
-            assert_eq!(ctx.memory.read::<u16>(OUT_A + 50), 14);
         },
     );
 }
@@ -719,11 +690,6 @@ fn startup_reading_child() {
             bad.push(format!("handles ({wide})"));
         }
     }
-    for (i, (cb, bytes)) in reserved_blocks(&ctx).into_iter().enumerate() {
-        if cb != 14 || bytes != BLOCK_BYTES {
-            bad.push(format!("lpReserved2 ({i}): {cb} {bytes:x?}"));
-        }
-    }
     eprintln!("startup_reading_child: {bad:?}");
     std::process::exit(if bad.is_empty() { 7 } else { 8 });
 }
@@ -743,9 +709,8 @@ fn startup_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process:
 
 /// CreateProcessA and CreateProcessW with bInheritHandles start a real child (this test binary)
 /// whose GetStartupInfoA/W report the parent's STARTUPINFO: the numbers, the title and desktop
-/// (wide ones from CreateProcessW), the STARTF_USESTDHANDLES values and lpReserved2's block
-/// (test_Startup 699-877; test_std_handle_inheritance's HATTR_DANGLING; msvcrt's file.c
-/// test_file_inherit_child).
+/// (wide ones from CreateProcessW) and the STARTF_USESTDHANDLES values (test_Startup 699-877;
+/// test_std_handle_inheritance's HATTR_DANGLING).
 #[test]
 fn a_real_child_reads_its_startup_info() {
     in_own_process(

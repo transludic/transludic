@@ -422,11 +422,6 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         None if is_own_program(&name) => None,
         None => return Err(ERROR_FILE_NOT_FOUND),
     };
-    // Wine: dlls/kernelbase/process.c CreateProcessInternalW looks the image up before
-    // create_nt_process opens the parent attribute's process.
-    if let Some(code) = req.extended {
-        return Err(code);
-    }
     let cwd = match &req.current_directory {
         Some(d) => {
             let full = super::extra::full_path(d);
@@ -437,6 +432,11 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         }
         None => super::cwd::current_dir_win(),
     };
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW looks the image up and checks
+    // the current directory before create_nt_process opens the parent attribute's process.
+    if let Some(code) = req.extended {
+        return Err(code);
+    }
     let Some(mut cmd) = spawner(host_exe.as_deref()) else {
         return Err(ERROR_FILE_NOT_FOUND);
     };

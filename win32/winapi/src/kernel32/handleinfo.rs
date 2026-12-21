@@ -15,13 +15,14 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 /// The magic pseudo-handles: the current process (-1, and 0x7fffffff as Wine's
-/// get_magic_handle takes it), the current thread (-2), the process token (-4), the thread
-/// token (-5) and the impersonation token (-6).
+/// get_magic_handle takes it), the current thread (-2), the process token (-4) and the
+/// impersonation token (-6). The thread token (-5) names nothing unless the thread is
+/// impersonating (its token is NULL), so it isn't one here.
 // Wine: server/handle.c get_magic_handle
 fn is_magic(raw: u32) -> bool {
     matches!(
         raw,
-        0xffff_ffff | 0xffff_fffe | 0xffff_fffc | 0xffff_fffb | 0xffff_fffa | 0x7fff_ffff
+        0xffff_ffff | 0xffff_fffe | 0xffff_fffc | 0xffff_fffa | 0x7fff_ffff
     )
 }
 
