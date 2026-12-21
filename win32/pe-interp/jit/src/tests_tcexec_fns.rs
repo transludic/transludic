@@ -21,7 +21,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use runtime::interp_api::{Flow, step_instr};
-use runtime::{CPU, Context, Flags, Memory};
+use runtime::{CPU, Context, Memory};
 
 use crate::tests_exec::{Asm, case};
 use crate::tests_ir::tool;
@@ -452,6 +452,10 @@ const WVALS: [u32; 16] = [
 /// depth k % 4 (top 8 - depth) with DVALS, the control word's rounding mode by k / 4 % 4, the
 /// condition codes, xmm0-7, and the data window.
 fn init(ctx: &mut Context, k: usize) {
+    // Everything a run can change, the parts set below included: a register left out would
+    // carry the compiled run's value into the interpreter's (fs did).
+    ctx.cpu = CPU::default();
+    ctx.cpu64 = Default::default();
     let r = &mut ctx.cpu.regs;
     (r.eax, r.ecx, r.edx, r.ebx) = (
         WVALS[k % 16],
@@ -461,16 +465,21 @@ fn init(ctx: &mut Context, k: usize) {
     );
     (r.esi, r.edi, r.ebp) = (DATA, DATA + 0x100, 0x0bad_f00d);
     r.esp = STACK;
-    // Selectors (tc's segment register moves): Win32's cs, ds and ss, es and gs by k. No base
-    // in either run (runtime dos::seg_base_of: none without seg-bases' DOS table).
-    (r.cs, r.ds, r.es, r.gs, r.ss) = (0x1b, 0x23, 0x23 ^ (k as u16) << 3, 0x2b + k as u16, 0x23);
-    // The flags at a tc function's own entry (runtime tcir::enter).
-    ctx.cpu.flags = Flags::empty();
+    // Selectors (tc's segment register moves): Win32's cs, ds, fs and ss, es and gs by k. No
+    // base in either run (runtime dos::seg_base_of: none without seg-bases' DOS table).
+    (r.cs, r.ds, r.es, r.fs, r.gs, r.ss) = (
+        0x1b,
+        0x23,
+        0x23 ^ (k as u16) << 3,
+        0x3b,
+        0x2b + k as u16,
+        0x23,
+    );
+    // The flags (none, by default) as at a tc function's own entry (runtime tcir::enter).
     // rdtsc's state, the same for both runs: no clock read for 31 calls (runtime::rdtsc), the
     // low half 2 short of wrapping.
     runtime::set_tsc_state((1, 0x12_ffff_fffe + k as u64));
     let f = &mut ctx.cpu.fpu;
-    *f = runtime::FPU::default();
     let depth = k % 4;
     for d in 0..depth {
         f.push(DVALS[(k + 5 * d) % 16]);
@@ -505,6 +514,32 @@ fn init(ctx: &mut Context, k: usize) {
         ctx.memory.write::<u32>(a, 0x5a5a_5a5a);
     }
     ctx.memory.write::<u32>(STACK, DONE);
+}
+
+/// Where run `k` of case `name` starts, the compiled one and the interpreter's alike: all of
+/// memory as `image` (the cases' code and tables), `init`, then `hooks`' inputs. `first`: the
+/// state the first of the two started from, which the second's must equal, or their ends say
+/// nothing.
+fn start(
+    ctx: &mut Context,
+    (name, k): (&str, usize),
+    image: &[u8],
+    hooks: &Hooks,
+    first: Option<&Out>,
+) -> Out {
+    ctx.memory.bytes.copy_from_slice(image);
+    init(ctx, k);
+    (hooks.prep)(k, ctx);
+    let s = out(ctx, 0);
+    if let Some(f) = first {
+        let bad = diff(f, &s, !0);
+        assert!(
+            bad.is_empty(),
+            "{name}, run {k}: the two runs start apart: {}",
+            bad.join("; ")
+        );
+    }
+    s
 }
 
 /// A run's end state: regs eax, ecx, edx, ebx, esi, edi, esp, ebp; sregs cs, ds, es, fs, gs, ss;
@@ -697,6 +732,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
     };
+    let image = ctx.memory.bytes.to_vec();
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
@@ -705,8 +741,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
         for k in 0..runs {
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
             let mut gap = None;
-            init(&mut ctx, k);
-            (hooks.prep)(k, &mut ctx);
+            let first = start(&mut ctx, (&f.name, k), &image, hooks, None);
             unsafe { *m.spins = 0 };
             // The notices are process-wide (once each): every test that loads a control word
             // holds tests_exec::serial(), as check() does, so none fires between these lines.
@@ -727,7 +762,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
                     let got = (panic_text(&*p), runtime::take_failure());
                     let at = got.1.map_or(0, |(_, a)| a);
                     let c = out(&ctx, at);
-                    init(&mut ctx, k);
+                    start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
                     let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         interp(&mut ctx, e, 100_000)
                     }));
@@ -795,8 +830,7 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
                 _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
             };
             let c = out(&ctx, pc);
-            init(&mut ctx, k);
-            (hooks.prep)(k, &mut ctx);
+            start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
             let ret = interp_until(&mut ctx, e, 100_000, gap)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             let i = out(&ctx, ret);
