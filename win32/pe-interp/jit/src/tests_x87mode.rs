@@ -11,6 +11,9 @@
 //!   index a later region takes (no region chaining: lookup is the only way in).
 //! - A mode exit from a call the region runs inline drops the region only once `hook` has its
 //!   frames (Jit::doomed), and the guest returns through the call as it would.
+//! - x87 host operations (wasm.rs x87_host, through the ext import) don't write the control
+//!   word: a region of fdiv and fsqrt has no mode exit past its entry and, entered again and
+//!   again under 24 bits or rounding up, stays one region with no exits.
 //! - The 24-bit arm (wasm.rs pc24): a tie of the double that is not one of the exact result
 //!   (1 + 2^-23 + (2^-24 - 2^-60): the double rounds onto the tie, the exact result is below it),
 //!   a subnormal and the largest double take the host's; 1 + (2^-24 + 2^-60) rounds up to
@@ -22,6 +25,7 @@ use runtime::interp_api::{BlockExit, Flow, resume};
 use runtime::{Context, Flags};
 use std::sync::atomic::Ordering::Relaxed;
 
+use crate::front::EXIT_MODE;
 use crate::ir::X87Mode;
 use crate::tests_exec::{CODE, DATA, DONE, STACK, case, put, serial, test_ctx};
 use crate::tests_x87p::copy_exit;
@@ -35,6 +39,9 @@ const B: u32 = CODE + 0x60;
 /// multiplies: a mode exit inside the inline call.
 const C: u32 = CODE + 0x90;
 const F: u32 = CODE + 0xc0;
+/// fld [esi]; fdiv [esi + 8]; fsqrt into [esi + 16]; fld [esi]; fsqrt; fdiv [esi + 8] into
+/// [esi + 24]; ret: x87 host operations (wasm.rs x87_host) with no control word write.
+const H: u32 = CODE + 0xe0;
 
 const PLAIN: u16 = 0x027f;
 const PC24: u16 = 0x007f;
@@ -94,6 +101,18 @@ fn setup() -> Context {
         a.ret()
     });
     put(&mut ctx, F, &n, &f);
+    let (n, f) = case("fdiv fsqrt; fsqrt fdiv", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fdiv(qword_ptr(esi + 8))?;
+        a.fsqrt()?;
+        a.fstp(qword_ptr(esi + 16))?;
+        a.fld(qword_ptr(esi))?;
+        a.fsqrt()?;
+        a.fdiv(qword_ptr(esi + 8))?;
+        a.fstp(qword_ptr(esi + 24))?;
+        a.ret()
+    });
+    put(&mut ctx, H, &n, &f);
     ctx
 }
 
@@ -419,5 +438,62 @@ fn forced_generic_regions_run_under_any_control_word() {
     }
     assert_eq!(jit.done(A), Some(i));
     assert_eq!(jit.flips(A), 0);
+    assert!(bad.is_empty(), "{}", bad.join("; "));
+}
+
+/// The mode exits (front::EXIT_MODE) in `r` past its entry's check: guards after a control word
+/// write (front.rs mode_guard).
+fn mode_exits(r: &crate::ir::Region) -> usize {
+    use crate::ir::{Op, Target};
+    r.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| match o {
+            Op::BrIf(_, Target::Out(x)) | Op::Br(Target::Out(x)) => x.kind == EXIT_MODE,
+            _ => false,
+        })
+        .count()
+}
+
+/// H's divides and square roots under 24 bits (some take the host's) or rounding up (all do):
+/// lowered with no fallback and no mode exit past the entry, and run through `hook` until
+/// compiled, then every vector twice more: each run the region's to its end (no exit inside
+/// it), one region, no flips (no exit at its entry), the interpreter's results.
+#[test]
+fn host_operations_leave_no_mode_exit() {
+    let _serial = serial();
+    let mut ctx = setup();
+    let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+    let plain = |a: u32| (H..H + 0x20).contains(&a);
+    let fm = crate::front::form(H, &read, &plain).expect("region");
+    for (cw, m) in [(PC24, X87Mode::Pc24), (UP24, X87Mode::Generic)] {
+        let x = crate::front::X87Cfg {
+            cw: Some(cw),
+            unnoted: 0,
+        };
+        let (r, st) = crate::front::lower_cfg(&fm, x);
+        assert_eq!(r.x87, m, "{cw:#06x}");
+        assert_eq!(st.fallbacks, 0, "{cw:#06x}: fallbacks");
+        assert_eq!(mode_exits(&r), 0, "{cw:#06x}: mode exits past the entry");
+    }
+    let mut bad = Vec::new();
+    for cw in [PC24, UP24] {
+        let jit = ThreadJit::new(&ctx);
+        until_ran(&mut ctx, H, cw, &mut bad);
+        let i = jit.done(H).expect("compiled");
+        for v in VECS.into_iter().chain(VECS) {
+            let (x, got) = enter(&mut ctx, H, cw, v, cw);
+            let want = interp(&mut ctx, H, cw, v, cw);
+            if got != want {
+                bad.push(format!("{cw:#06x} {v:#x?}: {got:#x?}, interp {want:#x?}"));
+            }
+            assert!(
+                x.is_some_and(|x| matches!(x.flow, Flow::Ret(DONE))),
+                "{cw:#06x} {v:#x?}: the region didn't run to its end"
+            );
+        }
+        assert_eq!(jit.done(H), Some(i), "{cw:#06x}: another region");
+        assert_eq!(jit.flips(H), 0, "{cw:#06x}: flips");
+    }
     assert!(bad.is_empty(), "{}", bad.join("; "));
 }

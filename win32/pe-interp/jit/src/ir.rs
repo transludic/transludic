@@ -433,6 +433,10 @@ pub const S_NEXT: u32 = 72;
 pub const S_POLL: u32 = 76;
 /// `Op::Ext`: the address the builtin returned to.
 pub const S_RES: u32 = 80;
+/// The x87 operation the host runs for a region (wasm.rs X87_EXT): its operands' bits (f64), and
+/// the result in S_X87A.
+pub const S_X87A: u32 = 96;
+pub const S_X87B: u32 = 104;
 /// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
 /// the registers such a region uses in and out around it (front.rs Stats::xmm).
 pub const S_XMM: u32 = 128;

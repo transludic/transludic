@@ -1,10 +1,9 @@
 //! The wasm back end: regions -> one module, each region a function `(state: i32) -> i32` (the
 //! next guest pc) exported as "r<i>", importing the guest memory ("env" "mem"), the fallback
 //! ("env" "fallback", `(k: i32) -> i32`), the host's run of a tail jump ("env" "ext",
-//! `(target: i32) -> i32`, `Op::Ext`), the host's x87 arithmetic under a control word that sets
-//! precision or rounding control ("env" "x87", `(op: i32, cw: i32, a: i64, b: i64) -> i64`,
-//! `X87_*`) and, for the difftest, a store log ("env" "log", `(addr: i32, size: i32)`, called
-//! before each store).
+//! `(target: i32) -> i32`, `Op::Ext`; at targets `X87_EXT + op`, the host's x87 arithmetic under
+//! a control word that sets precision or rounding control) and, for the difftest, a store log
+//! ("env" "log", `(addr: i32, size: i32)`, called before each store).
 //!
 //! A region's blocks share one function: the block parameters are locals (one per guest
 //! register and the flags), loaded from the state struct on entry; an edge assigns them and
@@ -42,10 +41,6 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32], [ValType::I32]); // regions, fallback
     types.ty().function([ValType::I32, ValType::I32], []); // log
-    types.ty().function(
-        [ValType::I32, ValType::I32, ValType::I64, ValType::I64],
-        [ValType::I64],
-    ); // x87
     m.section(&types);
     let mut imports = ImportSection::new();
     imports.import(
@@ -61,12 +56,11 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
     );
     imports.import("env", "fallback", EntityType::Function(0));
     imports.import("env", "ext", EntityType::Function(0));
-    imports.import("env", "x87", EntityType::Function(2));
     let nimp = if o.log_stores {
         imports.import("env", "log", EntityType::Function(1));
-        4
-    } else {
         3
+    } else {
+        2
     };
     m.section(&imports);
     let mut funcs = FunctionSection::new();
@@ -101,14 +95,18 @@ struct Fx<'a> {
     mode: X87Mode,
 }
 
-// Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the host's x87
-// arithmetic, the store log.
+// Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the store log.
 const F_FALLBACK: u32 = 0;
 const F_EXT: u32 = 1;
-const F_X87: u32 = 2;
-const F_LOG: u32 = 3;
+const F_LOG: u32 = 2;
 
-/// "env" "x87"'s operations (`op`): a + b, a - b, a * b, a / b, the square root of a.
+/// "env" "ext" at `X87_EXT + op` runs x87 operation `op` on the doubles' bits in the state struct
+/// (ir::S_X87A, S_X87B) under its control word (S_FCW), the result to S_X87A (lib.rs `ext`). Not
+/// an import of its own: one more host function made wasmtime's catch_traps an out-of-line call
+/// on every region's entry (deusex-web tools/x87pc/symshape.py, issue 2620). No guest code is
+/// there (the top 64K of the address space is never mapped).
+pub const X87_EXT: u32 = 0xffff_fff0;
+/// X87_EXT's operations (`op`): a + b, a - b, a * b, a / b, the square root of a.
 pub const X87_ADD: i32 = 0;
 pub const X87_SUB: i32 = 1;
 pub const X87_MUL: i32 = 2;
@@ -184,7 +182,7 @@ impl Fx<'_> {
     /// change: front.rs mode_guard). A NaN result is fixed to x86's bits after this.
     /// - Plain: `r` as it is.
     /// - Pc24: `r` rounded to 24 bits (`pc24`).
-    /// - Generic: the host's ("env" "x87") when the control word isn't plain (runtime
+    /// - Generic: the host's (`x87_host`) when the control word isn't plain (runtime
     ///   x87_cw_plain: RC nearest and PC 53 or 64 bits, (cw & 0xf00) - 0x100 < 0x300 unsigned).
     fn x87_pc(&mut self, op: i32, a: u32, b: u32, r: u32) {
         match self.mode {
@@ -243,16 +241,19 @@ impl Fx<'_> {
         self.i(I::End);
     }
 
-    /// `r` = the host's `op` on `a` and `b` under the control word in the state struct.
+    /// `r` = the host's `op` on `a` and `b` under the control word in the state struct
+    /// (`X87_EXT`).
     fn x87_host(&mut self, op: i32, a: u32, b: u32, r: u32) {
-        self.i(I::I32Const(op));
+        for (off, v) in [(S_X87A, a), (S_X87B, b)] {
+            self.i(I::LocalGet(0));
+            self.i(I::LocalGet(v));
+            self.i(I::I64Store(ma(off as u64, 3)));
+        }
+        self.i(I::I32Const(X87_EXT.wrapping_add(op as u32) as i32));
+        self.i(I::Call(F_EXT));
+        self.i(I::Drop);
         self.i(I::LocalGet(0));
-        self.i(I::I32Load(ma(S_FCW as u64, 2)));
-        self.i(I::I32Const(0xffff));
-        self.i(I::I32And);
-        self.i(I::LocalGet(a));
-        self.i(I::LocalGet(b));
-        self.i(I::Call(F_X87));
+        self.i(I::I64Load(ma(S_X87A as u64, 3)));
         self.i(I::LocalSet(r));
     }
 

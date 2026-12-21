@@ -604,7 +604,6 @@ struct Jit {
     mem: Memory,
     fallback: Func,
     ext: Func,
-    x87: Func,
     log: Func,
     slot_addr: u32,
     /// Its state slot (`SLOTS`), given back on drop.
@@ -704,8 +703,8 @@ impl Drop for Jit {
     }
 }
 
-/// A store for the slot at `slot`, with its guest memory, fallback, ext, x87 and store-log imports.
-fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func, Func) {
+/// A store for the slot at `slot`, with its guest memory, fallback and store-log imports.
+fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
     let mut store = Store::new(
         engine,
         HostData {
@@ -730,21 +729,28 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
     let mem = guest_memory(&mut store);
     let fallback = Func::wrap(&mut store, fallback);
     let ext = Func::wrap(&mut store, ext);
-    let x87 = Func::wrap(&mut store, x87_host);
     let log = Func::wrap(&mut store, log_store);
-    (store, mem, fallback, ext, x87, log)
+    (store, mem, fallback, ext, log)
 }
 
-/// The wasm's "env" "x87" (wasm.rs X87_*): an x87 add, subtract, multiply, divide (a op b) or
-/// square root (of a) on doubles' bits under control word `cw`, by its precision and rounding
-/// control as the interpreter's (runtime fpu_pc.rs, deusex-web issue 2463). The JIT calls it
-/// only when `cw` isn't plain (x87_cw_plain); a NaN result is the caller's to fix.
-fn x87_host(op: i32, cw: i32, a: i64, b: i64) -> i64 {
-    let (cw, a, b) = (
-        cw as u16,
-        f64::from_bits(a as u64),
-        f64::from_bits(b as u64),
-    );
+/// "env" "ext" at wasm.rs X87_EXT + `op` (wasm.rs X87_*): an x87 add, subtract, multiply, divide
+/// (a op b) or square root (of a) on the doubles' bits in state struct `slot` (ir::S_X87A,
+/// S_X87B) under its control word (ir::S_FCW), by its precision and rounding control as the
+/// interpreter's (runtime fpu_pc.rs, deusex-web issue 2463), the result's bits to S_X87A. The JIT
+/// calls it only when the control word isn't plain (x87_cw_plain), or rounding to 24 bits by bits
+/// can't tell (wasm.rs pc24); a NaN result is the caller's to fix. Not cold: a region for any
+/// control word (ir::X87Mode::Generic) calls it for each such operation.
+#[inline(never)]
+fn x87_host(slot: *mut u8, op: i32) {
+    // SAFETY: `slot` is the store's state struct (STATE_SIZE bytes), which the region running
+    // this call writes the operands to.
+    let (cw, a, b) = unsafe {
+        (
+            (slot.add(ir::S_FCW as usize) as *const u32).read_unaligned() as u16,
+            f64::from_bits((slot.add(ir::S_X87A as usize) as *const u64).read_unaligned()),
+            f64::from_bits((slot.add(ir::S_X87B as usize) as *const u64).read_unaligned()),
+        )
+    };
     let r = match op {
         wasm::X87_ADD => runtime::x87_add(cw, a, b),
         wasm::X87_SUB => runtime::x87_sub(cw, a, b),
@@ -752,7 +758,8 @@ fn x87_host(op: i32, cw: i32, a: i64, b: i64) -> i64 {
         wasm::X87_DIV => runtime::x87_div(cw, a, b),
         _ => runtime::x87_sqrt(cw, a),
     };
-    r.to_bits() as i64
+    // SAFETY: as above.
+    unsafe { (slot.add(ir::S_X87A as usize) as *mut u64).write_unaligned(r.to_bits()) }
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
@@ -1088,14 +1095,13 @@ impl Jit {
             .unwrap_or_else(|e| e.into_inner())
             .alloc(MAX_SLOTS)?;
         let slot_addr = SLOT_BASE + k * ir::STATE_SIZE;
-        let (store, mem, fallback, ext, x87, log) =
+        let (store, mem, fallback, ext, log) =
             new_store(engine, (base + slot_addr as usize) as *mut u8);
         Some(Jit {
             store,
             mem,
             fallback,
             ext,
-            x87,
             log,
             slot_addr,
             slot: k,
@@ -1260,7 +1266,6 @@ impl Jit {
             Extern::Memory(self.mem),
             Extern::Func(self.fallback),
             Extern::Func(self.ext),
-            Extern::Func(self.x87),
         ];
         if self.log_stores {
             imports.push(Extern::Func(self.log));
@@ -1362,13 +1367,12 @@ impl Jit {
     /// with its store): the live regions' functions are taken from those.
     fn flush(&mut self) {
         FLUSHES.fetch_add(1, Relaxed);
-        let (mut store, mem, fallback, ext, x87, log) =
+        let (mut store, mem, fallback, ext, log) =
             new_store(&self.store.engine().clone(), self.store.data().slot);
         let mut imports = vec![
             Extern::Memory(mem),
             Extern::Func(fallback),
             Extern::Func(ext),
-            Extern::Func(x87),
         ];
         if self.log_stores {
             imports.push(Extern::Func(log));
@@ -1396,7 +1400,6 @@ impl Jit {
         self.mem = mem;
         self.fallback = fallback;
         self.ext = ext;
-        self.x87 = x87;
         self.log = log;
         // A module that didn't instantiate again (not expected): its heads are interpreted.
         for i in lost {
@@ -1774,9 +1777,13 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
 /// else (guest code, translated code), under the difftest (which replays regions and can't
 /// undo a builtin) and for a builtin that ran guest code before (`calls_back`); 1 once run,
 /// with the state and the address returned to (S_RES) in the state struct; 2 if the region's
-/// code changed while it ran (the region then leaves).
+/// code changed while it ran (the region then leaves). At wasm.rs X87_EXT + op: x87_host, 0.
 fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     let t = target as u32;
+    if let Some(op) = t.checked_sub(wasm::X87_EXT) {
+        x87_host(caller.data().slot, op as i32);
+        return 0;
+    }
     // Not the region's code: a FAIL raised in the builtin isn't tagged with its entry registers.
     let _host = runtime::jit_region::enter(0);
     if MODE.load(Relaxed) == 2 {
