@@ -228,7 +228,7 @@ impl CompLog {
         let unix = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
         writeln!(
             file,
-            "# start_unix={:.6}\n#id\tasked_ms\tstarted_ms\tpublished_ms\tthread\tslot\tbatch\tin_batch\tmodule_ns\thead\twas_covered\twasm_bytes\tinstrs\tblocks(pc:instrs:frame)",
+            "# start_unix={:.6}\n#id\tasked_ms\tstarted_ms\tpublished_ms\tthread\tslot\tbatch\tin_batch\tmodule_ns\thead\twas_covered\twasm_bytes\tinstrs\tblocks(pc:instrs:frame)\tdropped",
             unix.as_secs_f64()
         )?;
         Ok(CompLog {
@@ -331,6 +331,10 @@ static COVERED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static STATS: AtomicU32 = AtomicU32::new(0);
 /// Name the regions' functions by their head pc (THESEUS_JIT_PERFMAP: the map's symbols).
 static NAMES: AtomicBool = AtomicBool::new(false);
+/// Heads not compiled because a region of the batch being formed holds them (`contained`): the
+/// batch's own heads, and those still waiting (issue 2742).
+static DROPPED_SIBLINGS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_WAITING: AtomicU64 = AtomicU64::new(0);
 /// THESEUS_JIT_STATS=1: exits at the region's own level by flow (next, jump, call, ret), and
 /// those whose target is itself a compiled region (what linking regions would keep in wasm).
 static EXITS_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -592,14 +596,55 @@ struct Ready {
     /// `Ent::Covered` on this thread.
     block_list: Vec<(u32, u32, u32)>,
     was_covered: bool,
+    /// Whether its head was dropped from a batch before (`ever_dropped`; 0: no).
+    dropped: u32,
     /// Its function's wasm bytes.
     wasm_bytes: u32,
+}
+
+/// Which of a batch's formed heads need no region of their own: `blocks[i]` are the blocks (in
+/// inline copies too) the region of `heads[i]` runs, and a head is contained if a region that is
+/// kept runs a block there. Heads that get hot together are mostly blocks of one another: on HBM
+/// half the compiled bytes were regions such heads never entered (issue 2742).
+///
+/// The regions holding the most of the other heads are kept first, then the one asked for first
+/// (`heads`' order: in a loop, the head entered first). A head is only ever contained by a region
+/// already kept, so of heads that hold each other one stays, and a head whose only holder is
+/// itself contained elsewhere stays too.
+fn contained(heads: &[u32], blocks: &[HashSet<u32>]) -> Vec<bool> {
+    let holds = |b: &HashSet<u32>, own: u32| {
+        heads
+            .iter()
+            .filter(|&&h| h != own && b.contains(&h))
+            .count()
+    };
+    let mut order: Vec<(usize, u32, &HashSet<u32>)> = heads
+        .iter()
+        .zip(blocks)
+        .enumerate()
+        .map(|(i, (&h, b))| (i, h, b))
+        .collect();
+    // Stable: ties stay in the heads' order.
+    order.sort_by_key(|&(_, h, b)| std::cmp::Reverse(holds(b, h)));
+    let mut kept: Vec<&HashSet<u32>> = Vec::new();
+    let mut out = vec![false; heads.len()];
+    for (i, h, b) in order {
+        if kept.iter().any(|k| k.contains(&h)) {
+            if let Some(o) = out.get_mut(i) {
+                *o = true;
+            }
+        } else {
+            kept.push(b);
+        }
+    }
+    out
 }
 
 /// One module's regions, in export order, and when it was requested.
 struct Batch {
     regions: Vec<Ready>,
-    /// The heads made `Ent::Covered` while it is in flight.
+    /// The heads made `Ent::Covered` until it is published: those its regions hold that would
+    /// have been compiled with it or after it (`contained`), and the other blocks they start at.
     covered: Vec<u32>,
     asked: Instant,
     /// When its `Module::new` started, and how long that took.
@@ -700,6 +745,8 @@ struct Jit {
     pending: Vec<u32>,
     /// Compile in place (THESEUS_JIT_SYNC=1; the tests set it) instead of on the queue.
     sync: bool,
+    /// Another queue than `queue()` (the tests').
+    tx: Option<mpsc::SyncSender<Job>>,
     /// Batches on the queue, by request id; their modules come back on `built`.
     inflight: HashMap<u64, Batch>,
     next_id: u64,
@@ -710,6 +757,8 @@ struct Jit {
     /// ever `Ent::Covered` here.
     log_to: Option<&'static CompLog>,
     ever_covered: HashSet<u32>,
+    /// With the log, the heads `drop_contained` dropped: 1 as a sibling, 2 while waiting.
+    ever_dropped: HashMap<u32, u32>,
     /// The back edges the last `exec` counted (`back_edges`), for the difftest.
     back: u32,
 }
@@ -766,13 +815,14 @@ fn complog_line(id: u64, times: [f64; 3], of: (u32, u64, usize, u64), r: &Ready)
         .map(|(pc, n, frame)| format!("{pc:x}:{n}:{frame}"))
         .collect();
     format!(
-        "{id}\t{asked:.3}\t{started:.3}\t{published:.3}\t{}\t{slot}\t{batch}\t{in_batch}\t{ns}\t{:x}\t{}\t{}\t{}\t{}\n",
+        "{id}\t{asked:.3}\t{started:.3}\t{published:.3}\t{}\t{slot}\t{batch}\t{in_batch}\t{ns}\t{:x}\t{}\t{}\t{}\t{}\t{}\n",
         thread.name().unwrap_or("?"),
         r.pc,
         u32::from(r.was_covered),
         r.wasm_bytes,
         r.instrs.len(),
-        blocks.join(",")
+        blocks.join(","),
+        r.dropped
     )
 }
 
@@ -978,6 +1028,8 @@ impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
 
 /// A formed region and its code ranges' bytes.
 type FormedCode = (front::Formed, Vec<(u32, Box<[u8]>)>);
+/// `FormedCode` with its head.
+type FormedHead = (u32, front::Formed, Vec<(u32, Box<[u8]>)>);
 
 /// Form the region at `pc` from guest code read through `fetch` (64-byte chunks) in the `end`
 /// bytes of guest memory: the region and its code ranges' bytes, both from one snapshot
@@ -1186,12 +1238,14 @@ impl Jit {
             flush_at: FLUSH_DEAD,
             pending: Vec::new(),
             sync: SYNC.load(Relaxed) != 0,
+            tx: None,
             inflight: HashMap::new(),
             next_id: 0,
             built: mpsc::channel(),
             log_stores: MODE.load(Relaxed) == 2,
             log_to: complog(),
             ever_covered: HashSet::new(),
+            ever_dropped: HashMap::new(),
             back: 0,
         })
     }
@@ -1223,7 +1277,13 @@ impl Jit {
             reply: self.built.0.clone(),
         };
         Q_LEN.fetch_add(1, Relaxed);
-        if queue().try_send(job).is_err() {
+        if self
+            .tx
+            .as_ref()
+            .unwrap_or_else(|| queue())
+            .try_send(job)
+            .is_err()
+        {
             // Full after all (another guest thread's request): never wait. The heads are
             // interpreted and ask again after HOT entries.
             Q_LEN.fetch_sub(1, Relaxed);
@@ -1231,6 +1291,7 @@ impl Jit {
             for r in &batch.regions {
                 self.map.insert(r.pc, Ent::Count(0));
             }
+            self.uncover(&batch.covered);
             return;
         }
         Q_SENT.fetch_add(1, Relaxed);
@@ -1254,6 +1315,51 @@ impl Jit {
         self.inflight.insert(id, batch);
     }
 
+    /// Drop the formed regions whose heads the others hold (`contained`), and the heads still
+    /// waiting for a later batch that the kept ones hold. They are `Covered` until the batch is
+    /// published, and count again from then: returns them. The batch isn't filled up again.
+    fn drop_contained(&mut self, formed: &mut Vec<FormedHead>) -> Vec<u32> {
+        let heads: Vec<u32> = formed.iter().map(|r| r.0).collect();
+        // A block that decoded to nothing (its first instruction is no region's) runs nothing.
+        let blocks: Vec<HashSet<u32>> = formed
+            .iter()
+            .map(|(_, f, _)| {
+                let ran = f.block_list().into_iter().filter(|b| b.1 > 0);
+                ran.map(|b| b.0).collect()
+            })
+            .collect();
+        let out = contained(&heads, &blocks);
+        let mut o = out.iter();
+        formed.retain(|_| !o.next().is_some_and(|&o| o));
+        let mut gone: Vec<u32> = Vec::new();
+        let mut kept: HashSet<u32> = HashSet::new();
+        for ((&h, b), &o) in heads.iter().zip(&blocks).zip(&out) {
+            if o {
+                gone.push(h);
+            } else {
+                kept.extend(b);
+            }
+        }
+        let siblings = gone.len();
+        self.pending.retain(|h| {
+            let hold = kept.contains(h);
+            if hold {
+                gone.push(*h);
+            }
+            !hold
+        });
+        DROPPED_SIBLINGS.fetch_add(siblings as u64, Relaxed);
+        DROPPED_WAITING.fetch_add((gone.len() - siblings) as u64, Relaxed);
+        for (k, &h) in gone.iter().enumerate() {
+            self.map.insert(h, Ent::Covered(0));
+            if self.log_to.is_some() {
+                self.ever_dropped
+                    .insert(h, if k < siblings { 1 } else { 2 });
+            }
+        }
+        gone
+    }
+
     /// Form, lower and emit the pending heads: the batch and its wasm, or None if no head
     /// forms a region (those become `Never`).
     fn form_batch(&mut self, ctx: &Context) -> Option<(Batch, Vec<u8>)> {
@@ -1263,14 +1369,20 @@ impl Jit {
         let heads: Vec<u32> = self.pending.drain(..take).collect();
         let fetch = |a: u32| ctx.memory.read::<[u8; 64]>(a);
         let plain = |a: u32| accepts(ctx, a) && !translated_at(ctx, a);
+        let mut formed = Vec::new();
+        for &pc in &heads {
+            match form_region(pc, fetch, ctx.memory.bytes.len(), &plain) {
+                Some((f, code)) => formed.push((pc, f, code)),
+                None => {
+                    self.map.insert(pc, Ent::Never);
+                    self.fast[fast_slot(pc)] = (pc, u32::MAX);
+                }
+            }
+        }
+        let covered = self.drop_contained(&mut formed);
         let mut irs = Vec::new();
         let mut regions = Vec::new();
-        for &pc in &heads {
-            let Some((f, code)) = form_region(pc, fetch, ctx.memory.bytes.len(), &plain) else {
-                self.map.insert(pc, Ent::Never);
-                self.fast[fast_slot(pc)] = (pc, u32::MAX);
-                continue;
-            };
+        for (pc, f, code) in formed {
             let (r, stats) = front::lower(&f);
             debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
             let mut covers: Vec<u32> = r
@@ -1285,6 +1397,7 @@ impl Jit {
             regions.push(Ready {
                 block_list: if logged { f.block_list() } else { Vec::new() },
                 was_covered: logged && self.ever_covered.contains(&pc),
+                dropped: self.ever_dropped.get(&pc).copied().unwrap_or(0),
                 wasm_bytes: 0,
                 covers,
                 pc: r.pc,
@@ -1315,7 +1428,7 @@ impl Jit {
         let now = Instant::now();
         let batch = Batch {
             regions,
-            covered: Vec::new(),
+            covered,
             asked: now,
             started: now,
             module_ns: 0,
@@ -1323,16 +1436,20 @@ impl Jit {
         Some((batch, bytes))
     }
 
-    /// Instantiate `module` (built from `batch`) in this thread's store and make its regions
-    /// the heads' entries. A module that failed to build or instantiate makes its heads Never.
-    fn publish(&mut self, batch: Batch, module: wasmtime::Result<Module>) {
-        let t = Instant::now();
-        // The heads it covered count again (from 0): a region of their own may still pay.
-        for h in &batch.covered {
+    /// The heads a batch covered count again (from 0): a region of their own may still pay.
+    fn uncover(&mut self, covered: &[u32]) {
+        for h in covered {
             if let Some(e @ Ent::Covered(_)) = self.map.get_mut(h) {
                 *e = Ent::Count(0);
             }
         }
+    }
+
+    /// Instantiate `module` (built from `batch`) in this thread's store and make its regions
+    /// the heads' entries. A module that failed to build or instantiate makes its heads Never.
+    fn publish(&mut self, batch: Batch, module: wasmtime::Result<Module>) {
+        let t = Instant::now();
+        self.uncover(&batch.covered);
         let module = match module {
             Ok(m) => m,
             Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "Module::new", &e),
@@ -2444,6 +2561,11 @@ extern "C" fn report() {
         "jit: {} heads covered by a region in flight, entered {} times meanwhile (not counted toward HOT)",
         COVERED.load(Relaxed),
         COVERED_ENTRIES.load(Relaxed)
+    );
+    eprintln!(
+        "jit: heads not compiled, held by a region of the batch being formed: {} of its own, {} still waiting",
+        DROPPED_SIBLINGS.load(Relaxed),
+        DROPPED_WAITING.load(Relaxed)
     );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
         let retired = RETIRED_RECS.lock().unwrap_or_else(|e| e.into_inner());
