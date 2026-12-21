@@ -602,20 +602,6 @@ pub fn GetFileInformationByHandle(
         crate::guest::bad_pointer("GetFileInformationByHandle", lpFileInformation.addr);
         return false;
     };
-    info.fill(0);
-    let mut put =
-        |offset: usize, value: u32| info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    put(0, facts.attributes); // dwFileAttributes
-    for (i, time) in facts.times.into_iter().enumerate() {
-        // ftCreationTime, ftLastAccessTime, ftLastWriteTime
-        put(4 + 8 * i, time as u32);
-        put(8 + 8 * i, (time >> 32) as u32);
-    }
-    // ntdll tests file.c test_file_id_information 4446-4456 (passes on Windows): the serial
-    // and index are FileIdInfo's VolumeSerialNumber and FileId (issue 2536).
-    put(28, facts.volume_serial); // dwVolumeSerialNumber
-    put(32, (facts.len >> 32) as u32); // nFileSizeHigh
-    put(36, facts.len as u32);
     if !facts.is_dir {
         crate::faked::faked!(
             kind: "differs",
@@ -623,10 +609,34 @@ pub fn GetFileInformationByHandle(
             "NumberOfLinks (GetFileInformationByHandle) is always 1: the host layer reports no link counts"
         );
     }
-    put(40, 1); // nNumberOfLinks
     let index = path.as_deref().map_or(1, super::byhandle_info::file_id);
-    put(44, (index >> 32) as u32); // nFileIndexHigh
-    put(48, index as u32); // nFileIndexLow
+    // BY_HANDLE_FILE_INFORMATION in order: dwFileAttributes; ftCreationTime, ftLastAccessTime,
+    // ftLastWriteTime; dwVolumeSerialNumber (ntdll tests file.c test_file_id_information
+    // 4446-4456, passing on Windows: the serial and index are FileIdInfo's VolumeSerialNumber
+    // and FileId, issue 2536); nFileSizeHigh/Low; nNumberOfLinks; nFileIndexHigh/Low.
+    let mut bytes = Vec::with_capacity(52);
+    bytes.extend_from_slice(&facts.attributes.to_le_bytes());
+    for time in facts.times {
+        bytes.extend_from_slice(&time.to_le_bytes());
+    }
+    for v in [
+        facts.volume_serial,
+        (facts.len >> 32) as u32,
+        facts.len as u32,
+        1,
+        (index >> 32) as u32,
+        index as u32,
+    ] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Err(e) = super::byhandle_info::put(info, 0, &bytes) {
+        log::warn!(
+            "GetFileInformationByHandle: structure of {} bytes didn't fit",
+            bytes.len()
+        );
+        set_last_error(e);
+        return false;
+    }
     true
 }
 
