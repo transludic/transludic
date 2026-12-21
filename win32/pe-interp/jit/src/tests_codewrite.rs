@@ -51,7 +51,7 @@ fn bwrite(ctx: &mut Context) -> Cont {
 /// write only through such a builtin, which moves the code epoch when it returns.
 fn bwait(ctx: &mut Context) -> Cont {
     ctx.pop32(); // call_builtin's marker return address
-    let mut m = ctx.memory.unsafe_clone();
+    let m = ctx.memory.unsafe_clone();
     std::thread::spawn(move || {
         let v = m.read::<u32>(SRC).to_le_bytes();
         let at = B as usize + 1;
