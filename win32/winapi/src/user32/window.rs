@@ -319,6 +319,25 @@ pub fn present_shown() {
     crate::idle::progress(crate::idle::Progress::Frame);
 }
 
+/// Whether presented frames go to the page's canvas (WebGL or WebGPU in the browser), which
+/// shows them, rather than being read back for the window: always in the browser, never
+/// natively. The present paths (Direct3D 9 on GL and on WebGPU, opengl32, the compat GL front
+/// end) branch on this, not on the target, so a native test can take the browser's branch with
+/// `PAGE_IN_TEST` and see what it counts (issue 2558: the browser-only frame counts had no test
+/// that failed when one was reverted). Only the canvas calls themselves stay browser-only.
+pub fn shown_by_page() -> bool {
+    #[cfg(test)]
+    if PAGE_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    cfg!(target_family = "wasm")
+}
+
+/// Tests: the present paths take the browser's branch (`shown_by_page`). Process-wide (a
+/// backend may present on its render thread), so set it only in a test's own process.
+#[cfg(test)]
+pub static PAGE_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The scripted wait's pixel (`script::pixel_wanted`) in a presented frame.
 fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
     if x >= width || y >= height {

@@ -42,6 +42,8 @@ pub(crate) mod remote;
 pub(crate) mod render;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod switch_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests_canvas_frames;
 mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;

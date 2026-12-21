@@ -3138,9 +3138,10 @@ impl Backend for WebGpu {
         // in the browser none comes back to the window, so the frame's pixel is read here, while
         // a wait is on (issue 2204). Natively the window's copy feeds it too; the same pixel.
         crate::user32::script::probe_present(|x, y| pixel_of(ctx, st, backbuffer, x, y));
-        with(|g| {
+        // Whether a frame went out: not with no GPU or no back buffer to show (issue 2557).
+        let presented = with(|g| {
             let Some((v, owner)) = g.attachment(ctx, st, backbuffer) else {
-                return;
+                return false;
             };
             let t = &g.textures[&owner];
             let (w, h) = (t.width, t.height);
@@ -3150,9 +3151,12 @@ impl Backend for WebGpu {
             g.core.count_frame();
             g.core.flush_run();
             g.core.rec.send(true);
-        });
-        // In the browser the page shows the frame; natively `show` reads it back.
-        if cfg!(target_family = "wasm") {
+            true
+        })
+        .unwrap_or(false);
+        // In the browser the page shows the frame; natively `show` reads it back. A present
+        // that sent no frame showed nothing, and counts nothing.
+        if presented && crate::user32::shown_by_page() {
             Frame::Shown
         } else {
             Frame::None
@@ -3162,10 +3166,11 @@ impl Backend for WebGpu {
     fn show(_ctx: &mut Context, frame: Frame) {
         if let Frame::Shown = frame {
             crate::user32::present_shown();
+        } else if !crate::user32::shown_by_page() {
+            // Natively the player read the frame back at Present (webgpu/native.rs).
+            #[cfg(not(target_family = "wasm"))]
+            crate::webgpu::native::show(_ctx);
         }
-        // Natively the player read the frame back at Present (webgpu/native.rs).
-        #[cfg(not(target_family = "wasm"))]
-        crate::webgpu::native::show(_ctx);
     }
 
     fn set_palette(entries: &[[u8; 4]; 256]) {
