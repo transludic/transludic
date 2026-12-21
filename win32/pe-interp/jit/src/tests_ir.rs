@@ -654,6 +654,58 @@ fn tc_helper_columns() {
     assert_eq!(r.helper_ops(), h(1, 1, 0, 0));
 }
 
+/// The counted build (TC_IR_COUNT): each straight run adds its instructions before they run,
+/// and a run ends where the code may leave, so an early exit never counts what follows it. The
+/// last instruction counts with its run; a trap (counted by the runtime) in none. Off: no ops.
+///   0x1000: inc eax / rdtsc / inc eax / div ecx / inc eax / inc eax / jnz 0x100c
+///   0x100a: jmp eax / 0x100c: inc eax / int3
+#[test]
+fn tc_count_runs() {
+    let code = tc_blocks(&[
+        (
+            0x1000,
+            &[0x40, 0x0f, 0x31, 0x40, 0xf7, 0xf1, 0x40, 0x40, 0x75, 0x02],
+        ),
+        (0x100a, &[0xff, 0xe0]),
+        (0x100c, &[0x40, 0xcc]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let counts = |on: bool| -> Vec<(u32, Vec<[u32; 2]>)> {
+        let f = front::tcfn::form(0x1000, &refs)
+            .expect("formed")
+            .with_count(on);
+        let (r, st) = front::tcfn::lower(&f);
+        verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0);
+        let mut v: Vec<(u32, Vec<[u32; 2]>)> = r
+            .blocks
+            .iter()
+            .map(|b| {
+                let n = b.ops.iter().filter_map(|o| match o {
+                    Op::Count(n) => Some(*n),
+                    _ => None,
+                });
+                (b.pc, n.collect())
+            })
+            .filter(|(_, n): &(u32, Vec<[u32; 2]>)| !n.is_empty())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        counts(true),
+        [
+            // inc, rdtsc (a helper) | inc, div | inc, inc, jnz.
+            (0x1000, vec![[1, 1], [2, 0], [3, 0]]),
+            (0x100a, vec![[1, 0]]),
+            (0x100c, vec![[1, 0]]),
+        ]
+    );
+    assert_eq!(counts(false), []);
+}
+
 /// TC_ATOMICS (issue 2529): with it on, xchg with memory lowers to the atomic swap (Op::Swap)
 /// and mfence to a fence, as Rust mode emits them; off (the JIT's), to plain moves and nothing.
 ///   0x1000: xchg [ebx], eax / mfence / ret

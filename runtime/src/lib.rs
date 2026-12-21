@@ -15,6 +15,8 @@ mod interp;
 #[cfg(not(feature = "interp"))]
 #[path = "interp_off.rs"]
 mod interp;
+/// Executed guest instructions by how they ran (TC_IR_COUNT builds, THESEUS_IRCOUNT).
+pub mod ircount;
 mod machine;
 mod mapping;
 mod memory;

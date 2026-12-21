@@ -108,6 +108,9 @@ pub struct Formed {
     /// the stack. So does an indirect jump to any address not in the chunk (the dispatcher's
     /// default arm, `return pc`). None: not a chunk.
     siblings: Option<HashSet<u32>>,
+    /// tc: TC_IR_COUNT, the counted build: each straight run of code adds its guest
+    /// instructions to the runtime's executed-instruction counters (`ir::Op::Count`).
+    count: bool,
 }
 
 impl Formed {
@@ -125,6 +128,12 @@ impl Formed {
     /// xchg with memory and mfence as Rust mode's TC_ATOMICS code (gen_locked, misc.rs).
     pub fn with_atomics(mut self, on: bool) -> Self {
         self.atomics = on;
+        self
+    }
+
+    /// The counted build (TC_IR_COUNT): executed guest instructions by how they run.
+    pub fn with_count(mut self, on: bool) -> Self {
+        self.count = on;
         self
     }
 
@@ -282,6 +291,7 @@ pub fn form(
         cpuid: None,
         atomics: false,
         siblings: None,
+        count: false,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -4183,7 +4193,14 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             End::Stop(_) | End::Gap(_) => instrs,
             _ => instrs.split_last().map_or(&[][..], |(_, rest)| rest),
         };
+        // The counted build: the straight run's Op::Count (its index) and its counts so far.
+        let mut run: Option<(usize, [u32; 2])> = None;
         for (k, i) in body.iter().enumerate() {
+            if f.count && run.is_none() {
+                run = Some((fe.ops.len(), [0, 0]));
+                fe.emit(Op::Count([0, 0]));
+            }
+            let from = fe.ops.len();
             st.instrs += 1;
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
@@ -4200,6 +4217,23 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             } else {
                 st.fallbacks += 1;
                 fe.fallback((b.from + k) as u32, k as u32 + 1);
+            }
+            if let Some((at, mut n)) = run {
+                let ops = fe.ops.get(from..).unwrap_or(&[]);
+                let (helper, leaves) = (ops.iter().any(is_helper), ops.iter().any(may_leave));
+                n[usize::from(helper)] += 1;
+                fe.ops[at] = Op::Count(n);
+                run = (!leaves).then_some((at, n));
+            }
+        }
+        if f.count && !matches!(b.end, End::Stop(_) | End::Gap(_)) {
+            // The block's last instruction (its jump, call or return), counted with the run
+            // before it, or alone.
+            match run {
+                Some((at, [a, h])) => fe.ops[at] = Op::Count([a + 1, h]),
+                None => {
+                    fe.emit(Op::Count([1, 0]));
+                }
             }
         }
         if !matches!(b.end, End::Stop(_) | End::Gap(_)) {
@@ -4233,6 +4267,25 @@ pub struct Stats {
 
 /// Stats::xmm's bit for the x87 stack.
 pub const X87_USED: u32 = 1 << 16;
+
+/// An op lowered as a call to the runtime helper Rust mode uses (`Region::helper_ops`' helpers
+/// but for divide errors and traps, whose instructions run inline until they fault).
+fn is_helper(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Rdtsc | Op::RtF32(..) | Op::FpuImage(..) | Op::Swap { .. } | Op::X87(X87::Rt(_))
+    )
+}
+
+/// An op after which the code may not run on to the next instruction: a call (the callee may
+/// unwind), a divide error, a fallback, an exit; ends a counted run (`Op::Count`).
+fn may_leave(op: &Op) -> bool {
+    match op {
+        Op::Call(_) | Op::Ext { .. } | Op::Fallback { .. } | Op::DivError { .. } => true,
+        Op::Br(t) | Op::BrIf(_, t) => matches!(t, Target::Out(_)),
+        _ => is_helper(op),
+    }
+}
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
 fn is_back(target: u32, at: u32) -> bool {
@@ -5145,6 +5198,7 @@ pub mod tcfn {
             cpuid: None,
             atomics: false,
             siblings: None,
+            count: false,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),

@@ -186,6 +186,11 @@ pub enum Op {
     /// A sequentially consistent fence (mfence where Rust mode emits one: TC_ATOMICS, codegen
     /// misc.rs). tc only.
     Fence,
+    /// tc's counted build (TC_IR_COUNT): the guest instructions of the straight run of code
+    /// from here to the next instruction that can leave (a call, a divide, a helper, an exit),
+    /// that one included, by how they run: [inline, through a runtime helper]. Added to the
+    /// runtime's executed-instruction counters (`tcir_count`, runtime ircount.rs). No value.
+    Count([u32; 2]),
     /// The value: guest memory's `size` bytes at `addr` before an atomic swap with `val`
     /// (xchg with memory where Rust mode makes it atomic, TC_ATOMICS: runtime
     /// Memory::atomic_swap through `tcir_xchg`). tc only.
@@ -687,7 +692,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Rdtsc | Op::Fence => true,
+                Op::Spin(_) | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }

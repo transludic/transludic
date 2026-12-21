@@ -746,6 +746,7 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
 /// instruction, so this is step's result; should the hinted one decline, step's whole order
 /// runs and the hint is learned again.
 pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Flow {
+    crate::ircount::step(Some(i.ip32()));
     use class::*;
     let h = hint.get();
     // With parallel threads (atomic_locked), a lock-prefixed instruction or xchg always goes

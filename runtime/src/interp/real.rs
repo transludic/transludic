@@ -221,6 +221,7 @@ fn step(
     host: &mut dyn RealHost,
 ) -> Result<Option<u16>, String> {
     use Mnemonic::*;
+    crate::ircount::step(None);
     let opsize = |i: &Instruction| -> u32 {
         match i.op0_kind() {
             OpKind::Register => i.op0_register().size() as u32,

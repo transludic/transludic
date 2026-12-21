@@ -45,6 +45,11 @@ const RTLD_NOW: c_int = 2;
 
 type TFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> u64;
 
+thread_local! {
+    /// The instructions `interp_until` stepped on this thread (the counted build's oracle).
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Run the interpreter from `pc` until a `ret` at depth 0 (returns its target) or `limit` steps.
 fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
     interp_until(ctx, pc, limit, None)
@@ -62,6 +67,7 @@ fn interp_until(
         if Some(pc) == stop {
             return Ok(pc);
         }
+        STEPS.set(STEPS.get() + 1);
         let bytes = ctx.memory.read::<[u8; 15]>(pc);
         let ins = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
         if ins.is_invalid() {
@@ -158,6 +164,11 @@ pub(crate) struct Fun {
     /// (its callees' included, before the interpreter runs it), in order: each contains its
     /// text. In every run, each notice reset first; None: not checked.
     pub notice: Option<&'static [&'static str]>,
+    /// The counted build (front::Formed::with_count, TC_IR_COUNT): in every run that returns,
+    /// the instructions the compiled code counts (`tcir_count`'s inline + helper), with its
+    /// callees' (interpreted), are the ones the interpreter steps from the same start, and this
+    /// many of them ran through a helper.
+    pub count: Option<u64>,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -175,6 +186,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         spin: None,
         atomics: false,
         notice: None,
+        count: None,
     }
 }
 
@@ -222,6 +234,8 @@ struct Loaded {
     fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     spins: *mut u32,
+    /// The stubs' `tcir_count` (runtime ircount's counters, by class).
+    count: *mut [u64; 4],
 }
 
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
@@ -316,7 +330,10 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     let sname = CString::new("tcx_spins").unwrap();
     let spins = unsafe { dlsym(h, sname.as_ptr()) } as *mut u32;
     assert!(!spins.is_null(), "{name}: no tcx_spins");
-    Some(Loaded { fns, spins })
+    let cname = CString::new("tcir_count").unwrap();
+    let count = unsafe { dlsym(h, cname.as_ptr()) } as *mut [u64; 4];
+    assert!(!count.is_null(), "{name}: no tcir_count");
+    Some(Loaded { fns, spins, count })
 }
 
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
@@ -365,7 +382,9 @@ fn extern_fns() -> [usize; 13] {
 /// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
 /// test points at `callee`), and the runtime's tcir_xmm_off and tcir_fpu_cw_off.
 fn stubs(callees: &BTreeSet<u32>) -> String {
-    let mut s = String::from("@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n");
+    let mut s = String::from(
+        "@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n@tcir_count = global [5 x i64] zeroinitializer\n",
+    );
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     s += &format!(
         "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
@@ -648,7 +667,8 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             .with_spins(spins)
             // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
             .with_cpuid(true)
-            .with_atomics(f.atomics);
+            .with_atomics(f.atomics)
+            .with_count(f.count.is_some());
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
         ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
@@ -682,6 +702,8 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
                 NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
             runtime::take_failure();
+            unsafe { *m.count = [0; 4] };
+            STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
             }));
@@ -761,9 +783,23 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
                 _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
             };
             let c = out(&ctx, pc);
+            // The callees ran in the interpreter (`callee`): the runtime counts those as steps.
+            let (counted, called) = (unsafe { *m.count }, STEPS.get());
             init(&mut ctx, k);
+            STEPS.set(0);
             let ret = interp_until(&mut ctx, e, 100_000, gap)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
+            if let Some(h) = f.count
+                && kind == ir::EXIT_RET
+            {
+                let [inline, helper, ..] = counted;
+                assert_eq!(
+                    (inline + helper + called, helper),
+                    (STEPS.get(), h),
+                    "{}, run {k}: counted (all, helper) vs the interpreter's steps",
+                    f.name
+                );
+            }
             let i = out(&ctx, ret);
             let bad = diff(&c, &i, ARITH);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
@@ -2185,6 +2221,7 @@ fn tc_jump_table() {
         spin: None,
         atomics: false,
         notice: None,
+        count: None,
     }];
     check("tc_jump_table", cases, 32);
 }

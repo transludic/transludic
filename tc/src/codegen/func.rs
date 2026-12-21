@@ -768,6 +768,15 @@ fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
     !in_image || m.writable.iter().any(|r| r.contains(&at))
 }
 
+/// TC_IR_COUNT=1: the counted build (issue 2693). Each Rust-mode block adds its guest
+/// instructions to runtime::ircount's `rust` counter, and tc IR functions count theirs by how they
+/// run (jit Op::Count); the runtime writes the totals at exit (THESEUS_IRCOUNT). For the dynamic
+/// share; the counts change no guest state.
+pub(crate) fn count_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TC_IR_COUNT").is_some_and(|v| v != "0"))
+}
+
 /// TC_LOOP_BARRIER: a compiler barrier at every loop head (see gen_block), which guest threads
 /// in parallel need so a spin on guest memory rereads it. =1 on, =0 off; unset, it follows an
 /// explicit TC_ATOMICS=1 (as before the TC_ATOMICS default) and is otherwise off: the barrier
@@ -2024,6 +2033,14 @@ impl<'a> CodeGen<'a> {
         if let Some(cov) = &self.coverage {
             let mark = cov.mark(addr);
             self.line(mark);
+        }
+        if count_on() {
+            // The block's instructions, its last included (a block left early overcounts its
+            // tail: Rust mode is the not-lowered remainder, counted per block).
+            self.line(format!(
+                "runtime::ircount::add(runtime::ircount::RUST, {});",
+                instrs.len()
+            ));
         }
         if loop_barriers()
             && !self.module.is_flat_dos()

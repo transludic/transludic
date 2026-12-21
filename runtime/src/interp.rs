@@ -245,6 +245,13 @@ pub fn add_code_range(lo: u32, hi: u32, image: bool) {
     }
 }
 
+/// Whether `pc` is code made at run time (outside every module's executable sections), which tc
+/// can't translate. False while no module has registered its sections.
+pub(crate) fn run_time_code(pc: u32) -> bool {
+    let images = IMAGE_RANGES.lock().unwrap();
+    !images.is_empty() && !images.iter().any(|&(lo, hi)| (lo..hi).contains(&pc))
+}
+
 fn in_code_page(pc: u32) -> bool {
     let page = pc >> 12;
     CODE_PAGES[(page / 64) as usize].load(Ordering::Relaxed) & (1 << (page % 64)) != 0
@@ -681,7 +688,12 @@ pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
         Mnemonic::Int | Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt => {
             isa::unimplemented(ctx, &i, "")
         }
-        _ => match isa::step(ctx, &i) {
+        // Counted as a helper's instruction (ircount), not a step: tcir_trap runs it at Rust
+        // mode's parity.
+        _ => match {
+            crate::ircount::add(crate::ircount::HELPER, 1);
+            isa::step(ctx, &i)
+        } {
             Flow::Next => TrapGo::Jump(i.next_ip32()),
             Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
             Flow::Ret(t) => TrapGo::Ret(t),
@@ -929,6 +941,7 @@ pub fn set_block_hook(f: BlockHookFn) {
 
 /// One instruction's semantics, as the interpreter runs it (the JIT's fallback).
 pub fn step_instr(ctx: &mut Context, i: &Instruction) -> Flow {
+    crate::ircount::step(Some(i.ip32()));
     isa::step(ctx, i)
 }
 
@@ -1306,6 +1319,8 @@ mod tests_dos_vif;
 mod tests_exit_flags;
 #[cfg(test)]
 mod tests_hook_heads;
+#[cfg(test)]
+mod tests_ircount;
 #[cfg(test)]
 mod tests_locked;
 #[cfg(test)]

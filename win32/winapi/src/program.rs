@@ -487,6 +487,11 @@ pub fn run(
         }
         #[cfg(target_os = "linux")]
         crate::ucdiff::install_snap();
+        // THESEUS_IRCOUNT=<path>: executed guest instructions by how they ran, written there
+        // at exit (runtime ircount.rs; a TC_IR_COUNT build counts compiled code).
+        if let Ok(path) = envvar::var("THESEUS_IRCOUNT") {
+            runtime::ircount::init(&path);
+        }
         // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
         // the one writing a PGO profile, which a timeout's signal would skip).
         if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")

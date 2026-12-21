@@ -596,7 +596,8 @@ impl CodeGen<'_> {
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
-            .with_atomics(self.atomics_on());
+            .with_atomics(self.atomics_on())
+            .with_count(super::func::count_on());
         let formed = match siblings {
             Some(s) => formed.with_siblings(s),
             None => formed,

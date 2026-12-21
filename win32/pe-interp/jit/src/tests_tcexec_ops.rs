@@ -1068,3 +1068,38 @@ fn tc_xchg_atomic() {
     let cases = vec![Fun { atomics: true, ..f }];
     check("tc_xchg_atomic", cases, 16);
 }
+
+/// The counted build (TC_IR_COUNT, issue 2693): every instruction run is counted once, as
+/// inline or helper, across a loop, segments cut by a call (its callee interpreted), helpers
+/// (the atomic xchg) and a divide.
+#[test]
+fn tc_count() {
+    let f = fun(
+        "a loop with a call, a helper and a divide",
+        b(|a| {
+            let mut top = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut top)?;
+            a.add(eax, dword_ptr(esi))?;
+            a.xchg(dword_ptr(edi), ebx)?;
+            a.call(CODE as u64 + SPAN as u64)?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.xor(edx, edx)?;
+            a.mov(ebx, 7)?;
+            a.div(ebx)?;
+            a.mov(dword_ptr(edi + 4), eax)?;
+            a.ret()
+        }),
+        vec![b(|a| {
+            a.add(ebx, dword_ptr(esi + 4))?;
+            a.ret()
+        })],
+    );
+    let cases = vec![Fun {
+        atomics: true,
+        count: Some(3),
+        ..f
+    }];
+    check("tc_count", cases, 8);
+}
