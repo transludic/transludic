@@ -286,15 +286,15 @@ fn now_us() -> u64 {
     host::host().time_ns() / 1000
 }
 
-/// CONFIG's limits; on a test's clock (TEST_CLOCK), those of a fine (1 µs) host clock.
-fn limits() -> Limits {
+/// `config`'s limits; on a test's clock (TEST_CLOCK), those of a fine (1 µs) host clock.
+fn limits(config: &Config) -> Limits {
     #[cfg(test)]
     if TEST_CLOCK.get().is_some() {
-        let mut l = CONFIG.limits;
+        let mut l = config.limits;
         l.with_step(1);
         return l;
     }
-    CONFIG.limits
+    config.limits
 }
 
 /// A spinning poll's or yield's wait: `wait` µs with the GIL let go. A test's clock
@@ -439,7 +439,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
     }
     let mut streak = STREAK.get();
     let gap = entered.saturating_sub(streak.last);
-    let l = limits();
+    let l = limits(config);
     let gap_limit = match what {
         Poll::Peek => l.gap_us,
         Poll::Yield => l.yield_gap_us,
@@ -505,7 +505,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
         return false;
     }
     let now = now_us();
-    let limits = limits();
+    let limits = limits(config);
     let mut streak = YIELD_STREAK.get();
     let gap = now.saturating_sub(streak.last);
     let (spinning, ended) = streak.poll(now, limits.spin_us, limits.yield_gap_us);

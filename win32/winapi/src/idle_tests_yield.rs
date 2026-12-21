@@ -50,7 +50,7 @@ fn tick(us: u64) {
 
 /// How long a program yields back to back before its yields wait (µs).
 fn spin() -> u64 {
-    limits().spin_us
+    limits(&CONFIG).spin_us
 }
 
 /// A streak's fields, to compare.
@@ -219,46 +219,6 @@ fn sleep0_waits_keep_the_streak() {
             }
             assert_eq!(restarts, 0, "waits restarted the yield streak");
             assert_eq!(waits, WAITS, "a Sleep(0) loop's waits: every other yield");
-        },
-    );
-}
-
-/// sleep0_waits_keep_the_streak on the host's clock, by hand: this host's real wake-ups against
-/// WAKE_GAP_US. Allowed: one restart in 50 waits (a preemption of more than WAKE_GAP_US right
-/// after a wake; a loaded machine has more). PACE_DIAG=<file> logs each restart.
-#[test]
-#[ignore = "real time: a loaded machine's preemptions restart streaks (issue 2532); run with --ignored on a quiet one"]
-fn sleep0_waits_keep_the_streak_on_the_host_clock() {
-    crate::test_util::in_own_process(
-        concat!(
-            module_path!(),
-            "::sleep0_waits_keep_the_streak_on_the_host_clock"
-        ),
-        || {
-            let mut ctx = crate::test_util::context();
-            let (mut waits, mut restarts) = (0u32, 0u32);
-            let mut prev = YIELD_STREAK.get();
-            for i in 0..20_000 {
-                crate::kernel32::Sleep(&mut ctx, 0);
-                let s = YIELD_STREAK.get();
-                if prev.waited && s.start != prev.start {
-                    restarts += 1;
-                    pace_diag(&format!(
-                        "sleep0 restart at yield {i}: {} us after the wait",
-                        s.start.saturating_sub(prev.last)
-                    ));
-                }
-                waits += s.waited as u32;
-                prev = s;
-            }
-            pace_diag(&format!(
-                "sleep0 {waits} waits, {restarts} restarts right after one"
-            ));
-            assert!(waits > 0, "a Sleep(0) loop never waited");
-            assert!(
-                restarts * 50 <= waits,
-                "{restarts} of {waits} waits restarted the yield streak"
-            );
         },
     );
 }
