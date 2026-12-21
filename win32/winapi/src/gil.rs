@@ -101,15 +101,31 @@ pub enum Mode {
 
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
 
+/// Whether THESEUS_DETERMINISTIC asks for deterministic turns (bot.rs `deterministic_init`):
+/// set, not empty and not "0". They need the parked turns (`parked`), so it takes effect on
+/// x86-64 Linux only; elsewhere it is ignored, with a warning (lib.rs's bot stub), and
+/// THESEUS_THREADS keeps its meaning.
+pub fn deterministic_asked() -> bool {
+    host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 pub fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let m = match host::env_var("THESEUS_THREADS").as_deref() {
             Some("parallel") => Mode::Parallel,
             _ => Mode::Turn,
         };
-        // An empty THESEUS_BOT is no bot, as bot.rs reads it.
+        // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
+        // bots' turns without a bot (bot.rs deterministic_init).
         if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
             log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
+            return Mode::Turn;
+        }
+        if m != Mode::Turn
+            && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && deterministic_asked()
+        {
+            log::warn!("THESEUS_THREADS={m:?} ignored: THESEUS_DETERMINISTIC=1 takes turns");
             return Mode::Turn;
         }
         // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
@@ -1527,6 +1543,38 @@ mod tests {
             super::blocking(|| ());
             t.join().unwrap();
             assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    /// THESEUS_DETERMINISTIC=1 takes turns whatever THESEUS_THREADS says (issue 2480): threads
+    /// running in parallel would interleave in host order.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn deterministic_switch_overrides_parallel() {
+        in_own_process(
+            "gil::tests::deterministic_switch_overrides_parallel",
+            || {
+                unsafe {
+                    envvar::remove_var("THESEUS_BOT");
+                    envvar::set_var("THESEUS_THREADS", "parallel");
+                    envvar::set_var("THESEUS_DETERMINISTIC", "1");
+                }
+                assert!(!super::parallel());
+            },
+        );
+    }
+
+    /// THESEUS_DETERMINISTIC=0 is off: THESEUS_THREADS=parallel stays parallel.
+    #[test]
+    fn deterministic_zero_keeps_parallel() {
+        in_own_process("gil::tests::deterministic_zero_keeps_parallel", || {
+            unsafe {
+                envvar::remove_var("THESEUS_BOT");
+                envvar::set_var("THESEUS_THREADS", "parallel");
+                envvar::set_var("THESEUS_DETERMINISTIC", "0");
+            }
+            assert!(!super::deterministic_asked());
+            assert!(super::parallel());
         });
     }
 

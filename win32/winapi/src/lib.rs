@@ -17,7 +17,16 @@ pub mod bot {
     pub fn on() -> bool {
         false
     }
-    pub fn init() {}
+    /// Deterministic turns (bot.rs `deterministic_init`) need gil.rs's parked turns: Linux
+    /// x86-64 only. Elsewhere the switch has no effect at all (gil::mode doesn't apply it
+    /// either), which this says.
+    pub fn init() {
+        if crate::gil::deterministic_asked() {
+            log::warn!(
+                "THESEUS_DETERMINISTIC=1 ignored: deterministic turns are Linux x86-64 only; threads keep THESEUS_THREADS's mode, in host order"
+            );
+        }
+    }
     pub fn wants_frame() -> bool {
         false
     }
