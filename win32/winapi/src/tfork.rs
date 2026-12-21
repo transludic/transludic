@@ -453,8 +453,13 @@ mod tests {
     #[test]
     fn fork_waits_for_a_new_thread() {
         in_own_process("tfork::tests::fork_waits_for_a_new_thread", || {
+            // Hang guards only (issue 2548), as generous as a loaded host needs (a thread
+            // unscheduled for seconds): fork's wait (60 s, was 5 s) can't be an event wait,
+            // fork polls for the threads, and the watchdog is past it, below in_own_process's
+            // 300 s limit. What's tested is the order: the fork comes after the slow thread
+            // registers (`registered`), however long that takes.
             std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_secs(120));
                 eprintln!("the test timed out");
                 std::process::exit(3);
             });
@@ -466,7 +471,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 crate::gil::thread_body(ticket, || {});
             });
-            let pid = super::fork(std::time::Duration::from_secs(5)).unwrap();
+            let pid = super::fork(std::time::Duration::from_secs(60)).unwrap();
             if pid == 0 {
                 unsafe { libc::_exit(0) };
             }
