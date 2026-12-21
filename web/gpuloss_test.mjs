@@ -18,6 +18,7 @@ const ts = async (name, fix = (c) => c) => {
   writeFileSync(join(dir, `${name}.js`), fix(code));
 };
 await ts("gpuloss");
+await ts("pauseclock"); // gpuloss.ts: the page's running time (RunningTime, afterRunning)
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
@@ -94,7 +95,7 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e.reloaded, [], "hidden time doesn't count");
   e.setRunning(true);
   // A freeze: the clock jumps a minute between two checks (timers don't catch up: one fires);
-  // at most MAX_STEP_MS of it counts.
+  // at most STEP_MS of it counts (pauseclock.ts RunningTime).
   e.t += 60_000;
   for (const tm of e.timers.values()) tm.due = e.t;
   await e.advance(100);
@@ -296,7 +297,7 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   });
   assert.equal((await verifyWebGpu(gpuDev(() => Promise.resolve(), [51, 102, 153, 255]))).ok, true);
   assert.equal((await verifyWebGpu(gpuDev(() => Promise.resolve(), [0, 0, 0, 0]))).ok, false);
-  assert.equal((await verifyWebGpu(gpuDev(() => new Promise(() => {}), [51, 102, 153, 255]), 50)).ok, false, "no read-back in time");
+  // (No read-back in time: section 9, on a clock moved by hand.)
 
   const added = [];
   const doc = {
@@ -436,6 +437,156 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   const webgl = await lossLoop(150, "WebGL context", null);
   assert.equal(webgl.e.reloaded.length, 0, "a loss with no fallback never reloads on the loss cap\n" + webgl.e.logs.join("\n"));
   assert.equal(webgl.made, GpuLoss.MAX_LOSSES + 1, "each WebGL context loss recovers in place");
+}
+
+// 9. The page's running time (pauseclock.ts; deusex-web issue 2619): a wait that decides for good
+// counts only the time the page ran, so a page frozen (its browser process suspended) or hidden while
+// it waits doesn't use it up, and the answer it gets when it wakes decides.
+const { RunningTime, afterRunning, pageRunning, STEP_MS } = await import(join(dir, "pauseclock.js"));
+// The page frozen for `ms`: its clock jumps, and each due timer fires once when it wakes (a browser
+// doesn't catch up an interval's missed ticks).
+const freezeFor = (e, ms) => {
+  e.t += ms;
+  for (const tm of e.timers.values()) tm.due = Math.max(tm.due, e.t);
+};
+{
+  // RunningTime: the page's running time counts, a hidden page's doesn't, a jump counts one step.
+  const e = env(), r = new RunningTime(e);
+  e.t = 200;
+  assert.equal(r.check(), 200);
+  e.t = 300_000;
+  assert.equal(r.check(), 200 + STEP_MS, "a jump counts at most STEP_MS");
+  e.setRunning(false);
+  e.t = 300_100;
+  assert.equal(r.check(), 450, "hidden or paused time doesn't count");
+  e.setRunning(true);
+  e.t = 300_150;
+  assert.equal(r.check(), 500, "counted from the last check, not from when the page was hidden");
+  e.t = 300_100;
+  assert.equal(r.check(), 500, "a clock read that goes back counts nothing");
+}
+{
+  // afterRunning: done after `ms` of running time; its check stops then, or when cancelled.
+  const e = env();
+  let fired = false;
+  afterRunning(e, 1000).done.then(() => (fired = true));
+  await e.advance(750);
+  assert.equal(fired, false);
+  await e.advance(250);
+  assert.equal(fired, true, "after 1000 ms of running time");
+  assert.equal(e.timers.size, 0, "its check stops");
+  const e2 = env();
+  let fired2 = false;
+  const w2 = afterRunning(e2, 1000);
+  w2.done.then(() => (fired2 = true));
+  w2.cancel();
+  assert.equal(e2.timers.size, 0);
+  await e2.advance(5000);
+  assert.equal(fired2, false, "cancelled");
+}
+{
+  // pageRunning: visible, and the program not paused (lifecycle.ts pauseState).
+  const saved = { document: globalThis.document, pauseState: globalThis.pauseState };
+  try {
+    delete globalThis.document;
+    delete globalThis.pauseState;
+    assert.equal(pageRunning(), true, "no document (a worker, node): runs");
+    globalThis.document = { visibilityState: "hidden" };
+    assert.equal(pageRunning(), false, "hidden");
+    globalThis.document = { visibilityState: "visible" };
+    assert.equal(pageRunning(), true);
+    globalThis.pauseState = () => ({ paused: true });
+    assert.equal(pageRunning(), false, "the program paused (the menu, a harness)");
+    globalThis.pauseState = () => ({ paused: false });
+    assert.equal(pageRunning(), true);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
+  }
+}
+{
+  // verifyWebGpu: the read-back within 5000 ms of the page's running time.
+  const OK = [51, 102, 153, 255];
+  const dev = (map) => ({
+    lost: new Promise(() => {}),
+    createTexture: () => ({ createView: () => ({}), destroy() {} }),
+    createBuffer: () => ({ mapAsync: map, getMappedRange: () => new Uint8Array(OK).buffer, unmap() {}, destroy() {} }),
+    createCommandEncoder: () => ({ beginRenderPass: () => ({ end() {} }), copyTextureToBuffer() {}, finish: () => ({}) }),
+    queue: { submit() {} },
+  });
+  // A check whose read-back answers when the test says (`answer`); `verdict` once it decides.
+  const check = (e) => {
+    const c = { verdict: undefined };
+    c.done = verifyWebGpu(dev(() => new Promise((r) => (c.answer = r))), 5000, e).then((v) => (c.verdict = v));
+    return c;
+  };
+  {
+    // Issue 2619 (crysweb18 a2): the page asked for the read-back, then froze for 357 s; the answer
+    // came as it woke. WebGPU draws.
+    const e = env(), c = check(e);
+    await e.advance(500);
+    freezeFor(e, 357_000);
+    await e.advance(500);
+    assert.equal(c.verdict, undefined, "a freeze isn't running time");
+    c.answer();
+    await c.done;
+    assert.equal(c.verdict.ok, true, c.verdict.why);
+    assert.equal(e.timers.size, 0, "the wait's check stops with the answer");
+  }
+  {
+    // A late answer still decides: 4500 ms of running time, a freeze, then the read-back.
+    const e = env(), c = check(e);
+    await e.advance(4500);
+    freezeFor(e, 60_000);
+    await e.advance(0);
+    assert.equal(c.verdict, undefined);
+    c.answer();
+    await c.done;
+    assert.equal(c.verdict.ok, true, c.verdict.why);
+  }
+  {
+    // Hidden from the start: no time counts until the page shows; then 5000 ms of it, and no more.
+    const e = env({ running: false }), c = check(e);
+    await e.advance(60_000);
+    assert.equal(c.verdict, undefined, "hidden time doesn't count");
+    e.setRunning(true);
+    await e.advance(4750);
+    assert.equal(c.verdict, undefined);
+    await e.advance(250);
+    assert.equal(c.verdict?.ok, false, "no read-back in 5000 ms of running time");
+    assert.match(c.verdict.why, /no read-back in 5000 ms of the page's running time \(65000 ms in all\)/);
+    assert.equal(e.timers.size, 0);
+  }
+}
+{
+  // GpuLoss: a new device that comes as the page wakes from a freeze is used; the wall clock's
+  // RECREATE_MS (passed in the freeze) doesn't reload onto the fallback.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  let answer;
+  const done = g.lost("WebGPU device", () => new Promise((r) => (answer = r)), { d3d9: "gl" });
+  await e.advance(1000);
+  freezeFor(e, 60_000);
+  await e.advance(100);
+  assert.deepEqual(e.reloaded, [], "a freeze isn't the recreate's running time");
+  answer(true);
+  await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  Atomics.store(w, 0, DEVICE_OK);
+  await e.advance(200);
+  await done;
+  assert.equal(g.outcome, "in-place");
+  assert.deepEqual(e.reloaded, []);
+  assert.equal(e.timers.size, 0, "the recreate's wait stopped with the answer");
+  // Hidden while recreating: waited for; once shown, RECREATE_MS of running time, then the fallback.
+  const e2 = env({ running: false }), g2 = new GpuLoss(e2);
+  g2.attach(word());
+  const done2 = g2.lost("WebGPU device", () => new Promise(() => {}), { d3d9: "gl" });
+  await e2.advance(GpuLoss.RECREATE_MS * 2);
+  assert.deepEqual(e2.reloaded, [], "hidden time isn't the recreate's");
+  e2.setRunning(true);
+  await e2.advance(GpuLoss.RECREATE_MS);
+  await done2;
+  assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
 }
 
 console.log("gpuloss_test: ok");

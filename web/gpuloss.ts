@@ -19,8 +19,11 @@
  * LOSS_WINDOW_MS; WebGPU: the reload falls back to WebGL; a loss with no fallback, such as a WebGL
  * context, keeps recovering in place), or a program that shows it
  * won't Reset: it polled (TestCooperativeLevel, Present) RESET_POLLS times since DEVICE_NOT_RESET
- * and RESET_MS of the page's running time passed (visible, not paused, not frozen). A program
+ * and RESET_MS of the page's running time passed (visible, not paused, not frozen: pauseclock.ts
+ * RunningTime). A program
  * that makes no d3d9 calls (paused, waiting for focus) is idle, not stuck: it's waited for. */
+
+import { afterRunning, pageEnv, pageRunning, RunningTime, type RunEnv } from "./pauseclock.js";
 
 export const DEVICE_OK = 0;
 export const DEVICE_LOST = 1;
@@ -51,10 +54,7 @@ export class GpuLoss {
   static readonly RESET_MS = 10_000;
   /** ...and the polls (TestCooperativeLevel, Present) it makes meanwhile without one. */
   static readonly RESET_POLLS = 300;
-  /** At most this much of an interval between two checks counts as running time: a frozen
-   * page (a suspended process, a throttled tab) jumps the clock when it wakes. */
-  static readonly MAX_STEP_MS = 250;
-  /** The page's time to get a device or the context back. */
+  /** The page's running time (pauseclock.ts afterRunning) to get a device or the context back. */
   static readonly RECREATE_MS = 15_000;
   /** More reloads than this within RELOAD_WINDOW_MS: stop, and say so. */
   static readonly MAX_RELOADS = 3;
@@ -125,15 +125,14 @@ export class GpuLoss {
     env.log(`GPU recovery: the ${what} was lost: the program is told its device is lost`);
     let ok = false;
     try {
-      ok = await Promise.race([
-        recreate(),
-        new Promise<boolean>((done) => {
-          const id = env.setInterval(() => {
-            env.clearInterval(id);
-            done(false);
-          }, GpuLoss.RECREATE_MS);
-        }),
-      ]);
+      // Running time, not the wall clock's: a page frozen meanwhile (issue 2619) would otherwise
+      // reload onto its fallback as it wakes, before the answer that came with it.
+      const timeout = afterRunning(env, GpuLoss.RECREATE_MS);
+      try {
+        ok = await Promise.race([recreate(), timeout.done.then(() => false)]);
+      } finally {
+        timeout.cancel();
+      }
     } catch (e) {
       env.log(`GPU recovery: ${e}`);
     }
@@ -145,12 +144,10 @@ export class GpuLoss {
     Atomics.store(word, 0, DEVICE_NOT_RESET);
     env.log(`GPU recovery: a new ${what} after ${Math.round(env.now() - start)} ms: waiting for the program's Reset`);
     await new Promise<void>((done) => {
-      let ran = 0;
-      let last = env.now();
+      const running = new RunningTime(env);
       const id = env.setInterval(() => {
         const now = env.now();
-        if (env.running()) ran += Math.min(now - last, GpuLoss.MAX_STEP_MS);
-        last = now;
+        const ran = running.check();
         const v = Atomics.load(word, 0);
         const state = v & 0xff, polls = v >>> 8;
         if (this.pending) {
@@ -328,8 +325,13 @@ export function verifyWebGL(make: () => HTMLCanvasElement = () => document.creat
   }
 }
 
-/** WebGPU: a 4x4 texture cleared by a render pass, copied out and read back (within `ms`). */
-export async function verifyWebGpu(device: any, ms = 5000): Promise<Verdict> {
+/** WebGPU: a 4x4 texture cleared by a render pass, copied out and read back within `ms` of the page's
+ * running time (pauseclock.ts: not while it is hidden, paused or frozen). A page frozen while it
+ * waits (its browser process suspended, a blocked main thread) gets the read-back when it wakes, and
+ * the read-back decides (deusex-web issue 2619: a wall-clock 5 s ran out across a 357 s freeze, and
+ * the session ran on WebGL). `env`: the page's clock and timers (tests: their own). */
+export async function verifyWebGpu(device: any, ms = 5000, env: RunEnv = pageEnv): Promise<Verdict> {
+  let budget: { done: Promise<void>; cancel(): void } | undefined;
   try {
     const G = (globalThis as any).GPUTextureUsage ?? { COPY_SRC: 1, RENDER_ATTACHMENT: 16 };
     const B = (globalThis as any).GPUBufferUsage ?? { MAP_READ: 1, COPY_DST: 8 };
@@ -339,13 +341,13 @@ export async function verifyWebGpu(device: any, ms = 5000): Promise<Verdict> {
     enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0.2, g: 0.4, b: 0.6, a: 1 } }] }).end();
     enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: 256 }, [4, 4, 1]);
     device.queue.submit([enc.finish()]);
-    let timer: unknown;
+    const start = env.now();
+    budget = afterRunning(env, ms);
     const mapped = await Promise.race([
       settle(buf.mapAsync((globalThis as any).GPUMapMode?.READ ?? 1), "mapAsync (verify)", device, () => {}),
-      new Promise((done) => (timer = setTimeout(() => done("timeout"), ms))),
+      budget.done.then(() => "timeout" as const),
     ]);
-    clearTimeout(timer as any);
-    if (mapped === "timeout") return { ok: false, why: `WebGPU: no read-back in ${ms} ms` };
+    if (mapped === "timeout") return { ok: false, why: `WebGPU: no read-back in ${ms} ms of the page's running time (${Math.round(env.now() - start)} ms in all)` };
     if (mapped === REJECTED) return { ok: false, why: "WebGPU: the read-back failed" };
     const px = new Uint8Array(buf.getMappedRange()).slice(0, 4);
     buf.unmap();
@@ -354,6 +356,8 @@ export async function verifyWebGpu(device: any, ms = 5000): Promise<Verdict> {
     return close(px, [51, 102, 153, 255]) ? { ok: true, why: "" } : { ok: false, why: `WebGPU read back ${[...px].join(",")}, not the colour cleared` };
   } catch (e) {
     return { ok: false, why: `WebGPU: ${e}` };
+  } finally {
+    budget?.cancel();
   }
 }
 
@@ -430,7 +434,7 @@ function browserEnv(): LossEnv {
       }, 1500);
     },
     now: () => performance.now(),
-    running: () => document.visibilityState === "visible" && !((globalThis as any).pauseState?.().paused ?? false),
+    running: pageRunning,
     setInterval: (f, ms) => setInterval(f, ms),
     clearInterval: (id) => clearInterval(id as any),
     reloads: {
