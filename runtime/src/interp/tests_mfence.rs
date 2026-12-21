@@ -62,7 +62,10 @@ fn call(ctx: &mut Context, at: u32, esp: u32) -> u32 {
 
 /// How long a thread waits in meet for the other before the test fails (issue 2669): a partner
 /// that panicked or stopped never arrives, and an unbounded spin then ran on to gate 2c's
-/// 1800 s timeout. Two minutes is far past any one round, even descheduled at load 56.
+/// 1800 s timeout. Two minutes is far past any one round, even descheduled at load 56. It and
+/// the litmus's limits are wall-clock (issue 2675), so a run frozen for longer than that (a
+/// cgroup freeze of its slice, not a move to E-cores) fails here or ends its batch early;
+/// gate 2c's dxbulk jobs aren't frozen by quiet.sh, which freezes only other dxsmoke units.
 const MEET_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Both threads arrive, then go on together: the later arrival's add lets both out, so they
@@ -151,12 +154,12 @@ fn both_zero(fence: bool, rounds: u32, limit: std::time::Duration) -> u32 {
 /// (nothing runs between a thread's store and its load) mfence runs none. Those counts are this
 /// implementation's design; the SDM asks only that mfence be a full store-load barrier, which
 /// one SeqCst fence is and the absence of one, with parallel threads and plain host stores,
-/// isn't. The orderings are recorded as the fence's own argument (interp_isa's
-/// host_fence_order), so a weaker ordering fails here on any host, in debug and release. Three
-/// mutants pass here and fail only the release litmus below: a deleted fence call, a
-/// compiler-only fence that keeps the recorded SeqCst, and a host_fence_order that notes SeqCst
-/// but hands the fence a weaker ordering (issue 2669). The record is this thread's own, switched
-/// on around single calls.
+/// isn't. The orderings are noted by interp_isa's host_fence, which runs the fence too, so an
+/// arm that drops the fence or weakens its ordering fails here on any host, in debug and
+/// release. Mutants inside host_fence that note a fence without running it (deleted, a
+/// compiler-only fence, a weaker ordering) pass here and fail only the release litmus below;
+/// a delay in its place (compiler fence plus PAUSE) fails the litmus in most runs, not all
+/// (issues 2669, 2675). The record is this thread's own, switched on around single calls.
 #[test]
 fn mfence_is_a_seqcst_fence_when_parallel() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -200,28 +203,36 @@ fn mfence_orders_store_before_load_in_parallel() {
     // rounds. That shows the harness can tell a fence from none (a no-op mfence would pass), so
     // the run needs it and fails without it (issue 2645). One batch usually does it: 267-2481
     // both-zero rounds in the first 200k at load 51, 81 for a no-op mfence at load 28-35.
-    // While time allows, the run goes on to CONTROL_FLOOR control rounds (issue 2669): broken
-    // fences that still cost something showed 1-9 both-zero rounds against 4-230 for the
-    // control, so a run stopping at the first control hit could pass one. The floor only buys
-    // power; the run needs one control round, so a quiet host (1-914 a batch) that reaches the
-    // time cap still passes on what it saw. Each batch stops at BATCH_LIMIT (issue 2669: one
+    // While time and MAX_BATCHES allow, the run goes on to CONTROL_FLOOR control rounds (issue
+    // 2669): broken fences that still cost something showed 1-9 both-zero rounds against 4-230
+    // for the control, so a run stopping at the first control hit could pass one. The floor only
+    // buys power; the run needs one control round, so a quiet host (1-914 a batch) that reaches
+    // a cap still passes on what it saw, and the dekker line says the floor wasn't reached
+    // (issue 2675). MAX_BATCHES is 200, not 40: a loaded pair takes about 0.1-0.15 s, and 40
+    // ended low-rate runs after 5.5 s with 65 control rounds. Each batch stops at BATCH_LIMIT (issue 2669: one
     // batch at load 56, pinned, ran past 150 s), so the whole run is bounded at about 2 minutes.
     const CONTROL_FLOOR: u32 = 100;
     const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     const BATCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+    const MAX_BATCHES: u32 = 200;
     let started = std::time::Instant::now();
     let (mut plain, mut fenced, mut batches) = (0, 0, 0);
     let mut slowest = std::time::Duration::ZERO;
-    while plain < CONTROL_FLOOR && batches < 40 && started.elapsed() < RUN_LIMIT {
+    while plain < CONTROL_FLOOR && batches < MAX_BATCHES && started.elapsed() < RUN_LIMIT {
         let batch = std::time::Instant::now();
         plain += both_zero(false, 200_000, BATCH_LIMIT);
         fenced += both_zero(true, 200_000, BATCH_LIMIT);
         slowest = slowest.max(batch.elapsed());
         batches += 1;
     }
+    let floor = if plain < CONTROL_FLOOR {
+        format!(", control floor {CONTROL_FLOOR} not reached")
+    } else {
+        String::new()
+    };
     eprintln!(
         "dekker: both read 0 in {plain} rounds with lfence, {fenced} with mfence ({batches} \
-         batches of up to 200k each, slowest pair {slowest:.1?}, {:.1?} in all)",
+         batches of up to 200k each, slowest pair {slowest:.1?}, {:.1?} in all{floor})",
         started.elapsed()
     );
     assert_eq!(
