@@ -66,7 +66,7 @@ assert.deepEqual(runEnv(undefined), []);
   const asked = [];
   const answer = (status, body) => async (url) => {
     asked.push(url);
-    return { ok: status >= 200 && status < 300, status, text: async () => body };
+    return { ok: status >= 200 && status < 300, status, body: new Response(body).body };
   };
   const envOf = (q) => envParams(p(q));
   // Nothing asked for: nothing fetched.
@@ -81,11 +81,17 @@ assert.deepEqual(runEnv(undefined), []);
   asked.length = 0;
   await inputFromUrl(envOf("env.THESEUS_INPUT_URL=a.input&env.THESEUS_INPUT_URL=/r/b.input"), base, answer(200, "wait:1"));
   assert.deepEqual(asked, ["https://games.example/r/b.input"]);
-  // An inline route wins, in either order, and nothing is fetched.
+  // An inline route wins, in either order, nothing is fetched, and the console says so.
   asked.length = 0;
+  const warned = [];
+  const warn = console.warn;
+  console.warn = (m) => warned.push(m);
   assert.deepEqual(await inputFromUrl(envOf("env.THESEUS_INPUT=wait:1&env.THESEUS_INPUT_URL=r.input"), base, answer(200, "x")), []);
   assert.deepEqual(await inputFromUrl(envOf("env.THESEUS_INPUT_URL=r.input&env.UTSUSHI_INPUT=wait:1"), base, answer(200, "x")), []);
+  assert.deepEqual(await inputFromUrl(envOf("env.THESEUS_INPUT=wait:1"), base, answer(200, "x")), []);
+  console.warn = warn;
   assert.deepEqual(asked, []);
+  assert.deepEqual(warned, Array(2).fill("THESEUS_INPUT_URL r.input: ignored, THESEUS_INPUT is set"));
   // Failures: the URL in the message, never a silent run without the route.
   const fails = async (q, fetchFn, re) => {
     await assert.rejects(inputFromUrl(envOf(q), base, fetchFn), (e) => {
@@ -95,11 +101,58 @@ assert.deepEqual(runEnv(undefined), []);
   };
   await fails("env.THESEUS_INPUT_URL=https://other.example/r.input", answer(200, "x"), /THESEUS_INPUT_URL https:\/\/other\.example\/r\.input: not the page's origin \(https:\/\/games\.example\)/);
   await fails("env.THESEUS_INPUT_URL=//other.example/r.input", answer(200, "x"), /other\.example\/r\.input: not the page's origin/);
-  assert.deepEqual(asked, [], "another origin is refused before any fetch");
+  // The same host on another scheme or port is another origin too.
+  await fails("env.THESEUS_INPUT_URL=http://games.example/r.input", answer(200, "x"), /http:\/\/games\.example\/r\.input: not the page's origin/);
+  await fails("env.THESEUS_INPUT_URL=https://games.example:8443/r.input", answer(200, "x"), /:8443\/r\.input: not the page's origin/);
+  // A malformed URL names the variable.
+  await fails("env.THESEUS_INPUT_URL=https://[bad/r.input", answer(200, "x"), /^THESEUS_INPUT_URL https:\/\/\[bad\/r\.input: not a valid URL$/);
+  assert.deepEqual(asked, [], "refused before any fetch");
+  await fails("env.THESEUS_INPUT_URL=r.input", answer(200, " \n"), /r\.input: empty, no route in it/);
   await fails("env.THESEUS_INPUT_URL=routes/gone.input", answer(404, "Not found"), /THESEUS_INPUT_URL https:\/\/games\.example\/crysis\/routes\/gone\.input: HTTP 404/);
   await fails("env.THESEUS_INPUT_URL=r.input", async () => { throw new TypeError("Failed to fetch"); }, /THESEUS_INPUT_URL https:\/\/games\.example\/crysis\/r\.input: TypeError: Failed to fetch/);
   await fails("env.THESEUS_INPUT_URL=r.input", answer(200, "<!doctype html><title>x</title>"), /r\.input: an HTML page, not a route/);
-  // host.ts asks for it after the ?env. variables, with the page's URL as the base.
-  assert.match(host, /for \(const \[key, value\] of envParams\(params\)\) env\.push\(\[key, value\]\);\n(\s*\/\/.*\n)*\s*env\.push\(\.\.\.\(await inputFromUrl\(env, location\.href, /, "host.ts: THESEUS_INPUT_URL after ?env.");
+  // With the platform's fetch and a real server: a redirect (even one ending in a good route), an
+  // answer or a body that never comes, and a file too long for a route are refused; a route in
+  // several chunks, split inside a character, is read whole.
+  {
+    const { createServer } = await import("node:http");
+    const { ROUTE_MAX_BYTES } = await import("./envname.ts");
+    let sent = 0;
+    const server = createServer((req, res) => {
+      if (req.url === "/moved") res.writeHead(302, { location: "/good" }).end();
+      else if (req.url === "/hang") return;
+      else if (req.url === "/hangbody") res.writeHead(200).write("wait:1 ");
+      else if (req.url === "/endless") {
+        const more = () => {
+          while (!res.destroyed && res.write(Buffer.alloc(65536, "a"))) sent += 65536;
+        };
+        res.on("drain", more);
+        more();
+      } else if (req.url === "/max") res.end("a".repeat(ROUTE_MAX_BYTES));
+      else {
+        const b = Buffer.from("wait:1 type:\u00e9 key:A");
+        const cut = b.indexOf(0xc3) + 1;
+        res.write(b.subarray(0, cut));
+        setTimeout(() => res.end(b.subarray(cut)), 50);
+      }
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const at = `http://127.0.0.1:${server.address().port}`;
+    const get = (path, ms) => inputFromUrl([["THESEUS_INPUT_URL", path]], `${at}/play.html`, (u, init) => fetch(u, init), ms);
+    try {
+      assert.deepEqual(await get("good"), [["THESEUS_INPUT", "wait:1 type:\u00e9 key:A"]]);
+      assert.equal((await get("max"))[0][1].length, ROUTE_MAX_BYTES);
+      await assert.rejects(get("moved"), /THESEUS_INPUT_URL http.*\/moved: TypeError/);
+      await assert.rejects(get("hang", 200), /\/hang: TimeoutError/);
+      await assert.rejects(get("hangbody", 200), /\/hangbody: TimeoutError/);
+      await assert.rejects(get("endless"), /\/endless: Error: longer than 1048576 bytes, not a route/);
+      assert.ok(sent < 64 * ROUTE_MAX_BYTES, "the rest isn't read");
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+  // host.ts passes the request's settings on, and asks for it after the ?env. variables, with the page's URL as the base.
+  assert.match(host, /for \(const \[key, value\] of envParams\(params\)\) env\.push\(\[key, value\]\);\n(\s*\/\/.*\n)*\s*env\.push\(\.\.\.\(await inputFromUrl\(env, location\.href, \(url, init\) => fetch\(url, init\)\)/, "host.ts: THESEUS_INPUT_URL after ?env.");
   console.log("envname_test: THESEUS_INPUT_URL ok");
 }
