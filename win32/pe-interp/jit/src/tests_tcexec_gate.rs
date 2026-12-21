@@ -184,6 +184,13 @@ fn tc_mmx_ops() {
                 a.psraw(mm7, 20)?;
                 a.psrad(mm0, 33)?;
                 a.psrad(mm1, 1)?;
+                // The immediate forms' results, before the count forms overwrite them.
+                for (k, r) in [mm0, mm1, mm2, mm3, mm4, mm5, mm6, mm7]
+                    .into_iter()
+                    .enumerate()
+                {
+                    a.movq(qword_ptr(edi + 8 * k as i32), r)?;
+                }
                 a.movd(mm2, ecx)?;
                 a.pslld(mm3, mm2)?;
                 a.psrlw(mm4, mm2)?;
