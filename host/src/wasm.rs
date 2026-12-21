@@ -7,7 +7,7 @@ use web_sys::wasm_bindgen::prelude::*;
 
 use crate as host;
 // The frame clock (note_wait, frame_busy_ms): frameclock.rs, on every target.
-use crate::frameclock::{frame_busy_ms, note_wait};
+use crate::frameclock::{frame_busy_ms, frame_times, note_wait};
 
 /// Frames the program sent the page (2D renders and GL frames), for test harnesses: frames sent
 /// that the page doesn't show are frames lost on the way; none sent while the page shows none is
@@ -631,7 +631,10 @@ impl Host {
             args.push(&JsValue::from(v));
         }
         if frame {
-            args.push(&JsValue::from(frame_busy_ms()));
+            // host.ts gl_run's workerMs and guestWaitMs.
+            let times = frame_times();
+            args.push(&JsValue::from(times.work));
+            args.push(&JsValue::from(times.guest_wait));
             note_present();
         }
         send_to_host("gl_run", args, 0);
