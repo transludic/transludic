@@ -79,6 +79,14 @@ fn create(ctx: &mut Context, ex: u32, style: u32, rect: [i32; 4], parent: u32) -
 /// handle of its own each. DestroyIcon of one is TRUE.
 #[test]
 fn create_icon_gives_distinct_handles() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::create_icon_gives_distinct_handles"),
+        create_icon_gives_distinct_handles_body,
+    );
+}
+
+fn create_icon_gives_distinct_handles_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     let bits: Vec<u8> = (0..1024u32).map(|i| (111 * i) as u8).collect();

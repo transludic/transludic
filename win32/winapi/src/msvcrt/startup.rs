@@ -724,10 +724,10 @@ mod tests {
         crate::kernel32::init_state(0x40_0000, 0..0);
         crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
         let s = |ctx: &mut runtime::Context, at: u32, text: &str| {
-            for (i, b) in text.bytes().enumerate() {
-                ctx.memory.write::<u8>(at + i as u32, b);
+            // The string's bytes, then its NUL, at at.. (no casts of the length).
+            for (a, b) in (at..).zip(text.bytes().chain([0])) {
+                ctx.memory.write::<u8>(a, b);
             }
-            ctx.memory.write::<u8>(at + text.len() as u32, 0);
             at
         };
 

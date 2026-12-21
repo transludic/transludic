@@ -42,6 +42,11 @@ fn s(ctx: &mut Context, at: u32, text: &str) -> u32 {
 /// MF_HILITE and drop MF_DEFAULT.
 #[test]
 fn menu_flags() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(concat!(module_path!(), "::menu_flags"), menu_flags_body);
+}
+
+fn menu_flags_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     let menu = CreateMenu(ctx);
@@ -90,6 +95,14 @@ fn menu_flags() {
 /// get_menu_item_count (-1 for a handle that isn't a menu).
 #[test]
 fn items_and_state() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::items_and_state"),
+        items_and_state_body,
+    );
+}
+
+fn items_and_state_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     let bar = CreateMenu(ctx);
@@ -139,6 +152,14 @@ fn items_and_state() {
 /// NtUserEnableMenuItem (the previous MF_GRAYED | MF_DISABLED; -1 for no item).
 #[test]
 fn check_and_enable() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::check_and_enable"),
+        check_and_enable_body,
+    );
+}
+
+fn check_and_enable_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     let m = CreatePopupMenu(ctx);
@@ -169,6 +190,14 @@ fn check_and_enable() {
 /// NtUserDeleteMenu).
 #[test]
 fn strings_remove_delete() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::strings_remove_delete"),
+        strings_remove_delete_body,
+    );
+}
+
+fn strings_remove_delete_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     let m = CreateMenu(ctx);
@@ -205,6 +234,14 @@ fn strings_remove_delete() {
 /// MF_END closing each level; an extended (version 1) template isn't read here (0).
 #[test]
 fn load_menu_indirect() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::load_menu_indirect"),
+        load_menu_indirect_body,
+    );
+}
+
+fn load_menu_indirect_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     // version 0, offset 0; POPUP "&File" { "&New" 100; separator; "E&xit" 101 (END) };

@@ -16,6 +16,14 @@ fn setup() -> Context {
 /// (Wine faults reading them); it reserved count * 32 bytes and aborted.
 #[test]
 fn compound_address_garbage_count() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::compound_address_garbage_count"),
+        compound_address_garbage_count_body,
+    );
+}
+
+fn compound_address_garbage_count_body() {
     let mut ctx = setup();
     let (els, sz) = (0x3000, 0x2500);
     ctx.memory.write::<u32>(sz, 0);
@@ -31,6 +39,14 @@ fn compound_address_garbage_count() {
 /// let the copies run past the buffer).
 #[test]
 fn compound_address_sizes_wrap() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::compound_address_sizes_wrap"),
+        compound_address_sizes_wrap_body,
+    );
+}
+
+fn compound_address_sizes_wrap_body() {
     let mut ctx = setup();
     let (els, sz) = (0x3000, 0x2500);
     ctx.memory.write(els, guid_bytes(DPAID_INETW));
@@ -48,6 +64,14 @@ fn compound_address_sizes_wrap() {
 /// GetConnectionSettings' size check wrap.
 #[test]
 fn connection_settings_huge_address_size() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::connection_settings_huge_address_size"),
+        connection_settings_huge_address_size_body,
+    );
+}
+
+fn connection_settings_huge_address_size_body() {
     let mut ctx = setup();
     let conn = 0x2700;
     ctx.memory.write::<[u32; 10]>(
@@ -64,6 +88,17 @@ fn connection_settings_huge_address_size() {
 /// lpAddress is set); the size still counts in GetConnectionSettings' (DPLAYX_SizeOfLobbyDataW).
 #[test]
 fn connection_settings_no_address_large_size() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::connection_settings_no_address_large_size"
+        ),
+        connection_settings_no_address_large_size_body,
+    );
+}
+
+fn connection_settings_no_address_large_size_body() {
     let mut ctx = setup();
     let (conn, sz) = (0x2700, 0x2600);
     ctx.memory
@@ -84,6 +119,14 @@ fn connection_settings_no_address_large_size() {
 /// host list of `count`): 0x200 elements of a type Wine skips are just the DPAID_TotalSize chunk.
 #[test]
 fn compound_address_many_skipped_elements() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::compound_address_many_skipped_elements"),
+        compound_address_many_skipped_elements_body,
+    );
+}
+
+fn compound_address_many_skipped_elements_body() {
     let mut ctx = setup();
     let (els, sz) = (0x3000, 0x2500);
     ctx.memory.write::<u32>(sz, 0);
@@ -98,6 +141,14 @@ fn compound_address_many_skipped_elements() {
 /// a chunk whose data size runs past the address ends the walk after its callback.
 #[test]
 fn enum_address_bad_callback_and_chunk() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::enum_address_bad_callback_and_chunk"),
+        enum_address_bad_callback_and_chunk_body,
+    );
+}
+
+fn enum_address_bad_callback_and_chunk_body() {
     let mut ctx = setup();
     let addr = 0x3000;
     ctx.memory.write(addr, guid_bytes(DPAID_INETW));
