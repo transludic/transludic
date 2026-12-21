@@ -176,6 +176,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvttss2si
             | Cwd
             | Cwde
+            | Cmpxchg
+            | Cmpxchg8b
             | Daa
             | Das
             | Dec
@@ -449,6 +451,7 @@ pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 /// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
 /// front end only as the latter: the interrupt flag, the ports, and a far return's selector
 /// (ignored in a flat DOS module).
+            | Xadd
 pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(

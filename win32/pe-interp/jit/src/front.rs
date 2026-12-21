@@ -3238,6 +3238,13 @@ impl Fe<'_> {
         }
     }
 
+    /// An op wrote `size` bytes at `addr` behind the store-to-load forwarding: nothing known of
+    /// memory, and a code check there, as a store's.
+    fn wrote(&mut self, addr: V, size: u8) {
+        self.mem.clear();
+        self.stores.push((addr, size));
+    }
+
     fn write(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>, v: V) {
         match i.op_kind(n) {
             OpKind::Register => self.set_reg(i.op_register(n), v),
@@ -4082,6 +4089,114 @@ impl Fe<'_> {
                 self.write(i, 0, size, addr, b);
                 self.write(i, 1, size, addr, a);
             }
+            // irops: xadd: the operands' sum to the destination, its old value to the source (SDM
+            // vol. 2D XADD; the same register twice: the sum). lock with memory under
+            // TC_ATOMICS: the atomic add, as Rust mode's gen_locked.
+            Xadd => {
+                let b = self.read(i, 1, size, addr);
+                let (a, locked) = match addr {
+                    Some(at) if self.f.atomics && i.has_lock_prefix() => {
+                        let old = self.emit(Op::Locked {
+                            op: runtime::tcir::LOCKED_ADD,
+                            size,
+                            addr: at,
+                            val: b,
+                        });
+                        self.wrote(at, size);
+                        (old, true)
+                    }
+                    _ => (self.read(i, 0, size, addr), false),
+                };
+                let r = self.bin(Bin::Add, a, b);
+                let r = self.mask(r, size);
+                self.write(i, 1, size, addr, a);
+                if !locked {
+                    self.write(i, 0, size, addr, r);
+                }
+                self.set_pending(Pending {
+                    kind: Fk::Add,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            // irops: cmpxchg: the accumulator against the destination, flags as cmp; equal: the
+            // destination takes the source, else the accumulator the destination (SDM vol. 2A
+            // CMPXCHG). Equal, writing the old value to the accumulator changes nothing.
+            Cmpxchg => {
+                let acc = match size {
+                    1 => Register::AL,
+                    2 => Register::AX,
+                    _ => Register::EAX,
+                };
+                let a = self.get_reg(acc);
+                let s = self.read(i, 1, size, addr);
+                let old = match addr {
+                    Some(at) => {
+                        let old = self.emit(Op::CmpXchg {
+                            locked: self.f.atomics && i.has_lock_prefix(),
+                            size,
+                            addr: at,
+                            expect: a,
+                            new: s,
+                        });
+                        self.wrote(at, size);
+                        self.set_reg(acc, old);
+                        old
+                    }
+                    None => {
+                        let d = self.read(i, 0, size, addr);
+                        let eq = self.bin(Bin::Eq, a, d);
+                        let v = self.emit(Op::Select(eq, s, d));
+                        // The destination last: it may be the accumulator.
+                        self.set_reg(acc, d);
+                        self.write(i, 0, size, addr, v);
+                        d
+                    }
+                };
+                let r = self.bin(Bin::Sub, a, old);
+                let r = self.mask(r, size);
+                self.set_pending(Pending {
+                    kind: Fk::Sub,
+                    size,
+                    a,
+                    b: old,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            // irops: cmpxchg8b: edx:eax against the 8 bytes; equal: they take ecx:ebx, else
+            // edx:eax them; ZF whether equal, the other flags kept (SDM vol. 2A CMPXCHG8B).
+            Cmpxchg8b => {
+                let at = addr.expect("memory operand");
+                let expect = [Register::EAX, Register::EDX].map(|r| self.reg32(r));
+                let new = [Register::EBX, Register::ECX].map(|r| self.reg32(r));
+                let lo = self.emit(Op::CmpXchg8 {
+                    locked: self.f.atomics && i.has_lock_prefix(),
+                    addr: at,
+                    expect,
+                    new,
+                });
+                let hi = self.emit(Op::CmpXchg8Hi(lo));
+                self.wrote(at, 8);
+                let l = self.bin(Bin::Eq, lo, expect[0]);
+                let h = self.bin(Bin::Eq, hi, expect[1]);
+                let eq = self.bin(Bin::And, l, h);
+                let zf = self.binc(Bin::Shl, eq, 6);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !ZF);
+                self.flags = Some(self.bin(Bin::Or, kept, zf));
+                self.pending = None;
+                self.applied = false;
+                self.set_reg32(Register::EAX, lo);
+                self.set_reg32(Register::EDX, hi);
+            }
             Leave => {
                 let ebp = self.reg32(Register::EBP);
                 let v = self.load(4, false, ebp);
@@ -4669,6 +4784,9 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Pushfd
                 | Mnemonic::Popfd
                 // irops
+                | Mnemonic::Xadd
+                | Mnemonic::Cmpxchg
+                | Mnemonic::Cmpxchg8b
                 | Mnemonic::Xlatb
                 | Mnemonic::Enter
                 | Mnemonic::Aam
@@ -4751,8 +4869,10 @@ pub fn supported(i: &Instruction) -> bool {
     // irops: lock only on the read-modify-writes to memory that lower as Op::Locked (Rust
     // mode's gen_locked forms; the others stay refused).
     if i.has_lock_prefix()
-        && !(matches!(i.mnemonic(), Add | Sub | And | Or | Xor | Inc | Dec)
-            && i.op0_kind() == OpKind::Memory)
+        && !(matches!(
+            i.mnemonic(),
+            Add | Sub | And | Or | Xor | Inc | Dec | Xadd | Cmpxchg | Cmpxchg8b
+        ) && i.op0_kind() == OpKind::Memory)
     {
         return false;
     }
@@ -4789,6 +4909,7 @@ pub fn supported(i: &Instruction) -> bool {
                 && i.memory_base() == Register::EBX;
         }
         Enter => return i.code() == Code::Enterd_imm16_imm8,
+        Cmpxchg8b => return i.op0_kind() == OpKind::Memory && mem_ok(i),
         Aam | Aad | Aaa | Aas | Daa | Das | In | Out | Cli | Sti => return true,
         _ => {}
     }
@@ -4857,6 +4978,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Bsf
             | Bsr
             | Tzcnt
+            | Xadd
+            | Cmpxchg
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -5447,6 +5570,16 @@ pub mod tcfn {
         )
     }
 
+    /// Why `form` refuses an instruction `supported` doesn't take: a lock prefix on a form
+    /// lowered without it is a reason of its own.
+    fn unsupported(i: &Instruction) -> &'static str {
+        if i.has_lock_prefix() {
+            "unsupported lock"
+        } else {
+            "unsupported"
+        }
+    }
+
     /// Every instruction of the blocks `form` refuses for itself ("unsupported", "control
     /// flow"), not only the first: what keeps a function out of IR mode (tc's coverage report).
     pub fn blockers(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
@@ -5455,7 +5588,7 @@ pub mod tcfn {
             let i = &tc_flat_segment(*i);
             match end_of(i) {
                 _ if is_trap(i) || is_rep_string(i) => {}
-                None if !supported(i) => v.push(("unsupported", i.mnemonic())),
+                None if !supported(i) => v.push((unsupported(i), i.mnemonic())),
                 Some(Err(())) => v.push(("control flow", i.mnemonic())),
                 _ => {}
             }
@@ -5558,7 +5691,7 @@ pub mod tcfn {
                 let end = match end_of(i) {
                     None => {
                         if !supported(i) {
-                            return Err(reject(i, "unsupported"));
+                            return Err(reject(i, unsupported(i)));
                         }
                         f.instrs.push(*i);
                         continue;

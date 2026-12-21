@@ -1225,6 +1225,9 @@ impl Fx<'_> {
                 | Op::Fence
                 | Op::Swap { .. }
                 | Op::Locked { .. }
+                | Op::CmpXchg { .. }
+                | Op::CmpXchg8 { .. }
+                | Op::CmpXchg8Hi(_)
                 | Op::PortIn(_)
                 | Op::RepStr { .. }
                 | Op::DivError { .. } => {

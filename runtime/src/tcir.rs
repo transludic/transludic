@@ -409,6 +409,44 @@ pub unsafe extern "C-unwind" fn tcir_locked(
     }
 }
 
+/// lock cmpxchg with memory (jit ir::Op::CmpXchg): guest memory's `size` (1, 2 or 4) bytes at
+/// `addr` become `new`'s low bytes if they were `expect`'s, atomically; the old value back,
+/// zero-extended. Rust mode's `ctx.memory.atomic_cmpxchg` (codegen gen_locked).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_cmpxchg(
+    st: *mut u8,
+    size: u32,
+    addr: u32,
+    expect: u32,
+    new: u32,
+) -> u32 {
+    let m = &unsafe { ctx_of(st) }.memory;
+    match size {
+        1 => m.atomic_cmpxchg::<u8>(addr, expect as u8, new as u8) as u32,
+        2 => m.atomic_cmpxchg::<u16>(addr, expect as u16, new as u16) as u32,
+        _ => m.atomic_cmpxchg::<u32>(addr, expect, new),
+    }
+}
+
+/// lock cmpxchg8b (jit ir::Op::CmpXchg8), as `tcir_cmpxchg` with 8 bytes.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_cmpxchg8b(
+    st: *mut u8,
+    addr: u32,
+    expect: u64,
+    new: u64,
+) -> u64 {
+    unsafe { ctx_of(st) }
+        .memory
+        .atomic_cmpxchg::<u64>(addr, expect, new)
+}
+
 /// `in` from port `port` in Windows code (jit ir::Op::PortIn): Rust mode's runtime::port_in,
 /// the low 16 bits of `port`. The compiled code keeps the operand's size of it.
 #[unsafe(no_mangle)]

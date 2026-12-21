@@ -206,6 +206,26 @@ pub enum Op {
         addr: V,
         val: V,
     },
+    /// irops: cmpxchg with memory: the value is guest memory's `size` bytes at `addr`; they
+    /// become `new` if they were `expect` (both zero-extended). `locked` (a lock prefix under
+    /// TC_ATOMICS): a compare-and-swap, Rust mode's gen_locked, through `tcir_cmpxchg`; else a
+    /// load and, on a match only, a store, as Rust mode's codegen/misc.rs. tc only.
+    CmpXchg {
+        locked: bool,
+        size: u8,
+        addr: V,
+        expect: V,
+        new: V,
+    },
+    /// irops: cmpxchg8b: as CmpXchg with 8 bytes, `expect` and `new` low half first; the value
+    /// is the old low half, `CmpXchg8Hi` of it the high one. tc only.
+    CmpXchg8 {
+        locked: bool,
+        addr: V,
+        expect: [V; 2],
+        new: [V; 2],
+    },
+    CmpXchg8Hi(V),
     /// The i32 as a single (bits), rounded to nearest even (Rust's `as f32`).
     I32ToF32(V),
     /// c ? a : b
@@ -589,7 +609,7 @@ pub struct Region {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HelperOps {
     /// Ops lowered as a call to the runtime helper Rust mode uses: rdtsc, rcp/rsqrt, f2xm1 ..
-    /// fyl2xp1, the x87 images, the atomic swap, rep movs and rep stos, divide errors.
+    /// fyl2xp1, the x87 images, the locked read-modify-writes, rep movs and rep stos, divide errors.
     pub helpers: u32,
     /// Of `helpers`, the divide errors (`Op::DivError`, Context::divide_error in place).
     pub divide: u32,
@@ -615,6 +635,8 @@ impl Region {
                 | Op::FpuImage(..)
                 | Op::Swap { .. }
                 | Op::Locked { .. }
+                | Op::CmpXchg { locked: true, .. }
+                | Op::CmpXchg8 { locked: true, .. }
                 | Op::PortIn(_)
                 | Op::RepStr { .. }
                 | Op::X87(X87::Rt(_)) => h.helpers += 1,
@@ -742,6 +764,19 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && matches!(size, 1 | 2 | 4)
                         && ok_v(*addr, i)
                         && ok_v(*val, i)
+                }
+                Op::CmpXchg {
+                    size,
+                    addr,
+                    expect,
+                    new,
+                    ..
+                } => matches!(size, 1 | 2 | 4) && [addr, expect, new].iter().all(|&&v| ok_v(v, i)),
+                Op::CmpXchg8 {
+                    addr, expect, new, ..
+                } => ok_v(*addr, i) && expect.iter().chain(new).all(|&v| ok_v(v, i)),
+                Op::CmpXchg8Hi(x) => {
+                    ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::CmpXchg8 { .. }))
                 }
                 Op::RdtscHi(x) => ok_v(*x, i) && matches!(b.ops.get(*x as usize), Some(Op::Rdtsc)),
                 Op::Bcd { eax, flags, .. } => ok_v(*eax, i) && ok_v(*flags, i),

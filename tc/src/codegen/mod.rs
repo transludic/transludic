@@ -1655,7 +1655,10 @@ regs.esp = {stack_pointer:#x};
                     match self.try_ir(f, &part, blocks) {
                         Ok(r) => Some(r),
                         Err((why, at)) => {
-                            if matches!(why, "unsupported" | "control flow" | "mmx/sse") {
+                            if matches!(
+                                why,
+                                "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
+                            ) {
                                 ir.blockers.insert(f.entry, Self::ir_blockers(f, blocks));
                             }
                             ir.unlowered.push((f.entry, why, at));
