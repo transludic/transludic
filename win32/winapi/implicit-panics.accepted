@@ -1774,9 +1774,6 @@ kernel32/wide.rs::GetEnvironmentVariableW::arith::lpBuffer.addr+2*iasu32 1
 kernel32/wide.rs::GetEnvironmentVariableW::arith::units.len()asu32+1 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+28 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+32 1
-kernel32/wide.rs::GetFileInformationByHandle::arith::offset+4 1
-kernel32/wide.rs::GetFileInformationByHandle::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
-kernel32/wide.rs::GetFileInformationByHandle::slice::info[offset..offset+4] 1
 kernel32/wide.rs::find_data_w::index::cFileName[i] 1
 kernel32/wide.rs::put_str::arith::buf.addr+iasu32 1
 kernel32/wide.rs::put_str::arith::s.len()+1 1
@@ -2002,7 +1999,6 @@ msvcrt/startup.rs::args::arith::run-1 1
 msvcrt/startup.rs::args::arith::run/2 1
 msvcrt/startup.rs::args::slice::rest[1..] 2
 msvcrt/startup.rs::args::slice::rest[run-1..] 1
-msvcrt/startup.rs::tests::getenv_and_putenv_share_kernel32_env::slice-api::.copy_from_slice(text.as_bytes()) 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
 msvcrt/stdio.rs::_getcwd::arith::buf+bytes.len()asu32 1

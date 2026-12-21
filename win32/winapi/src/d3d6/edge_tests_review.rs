@@ -275,9 +275,12 @@ fn blt_walks_only_the_inside_of_the_surface() {
             // The destination from (2, 2) to near i32::MAX: only (2..4, 2..4) is inside.
             ctx.memory
                 .write::<[i32; 4]>(rect, [2, 2, i32::MAX - 1, i32::MAX - 1]);
-            let start = std::time::Instant::now();
+            // CPU time, not wall time: the walk is work on this thread, and a loaded machine
+            // stretches the wall clock alone (issue 2569).
+            let cpu = crate::test_util::thread_cpu_time();
             assert_eq!(blt(&mut ctx, dst, rect, src, 0, 0, 0, false), DD_OK);
-            assert!(start.elapsed().as_secs() < 5, "walked the whole rectangle");
+            let cpu = crate::test_util::thread_cpu_time() - cpu;
+            assert!(cpu.as_secs() < 5, "walked the whole rectangle: {cpu:?} CPU");
             assert_eq!(ctx.memory.read::<u16>(ddata + 2 * 8 + 2 * 2), 0x1111);
             assert_eq!(ctx.memory.read::<u16>(ddata), 0);
         },

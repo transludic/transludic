@@ -80,36 +80,41 @@ fn file_c_ntdll_imports_are_builtins() {
 /// RtlFreeUnicodeString then zeroes the string.
 #[test]
 fn ansi_to_unicode_and_free() {
-    let mut ctx = setup();
-    let (text, ansi, uni) = (0x1000, 0x1100, 0x1200);
-    put_a(&mut ctx, text, "C:\\tst.tmp");
-    RtlInitAnsiString(&mut ctx, ansi, text);
-    assert_eq!(
-        RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 1),
-        STATUS_SUCCESS
-    );
-    assert_eq!(read_us(&ctx, uni), (20, 22, "C:\\tst.tmp".to_string()));
-    let buf = ctx.memory.read::<u32>(uni + 4);
-    assert_eq!(ctx.memory.read::<u16>(buf + 20), 0, "NUL-terminated");
-    RtlFreeUnicodeString(&mut ctx, uni);
-    assert_eq!(ctx.memory.read::<u32>(uni), 0);
-    assert_eq!(ctx.memory.read::<u32>(uni + 4), 0);
+    in_own_process(
+        concat!(module_path!(), "::ansi_to_unicode_and_free"),
+        || {
+            let mut ctx = setup();
+            let (text, ansi, uni) = (0x1000, 0x1100, 0x1200);
+            put_a(&mut ctx, text, "C:\\tst.tmp");
+            RtlInitAnsiString(&mut ctx, ansi, text);
+            assert_eq!(
+                RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 1),
+                STATUS_SUCCESS
+            );
+            assert_eq!(read_us(&ctx, uni), (20, 22, "C:\\tst.tmp".to_string()));
+            let buf = ctx.memory.read::<u32>(uni + 4);
+            assert_eq!(ctx.memory.read::<u16>(buf + 20), 0, "NUL-terminated");
+            RtlFreeUnicodeString(&mut ctx, uni);
+            assert_eq!(ctx.memory.read::<u32>(uni), 0);
+            assert_eq!(ctx.memory.read::<u32>(uni + 4), 0);
 
-    // The caller's own buffer: 20 bytes hold the text but not its NUL.
-    ctx.memory.write::<u16>(uni, 0);
-    ctx.memory.write::<u16>(uni + 2, 20);
-    ctx.memory.write::<u32>(uni + 4, 0x1400);
-    assert_eq!(
-        RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 0),
-        STATUS_BUFFER_OVERFLOW
+            // The caller's own buffer: 20 bytes hold the text but not its NUL.
+            ctx.memory.write::<u16>(uni, 0);
+            ctx.memory.write::<u16>(uni + 2, 20);
+            ctx.memory.write::<u32>(uni + 4, 0x1400);
+            assert_eq!(
+                RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 0),
+                STATUS_BUFFER_OVERFLOW
+            );
+            assert_eq!(ctx.memory.read::<u16>(uni), 20);
+            ctx.memory.write::<u16>(uni + 2, 22);
+            assert_eq!(
+                RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(read_us(&ctx, uni), (20, 22, "C:\\tst.tmp".to_string()));
+        },
     );
-    assert_eq!(ctx.memory.read::<u16>(uni), 20);
-    ctx.memory.write::<u16>(uni + 2, 22);
-    assert_eq!(
-        RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 0),
-        STATUS_SUCCESS
-    );
-    assert_eq!(read_us(&ctx, uni), (20, 22, "C:\\tst.tmp".to_string()));
 }
 
 /// Rows of ntdll's path.c test_RtlDosPathNameToNtPathName_U table that don't depend on the
@@ -117,69 +122,71 @@ fn ansi_to_unicode_and_free() {
 /// its error paths (NULL, "").
 #[test]
 fn dos_path_to_nt_path() {
-    let mut ctx = setup();
-    let (dos, nt, part) = (0x1000, 0x1400, 0x1410);
-    for (path, want, offset) in [
-        ("c:\\", "\\??\\c:\\", -1),
-        ("c:/foo", "\\??\\c:\\foo", 7),
-        ("c:/foo.", "\\??\\c:\\foo", 7),
-        ("c:/foo/", "\\??\\c:\\foo\\", -1),
-        ("C:/foo/bar", "\\??\\C:\\foo\\bar", 11),
-        ("c:/foo/../bar", "\\??\\c:\\bar", 7),
-        ("\\\\foo", "\\??\\UNC\\foo", -1),
-        ("//foo/", "\\??\\UNC\\foo\\", -1),
-        ("//", "\\??\\UNC\\", -1),
-        ("//./foo/bar", "\\??\\foo\\bar", 8),
-        ("\\\\.\\foo", "\\??\\foo", 4),
-        ("//?/foo/bar", "\\??\\foo\\bar", 8),
-        ("\\\\?\\foo/", "\\??\\foo/", 4),
-        ("\\\\?\\/", "\\??\\/", 4),
-        // path.c 497-501, 526-537: local-device paths, collapsed.
-        ("//.", "\\??\\", -1),
-        ("//./", "\\??\\", -1),
-        ("//.//", "\\??\\", -1),
-        ("//./foo/", "\\??\\foo\\", -1),
-        ("//./foo/.", "\\??\\foo", 4),
-        ("//./foo/..", "\\??\\", -1),
-        ("//./foo. . ", "\\??\\foo", 4),
-        ("//?/foo. . ", "\\??\\foo", 4),
-        ("\\\\.", "\\??\\", -1),
-        ("\\\\.\\", "\\??\\", -1),
-        ("\\\\.\\/", "\\??\\", -1),
-        ("\\\\.\\foo/", "\\??\\foo\\", -1),
-        ("\\\\.\\foo/bar", "\\??\\foo\\bar", 8),
-        ("\\\\.\\foo/.", "\\??\\foo", 4),
-        ("\\\\.\\foo/..", "\\??\\", -1),
-        ("\\\\.\\foo. . ", "\\??\\foo", 4),
-        ("\\\\.\\CONIN$", "\\??\\CONIN$", 4),
-        ("\\\\?", "\\??\\", -1),
-        ("\\\\?\\", "\\??\\", -1),
-    ] {
-        put_w(&mut ctx, dos, path);
-        ctx.memory.write::<u32>(part, 0xdead_beef);
-        assert!(
-            RtlDosPathNameToNtPathName_U(&mut ctx, dos, nt, part, 0),
-            "{path}"
-        );
-        let (len, max, text) = read_us(&ctx, nt);
-        assert_eq!(text, want, "{path}");
-        assert_eq!(usize::from(len), 2 * want.encode_utf16().count(), "{path}");
-        assert!(max >= len + 2, "{path}");
-        let buf = ctx.memory.read::<u32>(nt + 4);
-        let got = ctx.memory.read::<u32>(part);
-        let want_part = if offset < 0 {
-            0
-        } else {
-            buf + 2 * offset as u32
-        };
-        assert_eq!(got, want_part, "{path}: file part");
-        RtlFreeUnicodeString(&mut ctx, nt);
-    }
-    assert!(!RtlDosPathNameToNtPathName_U(&mut ctx, 0, nt, part, 0));
-    put_w(&mut ctx, dos, "");
-    assert!(!RtlDosPathNameToNtPathName_U(&mut ctx, dos, nt, part, 0));
-    put_w(&mut ctx, dos, " "); // path.c 580
-    assert!(!RtlDosPathNameToNtPathName_U(&mut ctx, dos, nt, part, 0));
+    in_own_process(concat!(module_path!(), "::dos_path_to_nt_path"), || {
+        let mut ctx = setup();
+        let (dos, nt, part) = (0x1000, 0x1400, 0x1410);
+        for (path, want, offset) in [
+            ("c:\\", "\\??\\c:\\", -1),
+            ("c:/foo", "\\??\\c:\\foo", 7),
+            ("c:/foo.", "\\??\\c:\\foo", 7),
+            ("c:/foo/", "\\??\\c:\\foo\\", -1),
+            ("C:/foo/bar", "\\??\\C:\\foo\\bar", 11),
+            ("c:/foo/../bar", "\\??\\c:\\bar", 7),
+            ("\\\\foo", "\\??\\UNC\\foo", -1),
+            ("//foo/", "\\??\\UNC\\foo\\", -1),
+            ("//", "\\??\\UNC\\", -1),
+            ("//./foo/bar", "\\??\\foo\\bar", 8),
+            ("\\\\.\\foo", "\\??\\foo", 4),
+            ("//?/foo/bar", "\\??\\foo\\bar", 8),
+            ("\\\\?\\foo/", "\\??\\foo/", 4),
+            ("\\\\?\\/", "\\??\\/", 4),
+            // path.c 497-501, 526-537: local-device paths, collapsed.
+            ("//.", "\\??\\", -1),
+            ("//./", "\\??\\", -1),
+            ("//.//", "\\??\\", -1),
+            ("//./foo/", "\\??\\foo\\", -1),
+            ("//./foo/.", "\\??\\foo", 4),
+            ("//./foo/..", "\\??\\", -1),
+            ("//./foo. . ", "\\??\\foo", 4),
+            ("//?/foo. . ", "\\??\\foo", 4),
+            ("\\\\.", "\\??\\", -1),
+            ("\\\\.\\", "\\??\\", -1),
+            ("\\\\.\\/", "\\??\\", -1),
+            ("\\\\.\\foo/", "\\??\\foo\\", -1),
+            ("\\\\.\\foo/bar", "\\??\\foo\\bar", 8),
+            ("\\\\.\\foo/.", "\\??\\foo", 4),
+            ("\\\\.\\foo/..", "\\??\\", -1),
+            ("\\\\.\\foo. . ", "\\??\\foo", 4),
+            ("\\\\.\\CONIN$", "\\??\\CONIN$", 4),
+            ("\\\\?", "\\??\\", -1),
+            ("\\\\?\\", "\\??\\", -1),
+        ] {
+            put_w(&mut ctx, dos, path);
+            ctx.memory.write::<u32>(part, 0xdead_beef);
+            assert!(
+                RtlDosPathNameToNtPathName_U(&mut ctx, dos, nt, part, 0),
+                "{path}"
+            );
+            let (len, max, text) = read_us(&ctx, nt);
+            assert_eq!(text, want, "{path}");
+            assert_eq!(usize::from(len), 2 * want.encode_utf16().count(), "{path}");
+            assert!(max >= len + 2, "{path}");
+            let buf = ctx.memory.read::<u32>(nt + 4);
+            let got = ctx.memory.read::<u32>(part);
+            let want_part = if offset < 0 {
+                0
+            } else {
+                buf + 2 * offset as u32
+            };
+            assert_eq!(got, want_part, "{path}: file part");
+            RtlFreeUnicodeString(&mut ctx, nt);
+        }
+        assert!(!RtlDosPathNameToNtPathName_U(&mut ctx, 0, nt, part, 0));
+        put_w(&mut ctx, dos, "");
+        assert!(!RtlDosPathNameToNtPathName_U(&mut ctx, dos, nt, part, 0));
+        put_w(&mut ctx, dos, " "); // path.c 580
+        assert!(!RtlDosPathNameToNtPathName_U(&mut ctx, dos, nt, part, 0));
+    });
 }
 
 /// A DOS device name isn't modelled (path.c 493-497: "\\windows\\nul" is "\\??\\nul"): the
@@ -211,39 +218,47 @@ fn dos_device_names_are_faked() {
 /// (0x100 is FALSE: the caller's buffer).
 #[test]
 fn ansi_to_unicode_alloc_failure_and_boolean() {
-    let mut ctx = setup();
-    let (text, ansi, uni) = (0x2000u32, 0x1100, 0x1200);
-    // 0x5000 characters: 0xa002 bytes with the NUL, more than the 32 KB process heap holds.
-    for i in 0..0x5000u32 {
-        ctx.memory.write::<u8>(text + i, b'a');
-    }
-    ctx.memory.write::<u8>(text + 0x5000, 0);
-    RtlInitAnsiString(&mut ctx, ansi, text);
-    ctx.memory.write::<u16>(uni + 2, 0x1234);
-    ctx.memory.write::<u32>(uni + 4, 0xdead_beef);
-    assert_eq!(
-        RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 1),
-        STATUS_NO_MEMORY
-    );
-    assert_eq!(ctx.memory.read::<u16>(uni), 0xa000);
-    assert_eq!(ctx.memory.read::<u16>(uni + 2), 0xa002);
-    assert_eq!(ctx.memory.read::<u32>(uni + 4), 0, "Buffer NULL");
-    RtlFreeUnicodeString(&mut ctx, uni); // frees nothing
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::ansi_to_unicode_alloc_failure_and_boolean"
+        ),
+        || {
+            let mut ctx = setup();
+            let (text, ansi, uni) = (0x2000u32, 0x1100, 0x1200);
+            // 0x5000 characters: 0xa002 bytes with the NUL, more than the 32 KB process heap holds.
+            for i in 0..0x5000u32 {
+                ctx.memory.write::<u8>(text + i, b'a');
+            }
+            ctx.memory.write::<u8>(text + 0x5000, 0);
+            RtlInitAnsiString(&mut ctx, ansi, text);
+            ctx.memory.write::<u16>(uni + 2, 0x1234);
+            ctx.memory.write::<u32>(uni + 4, 0xdead_beef);
+            assert_eq!(
+                RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 1),
+                STATUS_NO_MEMORY
+            );
+            assert_eq!(ctx.memory.read::<u16>(uni), 0xa000);
+            assert_eq!(ctx.memory.read::<u16>(uni + 2), 0xa002);
+            assert_eq!(ctx.memory.read::<u32>(uni + 4), 0, "Buffer NULL");
+            RtlFreeUnicodeString(&mut ctx, uni); // frees nothing
 
-    put_a(&mut ctx, text, "C:\\tst.tmp");
-    RtlInitAnsiString(&mut ctx, ansi, text);
-    ctx.memory.write::<u16>(uni + 2, 22);
-    ctx.memory.write::<u32>(uni + 4, 0x1400);
-    assert_eq!(
-        RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 0x100),
-        STATUS_SUCCESS
+            put_a(&mut ctx, text, "C:\\tst.tmp");
+            RtlInitAnsiString(&mut ctx, ansi, text);
+            ctx.memory.write::<u16>(uni + 2, 22);
+            ctx.memory.write::<u32>(uni + 4, 0x1400);
+            assert_eq!(
+                RtlAnsiStringToUnicodeString(&mut ctx, uni, ansi, 0x100),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                ctx.memory.read::<u32>(uni + 4),
+                0x1400,
+                "the caller's buffer"
+            );
+            assert_eq!(read_us(&ctx, uni), (20, 22, "C:\\tst.tmp".to_string()));
+        },
     );
-    assert_eq!(
-        ctx.memory.read::<u32>(uni + 4),
-        0x1400,
-        "the caller's buffer"
-    );
-    assert_eq!(read_us(&ctx, uni), (20, 22, "C:\\tst.tmp".to_string()));
 }
 
 /// NtCreateFile on the NT name of `file`, OBJ_CASE_INSENSITIVE as file.c's: (status, handle,

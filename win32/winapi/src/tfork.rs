@@ -402,8 +402,13 @@ mod tests {
     #[test]
     fn torn_fork_is_retried() {
         in_own_process("tfork::tests::torn_fork_is_retried", || {
+            // Hang guards only (issue 2548), as generous as a loaded host needs (a thread
+            // unscheduled for seconds): fork's wait for the thread to park again (60 s, was
+            // 5 s) can't be an event wait, fork polls for it, and the watchdog is past it,
+            // below in_own_process's 300 s limit. What's tested is counts: one torn copy, then
+            // a whole one.
             std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_secs(120));
                 eprintln!("the test timed out");
                 std::process::exit(3);
             });
@@ -424,7 +429,7 @@ mod tests {
             *super::AFTER_FORK.lock().unwrap() = Some(Box::new(move || {
                 after.lock().unwrap().take();
             }));
-            let pid = super::fork(std::time::Duration::from_secs(5)).unwrap();
+            let pid = super::fork(std::time::Duration::from_secs(60)).unwrap();
             if pid == 0 {
                 let whole = super::CHILD_WHOLE.load(std::sync::atomic::Ordering::Relaxed);
                 unsafe { libc::_exit(if whole { 0 } else { 1 }) };
@@ -453,8 +458,13 @@ mod tests {
     #[test]
     fn fork_waits_for_a_new_thread() {
         in_own_process("tfork::tests::fork_waits_for_a_new_thread", || {
+            // Hang guards only (issue 2548), as generous as a loaded host needs (a thread
+            // unscheduled for seconds): fork's wait (60 s, was 5 s) can't be an event wait,
+            // fork polls for the threads, and the watchdog is past it, below in_own_process's
+            // 300 s limit. What's tested is the order: the fork comes after the slow thread
+            // registers (`registered`), however long that takes.
             std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_secs(120));
                 eprintln!("the test timed out");
                 std::process::exit(3);
             });
@@ -466,7 +476,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 crate::gil::thread_body(ticket, || {});
             });
-            let pid = super::fork(std::time::Duration::from_secs(5)).unwrap();
+            let pid = super::fork(std::time::Duration::from_secs(60)).unwrap();
             if pid == 0 {
                 unsafe { libc::_exit(0) };
             }

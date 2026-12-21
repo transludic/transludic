@@ -208,9 +208,12 @@ fn exit_thread_ends_its_thread() {
                 t.thread_handle = raw;
                 ExitThread(&mut t, 42);
             });
-            // ExitThread doesn't return: the host thread parks for good. Wait for its end.
+            // ExitThread doesn't return: the host thread parks for good. Wait for its end, with a
+            // 60 s bound only as a hang guard: a loaded machine may be slow to run the thread at
+            // all (issue 2569).
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut ended = false;
-            for _ in 0..500 {
+            while std::time::Instant::now() < end {
                 assert!(GetExitCodeThread(&mut ctx, h, Ptr::new(0x2000)));
                 if ctx.memory.read::<u32>(0x2000) != 259 {
                     ended = true;
@@ -218,7 +221,7 @@ fn exit_thread_ends_its_thread() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(ended, "the thread didn't end");
+            assert!(ended, "the thread didn't end in 60 s");
             assert_eq!(ctx.memory.read::<u32>(0x2000), 42);
             assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0);
         },

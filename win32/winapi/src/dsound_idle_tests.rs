@@ -86,7 +86,7 @@ fn idle_device_keeps_the_queue_at_its_target() {
             assert!(lock().buffers.is_empty());
             for _ in 0..3 {
                 // 60 ms played, as the sleep this was: well over what pump_fills allows for.
-                wait_until_played(target - bytes_in_ms(60));
+                wait_until_played(target.saturating_sub(bytes_in_ms(60)));
                 pump_fills(ctx, "idle device");
             }
             // The mixer thread's top-up takes the same test (a host stream that plays: the
