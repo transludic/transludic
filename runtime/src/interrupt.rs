@@ -74,6 +74,7 @@ pub fn serve(ctx: &mut Context) {
     if let Some(f) = HANDLER.get() {
         f(ctx);
     }
+    crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 }
 
 static PREEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -106,6 +107,7 @@ pub fn quantum_end() {
         Some(f) => f(),
         None => preempt(),
     }
+    crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 }
 
 static SPIN_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -125,6 +127,7 @@ pub fn spin_wait() {
             return;
         }
         f();
+        crate::code_epoch::bump(crate::code_epoch::Site::Turn);
     }
 }
 
@@ -195,7 +198,12 @@ impl Drop for GuestRun {
 static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_atomic_locked(on: bool) {
-    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
+    // A change moves the code epoch first (code_epoch: it doesn't move while this is on), so a
+    // JIT region checked before or while threads ran in parallel is checked again afterwards.
+    if ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed) != on {
+        crate::code_epoch::moved();
+    }
+    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Release);
 }
 
 #[inline(always)]
@@ -285,6 +293,7 @@ pub fn loop_barrier() {
 fn safepoint() {
     if let Some(f) = SAFEPOINT_HOOK.get() {
         f();
+        crate::code_epoch::bump(crate::code_epoch::Site::Turn);
     }
 }
 

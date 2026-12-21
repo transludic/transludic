@@ -131,8 +131,10 @@ pub fn before_peek(ctx: &mut Context) {
         if timers {
             crate::hooks::run_timers(ctx);
         }
-        let c = host::pace_refresh_count().unwrap_or(count);
+        // The time first, then the count: a count read after `now` is at least as new as it, so
+        // the MAX_WAIT_MS exit below has seen every refresh up to `now` (issue 2671).
         let now = host::host().time();
+        let c = host::pace_refresh_count().unwrap_or(count);
         let waited = now.wrapping_sub(start);
         if ready(c, now) || waited >= MAX_WAIT_MS {
             SEEN.set(Some(c));
@@ -168,3 +170,7 @@ mod tests;
 #[cfg(test)]
 #[path = "pace_tests_period.rs"]
 mod tests_period;
+
+#[cfg(test)]
+#[path = "pace_tests_seen.rs"]
+mod tests_seen;

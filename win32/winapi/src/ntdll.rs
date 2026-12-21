@@ -598,6 +598,21 @@ pub fn NtCreateFile(
     status
 }
 
+/// NtQueryInformationFile: an open file's information class into `buffer`, Status and
+/// Information in `io` (kernel32/ntquery_file.rs).
+// Wine: dlls/ntdll/unix/file.c NtQueryInformationFile
+#[win32_derive::dllexport]
+pub fn NtQueryInformationFile(
+    ctx: &mut Context,
+    handle: u32,
+    io: u32,
+    buffer: u32,
+    length: u32,
+    class: u32,
+) -> u32 {
+    crate::kernel32::nt_query_information_file(ctx, handle, io, buffer, length, class)
+}
+
 /// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
 /// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory

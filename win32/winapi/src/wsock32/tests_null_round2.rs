@@ -74,7 +74,9 @@ fn stream_io_is_not_connected() {
             let start = std::time::Instant::now();
             assert_eq!(recv(&mut ctx, s, 0x3100, 4, 0), -1);
             assert_eq!(err(&mut ctx), WSAENOTCONN);
-            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            // A hang guard only (issue 2569): nothing here closes the socket and no SO_RCVTIMEO
+            // is set, so a recv that waited would never return at all.
+            assert!(start.elapsed() < std::time::Duration::from_secs(60));
             assert_eq!(recvfrom(&mut ctx, s, 0x3100, 4, 0, 0, 0), -1);
             assert_eq!(err(&mut ctx), WSAENOTCONN);
             assert_eq!(ws2_32::WSARecv(&mut ctx, s, BUF, 1, COUNT, FLAGS, 0, 0), -1);
@@ -133,7 +135,9 @@ fn listen_and_accept_check_the_socket() {
             let start = std::time::Instant::now();
             assert_eq!(accept(&mut ctx, s, 0, 0), u32::MAX);
             assert_eq!(err(&mut ctx), WSAEINVAL);
-            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            // A hang guard only (issue 2569): nothing here closes the socket, so an accept that
+            // waited (INFINITE, for a close) would never return at all.
+            assert!(start.elapsed() < std::time::Duration::from_secs(60));
             addr(&mut ctx, 7001);
             assert_eq!(bind(&mut ctx, s, ADDR, 16), 0);
             assert_eq!(accept(&mut ctx, s, 0, 0), u32::MAX);

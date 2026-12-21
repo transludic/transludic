@@ -317,6 +317,10 @@ fn id_both_directory_small_buffers() {
     in_own_process(
         concat!(module_path!(), "::id_both_directory_small_buffers"),
         || {
+            // This test edits the directory with std::fs beside the guest's calls, so the
+            // guest must see the disk: an exported THESEUS_FS_OVERLAY=1 would hide its file.
+            // Safety: this test's own process (--test-threads=1), before any file call.
+            unsafe { envvar::remove_var("THESEUS_FS_OVERLAY") };
             let drive = own_drive("small");
             let mut ctx = context();
             let file = temp_file(&mut ctx);
