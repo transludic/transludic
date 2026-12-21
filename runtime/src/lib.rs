@@ -50,6 +50,7 @@ pub mod interp_api {
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
+pub mod code_epoch;
 pub mod dos;
 pub mod interrupt;
 /// The compiled (JIT) region the thread is running, by its guest address; 0 outside one. While
@@ -215,6 +216,7 @@ impl Context {
         let target = sp + 8;
         let mut f = f;
         let guest = interrupt::guest_run();
+        code_epoch::bump(code_epoch::Site::Enter);
         while self.cpu64.regs.rsp != target {
             self.cont_pc = f.1;
             f = f.0(self);
@@ -225,6 +227,7 @@ impl Context {
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
         let _guest = interrupt::guest_run();
+        code_epoch::bump(code_epoch::Site::Enter);
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;
