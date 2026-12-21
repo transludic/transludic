@@ -28,7 +28,10 @@
 //! frame instead of releasing every step that came due meanwhile. Each wait counts from when the
 //! one before it was due, not from the poll that saw it, so a long route doesn't drift by a frame
 //! per wait. A route clock stands still while nothing is presented (`deactivate wait:3` hangs):
-//! `clock:wall` goes back to host time. Without either, routes run on host time as before.
+//! `clock:wall` goes back to host time. Without either, routes run on host time as before. The
+//! route clock ends with the steps (steps pushed later run on host time), and a `clock:` step that
+//! doesn't parse refuses the whole script: a route meant for the route clock doesn't silently run
+//! on host time (issue 2683).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -88,10 +91,14 @@ const NO_FRAME: u32 = u32::MAX;
 /// since the previous frame, at most the cap. Without one, it doesn't read the clock (on the web
 /// that is a call out to JavaScript).
 pub(crate) fn frame_presented() {
-    let cap = PACE_CAP.load(Ordering::Relaxed);
+    // Acquire pairs with Step::Clock's Release: a cap seen here comes with its PACE_MS and
+    // PACE_LAST (issue 2683).
+    let cap = PACE_CAP.load(Ordering::Acquire);
     if cap == 0 {
         return;
     }
+    #[cfg(test)]
+    PRESENT_CLOCK_READS.fetch_add(1, Ordering::Relaxed);
     let now = host::host().time();
     let last = PACE_LAST.swap(now, Ordering::Relaxed);
     if last == NO_FRAME {
@@ -103,13 +110,15 @@ pub(crate) fn frame_presented() {
     PACE_MS.fetch_add(dt, Ordering::Relaxed);
 }
 
-/// Script time to start steps from now: the route clock's while it runs, else host time.
-fn start_time(host_now: u32) -> u32 {
-    if PACE_CAP.load(Ordering::Relaxed) != 0 {
-        PACE_MS.load(Ordering::Relaxed)
-    } else {
-        host_now
-    }
+/// Tests: host clock reads by frame_presented, which a route on host time must not make (on the
+/// web each one is a call out to JavaScript).
+#[cfg(test)]
+pub(super) static PRESENT_CLOCK_READS: AtomicU32 = AtomicU32::new(0);
+
+/// Tests: the last frame's host time, as a frame presented on another thread may leave it.
+#[cfg(test)]
+pub(super) fn set_last_frame(at: u32) {
+    PACE_LAST.store(at, Ordering::Relaxed);
 }
 
 /// Snapshots asked for (`snap` steps) and not yet taken: THESEUS_SNAP_DIR/snap-<n>.bin, the
@@ -196,6 +205,15 @@ mod clock_step_tests {
             [Some(PACE_CAP_MS), Some(40), Some(0), None, None, None]
         );
         assert_eq!(PACE_CAP_MS, 100);
+    }
+
+    /// A `clock:` step that doesn't parse refuses the whole script (issue 2683); another step
+    /// that doesn't parse is only dropped.
+    #[test]
+    fn mistyped_clock_refuses_the_script() {
+        assert!(parse("clock:frame wait:1 key:A").is_empty());
+        assert!(parse("key:A clock:frames,0").is_empty());
+        assert_eq!(parse("clock:frames wiat:1 key:A").len(), 2);
     }
 }
 
@@ -449,6 +467,12 @@ fn parse(spec: &str) -> VecDeque<Step> {
         };
         match step {
             Some(s) => steps.push_back(s),
+            // A route written for the route clock would run on host time without it: the whole
+            // script is refused (issue 2683).
+            None if cmd == "clock" => {
+                log::error!("THESEUS_INPUT: can't parse {tok:?}: no scripted input");
+                return VecDeque::new();
+            }
             None => log::warn!("THESEUS_INPUT: can't parse {tok:?}"),
         }
     }
@@ -457,7 +481,7 @@ fn parse(spec: &str) -> VecDeque<Step> {
 
 /// The script from THESEUS_INPUT, its time starting now.
 fn new_script(host_now: u32) -> Script {
-    let start = start_time(host_now);
+    let start = host_now;
     Script {
         steps: host::env_var("THESEUS_INPUT")
             .map(|s| parse(&s))
@@ -476,10 +500,10 @@ pub fn push(text: &str) {
     let now = host::host().time();
     let script = guard.get_or_insert_with(|| new_script(now));
     if script.steps.is_empty() {
-        let start = start_time(now);
-        script.clock = start;
+        // The route clock ended with the steps before these (due_events).
+        script.clock = now;
         script.last_poll = now;
-        script.next_at = start;
+        script.next_at = now;
     }
     script.steps.extend(parse(text));
 }
@@ -583,16 +607,19 @@ pub fn due_events() -> Vec<Message> {
         match step {
             // On the route clock from when the wait was due, so waits don't add up a frame's
             // lateness each (issue 2644); on host time from now, as before.
+            // A wait too long for the clock (`wait:inf`) stays pending rather than wrapping
+            // round to now (issue 2683).
             Step::Wait(ms) if PACE_CAP.load(Ordering::Relaxed) != 0 => {
-                script.next_at = script.next_at.wrapping_add(ms)
+                script.next_at = script.next_at.saturating_add(ms)
             }
-            Step::Wait(ms) => script.next_at = now + ms,
+            Step::Wait(ms) => script.next_at = now.saturating_add(ms),
             Step::Clock(cap) => {
                 if cap != 0 {
                     PACE_MS.store(now, Ordering::Relaxed);
                     PACE_LAST.store(NO_FRAME, Ordering::Relaxed);
                 }
-                PACE_CAP.store(cap, Ordering::Relaxed);
+                // Release after the two stores above: frame_presented sees them with the cap.
+                PACE_CAP.store(cap, Ordering::Release);
                 log::info!(
                     "THESEUS_INPUT: clock: {} at {now} ms",
                     if cap != 0 {
@@ -669,6 +696,11 @@ pub fn due_events() -> Vec<Message> {
             Step::Frames(..) | Step::Until { .. } => unreachable!(),
         }
         log::info!("THESEUS_INPUT: step at {now} ms (host clock {host_now} ms)");
+    }
+    // The route clock ends with the route: steps pushed later (bot.rs) run on host time, and
+    // presents stop reading the host clock (issue 2683).
+    if script.steps.is_empty() && PACE_CAP.swap(0, Ordering::Relaxed) != 0 {
+        log::info!("THESEUS_INPUT: steps done at {now} ms; clock: wall");
     }
     out
 }
