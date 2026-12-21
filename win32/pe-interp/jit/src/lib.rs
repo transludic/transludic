@@ -1576,7 +1576,10 @@ impl Jit {
     /// region's last check matched (`elide`; runtime code_epoch lists what moves it).
     #[inline]
     fn entry_code_ok(&mut self, ctx: &Context, i: usize) -> bool {
-        if !self.elide {
+        // With threads in parallel nothing moves the epoch (runtime code_epoch): every entry is
+        // checked and none recorded. On at load, before any Jit (`elide` is then off); later
+        // only in tests, and turning it on or off moves the epoch.
+        if !self.elide || runtime::interrupt::atomic_locked() {
             return self.same_code(ctx, i);
         }
         let Some(r) = self.regions.get_mut(i).and_then(Option::as_mut) else {

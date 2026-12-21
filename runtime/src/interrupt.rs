@@ -198,7 +198,12 @@ impl Drop for GuestRun {
 static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_atomic_locked(on: bool) {
-    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
+    // A change moves the code epoch first (code_epoch: it doesn't move while this is on), so a
+    // JIT region checked before or while threads ran in parallel is checked again afterwards.
+    if ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed) != on {
+        crate::code_epoch::moved();
+    }
+    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Release);
 }
 
 #[inline(always)]

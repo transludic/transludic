@@ -302,6 +302,64 @@ fn codewrite_epoch_skips_unwritten() {
     });
 }
 
+/// Threads turned to parallel after regions exist (only tests do: gil.rs `install` sets
+/// atomic_locked at load, before any Jit). A write then moves no epoch (its bump is a no-op), so
+/// a region checked before parallel is checked again once threads take turns (the change moved
+/// the epoch), and a region entered while they run in parallel is checked at every entry
+/// (`entry_code_ok`), none of them recorded.
+#[test]
+fn codewrite_parallel_mode_turned_on_late() {
+    let _serial = crate::tests_exec::serial();
+    set_block_hook(e2e_hook);
+    EPOCH_MODE.store(1, Relaxed);
+    struct Turns;
+    impl Drop for Turns {
+        fn drop(&mut self) {
+            runtime::interrupt::set_atomic_locked(false);
+        }
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            ON.with(|o| o.set(true));
+            let mut ctx = new_ctx();
+            put_b(&mut ctx, B, ORIG);
+            // B's imm32 written as an interpreted block would: the bump is a no-op in parallel.
+            let write = |ctx: &mut Context, v: u32| {
+                ctx.memory.write::<u32>(B + 1, v);
+                runtime::code_epoch::bump(runtime::code_epoch::Site::Interp);
+            };
+            // Two entries in the JIT: the second runs B as checked at the first.
+            let in_jit = |ctx: &mut Context, v: u32, when: &str| {
+                compile(ctx, &[B]);
+                assert_eq!(run(ctx, B), v, "{when}: first entry");
+                let n = execs(B);
+                assert_eq!(run(ctx, B), v, "{when}: second entry");
+                assert!(execs(B) > n, "{when}: B didn't run in the JIT");
+            };
+            in_jit(&mut ctx, ORIG, "turns");
+            {
+                let _turns = Turns;
+                runtime::interrupt::set_atomic_locked(true);
+                write(&mut ctx, 0x2222_2222);
+            }
+            assert_eq!(
+                run(&mut ctx, B),
+                0x2222_2222,
+                "back to turns: ran B's old code"
+            );
+            {
+                let _turns = Turns;
+                runtime::interrupt::set_atomic_locked(true);
+                in_jit(&mut ctx, 0x2222_2222, "parallel");
+                write(&mut ctx, 0x3333_3333);
+                assert_eq!(run(&mut ctx, B), 0x3333_3333, "parallel: ran B's old code");
+            }
+            JIT.with(|j| j.borrow_mut().take());
+            ON.with(|o| o.set(false));
+        });
+    });
+}
+
 /// `mov edx, B; jmp edx`: on to B as a region exit (an indirect jump ends the region).
 fn to_b(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.mov(edx, B)?;

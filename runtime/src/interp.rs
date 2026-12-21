@@ -1284,6 +1284,8 @@ mod tests_divide_sizes;
 #[cfg(test)]
 mod tests_dos_vif;
 #[cfg(test)]
+mod tests_epoch;
+#[cfg(test)]
 mod tests_exit_flags;
 #[cfg(test)]
 mod tests_hook_heads;

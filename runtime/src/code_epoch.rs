@@ -24,11 +24,14 @@
 //! memory (VM_ALLOC, VM_FREE) for its parent's VirtualAllocEx/VirtualFreeEx. With translated
 //! code (whose stores move nothing) the JIT doesn't use it.
 //!
-//! With threads in parallel (THESEUS_THREADS=parallel, `interrupt::atomic_locked`, set at load
-//! before any JIT exists) the JIT doesn't use it either, and it doesn't move: an atomic add per
+//! With threads in parallel (THESEUS_THREADS=parallel, `interrupt::atomic_locked`) the JIT
+//! doesn't use it either, and it doesn't move: nothing reads it, and an atomic add per
 //! interpreted block on the one cache line every thread writes would bounce that line between
-//! the cores and serialise their guest stores (the interpreter's mfence litmus,
-//! interp/tests_mfence.rs, saw no store-buffer reordering in 4M rounds with it).
+//! the cores. atomic_locked is set once, at load (winapi gil.rs `install`, from `start` before
+//! the entry point, so before any guest code and any JIT), and never cleared, but tests turn it
+//! on and off: so a change of it moves the epoch (`moved`), and the JIT checks every entry while
+//! it is on (theseus-jit `entry_code_ok`), with nothing recorded that a suppressed bump could
+//! leave matching.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -80,6 +83,11 @@ pub fn bump(site: Site) {
     if COUNT.load(Relaxed) {
         BY[site as usize].fetch_add(1, Relaxed);
     }
+}
+
+/// Move the epoch whatever the threads do: `interrupt::set_atomic_locked`, at a change.
+pub(crate) fn moved() {
+    EPOCH.fetch_add(1, Release);
 }
 
 /// Count the bumps by site from now on (the JIT's stats).
