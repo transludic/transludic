@@ -1512,7 +1512,6 @@ host_texture.rs::unregister::unwrap::TEXTURES.lock().unwrap() 1
 idle.rs::clock_ns::arith::now/1000 2
 idle.rs::clock_step_us::arith::(t-t0) 1
 idle.rs::now_us::arith::host::host().time_ns()/1000 1
-idle.rs::poll::arith::((now_ms+dueasu64)*1000) 1
 idle.rs::poll::arith::now/1000 1
 idle.rs::poll::arith::st.waited_us+=streak.last-now 1
 idle.rs::poll::arith::st.waits+=1 1
