@@ -978,7 +978,9 @@ impl Fe<'_> {
     /// After tc's Op::DivError: where `bad`, the registers and flags are the runtime CPU's (the
     /// handler's, or the truncated quotient and remainder), as Rust mode reloads them; the
     /// memory and vector caches are dropped (a handler may have changed either; the vector
-    /// locals came back from the runtime CPU).
+    /// locals came back from the runtime CPU). No cached address can match one made after
+    /// this while constants aren't shared between uses (`c`), as every register is a new value;
+    /// clearing `mem` doesn't rely on that.
     fn after_divide_error(&mut self, bad: V) {
         const GPRS: [Register; 8] = [
             Register::EAX,
