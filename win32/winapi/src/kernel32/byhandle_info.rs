@@ -317,9 +317,10 @@ fn volume_serial(path: Option<&Path>) -> u32 {
 /// min_size checks rule out.
 fn put(out: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), u32> {
     let end = offset.checked_add(bytes.len()).ok_or(ERROR_NOACCESS)?;
-    out.get_mut(offset..end)
-        .ok_or(ERROR_NOACCESS)?
-        .copy_from_slice(bytes);
+    let dst = out.get_mut(offset..end).ok_or(ERROR_NOACCESS)?;
+    for (d, s) in dst.iter_mut().zip(bytes) {
+        *d = *s;
+    }
     Ok(())
 }
 
