@@ -16,6 +16,7 @@ pub(crate) mod xproc;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
 mod builtin_refs;
+mod byhandle_info;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
@@ -216,6 +217,8 @@ mod tests_heapwalk;
 mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_k32byhandle;
 #[cfg(test)]
 mod tests_k32con;
 #[cfg(test)]
