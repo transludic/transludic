@@ -32,6 +32,17 @@ function cacheKey(url, navigation) {
   return u.href;
 }
 
+/** Where the page of a navigation to `key` is stored when `key` itself isn't: without its .html (/play.html:
+ * /play, /index.html: /). Cloudflare Pages redirects the one to the other, so only the latter was ever
+ * answered; offline, a browser that didn't keep the redirect asks for the former again (issue 2728).
+ * undefined: nowhere else. */
+function prettyKey(key) {
+  const u = new URL(key);
+  if (!u.pathname.endsWith(".html")) return undefined;
+  u.pathname = u.pathname.replace(/(\/index)?\.html$/, (_, index) => (index ? "/" : ""));
+  return u.href;
+}
+
 /** `response` with the isolation headers (an opaque response can't be changed: as it is). The
  * page's own files (the navigation, the workers' scripts) are marked same-origin; another origin's
  * (a CORS answer from the data server) cross-origin, as before. */
@@ -62,7 +73,10 @@ async function answer(request, keep) {
       store = response.clone();
     }
   } catch (e) {
-    const cached = await caches.match(key, { cacheName: CACHE });
+    let cached = await caches.match(key, { cacheName: CACHE });
+    // (Answered under the URL asked for, so the page still reads its ?exe= there.)
+    const pretty = request.mode === "navigate" ? prettyKey(key) : undefined;
+    if (!cached && pretty) cached = await caches.match(pretty, { cacheName: CACHE });
     if (cached) return isolated(cached);
     throw e;
   }
