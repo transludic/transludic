@@ -975,6 +975,37 @@ impl Fe<'_> {
         self.xmm = [None; 64];
     }
 
+    /// irops: rep movs or rep stos, whole (tcfn::is_rep_bulk; Op::RepStr): on from it with the
+    /// esi, edi and ecx it leaves, what was known of memory forgotten, the flags as they were.
+    fn rep_bulk(&mut self, i: &Instruction) {
+        let movs = matches!(
+            i.mnemonic(),
+            Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd
+        );
+        let seg = match i.memory_segment() {
+            Register::ES => 0,
+            Register::CS => 1,
+            Register::SS => 2,
+            Register::FS => 4,
+            Register::GS => 5,
+            _ => 3,
+        };
+        let state = self.state(true);
+        self.emit(Op::RepStr {
+            movs,
+            size: string_size(i),
+            seg,
+            state,
+        });
+        for r in [Register::ESI, Register::EDI, Register::ECX] {
+            if movs || r != Register::ESI {
+                let v = self.emit(Op::LoadState(param_off(gpr_param(r))));
+                self.set_reg32(r, v);
+            }
+        }
+        self.mem.clear();
+    }
+
     /// After tc's Op::DivError: where `bad`, the registers and flags are the runtime CPU's (the
     /// handler's, or the truncated quotient and remainder), as Rust mode reloads them; the
     /// memory and vector caches are dropped (a handler may have changed either; the vector
@@ -3314,6 +3345,7 @@ impl Fe<'_> {
             });
         match m {
             // Before is_sse: the string movsd and cmpsd share the SSE mnemonics.
+            _ if tcfn::is_rep_bulk(i) => self.rep_bulk(i),
             _ if is_string(i) => self.string_step(i),
             _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
@@ -5385,6 +5417,14 @@ pub mod tcfn {
         (i.has_rep_prefix() || i.has_repne_prefix()) && !i.has_lock_prefix() && is_string(i)
     }
 
+    /// irops: of `is_rep_string`, rep movs and rep stos (repe and repne act as rep: Intel SDM
+    /// vol. 2B REP, and the runtime's): one instruction of its block (Op::RepStr), as Rust
+    /// mode's call. lods, cmps and scas loop in blocks of their own (End::Rep).
+    pub fn is_rep_bulk(i: &Instruction) -> bool {
+        use Mnemonic::*;
+        is_rep_string(i) && matches!(i.mnemonic(), Movsb | Movsw | Movsd | Stosb | Stosw | Stosd)
+    }
+
     /// int3, int n, ud2, hlt: exceptions (or a privileged stop) the interpreter delivers.
     /// irops: and ins, outs, bound, into, which Rust mode leaves to the interpreter's step in a
     /// Windows module (in, out, cli and sti it runs itself, as `supported`'s lowering does).
@@ -5479,6 +5519,10 @@ pub mod tcfn {
                     });
                     at = i.next_ip32();
                     from = f.instrs.len();
+                    continue;
+                }
+                if is_rep_bulk(i) {
+                    f.instrs.push(*i);
                     continue;
                 }
                 if is_rep_string(i) {

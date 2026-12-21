@@ -91,6 +91,10 @@ fn interp_until(
 /// The C entry every `tcc_X` and `tcir_dispatch` forwards to: the callee in the interpreter.
 unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
     let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
+    // A case with the program's functions (tests_tcexec_rep.rs): the runtime's dispatch.
+    if !ctx.funcs.is_empty() {
+        return ctx.dispatch(target);
+    }
     interp(ctx, target, 100_000).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
 }
 
@@ -322,7 +326,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 16] = [
+const EXTERNS: [(&str, &str, &[&str]); 18] = [
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -337,6 +341,8 @@ const EXTERNS: [(&str, &str, &[&str]); 16] = [
     ("tcir_bcd", "i64", &["i32", "i32", "i32", "i32"]),
     ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
     ("tcir_port_in", "i32", &["i32"]),
+    ("tcir_rep_movs", "void", &["ptr", "i32", "i32"]),
+    ("tcir_rep_stos", "void", &["ptr", "i32"]),
     (
         "tcir_divide_error",
         "i32",
@@ -346,7 +352,7 @@ const EXTERNS: [(&str, &str, &[&str]); 16] = [
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 16] {
+fn extern_fns() -> [usize; 18] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -363,6 +369,8 @@ fn extern_fns() -> [usize; 16] {
         runtime::tcir_bcd as *const () as usize,
         t::tcir_locked as *const () as usize,
         t::tcir_port_in as *const () as usize,
+        t::tcir_rep_movs as *const () as usize,
+        t::tcir_rep_stos as *const () as usize,
         t::tcir_divide_error as *const () as usize,
         t::tcir_trap as *const () as usize,
     ]
@@ -2011,9 +2019,9 @@ fn tc_div_first() {
     assert!(calls > 0, "no run divided by 0");
 }
 
-/// The rep string forms (tc's End::Rep blocks): counts 0-5 from ecx, both directions, repe
-/// and repne stopping on ZF or the count, the flags kept through a rep that runs no iteration,
-/// a rep first in the function, code before and after.
+/// The rep string forms (tc's End::Rep blocks; rep movs and stos: Op::RepStr): counts 0-5 from
+/// ecx, both directions, repe and repne stopping on ZF or the count, the flags kept through a
+/// rep that runs no iteration, a rep first in the function, code before and after.
 #[test]
 fn tc_rep_string() {
     let v = vec![

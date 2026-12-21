@@ -519,7 +519,7 @@ fn front_empty_block_ranges() {
 }
 
 /// tc's blocks at `pc` (start, bytes) decoded.
-fn tc_blocks(blocks: &[(u32, &[u8])]) -> Vec<(u32, Vec<iced_x86::Instruction>)> {
+pub(crate) fn tc_blocks(blocks: &[(u32, &[u8])]) -> Vec<(u32, Vec<iced_x86::Instruction>)> {
     blocks
         .iter()
         .map(|&(pc, bytes)| {

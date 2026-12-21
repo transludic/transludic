@@ -326,6 +326,28 @@ pub unsafe extern "C-unwind" fn tcir_xchg(st: *mut u8, size: u32, addr: u32, val
     }
 }
 
+/// `rep movs` of `size`-byte elements, its source through segment register `seg` (as get_sreg
+/// numbers them), the state written back (jit ir::Op::RepStr): the call Rust mode makes (tc
+/// string.rs), which also notes code copied to run elsewhere (code_copy.rs).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) {
+    let ctx = unsafe { ctx_of(st) };
+    let seg = ctx.get_sreg(seg as u8);
+    ctx.rep_movs32(size, seg);
+}
+
+/// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_rep_stos(st: *mut u8, size: u32) {
+    unsafe { ctx_of(st) }.rep_stos32(size);
+}
+
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,
 /// cold code): `dispatch`, the return address already pushed.
 ///
