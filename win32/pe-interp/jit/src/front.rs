@@ -46,6 +46,30 @@ pub const EXIT_POLL: u32 = 5;
 /// the rest of its block (runtime interp.rs `same_from`).
 pub const EXIT_SMC: u32 = 6;
 
+/// Exit kind of a fldcw that loaded a control word whose notice (runtime note_control: PC 24 or
+/// 64 bits) wasn't given when the region was compiled (`X87Cfg::unnoted`): the region leaves at
+/// the next instruction, the host gives the notice and compiles the head again, without the
+/// check (deusex-web issue 2552). As interpreted, the notice fires at the fldcw.
+pub const EXIT_NOTE: u32 = 7;
+
+/// Exit kind of a region whose control word isn't of its mode (ir::X87Mode): at its entry
+/// (nothing run) or before an op that rounds by it or its block's last instruction, after
+/// something that may have changed it (fldcw, a fallback, an Op::Ext). The interpreter carries
+/// on there; the host compiles the head again for the control word it is entered with, or for
+/// any (Generic) after two such exits (deusex-web issue 2620).
+pub const EXIT_MODE: u32 = 8;
+
+/// How a region's x87 ops that round by the control word are lowered (`lower_cfg`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct X87Cfg {
+    /// The control word its head was entered with: the region's ir::X87Mode (`X87Mode::of`),
+    /// if it has such ops. None: Generic.
+    pub cw: Option<u16>,
+    /// The notices not given yet (runtime note_control's bits, 1: PC 24, 2: PC 64 or reserved,
+    /// `3 & !runtime::x87_noted()`): a fldcw that loads such a control word leaves (EXIT_NOTE).
+    pub unnoted: u8,
+}
+
 /// The flags the IR models (iced's bit numbering), for liveness.
 const TRACKED: u32 =
     RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::CF | RflagsBits::PF;
@@ -535,6 +559,14 @@ struct Fe<'a> {
     xmm: [Option<V>; 64],
     /// The vector registers the lowered code used (bit r: register r, as `xmm`).
     xmm_used: u32,
+    /// The region's x87 mode (ir::X87Mode): not Generic, the block checks it (`mode_guard`).
+    mode: X87Mode,
+    /// The control word may have changed since the block's start or its last check (a fldcw, a
+    /// fallback): checked before the next op that rounds by it or the block's last instruction.
+    dirty: bool,
+    unnoted: u8,
+    /// The control word the current instruction's fldcw loaded, for `note_exit`.
+    fcw: Option<V>,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -970,7 +1002,13 @@ impl Fe<'_> {
                     let ok = self.binc(Bin::Eq, done, 1);
                     let want = self.c(pc);
                     let same = self.bin(Bin::Eq, r, want);
-                    let go = self.bin(Bin::And, ok, same);
+                    let mut go = self.bin(Bin::And, ok, same);
+                    // The builtin may have changed the control word: back into the region
+                    // only under its mode (else the host's next entry checks it).
+                    if let Some(bad) = self.mode_bad() {
+                        let fits = self.emit(Op::Eqz(bad));
+                        go = self.bin(Bin::And, go, fits);
+                    }
                     let tg = self.target(pc, cf, EXIT_RET, at, n);
                     self.emit(Op::BrIf(go, tg));
                 }
@@ -1131,6 +1169,61 @@ impl Fe<'_> {
         let t = self.c(i.next_ip32());
         let x = self.exit(EXIT_SMC, i.ip32(), n, t, frame, 0);
         self.emit(Op::BrIf(h, Target::Out(x)));
+    }
+
+    /// Leave (EXIT_MODE) to guest `pc`, `count` instructions into the block (the last run at
+    /// `at`), if the control word in the state struct isn't of the region's mode; nothing for a
+    /// Generic region. The block's control word is then known again (`dirty`).
+    fn mode_guard(&mut self, at: u32, count: u32, pc: u32) {
+        self.dirty = false;
+        let Some(bad) = self.mode_bad() else { return };
+        let frame = self.frame;
+        let t = self.c(pc);
+        let x = self.exit(EXIT_MODE, at, count, t, frame, 0);
+        self.emit(Op::BrIf(bad, Target::Out(x)));
+    }
+
+    /// Whether the control word in the state struct isn't of the region's mode (ir::X87Mode::fits),
+    /// as a value (non-zero: it isn't); None for a Generic region.
+    fn mode_bad(&mut self) -> Option<V> {
+        if self.mode == X87Mode::Generic {
+            return None;
+        }
+        let cw = self.emit(Op::LoadState(S_FCW));
+        Some(match self.mode {
+            // (cw & 0xf00) - 0x100 >= 0x300 unsigned: RC isn't nearest, or PC is 24 bits.
+            X87Mode::Plain => {
+                let c = self.binc(Bin::And, cw, 0xf00);
+                let d = self.binc(Bin::Sub, c, 0x100);
+                self.binc(Bin::GeU, d, 0x300)
+            }
+            X87Mode::Pc24 => self.binc(Bin::And, cw, 0xf00),
+            _ => self.binc(Bin::And, cw, 0xc00),
+        })
+    }
+
+    /// After instruction `i` (the block's `n`th): if its fldcw loaded a control word whose
+    /// notice wasn't given when the region was compiled (`unnoted`), leave at the next
+    /// instruction (EXIT_NOTE): the host gives it there (runtime note_control).
+    fn note_exit(&mut self, i: &Instruction, n: u32) {
+        let Some(v) = self.fcw.take() else { return };
+        // PC (bits 8-9): 0 is note_control's bit 1, 1 and 3 its bit 2, 2 (53 bits) none.
+        let hit = match self.unnoted & 3 {
+            0 => return,
+            1 => {
+                let p = self.binc(Bin::And, v, 0x300);
+                self.emit(Op::Eqz(p))
+            }
+            2 => self.binc(Bin::And, v, 0x100),
+            _ => {
+                let p = self.binc(Bin::And, v, 0x300);
+                self.binc(Bin::Ne, p, 0x200)
+            }
+        };
+        let frame = self.frame;
+        let t = self.c(i.next_ip32());
+        let x = self.exit(EXIT_NOTE, i.ip32(), n, t, frame, 0);
+        self.emit(Op::BrIf(hit, Target::Out(x)));
     }
 
     // ---- XMM registers: 32-bit lanes in the state struct (ir::S_XMM).
@@ -1545,21 +1638,11 @@ impl Fe<'_> {
             }
             // Read where it's used: a fallback may change it.
             Fldcw_m2byte => {
-                self.xmm_used |= X87_CW;
                 let a0 = a(self, 0);
                 let v = self.load(2, false, a0);
                 self.emit(Op::StoreState(S_FCW, v));
-                // Recorded when PC isn't 53 bits, for the notice of what the x87 model
-                // approximates under it (ir::S_FCWNOTE): branch-free, no host call.
-                let m = self.c(0x300);
-                let pc = self.bin(Bin::And, v, m);
-                let p53 = self.c(0x200);
-                let odd = self.bin(Bin::Ne, pc, p53);
-                let k = self.c(0x1_0000);
-                let tagged = self.bin(Bin::Or, v, k);
-                let old = self.emit(Op::LoadState(S_FCWNOTE));
-                let n = self.emit(Op::Select(odd, tagged, old));
-                self.emit(Op::StoreState(S_FCWNOTE, n));
+                self.dirty = true;
+                self.fcw = Some(v);
             }
             Fnstcw_m2byte => {
                 let v = self.emit(Op::LoadState(S_FCW));
@@ -2641,14 +2724,57 @@ const PUSHAD: [Register; 8] = [
     Register::EDI,
 ];
 
-/// Lower a formed region to the IR.
+/// Lower a formed region to the IR, its x87 ops for any control word (ir::X87Mode::Generic).
 pub fn lower(f: &Formed) -> (Region, Stats) {
+    lower_cfg(f, X87Cfg::default())
+}
+
+/// Whether lowered instruction `i` rounds by the control word: x87 arithmetic and fsqrt (PC and
+/// RC), fst m32 (RC). ir::X87::Arith, X87::Un(FUn::Sqrt), X87::St0F32 (`Fe::x87`).
+fn rounds(i: &Instruction) -> bool {
+    fop(i.mnemonic()).is_some() || st_rounds(i)
+}
+
+/// fsqrt or fst m32 (`rounds`).
+fn st_rounds(i: &Instruction) -> bool {
+    matches!(i.code(), Code::Fsqrt | Code::Fst_m32fp | Code::Fstp_m32fp)
+}
+
+/// The region's x87 mode under `x` (ir::X87Mode::of), from the lowered instructions that round
+/// by the control word: Generic when there are none.
+fn x87_mode(f: &Formed, x: X87Cfg) -> X87Mode {
+    let Some(cw) = x.cw else {
+        return X87Mode::Generic;
+    };
+    let mut any = false;
+    let mut arith = false;
+    for b in &f.blocks {
+        for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
+            if supported(i) && rounds(i) {
+                any = true;
+                arith |= !matches!(i.code(), Code::Fst_m32fp | Code::Fstp_m32fp);
+            }
+        }
+    }
+    if any {
+        X87Mode::of(cw, arith)
+    } else {
+        X87Mode::Generic
+    }
+}
+
+/// Lower a formed region to the IR, its x87 ops that round by the control word for `x`'s
+/// (ir::X87Mode; deusex-web issue 2620), checked at the entry (wasm.rs) and after whatever may
+/// change it (`Fe::mode_guard`).
+pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let live = liveness(f);
+    let mode = x87_mode(f, x);
     let mut r = Region {
         pc: f.pc,
         blocks: Vec::with_capacity(f.blocks.len()),
         slots: 0,
         frames: f.frames.clone(),
+        x87: mode,
     };
     let mut st = Stats::default();
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -2664,6 +2790,10 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             stores: Vec::new(),
             xmm: [None; 64],
             xmm_used: 0,
+            mode,
+            dirty: false,
+            unnoted: x.unnoted,
+            fcw: None,
             f,
             live: &live,
             bi,
@@ -2674,20 +2804,39 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             End::Stop(_) => instrs,
             _ => instrs.split_last().map_or(&[][..], |(_, rest)| rest),
         };
+        // The instruction before the `k`th's (the block's pc for the first).
+        let before = |k: usize| {
+            k.checked_sub(1)
+                .and_then(|p| body.get(p))
+                .map_or(b.pc, |p| p.ip32())
+        };
         for (k, i) in body.iter().enumerate() {
             st.instrs += 1;
             if supported(i) {
+                if fe.dirty && rounds(i) {
+                    fe.mode_guard(before(k), k as u32, i.ip32());
+                }
                 st.lowered += 1;
                 fe.lower(i);
                 fe.smc_exit(i, k as u32 + 1);
+                fe.note_exit(i, k as u32 + 1);
             } else {
                 st.fallbacks += 1;
                 fe.fallback((b.from + k) as u32, k as u32 + 1);
+                fe.dirty = true;
             }
         }
         if !matches!(b.end, End::Stop(_)) {
             st.instrs += 1;
             st.lowered += 1;
+            // Its successors in the region start under the region's mode (a block starts clean);
+            // leaving the region, the next entry checks it.
+            if fe.dirty
+                && !f.succ(bi).0.is_empty()
+                && let Some(last) = instrs.last()
+            {
+                fe.mode_guard(before(body.len()), body.len() as u32, last.ip32());
+            }
         }
         fe.terminate(b.end, instrs.last(), instrs.len() as u32);
         st.xmm |= fe.xmm_used;
@@ -2716,11 +2865,6 @@ pub struct Stats {
 
 /// Stats::xmm's bit for the x87 stack.
 pub const X87_USED: u32 = 1 << 16;
-/// Stats::xmm's bit for a region whose code loads the control word (fldcw): only its exits
-/// pass the control word through FPU::set_control and check ir::S_FCWNOTE. Any other region's
-/// S_FCW is the control word ctx holds (copied in at entry and after each fallback or ext, whose
-/// loads went through set_control in the interpreter).
-pub const X87_CW: u32 = 1 << 17;
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
 fn is_back(target: u32, at: u32) -> bool {

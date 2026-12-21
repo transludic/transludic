@@ -58,6 +58,8 @@ mod tests_spin_edges;
 #[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
+mod tests_x87mode;
+#[cfg(test)]
 mod tests_x87nan;
 #[cfg(test)]
 mod tests_x87p;
@@ -177,6 +179,14 @@ static RETIRED: Mutex<(u64, u64, front::Stats, u64, u64)> = Mutex::new((
     0,
 ));
 static SMC_EXITS: AtomicU64 = AtomicU64::new(0);
+/// Exits for a control word not of the region's mode (front::EXIT_MODE), heads compiled for any
+/// control word after FLIPS of them, and exits for a fldcw's notice (front::EXIT_NOTE).
+static MODE_EXITS: AtomicU64 = AtomicU64::new(0);
+static MODE_GENERIC: AtomicU64 = AtomicU64::new(0);
+static NOTE_EXITS: AtomicU64 = AtomicU64::new(0);
+/// A head whose regions left this often for the control word's mode (front::EXIT_MODE) is
+/// compiled for any control word (ir::X87Mode::Generic): code entered under both modes in turn.
+const FLIPS: u8 = 2;
 static NEVER_STALE: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static COMPILE_FAILS: AtomicU64 = AtomicU64::new(0);
@@ -607,6 +617,14 @@ struct Jit {
     free: Vec<usize>,
     /// Stale entries per head (MAX_STALE makes it Never).
     stale: HashMap<u32, u32>,
+    /// Mode exits per head (front::EXIT_MODE; FLIPS makes it Generic).
+    flips: HashMap<u32, u8>,
+    /// The control word each pending head was entered with when it went pending: its region's
+    /// x87 mode (front::X87Cfg).
+    pend_cw: HashMap<u32, u16>,
+    /// Regions left for the control word from an inline frame (`cw_exit`): retired once `hook`
+    /// has their frames.
+    doomed: Vec<usize>,
     /// The modules with live regions: module, live region count.
     mods: HashMap<u64, (Module, u32)>,
     next_mod: u64,
@@ -631,6 +649,9 @@ thread_local! {
     static JIT: RefCell<Option<Jit>> = const { RefCell::new(None) };
     /// No state slot was free for this thread: it interprets for good.
     static OFF: Cell<bool> = const { Cell::new(false) };
+    /// Compile every region's x87 ops for any control word (ir::X87Mode::Generic), not for the
+    /// one its head was entered with: THESEUS_JIT_X87_GENERIC=1, and the tests.
+    static FORCE_GENERIC: Cell<bool> = Cell::new(std::env::var_os("THESEUS_JIT_X87_GENERIC").is_some_and(|v| v == "1"));
     /// The state slot of the Jit in JIT, readable while a region runs (the Jit is borrowed
     /// then), so `thread_gone` can give it back from inside one.
     static SLOT: Cell<Option<u32>> = const { Cell::new(None) };
@@ -1083,6 +1104,9 @@ impl Jit {
             regions: Vec::new(),
             free: Vec::new(),
             stale: HashMap::new(),
+            flips: HashMap::new(),
+            pend_cw: HashMap::new(),
+            doomed: Vec::new(),
             mods: HashMap::new(),
             next_mod: 0,
             insts: 0,
@@ -1160,15 +1184,24 @@ impl Jit {
         let heads: Vec<u32> = self.pending.drain(..take).collect();
         let fetch = |a: u32| ctx.memory.read::<[u8; 64]>(a);
         let plain = |a: u32| accepts(ctx, a) && !translated_at(ctx, a);
+        let unnoted = 3 & !runtime::x87_noted();
         let mut irs = Vec::new();
         let mut regions = Vec::new();
         for &pc in &heads {
+            // The control word the head was entered with (the thread's now for a head made
+            // pending without an entry: the tests'); any after FLIPS mode exits.
+            let cw = self.pend_cw.remove(&pc).unwrap_or(ctx.cpu.fpu.control);
             let Some((f, code)) = form_region(pc, fetch, ctx.memory.bytes.len(), &plain) else {
                 self.map.insert(pc, Ent::Never);
                 self.fast[fast_slot(pc)] = (pc, u32::MAX);
                 continue;
             };
-            let (r, stats) = front::lower(&f);
+            let generic = self.flips.get(&pc).is_some_and(|&n| n >= FLIPS) || FORCE_GENERIC.get();
+            let x = front::X87Cfg {
+                cw: (!generic).then_some(cw),
+                unnoted,
+            };
+            let (r, stats) = front::lower_cfg(&f, x);
             debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
             let mut covers: Vec<u32> = r
                 .blocks
@@ -1426,6 +1459,7 @@ impl Jit {
                 }
                 *e = Ent::Pending(0);
                 self.pending.push(pc);
+                self.pend_cw.insert(pc, ctx.cpu.fpu.control);
                 self.pending.len() >= BATCH.load(Relaxed) as usize
             }
             Ent::Pending(n) => {
@@ -1460,6 +1494,52 @@ impl Jit {
             .get(i)
             .and_then(Option::as_ref)
             .is_some_and(|r| flat_same(ctx, &r.check))
+    }
+
+    /// Region `i` left for the control word (front::EXIT_MODE, EXIT_NOTE) at guest `res`, the
+    /// instruction before at `at`, from inline frame `frame`: the interpreter carries on there.
+    /// The region is dropped (from an inline frame once `hook` has its frames: `doomed`), and
+    /// its head compiled again after HOT more entries: for the control word it is then entered
+    /// with, or (after FLIPS mode exits) for any; after a notice exit, without the fldcw's
+    /// check, the notice now given (runtime note_control, as FPU::set_control gives it).
+    #[cold]
+    #[inline(never)]
+    fn cw_exit(
+        &mut self,
+        i: usize,
+        kind: u32,
+        at: u32,
+        res: u32,
+        frame: u32,
+        cw: u16,
+    ) -> (u32, u32, Flow) {
+        let Some(pc) = self.regions.get(i).and_then(Option::as_ref).map(|r| r.pc) else {
+            return (at, res, Flow::Next);
+        };
+        if kind == front::EXIT_NOTE {
+            NOTE_EXITS.fetch_add(1, Relaxed);
+            runtime::note_control(cw);
+        } else {
+            MODE_EXITS.fetch_add(1, Relaxed);
+            let n = self.flips.entry(pc).or_insert(0);
+            *n = n.saturating_add(1);
+            if *n == FLIPS {
+                MODE_GENERIC.fetch_add(1, Relaxed);
+            }
+        }
+        // Never entered again: not through the map or the fast slots (its index may be reused).
+        self.map.insert(pc, Ent::Count(0));
+        if let Some(e) = self.fast.get_mut(fast_slot(pc))
+            && *e == (pc, i as u32 + 1)
+        {
+            *e = (0, 0);
+        }
+        if frame == 0 {
+            self.retire(i);
+        } else {
+            self.doomed.push(i);
+        }
+        (at, res, Flow::Next)
     }
 
     /// Run region `i` on ctx: the exit, and the inline frame it left from.
@@ -1536,6 +1616,9 @@ impl Jit {
             }
             ir::EXIT_CALL => (at, next, Flow::Call(res)),
             ir::EXIT_RET => (at, 0, Flow::Ret(res)),
+            front::EXIT_MODE | front::EXIT_NOTE => {
+                self.cw_exit(i, kind, at, res, frame, ctx.cpu.fpu.control)
+            }
             _ => self.store.data_mut().stop.take().expect("fallback stop"),
         };
         let x = BlockExit {
@@ -1580,20 +1663,14 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
     }
 }
 
-/// The vector registers in `mask` from the state struct back to ctx. A region that loads the
-/// control word (front::X87_CW) passes it through `control_out`; any other's goes back as it is.
-fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
+/// The vector registers in `mask` from the state struct back to ctx.
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
     if mask & front::X87_USED != 0 {
         let fpu = &mut ctx.cpu.fpu;
         unsafe {
             // The region keeps it in 0..=8 (ir::X87).
             fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
-            let cw = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
-            if mask & front::X87_CW != 0 {
-                control_out(slot, fpu, cw);
-            } else {
-                fpu.control = cw;
-            }
+            fpu.control = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
             fpu.cc = (slot.add(ir::S_FCC as usize) as *const u32).read() as u16;
             for (k, v) in fpu.st.iter_mut().enumerate() {
                 *v = f64::from_bits(
@@ -1627,23 +1704,6 @@ fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
         }
         *reg = runtime::m64(u64::from_le_bytes(v));
     }
-}
-
-/// The control word `cw` a region that loads one (front::X87_CW) leaves, through
-/// FPU::set_control, and the last one its fldcw loaded with PC other than 53 bits
-/// (ir::S_FCWNOTE), so the notice of what the x87 model approximates fires under the JIT as in
-/// the interpreter (runtime note_control; deusex-web issue 2552). Out of line, so that every
-/// other region's exit stays small (deusex-web issue 2463: HBM's exit path).
-#[inline(never)]
-fn control_out(slot: *mut u8, fpu: &mut runtime::FPU, cw: u16) {
-    unsafe {
-        let note = slot.add(ir::S_FCWNOTE as usize) as *mut u32;
-        if note.read() != 0 {
-            runtime::note_control(note.read() as u16);
-            note.write(0);
-        }
-    }
-    fpu.set_control(cw);
 }
 
 /// mm0-7 as u64s.
@@ -1941,10 +2001,14 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             Vec::new()
         } else {
             FRAME_EXITS.fetch_add(1, Relaxed);
-            j.regions[i]
+            let v = j.regions[i]
                 .as_ref()
                 .and_then(|r| r.frames.get(frame as usize).cloned())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            for k in std::mem::take(&mut j.doomed) {
+                j.retire(k);
+            }
+            v
         };
         Some((x, frames))
     })?;
@@ -2076,6 +2140,12 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     // spin wait held back runs after the comparison.
     let _spins = runtime::interrupt::defer_spins();
     let (cpu0, xmm0) = (ctx.cpu.clone(), ctx.cpu64.xmm);
+    // The region's head (the exec may retire it: Jit::cw_exit).
+    let head = j
+        .regions
+        .get(i)
+        .and_then(Option::as_ref)
+        .map_or(0, |r| r.pc);
     // 1. The JIT, its stores (and its fallbacks' writes) logged.
     j.store.data_mut().log = Some(Vec::new());
     let (x, frame) = j.exec(ctx, i);
@@ -2097,8 +2167,9 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     // 3. The interpreter, for as many instructions.
     let mut info = InstructionInfoFactory::new();
     let mut ilog: Vec<(u32, Window)> = Vec::new();
-    let mut pc = j.regions[i].as_ref().map_or(0, |r| r.pc);
-    let mut last: Option<(u32, Flow)> = None;
+    let mut pc = head;
+    // Left at the entry (Jit::cw_exit), the region ran nothing: the interpreter starts there.
+    let mut last: Option<(u32, Flow)> = (x.instrs == 0).then_some((head, Flow::Next));
     let mut diverged = None;
     // The back edges `body` would have counted before the exit (the exit's own is `body`'s).
     let mut back = 0u32;
@@ -2276,6 +2347,12 @@ extern "C" fn report() {
     if let Some(w) = diffwin::summary() {
         eprintln!("{w}");
     }
+    eprintln!(
+        "jit: {} exits for the x87 control word's mode ({} heads then compiled for any), {} for a fldcw's notice",
+        MODE_EXITS.load(Relaxed),
+        MODE_GENERIC.load(Relaxed),
+        NOTE_EXITS.load(Relaxed),
+    );
     eprintln!(
         "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot, {} ended inside a region",
         SMC_EXITS.load(Relaxed),

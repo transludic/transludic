@@ -367,6 +367,12 @@ pub fn x87_notice_reset() {
     NOTED.store(0, Ordering::Relaxed);
 }
 
+/// The notices given so far (note_control's bits: 1 for PC 24 bits, 2 for PC 64 bits or the
+/// reserved value). The JIT compiles a fldcw's check for only the others (deusex-web issue 2620).
+pub fn x87_noted() -> u8 {
+    NOTED.load(Ordering::Relaxed)
+}
+
 /// A control word loaded (fldcw, fldenv, frstor, fxrstor, fninit): report once what stays
 /// approximate under it. Costs one test unless PC is 24 or 64 bits.
 #[inline]

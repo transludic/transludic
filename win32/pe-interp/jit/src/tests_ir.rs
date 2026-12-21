@@ -89,6 +89,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         blocks: vec![Block { pc: 0x1000, ops }],
         slots,
         frames: vec![vec![]],
+        x87: X87Mode::Generic,
     }
 }
 
@@ -381,6 +382,7 @@ fn op_brif_br_poll() {
         ],
         slots: 0,
         frames: vec![vec![]],
+        x87: X87Mode::Generic,
     };
     both(&r, "brif_br_poll");
 }
@@ -433,6 +435,7 @@ fn op_call() {
             blocks,
             slots: 0,
             frames: vec![vec![]],
+            x87: X87Mode::Generic,
         }
     };
     both(&mk(None), "call_out");

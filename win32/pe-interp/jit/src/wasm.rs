@@ -97,38 +97,8 @@ struct Fx<'a> {
     /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`), one f64
     /// (`t + 3`) and two i64 (`t + 4`, `t + 5`).
     t: u32,
-    /// The i32 local that holds whether the control word isn't plain (`set_np`), when the region
-    /// has x87 arithmetic (X87::Arith, fsqrt): x87_pc tests it instead of loading S_FCW at
-    /// each op (deusex-web issue 2620).
-    np: Option<u32>,
-    /// Emitting one version of a segment (Fx::block): for a control word that isn't plain
-    /// (true) or is (false).
-    pc: Option<bool>,
-}
-
-/// Whether `op` ends a segment (Fx::block): it may change the control word (fldcw's store, a
-/// fallback's instruction, `Op::Ext`'s callee: `set_np` follows each). Branches don't: a
-/// version's ops are emitted a level deeper (`depth + 1`), so its exits and its branches to
-/// the dispatch loop leave from inside it, and a segment runs to the block's end. With a
-/// segment per block, not per side exit (a store's code-write test, fstp m64's in fp_matmul),
-/// the versions don't join between them: a join after a version with a call cost the plain
-/// one its forwarded loads of the x87 stack (Cranelift), +6% instructions in fp_matmul.
-fn ends_segment(op: &Op) -> bool {
-    match op {
-        Op::StoreState(off, _) => *off == S_FCW,
-        Op::Fallback { .. } | Op::Ext { .. } => true,
-        _ => false,
-    }
-}
-
-/// The segments versioned (Fx::block), for tests_x87p.
-#[cfg(test)]
-pub(crate) static VERSIONED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Whether `op` rounds by the control word's PC and RC through x87_pc.
-fn pc_sensitive(op: &Op) -> bool {
-    matches!(op, Op::X87(X87::Arith(..) | X87::Un(FUn::Sqrt)))
+    /// The control words the region's x87 ops are emitted for (ir::Region::x87).
+    mode: X87Mode,
 }
 
 // Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the host's x87
@@ -207,26 +177,74 @@ impl Fx<'_> {
         self.i(I::LocalSet(d));
     }
 
-    /// X87::Arith's and fsqrt's precision and rounding control (deusex-web issue 2463): when the
-    /// control word isn't plain (runtime fpu_pc.rs x87_cw_plain: RC nearest and PC 53 or 64
-    /// bits, (cw & 0xf00) - 0x100 < 0x300 unsigned), i64 local `r` (the f64 result, round to
-    /// nearest) is replaced by the host's ("env" "x87": runtime x87_add .. x87_sqrt, as the
-    /// interpreter's) of `op` on the i64 locals `a` and `b`. Off the common path; a NaN result
-    /// is fixed to x86's bits after this, as on the fast path.
-    /// The test is `np`'s, set at the region's entry and after each op that may change the
-    /// control word (`set_np`).
-    /// In a segment's versions (`pc`, Fx::block), there is no test: the plain one keeps `r`,
-    /// the other always takes the host's.
+    /// X87::Arith's and fsqrt's precision and rounding control (deusex-web issues 2463, 2620):
+    /// i64 local `r` (the f64 result of `op` on the i64 locals `a` and `b`, round to nearest)
+    /// made the interpreter's (runtime fpu_pc.rs x87_add .. x87_sqrt) under the region's mode
+    /// (ir::X87Mode, which the region checks at its entry and wherever the control word may
+    /// change: front.rs mode_guard). A NaN result is fixed to x86's bits after this.
+    /// - Plain: `r` as it is.
+    /// - Pc24: `r` rounded to 24 bits (`pc24`).
+    /// - Generic: the host's ("env" "x87") when the control word isn't plain (runtime
+    ///   x87_cw_plain: RC nearest and PC 53 or 64 bits, (cw & 0xf00) - 0x100 < 0x300 unsigned).
     fn x87_pc(&mut self, op: i32, a: u32, b: u32, r: u32) {
-        match (self.pc, self.np) {
-            (Some(false), _) => return,
-            (Some(true), _) => {}
-            (None, Some(np)) => self.i(I::LocalGet(np)),
-            (None, None) => self.not_plain(),
+        match self.mode {
+            X87Mode::Plain => {}
+            X87Mode::Pc24 => self.pc24(op, a, b, r),
+            _ => {
+                self.i(I::LocalGet(0));
+                self.i(I::I32Load(ma(S_FCW as u64, 2)));
+                self.i(I::I32Const(0xf00));
+                self.i(I::I32And);
+                self.i(I::I32Const(0x100));
+                self.i(I::I32Sub);
+                self.i(I::I32Const(0x300));
+                self.i(I::I32GeU);
+                self.i(I::If(BlockType::Empty));
+                self.x87_host(op, a, b, r);
+                self.i(I::End);
+            }
         }
-        if self.pc.is_none() {
-            self.i(I::If(wasm_encoder::BlockType::Empty));
+    }
+
+    /// A region of a mode other than Generic leaves at its entry (front::EXIT_MODE, at its head
+    /// `pc`, nothing run; the state struct holds the state) when the control word in the state
+    /// struct isn't of its mode (ir::X87Mode::fits): the host compiles it again. In the region,
+    /// not the host, so that no other region's entry pays for it.
+    fn mode_entry(&mut self, pc: u32) {
+        let (mask, plain) = match self.mode {
+            X87Mode::Generic => return,
+            X87Mode::Plain => (0xf00, true),
+            X87Mode::Pc24 => (0xf00, false),
+            X87Mode::Near => (0xc00, false),
+        };
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.i(I::I32Const(mask));
+        self.i(I::I32And);
+        if plain {
+            self.i(I::I32Const(0x100));
+            self.i(I::I32Sub);
+            self.i(I::I32Const(0x300));
+            self.i(I::I32GeU);
         }
+        self.i(I::If(BlockType::Empty));
+        self.store_state(S_COUNT, |s| s.i(I::I32Const(0)));
+        self.store_state(S_POLL, |s| s.i(I::LocalGet(L_POLL)));
+        for (off, val) in [
+            (S_KIND, crate::front::EXIT_MODE),
+            (S_AT, pc),
+            (S_FRAME, 0),
+            (S_NEXT, 0),
+        ] {
+            self.store_state(off, |s| s.i(I::I32Const(val as i32)));
+        }
+        self.i(I::I32Const(pc as i32));
+        self.i(I::Return);
+        self.i(I::End);
+    }
+
+    /// `r` = the host's `op` on `a` and `b` under the control word in the state struct.
+    fn x87_host(&mut self, op: i32, a: u32, b: u32, r: u32) {
         self.i(I::I32Const(op));
         self.i(I::LocalGet(0));
         self.i(I::I32Load(ma(S_FCW as u64, 2)));
@@ -236,33 +254,47 @@ impl Fx<'_> {
         self.i(I::LocalGet(b));
         self.i(I::Call(F_X87));
         self.i(I::LocalSet(r));
-        if self.pc.is_none() {
-            self.i(I::End);
-        }
     }
 
-    /// Whether the control word in the state struct isn't plain, on the stack (x87_pc).
-    fn not_plain(&mut self) {
-        self.i(I::LocalGet(0));
-        self.i(I::I32Load(ma(S_FCW as u64, 2)));
-        self.i(I::I32Const(0xf00));
+    /// PC 24 bits, RC nearest (X87Mode::Pc24): `r` (the double nearest the exact result of `op`)
+    /// rounded to 24 bits, nearest even, by its bits: + half the 29 dropped bits' weight, then
+    /// cleared. That is the exact result's 24-bit rounding (runtime x87_add .. x87_sqrt under
+    /// PC 24), as rounding to 53 bits keeps the order and leaves every 24-bit value and every
+    /// midpoint between two as it is: unless `r` is itself such a midpoint (the 29 bits are
+    /// 1 << 28: the exact result may lie on either side, or on it), the exact result lies
+    /// strictly between the same two midpoints. Those, and a zero, subnormal, infinite or NaN
+    /// `r` or one whose rounding may carry into the infinities (biased exponent 0, 0x7fe,
+    /// 0x7ff), take the host's.
+    fn pc24(&mut self, op: i32, a: u32, b: u32, r: u32) {
+        let half: i64 = 1 << 28;
+        let low: i64 = (1 << 29) - 1;
+        // ((biased exponent - 1) & 0x7ff) >= 0x7fd: 0, 0x7fe or 0x7ff.
+        self.i(I::LocalGet(r));
+        self.i(I::I64Const(52));
+        self.i(I::I64ShrU);
+        self.i(I::I32WrapI64);
+        self.i(I::I32Const(0x7ff));
         self.i(I::I32And);
-        self.i(I::I32Const(0x100));
+        self.i(I::I32Const(1));
         self.i(I::I32Sub);
-        self.i(I::I32Const(0x300));
+        self.i(I::I32Const(0x7fd));
         self.i(I::I32GeU);
-    }
-
-    /// `np` from the control word in the state struct: at the region's entry (a fault handler
-    /// that changed the context's control word resumes in a new entry, as every exit's
-    /// continuation does), after fldcw's store to S_FCW, and after the host's runs inside the
-    /// region (a fallback's instruction, `Op::Ext`'s builtin: the callee), which write the state
-    /// back. A stale "plain" would round as nearest/53 bits under another control word.
-    fn set_np(&mut self) {
-        if let Some(np) = self.np {
-            self.not_plain();
-            self.i(I::LocalSet(np));
-        }
+        self.i(I::LocalGet(r));
+        self.i(I::I64Const(low));
+        self.i(I::I64And);
+        self.i(I::I64Const(half));
+        self.i(I::I64Eq);
+        self.i(I::I32Or);
+        self.i(I::If(BlockType::Empty));
+        self.x87_host(op, a, b, r);
+        self.i(I::Else);
+        self.i(I::LocalGet(r));
+        self.i(I::I64Const(half));
+        self.i(I::I64Add);
+        self.i(I::I64Const(!low));
+        self.i(I::I64And);
+        self.i(I::LocalSet(r));
+        self.i(I::End);
     }
 
     /// fst m32's single (st(0)'s bits in i64 local `w`) rounded by the control word's RC (runtime
@@ -709,7 +741,16 @@ impl Fx<'_> {
                 self.st_addr(0);
                 self.i(I::I64Load(st));
                 self.i(I::LocalSet(w));
-                self.st0_f32_rc(t, t2, w);
+                if self.mode == X87Mode::Generic {
+                    self.st0_f32_rc(t, t2, w);
+                } else {
+                    // RC nearest (the region's mode): the demotion.
+                    self.i(I::LocalGet(w));
+                    self.i(I::F64ReinterpretI64);
+                    self.i(I::F32DemoteF64);
+                    self.i(I::I32ReinterpretF32);
+                    self.i(I::LocalSet(t2));
+                }
                 // quiet: sign, 0x7fc00000, the payload's top 22 bits.
                 self.i(I::LocalGet(w));
                 self.i(I::I64Const(32));
@@ -1027,46 +1068,9 @@ impl Fx<'_> {
         }
     }
 
-    /// A block's ops in segments: the runs of ops between those that may change the control word
-    /// (`set_np`'s). A segment with two or more x87 ops that round by it
-    /// (`pc_sensitive`) tests `np` once, as tc's do (func.rs version_x87_segment), and is
-    /// emitted twice: under a control word that isn't plain, each op's result is the host's
-    /// (x87_pc's call, untested); under a plain one, the bare f64 ops, with no call that the
-    /// values live across would have to be saved around (deusex-web issue 2620).
     fn block(&mut self, b: &Block, depth: u32) {
-        let n = b.ops.len();
-        let mut v = 0;
-        while v < n {
-            let end = (v..n).find(|&k| ends_segment(&b.ops[k])).unwrap_or(n);
-            let sensitive = b.ops[v..end].iter().filter(|op| pc_sensitive(op)).count();
-            match self.np {
-                Some(np) if sensitive >= 2 => {
-                    #[cfg(test)]
-                    VERSIONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.i(I::LocalGet(np));
-                    self.i(I::If(BlockType::Empty));
-                    for (pc, arm) in [(true, None), (false, Some(I::Else))] {
-                        if let Some(arm) = arm {
-                            self.i(arm);
-                        }
-                        self.pc = Some(pc);
-                        for k in v..end {
-                            self.op(k as u32, &b.ops[k], depth + 1);
-                        }
-                    }
-                    self.pc = None;
-                    self.i(I::End);
-                }
-                _ => {
-                    for k in v..end {
-                        self.op(k as u32, &b.ops[k], depth);
-                    }
-                }
-            }
-            if end < n {
-                self.op(end as u32, &b.ops[end], depth);
-            }
-            v = end + 1;
+        for (v, op) in b.ops.iter().enumerate() {
+            self.op(v as u32, op, depth);
         }
     }
 
@@ -1090,9 +1094,6 @@ impl Fx<'_> {
             Op::StoreState(off, x) => {
                 let lx = self.l(*x);
                 self.store_state(*off, |s| s.i(I::LocalGet(lx)));
-                if *off == S_FCW {
-                    self.set_np();
-                }
             }
             Op::Bin(Bin::MulHS, x, y) => {
                 let (lx, ly) = (self.l(*x), self.l(*y));
@@ -1279,7 +1280,6 @@ impl Fx<'_> {
                 self.i(I::I32Const(0));
                 self.i(I::Return);
                 self.i(I::End);
-                self.set_np();
             }
             Op::Ext { target, state } => {
                 for (j, &x) in state.iter().enumerate() {
@@ -1290,7 +1290,6 @@ impl Fx<'_> {
                 self.i(I::LocalGet(lt));
                 self.i(I::Call(F_EXT));
                 self.i(I::LocalSet(lv));
-                self.set_np();
             }
             Op::BrIf(c, t) => {
                 let lc = self.l(*c);
@@ -1312,20 +1311,12 @@ impl Fx<'_> {
 fn function(r: &Region, o: &Options) -> Function {
     let nvals = r.blocks.iter().map(|b| b.ops.len()).max().unwrap_or(0) as u32;
     let vb = L_SLOTS + r.slots;
-    let x87 = r
-        .blocks
-        .iter()
-        .flat_map(|b| &b.ops)
-        .any(|op| matches!(op, Op::X87(X87::Arith(..) | X87::Un(FUn::Sqrt))));
-    let mut locals = vec![
+    let locals = vec![
         (vb - 1 + nvals + 2, ValType::I32),
         (1, ValType::I64),
         (1, ValType::F64),
         (2, ValType::I64),
     ];
-    if x87 {
-        locals.push((1, ValType::I32));
-    }
     let f = Function::new(locals);
     let mut fx = Fx {
         f,
@@ -1334,8 +1325,7 @@ fn function(r: &Region, o: &Options) -> Function {
         slots: r.slots,
         nblocks: r.blocks.len() as u32,
         t: vb + nvals,
-        np: x87.then_some(vb + nvals + 6),
-        pc: None,
+        mode: r.x87,
     };
     // Entry: the parameters from the state struct.
     for k in 0..NP as u32 {
@@ -1349,7 +1339,7 @@ fn function(r: &Region, o: &Options) -> Function {
     fx.i(I::LocalGet(0));
     fx.i(I::I32Load(ma(S_POLL as u64, 2)));
     fx.i(I::LocalSet(L_POLL));
-    fx.set_np();
+    fx.mode_entry(r.pc);
     let _ = fx.slots;
     // loop { block_{n-1} { ... block_0 { br_table } code_0 } ... code_{n-1} }
     let n = fx.nblocks;

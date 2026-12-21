@@ -1,28 +1,29 @@
-//! The JIT's x87 arithmetic tests a per-region local, whether the control word isn't plain
-//! (wasm.rs set_np; deusex-web issue 2620), instead of loading S_FCW at each op. The local is
-//! set at the region's entry and after each op that may change the control word, so the next
-//! op rounds by the new one, on both engines, as the host's x87 does under it (tests_x87pc
-//! hw_arith):
-//! - fldcw inside the region (its store to S_FCW);
+//! The JIT compiles a region's x87 ops that round by the control word (arithmetic, fsqrt, fst
+//! m32) for the control word its head was entered with (ir::X87Mode; deusex-web issue 2620),
+//! and checks it wherever it may change, so the next op rounds by the new one, on both engines,
+//! as the host's x87 does under it (tests_x87pc hw_arith):
+//! - fldcw inside the region (front.rs mode_guard before the next such op: the region leaves
+//!   there, front::EXIT_MODE, and the interpreter carries on);
 //! - a callee: a call to an import thunk whose builtin (_controlfp's kind) changes the control
-//!   word, run in place (`Op::Ext`);
+//!   word, run in place (`Op::Ext`: its continuation goes back into the region only under the
+//!   region's mode);
 //! - an instruction the interpreter runs in place (`Op::Fallback`: fldenv);
 //! - a fault handler that changes the context's control word and resumes after the faulting
-//!   instruction (idiv by zero, which the fallback runs: the region goes on), and a region
-//!   entered again under a changed control word (every exit's continuation, a handler's
-//!   elsewhere included).
+//!   instruction (idiv by zero, which the fallback runs), and a region entered under a control
+//!   word not of its mode (wasm.rs mode_entry: it leaves at its entry).
 //!
-//! Each runs with one multiply on each side of the change, and with two: a segment of two
-//! x87 ops tests the local once and has a version for each kind of control word (wasm.rs
-//! Fx::block).
+//! Each runs with one multiply on each side of the change, and with two, from each kind of
+//! control word to each other. A region that left for its mode is dropped and its head
+//! compiled again (tests_x87mode).
 #![cfg(target_arch = "x86_64")]
 
 use iced_x86::code_asm::*;
-use runtime::interp_api::{add_code_range, set_enabled};
+use runtime::interp_api::{BlockExit, Flow, add_code_range, resume, set_enabled};
 use runtime::{CPU, Cont, ContFn, Context, Flags, Memory};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU16, AtomicUsize};
 
+use crate::ir::X87Mode;
 use crate::tests_exec::{CODE, DATA, DONE, STACK, canon_engine, serial};
 use crate::tests_x87pc::{AOp, hw_arith};
 use crate::{EXT_RUNS, Ent, Jit, front};
@@ -70,19 +71,11 @@ fn product(cw: u16) -> u64 {
     (0..MULS.load(Relaxed)).fold(X, |p, _| hw_arith(cw, AOp::Mul, p, Y))
 }
 
-/// Each count of multiplies in turn (MULS); with two, the regions compiled meanwhile version
-/// their segments (wasm.rs VERSIONED: at least one each side of the change).
+/// Each count of multiplies in turn (MULS).
 fn each_muls(mut f: impl FnMut()) {
     for muls in [1, 2] {
         MULS.store(muls, Relaxed);
-        let versioned = crate::wasm::VERSIONED.load(Relaxed);
         f();
-        if muls == 2 {
-            assert!(
-                crate::wasm::VERSIONED.load(Relaxed) >= versioned + 2,
-                "no segment versioned"
-            );
-        }
     }
     MULS.store(1, Relaxed);
 }
@@ -113,8 +106,9 @@ fn fallbacks(ctx: &Context, at: u32) -> u32 {
     front::lower(&fm).1.fallbacks as u32
 }
 
-/// The regions at `heads`, compiled on the canonical engine if `canon`.
-fn compile(ctx: &Context, canon: bool, heads: &[u32]) -> (Jit, Vec<usize>) {
+/// The region at `head`, compiled on the canonical engine if `canon`, for control word `cw`
+/// (as if entered under it: Jit::pend_cw), or for any (ir::X87Mode::Generic) if None.
+pub(crate) fn compile_for(ctx: &Context, canon: bool, head: u32, cw: Option<u16>) -> (Jit, usize) {
     let mut j = if canon {
         Jit::new_in(ctx, canon_engine())
     } else {
@@ -122,24 +116,84 @@ fn compile(ctx: &Context, canon: bool, heads: &[u32]) -> (Jit, Vec<usize>) {
     }
     .expect("a state slot");
     j.sync = true;
-    j.pending = heads.to_vec();
+    j.pending = vec![head];
+    match cw {
+        Some(cw) => {
+            j.pend_cw.insert(head, cw);
+        }
+        None => {
+            j.flips.insert(head, crate::FLIPS);
+        }
+    }
     while !j.pending.is_empty() {
         j.compile_batch(ctx);
         j.collect(true);
     }
-    let regions = heads
-        .iter()
-        .map(|h| match j.map.get(h) {
-            Some(&Ent::Done(i)) => i,
-            _ => panic!("{h:#x} not compiled"),
-        })
-        .collect();
-    (j, regions)
+    match j.map.get(&head) {
+        Some(&Ent::Done(i)) => (j, i),
+        _ => panic!("{head:#x} not compiled"),
+    }
+}
+
+/// The x87 mode the region at `head` is compiled in for `cw` (ir::X87Mode::of).
+pub(crate) fn mode_at(ctx: &Context, head: u32, cw: u16) -> X87Mode {
+    let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+    let plain = |a: u32| (head..head + 0x100).contains(&a);
+    let fm = front::form(head, &read, &plain).expect("region");
+    let x = front::X87Cfg {
+        cw: Some(cw),
+        unnoted: 0,
+    };
+    front::lower_cfg(&fm, x).0.x87
+}
+
+/// A copy of exit `x` (BlockExit isn't Clone).
+pub(crate) fn copy_exit(x: &BlockExit) -> BlockExit {
+    BlockExit {
+        at: x.at,
+        next: x.next,
+        flow: match x.flow {
+            Flow::Next => Flow::Next,
+            Flow::Jump(t) => Flow::Jump(t),
+            Flow::Call(t) => Flow::Call(t),
+            Flow::Ret(t) => Flow::Ret(t),
+        },
+        instrs: x.instrs,
+    }
+}
+
+/// Region `i` on ctx, then the interpreter from its exit to the guest function's return (to
+/// DONE), as `hook` and the interpreter's body carry on from an exit: the region's exit.
+pub(crate) fn exec_to_done(ctx: &mut Context, j: &mut Jit, i: usize) -> BlockExit {
+    let (x, frame) = j.exec(ctx, i);
+    let frames = if frame == 0 {
+        Vec::new()
+    } else {
+        j.regions
+            .get(i)
+            .and_then(Option::as_ref)
+            .and_then(|r| r.frames.get(frame as usize).cloned())
+            .unwrap_or_default()
+    };
+    for k in std::mem::take(&mut j.doomed) {
+        j.retire(k);
+    }
+    let y = if frames.is_empty() {
+        copy_exit(&x)
+    } else {
+        crate::finish(ctx, copy_exit(&x), &frames)
+    };
+    let to = match y.flow {
+        Flow::Ret(t) => t,
+        _ => resume(ctx, y),
+    };
+    assert_eq!(to, DONE, "returned");
+    x
 }
 
 /// Run region `i` under control word `cw` with the operands at DATA and the results at DATA +
-/// 16 and DATA + 32 cleared; `divisor` is idiv's (ebp; edx:eax = 1).
-fn run(ctx: &mut Context, j: &mut Jit, i: usize, cw: u16, divisor: u32) {
+/// 16 and DATA + 32 cleared; `divisor` is idiv's (ebp; edx:eax = 1). The region's exit.
+fn run(ctx: &mut Context, j: &mut Jit, i: usize, cw: u16, divisor: u32) -> BlockExit {
     let r = &mut ctx.cpu.regs;
     (r.esi, r.esp, r.eax, r.edx, r.ebp) = (DATA, STACK, 1, 0, divisor);
     ctx.cpu.flags = Flags::from_bits_retain(0x2);
@@ -151,7 +205,14 @@ fn run(ctx: &mut Context, j: &mut Jit, i: usize, cw: u16, divisor: u32) {
     ctx.memory.write::<u64>(DATA + 8, Y);
     ctx.memory.write::<u64>(DATA + 32, 0);
     ctx.memory.write::<u32>(IAT, BSET);
-    let _ = j.exec(ctx, i);
+    exec_to_done(ctx, j, i)
+}
+
+/// Whether a region compiled for `cw0` leaves for its mode once the control word is `cw1`.
+fn leaves(ctx: &Context, cw0: u16, cw1: u16) -> bool {
+    let m = mode_at(ctx, CODE, cw0);
+    assert_eq!(m, X87Mode::of(cw0, true), "{cw0:#06x}: the region's mode");
+    !m.fits(cw1)
 }
 
 /// The products stored at DATA + 16 and DATA + 32 against the host's under `cw0` and `cw1`.
@@ -183,19 +244,42 @@ fn changed_inside_once(name: &str, body: Body, fallback: bool) {
     assert_eq!(fallbacks(&ctx, CODE) > 0, fallback, "{name}: fallbacks");
     let mut bad = Vec::new();
     for canon in [false, true] {
-        let (mut j, regions) = compile(&ctx, canon, &[CODE]);
         for (cw0, cw1) in CHANGES {
-            ctx.memory.write::<u16>(DATA + 24, cw1);
-            ctx.memory
-                .write::<[u32; 7]>(DATA + 0x40, [cw1 as u32, 0, 0xffff, 0, 0, 0, 0]);
-            NEW_CW.store(cw1, Relaxed);
-            let runs = EXT_RUNS.load(Relaxed);
-            run(&mut ctx, &mut j, regions[0], cw0, 1);
-            if name == "callee" {
-                assert_eq!(EXT_RUNS.load(Relaxed), runs + 1, "the builtin ran in place");
+            // Compiled for the control word it is entered with, then for any.
+            for generic in [false, true] {
+                let (mut j, i) = compile_for(&ctx, canon, CODE, (!generic).then_some(cw0));
+                ctx.memory.write::<u16>(DATA + 24, cw1);
+                ctx.memory
+                    .write::<[u32; 7]>(DATA + 0x40, [cw1 as u32, 0, 0xffff, 0, 0, 0, 0]);
+                NEW_CW.store(cw1, Relaxed);
+                let runs = EXT_RUNS.load(Relaxed);
+                let x = run(&mut ctx, &mut j, i, cw0, 1);
+                if name == "callee" {
+                    assert_eq!(EXT_RUNS.load(Relaxed), runs + 1, "the builtin ran in place");
+                }
+                assert_eq!(ctx.cpu.fpu.control, cw1, "{name}");
+                let what = format!("{name} canon {canon} generic {generic}");
+                check(&ctx, &what, cw0, cw1, &mut bad);
+                // The region left for its mode (dropped: `Jit::cw_exit`) exactly when the new
+                // control word isn't of it; a callee's change leaves by the continuation.
+                let left = !generic && leaves(&ctx, cw0, cw1);
+                let mode_exit = left && name != "callee";
+                assert!(x.instrs > 0, "{what}: ran nothing");
+                assert_eq!(
+                    j.flips.get(&CODE).copied().unwrap_or(0),
+                    if generic {
+                        crate::FLIPS
+                    } else {
+                        mode_exit as u8
+                    },
+                    "{what} {cw0:#06x} -> {cw1:#06x}: mode exits"
+                );
+                assert_eq!(
+                    matches!(j.map.get(&CODE), Some(Ent::Done(_))),
+                    !mode_exit,
+                    "{what} {cw0:#06x} -> {cw1:#06x}: the region kept"
+                );
             }
-            assert_eq!(ctx.cpu.fpu.control, cw1, "{name}");
-            check(&ctx, &format!("{name} canon {canon}"), cw0, cw1, &mut bad);
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("; "));
@@ -286,16 +370,29 @@ fn resumed() {
     assert!(fallbacks(&ctx, CODE) > 0, "idiv falls back");
     let mut bad = Vec::new();
     for canon in [false, true] {
-        let (mut j, regions) = compile(&ctx, canon, &[CODE]);
         for (cw0, cw1) in CHANGES {
+            let left = leaves(&ctx, cw0, cw1);
+            let (mut j, i) = compile_for(&ctx, canon, CODE, Some(cw0));
             HANDLER_CW.store(cw1, Relaxed);
-            run(&mut ctx, &mut j, regions[0], cw0, 0);
+            run(&mut ctx, &mut j, i, cw0, 0);
             assert_eq!(ctx.cpu.fpu.control, cw1, "the handler ran");
             check(&ctx, &format!("resume canon {canon}"), cw0, cw1, &mut bad);
-            // A handler that resumes elsewhere leaves the region; its continuation enters one
-            // again, under the control word the handler left: the entry's.
+            assert_eq!(
+                j.flips.get(&CODE).copied().unwrap_or(0),
+                left as u8,
+                "resume canon {canon} {cw0:#06x} -> {cw1:#06x}: mode exits"
+            );
+            // A handler that resumes elsewhere leaves the region; its continuation enters it
+            // again under the control word the handler left: a region of another mode leaves
+            // at its entry, having run nothing, and the interpreter runs it all.
             HANDLER_CW.store(0, Relaxed);
-            run(&mut ctx, &mut j, regions[0], cw1, 1);
+            let (mut j, i) = compile_for(&ctx, canon, CODE, Some(cw0));
+            let x = run(&mut ctx, &mut j, i, cw1, 1);
+            assert_eq!(
+                x.instrs == 0,
+                left,
+                "entry canon {canon} {cw0:#06x} under {cw1:#06x}"
+            );
             let p = product(cw1);
             let got = (
                 ctx.memory.read::<u64>(DATA + 16),
@@ -303,7 +400,7 @@ fn resumed() {
             );
             if got != (p, p) {
                 bad.push(format!(
-                    "entry canon {canon} {cw1:#06x}: {got:#018x?}, hw {p:#018x}"
+                    "entry canon {canon} {cw0:#06x} under {cw1:#06x}: {got:#018x?}, hw {p:#018x}"
                 ));
             }
         }
@@ -312,11 +409,11 @@ fn resumed() {
 }
 
 /// A loop whose block has two multiplies with a store between them (its code-write test is a
-/// side exit, `Op::BrIf`) and ends in the loop's branch back: one segment, versioned once per
-/// block (wasm.rs ends_segment), run under each kind of control word, the stored product
-/// against the host's.
+/// side exit, `Op::BrIf`) and ends in the loop's branch back, run under each kind of control
+/// word in a region compiled for it and in one compiled for any, the stored product against
+/// the host's: the region runs to its end (no mode exit).
 #[test]
-fn a_segment_runs_across_a_side_exit_and_the_loop_branch() {
+fn a_loop_rounds_by_each_control_word() {
     const TIMES: u32 = 3;
     let _serial = serial();
     let mut ctx = setup(|a| {
@@ -334,20 +431,22 @@ fn a_segment_runs_across_a_side_exit_and_the_loop_branch() {
     });
     let mut bad = Vec::new();
     for canon in [false, true] {
-        let versioned = crate::wasm::VERSIONED.load(Relaxed);
-        let (mut j, regions) = compile(&ctx, canon, &[CODE]);
-        assert!(
-            crate::wasm::VERSIONED.load(Relaxed) > versioned,
-            "the loop's block isn't one versioned segment"
-        );
         for cw in [PLAIN, PC24, CHOP] {
-            run(&mut ctx, &mut j, regions[0], cw, 1);
-            let want = (0..2 * TIMES).fold(X, |p, _| hw_arith(cw, AOp::Mul, p, Y));
-            let got = ctx.memory.read::<u64>(DATA + 16);
-            if got != want {
-                bad.push(format!(
-                    "canon {canon} {cw:#06x}: got {got:#018x}, hw {want:#018x}"
-                ));
+            for generic in [false, true] {
+                let (mut j, i) = compile_for(&ctx, canon, CODE, (!generic).then_some(cw));
+                let x = run(&mut ctx, &mut j, i, cw, 1);
+                assert!(
+                    matches!(x.flow, Flow::Ret(DONE)),
+                    "canon {canon} {cw:#06x} generic {generic}: left at {:#x}",
+                    x.next
+                );
+                let want = (0..2 * TIMES).fold(X, |p, _| hw_arith(cw, AOp::Mul, p, Y));
+                let got = ctx.memory.read::<u64>(DATA + 16);
+                if got != want {
+                    bad.push(format!(
+                        "canon {canon} {cw:#06x} generic {generic}: got {got:#018x}, hw {want:#018x}"
+                    ));
+                }
             }
         }
     }

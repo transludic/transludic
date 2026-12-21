@@ -229,8 +229,8 @@ pub enum X87 {
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
     /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
     /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs calls
-    /// the host's when the control word isn't plain; llvm.rs doesn't yet, issue 2511). A NaN
+    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
+    /// region's X87Mode, the host's where its own could differ; llvm.rs doesn't yet, issue 2511). A NaN
     /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
     /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
     /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
@@ -367,6 +367,55 @@ pub struct Region {
     /// Inline-call frames: frame id -> the return addresses of the calls run inline, outermost
     /// first (frame 0 is the region's own level, with none).
     pub frames: Vec<Vec<u32>>,
+    /// The control words its x87 ops are emitted for (front.rs lower_cfg).
+    pub x87: X87Mode,
+}
+
+/// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,
+/// fst m32) are emitted for (deusex-web issues 2463, 2620): the mode of the control word its
+/// head was entered with. A region of another mode than Generic leaves (front::EXIT_MODE) at
+/// its entry and wherever the control word may have changed (after fldcw, a fallback or an
+/// Op::Ext), before its next such op or its block's last instruction, when the control word
+/// isn't of its mode; the host then compiles the head again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum X87Mode {
+    /// Any control word: each op tests it, and takes the host's (runtime fpu_pc.rs) unless it is
+    /// plain. Regions with no such op are Generic too, with no test.
+    #[default]
+    Generic,
+    /// RC nearest, PC 53 or 64 bits (or the reserved value): the f64 ops as they are (runtime
+    /// x87_cw_plain: (cw & 0xf00) - 0x100 < 0x300 unsigned).
+    Plain,
+    /// RC nearest, PC 24 bits (Direct3D's control word without FPU_PRESERVE): the f64 result
+    /// rounded to 24 bits by its bits, or the host's where that could differ (wasm.rs pc24).
+    Pc24,
+    /// RC nearest, any PC: for regions whose only such op is fst m32 (RC alone).
+    Near,
+}
+
+impl X87Mode {
+    /// The mode a region compiled under control word `cw` gets: `arith` if it has X87::Arith or
+    /// fsqrt (PC and RC), else it has only fst m32 (RC).
+    pub fn of(cw: u16, arith: bool) -> X87Mode {
+        let c = cw & 0xf00;
+        match (c & 0xc00 != 0, arith, c == 0) {
+            (true, _, _) => X87Mode::Generic,
+            (false, false, _) => X87Mode::Near,
+            (false, true, true) => X87Mode::Pc24,
+            (false, true, false) => X87Mode::Plain,
+        }
+    }
+
+    /// Whether control word `cw` is of this mode.
+    pub fn fits(self, cw: u16) -> bool {
+        let c = cw & 0xf00;
+        match self {
+            X87Mode::Generic => true,
+            X87Mode::Plain => c.wrapping_sub(0x100) < 0x300,
+            X87Mode::Pc24 => c == 0,
+            X87Mode::Near => c & 0xc00 == 0,
+        }
+    }
 }
 
 // ---- The state struct: Regs' first eight words, then flags and the exit's fields.
@@ -399,10 +448,6 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// The last control word fldcw loaded in the region whose PC isn't 53 bits, | 0x10000 (0: none),
-/// for the host's notice at the exit (lib.rs xmm_out -> runtime note_control, as the
-/// interpreter's FPU::set_control; deusex-web issue 2552). The host clears it.
-pub const S_FCWNOTE: u32 = 396;
 pub const STATE_SIZE: u32 = 400;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
