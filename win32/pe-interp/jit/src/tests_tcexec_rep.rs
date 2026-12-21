@@ -94,7 +94,7 @@ fn tc_rep_bulk() {
                 let was = get(&m, di0, 4);
                 let ax0 = dx0.wrapping_add(0x1234_5678);
                 let step = if down { size.wrapping_neg() } else { size };
-                for n in 0..ecx {
+                for n in 0..cx0 {
                     let v = if movs {
                         get(&m, si0.wrapping_add(n.wrapping_mul(step)), size)
                     } else {
