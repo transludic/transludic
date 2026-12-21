@@ -271,10 +271,29 @@ fn codewrite_epoch_skips_unwritten() {
                     a.ret()
                 });
                 compile(&ctx, &[A, A + 7]);
-                let skips = EPOCH_SKIPS.load(Relaxed);
                 assert_eq!(run(&mut ctx, A), 3 * 64 * 20);
                 if mode == 1 {
-                    assert!(EPOCH_SKIPS.load(Relaxed) >= skips + 10, "no check skipped");
+                    // A check that matched records the epoch (valid_at), and an entry at that
+                    // epoch skips the check. Other tests' threads may move the process-wide
+                    // epoch at any time, so look for two entries that see the same one.
+                    let skipped = JIT.with(|j| {
+                        let mut j = j.borrow_mut();
+                        let j = j.as_mut().unwrap();
+                        let Some(&Ent::Done(i)) = j.map.get(&A) else {
+                            panic!("A not compiled");
+                        };
+                        (0..1000).any(|_| {
+                            let g = runtime::code_epoch::get();
+                            assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
+                            let at = j.regions[i].as_ref().map(|r| r.valid_at);
+                            let skips = EPOCH_SKIPS.load(Relaxed);
+                            assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
+                            runtime::code_epoch::get() == g
+                                && at == Some(g)
+                                && EPOCH_SKIPS.load(Relaxed) > skips
+                        })
+                    });
+                    assert!(skipped, "no check skipped at an unmoved epoch");
                 }
                 JIT.with(|j| j.borrow_mut().take());
                 ON.with(|o| o.set(false));
