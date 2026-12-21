@@ -73,6 +73,14 @@ guest_feature() {
         # The Oddworld: Abe's Exoddus demo, the same engine: its guest top is 48-64 MB through the
         # menus, the prophecy movie and the first level (deusex-web exoddusdemo, native runs a1..inp3).
         exo_prog) echo "-F runtime/guest-128m" ;;
+        # The Thief Gold demo: its guest top is 133 MB in the first mission natively, 130 MB in the
+        # browser (deusex-web thief/NOTES.md).
+        thf_prog) echo "-F runtime/guest-256m" ;;
+        # The Thief II demo: its guest top is 154 MB in the first mission (deusex-web thief2/NOTES.md).
+        th2_prog) echo "-F runtime/guest-256m" ;;
+        # The Deus Ex demo: the full game's guest (dxp_prog; deusex-web dxdemo/NOTES.md, which has no
+        # guest top of its own for it).
+        dxd_prog) echo "-F runtime/guest-256m" ;;
         # The Halo Trial: its game state is at a fixed 0x4BAD0000-0x4D610000, reached through a
         # 512 MB guest with the address fold (runtime guest-fold; deusex-web halo/translate.sh
         # translates with TC_FOLD_LOW=1, the stack unmasked): CPU within ~2.5% of a 1280 MB
