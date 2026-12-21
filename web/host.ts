@@ -33,6 +33,7 @@ import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
 import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
+import { programTime } from "./pauseclock.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
@@ -1546,9 +1547,10 @@ class Host implements exe.WasmHost {
     setInterval(() => {
       const words = new Int32Array(this.wasmMemory.buffer);
       const d = Atomics.load(words, due >> 2) >>> 0;
-      // The worker's clock stands still while paused (lifecycle.ts).
-      const paused = this.pause ? this.pause.clock[0]! : 0;
-      const now = Math.floor(performance.timeOrigin + performance.now() - origin - paused) >>> 0;
+      // The worker's clock stands still while paused (lifecycle.ts, pauseclock.ts).
+      const page = performance.timeOrigin - origin;
+      const t = performance.now() + page;
+      const now = Math.floor(this.pause?.enabled ? programTime(this.pause.clock, t, page) : t) >>> 0;
       if (d !== 0 && ((now - (d - 1)) | 0) >= grace) Atomics.store(words, request >> 2, 0);
     }, 4);
   }
