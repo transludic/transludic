@@ -860,6 +860,8 @@ pub fn swap_buffers(ctx: &mut Context) {
 #[cfg(target_family = "wasm")]
 fn present(_ctx: &mut Context) {
     with(|g| g.r.present());
+    // Shown in the page's canvas: it counts as a presented frame (user32 present_shown).
+    crate::user32::present_shown();
 }
 
 /// Natively, the window shows the frame before this one, read back without waiting.
