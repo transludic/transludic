@@ -33,11 +33,12 @@ import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
 import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
+import { programTime } from "./pauseclock.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { envKey, envParams, hasEnvParam, runEnv } from "./envname.js";
+import { envKey, envParams, hasEnvParam, inputFromUrl, runEnv } from "./envname.js";
 import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
@@ -1546,9 +1547,10 @@ class Host implements exe.WasmHost {
     setInterval(() => {
       const words = new Int32Array(this.wasmMemory.buffer);
       const d = Atomics.load(words, due >> 2) >>> 0;
-      // The worker's clock stands still while paused (lifecycle.ts).
-      const paused = this.pause ? this.pause.clock[0]! : 0;
-      const now = Math.floor(performance.timeOrigin + performance.now() - origin - paused) >>> 0;
+      // The worker's clock stands still while paused (lifecycle.ts, pauseclock.ts).
+      const page = performance.timeOrigin - origin;
+      const t = performance.now() + page;
+      const now = Math.floor(this.pause?.enabled ? programTime(this.pause.clock, t, page) : t) >>> 0;
       if (d !== 0 && ((now - (d - 1)) | 0) >= grace) Atomics.store(words, request >> 2, 0);
     }, 4);
   }
@@ -2473,6 +2475,9 @@ async function main() {
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults; NAME may use
   // the new prefix, ?env.UTSUSHI_X (envname.ts).
   for (const [key, value] of envParams(params)) env.push([key, value]);
+  // ?env.THESEUS_INPUT_URL=<url>: the scripted input from a file next to the page (envname.ts
+  // inputFromUrl), for routes too long for a URL; an inline THESEUS_INPUT wins.
+  env.push(...(await inputFromUrl(env, location.href, (url) => fetch(url, { cache: "no-cache" }))));
   // Code split out of the program's module (worker.ts SplitCode): each DLL's module is one of the
   // program's files (/theseus-split/<dll>.wasm, read when the program loads the DLL), so it's
   // kept in OPFS and downloaded for offline play with the game's files.

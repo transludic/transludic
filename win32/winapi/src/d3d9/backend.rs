@@ -4432,8 +4432,11 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
 /// A frame read back for the window (native), shown with `show` once the device state is
 /// unlocked: showing it may hand the turn to another guest thread (gil.rs).
 pub enum Frame {
-    /// Nothing to show (in the browser, or the first frame natively).
+    /// Nothing to show (the first frame natively).
     None,
+    /// A frame shown in the browser's canvas (WebGL or WebGPU): nothing comes back, but it
+    /// counts as shown (user32 present_shown: the script's frame steps, the idle detector).
+    Shown,
     /// A frame presented but not read back: nothing wanted its pixels (headless; user32
     /// frame_pixels_wanted). It still counts as shown.
     Unread,
@@ -4488,7 +4491,7 @@ fn present_here(
         #[cfg(target_family = "wasm")]
         {
             b.r.present();
-            Some(Frame::None)
+            Some(Frame::Shown)
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -4514,6 +4517,7 @@ fn present_here(
 pub fn show(ctx: &mut Context, frame: Frame) {
     match frame {
         Frame::None => {}
+        Frame::Shown => crate::user32::present_shown(),
         Frame::Unread => crate::user32::present_unread(ctx),
         Frame::Pixels(frame, w, h) => {
             crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);

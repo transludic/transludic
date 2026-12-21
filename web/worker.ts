@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import { exeBase, setVariant, wasmBase } from "./config.js";
 import { diag, installDiag } from "./diag.js";
 import { loadModule } from "./modload.js";
+import { pausedNow } from "./pauseclock.js";
 import { trapFields } from "./trapreport.js";
 
 installDiag("program worker");
@@ -68,16 +69,10 @@ async function run(start: StartMessage) {
   const { name, memory } = start;
   io = start.io;
   // The program's clock stands still while the page is paused (lifecycle.ts): performance.now(),
-  // which the program reads (host's now_ms), less the time paused. Before the program's module
-  // looks up the clock.
-  // Never backwards: a worker still running when the page paused (a level loading) is stopped a
-  // little later than the page counts from.
+  // which the program reads (host's now_ms), less the time paused, and the same for its threads
+  // (pauseclock.ts). Before the program's module looks up the clock.
   const paused = start.clock;
-  if (paused) {
-    const now = performance.now.bind(performance);
-    let last = 0;
-    performance.now = () => (last = Math.max(last, now() - paused[0]!));
-  }
+  if (paused) performance.now = pausedNow(paused, performance.now.bind(performance), 0, performance.timeOrigin);
   const begin = performance.now();
   diag("worker run", { name, files: start.files?.length });
   const exe = await importGlue(name);
@@ -194,8 +189,11 @@ async function runThread(start: ThreadStart) {
   const now = performance.now.bind(performance);
   const shift = performance.timeOrigin - origin;
   const paused = start.clock;
-  let last = 0;
-  performance.now = () => (last = Math.max(last, now() + shift - (paused ? paused[0]! : 0)));
+  if (paused) performance.now = pausedNow(paused, now, shift, origin);
+  else {
+    let last = 0;
+    performance.now = () => (last = Math.max(last, now() + shift));
+  }
   Object.defineProperty(performance, "timeOrigin", { value: origin });
   const exe = await importGlue(name);
   // Its own shadow stack (1 MB, as the program worker's) and TLS block, in the shared memory.
@@ -296,7 +294,7 @@ export interface StartMessage {
   files?: [string, number][];
   /** Its file worker (io.ts), which reads them. */
   io?: MessagePort;
-  /** Whole ms the page has paused the program (lifecycle.ts), shared. */
+  /** The program's clock while the page pauses it (pauseclock.ts), shared. */
   clock?: Int32Array;
   /** ?parkthreads=N: start N thread workers that run nothing (a measurement). */
   park?: number;

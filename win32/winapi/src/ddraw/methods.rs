@@ -1151,6 +1151,12 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
             return DD::ERR_HWNDALREADYSET;
         }
         dd.focus_window = hwnd;
+        // Wine: dlls/ddraw/ddraw.c ddraw1_SetCooperativeLevel sets DDRAW_SCL_DDRAW1 on any
+        // successful call, SETFOCUSWINDOW alone included (ddraw2.c test_coop_level_versions
+        // 4741-4744, ddraw4.c 5883, ddraw7.c 5789: no mode restore after it).
+        if iface == DdIface::V1 {
+            dd.scl_ddraw1 = true;
+        }
         return DD::OK;
     }
     let mut window = hwnd;
@@ -1231,15 +1237,16 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
         );
     }
     if restore {
-        // Wine restores the mode while the object is still exclusive (cooperative_level is
-        // stored last), so device_parent_mode_changed refits the window (test_coop_level_mode_set
-        // 3988-4004); here the level is already DDSCL_NORMAL and the window keeps its size.
-        crate::faked::faked!(
-            kind: "differs",
-            "ddraw",
-            "SetCooperativeLevel(DDSCL_NORMAL) leaving exclusive mode restores the mode without fitting the window to it"
-        );
-        restore_display_mode(ctx, this);
+        // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level: ddraw_create_swapchain makes this
+        // call's window the swapchain window, then ddraw7_RestoreDisplayMode runs while the
+        // object is still exclusive (cooperative_level is stored last), so the registry mode's
+        // WM_DISPLAYCHANGE reaches ddraw's procedure and device_parent_mode_changed refits the
+        // swapchain window: this call's window, not the old exclusive one ("If the window is
+        // changed at the same time, messages are sent to the new window", ddraw2.c
+        // test_coop_level_mode_set 3877-3897, 3960-3982; ddraw7.c 3981-3999, 4066-4086). No
+        // window (or the desktop's: ddraw_set_swapchain_window) is "Nothing to resize".
+        let fit = Some(window).filter(|&w| w != 0 && w != crate::user32::DESKTOP_HWND);
+        restore_display_mode_fitting(ctx, this, fit);
     }
     // Wine: ddraw_set_cooperative_level: wined3d_device_release_focus_window when leaving
     // exclusive mode or changing its window, wined3d_device_acquire_focus_window when entering
@@ -1594,6 +1601,22 @@ pub fn set_display_mode(
 /// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
 /// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
+    let Some(dd) = state().get_ddraw(this) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let exclusive = (dd.cooperative_level & DDSCL_EXCLUSIVE != 0)
+        .then_some(dd.dest_window)
+        .filter(|&w| w != 0);
+    drop(dd);
+    restore_display_mode_fitting(ctx, this, exclusive)
+}
+
+/// RestoreDisplayMode with the window device_parent_mode_changed refits given: the exclusive
+/// window (RestoreDisplayMode), or SetCooperativeLevel's new swapchain window as it leaves
+/// exclusive mode (see set_cooperative_level_inner). The mode is the registry's before the
+/// window hears of its size (ddraw2.c test_coop_level_mode_set 3893: WM_SIZE sees it).
+// provenance: wine-informed dlls/ddraw/ddraw.c ddraw7_RestoreDisplayMode
+fn restore_display_mode_fitting(ctx: &mut Context, this: u32, fit: Option<u32>) -> DD {
     // Wine: ddraw7_RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive.
     let other_exclusive = super::ddraw::another_exclusive(this);
     let Some(mut dd) = state().get_ddraw(this) else {
@@ -1608,12 +1631,9 @@ pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;
     dd.mode_changed = true;
-    let exclusive = (dd.cooperative_level & DDSCL_EXCLUSIVE != 0)
-        .then_some(dd.dest_window)
-        .filter(|&w| w != 0);
     drop(dd);
     if crate::user32::set_mode(None) {
-        if let Some(window) = exclusive {
+        if let Some(window) = fit {
             fit_window_to_registry_mode(ctx, window);
         }
         broadcast_own_display_change(ctx);
