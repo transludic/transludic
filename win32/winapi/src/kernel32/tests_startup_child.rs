@@ -374,3 +374,125 @@ fn a_child_seeds_its_startup_info_from_the_environment() {
         },
     );
 }
+
+/// The PEB's ProcessParameters address (PEB + 0x10).
+fn params(ctx: &runtime::Context) -> u32 {
+    let peb = u32_at(ctx, ctx.cpu.regs.fs_base + 0x30);
+    u32_at(ctx, peb + 0x10)
+}
+
+/// The child's parameters hold the STARTUPINFO fields at their Windows offsets (Wine:
+/// include/winternl.h; dlls/kernelbase/process.c create_process_params): dwX..dwFlags at +76,
+/// wShowWindow at +108, WindowTitle at +112 and Desktop at +120 (Length without the NUL,
+/// MaximumLength with it).
+#[test]
+fn the_parameters_hold_the_startup_fields() {
+    in_own_process(
+        concat!(module_path!(), "::the_parameters_hold_the_startup_fields"),
+        || {
+            let mut ctx = process();
+            startup(&mut ctx, DESKTOP, TITLE);
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, false);
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            let p = params(&ctx);
+            let numbers: Vec<u32> = (0..8).map(|i| u32_at(&ctx, p + 76 + 4 * i)).collect();
+            assert_eq!(
+                numbers,
+                [
+                    0x3434_3434,
+                    0x4545_4545,
+                    0x5656_5656,
+                    0x6767_6767,
+                    0x1212_1212,
+                    0x2323_2323,
+                    0xA55A,
+                    STARTF_USESHOWWINDOW
+                ]
+            );
+            assert_eq!(u32_at(&ctx, p + 108), 1, "wShowWindow");
+            for (at, s) in [(112, "I'm the title string"), (120, "winsta0\\default")] {
+                let len = 2 * s.len() as u16;
+                assert_eq!(ctx.memory.read::<u16>(p + at), len, "{s}: Length");
+                assert_eq!(
+                    ctx.memory.read::<u16>(p + at + 2),
+                    len + 2,
+                    "{s}: MaximumLength"
+                );
+                let buf = u32_at(&ctx, p + at + 4);
+                assert_eq!(ctx.memory.read_wstr(buf).to_string_lossy(), s);
+            }
+        },
+    );
+}
+
+/// test_startupinfo (process.c 5569-5650): GetStartupInfoW reads the parameters as they are now,
+/// GetStartupInfoA keeps its copy; STARTF_USESTDHANDLES in the parameters' dwFlags decides
+/// whether GetStartupInfoW stores their handles. In a process with no parent STARTUPINFO too.
+#[test]
+fn startup_info_w_follows_the_parameters() {
+    in_own_process(
+        concat!(module_path!(), "::startup_info_w_follows_the_parameters"),
+        || {
+            for seeded in [false, true] {
+                let mut ctx = process();
+                if seeded {
+                    startup(&mut ctx, DESKTOP, TITLE);
+                    let v = super::startinfo::encode(&mut ctx, SI, false, 0, false);
+                    assert!(super::startinfo::seed(&mut ctx, &v, true));
+                }
+                let p = params(&ctx);
+                ctx.memory.write::<u32>(OUT_A + 56, 0x5678_0000);
+                GetStartupInfoA(&mut ctx, Ptr::new(OUT_A));
+                let (before_a_x, before_a_flags) =
+                    (u32_at(&ctx, OUT_A + 16), u32_at(&ctx, OUT_A + 44));
+                assert_eq!(
+                    u32_at(&ctx, OUT_A + 56),
+                    u32::MAX,
+                    "A: INVALID_HANDLE_VALUE"
+                );
+                GetStartupInfoW(&mut ctx, OUT_W);
+                let (before_w_x, before_w_flags) =
+                    (u32_at(&ctx, OUT_W + 16), u32_at(&ctx, OUT_W + 44));
+
+                ctx.memory.write::<u32>(p + 76, !u32_at(&ctx, p + 76));
+                ctx.memory.write::<u32>(p + 24, !u32_at(&ctx, p + 24));
+                GetStartupInfoA(&mut ctx, Ptr::new(OUT_A));
+                assert_eq!(
+                    u32_at(&ctx, OUT_A + 16),
+                    before_a_x,
+                    "A dwX is cached ({seeded})"
+                );
+                assert_eq!(u32_at(&ctx, OUT_A + 44), before_a_flags, "A dwFlags");
+                assert_eq!(u32_at(&ctx, OUT_A + 56), u32::MAX, "A hStdInput");
+                ctx.memory.write::<u32>(OUT_W + 56, 0x4321_0000);
+                GetStartupInfoW(&mut ctx, OUT_W);
+                assert_eq!(
+                    u32_at(&ctx, OUT_W + 16),
+                    !before_w_x,
+                    "W dwX is not ({seeded})"
+                );
+                assert_eq!(
+                    u32_at(&ctx, OUT_W + 56),
+                    0x4321_0000,
+                    "W hStdInput untouched"
+                );
+
+                ctx.memory
+                    .write::<u32>(p + 104, u32_at(&ctx, p + 104) ^ STARTF_USESTDHANDLES);
+                ctx.memory.write::<u32>(OUT_W + 56, 0x4321_0000);
+                GetStartupInfoW(&mut ctx, OUT_W);
+                assert_eq!(
+                    u32_at(&ctx, OUT_W + 44),
+                    before_w_flags ^ STARTF_USESTDHANDLES,
+                    "W dwFlags ({seeded})"
+                );
+                assert_eq!(
+                    u32_at(&ctx, OUT_W + 56),
+                    u32_at(&ctx, p + 24),
+                    "W hStdInput"
+                );
+                assert_ne!(u32_at(&ctx, OUT_W + 56), 0x4321_0000);
+            }
+        },
+    );
+}

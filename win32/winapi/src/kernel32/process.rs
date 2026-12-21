@@ -70,7 +70,34 @@ struct RTL_USER_PROCESS_PARAMETERS {
     DllPath: UNICODE_STRING,
     ImagePathName: UNICODE_STRING,
     CommandLine: UNICODE_STRING,
+    Environment: u32,
+    // The STARTUPINFO fields (startinfo.rs; GetStartupInfoW reads them).
+    dwX: u32,
+    dwY: u32,
+    dwXSize: u32,
+    dwYSize: u32,
+    dwXCountChars: u32,
+    dwYCountChars: u32,
+    dwFillAttribute: u32,
+    dwFlags: u32,
+    wShowWindow: u32,
+    WindowTitle: UNICODE_STRING,
+    Desktop: UNICODE_STRING,
+    ShellInfo: UNICODE_STRING,
+    RuntimeInfo: UNICODE_STRING,
 }
+
+// startinfo.rs reaches these from ConsoleHandle at their Windows offsets (Wine:
+// include/winternl.h RTL_USER_PROCESS_PARAMETERS, 32-bit).
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, ConsoleHandle) == 16);
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, hStdInput) == 24);
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, dwX) == 76);
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, wShowWindow) == 108);
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, WindowTitle) == 112);
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, Desktop) == 120);
+};
 
 #[derive(Default)]
 pub struct CommandLine {
