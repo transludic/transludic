@@ -379,7 +379,8 @@ pub(crate) fn walk(mut result: std::path::PathBuf, comps: &[String]) -> std::pat
                 }
             }
         }
-        // A short name (LONGDI~1) names the entry it is generated for.
+        // A short name (LONGDI~1) names the entry it is generated for, numbered over the merged
+        // view (overlay-only entries too), as GetShortPathName and FindFirstFile number them.
         if let Some(long) = super::shortname::long_in_dir(&result, comp) {
             result = result.join(long);
             continue;
@@ -439,11 +440,8 @@ fn in_overlay(ov: &std::path::Path, rel: &std::path::Path) -> Option<std::path::
             direct
         } else {
             let entries = host::fs::read_dir(&path).ok()?;
-            let name = match entries.iter().find(|e| e.name.eq_ignore_ascii_case(comp)) {
-                Some(e) => e.name.clone(),
-                None => super::shortname::long_in_dir(&path, comp)?,
-            };
-            path.join(name)
+            let entry = entries.iter().find(|e| e.name.eq_ignore_ascii_case(comp))?;
+            path.join(&entry.name)
         };
     }
     Some(path)
@@ -2240,6 +2238,9 @@ pub struct FindEntry {
     /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
     /// directory.
     pub times: [u64; 3],
+    /// The 8.3 short name (cAlternateFileName, shortname.rs); empty for a name that is a legal
+    /// 8.3 name already, and for "." and "..".
+    pub alt: String,
 }
 
 /// A FILETIME as WIN32_FIND_DATA's two DWORDs (low, high).
@@ -2284,9 +2285,20 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         dwReserved0: 0,
         dwReserved1: 0,
         cFileName,
-        cAlternateFileName: [0; 14],
+        cAlternateFileName: alt_name(&entry.alt),
         _pad: [0; 2],
     }
+}
+
+/// WIN32_FIND_DATAA's cAlternateFileName: the short name (ASCII, at most 12 characters), NUL
+/// terminated. Wine: dlls/kernelbase/file.c FindNextFileW copies the directory entry's ShortName
+/// (FindFirstFileA converts it, FILE_name_WtoA).
+fn alt_name(alt: &str) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    for (slot, b) in out.iter_mut().zip(alt.bytes().take(13)) {
+        *slot = b;
+    }
+    out
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c FindFirstFileExA
@@ -2562,10 +2574,20 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let listing = list_dir(&dir, overlay().map(|ov| (ov, initial_cwd())));
     // A pattern that is a short name (LONGDI~1) finds the entry it names.
     let alias = super::shortname::long_for_pattern(file_pattern, &listing);
-    for entry in listing {
-        if !dos_match(file_pattern, &entry.name) && alias.as_deref() != Some(entry.name.as_str()) {
-            continue;
-        }
+    let matched: Vec<&host::fs::DirEntry> = listing
+        .iter()
+        .filter(|e| dos_match(file_pattern, &e.name) || alias.as_deref() == Some(e.name.as_str()))
+        .collect();
+    // The short names (cAlternateFileName), numbered over the whole listing as GetShortPathName
+    // and opens number them (shortname.rs; Wine: dlls/ntdll/unix/file.c get_dir_data_entry's
+    // ShortName for a name that isn't 8.3), when a listed entry needs one.
+    let short = if matched.iter().any(|e| !super::lfile::is_8dot3(&e.name)) {
+        let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
+        super::shortname::short_names(&names)
+    } else {
+        Default::default()
+    };
+    for entry in matched {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
@@ -2576,7 +2598,8 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
             super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
         };
         entries.push(FindEntry {
-            name: entry.name,
+            alt: short.get(&entry.name).cloned().unwrap_or_default(),
+            name: entry.name.clone(),
             size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
             times,
@@ -2598,6 +2621,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         size: 0,
                         is_dir: true,
                         times: [0; 3],
+                        alt: String::new(),
                     },
                 );
             }

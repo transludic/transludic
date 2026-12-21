@@ -47,13 +47,18 @@ fn table(names: &[&str]) -> Vec<(String, String)> {
         .copied()
         .filter(|n| *n != "." && *n != "..")
         .collect();
-    sorted.sort_by(|a, b| (a.to_ascii_uppercase(), a).cmp(&(b.to_ascii_uppercase(), b)));
+    sorted.sort_by_cached_key(|n| (n.to_ascii_uppercase(), *n));
     sorted.dedup();
     let mut taken: HashSet<String> = sorted
         .iter()
         .filter(|n| super::lfile::is_8dot3(n))
         .map(|n| n.to_ascii_uppercase())
         .collect();
+    // Where each basis's numbering resumes. Names sharing a basis (its first six characters and
+    // its extension) try the same candidates, and every number below the last one given is
+    // taken, so the next starts after it: the same names, in linear time for a directory of
+    // thousands that collide (find_entries numbers every listing that has a long name).
+    let mut resume: std::collections::HashMap<(String, String), u32> = Default::default();
     let mut out = Vec::new();
     for long in sorted {
         if super::lfile::is_8dot3(long) {
@@ -62,7 +67,9 @@ fn table(names: &[&str]) -> Vec<(String, String)> {
         let Some((base, ext)) = basis(long) else {
             continue;
         };
-        for n in 1u32..1_000_000 {
+        let key: (String, String) = (base.chars().take(6).collect(), ext.clone());
+        let start = resume.get(&key).copied().unwrap_or(1);
+        for n in start..1_000_000 {
             let tail = format!("~{n}");
             let keep = 8usize.saturating_sub(tail.len()).min(6);
             let head: String = base.chars().take(keep).collect();
@@ -80,6 +87,7 @@ fn table(names: &[&str]) -> Vec<(String, String)> {
                     );
                 }
                 out.push((long.to_string(), cand));
+                resume.insert(key, n.saturating_add(1));
                 break;
             }
         }
@@ -87,8 +95,18 @@ fn table(names: &[&str]) -> Vec<(String, String)> {
     out
 }
 
+/// The short names of a directory listing's entries that need one (long name to short name),
+/// numbered once for the whole listing: find_entries fills cAlternateFileName from it, so
+/// FindFirstFile, GetShortPathName (which takes cAlternateFileName, as Wine's does) and an open
+/// by short name (`long_in_dir`) agree (issues 2508, 2509).
+pub(crate) fn short_names(names: &[&str]) -> std::collections::HashMap<String, String> {
+    table(names).into_iter().collect()
+}
+
 /// The short name of `long` in a directory whose entries are `names`, None when `long` needs
-/// none (a legal 8.3 name: GetShortPathName keeps it as given).
+/// none (a legal 8.3 name: GetShortPathName keeps it as given). The callers take
+/// `short_names`' table, numbered once per listing; this one is the tests'.
+#[cfg(test)]
 pub(crate) fn short_name(names: &[&str], long: &str) -> Option<String> {
     if super::lfile::is_8dot3(long) {
         return None;
@@ -111,13 +129,17 @@ pub(crate) fn long_name(names: &[&str], short: &str) -> Option<String> {
         .map(|(l, _)| l)
 }
 
-/// The host entry of directory `dir` whose short name is `comp`, for a component no entry's long
-/// name matches (file.rs walk, the overlay's walk).
+/// The entry of the real directory `dir` whose short name is `comp`, for a component no entry's
+/// long name matches (file.rs walk). The numbers come from the merged view's listing (the real
+/// entries with THESEUS_OVERLAY's, whiteouts and the whiteout list left out: file.rs
+/// merged_entries), the listing find_entries numbers, so a short name GetShortPathName or
+/// FindFirstFile gave opens the file it was given for, an overlay-only one included; the entry
+/// may then exist only in the overlay, where resolve_path's shadow finds it (issue 2508).
 pub(crate) fn long_in_dir(dir: &std::path::Path, comp: &str) -> Option<String> {
     if !comp.contains('~') {
         return None;
     }
-    let entries = host::fs::read_dir(dir).ok()?;
+    let entries = super::file::merged_entries(dir);
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     long_name(&names, comp)
 }

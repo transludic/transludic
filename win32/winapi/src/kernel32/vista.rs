@@ -838,7 +838,9 @@ pub fn FindFirstFileExW(
     lpSearchFilter: u32,
     dwAdditionalFlags: u32,
 ) -> HANDLE {
-    kernel32::FindFirstFileW(ctx, lpFileName, Ptr::new(lpFindFileData))
+    // Wine: dlls/kernelbase/file.c FindFirstFileExW, FindNextFileW: FindExInfoBasic (1) leaves
+    // cAlternateFileName empty.
+    super::wide::find_first_w(ctx, lpFileName, Ptr::new(lpFindFileData), fInfoLevelId == 1)
 }
 
 #[win32_derive::dllexport]

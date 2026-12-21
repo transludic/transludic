@@ -655,8 +655,18 @@ pub(super) fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
         dwReserved0: 0,
         dwReserved1: 0,
         cFileName,
-        cAlternateFileName: [0; 14],
+        cAlternateFileName: alt_name_w(&entry.alt),
     }
+}
+
+/// WIN32_FIND_DATAW's cAlternateFileName: the short name (at most 12 characters), NUL
+/// terminated. Wine: dlls/kernelbase/file.c FindNextFileW copies the directory entry's ShortName.
+fn alt_name_w(alt: &str) -> [u16; 14] {
+    let mut out = [0u16; 14];
+    for (slot, u) in out.iter_mut().zip(alt.encode_utf16().take(13)) {
+        *slot = u;
+    }
+    out
 }
 
 #[win32_derive::dllexport]
@@ -665,8 +675,25 @@ pub fn FindFirstFileW(
     lpFileName: Ptr<u16>,
     lpFindFileData: Ptr<WIN32_FIND_DATAW>,
 ) -> crate::HANDLE {
+    find_first_w(ctx, lpFileName, lpFindFileData, false)
+}
+
+/// FindFirstFileW, and FindFirstFileExW at `basic` FindExInfoBasic, whose entries (this one and
+/// FindNextFileW's) have no cAlternateFileName (Wine: dlls/kernelbase/file.c FindNextFileW
+/// clears it for FindExInfoBasic; kernel32 tests file.c 3009 CHECK_LEVEL).
+pub(super) fn find_first_w(
+    ctx: &mut Context,
+    lpFileName: Ptr<u16>,
+    lpFindFileData: Ptr<WIN32_FIND_DATAW>,
+    basic: bool,
+) -> crate::HANDLE {
     let pattern = wstr(ctx, lpFileName);
-    let entries = find_entries(&pattern);
+    let mut entries = find_entries(&pattern);
+    if basic {
+        for e in &mut entries {
+            e.alt.clear();
+        }
+    }
     let Some(first) = entries.first() else {
         return crate::HANDLE::invalid();
     };

@@ -474,12 +474,23 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
         return Err(3); // ERROR_PATH_NOT_FOUND
     }
     if name.starts_with("\\\\") {
-        // Windows walks \\<this computer>\<X>$\... as the X: path it names (Wine's path.c
-        // 1208-1240, todo_wine: the short components come back long). Wine returns every UNC
-        // path as given (kernelbase/file.c GetLongPathNameW's FIXME), as we do for other hosts.
-        if let Some((share, drive_path)) = local_admin_share(name) {
-            let walked = long_path(&drive_path, short)?;
+        // GetLongPathName: Windows walks \\<this computer>\<X>$\... as the X: path it names
+        // (Wine's path.c 1208-1240, todo_wine: the short components come back long). Wine
+        // returns every UNC path as given (kernelbase/file.c GetLongPathNameW's FIXME), as we
+        // do for other hosts.
+        if !short && let Some((share, drive_path)) = local_admin_share(name) {
+            let walked = long_path(&drive_path, false)?;
             return Ok(format!("{share}{}", walked.get(2..).unwrap_or("")));
+        }
+        if short {
+            // Wine's GetShortPathNameW has no UNC case (it looks the server up as a component
+            // and fails), and no test pins Windows' answer: a UNC path is returned as given
+            // (issue 2510).
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "GetShortPathName: a UNC path (\\\\server\\share\\...) is returned as given, its components not shortened"
+            );
         }
         return Ok(name.to_string());
     }
@@ -517,11 +528,14 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
                 if !short && is_8dot3(comp) {
                     out.push_str(&found.name);
                 } else if short && !is_8dot3(comp) {
-                    // Wine: GetShortPathNameW takes FindFirstFileW's cAlternateFileName.
-                    let listing = super::file::find_entries(&format!("{out}*"));
-                    let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
-                    let short_name = super::shortname::short_name(&names, &found.name);
-                    out.push_str(short_name.as_deref().unwrap_or(&found.name));
+                    // Wine: GetShortPathNameW takes FindFirstFileW's cAlternateFileName (none:
+                    // the name as found).
+                    let alt = if found.alt.is_empty() {
+                        &found.name
+                    } else {
+                        &found.alt
+                    };
+                    out.push_str(alt);
                 } else {
                     out.push_str(comp);
                 }

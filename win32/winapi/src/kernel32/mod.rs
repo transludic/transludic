@@ -196,6 +196,8 @@ mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
 #[cfg(test)]
+mod tests_find_altname;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
@@ -268,6 +270,8 @@ mod tests_share;
 #[cfg(test)]
 mod tests_shortname;
 #[cfg(test)]
+mod tests_shortname_overlay;
+#[cfg(test)]
 mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startupinfo;
@@ -307,6 +311,8 @@ mod tests_tlj_review;
 mod tests_toolhelp;
 #[cfg(test)]
 mod tests_unc_long;
+#[cfg(test)]
+mod tests_unc_short;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]
