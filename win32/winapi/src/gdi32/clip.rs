@@ -15,6 +15,19 @@ use crate::{
 /// window DC's client area (GetClientRect's); a display DC's (GetDC(NULL), CreateDC("DISPLAY"))
 /// screen. (Wine: the DC's vis_rect, set by the window or the device.)
 pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
+    vis_rect_of(hdc, true)
+}
+
+/// The DC's whole visible rectangle, before user32's DCE cuts it (BeginPaint's update box, a
+/// GetDCEx region): what a right-to-left layout mirrors across. Wine: dlls/win32u/dce.c
+/// update_visible_region sets the DC's vis_rect to the whole client (window) rectangle
+/// (set_visible_region's win_rect); the update area only cuts the visible region, and
+/// dlls/win32u/dc.c construct_window_to_viewport mirrors across vis_rect.
+pub(crate) fn mirror_width(hdc: HDC) -> i32 {
+    vis_rect_of(hdc, false).map_or(0, |r| r.right.wrapping_sub(r.left))
+}
+
+fn vis_rect_of(hdc: HDC, dce_cut: bool) -> Option<RECT> {
     let (hwnd, display, w, h) = {
         let gdi = gdi32::lock();
         let dc = gdi.dcs.get(hdc)?;
@@ -36,9 +49,48 @@ pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
         // display-mode change), not the window table's.
         let client = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
         // Cut by user32's DCE (BeginPaint's update box, a GetDCEx region, CS_PARENTDC).
+        if !dce_cut {
+            return Some(client);
+        }
         return Some(crate::user32::dce::vis_rect(hdc, client).unwrap_or(client));
     }
     Some(full(w, h))
+}
+
+/// Wine: dlls/gdi32/dc.c GetDCOrgEx: the top-left of the DC's vis_rect on the screen. A memory
+/// or display DC's is (0, 0); a window DC's is its client area's screen position (vis_rect
+/// above is the client area's, GetWindowDC's too: no window-rect origin). FALSE for an unknown DC (get_dc_attr: ERROR_INVALID_HANDLE),
+/// a WMF DC (its handle isn't NTGDI_OBJ_DC, so get_dc_attr refuses it the same way; an EMF DC is
+/// one) or a NULL point.
+#[win32_derive::dllexport]
+pub fn GetDCOrgEx(ctx: &mut Context, hdc: HDC, lpPoint: u32) -> bool {
+    // (Wine checks the point first: a NULL one is FALSE with no last error.)
+    if lpPoint == 0 {
+        return false;
+    }
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    let Some(hwnd) = gdi32::lock()
+        .dcs
+        .get(hdc)
+        .map(|dc| if dc.display { 0 } else { dc.hwnd })
+    else {
+        crate::kernel32::set_last_error(6);
+        return false;
+    };
+    let (x, y) = if hwnd == 0 {
+        (0, 0)
+    } else {
+        crate::user32::client_offset(hwnd).unwrap_or((0, 0))
+    };
+    let ptr = Ptr::<POINT>::new(lpPoint);
+    if ptr.write(&mut ctx.memory, POINT { x, y }).is_none() {
+        crate::guest::bad_pointer("GetDCOrgEx", lpPoint);
+        return false;
+    }
+    true
 }
 
 /// Logical point `p` of `hdc` in device units (None for an unknown DC).
@@ -94,6 +146,11 @@ pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
     }
     let mapping = gdi32::lock().dcs.get(hdc).map(|dc| dc.mapping.clone());
     if let Some(m) = mapping {
+        // Wine: NtGdiGetAppClipBox: under LAYOUT_RTL the edges swap, one left (left = right - 1,
+        // right = left - 1), so the mirrored mapping puts them back in order.
+        if m.layout & gdi32::LAYOUT_RTL != 0 {
+            (r.left, r.right) = (r.right.wrapping_sub(1), r.left.wrapping_sub(1));
+        }
         let a = m.dp_to_lp(POINT {
             x: r.left,
             y: r.top,

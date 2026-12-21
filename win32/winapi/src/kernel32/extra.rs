@@ -120,9 +120,69 @@ pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
 
 // ---- console
 
+/// The handlers SetConsoleCtrlHandler added, most recent last.
+static CTRL_HANDLERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// init_state: a new process starts with no handlers of its own (Wine: kernelbase console.c's
+/// list is per process, holding only its default handler).
+pub(crate) fn reset_ctrl_handlers() {
+    CTRL_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+// provenance: wine-informed dlls/kernelbase/console.c SetConsoleCtrlHandler
+/// SetConsoleCtrlHandler (issue 2247):
+/// - NULL: Ctrl+C ignored (`add`) or handled again, bit 0 of the PEB's
+///   ProcessParameters->ConsoleFlags; TRUE;
+/// - a handler: added to the process's list (each add is one entry), or its most recent entry
+///   removed; removing one that isn't there is FALSE, ERROR_INVALID_PARAMETER (kernel32 tests
+///   console.c 761-762, 791-792).
+///
+/// The handlers are never called (faked!): no Ctrl+C, Ctrl+Break or close event reaches a
+/// process here.
+// Wine: dlls/kernelbase/console.c SetConsoleCtrlHandler (the list is searched from its most
+// recent entry)
 #[win32_derive::dllexport]
-pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: bool) -> bool {
-    true
+pub fn SetConsoleCtrlHandler(ctx: &mut Context, HandlerRoutine: u32, Add: bool) -> bool {
+    if HandlerRoutine == 0 {
+        match super::process::console_flags_addr(ctx) {
+            Some(at) => {
+                let flags = ctx.memory.read::<u32>(at);
+                ctx.memory
+                    .write::<u32>(at, if Add { flags | 1 } else { flags & !1 });
+            }
+            // Wine always has the PEB's ProcessParameters (console.c 1504-1505).
+            None => crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "SetConsoleCtrlHandler(NULL) before the PEB's ProcessParameters exist: the Ctrl+C-ignored flag isn't kept"
+            ),
+        }
+        return true;
+    }
+    let mut handlers = CTRL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+    if Add {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "SetConsoleCtrlHandler: the handler is kept but never called (no console control events)"
+        );
+        handlers.push(HandlerRoutine);
+        return true;
+    }
+    match handlers.iter().rposition(|&h| h == HandlerRoutine) {
+        Some(i) => {
+            handlers.remove(i);
+            true
+        }
+        None => {
+            drop(handlers);
+            set_last_error(ERROR_INVALID_PARAMETER);
+            false
+        }
+    }
 }
 
 // GetConsoleMode/SetConsoleMode: console.rs (without a console, every handle is still
@@ -155,11 +215,6 @@ pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
 // ---- heap extras
 
 #[win32_derive::dllexport]
-pub fn HeapValidate(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32, _lpMem: u32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
 pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
     // Wine: dlls/kernelbase/memory.c HeapCompact (RtlCompactHeap): 0, the last error left
     // alone (recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
@@ -180,9 +235,17 @@ pub(crate) fn full_path(name: &str) -> String {
         let (prefix, tail) = if rest.starts_with("?\\") || rest.starts_with(".\\") {
             s.split_at_checked(4).unwrap_or((&s, ""))
         } else {
-            let mut seps = rest.match_indices('\\').map(|(i, _)| i.saturating_add(2));
-            let end = seps.nth(1).unwrap_or(s.len());
-            s.split_at_checked(end).unwrap_or((&s, ""))
+            // Wine: path.c skip_unc_prefix: the server name, its separators, the share name and
+            // its separators are the prefix, kept as they are ("//foo/" is "\\foo\"; ntdll
+            // tests path.c 343-347).
+            let b = rest.as_bytes();
+            let mut i = 0;
+            for sep in [false, true, false, true] {
+                while b.get(i).is_some_and(|&c| (c == b'\\') == sep) {
+                    i = i.saturating_add(1);
+                }
+            }
+            s.split_at_checked(i.saturating_add(2)).unwrap_or((&s, ""))
         };
         let mut parts: Vec<&str> = Vec::new();
         for p in tail.split('\\') {
@@ -194,9 +257,14 @@ pub(crate) fn full_path(name: &str) -> String {
                 p => parts.push(p),
             }
         }
-        let mut out = prefix.trim_end_matches('\\').to_string();
-        // "\\?\" keeps its separator; "\\server\share" gets one only before more.
-        if prefix.len() == 4 || !parts.is_empty() {
+        // "\\?\" keeps its separator; a UNC prefix is kept whole (its separators included).
+        let device = rest.starts_with("?\\") || rest.starts_with(".\\");
+        let mut out = if device {
+            prefix.trim_end_matches('\\').to_string()
+        } else {
+            prefix.to_string()
+        };
+        if device || !parts.is_empty() && !out.ends_with('\\') {
             out.push('\\');
         }
         out.push_str(&parts.join("\\"));

@@ -244,11 +244,6 @@ pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) ->
     true
 }
 
-#[win32_derive::dllexport]
-pub fn GetIconInfo(_ctx: &mut Context, _hIcon: u32, _piconinfo: u32) -> bool {
-    false
-}
-
 // ---- clipboard and hotkeys
 
 /// The clipboard, within the program (the host's isn't reached): who has it open, who owns it,

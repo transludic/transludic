@@ -104,7 +104,7 @@ pub(crate) fn start(secs: u64) {
             let mut prev = [0u32; LAST_CALL_SLOTS];
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let frames = crate::user32::script::FRAMES.load(Ordering::Relaxed);
+                let frames = crate::hooks::frames();
                 let now = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Some(ms) = watch.tick(frames, now, secs) {
                     log::warn!(
