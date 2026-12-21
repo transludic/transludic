@@ -45,3 +45,23 @@ fn d3d9_shown_frame_counts() {
         assert_eq!(FRAMES.load(Ordering::Relaxed), before + 1);
     });
 }
+
+/// A shown frame is progress for the page's stall check (idle.rs main_heartbeat): while the
+/// main thread polls for another thread, its loop going round isn't life, but a frame shown in
+/// the canvas is. Without the idle progress in present_shown a web game whose main thread waits
+/// on its render thread read as stalled with frames on screen.
+#[test]
+fn shown_frame_is_progress() {
+    in_own_process(concat!(module_path!(), "::shown_frame_is_progress"), || {
+        let ctx = context();
+        crate::crash::set_context(&ctx);
+        assert!(crate::idle::main_heartbeat());
+        crate::idle::note_wait(1, true);
+        assert!(!crate::idle::main_heartbeat(), "polling, nothing happened");
+        super::present_shown();
+        assert!(
+            crate::idle::main_heartbeat(),
+            "a shown frame wasn't progress"
+        );
+    });
+}
