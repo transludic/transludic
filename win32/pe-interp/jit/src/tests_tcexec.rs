@@ -7,10 +7,11 @@
 //! entry, before and after calls and at exits all show in the state. Unlike tests_ir's `llc`,
 //! a missing opt, llc or cc fails the test.
 
+use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_int, c_void};
 
 use iced_x86::code_asm::*;
-use iced_x86::{Decoder, DecoderOptions, Instruction};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
 use runtime::Context;
 use runtime::interp_api::{Flow, step_instr};
 use runtime::tcir::{self, TFn};
@@ -525,4 +526,197 @@ fn tc_ir_gap_returns() {
     let got_pc = tcir::enter(&mut ctx, F_VEC, F_VEC, gap_fn);
     assert_eq!(snap(&ctx, got_pc), want, "EXIT_GAP vs the interpreter");
     assert!(!ctx.unwinding, "EXIT_GAP: unwinding");
+}
+
+/// The split function's code (chunk A from SPLIT_AT, chunk B from the call's return address on)
+/// and its callee.
+const SPLIT_AT: u32 = 0x1700;
+const SPLIT_CALLEE: u32 = 0x1800;
+/// tc_ir_split_fallthrough's function.
+const SPLIT2_AT: u32 = 0x1880;
+
+/// Blocks as tc's: a leader at the entry, each branch target in the code and after each
+/// control-flow instruction.
+fn split_blocks(at: u32, ins: &[Instruction]) -> Vec<(u32, Vec<Instruction>)> {
+    use iced_x86::FlowControl;
+    let end = ins.last().map_or(at, |i| i.next_ip32());
+    let mut leaders = std::collections::BTreeSet::from([at]);
+    for i in ins {
+        if i.flow_control() != FlowControl::Next {
+            leaders.insert(i.next_ip32());
+            let t = i.near_branch32();
+            if (at..end).contains(&t) && i.flow_control() != FlowControl::Call {
+                leaders.insert(t);
+            }
+        }
+    }
+    let mut blocks: Vec<(u32, Vec<Instruction>)> = Vec::new();
+    for i in ins {
+        if leaders.contains(&i.ip32()) {
+            blocks.push((i.ip32(), Vec::new()));
+        }
+        blocks.last_mut().unwrap().1.push(*i);
+    }
+    blocks
+}
+
+/// A function split into two chunks (tc's MAX_FUNC_BLOCKS), each lowered with the other's
+/// blocks as siblings: jumps across (with the flags of a cmp live into the other chunk, and an
+/// x87 value on the stack), a loop through both, and a call whose return address starts the
+/// second chunk, all leave with EXIT_RET for a trampoline to dispatch, as Rust mode's chunks
+/// return the address (tc func.rs goto); so does an indirect jump back (the chunk
+/// dispatcher's default arm). Each `enter` passes the whole function's entry, as
+/// tc's wrapper does, so the flags survive into a chunk. Against the interpreter, with the
+/// trampoline's trips counted: a sibling entered nested (EXIT_JUMP's dispatch) would run it in
+/// one trip.
+#[test]
+fn tc_ir_split_chunks() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let d = |o: i32| dword_ptr(esi + o);
+    // `a2_at`: A2's address, for the indirect jump there (the first pass finds it).
+    let code = |a2_at: u32| -> Code {
+        Box::new(move |a: &mut CodeAssembler| {
+            let (mut a1, mut a2, mut b0, mut b2) = (
+                a.create_label(),
+                a.create_label(),
+                a.create_label(),
+                a.create_label(),
+            );
+            a.fld(d(0))?;
+            a.mov(ecx, 3)?;
+            a.set_label(&mut a1)?;
+            a.add(eax, ecx)?;
+            a.cmp(ecx, 2)?;
+            a.jmp(b0)?;
+            a.set_label(&mut a2)?;
+            a.dec(ecx)?;
+            a.jnz(a1)?;
+            a.call(SPLIT_CALLEE as u64)?;
+            // Chunk B: the call's return address first.
+            a.fstp(d(0x20))?;
+            a.ret()?;
+            a.set_label(&mut b0)?;
+            a.fadd(d(4))?;
+            a.jb(b2)?;
+            a.add(ebx, 1)?;
+            a.jmp(a2)?;
+            a.set_label(&mut b2)?;
+            a.add(ebx, 0x100)?;
+            a.mov(edx, a2_at)?;
+            a.jmp(edx)
+        })
+    };
+    let callee: Code = Box::new(|a: &mut CodeAssembler| {
+        a.add(eax, 5)?;
+        a.ret()
+    });
+    let first = decode(SPLIT_AT, &assemble(SPLIT_AT, &code(0)));
+    let a2_at = first
+        .iter()
+        .find(|i| i.mnemonic() == Mnemonic::Dec)
+        .unwrap()
+        .ip32();
+    let bytes = assemble(SPLIT_AT, &code(a2_at));
+    for (o, b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(SPLIT_AT + o as u32, *b);
+    }
+    for (o, b) in assemble(SPLIT_CALLEE, &callee).iter().enumerate() {
+        ctx.memory.write::<u8>(SPLIT_CALLEE + o as u32, *b);
+    }
+    let ins = decode(SPLIT_AT, &bytes);
+    let b_at = ins.iter().find(|i| i.is_call_near()).unwrap().next_ip32();
+    let (ra, _, trips) = split_run(&mut ctx, SPLIT_AT, &ins, b_at, "split");
+    // The call back into chunk B: out at its return address as EXIT_RET.
+    let call = ra.blocks.iter().flat_map(|b| &b.ops).find_map(|o| match o {
+        ir::Op::Call(c) => Some(c.after),
+        _ => None,
+    });
+    assert_eq!(call, Some(ir::EXIT_RET));
+    // A0 -> B0, B0 -> A2, A1 -> B0, B0 -> A2, A1 -> B0, B0 -> B2 -> (jmp edx) A2, A3's call
+    // -> B1, ret.
+    assert_eq!(trips, 8, "trampoline trips");
+}
+
+/// A split function whose first chunk falls through into the second (no branch at the
+/// boundary): out with EXIT_RET there too, so the trampoline takes two trips.
+#[test]
+fn tc_ir_split_fallthrough() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let code: Code = Box::new(|a: &mut CodeAssembler| {
+        let mut q0 = a.create_label();
+        a.mov(ecx, 3)?;
+        a.add(eax, 1)?;
+        // Chunk Q: a loop, so that its head is a block a fall-through reaches.
+        a.set_label(&mut q0)?;
+        a.add(eax, 2)?;
+        a.dec(ecx)?;
+        a.jnz(q0)?;
+        a.ret()
+    });
+    let bytes = assemble(SPLIT2_AT, &code);
+    for (o, b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(SPLIT2_AT + o as u32, *b);
+    }
+    let ins = decode(SPLIT2_AT, &bytes);
+    let q_at = ins[2].ip32();
+    let (_, _, trips) = split_run(&mut ctx, SPLIT2_AT, &ins, q_at, "split2");
+    assert_eq!(trips, 2, "trampoline trips");
+}
+
+/// Lowers the function at `at` (its code `ins`, in memory) as two chunks, A below `b_at` and B
+/// from it, each with the other's blocks as siblings, and runs it through a trampoline that
+/// dispatches each address returned to its chunk, every `enter` with the whole function's
+/// entry, as tc's wrapper does (so the flags survive into a chunk). Against the interpreter,
+/// with no unwinding and the depth back at 0. The chunks' regions and the trampoline's trips.
+fn split_run(
+    ctx: &mut Context,
+    at: u32,
+    ins: &[Instruction],
+    b_at: u32,
+    name: &str,
+) -> (ir::Region, ir::Region, u32) {
+    let blocks = split_blocks(at, ins);
+    let (ca, cb): (Vec<_>, Vec<_>) = blocks.iter().partition(|(pc, _)| *pc < b_at);
+    type Chunk<'a> = [&'a (u32, Vec<Instruction>)];
+    let pcs = |c: &Chunk| -> HashSet<u32> { c.iter().map(|(p, _)| *p).collect() };
+    let lower = |entry: u32, mine: &Chunk, other: HashSet<u32>| {
+        let refs: Vec<(u32, &[Instruction])> = mine.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let tf = front::tcfn::form(entry, &refs)
+            .unwrap_or_else(|e| panic!("{entry:#x}: {e:?}"))
+            .with_siblings(other);
+        let (r, st) = front::tcfn::lower(&tf);
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0, "{entry:#x}");
+        r
+    };
+    let ra = lower(at, &ca, pcs(&cb));
+    let rb = lower(b_at, &cb, pcs(&ca));
+    let ll = llvm::module_tc(&[&ra, &rb], &|_| None);
+    let h = load(&ll, name, tcc as *const () as usize);
+
+    reset(ctx);
+    let want_pc = interp(ctx, at);
+    assert_eq!(want_pc, DONE);
+    let want = snap(ctx, want_pc);
+
+    reset(ctx);
+    let (ta, tb) = (sym(h, at), sym(h, b_at));
+    let (mut pc, mut trips) = (at, 0);
+    while pc != DONE {
+        assert!(trips < 20, "trampoline: no end ({pc:#x})");
+        let t = if pc < b_at { ta } else { tb };
+        pc = tcir::enter(ctx, pc, at, t);
+        trips += 1;
+    }
+    assert_eq!(
+        snap(ctx, pc),
+        want,
+        "{name}: split chunks vs the interpreter"
+    );
+    assert!(!ctx.unwinding, "{name}: unwinding");
+    assert_eq!(ctx.depth, 0);
+    (ra, rb, trips)
 }

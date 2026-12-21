@@ -153,6 +153,9 @@ pub struct Call {
     pub stack_adj: Option<u32>,
     pub exit: Exit,
     pub cont: Option<B>,
+    /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
+    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
+    pub after: u32,
 }
 
 #[derive(Clone, Debug)]

@@ -692,3 +692,58 @@ fn split_image_init() {
         "{text}"
     );
 }
+
+#[test]
+fn ir_split_chunks() {
+    // 0x1000 split into chunks 0x1000 (blocks 0x1000, 0x1010) and 0x1020 (0x1020, 0x1030);
+    // 0x1040 a whole function. A chunk's IR leaves for its siblings' blocks (tcir.rs
+    // chunk_siblings), and its wrapper enters with the whole function's entry, where alone the
+    // flags start empty.
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    let func = |e: u32, b: &[u32]| super::func::Func {
+        entry: e,
+        blocks: b.iter().copied().collect::<BTreeSet<_>>(),
+    };
+    let funcs = vec![
+        func(0x1000, &[0x1000, 0x1010]),
+        func(0x1020, &[0x1020, 0x1030]),
+        func(0x1040, &[0x1040]),
+    ];
+    let mut owner = BTreeMap::new();
+    for f in &funcs {
+        owner.extend(f.blocks.iter().map(|&b| (b, f.entry)));
+    }
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs,
+        owner,
+        emitted_blocks: 5,
+        split: HashMap::from([(0x1000, 0x1000), (0x1020, 0x1000)]),
+    };
+    let sib = |e| super::tcir::chunk_siblings(e, &part);
+    assert_eq!(sib(0x1000), Some(HashSet::from([0x1020, 0x1030])));
+    assert_eq!(sib(0x1020), Some(HashSet::from([0x1000, 0x1010])));
+    assert_eq!(sib(0x1040), None);
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let wrapper = |f: &super::func::Func| {
+        let mut cg = CodeGen::new(&state, false, false, false);
+        cg.gen_ir_wrapper(f, &part);
+        cg.buf
+    };
+    let w = wrapper(&part.funcs[1]);
+    assert!(
+        w.contains("runtime::tcir::enter(ctx, entry, 0x1000, t_1020)"),
+        "{w}"
+    );
+    let w = wrapper(&part.funcs[2]);
+    assert!(
+        w.contains("runtime::tcir::enter(ctx, entry, 0x1040, t_1040)"),
+        "{w}"
+    );
+}

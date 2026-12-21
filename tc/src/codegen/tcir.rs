@@ -100,6 +100,20 @@ pub struct Ir {
     pub blockers: HashMap<u32, Vec<String>>,
 }
 
+/// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, which
+/// Rust mode's goto returns to the trampoline instead of entering (func.rs goto); the IR leaves
+/// there with EXIT_RET (front::Formed::with_siblings). None: `entry` isn't a chunk.
+pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<HashSet<u32>> {
+    let &whole = part.split.get(&entry)?;
+    Some(
+        part.owner
+            .iter()
+            .filter(|&(_, o)| *o != entry && part.split.get(o) == Some(&whole))
+            .map(|(&b, _)| b)
+            .collect(),
+    )
+}
+
 /// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
 /// untranslated (no tc --sse in 32-bit code). x87, MMX (Rust mode's codegen/mmx.rs, always)
 /// and translated SSE are lowered (llvm.rs vec_copy: a tc function's locals).
@@ -117,9 +131,7 @@ impl CodeGen<'_> {
         part: &Partition,
         blocks: &HashMap<u32, Block>,
     ) -> std::result::Result<ir::Region, (&'static str, Option<(u32, Mnemonic)>)> {
-        if part.split.contains_key(&f.entry) {
-            return Err(("split chunk", None));
-        }
+        let siblings = chunk_siblings(f.entry, part);
         if func::is_hooked(f.entry) {
             return Err(("hooked", None));
         }
@@ -192,6 +204,10 @@ impl CodeGen<'_> {
             .with_jumps(jumps)
             .with_spins(spins)
             .with_atomics(self.atomics_on());
+        let formed = match siblings {
+            Some(s) => formed.with_siblings(s),
+            None => formed,
+        };
         // Rust mode's cpuid (misc.rs); 64-bit code's stays a fallback (cpuid64).
         let formed = if super::long_mode() {
             formed
@@ -236,13 +252,17 @@ impl CodeGen<'_> {
     }
 
     /// f_X for an IR function: Rust mode's depth check (gen_wrapper), then the compiled code.
-    pub(super) fn gen_ir_wrapper(&mut self, f: &Func) {
+    /// A chunk of a split function passes the whole function's entry to `enter`: only there do
+    /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
+    /// mode's chunks take from the Context).
+    pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition) {
         let name = Self::func_name(f.entry);
+        let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
         self.line(format!(
             "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
              pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
              if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-             let r = runtime::tcir::enter(ctx, entry, {e:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
+             let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
             e = f.entry
         ));
     }

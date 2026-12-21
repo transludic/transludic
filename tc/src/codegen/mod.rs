@@ -1671,7 +1671,7 @@ regs.esp = {stack_pointer:#x};
                     .sum();
                 ir.lowered.push((f.entry, n, instrs));
                 ir.regions.push(r);
-                self.gen_ir_wrapper(f);
+                self.gen_ir_wrapper(f, &part);
                 // Under their own key, not the last Rust function's (issue 2435).
                 *self.struct_stats.entry("ir").or_default() += 1;
             } else {

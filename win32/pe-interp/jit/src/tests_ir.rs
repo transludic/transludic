@@ -408,6 +408,7 @@ fn op_call() {
                 state: p,
             },
             cont,
+            after: EXIT_NEXT,
         })));
         let mut blocks = vec![Block {
             pc: 0x1000,

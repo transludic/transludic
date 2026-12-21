@@ -997,7 +997,7 @@ impl Lx<'_> {
                     .collect();
                 self.edge(cont, args);
             }
-            None => self.ret_tc(EXIT_NEXT, &format!("{next}")),
+            None => self.ret_tc(c.after, &format!("{next}")),
         }
     }
 }

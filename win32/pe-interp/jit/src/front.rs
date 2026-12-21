@@ -17,7 +17,7 @@
 //! reading them pass the flags unmaterialised. Instructions the front end doesn't lower become
 //! `Fallback(k)`: the interpreter's own step for the region's instruction `k`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iced_x86::{
     Code, ConditionCode, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
@@ -100,9 +100,27 @@ pub struct Formed {
     /// tc: TC_ATOMICS, as Rust mode has it for the module (codegen atomics_on): xchg with
     /// memory is an atomic swap (`Op::Swap`) and mfence a fence; off, the plain instruction.
     atomics: bool,
+    /// tc: a chunk of a function too big to compile whole (tc's MAX_FUNC_BLOCKS): the blocks
+    /// of its sibling chunks. A jump or fall-through there, or a call returning there, leaves
+    /// with `EXIT_RET` and that address, as Rust mode's `goto` returns it to the trampoline
+    /// (which dispatches it) instead of entering the sibling: a loop across chunks would grow
+    /// the stack. So does an indirect jump to any address not in the chunk (the dispatcher's
+    /// default arm, `return pc`). None: not a chunk.
+    siblings: Option<HashSet<u32>>,
 }
 
 impl Formed {
+    /// The blocks of the function's other chunks, when it is a chunk (tc's Partition::split).
+    pub fn with_siblings(mut self, siblings: HashSet<u32>) -> Self {
+        self.siblings = Some(siblings);
+        self
+    }
+
+    /// A block of a sibling chunk starts at `pc`.
+    fn sibling(&self, pc: u32) -> bool {
+        self.siblings.as_ref().is_some_and(|s| s.contains(&pc))
+    }
+
     /// xchg with memory and mfence as Rust mode's TC_ATOMICS code (gen_locked, misc.rs).
     pub fn with_atomics(mut self, on: bool) -> Self {
         self.atomics = on;
@@ -262,6 +280,7 @@ pub fn form(
         spins: HashMap::new(),
         cpuid: None,
         atomics: false,
+        siblings: None,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -922,6 +941,11 @@ impl Fe<'_> {
                 })
             }
             None => {
+                let kind = if matches!(kind, EXIT_JUMP | EXIT_NEXT) && self.f.sibling(pc) {
+                    EXIT_RET
+                } else {
+                    kind
+                };
                 let t = self.c(pc);
                 Target::Out(self.exit(kind, at, count, t, frame, 0))
             }
@@ -984,9 +1008,15 @@ impl Fe<'_> {
                 self.emit(Op::Br(t));
                 return;
             }
-            // No block of the region can start at `pc` either: always out.
+            // No block of the region can start at `pc` either: always out (to the trampoline
+            // when a sibling chunk's block starts there).
+            let kind = if self.f.sibling(pc) {
+                EXIT_RET
+            } else {
+                EXIT_NEXT
+            };
             let t = self.c(pc);
-            let x = self.exit(EXIT_NEXT, at, n, t, frame, 0);
+            let x = self.exit(kind, at, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
             return;
         };
@@ -1065,11 +1095,18 @@ impl Fe<'_> {
                 } else {
                     None
                 };
+                // Back at a return address in a sibling chunk: to the trampoline, as a jump there.
+                let after = if cont.is_none() && self.f.sibling(next) {
+                    EXIT_RET
+                } else {
+                    EXIT_NEXT
+                };
                 self.emit(Op::Call(Box::new(Call {
                     conv: Conv::Unknown,
                     stack_adj: None,
                     exit,
                     cont,
+                    after,
                 })));
             }
             End::Ret => {
@@ -1137,7 +1174,14 @@ impl Fe<'_> {
                     let tg = self.target(pc, frame, EXIT_JUMP, at, n);
                     self.emit(Op::BrIf(same, tg));
                 }
-                let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
+                // Anywhere else: dispatched, or in a chunk back to the trampoline (Rust mode's
+                // chunk dispatcher returns any address not its own, func.rs gen_dispatcher).
+                let kind = if self.f.siblings.is_some() {
+                    EXIT_RET
+                } else {
+                    EXIT_JUMP
+                };
+                let x = self.exit(kind, at, n, t, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::Rep => {
@@ -5040,6 +5084,7 @@ pub mod tcfn {
             spins: HashMap::new(),
             cpuid: None,
             atomics: false,
+            siblings: None,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
