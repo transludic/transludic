@@ -679,6 +679,7 @@ fn cache_budget_stats(budget: usize) -> (usize, u64) {
 /// report (THESEUS_FAIL kind `interp-unimplemented`) and the same panic, from the same function
 /// (interp_isa.rs `unimplemented`); one it runs (retf to another code segment) is run, and
 /// where to go on returned. int n in a DOS program is left for a translation gap to run.
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
     use crate::tcir::TrapGo;
     use iced_x86::Mnemonic;

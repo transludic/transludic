@@ -324,7 +324,7 @@ fn input(k: usize) -> Input {
     let mut r = 0x5eed ^ (k as u64) << 20;
     // One kind for the operands of a run mostly (a NaN beside a NaN), else a kind each.
     let kind = k as u64 % 8;
-    let mut q = |r: &mut u64| {
+    let q = |r: &mut u64| {
         let kd = if mix(r) % 4 == 0 { mix(r) % 8 } else { kind };
         quad(r, kd)
     };
@@ -1192,10 +1192,10 @@ fn tc_native_maskmov_pages() {
     }
     let prep = |k: usize, ctx: &mut runtime::Context| {
         ctx.cpu.regs.fs_base = FS;
-        let (esi, i) = (ctx.cpu.regs.esi, input(k));
+        let (base, i) = (ctx.cpu.regs.esi, input(k));
         for (to, x) in [
-            (esi, i[0]),
-            (esi + 16, i[1]),
+            (base, i[0]),
+            (base + 16, i[1]),
             (EDGE - 16, i[2]),
             (EDGE, i[3]),
         ] {

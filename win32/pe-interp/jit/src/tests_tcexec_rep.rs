@@ -90,26 +90,26 @@ fn tc_rep_bulk() {
                 pre.lock().unwrap().insert(k, (m.collect(), regs));
             };
             let oracle = |_: &str, k: usize, c: &_, i: &_| {
-                let (mut m, [esi, edi, ecx, edx]) = pre.lock().unwrap()[&k].clone();
-                let was = get(&m, edi, 4);
-                let eax = edx.wrapping_add(0x1234_5678);
+                let (mut m, [si0, di0, cx0, dx0]) = pre.lock().unwrap()[&k].clone();
+                let was = get(&m, di0, 4);
+                let ax0 = dx0.wrapping_add(0x1234_5678);
                 let step = if down { size.wrapping_neg() } else { size };
                 for n in 0..ecx {
                     let v = if movs {
-                        get(&m, esi.wrapping_add(n.wrapping_mul(step)), size)
+                        get(&m, si0.wrapping_add(n.wrapping_mul(step)), size)
                     } else {
-                        eax
+                        ax0
                     };
-                    put(&mut m, edi.wrapping_add(n.wrapping_mul(step)), size, v);
+                    put(&mut m, di0.wrapping_add(n.wrapping_mul(step)), size, v);
                 }
-                put(&mut m, DATA + 0x1f0, 1, (edx < 0x4000_0000) as u32);
-                let end = ecx.wrapping_mul(step);
+                put(&mut m, DATA + 0x1f0, 1, (dx0 < 0x4000_0000) as u32);
+                let end = cx0.wrapping_mul(step);
                 let want = [
-                    (EAX, eax),
+                    (EAX, ax0),
                     (ECX, 0),
-                    (EDX, get(&m, edi, 4)),
-                    (ESI, if movs { esi.wrapping_add(end) } else { esi }),
-                    (EDI, edi.wrapping_add(end)),
+                    (EDX, get(&m, di0, 4)),
+                    (ESI, if movs { si0.wrapping_add(end) } else { si0 }),
+                    (EDI, di0.wrapping_add(end)),
                     (EBP, was),
                 ];
                 let mut bad = Vec::new();
@@ -376,8 +376,8 @@ fn tc_rep_movs_fault() {
             r.eax = r.edx.wrapping_add(0x77);
             r.ebx = 0x5eed;
             ctx.cpu.flags.set(Flags::DF, down);
-            let ds = ctx.cpu.regs.ds;
-            ctx.rep_movs32(4, ds);
+            let ds_sel = ctx.cpu.regs.ds;
+            ctx.rep_movs32(4, ds_sel);
         }
     };
     let (name, body) = case(mode.clone(), move |a| {
