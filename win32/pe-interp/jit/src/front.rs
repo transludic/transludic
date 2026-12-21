@@ -1545,6 +1545,7 @@ impl Fe<'_> {
             }
             // Read where it's used: a fallback may change it.
             Fldcw_m2byte => {
+                self.xmm_used |= X87_CW;
                 let a0 = a(self, 0);
                 let v = self.load(2, false, a0);
                 self.emit(Op::StoreState(S_FCW, v));
@@ -2715,6 +2716,11 @@ pub struct Stats {
 
 /// Stats::xmm's bit for the x87 stack.
 pub const X87_USED: u32 = 1 << 16;
+/// Stats::xmm's bit for a region whose code loads the control word (fldcw): only its exits
+/// pass the control word through FPU::set_control and check ir::S_FCWNOTE. Any other region's
+/// S_FCW is the control word ctx holds (copied in at entry and after each fallback or ext, whose
+/// loads went through set_control in the interpreter).
+pub const X87_CW: u32 = 1 << 17;
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
 fn is_back(target: u32, at: u32) -> bool {

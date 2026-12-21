@@ -60,9 +60,9 @@ mod tests_x87;
 #[cfg(test)]
 mod tests_x87nan;
 #[cfg(test)]
-mod tests_x87pc;
-#[cfg(test)]
 mod tests_x87p;
+#[cfg(test)]
+mod tests_x87pc;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -1580,23 +1580,20 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
     }
 }
 
-/// The vector registers in `mask` from the state struct back to ctx. The control word goes
-/// through FPU::set_control, and so does the last one the region's fldcw loaded with PC other
-/// than 53 bits (ir::S_FCWNOTE), so the notice of what the x87 model approximates fires under
-/// the JIT as in the interpreter (runtime note_control; deusex-web issue 2552): a test of the
-/// control word, and one of the slot, per exit.
+/// The vector registers in `mask` from the state struct back to ctx. A region that loads the
+/// control word (front::X87_CW) passes it through `control_out`; any other's goes back as it is.
 fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
     if mask & front::X87_USED != 0 {
         let fpu = &mut ctx.cpu.fpu;
         unsafe {
             // The region keeps it in 0..=8 (ir::X87).
             fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
-            let note = slot.add(ir::S_FCWNOTE as usize) as *mut u32;
-            if note.read() != 0 {
-                runtime::note_control(note.read() as u16);
-                note.write(0);
+            let cw = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
+            if mask & front::X87_CW != 0 {
+                control_out(slot, fpu, cw);
+            } else {
+                fpu.control = cw;
             }
-            fpu.set_control((slot.add(ir::S_FCW as usize) as *const u32).read() as u16);
             fpu.cc = (slot.add(ir::S_FCC as usize) as *const u32).read() as u16;
             for (k, v) in fpu.st.iter_mut().enumerate() {
                 *v = f64::from_bits(
@@ -1630,6 +1627,23 @@ fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
         }
         *reg = runtime::m64(u64::from_le_bytes(v));
     }
+}
+
+/// The control word `cw` a region that loads one (front::X87_CW) leaves, through
+/// FPU::set_control, and the last one its fldcw loaded with PC other than 53 bits
+/// (ir::S_FCWNOTE), so the notice of what the x87 model approximates fires under the JIT as in
+/// the interpreter (runtime note_control; deusex-web issue 2552). Out of line, so that every
+/// other region's exit stays small (deusex-web issue 2463: HBM's exit path).
+#[inline(never)]
+fn control_out(slot: *mut u8, fpu: &mut runtime::FPU, cw: u16) {
+    unsafe {
+        let note = slot.add(ir::S_FCWNOTE as usize) as *mut u32;
+        if note.read() != 0 {
+            runtime::note_control(note.read() as u16);
+            note.write(0);
+        }
+    }
+    fpu.set_control(cw);
 }
 
 /// mm0-7 as u64s.
