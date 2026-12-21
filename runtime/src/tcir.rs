@@ -281,7 +281,9 @@ pub unsafe extern "C-unwind" fn tcir_divide_error(
     }
 }
 
-/// Where the code goes on after `tcir_trap`'s instruction (interp.rs `trap_step`).
+/// Where the code goes on after `tcir_trap`'s instruction (interp.rs `trap_step`). Without the
+/// interpreter, always `Ret` (interp_off.rs).
+#[cfg_attr(not(feature = "interp"), allow(dead_code))]
 pub(crate) enum TrapGo {
     /// Not run: the compiled code leaves with EXIT_GAP there, for a translation gap to run it.
     Gap,
