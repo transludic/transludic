@@ -1548,6 +1548,17 @@ impl Fe<'_> {
                 let a0 = a(self, 0);
                 let v = self.load(2, false, a0);
                 self.emit(Op::StoreState(S_FCW, v));
+                // Recorded when PC isn't 53 bits, for the notice of what the x87 model
+                // approximates under it (ir::S_FCWNOTE): branch-free, no host call.
+                let m = self.c(0x300);
+                let pc = self.bin(Bin::And, v, m);
+                let p53 = self.c(0x200);
+                let odd = self.bin(Bin::Ne, pc, p53);
+                let k = self.c(0x1_0000);
+                let tagged = self.bin(Bin::Or, v, k);
+                let old = self.emit(Op::LoadState(S_FCWNOTE));
+                let n = self.emit(Op::Select(odd, tagged, old));
+                self.emit(Op::StoreState(S_FCWNOTE, n));
             }
             Fnstcw_m2byte => {
                 let v = self.emit(Op::LoadState(S_FCW));
