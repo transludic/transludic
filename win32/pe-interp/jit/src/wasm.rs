@@ -1,8 +1,10 @@
 //! The wasm back end: regions -> one module, each region a function `(state: i32) -> i32` (the
 //! next guest pc) exported as "r<i>", importing the guest memory ("env" "mem"), the fallback
 //! ("env" "fallback", `(k: i32) -> i32`), the host's run of a tail jump ("env" "ext",
-//! `(target: i32) -> i32`, `Op::Ext`) and, for the difftest, a store log ("env" "log",
-//! `(addr: i32, size: i32)`, called before each store).
+//! `(target: i32) -> i32`, `Op::Ext`), the host's x87 arithmetic under a control word that sets
+//! precision or rounding control ("env" "x87", `(op: i32, cw: i32, a: i64, b: i64) -> i64`,
+//! `X87_*`) and, for the difftest, a store log ("env" "log", `(addr: i32, size: i32)`, called
+//! before each store).
 //!
 //! A region's blocks share one function: the block parameters are locals (one per guest
 //! register and the flags), loaded from the state struct on entry; an edge assigns them and
@@ -40,6 +42,10 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32], [ValType::I32]); // regions, fallback
     types.ty().function([ValType::I32, ValType::I32], []); // log
+    types.ty().function(
+        [ValType::I32, ValType::I32, ValType::I64, ValType::I64],
+        [ValType::I64],
+    ); // x87
     m.section(&types);
     let mut imports = ImportSection::new();
     imports.import(
@@ -55,11 +61,12 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
     );
     imports.import("env", "fallback", EntityType::Function(0));
     imports.import("env", "ext", EntityType::Function(0));
+    imports.import("env", "x87", EntityType::Function(2));
     let nimp = if o.log_stores {
         imports.import("env", "log", EntityType::Function(1));
-        3
+        4
     } else {
-        2
+        3
     };
     m.section(&imports);
     let mut funcs = FunctionSection::new();
@@ -92,10 +99,19 @@ struct Fx<'a> {
     t: u32,
 }
 
-// Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the store log.
+// Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the host's x87
+// arithmetic, the store log.
 const F_FALLBACK: u32 = 0;
 const F_EXT: u32 = 1;
-const F_LOG: u32 = 2;
+const F_X87: u32 = 2;
+const F_LOG: u32 = 3;
+
+/// "env" "x87"'s operations (`op`): a + b, a - b, a * b, a / b, the square root of a.
+pub const X87_ADD: i32 = 0;
+pub const X87_SUB: i32 = 1;
+pub const X87_MUL: i32 = 2;
+pub const X87_DIV: i32 = 3;
+pub const X87_SQRT: i32 = 4;
 
 // Locals: 0 the state pointer, 1..=NP the block parameters, then the instruction count, the
 // poll countdown, the dispatch selector, the slots and the values.
@@ -157,6 +173,34 @@ impl Fx<'_> {
             self.i(I::Select);
         }
         self.i(I::LocalSet(d));
+    }
+
+    /// X87::Arith's and fsqrt's precision and rounding control (deusex-web issue 2463): when the
+    /// control word isn't plain (runtime fpu_pc.rs x87_cw_plain: RC nearest and PC 53 or 64
+    /// bits, (cw & 0xf00) - 0x100 < 0x300 unsigned), i64 local `r` (the f64 result, round to
+    /// nearest) is replaced by the host's ("env" "x87": runtime x87_add .. x87_sqrt, as the
+    /// interpreter's) of `op` on the i64 locals `a` and `b`. Off the common path; a NaN result
+    /// is fixed to x86's bits after this, as on the fast path.
+    fn x87_pc(&mut self, op: i32, a: u32, b: u32, r: u32) {
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.i(I::I32Const(0xf00));
+        self.i(I::I32And);
+        self.i(I::I32Const(0x100));
+        self.i(I::I32Sub);
+        self.i(I::I32Const(0x300));
+        self.i(I::I32GeU);
+        self.i(I::If(wasm_encoder::BlockType::Empty));
+        self.i(I::I32Const(op));
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.i(I::I32Const(0xffff));
+        self.i(I::I32And);
+        self.i(I::LocalGet(a));
+        self.i(I::LocalGet(b));
+        self.i(I::Call(F_X87));
+        self.i(I::LocalSet(r));
+        self.i(I::End);
     }
 
     /// fst m32's single (st(0)'s bits in i64 local `w`) rounded by the control word's RC (runtime
@@ -715,6 +759,13 @@ impl Fx<'_> {
                 });
                 self.i(I::I64ReinterpretF64);
                 self.i(I::LocalSet(r));
+                let xop = match op {
+                    FOp::Add => X87_ADD,
+                    FOp::Sub | FOp::SubR => X87_SUB,
+                    FOp::Mul => X87_MUL,
+                    FOp::Div | FOp::DivR => X87_DIV,
+                };
+                self.x87_pc(xop, a, b, r);
                 // A NaN result: wasm leaves its bits to the host, so pick the x87's (x87_nan;
                 // not SSE's rule). Rare: off the common path.
                 self.i(I::LocalGet(r));
@@ -753,6 +804,7 @@ impl Fx<'_> {
                         self.i(I::F64Sqrt);
                         self.i(I::I64ReinterpretF64);
                         self.i(I::LocalSet(r));
+                        self.x87_pc(X87_SQRT, w, w, r);
                         // A NaN result takes x86's bits: nan(w) ? quiet(w) : the default NaN.
                         self.i(I::LocalGet(r));
                         self.nan64();
