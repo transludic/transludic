@@ -474,7 +474,14 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
         return Err(3); // ERROR_PATH_NOT_FOUND
     }
     if name.starts_with("\\\\") {
-        return Ok(name.to_string()); // UNC: as given (Wine's FIXME path)
+        // Windows walks \\<this computer>\<X>$\... as the X: path it names (Wine's path.c
+        // 1208-1240, todo_wine: the short components come back long). Wine returns every UNC
+        // path as given (kernelbase/file.c GetLongPathNameW's FIXME), as we do for other hosts.
+        if let Some((share, drive_path)) = local_admin_share(name) {
+            let walked = long_path(&drive_path, short)?;
+            return Ok(format!("{share}{}", walked.get(2..).unwrap_or("")));
+        }
+        return Ok(name.to_string());
     }
     let b = name.as_bytes();
     let mut out = String::new();
@@ -523,6 +530,25 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
         out.push_str(sep);
     }
     Ok(out)
+}
+
+/// `\\<host>\<X>$\<rest>` with <host> this computer's name (GetComputerName, any case):
+/// the share prefix `\\<host>\<X>$` as given and the drive path `X:\<rest>` it stands for.
+/// Other hosts, other shares and the bare share root are None.
+fn local_admin_share(name: &str) -> Option<(&str, String)> {
+    let after = name.strip_prefix("\\\\")?;
+    let (host, rest) = after.split_once('\\')?;
+    if !host.eq_ignore_ascii_case(super::COMPUTER_NAME) {
+        return None;
+    }
+    let b = rest.as_bytes();
+    let letter = *b.first()?;
+    if !letter.is_ascii_alphabetic() || b.get(1) != Some(&b'$') || b.get(2) != Some(&b'\\') {
+        return None;
+    }
+    let tail = rest.get(2..)?;
+    let share = name.get(..name.len().checked_sub(tail.len())?)?;
+    Some((share, format!("{}:{tail}", letter as char)))
 }
 
 fn put_path_result(
