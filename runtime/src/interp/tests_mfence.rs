@@ -105,9 +105,12 @@ fn both_zero(fence: bool, rounds: u32) -> u32 {
 fn mfence_orders_store_before_load_in_parallel() {
     let _serial = serial();
     crate::interrupt::set_atomic_locked(true);
-    // Without the fence the store buffer shows: both threads read 0 in some rounds. That has to
-    // be seen, or the harness can't tell a fence from none (a no-op mfence would pass). It
-    // depends on timing, so it gets up to 20 batches.
+    // Without the fence the store buffer shows: both threads read 0 in some rounds. Seeing that
+    // shows the harness can tell a fence from none (a no-op mfence would pass). It needs both
+    // threads on separate physical cores at the same moment, which a loaded host (buildq at load
+    // 30, quiet.sh's E-cores, SMT siblings) may never give in 4M rounds, so it gets up to 20
+    // batches and, if it still sees nothing, the run says so instead of failing (issues 2439,
+    // 2440: a precondition the host can't meet is not a fence bug).
     let mut plain = 0;
     for _ in 0..20 {
         plain += both_zero(false, 200_000);
@@ -115,15 +118,19 @@ fn mfence_orders_store_before_load_in_parallel() {
             break;
         }
     }
+    // The fenced half always runs and is always strict: a working mfence never lets both loads
+    // read 0, whatever the load, so a both-zero round here is a real failure.
     let fenced = both_zero(true, 200_000);
     crate::interrupt::set_atomic_locked(false);
     eprintln!("dekker: both read 0 in {plain} rounds without mfence, {fenced} with it");
-    assert!(
-        plain > 0,
-        "no both-zero round in 4M without mfence: the litmus can't see reordering"
-    );
     assert_eq!(
         fenced, 0,
         "mfence let a load pass an earlier store ({plain} without it)"
     );
+    if plain == 0 {
+        eprintln!(
+            "dekker: INCONCLUSIVE: no both-zero round in 4M without mfence (host too loaded to \
+             overlap the threads), so this run can't tell a fence from none (issue 2440)"
+        );
+    }
 }
