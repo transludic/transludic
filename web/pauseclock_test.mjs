@@ -20,10 +20,12 @@ await ts("pauseclock");
 writeFileSync(join(dir, "audio.mjs"), "export function setAudioPaused() {}\n");
 await ts("lifecycle", (s) => s.replace('"./audio.js"', '"./audio.mjs"').replace('"./pauseclock.js"', '"./pauseclock.mjs"'));
 const clockMod = await import(join(dir, "pauseclock.mjs"));
-const { pausedNow, programTime, newClock, freeze, resume, SHIFT, FROZEN } = clockMod;
+const { pausedNow, programTime, newClock, freeze, resume, waitStopped, SHIFT, FROZEN } = clockMod;
 
 // One machine time (ms since the epoch) that the page and the workers read, each from its own
-// time origin, as performance.now() does.
+// time origin, as performance.now() does. Nothing here reads the real clock: time moves only when a
+// test moves `real`, and a stopped read's wait is recorded (`waits`), not waited (deusex-web issue
+// 2512: no test of the clock may depend on how fast the machine runs it).
 let real = 1_800_000_000_000;
 const PAGE = real - 300; // the page started first,
 const PROGRAM = real - 200; // then the program's worker,
@@ -48,11 +50,14 @@ function page(search = "") {
 const { Pause } = await import(join(dir, "lifecycle.mjs"));
 
 /** The program's two workers' clocks (worker.ts: the program's own and a thread's), and the page's
- * ticker's reading (host.ts). */
+ * ticker's reading (host.ts). A stopped read's wait is recorded in `waits` (the FROZEN word it waited on). */
+let waits = [];
+const wait = (clock, frozen) => { waits.push([clock, frozen]); };
 function program(clock) {
+  waits = [];
   return {
-    main: pausedNow(clock, at(PROGRAM), 0, PROGRAM),
-    thread: pausedNow(clock, at(THREAD), THREAD - PROGRAM, PROGRAM),
+    main: pausedNow(clock, at(PROGRAM), 0, PROGRAM, wait),
+    thread: pausedNow(clock, at(THREAD), THREAD - PROGRAM, PROGRAM, wait),
     ticker: () => programTime(clock, real - PAGE + (PAGE - PROGRAM), PAGE - PROGRAM),
   };
 }
@@ -84,6 +89,8 @@ const near = (a, b, why) => assert.ok(Math.abs(a - b) <= 1, `${why}: ${a}, expec
     during.push(w.ticker());
   }
   for (const t of during) near(t, stopped, "the clock stands still while paused");
+  assert.equal(waits.length, 210, "every stopped read by a worker waits (200 by the thread, 10 by the program's)");
+  assert.ok(waits.every(([c, f]) => c === pause.clock && f === Math.floor(stopped + PROGRAM - PAGE) + 1), "on the FROZEN word");
   p.doc.visibilityState = "visible";
   p.fire("visibilitychange");
   real += 100;
@@ -145,16 +152,28 @@ const near = (a, b, why) => assert.ok(Math.abs(a - b) <= 1, `${why}: ${a}, expec
   near(w.main(), t0 + 1, "after: on from there");
 }
 
-// A worker reading the stopped clock waits a little at each read (no spinning through a pause),
-// and never long: the page's resume is the only way out of a pause, and a read is no place to hang.
+// A worker reading the stopped clock waits at each read (no spinning through a pause), on the
+// FROZEN word, which the resume clears and notifies; a running clock's reads never wait. The wait
+// itself (waitStopped) is bounded: on a clock still stopped it times out (nobody notifies here),
+// and it never waits on a clock that has moved on. No elapsed time is measured.
 {
   const clock = newClock(PAGE);
   const w = program(clock);
-  freeze(clock, real - PAGE);
-  const start = Date.now();
+  w.thread();
+  assert.equal(waits.length, 0, "running: no wait");
+  const since = freeze(clock, real - PAGE);
   for (let i = 0; i < 20; i++) w.thread();
-  const ms = Date.now() - start;
-  assert.ok(ms >= 10 && ms < 2000, `20 stopped reads took ${ms} ms`);
+  assert.equal(waits.length, 20, "each stopped read waits once");
+  assert.ok(waits.every(([c, f]) => c === clock && f === since + 1 && f === clock[FROZEN]), "on the FROZEN word");
+  assert.equal(waitStopped(clock, clock[FROZEN]), "timed-out", "a stopped clock's wait is bounded");
+  assert.equal(waitStopped(clock, clock[FROZEN] + 1), "not-equal", "no wait on a clock that moved on");
+  real += 500;
+  resume(clock, since, real - PAGE);
+  assert.equal(waitStopped(clock, since + 1), "not-equal", "after the resume, no wait");
+  waits = [];
+  w.thread();
+  w.main();
+  assert.equal(waits.length, 0, "running again: no wait");
 }
 
 // ?nopause: no shift, no stop (the workers get no clock then; the page's clock is left alone).

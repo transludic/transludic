@@ -73,17 +73,29 @@ export function resume(clock: Int32Array, since: number, now: number): number {
   return stopped;
 }
 
+/** How a worker's read of the stopped clock waits: up to 1 ms, or until the resume's notify
+ * ("timed-out", "ok"; "not-equal" when the clock has moved on from `frozen` already). */
+export function waitStopped(clock: Int32Array, frozen: number): string {
+  return Atomics.wait(clock, FROZEN, frozen, 1);
+}
+
 /** A worker's performance.now(): `now`, its own, made the program's time and never going back.
  * `own`: the worker's time origin less the program's (0 for the program's own worker). While the
- * clock stands still, each read also waits (up to 1 ms, or until the resume) so that a thread
- * looking at the clock in a loop doesn't spin through the pause. */
-export function pausedNow(clock: Int32Array, now: () => number, own: number, origin: number): () => number {
+ * clock stands still, each read also waits (`wait`: waitStopped) so that a thread looking at the
+ * clock in a loop doesn't spin through the pause. */
+export function pausedNow(
+  clock: Int32Array,
+  now: () => number,
+  own: number,
+  origin: number,
+  wait: (clock: Int32Array, frozen: number) => unknown = waitStopped,
+): () => number {
   const page = pageOrigin(clock) - origin;
   let last = 0;
   return () => {
     const t = programTime(clock, now() + own, page);
     const frozen = Atomics.load(clock, FROZEN);
-    if (frozen) Atomics.wait(clock, FROZEN, frozen, 1);
+    if (frozen) wait(clock, frozen);
     return (last = Math.max(last, t));
   };
 }
