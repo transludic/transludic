@@ -34,6 +34,14 @@ thread_local! {
     static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Host SeqCst fences the Mfence arm has run on this thread (issues 2439, 2440):
+    /// tests_mfence checks that a guest mfence is a real fence without needing the host to show
+    /// a reordering, which a loaded machine may never do. Per thread, so other tests can't move it.
+    pub(crate) static MFENCE_SEQCST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
 /// `interp-unimplemented`) and stop, naming it.
 #[cold]
@@ -1399,6 +1407,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
         // runs between them.
         Mfence if crate::interrupt::atomic_locked() => {
+            #[cfg(test)]
+            MFENCE_SEQCST.with(|n| n.set(n.get() + 1));
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2

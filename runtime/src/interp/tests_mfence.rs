@@ -91,6 +91,34 @@ fn both_zero(fence: bool, rounds: u32) -> u32 {
     both
 }
 
+/// The deterministic half (issues 2439, 2440): with threads in parallel a guest mfence runs
+/// exactly one host SeqCst fence, and with turns none. The parallel litmus below can only show a
+/// missing fence when the host overlaps the threads; this catches a no-op mfence on any host,
+/// in debug and release. The count is this thread's own, read around single calls.
+#[test]
+fn mfence_is_a_seqcst_fence_when_parallel() {
+    let _serial = serial();
+    let fences = || super::isa::MFENCE_SEQCST.with(|n| n.get());
+    let mut fenced = context(&handshake(X, Y, true));
+    let mut plain = context(&handshake(X, Y, false));
+    crate::interrupt::set_atomic_locked(true);
+    let n = fences();
+    call(&mut fenced, 0x10000, 0x80000);
+    let parallel = fences() - n;
+    let n = fences();
+    call(&mut plain, 0x10000, 0x80000);
+    let parallel_nops = fences() - n;
+    crate::interrupt::set_atomic_locked(false);
+    let n = fences();
+    call(&mut fenced, 0x10000, 0x80000);
+    let turns = fences() - n;
+    assert_eq!(
+        (parallel, parallel_nops, turns),
+        (1, 0, 0),
+        "host SeqCst fences per call: mfence in parallel, nops in parallel, mfence with turns"
+    );
+}
+
 // Release only (issue 2321). A debug interpreter runs so many host instructions between the
 // guest store and the guest load that the store has drained before the load: 0 unfenced
 // both-zero rounds in 4M in all 6 debug runs (interp and interp,x64), against 12, 2 and 468 in
