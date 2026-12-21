@@ -309,6 +309,16 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
     window.show_pixels(ctx);
 }
 
+/// A frame shown in the browser's canvas (Direct3D 9 and OpenGL on WebGL or WebGPU draw there):
+/// nothing comes back here, but it counts as `present_rgba_bottom_up` counts one: the script's
+/// frame steps (THESEUS_INPUT frames:N), THESEUS_EXIT_AFTER_FRAMES, the test bots and the idle
+/// detector. Without it a page's THESEUS_INPUT never got past its first frames:N (issue 2485).
+/// The scripted pixel wait reads its pixel at the backend's Present (issue 2204), not here.
+pub fn present_shown() {
+    dump_frame(0, 0, || None);
+    crate::idle::progress(crate::idle::Progress::Frame);
+}
+
 /// The scripted wait's pixel (`script::pixel_wanted`) in a presented frame.
 fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
     if x >= width || y >= height {
