@@ -91,7 +91,11 @@ impl Formed {
     pub fn block_list(&self) -> Vec<(u32, u32, u32)> {
         self.blocks
             .iter()
-            .map(|b| (b.pc, (b.to - b.from) as u32, b.frame))
+            .map(|b| {
+                // A block's instructions are instrs[from..to]: `to` is never below `from`.
+                debug_assert!(b.to >= b.from, "block {:#x} ends before it starts", b.pc);
+                (b.pc, b.to.saturating_sub(b.from) as u32, b.frame)
+            })
             .collect()
     }
 }

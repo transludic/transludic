@@ -391,7 +391,9 @@ pub fn install() {
         Relaxed,
     );
     KEEP_RETIRED.store(envvar::var_os("THESEUS_JIT_DUMP").is_some(), Relaxed);
-    NAMES.store(envvar::var_os("THESEUS_JIT_PERFMAP").is_some(), Relaxed);
+    // Set, and not empty or 0 (as THESEUS_JIT_PERFMAP's own reader in pe-interp takes it).
+    let perfmap = envvar::var_os("THESEUS_JIT_PERFMAP");
+    NAMES.store(perfmap.is_some_and(|v| !v.is_empty() && v != "0"), Relaxed);
     complog();
     if let Some(v) = env_u32("THESEUS_JIT_CODE_EPOCH") {
         EPOCH_MODE.store(v.min(2), Relaxed);
@@ -675,6 +677,11 @@ struct Batch {
     /// The heads made `Ent::Covered` until it is published: those its regions hold that would
     /// have been compiled with it or after it (`contained`), and the other blocks they start at.
     covered: Vec<u32>,
+    /// How many of `covered`, from the start, `drop_contained` dropped (the rest are `covers`).
+    dropped: usize,
+    /// The dropped heads that were waiting for a later batch, with their count then: they wait
+    /// again if the queue refuses this one.
+    waiting: Vec<(u32, u32)>,
     asked: Instant,
     /// When its `Module::new` started, and how long that took.
     started: Instant,
@@ -1427,6 +1434,10 @@ impl Jit {
                 self.map.insert(r.pc, Ent::Count(0));
             }
             self.uncover(&batch.covered);
+            for &(h, n) in &batch.waiting {
+                self.map.insert(h, Ent::Pending(n));
+                self.pending.push(h);
+            }
             return;
         }
         Q_SENT.fetch_add(1, Relaxed);
@@ -1443,9 +1454,11 @@ impl Jit {
                 }
             }
         }
-        COVERED.fetch_add(batch.covered.len() as u64, Relaxed);
+        // The dropped heads are DROPPED_*'s, not these.
+        let covers = batch.covered.get(batch.dropped..).unwrap_or_default();
+        COVERED.fetch_add(covers.len() as u64, Relaxed);
         if self.log_to.is_some() {
-            self.ever_covered.extend(&batch.covered);
+            self.ever_covered.extend(covers);
         }
         self.inflight.insert(id, batch);
     }
@@ -1453,7 +1466,7 @@ impl Jit {
     /// Drop the formed regions whose heads the others hold (`contained`), and the heads still
     /// waiting for a later batch that the kept ones hold. They are `Covered` until the batch is
     /// published, and count again from then: returns them. The batch isn't filled up again.
-    fn drop_contained(&mut self, formed: &mut Vec<FormedHead>) -> Vec<u32> {
+    fn drop_contained(&mut self, formed: &mut Vec<FormedHead>) -> (Vec<u32>, Vec<(u32, u32)>) {
         let heads: Vec<u32> = formed.iter().map(|r| r.0).collect();
         // A block that decoded to nothing (its first instruction is no region's) runs nothing.
         let blocks: Vec<HashSet<u32>> = formed
@@ -1476,10 +1489,17 @@ impl Jit {
             }
         }
         let siblings = gone.len();
+        let mut waiting = Vec::new();
+        let map = &self.map;
         self.pending.retain(|h| {
             let hold = kept.contains(h);
             if hold {
                 gone.push(*h);
+                let n = match map.get(h) {
+                    Some(&Ent::Pending(n)) => n,
+                    _ => 0,
+                };
+                waiting.push((*h, n));
             }
             !hold
         });
@@ -1492,7 +1512,7 @@ impl Jit {
                     .insert(h, if k < siblings { 1 } else { 2 });
             }
         }
-        gone
+        (gone, waiting)
     }
 
     /// Form, lower and emit the pending heads: the batch and its wasm, or None if no head
@@ -1514,7 +1534,8 @@ impl Jit {
                 }
             }
         }
-        let covered = self.drop_contained(&mut formed);
+        let (covered, waiting) = self.drop_contained(&mut formed);
+        let dropped = covered.len();
         let mut irs = Vec::new();
         let mut regions = Vec::new();
         for (pc, f, code) in formed {
@@ -1565,6 +1586,8 @@ impl Jit {
         let batch = Batch {
             regions,
             covered,
+            dropped,
+            waiting,
             asked: now,
             started: now,
             module_ns: 0,

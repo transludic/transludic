@@ -1300,6 +1300,30 @@ fn queue_drops_a_contained_waiting_head() {
     assert!(matches!(j.map.get(&heads[n as usize]), Some(Ent::Count(0))));
 }
 
+/// The queue refuses the batch: a head dropped while it waited for a later batch waits again,
+/// with its count, and the batch's own heads count again.
+#[test]
+fn queue_full_waiting_head_waits_again() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let n = crate::BATCH.load(Relaxed);
+    let mut heads: Vec<u32> = (0..n).map(|k| CODE + k * SPAN).collect();
+    let inner = heads.iter().map(|&h| put_loop(&mut ctx, h)).next_back();
+    let inner = inner.expect("a head");
+    heads.push(inner);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+    j.tx = Some(tx);
+    wait_for_batch(&mut j, &heads);
+    j.map.insert(inner, Ent::Pending(7));
+    j.compile_batch(&ctx);
+    assert!(j.inflight.is_empty(), "the request went through");
+    assert_eq!(j.pending, [inner], "doesn't wait again");
+    assert!(matches!(j.map.get(&inner), Some(Ent::Pending(7))));
+    assert!(matches!(j.map.get(&CODE), Some(Ent::Count(0))));
+}
+
 /// The queue refuses the batch, or its module fails: the dropped head counts again, not
 /// Covered for good.
 #[test]
