@@ -10,6 +10,8 @@
 use std::sync::LazyLock;
 
 pub mod fs;
+#[cfg(not(target_family = "wasm"))]
+pub mod refresh;
 #[cfg(any(target_family = "wasm", test))]
 mod ringpool;
 #[cfg(not(target_family = "wasm"))]
@@ -88,6 +90,47 @@ pub fn refresh_count() -> Option<u32> {
     return wasm::refresh_count();
     #[cfg(not(target_family = "wasm"))]
     None
+}
+
+/// The display's refreshes for pacing a program that draws flat out (winapi pace.rs): on the web
+/// the page's count (refresh_count), natively a clock at the display's refresh rate (refresh.rs:
+/// no vblank to count there). None under the virtual clock, or on the web before the page counts.
+pub fn pace_refresh_count() -> Option<u32> {
+    if vclock::on() {
+        return None;
+    }
+    #[cfg(target_family = "wasm")]
+    return wasm::refresh_count();
+    #[cfg(not(target_family = "wasm"))]
+    Some(refresh::count())
+}
+
+/// Wait until pace_refresh_count is past `seen`, or for `max`, whichever comes first: on the web
+/// wait_refresh; natively a sleep to the refresh's absolute deadline (one wakeup, no spin).
+/// Counted as waiting, as `sleep` is.
+pub fn pace_wait_refresh(seen: u32, max: std::time::Duration) {
+    #[cfg(target_family = "wasm")]
+    wait_refresh(seen, max);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if vclock::on() {
+            return vclock::advance(max);
+        }
+        refresh::wait(seen, max);
+    }
+}
+
+/// Set a runtime-interrupt ticker's due time (Host::start_ticker's `due`: host time + 1, or 0
+/// for none), waking the native ticker thread when it moves earlier so that it never sleeps past
+/// it. On the web the page reads `due` itself.
+pub fn set_ticker_due(due: &std::sync::atomic::AtomicU32, value: u32) {
+    let old = due.swap(value, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_family = "wasm"))]
+    if value != 0 && (old == 0 || (value.wrapping_sub(old) as i32) < 0) {
+        refresh::wake_word(due);
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = old;
 }
 
 /// The program's signs of life besides the frames it sends: a count in memory the page reads

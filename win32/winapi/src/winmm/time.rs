@@ -130,10 +130,7 @@ fn publish(timers: &[Timer]) {
         .iter()
         .map(|t| t.next)
         .min_by_key(|&next| next.wrapping_sub(now) as i32);
-    DUE.store(
-        first.map_or(0, |next| next.wrapping_add(1).max(1)),
-        Ordering::Relaxed,
-    );
+    host::set_ticker_due(&DUE, first.map_or(0, |next| next.wrapping_add(1).max(1)));
 }
 
 /// The thread that set the first timer, which runs their callbacks on interrupts.

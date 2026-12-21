@@ -1052,7 +1052,7 @@ pub fn update_ticker(hw: &Hardware) {
         .pit
         .next_due_ms()
         .min(host::host().time().wrapping_add(15));
-    DUE.store(due.wrapping_add(1), Ordering::Relaxed);
+    host::set_ticker_due(&DUE, due.wrapping_add(1));
 }
 
 /// A key's ASCII code for the BIOS buffer (unshifted US layout).
