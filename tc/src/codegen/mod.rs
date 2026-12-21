@@ -54,8 +54,6 @@ mod tests_sse;
 mod tests_tcdos;
 #[cfg(test)]
 mod tests_wordframe;
-#[cfg(test)]
-mod tests_x87pc;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 

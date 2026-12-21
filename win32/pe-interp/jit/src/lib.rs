@@ -61,8 +61,6 @@ mod tests_spin_edges;
 mod tests_x87;
 #[cfg(test)]
 mod tests_x87nan;
-#[cfg(test)]
-mod tests_x87pc;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -621,7 +619,6 @@ struct Jit {
     mem: Memory,
     fallback: Func,
     ext: Func,
-    x87: Func,
     log: Func,
     slot_addr: u32,
     /// Its state slot (`SLOTS`), given back on drop.
@@ -715,8 +712,8 @@ impl Drop for Jit {
     }
 }
 
-/// A store for the slot at `slot`, with its guest memory, fallback, ext, x87 and store-log imports.
-fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func, Func) {
+/// A store for the slot at `slot`, with its guest memory, fallback and store-log imports.
+fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
     let mut store = Store::new(
         engine,
         HostData {
@@ -742,29 +739,8 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
     let mem = guest_memory(&mut store);
     let fallback = Func::wrap(&mut store, fallback);
     let ext = Func::wrap(&mut store, ext);
-    let x87 = Func::wrap(&mut store, x87_host);
     let log = Func::wrap(&mut store, log_store);
-    (store, mem, fallback, ext, x87, log)
-}
-
-/// The wasm's "env" "x87" (wasm.rs X87_*): an x87 add, subtract, multiply, divide (a op b) or
-/// square root (of a) on doubles' bits under control word `cw`, by its precision and rounding
-/// control as the interpreter's (runtime fpu_pc.rs, deusex-web issue 2463). The JIT calls it
-/// only when `cw` isn't plain (x87_cw_plain); a NaN result is the caller's to fix.
-fn x87_host(op: i32, cw: i32, a: i64, b: i64) -> i64 {
-    let (cw, a, b) = (
-        cw as u16,
-        f64::from_bits(a as u64),
-        f64::from_bits(b as u64),
-    );
-    let r = match op {
-        wasm::X87_ADD => runtime::x87_add(cw, a, b),
-        wasm::X87_SUB => runtime::x87_sub(cw, a, b),
-        wasm::X87_MUL => runtime::x87_mul(cw, a, b),
-        wasm::X87_DIV => runtime::x87_div(cw, a, b),
-        _ => runtime::x87_sqrt(cw, a),
-    };
-    r.to_bits() as i64
+    (store, mem, fallback, ext, log)
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
@@ -1191,14 +1167,13 @@ impl Jit {
         let slot_addr = SLOT_BASE + k * ir::STATE_SIZE;
         // A slot given back may hold its last thread's flag.
         unsafe { ((base + (slot_addr + ir::S_CW) as usize) as *mut u32).write(0) };
-        let (store, mem, fallback, ext, x87, log) =
+        let (store, mem, fallback, ext, log) =
             new_store(engine, (base + slot_addr as usize) as *mut u8);
         Some(Jit {
             store,
             mem,
             fallback,
             ext,
-            x87,
             log,
             slot_addr,
             slot: k,
@@ -1361,7 +1336,6 @@ impl Jit {
             Extern::Memory(self.mem),
             Extern::Func(self.fallback),
             Extern::Func(self.ext),
-            Extern::Func(self.x87),
         ];
         if self.log_stores {
             imports.push(Extern::Func(self.log));
@@ -1467,13 +1441,12 @@ impl Jit {
     /// with its store): the live regions' functions are taken from those.
     fn flush(&mut self) {
         FLUSHES.fetch_add(1, Relaxed);
-        let (mut store, mem, fallback, ext, x87, log) =
+        let (mut store, mem, fallback, ext, log) =
             new_store(&self.store.engine().clone(), self.store.data().slot);
         let mut imports = vec![
             Extern::Memory(mem),
             Extern::Func(fallback),
             Extern::Func(ext),
-            Extern::Func(x87),
         ];
         if self.log_stores {
             imports.push(Extern::Func(log));
@@ -1501,7 +1474,6 @@ impl Jit {
         self.mem = mem;
         self.fallback = fallback;
         self.ext = ext;
-        self.x87 = x87;
         self.log = log;
         // A module that didn't instantiate again (not expected): its heads are interpreted.
         for i in lost {
@@ -1767,23 +1739,14 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
     }
 }
 
-/// The vector registers in `mask` from the state struct back to ctx. The control word goes
-/// through FPU::set_control, and so does the last one the region's fldcw loaded with PC other
-/// than 53 bits (ir::S_FCWNOTE), so the notice of what the x87 model approximates fires under
-/// the JIT as in the interpreter (runtime note_control; deusex-web issue 2552): a test of the
-/// control word, and one of the slot, per exit.
-fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
+/// The vector registers in `mask` from the state struct back to ctx.
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
     if mask & front::X87_USED != 0 {
         let fpu = &mut ctx.cpu.fpu;
         unsafe {
             // The region keeps it in 0..=8 (ir::X87).
             fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
-            let note = slot.add(ir::S_FCWNOTE as usize) as *mut u32;
-            if note.read() != 0 {
-                runtime::note_control(note.read() as u16);
-                note.write(0);
-            }
-            fpu.set_control((slot.add(ir::S_FCW as usize) as *const u32).read() as u16);
+            fpu.control = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
             fpu.cc = (slot.add(ir::S_FCC as usize) as *const u32).read() as u16;
             for (k, v) in fpu.st.iter_mut().enumerate() {
                 *v = f64::from_bits(
