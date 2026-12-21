@@ -126,9 +126,13 @@ fn compile(ctx: &Context, heads: &[u32]) {
             j.map.remove(h);
             j.fast[crate::fast_slot(*h)] = (0, 0);
         }
-        j.pending = want.clone();
-        j.compile_batch(ctx);
-        j.collect(true);
+        // One batch each: in one, a head that another's region runs gets no region of its own
+        // (issue 2742), and these tests enter each head through its own.
+        for &h in &want {
+            j.pending = vec![h];
+            j.compile_batch(ctx);
+            j.collect(true);
+        }
         for h in &want {
             assert!(
                 matches!(j.map.get(h), Some(Ent::Done(_))),
