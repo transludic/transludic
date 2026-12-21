@@ -411,12 +411,18 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            Fxam => {
-                self.line(format!(
+            // fxam: st(0)'s class as an 80-bit register holds it (runtime fpu.rs examine), or
+            // empty (examine_empty: C3|C0, C1 the stale register's sign). A statically mapped
+            // stack is empty at depth 0 (fpu_get_reg's underflow), physical register 0 the
+            // stale one there as in examine_st0.
+            Fxam => match self.fpu_depth.get() {
+                Some(0) => self.line("ctx.cpu.fpu.cc = FPU::examine_empty(ctx.cpu.fpu.st[0]);"),
+                Some(_) => self.line(format!(
                     "ctx.cpu.fpu.cc = FPU::examine({});",
                     self.fpu_get_reg(0)
-                ));
-            }
+                )),
+                None => self.line("ctx.cpu.fpu.cc = ctx.cpu.fpu.examine_st0();"),
+            },
 
             Fcompp | Fucompp => {
                 self.line(format!(

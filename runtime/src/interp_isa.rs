@@ -15,7 +15,7 @@
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use crate::fault::{divide_truncated, set_quotient};
-use crate::fpu::FPU;
+use crate::fpu::{FPU, ldmxcsr};
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;
@@ -1879,7 +1879,8 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Ftst => ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&0.0)),
-        Fxam => ctx.cpu.fpu.cc = FPU::examine(st0(ctx)),
+        // st(0) as an 80-bit register holds it, or empty (runtime fpu.rs examine_st0).
+        Fxam => ctx.cpu.fpu.cc = ctx.cpu.fpu.examine_st0(),
         Fcompp | Fucompp => {
             ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&ctx.cpu.fpu.get(1)));
             ctx.cpu.fpu.pop();
@@ -2608,7 +2609,11 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
             let a = ea(ctx, i);
             ctx.memory.write::<u32>(a, 0x1f80);
         }
-        Ldmxcsr => {}
+        // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
+        Ldmxcsr => {
+            let v = get(ctx, i, 0);
+            ldmxcsr(v);
+        }
         _ => return false,
     }
     true
