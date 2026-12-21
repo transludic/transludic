@@ -1229,9 +1229,10 @@ impl Fx<'_> {
                 // irsimd: sqrtss, sqrtps.
                 | Op::F32Sqrt(_)
                 | Op::Fence
-                | Op::Swap { .. } => {
+                | Op::Swap { .. }
+                | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, fences, atomic xchg are tc only"
+                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, fences, atomic xchg, divide errors are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {

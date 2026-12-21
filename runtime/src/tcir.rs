@@ -13,8 +13,8 @@ const EXIT_NEXT: u32 = 0;
 const EXIT_JUMP: u32 = 1;
 const EXIT_RET: u32 = 4;
 const EXIT_ENTRY: u32 = 7;
-/// A call in compiled code returned elsewhere (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and
-/// the Context unwinding.
+/// A call in compiled code returned elsewhere, or a divide error's handler went elsewhere
+/// (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and the Context unwinding.
 const EXIT_UNWIND: u32 = 8;
 const EXIT_GAP: u32 = 9;
 
@@ -262,6 +262,66 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
         2 => ctx.fnsave(addr, wide),
         _ => ctx.frstor(addr, wide),
     }
+}
+
+/// A divide error in compiled code (jit ir::Op::DivError), the state written back: Rust mode's
+/// delivery (tc func.rs func_divide_error), Context::divide_error for the div/idiv at `at`.
+/// The address to go on at: `next`, the handler having resumed after the instruction or, with
+/// no handler, the quotient and remainder truncated (as the interpreter's, interp_isa.rs
+/// divide); any other, the handler's (the compiled code leaves unwinding there). `y`: the
+/// divisor, zero-extended; `op`: the operand size in bytes, bit 8 set for idiv.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_divide_error(
+    st: *mut u8,
+    at: u32,
+    next: u32,
+    y: u32,
+    op: u32,
+) -> u32 {
+    let ctx = unsafe { ctx_of(st) };
+    let r = &ctx.cpu.regs;
+    let x = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
+    match ctx.divide_error(at, next, y == 0) {
+        Some(to) => to,
+        None => {
+            let size = op & 0xff;
+            let (q, m) = crate::fault::divide_truncated(size, op & 0x100 != 0, x, y);
+            crate::fault::set_quotient(&mut ctx.cpu.regs, size, q, m);
+            next
+        }
+    }
+}
+
+/// Where the code goes on after `tcir_trap`'s instruction (interp.rs `trap_step`).
+pub(crate) enum TrapGo {
+    /// Not run: the compiled code leaves with EXIT_GAP there, for a translation gap to run it.
+    Gap,
+    /// On at this address (EXIT_JUMP).
+    Jump(u32),
+    /// The function returned to this address (EXIT_RET).
+    Ret(u32),
+}
+
+/// A trap in compiled code (jit ir::EXIT_TRAP: int3, int1, ud2, hlt, int n, a retf to another
+/// code segment), the state written back: the interpreter's step there, which is what Rust
+/// mode's translation gap at it comes to (interp.rs `trap_step`): the `interp-unimplemented`
+/// report and panic for those it has no arm for. The exit the compiled code then takes (kind
+/// << 32 | pc, `enter`'s), for an instruction it runs: on where it went, or EXIT_GAP at `at`
+/// for one left to the translation gap (int n in a DOS program).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
+    let (kind, pc) = match crate::interp::trap_step(unsafe { ctx_of(st) }, at) {
+        TrapGo::Gap => (EXIT_GAP, at),
+        TrapGo::Jump(t) => (EXIT_JUMP, t),
+        TrapGo::Ret(t) => (EXIT_RET, t),
+    };
+    (kind as u64) << 32 | pc as u64
 }
 
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)

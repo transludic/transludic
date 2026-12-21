@@ -63,7 +63,8 @@ enum End {
     /// tc: a rep-prefixed string instruction, alone in its block, which loops on itself: ecx
     /// == 0 (or repe/repne's ZF) goes on to the next instruction.
     Rep,
-    /// tc: an empty block stopped before the trap at its own start, `pc`: leaves with EXIT_GAP.
+    /// tc: a block stopped before the trap at `pc` (its own start, or after its instructions):
+    /// leaves with EXIT_TRAP there.
     Gap(u32),
 }
 
@@ -974,6 +975,37 @@ impl Fe<'_> {
         self.xmm = [None; 64];
     }
 
+    /// After tc's Op::DivError: where `bad`, the registers and flags are the runtime CPU's (the
+    /// handler's, or the truncated quotient and remainder), as Rust mode reloads them; the
+    /// memory and vector caches are dropped (a handler may have changed either; the vector
+    /// locals came back from the runtime CPU).
+    fn after_divide_error(&mut self, bad: V) {
+        const GPRS: [Register; 8] = [
+            Register::EAX,
+            Register::ECX,
+            Register::EDX,
+            Register::EBX,
+            Register::ESI,
+            Register::EDI,
+            Register::ESP,
+            Register::EBP,
+        ];
+        for (k, r) in GPRS.into_iter().enumerate() {
+            let cur = self.reg32(r);
+            let rt = self.emit(Op::LoadState(param_off(k as u32)));
+            let v = self.emit(Op::Select(bad, rt, cur));
+            self.set_reg32(r, v);
+        }
+        let f = self.cur_flags();
+        let rt = self.emit(Op::LoadState(param_off(P_FLAGS)));
+        let v = self.emit(Op::Select(bad, rt, f));
+        self.flags = Some(v);
+        self.pending = None;
+        self.applied = false;
+        self.mem.clear();
+        self.xmm = [None; 64];
+    }
+
     /// An indirect branch's target: its register or dword memory operand.
     fn ind_target(&mut self, i: &Instruction) -> V {
         match i.op0_kind() {
@@ -990,7 +1022,7 @@ impl Fe<'_> {
         let frame = self.frame;
         if let End::Gap(pc) = end {
             let t = self.c(pc);
-            let x = self.exit(EXIT_GAP, pc, n, t, frame, 0);
+            let x = self.exit(EXIT_TRAP, pc, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
             return;
         }
@@ -3757,8 +3789,9 @@ impl Fe<'_> {
             }
             Div | Idiv => {
                 // edx:eax (dx:ax, ax) / src. A divide error (a zero divisor, a quotient too
-                // wide) leaves at the instruction before any register changes: the
-                // interpreter delivers it (runtime interp_isa.rs divide). Flags kept, as there.
+                // wide): tc delivers it in place as Rust mode does (Op::DivError); the JIT
+                // leaves at the instruction before any register changes, for the interpreter
+                // (runtime interp_isa.rs divide). Flags kept, as there.
                 let signed = m == Idiv;
                 let y = self.read(i, 0, size, addr);
                 let (hi, lo, d) = if size == 4 {
@@ -3804,12 +3837,25 @@ impl Fe<'_> {
                     self.bin(Bin::And, ok, fits)
                 };
                 let bad = self.emit(Op::Eqz(ok));
-                let (frame, n) = (self.frame, self.n);
-                let t = self.c(i.ip32());
-                // First in a block (a dispatch entry of the function): EXIT_GAP, as for traps.
-                let kind = if n == 0 { EXIT_GAP } else { EXIT_NEXT };
-                let x = self.exit(kind, i.ip32(), n, t, frame, 0);
-                self.emit(Op::BrIf(bad, Target::Out(x)));
+                if self.f.tc {
+                    let state = self.state(true);
+                    self.emit(Op::DivError {
+                        bad,
+                        y,
+                        op: size as u32 | (signed as u32) << 8,
+                        at: i.ip32(),
+                        next: i.next_ip32(),
+                        state,
+                    });
+                } else {
+                    let (frame, n) = (self.frame, self.n);
+                    let t = self.c(i.ip32());
+                    // First in a block (a dispatch entry of the function): EXIT_GAP, as for
+                    // traps.
+                    let kind = if n == 0 { EXIT_GAP } else { EXIT_NEXT };
+                    let x = self.exit(kind, i.ip32(), n, t, frame, 0);
+                    self.emit(Op::BrIf(bad, Target::Out(x)));
+                }
                 match size {
                     4 => {
                         self.set_reg(Register::EAX, q);
@@ -3826,6 +3872,9 @@ impl Fe<'_> {
                         let ax = self.bin(Bin::Or, qb, rh);
                         self.set_reg(Register::AX, ax);
                     }
+                }
+                if self.f.tc {
+                    self.after_divide_error(bad);
                 }
             }
             Mul => {
@@ -5152,11 +5201,12 @@ pub mod tcfn {
             for (k, i) in ins.iter().enumerate() {
                 let i = &tc_flat_segment(*i);
                 if is_trap(i) {
-                    // The block stops before it: the interpreter runs it (the exception's
-                    // delivery). The code after it, where a handler may resume, starts a block.
-                    // At the start of one of tc's blocks, that address is a dispatch entry of
-                    // this function (tc's FUNCS): an EXIT_NEXT there would come straight back,
-                    // so the block leaves with EXIT_GAP (End::Gap), for the runtime to run it.
+                    // The block stops before it and leaves with EXIT_TRAP (End::Gap): the
+                    // runtime does what the interpreter's step there does (tcir_trap), as Rust
+                    // mode's translation gap comes to. The code after it, where a handler may
+                    // resume, starts a block. (An EXIT_NEXT at the trap would have the
+                    // interpreter step it, or, at the start of one of tc's blocks, a dispatch
+                    // entry of this function, come straight back.)
                     if f.index.insert((at, 0), f.blocks.len()).is_some() {
                         return Err(reject(i, "block twice"));
                     }
@@ -5165,11 +5215,7 @@ pub mod tcfn {
                         frame: 0,
                         from,
                         to: f.instrs.len(),
-                        end: if k == 0 {
-                            End::Gap(i.ip32())
-                        } else {
-                            End::Stop(i.ip32())
-                        },
+                        end: End::Gap(i.ip32()),
                     });
                     at = i.next_ip32();
                     from = f.instrs.len();
