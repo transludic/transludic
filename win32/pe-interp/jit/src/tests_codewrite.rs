@@ -151,7 +151,14 @@ fn run(ctx: &mut Context, entry: u32) -> u32 {
 }
 
 /// The values each case writes, in order: a change, the same again, another, the original back.
-const SEQ: [u32; 6] = [ORIG, 0x2222_2222, 0x2222_2222, 0x3333_3333, ORIG, 0x2222_2222];
+const SEQ: [u32; 6] = [
+    ORIG,
+    0x2222_2222,
+    0x2222_2222,
+    0x3333_3333,
+    ORIG,
+    0x2222_2222,
+];
 
 /// Run `setup`'s program from `entry` once per value of SEQ, `jit_heads` compiled before each
 /// round and `never` interpreted for good: eax must be the value written. `ran` are the regions
@@ -168,35 +175,44 @@ fn case(
     set_block_hook(e2e_hook);
     let name = name.to_string();
     let (heads, never, ran) = (heads.to_vec(), never.to_vec(), ran.to_vec());
-    modes(&|_| std::thread::scope(|s| {
-        s.spawn(|| {
-            ON.with(|o| o.set(true));
-            let mut ctx = new_ctx();
-            setup(&mut ctx);
-            put_b(&mut ctx, B, ORIG);
-            for (k, &v) in SEQ.iter().enumerate() {
-                compile(&ctx, &heads);
-                JIT.with(|j| {
-                    let mut j = j.borrow_mut();
-                    let j = j.as_mut().unwrap();
-                    for h in &never {
-                        j.map.insert(*h, Ent::Never);
-                        j.fast[crate::fast_slot(*h)] = (0, 0);
+    modes(&|_| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ON.with(|o| o.set(true));
+                let mut ctx = new_ctx();
+                setup(&mut ctx);
+                put_b(&mut ctx, B, ORIG);
+                for (k, &v) in SEQ.iter().enumerate() {
+                    compile(&ctx, &heads);
+                    JIT.with(|j| {
+                        let mut j = j.borrow_mut();
+                        let j = j.as_mut().unwrap();
+                        for h in &never {
+                            j.map.insert(*h, Ent::Never);
+                            j.fast[crate::fast_slot(*h)] = (0, 0);
+                        }
+                    });
+                    let before: Vec<u64> = ran.iter().map(|&h| execs(h)).collect();
+                    ctx.memory.write::<u32>(SRC, v);
+                    let got = run(&mut ctx, entry);
+                    assert_eq!(got, v, "{name}: round {k}: ran B's old code");
+                    assert_eq!(
+                        ctx.memory.read::<u32>(B + 1),
+                        v,
+                        "{name}: round {k}: not written"
+                    );
+                    for (h, b) in ran.iter().zip(before) {
+                        assert!(
+                            execs(*h) > b,
+                            "{name}: round {k}: {h:#x} didn't run in the JIT"
+                        );
                     }
-                });
-                let before: Vec<u64> = ran.iter().map(|&h| execs(h)).collect();
-                ctx.memory.write::<u32>(SRC, v);
-                let eax = run(&mut ctx, entry);
-                assert_eq!(eax, v, "{name}: round {k}: ran B's old code");
-                assert_eq!(ctx.memory.read::<u32>(B + 1), v, "{name}: round {k}: not written");
-                for (h, b) in ran.iter().zip(before) {
-                    assert!(execs(*h) > b, "{name}: round {k}: {h:#x} didn't run in the JIT");
                 }
-            }
-            JIT.with(|j| j.borrow_mut().take());
-            ON.with(|o| o.set(false));
-        });
-    }));
+                JIT.with(|j| j.borrow_mut().take());
+                ON.with(|o| o.set(false));
+            });
+        })
+    });
 }
 
 /// `f` with each THESEUS_JIT_CODE_EPOCH mode: every entry checked (0), checks the epoch makes
@@ -206,7 +222,11 @@ fn modes(f: &dyn Fn(u32)) {
         EPOCH_MODE.store(mode, Relaxed);
         let missed = EPOCH_MISSES.load(Relaxed);
         f(mode);
-        assert_eq!(EPOCH_MISSES.load(Relaxed), missed, "mode {mode}: a change the epoch missed");
+        assert_eq!(
+            EPOCH_MISSES.load(Relaxed),
+            missed,
+            "mode {mode}: a change the epoch missed"
+        );
     }
     EPOCH_MODE.store(1, Relaxed);
 }
@@ -403,38 +423,40 @@ fn codewrite_other_thread_at_hand_over() {
     let _serial = crate::tests_exec::serial();
     runtime::interrupt::set_spin_hook(other_thread);
     set_block_hook(e2e_hook);
-    modes(&|_| std::thread::scope(|s| {
-        s.spawn(|| {
-            ON.with(|o| o.set(true));
-            let mut ctx = new_ctx();
-            put_b(&mut ctx, BD, ORIG);
-            put(&mut ctx, A, &|a| {
-                a.pause()?;
-                a.mov(edx, BD)?;
-                a.jmp(edx)
+    modes(&|_| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ON.with(|o| o.set(true));
+                let mut ctx = new_ctx();
+                put_b(&mut ctx, BD, ORIG);
+                put(&mut ctx, A, &|a| {
+                    a.pause()?;
+                    a.mov(edx, BD)?;
+                    a.jmp(edx)
+                });
+                BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
+                for k in 0..4 {
+                    compile(&ctx, &[A, BD]);
+                    let want = ctx.memory.read::<u32>(DATA);
+                    let a0 = execs(A);
+                    SPINS.store(0, Relaxed);
+                    ARMED.store(true, Relaxed);
+                    let got = run(&mut ctx, A);
+                    ARMED.store(false, Relaxed);
+                    let spins = SPINS.load(Relaxed);
+                    assert!(spins >= 1, "round {k}: no hand-over");
+                    assert!(execs(A) > a0, "round {k}: A didn't run in the JIT");
+                    assert_eq!(
+                        got,
+                        want.wrapping_add(spins * BUMP),
+                        "round {k}: ran B's code from before the other thread's write"
+                    );
+                }
+                JIT.with(|j| j.borrow_mut().take());
+                ON.with(|o| o.set(false));
             });
-            BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
-            for k in 0..4 {
-                compile(&ctx, &[A, BD]);
-                let want = ctx.memory.read::<u32>(DATA);
-                let a0 = execs(A);
-                SPINS.store(0, Relaxed);
-                ARMED.store(true, Relaxed);
-                let eax = run(&mut ctx, A);
-                ARMED.store(false, Relaxed);
-                let spins = SPINS.load(Relaxed);
-                assert!(spins >= 1, "round {k}: no hand-over");
-                assert!(execs(A) > a0, "round {k}: A didn't run in the JIT");
-                assert_eq!(
-                    eax,
-                    want.wrapping_add(spins * BUMP),
-                    "round {k}: ran B's code from before the other thread's write"
-                );
-            }
-            JIT.with(|j| j.borrow_mut().take());
-            ON.with(|o| o.set(false));
-        });
-    }));
+        })
+    });
 }
 
 /// The hand-over at a loop's back edge (every SPIN_EVERY back edges: runtime interp.rs), with
@@ -444,38 +466,40 @@ fn codewrite_other_thread_at_back_edge() {
     let _serial = crate::tests_exec::serial();
     runtime::interrupt::set_spin_hook(other_thread);
     set_block_hook(e2e_hook);
-    modes(&|_| std::thread::scope(|s| {
-        s.spawn(|| {
-            ON.with(|o| o.set(true));
-            let mut ctx = new_ctx();
-            put_b(&mut ctx, BD, ORIG);
-            put(&mut ctx, A, &|a| {
-                let mut l = a.create_label();
-                a.mov(ecx, 4096u32 + 64)?;
-                a.set_label(&mut l)?;
-                a.dec(ecx)?;
-                a.jnz(l)?;
-                a.mov(edx, BD)?;
-                a.jmp(edx)
+    modes(&|_| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ON.with(|o| o.set(true));
+                let mut ctx = new_ctx();
+                put_b(&mut ctx, BD, ORIG);
+                put(&mut ctx, A, &|a| {
+                    let mut l = a.create_label();
+                    a.mov(ecx, 4096u32 + 64)?;
+                    a.set_label(&mut l)?;
+                    a.dec(ecx)?;
+                    a.jnz(l)?;
+                    a.mov(edx, BD)?;
+                    a.jmp(edx)
+                });
+                BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
+                for k in 0..4 {
+                    compile(&ctx, &[A, A + 5, BD]);
+                    let want = ctx.memory.read::<u32>(DATA);
+                    SPINS.store(0, Relaxed);
+                    ARMED.store(true, Relaxed);
+                    let got = run(&mut ctx, A);
+                    ARMED.store(false, Relaxed);
+                    let spins = SPINS.load(Relaxed);
+                    assert!(spins >= 1, "round {k}: no hand-over");
+                    assert_eq!(
+                        got,
+                        want.wrapping_add(spins * BUMP),
+                        "round {k}: ran B's code from before the other thread's write"
+                    );
+                }
+                JIT.with(|j| j.borrow_mut().take());
+                ON.with(|o| o.set(false));
             });
-            BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
-            for k in 0..4 {
-                compile(&ctx, &[A, A + 5, BD]);
-                let want = ctx.memory.read::<u32>(DATA);
-                SPINS.store(0, Relaxed);
-                ARMED.store(true, Relaxed);
-                let eax = run(&mut ctx, A);
-                ARMED.store(false, Relaxed);
-                let spins = SPINS.load(Relaxed);
-                assert!(spins >= 1, "round {k}: no hand-over");
-                assert_eq!(
-                    eax,
-                    want.wrapping_add(spins * BUMP),
-                    "round {k}: ran B's code from before the other thread's write"
-                );
-            }
-            JIT.with(|j| j.borrow_mut().take());
-            ON.with(|o| o.set(false));
-        });
-    }));
+        })
+    });
 }

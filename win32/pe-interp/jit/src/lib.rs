@@ -63,8 +63,8 @@ mod tests_x87;
 mod tests_x87nan;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::rc::Rc;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
