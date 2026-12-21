@@ -17,7 +17,15 @@ pub mod bot {
     pub fn on() -> bool {
         false
     }
-    pub fn init() {}
+    /// Deterministic turns (bot.rs `deterministic_init`) need gil.rs's parked turns: Linux
+    /// x86-64 only.
+    pub fn init() {
+        if host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0") {
+            log::warn!(
+                "THESEUS_DETERMINISTIC=1 ignored: deterministic turns are Linux x86-64 only"
+            );
+        }
+    }
     pub fn wants_frame() -> bool {
         false
     }

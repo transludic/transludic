@@ -107,9 +107,16 @@ pub fn mode() -> Mode {
             Some("parallel") => Mode::Parallel,
             _ => Mode::Turn,
         };
-        // An empty THESEUS_BOT is no bot, as bot.rs reads it.
+        // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
+        // bots' turns without a bot (bot.rs deterministic_init).
         if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
             log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
+            return Mode::Turn;
+        }
+        if m != Mode::Turn
+            && host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0")
+        {
+            log::warn!("THESEUS_THREADS={m:?} ignored: THESEUS_DETERMINISTIC=1 takes turns");
             return Mode::Turn;
         }
         // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
