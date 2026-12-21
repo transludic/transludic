@@ -25,6 +25,13 @@ fn environment_strings_a_is_the_ansi_block() {
             let want = b"testenv1=heis\0Testenv2=dyo\0\0";
             let got = crate::guest::bytes(&ctx.memory, a1, want.len()).unwrap();
             assert_eq!(got, want);
+            // The block ends at the final nul (heap memory past it may be zero anyway).
+            let heap = GetProcessHeap(&mut ctx);
+            assert_eq!(
+                HeapSize(&mut ctx, heap, 0, Ptr::new(a1)),
+                want.len() as u32,
+                "the block's size, its final nul included"
+            );
             assert!(FreeEnvironmentStringsA(&mut ctx, Ptr::new(a1)));
             assert!(FreeEnvironmentStringsA(&mut ctx, Ptr::new(a2)));
         },

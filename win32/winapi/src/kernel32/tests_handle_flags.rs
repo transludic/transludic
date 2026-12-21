@@ -62,6 +62,7 @@ fn set_handle_information_refuses_magic_and_bad_handles() {
                 0xffff_ffffu32,
                 0xffff_fffe,
                 0xffff_fffc,
+                0xffff_fffb,
                 0xffff_fffa,
                 0x7fff_ffff,
             ] {

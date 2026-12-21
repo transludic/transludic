@@ -8,7 +8,7 @@
 //! CreateProcess fails with ERROR_INVALID_HANDLE).
 
 use super::*;
-use crate::test_util::{context, in_own_process};
+use crate::test_util::{context, context_with, in_own_process};
 
 const LIST: u32 = 0x3000;
 const EXPECT: u32 = 0x3200;
@@ -162,8 +162,11 @@ fn a_full_list_is_gen_failure() {
     );
 }
 
-/// 4746-4770: CreateProcess with EXTENDED_STARTUPINFO_PRESENT and a parent process handle of
-/// 0xdeadbeef or NULL fails with ERROR_INVALID_HANDLE (before any child starts).
+/// 4746-4770: CreateProcess (A and W) with EXTENDED_STARTUPINFO_PRESENT and a parent process
+/// handle of 0xdeadbeef or NULL fails with ERROR_INVALID_HANDLE before any child starts; the
+/// current process (GetCurrentProcess(), 4730-4743) starts one. The image is looked up first
+/// (Wine: dlls/kernelbase/process.c CreateProcessInternalW, then create_nt_process): a program
+/// that doesn't exist is ERROR_FILE_NOT_FOUND whatever the parent attribute.
 #[test]
 fn create_process_checks_the_parent_attribute() {
     in_own_process(
@@ -172,44 +175,73 @@ fn create_process_checks_the_parent_attribute() {
             "::create_process_checks_the_parent_attribute"
         ),
         || {
-            let mut ctx = context();
-            init_state(0x40_0000, 0..0);
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32attrparent");
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            let mut ctx = context_with(0x800_0000);
+            init_state(0, 0..0);
+            mappings().alloc("test: page 0".into(), 0x1000);
+            lock().init_process(&mut ctx);
+            set_spawner(|_exe| {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", "exit 7"]);
+                Some(cmd)
+            });
             const SI: u32 = 0x3400;
             const CMD: u32 = 0x3500;
+            const CMD_W: u32 = 0x3700;
+            const NONE: u32 = 0x3540;
+            const NONE_W: u32 = 0x3800;
             const INFO: u32 = 0x3600;
+            const EXIT: u32 = 0x3640;
             const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-            assert!(crate::guest::write_bytes(
-                &mut ctx.memory,
-                CMD,
-                b"no_such_program.exe\0"
-            ));
-            for parent in [0xdead_beefu32, 0] {
-                fill(&mut ctx, SI, 72, 0);
-                ctx.memory.write::<u32>(SI, 72); // cb = sizeof(STARTUPINFOEXA)
+            const ERROR_FILE_NOT_FOUND: u32 = 2;
+            for (at, at_w, name) in [
+                (CMD, CMD_W, &b"prog.exe\0"[..]),
+                (NONE, NONE_W, b"no_such_program.exe\0"),
+            ] {
+                for (i, &b) in name.iter().enumerate() {
+                    ctx.memory.write::<u8>(at + i as u32, b);
+                    ctx.memory.write::<u16>(at_w + 2 * i as u32, b.into());
+                }
+            }
+            let create = |ctx: &mut runtime::Context, parent: u32, wide: bool, found: bool| {
+                fill(ctx, SI, 72, 0);
+                ctx.memory.write::<u32>(SI, 72); // cb = sizeof(STARTUPINFOEX)
                 ctx.memory.write::<u32>(SI + 68, LIST);
                 ctx.memory.write::<u32>(SIZE, 20 + 12);
-                assert!(InitializeProcThreadAttributeList(
-                    &mut ctx, LIST, 1, 0, SIZE
-                ));
+                assert!(InitializeProcThreadAttributeList(ctx, LIST, 1, 0, SIZE));
                 ctx.memory.write::<u32>(HANDLES, parent);
-                assert!(update(&mut ctx, PARENT_PROCESS, HANDLES, 4));
+                assert!(update(ctx, PARENT_PROCESS, HANDLES, 4));
                 set_last_error(0xdead_beef);
-                let started = CreateProcessA(
-                    &mut ctx,
-                    0,
-                    CMD,
-                    0,
-                    0,
-                    true,
-                    EXTENDED_STARTUPINFO_PRESENT,
-                    0,
-                    0,
-                    SI,
-                    INFO,
+                let (a, w) = if found { (CMD, CMD_W) } else { (NONE, NONE_W) };
+                let flags = EXTENDED_STARTUPINFO_PRESENT;
+                if wide {
+                    CreateProcessW(ctx, 0, w, 0, 0, true, flags, 0, 0, SI, INFO)
+                } else {
+                    CreateProcessA(ctx, 0, a, 0, 0, true, flags, 0, 0, SI, INFO)
+                }
+            };
+            for wide in [false, true] {
+                for parent in [0xdead_beefu32, 0] {
+                    assert!(!create(&mut ctx, parent, wide, true), "{parent:#x} {wide}");
+                    assert_eq!(last_error(), ERROR_INVALID_HANDLE, "{parent:#x} {wide}");
+                    assert!(!create(&mut ctx, parent, wide, false), "{parent:#x} {wide}");
+                    assert_eq!(last_error(), ERROR_FILE_NOT_FOUND, "{parent:#x} {wide}");
+                }
+                // GetCurrentProcess() is a process.
+                assert!(
+                    create(&mut ctx, 0xffff_ffff, wide, true),
+                    "current ({wide})"
                 );
-                assert!(!started, "{parent:#x}");
-                assert_eq!(last_error(), ERROR_INVALID_HANDLE, "{parent:#x}");
+                let hp = ctx.memory.read::<u32>(INFO);
+                assert_eq!(
+                    WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                    0
+                );
+                assert!(GetExitCodeProcess(&mut ctx, hp, EXIT));
+                assert_eq!(ctx.memory.read::<u32>(EXIT), 7, "the child ran ({wide})");
             }
+            let _ = std::fs::remove_dir_all(&dir);
         },
     );
 }

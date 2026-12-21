@@ -496,3 +496,301 @@ fn startup_info_w_follows_the_parameters() {
         },
     );
 }
+
+const CREATE_NEW_CONSOLE: u32 = 0x10;
+const BLOCK: u32 = 0x2600;
+const TITLE_W: u32 = 0x2700;
+const DESKTOP_W: u32 = 0x2800;
+
+/// msvcrt's block of two inherited descriptors (Wine: dlls/msvcrt/tests/file.c
+/// create_io_inherit_block 1700-1715: the count, a flag byte each, then the handles), 14 bytes.
+const BLOCK_BYTES: [u8; 14] = [2, 0, 0, 0, 0x01, 0x81, 0x81, 0x10, 0, 0, 0x82, 0x10, 0, 0];
+
+/// test_Startup's fields at SI (startup), plus STARTF_USESTDHANDLES with 0x1081/0x1082 and
+/// lpReserved2/cbReserved2 the block at BLOCK.
+fn startup_with_block(ctx: &mut runtime::Context, desktop: u32, title: u32) {
+    startup(ctx, desktop, title);
+    ctx.memory
+        .write::<u32>(SI + 44, STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES);
+    ctx.memory.write::<u16>(SI + 50, BLOCK_BYTES.len() as u16);
+    ctx.memory.write::<u32>(SI + 52, BLOCK);
+    for (i, h) in [0x1081u32, 0x1082, 0].iter().enumerate() {
+        ctx.memory.write::<u32>(SI + 56 + 4 * i as u32, *h);
+    }
+    assert!(crate::guest::write_bytes(
+        &mut ctx.memory,
+        BLOCK,
+        &BLOCK_BYTES
+    ));
+}
+
+/// What GetStartupInfoA (at OUT_A) and GetStartupInfoW (OUT_W) report as cbReserved2 and the
+/// bytes at lpReserved2.
+fn reserved_blocks(ctx: &runtime::Context) -> [(u16, Vec<u8>); 2] {
+    [OUT_A, OUT_W].map(|out| {
+        let cb = ctx.memory.read::<u16>(out + 50);
+        let lp = u32_at(ctx, out + 52);
+        let bytes = if lp == 0 {
+            Vec::new()
+        } else {
+            crate::guest::bytes(&ctx.memory, lp, cb.into())
+                .unwrap()
+                .to_vec()
+        };
+        (cb, bytes)
+    })
+}
+
+/// lpReserved2/cbReserved2 reach the child's RuntimeInfo (PEB parameters + 136: Length and
+/// MaximumLength cbReserved2) and its GetStartupInfoA/W (Wine: dlls/kernelbase/process.c
+/// create_process_params runtimeW, GetStartupInfoW; dlls/kernel32/kernel_main.c
+/// copy_startup_info); msvcrt's child reads its descriptors there (dlls/msvcrt/tests/file.c
+/// 1650-1669). Without one both are 0.
+#[test]
+fn the_reserved_block_reaches_the_child() {
+    in_own_process(
+        concat!(module_path!(), "::the_reserved_block_reaches_the_child"),
+        || {
+            let mut ctx = process();
+            startup_with_block(&mut ctx, DESKTOP, TITLE);
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, true), "{v}");
+            child_reads(&mut ctx);
+            for (i, (cb, bytes)) in reserved_blocks(&ctx).into_iter().enumerate() {
+                assert_eq!(cb, 14, "cbReserved2 ({i})");
+                assert_eq!(bytes, BLOCK_BYTES, "lpReserved2 ({i})");
+            }
+            let p = params(&ctx);
+            assert_eq!(ctx.memory.read::<u16>(p + 136), 14, "RuntimeInfo.Length");
+            assert_eq!(
+                ctx.memory.read::<u16>(p + 138),
+                14,
+                "RuntimeInfo.MaximumLength"
+            );
+            assert_eq!(u32_at(&ctx, p + 140), u32_at(&ctx, OUT_W + 52));
+            // None given: none reported.
+            startup(&mut ctx, DESKTOP, TITLE);
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            child_reads(&mut ctx);
+            for (cb, bytes) in reserved_blocks(&ctx) {
+                assert_eq!((cb, bytes.len()), (0, 0));
+            }
+            assert_eq!(u32_at(&ctx, OUT_A + 52), 0, "lpReserved2 NULL");
+            assert_eq!(u32_at(&ctx, p + 140), 0, "RuntimeInfo.Buffer");
+        },
+    );
+}
+
+/// create_process_params: a STARTF_USESTDHANDLES handle of INVALID_HANDLE_VALUE is NULL in the
+/// child's parameters; CREATE_NEW_CONSOLE, like DETACHED_PROCESS, passes none of the parent's
+/// standard handles (Wine: dlls/kernelbase/process.c create_process_params).
+#[test]
+fn invalid_handles_are_null_and_a_new_console_gets_none() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::invalid_handles_are_null_and_a_new_console_gets_none"
+        ),
+        || {
+            let mut ctx = process();
+            std_startup(&mut ctx, Some([u32::MAX, 0x1082, u32::MAX]));
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            assert_eq!(params_std(&ctx), [0, 0x1082, 0]);
+            child_reads(&mut ctx);
+            assert_eq!(u32_at(&ctx, OUT_A + 56), 0, "StartupInfoA hStdInput");
+            assert!(SetStdHandle(&mut ctx, STD_INPUT_HANDLE, 0x1086));
+            assert!(SetStdHandle(&mut ctx, STD_OUTPUT_HANDLE, 0x1087));
+            std_startup(&mut ctx, None);
+            let v = super::startinfo::encode(&mut ctx, SI, false, CREATE_NEW_CONSOLE, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            assert_eq!(params_std(&ctx), [0; 3], "CREATE_NEW_CONSOLE");
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            let [input, output, _] = params_std(&ctx);
+            assert_eq!((input, output), (0x1086, 0x1087), "no flag: the parent's");
+        },
+    );
+}
+
+/// The parent's console handles reach a console child with bInheritHandles, never a GUI one
+/// (Wine: dlls/ntdll/unix/env.c create_startup_info, is_console_handle).
+#[test]
+fn console_handles_reach_only_a_console_child() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::console_handles_reach_only_a_console_child"
+        ),
+        || {
+            let mut ctx = process();
+            assert!(AllocConsole(&mut ctx));
+            let output = GetStdHandle(&mut ctx, STD_OUTPUT_HANDLE);
+            assert_ne!(output, 0);
+            std_startup(&mut ctx, Some([0x1081, output, 0]));
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, false));
+            assert_eq!(
+                params_std(&ctx),
+                [0x1081, 0, 0],
+                "GUI: the console's dropped"
+            );
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            assert_eq!(params_std(&ctx), [0x1081, output, 0], "CUI: kept");
+        },
+    );
+}
+
+/// A description that wouldn't fit one environment string (Linux's MAX_ARG_STRLEN; the spawn
+/// would fail with E2BIG) drops lpReserved2, then cuts the title, and still seeds.
+#[test]
+fn an_oversized_description_still_fits_the_environment() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::an_oversized_description_still_fits_the_environment"
+        ),
+        || {
+            let mut ctx = process();
+            const LONG: u32 = 0x10_0000;
+            for i in 0..0x7000u32 {
+                ctx.memory.write::<u8>(LONG + i, b'a');
+            }
+            ctx.memory.write::<u8>(LONG + 0x7000, 0);
+            // A title and desktop of 0x7000 characters each: twice what one string holds.
+            startup_with_block(&mut ctx, LONG, LONG);
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(v.len() < 128 * 1024 - 32, "{}", v.len());
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            child_reads(&mut ctx);
+            for at in [OUT_A + 8, OUT_A + 12] {
+                let s = ctx.memory.read_str(u32_at(&ctx, at));
+                assert!(
+                    !s.is_empty() && s.len() < 0x7000 && s.bytes().all(|b| b == b'a'),
+                    "{}",
+                    s.len()
+                );
+            }
+            assert_eq!(ctx.memory.read::<u16>(OUT_A + 50), 0, "no cbReserved2");
+            // A short one is passed whole.
+            startup_with_block(&mut ctx, DESKTOP, TITLE);
+            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
+            assert!(super::startinfo::seed(&mut ctx, &v, true));
+            child_reads(&mut ctx);
+            assert_eq!(ctx.memory.read::<u16>(OUT_A + 50), 14);
+        },
+    );
+}
+
+/// The child side of `a_real_child_reads_its_startup_info` (a no-op run on its own): this test
+/// binary started by CreateProcess, reading what its parent passed as a child program does at
+/// its start (seed_inherited_console), then exiting 7 if all of it arrived.
+#[test]
+fn startup_reading_child() {
+    if std::env::var_os("THESEUS_STARTINFO_TEST_CHILD").as_deref() != Some("1".as_ref()) {
+        return;
+    }
+    let mut ctx = process();
+    seed_inherited_console(&mut ctx);
+    child_reads(&mut ctx);
+    let mut bad = Vec::new();
+    for (out, wide) in [(OUT_A, false), (OUT_W, true)] {
+        let s = |p: u32| -> String {
+            if p == 0 {
+                "(NULL)".into()
+            } else if wide {
+                ctx.memory.read_wstr(p).to_string_lossy()
+            } else {
+                ctx.memory.read_str(p)
+            }
+        };
+        if u32_at(&ctx, out + 16) != 0x3434_3434 {
+            bad.push(format!("dwX ({wide})"));
+        }
+        if s(u32_at(&ctx, out + 12)) != "I'm the title string" {
+            bad.push(format!("lpTitle {:?} ({wide})", s(u32_at(&ctx, out + 12))));
+        }
+        if s(u32_at(&ctx, out + 8)) != "winsta0\\default" {
+            bad.push(format!("lpDesktop ({wide})"));
+        }
+        // bInheritHandles: a GUI child keeps the STARTF_USESTDHANDLES values.
+        if [u32_at(&ctx, out + 56), u32_at(&ctx, out + 60)] != [0x1081, 0x1082] {
+            bad.push(format!("handles ({wide})"));
+        }
+    }
+    for (i, (cb, bytes)) in reserved_blocks(&ctx).into_iter().enumerate() {
+        if cb != 14 || bytes != BLOCK_BYTES {
+            bad.push(format!("lpReserved2 ({i}): {cb} {bytes:x?}"));
+        }
+    }
+    eprintln!("startup_reading_child: {bad:?}");
+    std::process::exit(if bad.is_empty() { 7 } else { 8 });
+}
+
+/// This test binary again, as `startup_reading_child`.
+fn startup_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Command> {
+    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+    cmd.args([
+        "--exact",
+        "kernel32::tests_startup_child::startup_reading_child",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env("THESEUS_STARTINFO_TEST_CHILD", "1");
+    Some(cmd)
+}
+
+/// CreateProcessA and CreateProcessW with bInheritHandles start a real child (this test binary)
+/// whose GetStartupInfoA/W report the parent's STARTUPINFO: the numbers, the title and desktop
+/// (wide ones from CreateProcessW), the STARTF_USESTDHANDLES values and lpReserved2's block
+/// (test_Startup 699-877; test_std_handle_inheritance's HATTR_DANGLING; msvcrt's file.c
+/// test_file_inherit_child).
+#[test]
+fn a_real_child_reads_its_startup_info() {
+    in_own_process(
+        concat!(module_path!(), "::a_real_child_reads_its_startup_info"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32startreal");
+            let mut ctx = process();
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(startup_child_spawner);
+            for (i, &b) in b"prog.exe\0".iter().enumerate() {
+                ctx.memory.write::<u8>(0x2a80 + i as u32, b);
+                ctx.memory.write::<u16>(0x2c00 + 2 * i as u32, b.into());
+            }
+            for (at, s) in [
+                (TITLE_W, "I'm the title string"),
+                (DESKTOP_W, "winsta0\\default"),
+            ] {
+                for (i, u) in s.encode_utf16().chain([0]).enumerate() {
+                    ctx.memory.write::<u16>(at + 2 * i as u32, u);
+                }
+            }
+            for wide in [false, true] {
+                if wide {
+                    startup_with_block(&mut ctx, DESKTOP_W, TITLE_W);
+                } else {
+                    startup_with_block(&mut ctx, DESKTOP, TITLE);
+                }
+                assert!(if wide {
+                    CreateProcessW(&mut ctx, 0, 0x2c00, 0, 0, true, 0, 0, 0, SI, 0x2900)
+                } else {
+                    CreateProcessA(&mut ctx, 0, 0x2a80, 0, 0, true, 0, 0, 0, SI, 0x2900)
+                });
+                let hp = ctx.memory.read::<u32>(0x2900);
+                assert_eq!(
+                    WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 60_000),
+                    0
+                );
+                assert!(GetExitCodeProcess(&mut ctx, hp, 0x2a00));
+                assert_eq!(
+                    ctx.memory.read::<u32>(0x2a00),
+                    7,
+                    "the child read it all (wide {wide}; 8: see its startup_reading_child line)"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

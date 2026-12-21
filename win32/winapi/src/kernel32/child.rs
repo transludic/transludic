@@ -371,6 +371,9 @@ pub(crate) struct Request {
     pub startf_usestdhandles: bool,
     /// The child's startup information (startinfo.rs VAR).
     pub startup_info: String,
+    /// The error STARTUPINFOEX's attribute list fails the call with (attrlist::check_extended),
+    /// reported once the image is found.
+    pub extended: Option<u32>,
 }
 
 pub(crate) struct Started {
@@ -419,6 +422,11 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         None if is_own_program(&name) => None,
         None => return Err(ERROR_FILE_NOT_FOUND),
     };
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW looks the image up before
+    // create_nt_process opens the parent attribute's process.
+    if let Some(code) = req.extended {
+        return Err(code);
+    }
     let cwd = match &req.current_directory {
         Some(d) => {
             let full = super::extra::full_path(d);

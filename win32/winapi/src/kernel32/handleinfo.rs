@@ -15,13 +15,13 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 /// The magic pseudo-handles: the current process (-1, and 0x7fffffff as Wine's
-/// get_magic_handle takes it), the current thread (-2), the process token (-4) and the
-/// impersonation token (-6), as ntdll::handle_is_open lists them.
+/// get_magic_handle takes it), the current thread (-2), the process token (-4), the thread
+/// token (-5) and the impersonation token (-6).
 // Wine: server/handle.c get_magic_handle
 fn is_magic(raw: u32) -> bool {
     matches!(
         raw,
-        0xffff_ffff | 0xffff_fffe | 0xffff_fffc | 0xffff_fffa | 0x7fff_ffff
+        0xffff_ffff | 0xffff_fffe | 0xffff_fffc | 0xffff_fffb | 0xffff_fffa | 0x7fff_ffff
     )
 }
 
@@ -39,12 +39,13 @@ fn is_magic(raw: u32) -> bool {
 pub fn SetHandleInformation(ctx: &mut Context, hObject: u32, dwMask: u32, dwFlags: u32) -> bool {
     // NULL names nothing (server/handle.c get_handle_obj), even in a context whose thread has no
     // handle of its own (handle_is_open matches ctx.thread_handle, 0 there).
-    if hObject == 0 || !crate::ntdll::handle_is_open(ctx, crate::HANDLE::from_raw(hObject)) {
-        super::set_last_error(ERROR_INVALID_HANDLE);
-        return false;
-    }
+    // A magic handle is refused before the table is looked at (set_handle_flags).
     if is_magic(hObject) {
         super::set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    if hObject == 0 || !crate::ntdll::handle_is_open(ctx, crate::HANDLE::from_raw(hObject)) {
+        super::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
     let _ = (dwMask, dwFlags);

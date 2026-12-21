@@ -97,6 +97,7 @@ const _: () = {
     assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, wShowWindow) == 108);
     assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, WindowTitle) == 112);
     assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, Desktop) == 120);
+    assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, RuntimeInfo) == 136);
 };
 
 #[derive(Default)]
@@ -682,10 +683,7 @@ pub fn CreateProcessA(
     lpStartupInfo: u32,
     lpProcessInformation: u32,
 ) -> bool {
-    if let Err(code) = super::attrlist::check_extended(ctx, dwCreationFlags, lpStartupInfo) {
-        kernel32::set_last_error(code);
-        return false;
-    }
+    let extended = super::attrlist::check_extended(ctx, dwCreationFlags, lpStartupInfo).err();
     let startup_info =
         super::startinfo::encode(ctx, lpStartupInfo, false, dwCreationFlags, bInheritHandles);
     let s = |p: u32| (p != 0).then(|| ctx.memory.read_str(p).to_string());
@@ -697,6 +695,7 @@ pub fn CreateProcessA(
         flags: dwCreationFlags,
         startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
         startup_info,
+        extended,
     };
     create_process(ctx, &req, lpProcessInformation)
 }
@@ -716,10 +715,7 @@ pub fn CreateProcessW(
     lpStartupInfo: u32,
     lpProcessInformation: u32,
 ) -> bool {
-    if let Err(code) = super::attrlist::check_extended(ctx, dwCreationFlags, lpStartupInfo) {
-        kernel32::set_last_error(code);
-        return false;
-    }
+    let extended = super::attrlist::check_extended(ctx, dwCreationFlags, lpStartupInfo).err();
     let startup_info =
         super::startinfo::encode(ctx, lpStartupInfo, true, dwCreationFlags, bInheritHandles);
     let s = |p: u32| (p != 0).then(|| ctx.memory.read_wstr(p).to_string_lossy());
@@ -731,6 +727,7 @@ pub fn CreateProcessW(
         flags: dwCreationFlags,
         startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
         startup_info,
+        extended,
     };
     create_process(ctx, &req, lpProcessInformation)
 }

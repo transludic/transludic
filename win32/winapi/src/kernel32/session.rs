@@ -89,6 +89,9 @@ pub fn ProcessIdToSessionId(ctx: &mut Context, dwProcessId: u32, pSessionId: u32
     );
     super::CloseHandle(ctx, crate::HANDLE::from_raw(process));
     // set_ntstatus: Wine's dlls/ntdll/error.h table for the statuses query_session returns.
+    // Today only the `_` arm is reached: OpenProcess opens only children, whose session
+    // query_session doesn't answer (the unknown-class status); the other arms map the statuses
+    // a process it can answer for would give, as Wine's do.
     match status {
         0 => true,
         0xc000_0004 => {
