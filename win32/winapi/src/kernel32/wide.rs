@@ -669,6 +669,7 @@ fn alt_name_w(alt: &str) -> [u16; 14] {
     out
 }
 
+// Wine: dlls/kernelbase/file.c FindFirstFileW (FindFirstFileExW at FindExInfoStandard)
 #[win32_derive::dllexport]
 pub fn FindFirstFileW(
     ctx: &mut Context,
