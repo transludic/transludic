@@ -1122,7 +1122,9 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
 /// or more consecutive matching words count: a lone word that equals an operand's address is
 /// chance (THIEF.EXE has 32 such words, text and tables in .data, none next to another;
 /// qbench_asm's 48 entries are consecutive). A false match would only make an instruction read
-/// its operands from memory.
+/// its operands from memory. The price, on purpose: a table of one, an isolated pointer to a
+/// patched operand, is missed (tests_smc.rs patch_table_lone_pointer_is_missed pins this); such
+/// an operand needs a store scan above or a run's dump (--smc-sites-file).
 fn patch_table_targets(
     code: &[u8],
     code_base: u32,

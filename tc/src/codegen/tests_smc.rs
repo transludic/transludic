@@ -360,10 +360,6 @@ fn patch_table_operand_is_read() {
     let text = block_text(&s, 0x1840);
     assert!(reads.iter().all(|r| text.contains(r)), "{text}");
     assert!(!text.contains("0x12345678"), "{text}");
-    // A lone word equal to an operand's address is chance, not a table.
-    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &table[..4])]);
-    let text = block_text(&s, 0x1840);
-    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
     // 1842h also starts a decode (`js`): a pointer to code, not to an operand; that leaves the
     // 1848h word alone, so neither counts.
     let s = state_with(
@@ -373,4 +369,36 @@ fn patch_table_operand_is_read() {
     );
     let text = block_text(&s, 0x1840);
     assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
+}
+
+/// The neighbour rule's price (patch_table_targets): a lone word holding an operand's address
+/// (a table of one) is taken for chance and not marked, while two such words in a row are. A
+/// change to either half is a deliberate change of the rule.
+#[test]
+fn patch_table_lone_pointer_is_missed() {
+    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
+    let span: &[u8] = &[
+        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
+    ];
+    let first = "ctx.memory.read::<u32>(0x1842)";
+    let second = "ctx.memory.read::<u32>(0x1848)";
+    let lone = 0x1842u32.to_le_bytes();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &lone)]);
+    let text = block_text(&s, 0x1840);
+    assert!(!text.contains(first) && !text.contains(second), "{text}");
+    // Words apart (a gap word between them) are two lone words.
+    let apart: Vec<u8> = [0x1842u32, 0, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &apart)]);
+    let text = block_text(&s, 0x1840);
+    assert!(!text.contains(first) && !text.contains(second), "{text}");
+    let pair: Vec<u8> = [0x1842u32, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &pair)]);
+    let text = block_text(&s, 0x1840);
+    assert!(text.contains(first) && text.contains(second), "{text}");
 }
