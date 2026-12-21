@@ -103,7 +103,27 @@ pub fn tick(ctx: &Context) {
     report(ctx);
 }
 
-const PAGE: usize = 4096;
+/// The host's page size: mincore's unit (4 KB on x86-64 Linux, 16 KB on Apple silicon macOS and
+/// iOS). Natively from sysconf(_SC_PAGESIZE), once; a power of two, else 4096. On wasm, where
+/// there is no residency query, 4096 is just the counting unit.
+fn page() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| {
+            // SAFETY: sysconf only reads a system constant.
+            let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(p)
+                .ok()
+                .filter(|p| p.is_power_of_two())
+                .unwrap_or(4096)
+        })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        4096
+    }
+}
 
 fn page_nonzero(p: &[u8]) -> bool {
     let (pre, words, post) = unsafe { p.align_to::<u64>() };
@@ -116,14 +136,21 @@ fn page_nonzero(p: &[u8]) -> bool {
 #[cfg(not(target_family = "wasm"))]
 fn pages(bytes: &[u8]) -> (usize, usize) {
     // Host pages: the guest memory's base needn't be page-aligned natively.
+    let page = page();
     let addr = bytes.as_ptr() as usize;
-    let start = addr & !(PAGE - 1);
-    let end = (addr + bytes.len() + PAGE - 1) & !(PAGE - 1);
+    let start = addr & !(page - 1);
+    let end = (addr + bytes.len() + page - 1) & !(page - 1);
     if bytes.is_empty() {
         return (0, 0);
     }
-    let mut v = vec![0u8; (end - start) / PAGE];
-    let r = unsafe { libc::mincore(start as *mut libc::c_void, end - start, v.as_mut_ptr()) };
+    let mut v = vec![0u8; (end - start) >> page.trailing_zeros()];
+    let r = unsafe {
+        libc::mincore(
+            start as *mut libc::c_void,
+            end - start,
+            v.as_mut_ptr().cast(),
+        )
+    };
     if r != 0 {
         return (0, 0);
     }
@@ -134,8 +161,8 @@ fn pages(bytes: &[u8]) -> (usize, usize) {
             continue;
         }
         res += 1;
-        let lo = (start + i * PAGE).max(addr) - addr;
-        let hi = (start + (i + 1) * PAGE).min(addr + bytes.len()) - addr;
+        let lo = (start + i * page).max(addr) - addr;
+        let hi = (start + (i + 1) * page).min(addr + bytes.len()) - addr;
         if page_nonzero(&bytes[lo..hi]) {
             nz += 1;
         }
@@ -145,8 +172,8 @@ fn pages(bytes: &[u8]) -> (usize, usize) {
 #[cfg(target_family = "wasm")]
 fn pages(bytes: &[u8]) -> (usize, usize) {
     (
-        bytes.len().div_ceil(PAGE),
-        bytes.chunks(PAGE).filter(|p| page_nonzero(p)).count(),
+        bytes.len().div_ceil(page()),
+        bytes.chunks(page()).filter(|p| page_nonzero(p)).count(),
     )
 }
 
@@ -203,17 +230,17 @@ pub fn report(ctx: &Context) {
         }
         prev = prev.max((m.addr as usize + m.size as usize).min(top));
     }
-    let resident_all = pages(&mem[..mem.len() & !(PAGE - 1)]).0;
+    let resident_all = pages(&mem[..mem.len() & !(page() - 1)]).0;
     log::info!(
         "memstat: guest top {:.1} MB; mapped {:.1} MB in {} mappings, nonzero {:.1} MB, resident {:.1} MB (whole guest {:.1} MB); outside mappings nonzero {:.1} MB resident {:.1} MB",
         mb(top),
         mb(total.1),
         total.0,
-        mb(total.2 * PAGE),
-        mb(total.3 * PAGE),
-        mb(resident_all * PAGE),
-        mb(outside.0 * PAGE),
-        mb(outside.1 * PAGE),
+        mb(total.2 * page()),
+        mb(total.3 * page()),
+        mb(resident_all * page()),
+        mb(outside.0 * page()),
+        mb(outside.1 * page()),
     );
     for (k, (n, size, nz, res)) in &kinds {
         if *size < 1 << 20 && *nz < 64 {
@@ -222,8 +249,8 @@ pub fn report(ctx: &Context) {
         log::info!(
             "memstat:   {k:<28} x{n:<4} reserved {:8.1} MB  nonzero {:8.1} MB  resident {:8.1} MB",
             mb(*size),
-            mb(nz * PAGE),
-            mb(res * PAGE)
+            mb(nz * page()),
+            mb(res * page())
         );
     }
     {
@@ -264,7 +291,7 @@ pub fn report(ctx: &Context) {
                 mb(size as usize),
                 mb((size - free) as usize),
                 mb(free as usize),
-                mb(nz * PAGE),
+                mb(nz * page()),
             );
         }
     }
@@ -300,3 +327,7 @@ pub fn report(ctx: &Context) {
         allocs
     );
 }
+
+#[cfg(test)]
+#[path = "memstat_tests_page.rs"]
+mod tests_page;
