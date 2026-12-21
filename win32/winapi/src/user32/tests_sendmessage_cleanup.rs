@@ -50,8 +50,10 @@ fn pump_until(ctx: &mut Context, done: &AtomicBool) {
 ///
 /// Here the procedure runs until the send has come back, instead of for 200 ms: a loaded
 /// machine that didn't run the sender during the 200 ms found the reply there when it did, and
-/// the send succeeded (issue 2569). A send that never timed out fails the procedure's 60 s
-/// hang guard.
+/// the send succeeded (issue 2569). Nor can a loaded machine be relied on to take the message
+/// within the 100 ms: a send that timed out still queued (it never runs:
+/// send_message_timeout_times_out) is sent again. A send that never timed out fails the
+/// procedure's 60 s hang guard, and a message never taken the sender's.
 #[test]
 fn timeout_while_running_still_runs() {
     in_own_process(
@@ -64,8 +66,10 @@ fn timeout_while_running_still_runs() {
             let log = log();
             let finished = Arc::new(AtomicBool::new(false));
             let returned = Arc::new(AtomicBool::new(false));
-            let (f, r) = (finished.clone(), returned.clone());
+            let started = Arc::new(AtomicBool::new(false));
+            let (f, r, s) = (finished.clone(), returned.clone(), started.clone());
             install(&log, move |_, _, _| {
+                s.store(true, Ordering::SeqCst);
                 // The turn is handed over meanwhile, so the sender runs.
                 let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 crate::gil::blocking(|| {
@@ -85,8 +89,18 @@ fn timeout_while_running_still_runs() {
             let outcome = Arc::new(Mutex::new([0u32; 2]));
             let o = outcome.clone();
             let t = spawn(WORKER, &done, move |ctx| {
-                let r = SendMessageTimeoutA(ctx, HWND::from_raw(w), WM_USER, 0, 0, 0, 100, RES);
-                *o.lock().unwrap() = [r, crate::kernel32::last_error()];
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                loop {
+                    let r = SendMessageTimeoutA(ctx, HWND::from_raw(w), WM_USER, 0, 0, 0, 100, RES);
+                    if started.load(Ordering::SeqCst) {
+                        *o.lock().unwrap() = [r, crate::kernel32::last_error()];
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "the main thread didn't take a send in 60 s"
+                    );
+                }
                 returned.store(true, Ordering::SeqCst);
             });
             pump_until(ctx, &done);
