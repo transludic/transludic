@@ -310,3 +310,46 @@ fn resumed() {
     }
     assert!(bad.is_empty(), "{}", bad.join("; "));
 }
+
+/// A loop whose block has two multiplies with a store between them (its code-write test is a
+/// side exit, `Op::BrIf`) and ends in the loop's branch back: one segment, versioned once per
+/// block (wasm.rs ends_segment), run under each kind of control word, the stored product
+/// against the host's.
+#[test]
+fn a_segment_runs_across_a_side_exit_and_the_loop_branch() {
+    const TIMES: u32 = 3;
+    let _serial = serial();
+    let mut ctx = setup(|a| {
+        a.mov(ecx, TIMES)?;
+        a.fld(qword_ptr(esi))?;
+        let mut top = a.create_label();
+        a.set_label(&mut top)?;
+        a.fmul(qword_ptr(esi + 8))?;
+        a.fst(qword_ptr(esi + 32))?;
+        a.fmul(qword_ptr(esi + 8))?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.fstp(qword_ptr(esi + 16))?;
+        a.ret()
+    });
+    let mut bad = Vec::new();
+    for canon in [false, true] {
+        let versioned = crate::wasm::VERSIONED.load(Relaxed);
+        let (mut j, regions) = compile(&ctx, canon, &[CODE]);
+        assert!(
+            crate::wasm::VERSIONED.load(Relaxed) > versioned,
+            "the loop's block isn't one versioned segment"
+        );
+        for cw in [PLAIN, PC24, CHOP] {
+            run(&mut ctx, &mut j, regions[0], cw, 1);
+            let want = (0..2 * TIMES).fold(X, |p, _| hw_arith(cw, AOp::Mul, p, Y));
+            let got = ctx.memory.read::<u64>(DATA + 16);
+            if got != want {
+                bad.push(format!(
+                    "canon {canon} {cw:#06x}: got {got:#018x}, hw {want:#018x}"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("; "));
+}

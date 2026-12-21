@@ -107,12 +107,16 @@ struct Fx<'a> {
 }
 
 /// Whether `op` ends a segment (Fx::block): it may change the control word (fldcw's store, a
-/// fallback's instruction, `Op::Ext`'s callee: `set_np` follows each) or branches (at the
-/// depth of the block, not of a segment's version).
+/// fallback's instruction, `Op::Ext`'s callee: `set_np` follows each). Branches don't: a
+/// version's ops are emitted a level deeper (`depth + 1`), so its exits and its branches to
+/// the dispatch loop leave from inside it, and a segment runs to the block's end. With a
+/// segment per block, not per side exit (a store's code-write test, fstp m64's in fp_matmul),
+/// the versions don't join between them: a join after a version with a call cost the plain
+/// one its forwarded loads of the x87 stack (Cranelift), +6% instructions in fp_matmul.
 fn ends_segment(op: &Op) -> bool {
     match op {
         Op::StoreState(off, _) => *off == S_FCW,
-        Op::Fallback { .. } | Op::Ext { .. } | Op::BrIf(..) | Op::Br(..) | Op::Call(..) => true,
+        Op::Fallback { .. } | Op::Ext { .. } => true,
         _ => false,
     }
 }
@@ -1024,7 +1028,7 @@ impl Fx<'_> {
     }
 
     /// A block's ops in segments: the runs of ops between those that may change the control word
-    /// (`set_np`'s) or branch. A segment with two or more x87 ops that round by it
+    /// (`set_np`'s). A segment with two or more x87 ops that round by it
     /// (`pc_sensitive`) tests `np` once, as tc's do (func.rs version_x87_segment), and is
     /// emitted twice: under a control word that isn't plain, each op's result is the host's
     /// (x87_pc's call, untested); under a plain one, the bare f64 ops, with no call that the
