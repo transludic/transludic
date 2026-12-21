@@ -21,8 +21,14 @@
 //! an OVERLAPPED too, completes inside the call (kernel32 apc.rs); the dsound mixer only reads
 //! the buffers; d3d9's command-stream thread writes guest memory only for read-backs the calling
 //! builtin waits for (d3d9 cs.rs `call`); a child process's xproc reader only maps and unmaps
-//! memory (VM_ALLOC, VM_FREE) for its parent's VirtualAllocEx/VirtualFreeEx. With threads in parallel (THESEUS_THREADS=parallel, `interrupt::atomic_locked`), or
-//! with translated code (whose stores move nothing), the JIT doesn't use it.
+//! memory (VM_ALLOC, VM_FREE) for its parent's VirtualAllocEx/VirtualFreeEx. With translated
+//! code (whose stores move nothing) the JIT doesn't use it.
+//!
+//! With threads in parallel (THESEUS_THREADS=parallel, `interrupt::atomic_locked`, set at load
+//! before any JIT exists) the JIT doesn't use it either, and it doesn't move: an atomic add per
+//! interpreted block on the one cache line every thread writes would bounce that line between
+//! the cores and serialise their guest stores (the interpreter's mfence litmus,
+//! interp/tests_mfence.rs, saw no store-buffer reordering in 4M rounds with it).
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -67,6 +73,9 @@ pub fn get() -> u64 {
 /// bumped epoch sees the writes made before the bump.
 #[inline(always)]
 pub fn bump(site: Site) {
+    if crate::interrupt::atomic_locked() {
+        return;
+    }
     EPOCH.fetch_add(1, Release);
     if COUNT.load(Relaxed) {
         BY[site as usize].fetch_add(1, Relaxed);
