@@ -32,7 +32,10 @@ pub(crate) fn current_session_id(ctx: &Context) -> u32 {
     let peb = ctx.memory.read::<u32>(fs.wrapping_add(0x30));
     match peb.checked_add(PEB_SESSION_ID) {
         Some(at) if peb != 0 => match crate::guest::bytes(&ctx.memory, at, 4) {
-            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            Some(b) => b
+                .get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map_or(SESSION_ID, u32::from_le_bytes),
             None => SESSION_ID,
         },
         _ => SESSION_ID,

@@ -46,6 +46,15 @@ fn needed(count: u32) -> u32 {
     HEADER.wrapping_add(count.wrapping_mul(ENTRY))
 }
 
+/// `v` (little-endian) into `buf` at `at`; nothing past its end.
+fn put(buf: &mut [u8], at: usize, v: u32) {
+    if let Some(dst) = buf.get_mut(at..at.saturating_add(4)) {
+        for (d, b) in dst.iter_mut().zip(v.to_le_bytes()) {
+            *d = b;
+        }
+    }
+}
+
 // provenance: wine-informed dlls/kernelbase/process.c InitializeProcThreadAttributeList
 /// InitializeProcThreadAttributeList: *lpSize is set to the bytes a list of dwAttributeCount
 /// slots takes, always; with a list at least that long, the list is emptied (mask, count and
@@ -66,7 +75,7 @@ pub fn InitializeProcThreadAttributeList(
     let ok = lpAttributeList != 0 && have >= need;
     if ok {
         let mut header = [0u8; HEADER as usize];
-        header[4..8].copy_from_slice(&dwAttributeCount.to_le_bytes());
+        put(&mut header, 4, dwAttributeCount);
         // pad (+12) is left as it was: Wine doesn't write it (the test's expect_list keeps
         // its 0xcc fill there).
         let mask_size_count = &header[0..12];
@@ -151,11 +160,10 @@ pub fn UpdateProcThreadAttribute(
     }
     let entry = list.wrapping_add(needed(count));
     let mut e = [0u8; ENTRY as usize];
-    e[0..4].copy_from_slice(&Attribute.to_le_bytes());
-    e[4..8].copy_from_slice(&cbSize.to_le_bytes());
-    e[8..12].copy_from_slice(&lpValue.to_le_bytes());
-    let mut head = [0u8; 4];
-    head.copy_from_slice(&(mask | bit).to_le_bytes());
+    put(&mut e, 0, Attribute);
+    put(&mut e, 4, cbSize);
+    put(&mut e, 8, lpValue);
+    let head = (mask | bit).to_le_bytes();
     let wrote = crate::guest::write_user(&mut ctx.memory, list, &head)
         && crate::guest::write_user(&mut ctx.memory, entry, &e)
         && crate::guest::write_user(

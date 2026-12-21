@@ -413,7 +413,9 @@ fn pack(
     fields.extend_from_slice(&std);
     let mut out = [0u8; SIZE];
     for (dst, f) in out.chunks_mut(4).zip(&fields) {
-        dst.copy_from_slice(&f.to_le_bytes());
+        for (d, b) in dst.iter_mut().zip(f.to_le_bytes()) {
+            *d = b;
+        }
     }
     let len = if wide && !usestd { STD_AT } else { SIZE };
     (out, len)
