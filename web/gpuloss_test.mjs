@@ -324,22 +324,51 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e3.reloaded[0]?.params, { d3d9: "gl" });
 }
 
-// 4d. watchRestore: a context lost and not back within its time is the last resort; one that comes
-// back isn't.
+// 4d. watchRestore: a context lost and not back within its time (the page's running time) is the
+// last resort; one that comes back isn't, nor one that comes back as the page shows or wakes.
 {
   const fake = () => { const h = {}; return { h, addEventListener: (k, f) => ((h[k] ??= []).push(f)) }; };
-  const a = fake();
+  const fire = (c, k) => c.h[k].forEach((f) => f({}));
+  const a = fake(), ea = env();
   let timedOut = 0;
-  watchRestore(a, "WebGL context", 20, () => timedOut++);
-  a.h.webglcontextlost.forEach((f) => f({}));
-  await new Promise((r) => setTimeout(r, 50));
+  watchRestore(a, "WebGL context", 1000, () => timedOut++, ea);
+  fire(a, "webglcontextlost");
+  await ea.advance(750);
+  assert.equal(timedOut, 0);
+  await ea.advance(250);
   assert.equal(timedOut, 1, "not restored: the last resort");
-  const b = fake();
-  watchRestore(b, "WebGL context", 20, () => timedOut++);
-  b.h.webglcontextlost.forEach((f) => f({}));
-  b.h.webglcontextrestored.forEach((f) => f({}));
-  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(ea.timers.size, 0);
+  const b = fake(), eb = env();
+  watchRestore(b, "WebGL context", 1000, () => timedOut++, eb);
+  fire(b, "webglcontextlost");
+  await eb.advance(500);
+  fire(b, "webglcontextrestored");
+  assert.equal(eb.timers.size, 0, "restored: the wait stops");
+  await eb.advance(5000);
   assert.equal(timedOut, 1, "restored in time: nothing");
+  // Lost in the background (hidden), then a freeze: back as the page wakes, no reload.
+  const c = fake(), ec = env({ running: false });
+  watchRestore(c, "WebGL context", 1000, () => timedOut++, ec);
+  fire(c, "webglcontextlost");
+  await ec.advance(60_000);
+  ec.setRunning(true);
+  ec.t += 300_000;
+  for (const tm of ec.timers.values()) tm.due = Math.max(tm.due, ec.t);
+  await ec.advance(100);
+  fire(c, "webglcontextrestored");
+  await ec.advance(5000);
+  assert.equal(timedOut, 1, "hidden and frozen time isn't the restore's");
+  // Lost twice: one wait, from the second loss.
+  const d = fake(), ed = env();
+  watchRestore(d, "WebGL context", 1000, () => timedOut++, ed);
+  fire(d, "webglcontextlost");
+  await ed.advance(750);
+  fire(d, "webglcontextlost");
+  assert.equal(ed.timers.size, 1);
+  await ed.advance(750);
+  assert.equal(timedOut, 1, "timed from the second loss");
+  await ed.advance(250);
+  assert.equal(timedOut, 2);
 }
 
 // 5. webgl.ts: a context lost and restored without a journal (a d3d9 program: CoreProfile turns

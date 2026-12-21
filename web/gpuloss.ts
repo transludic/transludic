@@ -372,8 +372,8 @@ export function setGpuTelemetry(sample: (s: { kind: string; [k: string]: unknown
 }
 
 /** How long a lost WebGL context may take to come back (webglcontextrestored) before the page
- * reloads: Chrome restores one in about a second after its GPU process restarts, and never while
- * it blocks 3D for the site. */
+ * reloads, in the page's running time (pauseclock.ts): Chrome restores one in about a second after
+ * its GPU process restarts, and never while it blocks 3D for the site. */
 export const RESTORE_MS = 10_000;
 
 /** A WebGL context that restores itself (present.ts, webgl.ts with its journal): lost and not
@@ -385,16 +385,21 @@ export function watchRestore(
   what: string,
   ms = RESTORE_MS,
   timeout: () => void = () => void gpuLoss().lost(what, async () => false),
+  env: RunEnv = pageEnv,
 ) {
-  let timer: unknown;
+  // Running time (issue 2619): a context lost while the page was hidden or frozen (a tab in the
+  // background, its GPU memory reclaimed) comes back as it shows or wakes, before the wall clock's
+  // 10 s would have reloaded the game.
+  let wait: { done: Promise<void>; cancel(): void } | undefined;
   canvas.addEventListener("webglcontextlost", () => {
-    clearTimeout(timer as any);
-    timer = setTimeout(() => {
-      console.warn(`GPU recovery: the ${what} didn't come back in ${ms} ms`);
+    wait?.cancel();
+    wait = afterRunning(env, ms);
+    void wait.done.then(() => {
+      console.warn(`GPU recovery: the ${what} didn't come back in ${ms} ms of the page's running time`);
       timeout();
-    }, ms);
+    });
   });
-  canvas.addEventListener("webglcontextrestored", () => clearTimeout(timer as any));
+  canvas.addEventListener("webglcontextrestored", () => wait?.cancel());
 }
 
 /** No 3D backend works: say so over the page, once, with telemetry `gpu-blocked`; no reload (one
