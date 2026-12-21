@@ -207,7 +207,9 @@ impl Fx<'_> {
     /// fpu_pc.rs x87_to_f32, deusex-web issue 2463), into i32 local `b`: the nearest single, one
     /// toward zero when it lies beyond st(0) under chop (floor of a positive, ceil of a
     /// negative), one away from zero when it lies short under floor of a negative or ceil of a
-    /// positive. Uses `rc` and the f64 local `t + 3`.
+    /// positive. Under RC nearest (the common control words) that is the demotion, a test and an
+    /// untaken branch (deusex-web issue 2550), as x87_to_f32's. Uses `rc` and the f64 local
+    /// `t + 3`.
     fn st0_f32_rc(&mut self, rc: u32, b: u32, w: u32) {
         let d = self.t + 3;
         self.i(I::LocalGet(w));
@@ -222,7 +224,8 @@ impl Fx<'_> {
         self.i(I::I32ShrU);
         self.i(I::I32Const(3));
         self.i(I::I32And);
-        self.i(I::LocalSet(rc));
+        self.i(I::LocalTee(rc));
+        self.i(I::If(wasm_encoder::BlockType::Empty));
         // (rc == k) & (d `cmp` 0), on the stack.
         let mode = |s: &mut Self, k: i32, cmp: I<'static>| {
             s.i(I::LocalGet(rc));
@@ -261,6 +264,7 @@ impl Fx<'_> {
         self.i(I::I32And);
         self.i(I::I32Sub);
         self.i(I::LocalSet(b));
+        self.i(I::End);
     }
 
     /// Whether the f64 local `d` is in [lo, hi) (false for NaN), on the stack.

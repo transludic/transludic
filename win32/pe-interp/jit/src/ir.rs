@@ -399,6 +399,10 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
+/// The last control word fldcw loaded in the region whose PC isn't 53 bits, | 0x10000 (0: none),
+/// for the host's notice at the exit (lib.rs xmm_out -> runtime note_control, as the
+/// interpreter's FPU::set_control; deusex-web issue 2552). The host clears it.
+pub const S_FCWNOTE: u32 = 396;
 pub const STATE_SIZE: u32 = 400;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7

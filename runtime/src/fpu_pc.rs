@@ -103,6 +103,9 @@ pub fn x87_to_f32(cw: u16, v: f64) -> f32 {
 #[cold]
 #[inline(never)]
 pub fn add_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
+    if x.is_infinite() && a.is_finite() && b.is_finite() {
+        return overflow_cw(cw, x);
+    }
     if x == 0.0 {
         // An exact zero sum of operands of opposite signs is +0, -0 rounding down (SDM vol. 1
         // 4.8.3.2 / IEEE 754 6.3; x87oracle fsub 67f 1 1 -> -0). Zeros of the same sign keep it.
@@ -122,12 +125,20 @@ pub fn add_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
 #[cold]
 #[inline(never)]
 pub fn mul_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
+    if x.is_infinite() && a.is_finite() && b.is_finite() {
+        return overflow_cw(cw, x);
+    }
     round_cw(cw, x, || a.mul_add(b, -x))
 }
 
 #[cold]
 #[inline(never)]
 pub fn div_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
+    // A finite dividend over zero is an exact infinity (the zero-divide response), not an
+    // overflow.
+    if x.is_infinite() && a.is_finite() && b.is_finite() && b != 0.0 {
+        return overflow_cw(cw, x);
+    }
     // a/b - x = (a - x*b) / b: the residual's sign, flipped for a negative divisor.
     round_cw(cw, x, || {
         let r = (-x).mul_add(b, a);
@@ -164,6 +175,23 @@ pub fn f32_slow(cw: u16, v: f64, f: f32) -> f32 {
     } else {
         b
     })
+}
+
+/// A result of finite operands past a double's range (`x`, the f64 operation's infinity) under
+/// `cw`. The x87 keeps it in the extended exponent range, whatever PC is, and storing it (fst
+/// m64) overflows by RC (SDM vol. 1 4.9.1.4): to the largest finite double, of its sign, when RC
+/// rounds it toward zero (chop, floor of a positive, ceil of a negative), else to the infinity.
+/// The f64 stack keeps what fst m64 stores (x87oracle fadd e7f / 67f 7fefffffffffffff
+/// 7fefffffffffffff: m64 7fefffffffffffff; deusex-web issue 2551).
+#[inline]
+fn overflow_cw(cw: u16, x: f64) -> f64 {
+    let toward_zero = match (cw >> 10) & 3 {
+        0 => false,
+        1 => x > 0.0,
+        2 => x < 0.0,
+        _ => true,
+    };
+    if toward_zero { f64::MAX.copysign(x) } else { x }
 }
 
 /// `x` (a result rounded to nearest double) rounded by the control word's PC and RC, given
@@ -252,6 +280,12 @@ static NOTED: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_x87_notice(f: NoticeFn) {
     NOTICE.store(f as *mut (), Ordering::Relaxed);
+}
+
+/// Forgets the notices given, so that a test can see one fire (each is given once per process).
+#[doc(hidden)]
+pub fn x87_notice_reset() {
+    NOTED.store(0, Ordering::Relaxed);
 }
 
 /// A control word loaded (fldcw, fldenv, frstor, fxrstor, fninit): report once what stays

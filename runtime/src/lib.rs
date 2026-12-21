@@ -99,7 +99,8 @@ pub use fpu::{
 };
 pub use fpu_pc::{
     NoticeFn, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw, set_x87_notice,
-    sqrt_slow, x87_add, x87_cw_plain, x87_div, x87_mul, x87_sqrt, x87_sub, x87_to_f32,
+    sqrt_slow, x87_add, x87_cw_plain, x87_div, x87_mul, x87_notice_reset, x87_sqrt, x87_sub,
+    x87_to_f32,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
