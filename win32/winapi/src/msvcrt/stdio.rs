@@ -1386,6 +1386,7 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
             size: e.size,
             is_dir: e.is_dir,
             times: e.times,
+            alt: e.alt.clone(),
         });
         find.index += 1;
         e
@@ -1994,6 +1995,7 @@ pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
                     size: e.size,
                     is_dir: e.is_dir,
                     times: e.times,
+                    alt: e.alt.clone(),
                 });
                 find.index = find.index.wrapping_add(1);
                 e
