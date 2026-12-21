@@ -64,6 +64,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_ops;
 #[cfg(test)]
+mod tests_tcexec_ops2;
+#[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
 mod tests_x87;

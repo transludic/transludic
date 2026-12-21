@@ -684,6 +684,40 @@ impl<'a> CodeGen<'a> {
 
             Xlatb => self.line(format!("ctx.xlat({});", get_reg(instr.memory_segment()))),
 
+            // irops: the decimal adjusts, runtime ops/bcd.rs as the interpreter runs them. aam's
+            // imm8 0 is a divide error: a translation gap, the interpreter delivering it.
+            Aam | Aad => {
+                let imm = instr.immediate8();
+                if instr.mnemonic() == Aam && imm == 0 {
+                    return false;
+                }
+                let call = if instr.mnemonic() == Aam {
+                    format!(
+                        "runtime::aam(ctx.cpu.regs.eax, {imm:#x}, ctx.cpu.flags.bits()) \
+                         .unwrap_or((ctx.cpu.regs.eax, ctx.cpu.flags.bits()))"
+                    )
+                } else {
+                    format!("runtime::aad(ctx.cpu.regs.eax, {imm:#x}, ctx.cpu.flags.bits())")
+                };
+                self.line(format!("let (bcd_eax, bcd_flags) = {call};"));
+                self.line("ctx.cpu.regs.eax = bcd_eax;");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(bcd_flags);");
+            }
+            Aaa | Aas | Daa | Das => {
+                let op = match instr.mnemonic() {
+                    Aaa => "runtime::BCD_AAA",
+                    Aas => "runtime::BCD_AAS",
+                    Daa => "runtime::BCD_DAA",
+                    _ => "runtime::BCD_DAS",
+                };
+                self.line(format!(
+                    "let (bcd_eax, bcd_flags) = runtime::bcd({op}, ctx.cpu.regs.eax, ctx.cpu.flags.bits(), {:#x});",
+                    instr.ip32()
+                ));
+                self.line("ctx.cpu.regs.eax = bcd_eax;");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(bcd_flags);");
+            }
+
             _ => return false,
         }
         true

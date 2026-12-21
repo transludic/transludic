@@ -29,12 +29,12 @@ use crate::{front, ir, llvm};
 
 pub(crate) const CODE: u32 = 0x1000;
 pub(crate) const SPAN: u32 = 0x200;
-const DATA: u32 = 0xC_0000;
-const STACK: u32 = 0xF_0000;
-const DONE: u32 = 0xE_E000;
+pub(crate) const DATA: u32 = 0xC_0000;
+pub(crate) const STACK: u32 = 0xF_0000;
+pub(crate) const DONE: u32 = 0xE_E000;
 /// The windows compared byte for byte: DATA.., and the stack below STACK (and its top word).
-const DATA_LEN: u32 = 0x200;
-const STACK_LO: u32 = STACK - 0x200;
+pub(crate) const DATA_LEN: u32 = 0x200;
+pub(crate) const STACK_LO: u32 = STACK - 0x200;
 
 unsafe extern "C" {
     fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
@@ -339,7 +339,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: [(&str, &str, &[&str]); 13] = [
+const EXTERNS: [(&str, &str, &[&str]); 16] = [
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -351,6 +351,9 @@ const EXTERNS: [(&str, &str, &[&str]); 13] = [
     ("tcir_xchg", "i32", &["ptr", "i32", "i32", "i32"]),
     ("tcir_x87", "double", &["i32", "i32", "double", "double"]),
     ("tcir_fcw_note", "void", &["i32"]),
+    ("tcir_bcd", "i64", &["i32", "i32", "i32", "i32"]),
+    ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
+    ("tcir_port_in", "i32", &["i32"]),
     (
         "tcir_divide_error",
         "i32",
@@ -360,7 +363,7 @@ const EXTERNS: [(&str, &str, &[&str]); 13] = [
 ];
 
 /// `EXTERNS`' functions, in its order.
-fn extern_fns() -> [usize; 13] {
+fn extern_fns() -> [usize; 16] {
     use runtime::tcir as t;
     [
         t::tcir_rdtsc as *const () as usize,
@@ -374,6 +377,9 @@ fn extern_fns() -> [usize; 13] {
         t::tcir_xchg as *const () as usize,
         t::tcir_x87 as *const () as usize,
         t::tcir_fcw_note as *const () as usize,
+        runtime::tcir_bcd as *const () as usize,
+        t::tcir_locked as *const () as usize,
+        t::tcir_port_in as *const () as usize,
         t::tcir_divide_error as *const () as usize,
         t::tcir_trap as *const () as usize,
     ]
@@ -520,16 +526,19 @@ fn init(ctx: &mut Context, k: usize) {
     ctx.memory.write::<u32>(STACK, DONE);
 }
 
+/// A run's end state: regs eax, ecx, edx, ebx, esi, edi, esp, ebp; sregs cs, ds, es, fs, gs, ss;
+/// fpu (top, st[0..8] bits, control word, condition codes); mem the DATA window then
+/// STACK_LO..STACK + 4.
 #[derive(PartialEq, Debug)]
-struct Out {
-    ret: u32,
-    regs: [u32; 8],
-    sregs: [u16; 6],
-    flags: u32,
-    fpu: (usize, [u64; 8], u16, u16),
-    xmm: [u128; 8],
-    mmx: [u64; 8],
-    mem: Vec<u8>,
+pub(crate) struct Out {
+    pub(crate) ret: u32,
+    pub(crate) regs: [u32; 8],
+    pub(crate) sregs: [u16; 6],
+    pub(crate) flags: u32,
+    pub(crate) fpu: (usize, [u64; 8], u16, u16),
+    pub(crate) xmm: [u128; 8],
+    pub(crate) mmx: [u64; 8],
+    pub(crate) mem: Vec<u8>,
 }
 
 fn out(ctx: &Context, ret: u32) -> Out {
@@ -600,6 +609,30 @@ const ARITH: u32 = 0x8c5;
 /// Lower and compile every case into one module, then run each from `runs` starting states,
 /// compiled against the interpreter. Panics on a case that doesn't lower whole or differs.
 pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
+    check_hooked(name, cases, runs, &Hooks::none());
+}
+
+/// A native oracle's hooks into `check` (the integer, SIMD and x87 per-op tests: the expected
+/// values come from the real instruction on the host, never from the interpreter).
+pub(crate) struct Hooks<'a> {
+    /// After `init(k)`, before both runs alike: the run's inputs (deterministic in k).
+    pub(crate) prep: &'a dyn Fn(usize, &mut Context),
+    /// After both runs: (case, k, the compiled run's end, the interpreter's) -> what differs
+    /// from the native result for the inputs `prep` set; non-empty fails the test.
+    pub(crate) oracle: &'a dyn Fn(&str, usize, &Out, &Out) -> Vec<String>,
+}
+
+impl Hooks<'_> {
+    pub(crate) fn none() -> Hooks<'static> {
+        Hooks {
+            prep: &|_, _| {},
+            oracle: &|_, _, _, _| Vec::new(),
+        }
+    }
+}
+
+/// `check`, with `hooks`' inputs and native oracle.
+pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hooks) {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let mut slot = 0u32;
@@ -693,6 +726,7 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
             let mut gap = None;
             init(&mut ctx, k);
+            (hooks.prep)(k, &mut ctx);
             unsafe { *m.spins = 0 };
             // The notices are process-wide (once each): every test that loads a control word
             // holds tests_exec::serial(), as check() does, so none fires between these lines.
@@ -786,6 +820,7 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             // The callees ran in the interpreter (`callee`): the runtime counts those as steps.
             let (counted, called) = (unsafe { *m.count }, STEPS.get());
             init(&mut ctx, k);
+            (hooks.prep)(k, &mut ctx);
             STEPS.set(0);
             let ret = interp_until(&mut ctx, e, 100_000, gap)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
@@ -803,6 +838,13 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             let i = out(&ctx, ret);
             let bad = diff(&c, &i, ARITH);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
+            let bad = (hooks.oracle)(&f.name, k, &c, &i);
+            assert!(
+                bad.is_empty(),
+                "{}, run {k}: native: {}",
+                f.name,
+                bad.join("; ")
+            );
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
     }

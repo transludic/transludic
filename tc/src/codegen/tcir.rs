@@ -111,7 +111,11 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Adc | Add
+        Aaa | Aad
+            | Aam
+            | Aas
+            | Adc
+            | Add
             | Addpd
             | Addps
             | Addsd
@@ -132,6 +136,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cdq
             | Clc
             | Cld
+            | Cli
             | Cmc
             | Cmova
             | Cmovae
@@ -171,11 +176,14 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvttss2si
             | Cwd
             | Cwde
+            | Daa
+            | Das
             | Dec
             | Div
             | Divpd
             | Divsd
             | Emms
+            | Enter
             | F2xm1
             | Fabs
             | Fadd
@@ -245,6 +253,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Hsubps
             | Idiv
             | Imul
+            | In
             | Inc
             | Int
             | Int3
@@ -311,6 +320,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Nop
             | Not
             | Or
+            | Out
             | Orpd
             | Orps
             | Packssdw
@@ -367,6 +377,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Rcr
             | Rdtsc
             | Ret
+            | Retf
             | Rol
             | Ror
             | Rsqrtps
@@ -404,6 +415,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Sqrtsd
             | Stc
             | Std
+            | Sti
             | Stmxcsr
             | Stosb
             | Stosd
@@ -423,6 +435,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Unpcklps
             | Wait
             | Xchg
+            | Xlatb
             | Xor
             | Xorpd
             | Xorps
@@ -432,6 +445,17 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
 /// Mnemonics front::supported() admits that tc refuses (the JIT lowers them; tc mode has no
 /// test of them): a function with one stays Rust.
 pub(super) const JIT_ONLY: &[Mnemonic] = &[];
+
+/// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
+/// front end only as the latter: the interrupt flag, the ports, and a far return's selector
+/// (ignored in a flat DOS module).
+pub(super) fn dos_only(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
+    )
+}
 
 /// The first exit of `r` that would have the interpreter run this function's own code where
 /// Rust mode runs it compiled (none, if the IR is at parity): an EXIT_NEXT or EXIT_JUMP to an
@@ -558,14 +582,12 @@ impl CodeGen<'_> {
                 };
                 return Err((why, Some((i.ip.to_addr(), m))));
             }
-            // A flat DOS program's pushfd/popfd carry runtime::dos's IF (Rust mode's
-            // codegen/misc.rs); the front end's carry the flags word alone.
-            if let Some(i) = is
-                .iter()
-                .find(|i| dos && matches!(i.iced.mnemonic(), Mnemonic::Pushfd | Mnemonic::Popfd))
-            {
+            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
+            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
+            // front end's are the Windows ones.
+            if let Some(i) = is.iter().find(|i| dos && dos_only(i.iced.mnemonic())) {
                 return Err((
-                    "dos pushfd/popfd",
+                    "dos pushfd/popfd, port I/O, cli/sti, retf",
                     Some((i.ip.to_addr(), i.iced.mnemonic())),
                 ));
             }

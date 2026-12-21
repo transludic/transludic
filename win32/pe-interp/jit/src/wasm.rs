@@ -1216,6 +1216,8 @@ impl Fx<'_> {
                 Op::Spin(_) => unreachable!("wasm: spin checks are tc only"),
                 Op::Rdtsc
                 | Op::RdtscHi(_)
+                | Op::Bcd { .. }
+                | Op::BcdHi(_)
                 | Op::RtF32(..)
                 | Op::FCmp64(..)
                 | Op::FpuImage(..)
@@ -1223,9 +1225,11 @@ impl Fx<'_> {
                 | Op::Fence
                 | Op::Count(_)
                 | Op::Swap { .. }
+                | Op::Locked { .. }
+                | Op::PortIn(_)
                 | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg, divide errors, counts are tc only"
+                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg and locked ops, port reads, divide errors, counts are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {

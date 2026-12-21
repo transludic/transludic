@@ -1155,12 +1155,27 @@ impl Fe<'_> {
             }
             End::Ret => {
                 let esp = self.reg32(Register::ESP);
+                // irops: retf (tc only) to cs itself: eip popped, then the selector's dword
+                // (Intel SDM vol. 2B RET). Another selector leaves before anything is popped:
+                // the interpreter's step there reports it (runtime interp_isa.rs retf_far).
+                let far = i.mnemonic() == Mnemonic::Retf;
+                if far {
+                    let at_sel = self.binc(Bin::Add, esp, 4);
+                    let sel = self.load(4, false, at_sel);
+                    let sel = self.binc(Bin::And, sel, 0xffff);
+                    let cs = self.get_sreg(Register::CS);
+                    let other = self.bin(Bin::Ne, sel, cs);
+                    let ip = self.c(i.ip32());
+                    let x = self.exit(EXIT_TRAP, i.ip32(), n, ip, frame, 0);
+                    self.emit(Op::BrIf(other, Target::Out(x)));
+                }
                 let t = self.load(4, false, esp);
                 let imm = if i.op_count() == 1 {
                     i.immediate16() as u32
                 } else {
                     0
                 };
+                let imm = if far { imm.wrapping_add(4) } else { imm };
                 let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
                 self.set_reg32(Register::ESP, sp);
                 // Back into the inline caller when the address is the one its call pushed.
@@ -3338,6 +3353,60 @@ impl Fe<'_> {
                 };
                 self.write(i, 0, size, addr, v);
             }
+            // irops: lock-prefixed add, sub, and, or, xor, inc, dec with memory under TC_ATOMICS:
+            // the atomic read-modify-write Rust mode's gen_locked does (a CAS loop: runtime
+            // tcir.rs tcir_locked), the result and the flags then from the old value, as the
+            // plain arms compute them. TC_ATOMICS off: the plain arms (the lock ignored), as
+            // Rust mode.
+            Add | Sub | And | Or | Xor | Inc | Dec
+                if self.f.atomics && i.has_lock_prefix() && addr.is_some() =>
+            {
+                use runtime::tcir::{LOCKED_ADD, LOCKED_AND, LOCKED_OR, LOCKED_SUB, LOCKED_XOR};
+                let step = matches!(m, Inc | Dec);
+                if step {
+                    // CF is kept: whatever computes it now must be done first.
+                    self.cur_flags();
+                    self.pending = None;
+                }
+                let b = if step {
+                    self.c(1)
+                } else {
+                    self.read(i, 1, size, addr)
+                };
+                let (op, bin, kind) = match m {
+                    Add | Inc => (LOCKED_ADD, Bin::Add, Fk::Add),
+                    Sub | Dec => (LOCKED_SUB, Bin::Sub, Fk::Sub),
+                    And => (LOCKED_AND, Bin::And, Fk::Logic),
+                    Or => (LOCKED_OR, Bin::Or, Fk::Logic),
+                    _ => (LOCKED_XOR, Bin::Xor, Fk::Logic),
+                };
+                let at = match addr {
+                    Some(a) => a,
+                    None => self.c(0),
+                };
+                let a = self.emit(Op::Locked {
+                    op,
+                    size,
+                    addr: at,
+                    val: b,
+                });
+                // Memory written behind the forwarding; its code check, as a store's (xchg's
+                // Swap).
+                self.mem.clear();
+                self.stores.push((at, size));
+                let r = self.bin(bin, a, b);
+                let r = self.mask(r, size);
+                self.set_pending(Pending {
+                    kind,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: step,
+                    c: 0,
+                    n: 0,
+                });
+            }
             Add | Sub | And | Or | Xor | Cmp | Test => {
                 let a = self.read(i, 0, size, addr);
                 let b = self.read(i, 1, size, addr);
@@ -3659,6 +3728,46 @@ impl Fe<'_> {
                 let kept = self.binc(Bin::And, f, !(CF | OF));
                 let f = self.bin(Bin::Or, kept, cf);
                 let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
+            // irops: rol/ror by cl, any size (runtime ops/shift.rs rol/ror): n = cl & 31; n = 0
+            // changes nothing (the flags neither). Else the rotation by n modulo the width, and
+            // CF and OF as the immediate form sets them, even when that rotation is a whole
+            // turn. The shift counts stay below the width, so k = 0 rotates to the value itself.
+            Rol | Ror if i.op1_kind() == OpKind::Register => {
+                let bits = size as u32 * 8;
+                let cl = self.get_reg(Register::CL);
+                let n = self.binc(Bin::And, cl, 31);
+                let k = self.binc(Bin::And, n, bits - 1);
+                let a = self.read(i, 0, size, addr);
+                let w = self.c(bits);
+                let inv = self.bin(Bin::Sub, w, k);
+                let inv = self.binc(Bin::And, inv, bits - 1);
+                let (l, rr) = if m == Rol { (k, inv) } else { (inv, k) };
+                let x = self.bin(Bin::Shl, a, l);
+                let y = self.bin(Bin::ShrU, a, rr);
+                let r = self.bin(Bin::Or, x, y);
+                let r = self.mask(r, size);
+                let zero = self.c(0);
+                let nz = self.bin(Bin::Ne, n, zero);
+                let r = self.emit(Op::Select(nz, r, a));
+                self.write(i, 0, size, addr, r);
+                let top = self.binc(Bin::ShrU, r, bits - 1);
+                let (cf, other) = if m == Rol {
+                    (self.binc(Bin::And, r, 1), top)
+                } else {
+                    let t2 = self.binc(Bin::ShrU, r, bits - 2);
+                    (top, self.binc(Bin::And, t2, 1))
+                };
+                let x = self.bin(Bin::Xor, cf, other);
+                let of = self.binc(Bin::Shl, x, 11);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let nf = self.bin(Bin::Or, kept, cf);
+                let nf = self.bin(Bin::Or, nf, of);
+                let f = self.emit(Op::Select(nz, nf, f));
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
@@ -4064,6 +4173,138 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            // irops: xlatb, enter, the decimal adjusts.
+            // xlatb: al = the byte at ebx + al, ds or ss (flat: supported()); runtime
+            // ops/misc.rs xlat.
+            Xlatb => {
+                let ebx = self.reg32(Register::EBX);
+                let al = self.get_reg(Register::AL);
+                let a = self.bin(Bin::Add, ebx, al);
+                let v = self.load(1, false, a);
+                self.set_reg(Register::AL, v);
+            }
+            // enter size, level (runtime ops/misc.rs enter; Intel SDM vol. 2A ENTER, operand
+            // and stack size 32): ebp pushed; for level L > 0 (mod 32), L - 1 enclosing frame
+            // pointers copied from [ebp - 4], [ebp - 8] .., each read before its push, then
+            // the frame's own pushed; ebp = the frame, esp less `size`.
+            Enter => {
+                let size = i.immediate16() as u32;
+                let level = i.immediate8_2nd() as u32 % 32;
+                let ebp = self.reg32(Register::EBP);
+                let esp = self.reg32(Register::ESP);
+                let frame = self.binc(Bin::Sub, esp, 4);
+                self.store(4, frame, ebp);
+                let mut sp = frame;
+                if level > 0 {
+                    for k in 1..level {
+                        let from = self.binc(Bin::Sub, ebp, 4 * k);
+                        let v = self.load(4, false, from);
+                        sp = self.binc(Bin::Sub, sp, 4);
+                        self.store(4, sp, v);
+                    }
+                    sp = self.binc(Bin::Sub, sp, 4);
+                    self.store(4, sp, frame);
+                }
+                let sp = self.binc(Bin::Sub, sp, size);
+                self.set_reg32(Register::EBP, frame);
+                self.set_reg32(Register::ESP, sp);
+            }
+            // aam imm8: ah = al / imm8, al = al % imm8; aad imm8: al = al + ah * imm8, ah = 0
+            // (runtime ops/bcd.rs). SF ZF PF from al, CF OF AF cleared: `and al, al`'s
+            // computation on the flags with AF (bit 4) cleared. aam 0: a divide error by zero,
+            // delivered in place as div's (Intel SDM vol. 2A AAM: #DE for an immediate of 0).
+            Aam if i.immediate8() == 0 => {
+                let (bad, y) = (self.c(1), self.c(0));
+                let state = self.state(true);
+                self.emit(Op::DivError {
+                    bad,
+                    y,
+                    op: 1,
+                    at: i.ip32(),
+                    next: i.next_ip32(),
+                    state,
+                });
+                self.after_divide_error(bad);
+            }
+            // Port I/O and cli/sti in Windows code, as Rust mode has them (tc misc.rs): in
+            // reads runtime::port_in (Windows 95's virtualized ports), out, cli and sti do
+            // nothing. A flat DOS module's are its emulated hardware: refused there
+            // (tc codegen/tcir.rs).
+            In => {
+                let port = if i.op1_kind() == OpKind::Immediate8 {
+                    self.c(i.immediate8() as u32)
+                } else {
+                    self.get_reg(Register::DX)
+                };
+                let v = self.emit(Op::PortIn(port));
+                let v = self.mask(v, size);
+                self.write(i, 0, size, addr, v);
+            }
+            Out | Cli | Sti => {}
+            Aam | Aad => {
+                const AF: u32 = 1 << 4;
+                let d = i.immediate8() as u32;
+                let eax = self.reg32(Register::EAX);
+                let al = self.binc(Bin::And, eax, 0xff);
+                let r = if m == Aam {
+                    // al / d for al < 256: (al * (65536 / d + 1)) >> 16, exact for every d
+                    // from 1 to 255 (the error is below 1/256, a quotient's fraction at most
+                    // 1 - 1/d).
+                    let magic = 65536u32.checked_div(d).unwrap_or(0).wrapping_add(1);
+                    let p = self.binc(Bin::Mul, al, magic);
+                    let q = self.binc(Bin::ShrU, p, 16);
+                    let qd = self.binc(Bin::Mul, q, d);
+                    let r = self.bin(Bin::Sub, al, qd);
+                    let hi = self.binc(Bin::Shl, q, 8);
+                    let ax = self.bin(Bin::Or, hi, r);
+                    self.set_reg(Register::AX, ax);
+                    r
+                } else {
+                    let s = self.binc(Bin::ShrU, eax, 8);
+                    let ah = self.binc(Bin::And, s, 0xff);
+                    let p = self.binc(Bin::Mul, ah, d);
+                    let v = self.bin(Bin::Add, al, p);
+                    let v = self.binc(Bin::And, v, 0xff);
+                    self.set_reg(Register::AX, v);
+                    v
+                };
+                let old = self.old_flags();
+                let f = self.binc(Bin::And, old, !AF);
+                self.flags = Some(f);
+                self.set_pending(Pending {
+                    kind: Fk::Logic,
+                    size: 1,
+                    a: r,
+                    b: r,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            // aaa, aas, daa, das: the runtime's helper (ops/bcd.rs, as the interpreter and Rust
+            // mode run them), which notes each execution (AF isn't modelled).
+            Aaa | Aas | Daa | Das => {
+                let op = match m {
+                    Aaa => runtime::BCD_AAA,
+                    Aas => runtime::BCD_AAS,
+                    Daa => runtime::BCD_DAA,
+                    _ => runtime::BCD_DAS,
+                };
+                let f = self.cur_flags();
+                let eax = self.reg32(Register::EAX);
+                let v = self.emit(Op::Bcd {
+                    op,
+                    eax,
+                    flags: f,
+                    at: i.ip32(),
+                });
+                let nf = self.emit(Op::BcdHi(v));
+                self.set_reg32(Register::EAX, v);
+                self.flags = Some(nf);
+                self.pending = None;
+                self.applied = false;
+            }
             // CF cleared, set or flipped, the others kept (runtime interp_isa.rs Clc, Stc, Cmc).
             Bt | Bts | Btr | Btc => self.bit_test(i, addr),
             Bsf | Bsr | Tzcnt => self.bit_scan(i, addr),
@@ -4429,6 +4670,10 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
+        // irops: tc only (Op::Locked; rol/ror by cl, which no JIT test runs yet).
+        && !i.has_lock_prefix()
+        && !(matches!(i.mnemonic(), Mnemonic::Rol | Mnemonic::Ror)
+            && i.op1_kind() == OpKind::Register)
         && !matches!(
             i.mnemonic(),
             Mnemonic::Div
@@ -4446,6 +4691,19 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Rdtsc
                 | Mnemonic::Pushfd
                 | Mnemonic::Popfd
+                // irops
+                | Mnemonic::Xlatb
+                | Mnemonic::Enter
+                | Mnemonic::Aam
+                | Mnemonic::In
+                | Mnemonic::Out
+                | Mnemonic::Cli
+                | Mnemonic::Sti
+                | Mnemonic::Aad
+                | Mnemonic::Aaa
+                | Mnemonic::Aas
+                | Mnemonic::Daa
+                | Mnemonic::Das
                 | Mnemonic::Minss
                 | Mnemonic::Maxss
                 | Mnemonic::Minps
@@ -4510,7 +4768,15 @@ pub fn jit_supported(i: &Instruction) -> bool {
 
 pub fn supported(i: &Instruction) -> bool {
     use Mnemonic::*;
-    if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
+    if i.has_rep_prefix() || i.has_repne_prefix() {
+        return false;
+    }
+    // irops: lock only on the read-modify-writes to memory that lower as Op::Locked (Rust
+    // mode's gen_locked forms; the others stay refused).
+    if i.has_lock_prefix()
+        && !(matches!(i.mnemonic(), Add | Sub | And | Or | Xor | Inc | Dec)
+            && i.op0_kind() == OpKind::Memory)
+    {
         return false;
     }
     // One iteration (the rep forms: tc's End::Rep blocks).
@@ -4537,6 +4803,17 @@ pub fn supported(i: &Instruction) -> bool {
     // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
     if m == Leave && i.code() != Code::Leaved {
         return false;
+    }
+    // irops: xlatb through ds or ss with ebx (flat), enter's 32-bit form, the decimal
+    // adjusts, port I/O and cli/sti as Windows code has them. tc only (jit_supported).
+    match m {
+        Xlatb => {
+            return matches!(i.memory_segment(), Register::DS | Register::SS)
+                && i.memory_base() == Register::EBX;
+        }
+        Enter => return i.code() == Code::Enterd_imm16_imm8,
+        Aam | Aad | Aaa | Aas | Daa | Das | In | Out | Cli | Sti => return true,
+        _ => {}
     }
     if !matches!(
         m,
@@ -4667,7 +4944,12 @@ pub fn supported(i: &Instruction) -> bool {
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         // rol/ror by an immediate; a masked count of 0 changes nothing (no flags either).
-        Rol | Ror => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
+        // irops: or by cl, any size (a masked count of 0 changes nothing).
+        Rol | Ror => {
+            i.op_count() == 2
+                && (i.op1_kind() == OpKind::Immediate8
+                    || i.op1_kind() == OpKind::Register && i.op1_register() == Register::CL)
+        }
         // rcr by an immediate (a masked count of 0, or of the width + 1, changes nothing).
         Rcr => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
         Imul if i.op_count() == 1 => matches!(op_size(i, 0), 1 | 2 | 4),
@@ -5147,6 +5429,8 @@ pub mod tcfn {
             {
                 End::Ret
             }
+            // irops: a far return with 32-bit operands.
+            FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
             _ => return Some(Err(())),
         }))
     }
@@ -5157,10 +5441,24 @@ pub mod tcfn {
     }
 
     /// int3, int n, ud2, hlt: exceptions (or a privileged stop) the interpreter delivers.
+    /// irops: and ins, outs, bound, into, which Rust mode leaves to the interpreter's step in a
+    /// Windows module (in, out, cli and sti it runs itself, as `supported`'s lowering does).
     pub fn is_trap(i: &Instruction) -> bool {
+        use Mnemonic::*;
         matches!(
             i.mnemonic(),
-            Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt
+            Int3 | Int
+                | Int1
+                | Ud2
+                | Hlt
+                | Insb
+                | Insw
+                | Insd
+                | Outsb
+                | Outsw
+                | Outsd
+                | Bound
+                | Into
         )
     }
 
