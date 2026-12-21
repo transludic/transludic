@@ -7,16 +7,35 @@ use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 /// A flat DOS module with code at 1000h..2000h: the writer at 1000h (`stores`), then each
 /// (address, bytes) of `blocks` as a block of its own.
 pub(super) fn state(stores: &[u8], blocks: &[(u32, &[u8])]) -> State {
+    state_with(stores, blocks, &[])
+}
+
+/// `state`, with data at 2000h..3000h (the image 1000h..3000h) holding each (address, bytes)
+/// of `data`.
+pub(super) fn state_with(stores: &[u8], blocks: &[(u32, &[u8])], data: &[(u32, &[u8])]) -> State {
+    let (image_base, image_size) = if data.is_empty() {
+        (0, 0)
+    } else {
+        (0x1000, 0x2000)
+    };
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             flat_dos: true,
             code_memory: 0x1000..0x2000,
+            image_base,
+            image_size,
             ..Default::default()
         }),
         ..Default::default()
     };
     state.mem.reserve("code".into(), 0x1000, 0x1000);
+    if !data.is_empty() {
+        state.mem.reserve("data".into(), 0x2000, 0x1000);
+    }
+    for (addr, bytes) in data {
+        state.mem.write_bytes(*addr, bytes);
+    }
     let mut all = vec![(0x1000u32, stores)];
     all.extend_from_slice(blocks);
     for (addr, bytes) in all {
@@ -310,4 +329,48 @@ fn memory_operand_variant_is_translated() {
     let text = block_text(&s, 0x1820);
     assert!(text.contains("} else if "), "{text}");
     assert!(text.contains("ctx.cpu.regs.get_cl()"), "{text}");
+}
+
+/// Quake's R_Surf8Patch (issue 2573) stores the colormap into the `mov al, [ecx+12345678h]`
+/// of its block loops through a table of operand addresses in data (`LPatchTable8: dd
+/// LBPatch0-4, ...`; `mov edx, [ebx]; mov [edx], eax`). A word outside code holding the
+/// address of a found instruction's displacement makes that displacement read from memory;
+/// without one, or when the address is also an instruction start (another decode), it stays
+/// baked.
+#[test]
+fn patch_table_operand_is_read() {
+    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
+    // mov al, [ecx+12345678h]; mov al, [ecx+12345678h]; ret: displacements at 1842h and 1848h.
+    let span: &[u8] = &[
+        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
+    ];
+    let reads = [
+        "ctx.memory.read::<u32>(0x1842)",
+        "ctx.memory.read::<u32>(0x1848)",
+    ];
+    let s = state(writer, &[(0x1840, span)]);
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
+    let table: Vec<u8> = [0x1842u32, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &table)]);
+    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| text.contains(r)), "{text}");
+    assert!(!text.contains("0x12345678"), "{text}");
+    // A lone word equal to an operand's address is chance, not a table.
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &table[..4])]);
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
+    // 1842h also starts a decode (`js`): a pointer to code, not to an operand; that leaves the
+    // 1848h word alone, so neither counts.
+    let s = state_with(
+        writer,
+        &[(0x1840, span), (0x1842, &[0x78, 0x56])],
+        &[(0x2010, &table)],
+    );
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
 }
