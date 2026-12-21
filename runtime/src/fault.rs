@@ -12,6 +12,10 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use crate::Context;
+use crate::ops::{
+    div8_truncated, div16_truncated, div32_truncated, idiv8_truncated, idiv16_truncated,
+    idiv32_truncated,
+};
 
 /// `(ctx, ip, next, zero)` -> where execution resumes, with ctx's registers and flags as the
 /// handler left them; None when no handler takes it, and the division completes as
@@ -75,5 +79,59 @@ mod tests {
     fn zero_without_a_handler_panics() {
         let mut ctx = crate::test_context();
         default_divide_error(&mut ctx, 0x1000, 0x1002, true);
+    }
+}
+
+/// A divide error's results with no handler (Context::divide_error returned None): the
+/// quotient and remainder truncated to the operand size, zero-extended, as the translation
+/// computes them. `size`: the operand's bytes; the dividend registers as they were at the
+/// instruction (ax, dx:ax, edx:eax); `y`: the divisor, zero-extended. The interpreter's
+/// (interp_isa.rs) and the IR's (tcir.rs tcir_divide_error), with or without feature `interp`.
+pub(crate) fn divide_truncated(
+    size: u32,
+    signed: bool,
+    (ax, dx_ax, edx_eax): (u16, u32, u64),
+    y: u32,
+) -> (u32, u32) {
+    match (size, signed) {
+        (1, false) => {
+            let (q, m) = div8_truncated(ax, y as u8);
+            (q as u32, m as u32)
+        }
+        (2, false) => {
+            let (q, m) = div16_truncated(dx_ax, y as u16);
+            (q as u32, m as u32)
+        }
+        (_, false) => div32_truncated(edx_eax, y),
+        (1, true) => {
+            let (q, m) = idiv8_truncated(ax as i16, y as i8);
+            (q as u8 as u32, m as u8 as u32)
+        }
+        (2, true) => {
+            let (q, m) = idiv16_truncated(dx_ax as i32, y as i16);
+            (q as u16 as u32, m as u16 as u32)
+        }
+        (_, true) => {
+            let (q, m) = idiv32_truncated(edx_eax as i64, y as i32);
+            (q as u32, m as u32)
+        }
+    }
+}
+
+/// div and idiv's quotient `q` and remainder `m` to al and ah, ax and dx, or eax and edx.
+pub(crate) fn set_quotient(r: &mut crate::Regs, size: u32, q: u32, m: u32) {
+    match size {
+        1 => {
+            r.set_al(q as u8);
+            r.set_ah(m as u8);
+        }
+        2 => {
+            r.set_ax(q as u16);
+            r.set_dx(m as u16);
+        }
+        _ => {
+            r.eax = q;
+            r.edx = m;
+        }
     }
 }

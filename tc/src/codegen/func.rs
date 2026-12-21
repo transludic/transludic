@@ -2436,7 +2436,12 @@ impl<'a> CodeGen<'a> {
             // irops: a far return in a Win32 program, to cs itself (Intel SDM vol. 2B RET):
             // eip popped, then the selector's dword. Another selector is a translation gap,
             // whose interpreter step reports it (runtime interp_isa.rs retf_far).
-            FlowControl::Return if m == Mnemonic::Retf && !long_mode() => {
+            FlowControl::Return
+                if matches!(
+                    last.iced.code(),
+                    iced_x86::Code::Retfd | iced_x86::Code::Retfd_imm16
+                ) =>
+            {
                 let n = if last.iced.op_count() == 1 {
                     last.iced.immediate16() as u32
                 } else {

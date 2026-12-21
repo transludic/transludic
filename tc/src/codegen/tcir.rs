@@ -136,6 +136,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cdq
             | Clc
             | Cld
+            | Cli
             | Cmc
             | Cmova
             | Cmovae
@@ -252,6 +253,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Hsubps
             | Idiv
             | Imul
+            | In
             | Inc
             | Int
             | Int3
@@ -318,6 +320,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Nop
             | Not
             | Or
+            | Out
             | Orpd
             | Orps
             | Packssdw
@@ -374,6 +377,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Rcr
             | Rdtsc
             | Ret
+            | Retf
             | Rol
             | Ror
             | Rsqrtps
@@ -411,6 +415,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Sqrtsd
             | Stc
             | Std
+            | Sti
             | Stmxcsr
             | Stosb
             | Stosd
@@ -440,6 +445,65 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
 /// Mnemonics front::supported() admits that tc refuses (the JIT lowers them; tc mode has no
 /// test of them): a function with one stays Rust.
 pub(super) const JIT_ONLY: &[Mnemonic] = &[];
+
+/// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
+/// front end only as the latter: the interrupt flag, the ports, and a far return's selector
+/// (ignored in a flat DOS module).
+pub(super) fn dos_only(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
+    )
+}
+
+/// The first exit of `r` that would have the interpreter run this function's own code where
+/// Rust mode runs it compiled (none, if the IR is at parity): an EXIT_NEXT or EXIT_JUMP to an
+/// instruction inside one of its blocks (`code`: the function's blocks), where dispatch finds
+/// no function and interprets, any EXIT_GAP (the interpreter running on; traps leave with
+/// EXIT_TRAP, the interpreter's step in place), or an EXIT_TRAP anywhere but a trap or retf. The exit's instruction and its mnemonic.
+pub(super) fn interp_exit(
+    r: &ir::Region,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+) -> Option<(u32, Mnemonic)> {
+    let mut mid = HashSet::new();
+    let mut traps = HashSet::new();
+    let mut mnem = HashMap::new();
+    for (b, is) in code {
+        for i in is {
+            mnem.insert(i.ip32(), i.mnemonic());
+            if i.ip32() != *b {
+                mid.insert(i.ip32());
+            }
+            if front::tcfn::is_trap(i) || i.mnemonic() == Mnemonic::Retf {
+                traps.insert(i.ip32());
+            }
+        }
+    }
+    for b in &r.blocks {
+        for op in &b.ops {
+            let e = match op {
+                ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e)) => e,
+                _ => continue,
+            };
+            let pc = match b.ops.get(e.pc as usize) {
+                Some(ir::Op::Const(k)) => Some(*k),
+                _ => None,
+            };
+            let bad = match (e.kind, pc) {
+                (ir::EXIT_GAP, _) => true,
+                (ir::EXIT_TRAP, p) => !p.is_some_and(|p| traps.contains(&p)),
+                (ir::EXIT_NEXT | ir::EXIT_JUMP, Some(p)) => mid.contains(&p),
+                _ => false,
+            };
+            if bad {
+                let m = mnem.get(&e.at).copied().unwrap_or(Mnemonic::INVALID);
+                return Some((e.at, m));
+            }
+        }
+    }
+    None
+}
 
 /// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, which
 /// Rust mode's goto returns to the trampoline instead of entering (func.rs goto); the IR leaves
@@ -518,14 +582,12 @@ impl CodeGen<'_> {
                 };
                 return Err((why, Some((i.ip.to_addr(), m))));
             }
-            // A flat DOS program's pushfd/popfd carry runtime::dos's IF (Rust mode's
-            // codegen/misc.rs); the front end's carry the flags word alone.
-            if let Some(i) = is
-                .iter()
-                .find(|i| dos && matches!(i.iced.mnemonic(), Mnemonic::Pushfd | Mnemonic::Popfd))
-            {
+            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
+            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
+            // front end's are the Windows ones.
+            if let Some(i) = is.iter().find(|i| dos && dos_only(i.iced.mnemonic())) {
                 return Err((
-                    "dos pushfd/popfd",
+                    "dos pushfd/popfd, port I/O, cli/sti, retf",
                     Some((i.ip.to_addr(), i.iced.mnemonic())),
                 ));
             }
@@ -573,6 +635,9 @@ impl CodeGen<'_> {
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
+        if let Some((at, m)) = interp_exit(&r, &iced) {
+            return Err(("interpreter exit", Some((at, m))));
+        }
         Ok(r)
     }
 
@@ -699,21 +764,29 @@ impl CodeGen<'_> {
             why,
             &top[..top.len().min(12)]
         );
-        // The columns: inline, through Rust mode's runtime helpers, with an interpreter step
-        // where Rust mode has a translation gap (a function counts in the last that applies).
-        let (mut helper, mut step) = (0, 0);
+        // The columns: inline, through Rust mode's runtime helpers (of those, the functions
+        // with a divide error delivered in place, Context::divide_error, and with a trap, the
+        // interpreter step's report in place, tcir_trap), with an interpreter
+        // step where Rust mode has a translation gap (a function counts in the last that
+        // applies).
+        let (mut helper, mut divide, mut trap, mut step) = (0, 0, 0, 0);
         for r in &ir.regions {
-            match r.helper_ops() {
-                (_, s) if s > 0 => step += 1,
-                (h, _) if h > 0 => helper += 1,
-                _ => {}
+            let h = r.helper_ops();
+            if h.steps > 0 {
+                step += 1;
+            } else if h.helpers > 0 {
+                helper += 1;
+                divide += (h.divide > 0) as usize;
+                trap += (h.traps > 0) as usize;
             }
         }
         log::info!(
-            "tc IR: columns: lowered {} (inline {}, helper-call {}, step {}), not lowered {}",
+            "tc IR: columns: lowered {} (inline {}, helper-call {} (divide-error {}, trap {}), step {}), not lowered {}",
             ir.lowered.len(),
             ir.lowered.len() - helper - step,
             helper,
+            divide,
+            trap,
             step,
             ir.unlowered.len()
         );

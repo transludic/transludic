@@ -1224,9 +1224,11 @@ impl Fx<'_> {
                 | Op::F32ToI32Near(_)
                 | Op::Fence
                 | Op::Swap { .. }
-                | Op::Locked { .. } => {
+                | Op::Locked { .. }
+                | Op::PortIn(_)
+                | Op::DivError { .. } => {
                     unreachable!(
-                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg and locked ops are tc only"
+                        "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, fences, atomic xchg and locked ops, port reads, divide errors are tc only"
                     )
                 }
                 Op::LoadSlot(s) => {

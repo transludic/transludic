@@ -63,7 +63,8 @@ enum End {
     /// tc: a rep-prefixed string instruction, alone in its block, which loops on itself: ecx
     /// == 0 (or repe/repne's ZF) goes on to the next instruction.
     Rep,
-    /// tc: an empty block stopped before the trap at its own start, `pc`: leaves with EXIT_GAP.
+    /// tc: a block stopped before the trap at `pc` (its own start, or after its instructions):
+    /// leaves with EXIT_TRAP there.
     Gap(u32),
 }
 
@@ -974,6 +975,37 @@ impl Fe<'_> {
         self.xmm = [None; 64];
     }
 
+    /// After tc's Op::DivError: where `bad`, the registers and flags are the runtime CPU's (the
+    /// handler's, or the truncated quotient and remainder), as Rust mode reloads them; the
+    /// memory and vector caches are dropped (a handler may have changed either; the vector
+    /// locals came back from the runtime CPU).
+    fn after_divide_error(&mut self, bad: V) {
+        const GPRS: [Register; 8] = [
+            Register::EAX,
+            Register::ECX,
+            Register::EDX,
+            Register::EBX,
+            Register::ESI,
+            Register::EDI,
+            Register::ESP,
+            Register::EBP,
+        ];
+        for (k, r) in GPRS.into_iter().enumerate() {
+            let cur = self.reg32(r);
+            let rt = self.emit(Op::LoadState(param_off(k as u32)));
+            let v = self.emit(Op::Select(bad, rt, cur));
+            self.set_reg32(r, v);
+        }
+        let f = self.cur_flags();
+        let rt = self.emit(Op::LoadState(param_off(P_FLAGS)));
+        let v = self.emit(Op::Select(bad, rt, f));
+        self.flags = Some(v);
+        self.pending = None;
+        self.applied = false;
+        self.mem.clear();
+        self.xmm = [None; 64];
+    }
+
     /// An indirect branch's target: its register or dword memory operand.
     fn ind_target(&mut self, i: &Instruction) -> V {
         match i.op0_kind() {
@@ -990,7 +1022,7 @@ impl Fe<'_> {
         let frame = self.frame;
         if let End::Gap(pc) = end {
             let t = self.c(pc);
-            let x = self.exit(EXIT_GAP, pc, n, t, frame, 0);
+            let x = self.exit(EXIT_TRAP, pc, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
             return;
         }
@@ -1111,12 +1143,27 @@ impl Fe<'_> {
             }
             End::Ret => {
                 let esp = self.reg32(Register::ESP);
+                // irops: retf (tc only) to cs itself: eip popped, then the selector's dword
+                // (Intel SDM vol. 2B RET). Another selector leaves before anything is popped:
+                // the interpreter's step there reports it (runtime interp_isa.rs retf_far).
+                let far = i.mnemonic() == Mnemonic::Retf;
+                if far {
+                    let at_sel = self.binc(Bin::Add, esp, 4);
+                    let sel = self.load(4, false, at_sel);
+                    let sel = self.binc(Bin::And, sel, 0xffff);
+                    let cs = self.get_sreg(Register::CS);
+                    let other = self.bin(Bin::Ne, sel, cs);
+                    let ip = self.c(i.ip32());
+                    let x = self.exit(EXIT_TRAP, i.ip32(), n, ip, frame, 0);
+                    self.emit(Op::BrIf(other, Target::Out(x)));
+                }
                 let t = self.load(4, false, esp);
                 let imm = if i.op_count() == 1 {
                     i.immediate16() as u32
                 } else {
                     0
                 };
+                let imm = if far { imm.wrapping_add(4) } else { imm };
                 let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
                 self.set_reg32(Register::ESP, sp);
                 // Back into the inline caller when the address is the one its call pushed.
@@ -3831,8 +3878,9 @@ impl Fe<'_> {
             }
             Div | Idiv => {
                 // edx:eax (dx:ax, ax) / src. A divide error (a zero divisor, a quotient too
-                // wide) leaves at the instruction before any register changes: the
-                // interpreter delivers it (runtime interp_isa.rs divide). Flags kept, as there.
+                // wide): tc delivers it in place as Rust mode does (Op::DivError); the JIT
+                // leaves at the instruction before any register changes, for the interpreter
+                // (runtime interp_isa.rs divide). Flags kept, as there.
                 let signed = m == Idiv;
                 let y = self.read(i, 0, size, addr);
                 let (hi, lo, d) = if size == 4 {
@@ -3878,12 +3926,25 @@ impl Fe<'_> {
                     self.bin(Bin::And, ok, fits)
                 };
                 let bad = self.emit(Op::Eqz(ok));
-                let (frame, n) = (self.frame, self.n);
-                let t = self.c(i.ip32());
-                // First in a block (a dispatch entry of the function): EXIT_GAP, as for traps.
-                let kind = if n == 0 { EXIT_GAP } else { EXIT_NEXT };
-                let x = self.exit(kind, i.ip32(), n, t, frame, 0);
-                self.emit(Op::BrIf(bad, Target::Out(x)));
+                if self.f.tc {
+                    let state = self.state(true);
+                    self.emit(Op::DivError {
+                        bad,
+                        y,
+                        op: size as u32 | (signed as u32) << 8,
+                        at: i.ip32(),
+                        next: i.next_ip32(),
+                        state,
+                    });
+                } else {
+                    let (frame, n) = (self.frame, self.n);
+                    let t = self.c(i.ip32());
+                    // First in a block (a dispatch entry of the function): EXIT_GAP, as for
+                    // traps.
+                    let kind = if n == 0 { EXIT_GAP } else { EXIT_NEXT };
+                    let x = self.exit(kind, i.ip32(), n, t, frame, 0);
+                    self.emit(Op::BrIf(bad, Target::Out(x)));
+                }
                 match size {
                     4 => {
                         self.set_reg(Register::EAX, q);
@@ -3900,6 +3961,9 @@ impl Fe<'_> {
                         let ax = self.bin(Bin::Or, qb, rh);
                         self.set_reg(Register::AX, ax);
                     }
+                }
+                if self.f.tc {
+                    self.after_divide_error(bad);
                 }
             }
             Mul => {
@@ -4135,8 +4199,36 @@ impl Fe<'_> {
             }
             // aam imm8: ah = al / imm8, al = al % imm8; aad imm8: al = al + ah * imm8, ah = 0
             // (runtime ops/bcd.rs). SF ZF PF from al, CF OF AF cleared: `and al, al`'s
-            // computation on the flags with AF (bit 4) cleared. imm8 0 (aam's divide error)
-            // isn't admitted (supported()).
+            // computation on the flags with AF (bit 4) cleared. aam 0: a divide error by zero,
+            // delivered in place as div's (Intel SDM vol. 2A AAM: #DE for an immediate of 0).
+            Aam if i.immediate8() == 0 => {
+                let (bad, y) = (self.c(1), self.c(0));
+                let state = self.state(true);
+                self.emit(Op::DivError {
+                    bad,
+                    y,
+                    op: 1,
+                    at: i.ip32(),
+                    next: i.next_ip32(),
+                    state,
+                });
+                self.after_divide_error(bad);
+            }
+            // Port I/O and cli/sti in Windows code, as Rust mode has them (tc misc.rs): in
+            // reads runtime::port_in (Windows 95's virtualized ports), out, cli and sti do
+            // nothing. A flat DOS module's are its emulated hardware: refused there
+            // (tc codegen/tcir.rs).
+            In => {
+                let port = if i.op1_kind() == OpKind::Immediate8 {
+                    self.c(i.immediate8() as u32)
+                } else {
+                    self.get_reg(Register::DX)
+                };
+                let v = self.emit(Op::PortIn(port));
+                let v = self.mask(v, size);
+                self.write(i, 0, size, addr, v);
+            }
+            Out | Cli | Sti => {}
             Aam | Aad => {
                 const AF: u32 = 1 << 4;
                 let d = i.immediate8() as u32;
@@ -4548,6 +4640,10 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Xlatb
                 | Mnemonic::Enter
                 | Mnemonic::Aam
+                | Mnemonic::In
+                | Mnemonic::Out
+                | Mnemonic::Cli
+                | Mnemonic::Sti
                 | Mnemonic::Aad
                 | Mnemonic::Aaa
                 | Mnemonic::Aas
@@ -4654,15 +4750,14 @@ pub fn supported(i: &Instruction) -> bool {
         return false;
     }
     // irops: xlatb through ds or ss with ebx (flat), enter's 32-bit form, the decimal
-    // adjusts (aam imm8 0, a divide error: not yet). tc only (jit_supported).
+    // adjusts, port I/O and cli/sti as Windows code has them. tc only (jit_supported).
     match m {
         Xlatb => {
             return matches!(i.memory_segment(), Register::DS | Register::SS)
                 && i.memory_base() == Register::EBX;
         }
         Enter => return i.code() == Code::Enterd_imm16_imm8,
-        Aam => return i.immediate8() != 0,
-        Aad | Aaa | Aas | Daa | Das => return true,
+        Aam | Aad | Aaa | Aas | Daa | Das | In | Out | Cli | Sti => return true,
         _ => {}
     }
     if !matches!(
@@ -5279,6 +5374,8 @@ pub mod tcfn {
             {
                 End::Ret
             }
+            // irops: a far return with 32-bit operands.
+            FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
             _ => return Some(Err(())),
         }))
     }
@@ -5289,10 +5386,24 @@ pub mod tcfn {
     }
 
     /// int3, int n, ud2, hlt: exceptions (or a privileged stop) the interpreter delivers.
+    /// irops: and ins, outs, bound, into, which Rust mode leaves to the interpreter's step in a
+    /// Windows module (in, out, cli and sti it runs itself, as `supported`'s lowering does).
     pub fn is_trap(i: &Instruction) -> bool {
+        use Mnemonic::*;
         matches!(
             i.mnemonic(),
-            Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt
+            Int3 | Int
+                | Int1
+                | Ud2
+                | Hlt
+                | Insb
+                | Insw
+                | Insd
+                | Outsb
+                | Outsw
+                | Outsd
+                | Bound
+                | Into
         )
     }
 
@@ -5350,11 +5461,12 @@ pub mod tcfn {
             for (k, i) in ins.iter().enumerate() {
                 let i = &tc_flat_segment(*i);
                 if is_trap(i) {
-                    // The block stops before it: the interpreter runs it (the exception's
-                    // delivery). The code after it, where a handler may resume, starts a block.
-                    // At the start of one of tc's blocks, that address is a dispatch entry of
-                    // this function (tc's FUNCS): an EXIT_NEXT there would come straight back,
-                    // so the block leaves with EXIT_GAP (End::Gap), for the runtime to run it.
+                    // The block stops before it and leaves with EXIT_TRAP (End::Gap): the
+                    // runtime does what the interpreter's step there does (tcir_trap), as Rust
+                    // mode's translation gap comes to. The code after it, where a handler may
+                    // resume, starts a block. (An EXIT_NEXT at the trap would have the
+                    // interpreter step it, or, at the start of one of tc's blocks, a dispatch
+                    // entry of this function, come straight back.)
                     if f.index.insert((at, 0), f.blocks.len()).is_some() {
                         return Err(reject(i, "block twice"));
                     }
@@ -5363,11 +5475,7 @@ pub mod tcfn {
                         frame: 0,
                         from,
                         to: f.instrs.len(),
-                        end: if k == 0 {
-                            End::Gap(i.ip32())
-                        } else {
-                            End::Stop(i.ip32())
-                        },
+                        end: End::Gap(i.ip32()),
                     });
                     at = i.next_ip32();
                     from = f.instrs.len();

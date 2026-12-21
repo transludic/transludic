@@ -14,7 +14,9 @@ use iced_x86::code_asm::*;
 use runtime::Context;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{DATA, DATA_LEN, Hooks, Out, STACK, STACK_LO, check_hooked, fun};
+use crate::tests_tcexec_fns::{
+    DATA, DATA_LEN, Fun, Hooks, Out, STACK, STACK_LO, check, check_hooked, fun,
+};
 
 const CF: u32 = 1;
 const PF: u32 = 1 << 2;
@@ -1018,6 +1020,175 @@ fn tc_ops2_rotate_cl() {
                 defined
             };
             want(&mut bad, "flags (defined)", c.flags & defined, hf & defined);
+            bad
+        },
+    );
+}
+
+// ---- retf, aam 0, port I/O, cli and sti, and the traps.
+
+/// retf and retf imm16 to cs itself (Intel SDM vol. 2B RET, far return to the same privilege
+/// level): eip popped, the selector's dword, then imm16 bytes. The harness checks that each run
+/// returns to its caller.
+#[test]
+fn tc_ops2_retf_same_cs() {
+    let cases = vec![
+        case("0:retf", |a| {
+            a.pop(eax)?;
+            a.push(cs)?;
+            a.push(eax)?;
+            a.db(&[0xcb])
+        }),
+        case("8:retf 8", |a| {
+            a.pop(eax)?;
+            a.push(0x1111)?;
+            a.push(0x2222)?;
+            a.push(cs)?;
+            a.push(eax)?;
+            a.db(&[0xca, 8, 0])
+        }),
+    ];
+    run(
+        "tc_ops2_retf_same_cs",
+        cases,
+        |k, ctx| ctx.cpu.regs.ecx = mix(k, 16) as u32,
+        |_, p, c| {
+            let mut bad = Vec::new();
+            // The caller's return address is popped, and everything the body pushed.
+            want(&mut bad, "esp", c.regs[6], p.regs[6].wrapping_add(4));
+            want(&mut bad, "ecx", c.regs[1], p.regs[1]);
+            want(&mut bad, "sregs", c.sregs, p.sregs);
+            bad
+        },
+    );
+}
+
+/// A body whose odd-data runs reach `trap`.
+fn on_odd(name: &str, trap: &'static [u8]) -> Fun {
+    let body = case("", move |a| {
+        let mut l = a.create_label();
+        a.mov(eax, dword_ptr(esi))?;
+        a.add(dword_ptr(edi), eax)?;
+        a.test(al, 1)?;
+        a.jnz(l)?;
+        a.sub(eax, ecx)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.push(0x33)?;
+        a.push(eax)?;
+        a.db(trap)?;
+        a.ret()
+    })
+    .1;
+    Fun {
+        leaves: true,
+        ..fun(name, body, Vec::new())
+    }
+}
+
+/// What Rust mode leaves to the interpreter's step: ins, outs, bound and into in Windows code,
+/// and a retf to another selector (0x33; the harness's cs is 0x1b). The same failure and panic,
+/// in the same state (`check`), nothing popped before the retf's.
+#[test]
+fn tc_ops2_traps() {
+    check(
+        "tc_ops2_traps",
+        vec![
+            on_odd("insb", &[0x6c]),
+            on_odd("insd", &[0x6d]),
+            on_odd("insw", &[0x66, 0x6d]),
+            on_odd("rep insb", &[0xf3, 0x6c]),
+            on_odd("outsb", &[0x6e]),
+            on_odd("outsd", &[0x6f]),
+            on_odd("outsw", &[0x66, 0x6f]),
+            on_odd("bound eax, [esi]", &[0x62, 0x06]),
+            on_odd("into", &[0xce]),
+            on_odd("retf to 0x33", &[0xcb]),
+            on_odd("retf 8 to 0x33", &[0xca, 8, 0]),
+        ],
+        16,
+    );
+}
+
+/// aam 0 (Intel SDM vol. 2A AAM: #DE): the program's handler once a run in each mode of
+/// execution, and what it leaves carried on with (DivMode::Resume).
+#[test]
+fn tc_ops2_aam_zero() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    const N: usize = 16;
+    let body = case("", |a| {
+        a.add(ebx, 1)?;
+        a.db(&[0xd4, 0x00])?;
+        a.adc(ecx, 0)?;
+        a.mov(dword_ptr(edi + 4), eax)?;
+        a.ret()
+    })
+    .1;
+    let calls = with_div_mode(DivMode::Resume, || {
+        check("tc_ops2_aam_zero", vec![fun("aam 0", body, Vec::new())], N)
+    });
+    assert_eq!(calls as usize, 2 * N, "the handler's calls");
+}
+
+/// in, out, cli and sti in Windows code: in reads runtime::port_in at its operand's size (an
+/// empty bus is all ones; the VGA status port 3DAh has bits 0 and 3 alone, which the case
+/// masks: they follow the clock), and the others change nothing.
+#[test]
+fn tc_ops2_port_io() {
+    // Name: eax's mask of bits the instruction replaces, and their value.
+    let cases = vec![
+        case("ff:ff:in al, 60h", |a| {
+            a.db(&[0xe4, 0x60])?;
+            a.ret()
+        }),
+        case("ffff:ffff:in ax, 60h", |a| {
+            a.db(&[0x66, 0xe5, 0x60])?;
+            a.ret()
+        }),
+        case("ffffffff:ffffffff:in eax, 60h", |a| {
+            a.db(&[0xe5, 0x60])?;
+            a.ret()
+        }),
+        case("ff:f6:in al, dx (3ffh)", |a| {
+            a.mov(dx, 0x3ff)?;
+            a.db(&[0xec])?;
+            a.and(al, 0xf6)?;
+            a.ret()
+        }),
+        case("ff:0:in al, dx (3dah)", |a| {
+            a.mov(dx, 0x3da)?;
+            a.db(&[0xec])?;
+            a.and(al, 0xf6)?;
+            a.ret()
+        }),
+        case("0:0:out, cli, sti", |a| {
+            a.db(&[0xee, 0xe6, 0x60, 0xef, 0xfa, 0xfb])?;
+            a.ret()
+        }),
+    ];
+    run(
+        "tc_ops2_port_io",
+        cases,
+        |k, ctx| {
+            ctx.cpu.regs.eax = mix(k, 17) as u32;
+            ctx.cpu.regs.edx = (mix(k, 17) >> 32) as u32;
+        },
+        |name, p, c| {
+            let mut bad = Vec::new();
+            let mut it = name.split(':').map(|s| u32::from_str_radix(s, 16));
+            let (Some(Ok(mask)), Some(Ok(v))) = (it.next(), it.next()) else {
+                return vec![format!("case name {name}")];
+            };
+            want(&mut bad, "eax", c.regs[0], p.regs[0] & !mask | v);
+            want(&mut bad, "ecx", c.regs[1], p.regs[1]);
+            want(&mut bad, "ebx", c.regs[3], p.regs[3]);
+            want(&mut bad, "esp", c.regs[6], p.regs[6].wrapping_add(4));
+            want(
+                &mut bad,
+                "data window",
+                c.mem.get(..DATA_LEN as usize),
+                p.mem.get(..DATA_LEN as usize),
+            );
             bad
         },
     );

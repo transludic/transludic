@@ -608,8 +608,10 @@ fn tc_function_rejects() {
     );
 }
 
-/// Region::helper_ops (tc's coverage columns): rdtsc is a runtime helper call; a ud2 first in
-/// a block leaves for the interpreter to step it (EXIT_GAP); a plain function has neither.
+/// Region::helper_ops (tc's coverage columns): rdtsc is a runtime helper call; a ud2, first in
+/// its block or after code in it, is one too (EXIT_TRAP: tcir_trap, the interpreter step's
+/// report in place), counted in the traps column, and no interpreter step; a plain function has
+/// none; a div is a helper call (Context::divide_error in place), counted in the divide column.
 ///   0x1000: rdtsc / jnz 0x1005 / 0x1004: ret / 0x1005: ud2
 #[test]
 fn tc_helper_columns() {
@@ -624,12 +626,32 @@ fn tc_helper_columns() {
     let (r, st) = front::tcfn::lower(&f);
     verify(&r).unwrap();
     assert_eq!(st.fallbacks, 0);
-    assert_eq!(r.helper_ops(), (1, 1));
+    let h = |helpers, divide, traps, steps| HelperOps {
+        helpers,
+        divide,
+        traps,
+        steps,
+    };
+    assert_eq!(r.helper_ops(), h(2, 0, 1, 0));
+    // mov eax, [ebx] / ud2
+    let mid = tc_blocks(&[(0x1000, &[0x8b, 0x03, 0x0f, 0x0b])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        mid.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
+    verify(&r).unwrap();
+    assert_eq!(r.helper_ops(), h(1, 0, 1, 0));
     let plain = tc_blocks(&[(0x1000, &[0x8b, 0x03, 0xc3])]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> =
         plain.iter().map(|(p, v)| (*p, &v[..])).collect();
     let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
-    assert_eq!(r.helper_ops(), (0, 0));
+    assert_eq!(r.helper_ops(), h(0, 0, 0, 0));
+    // div ecx / ret
+    let div = tc_blocks(&[(0x1000, &[0xf7, 0xf1, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        div.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
+    verify(&r).unwrap();
+    assert_eq!(r.helper_ops(), h(1, 1, 0, 0));
 }
 
 /// TC_ATOMICS (issue 2529): with it on, xchg with memory lowers to the atomic swap (Op::Swap)

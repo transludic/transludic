@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -627,7 +627,17 @@ impl Lx<'_> {
             self.fcw_note();
             let tag = self.fresh("vo");
             vec_copy(&mut self.body, self.vmask, false, &tag);
-            self.ret_tc(x.kind, &pc);
+            if x.kind == EXIT_TRAP {
+                // The interpreter's step in place (runtime tcir_trap): its report and panic,
+                // or the exit to take after the instruction it ran.
+                let r = self.fresh("tr");
+                let _ = writeln!(
+                    self.body,
+                    "  %{r} = call i64 @tcir_trap(ptr %st, i32 {pc})\n  ret i64 %{r}"
+                );
+            } else {
+                self.ret_tc(x.kind, &pc);
+            }
             return;
         }
         for (off, val) in [
@@ -792,6 +802,10 @@ impl Lx<'_> {
                         self.body,
                         "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                     );
+                }
+                Op::PortIn(p) => {
+                    let p = self.val(*p);
+                    let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
                 }
                 // irops: a lock-prefixed read-modify-write (runtime tcir.rs tcir_locked).
                 Op::Locked {
@@ -972,6 +986,51 @@ impl Lx<'_> {
                         k.code()
                     );
                     vec_copy(&mut self.body, x87, true, &format!("{tag}fi"));
+                }
+                Op::DivError {
+                    bad,
+                    y,
+                    op,
+                    at,
+                    next,
+                    state,
+                } => {
+                    // Rust mode's divide-error path (tc func.rs func_divide_error): the state
+                    // and the vector locals to the runtime CPU, Context::divide_error
+                    // (`tcir_divide_error`), then on at `next` with the runtime CPU's vector
+                    // state (the front end selects its registers and flags), or out unwinding.
+                    let (b, y) = (self.val(*bad), self.val(*y));
+                    let (de, unw, back, go) = (
+                        self.fresh("de"),
+                        self.fresh("deu"),
+                        self.fresh("deb"),
+                        self.fresh("deg"),
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = icmp ne i32 {b}, 0\n  br i1 {me}c, label %{de}, label %{go}"
+                    );
+                    self.label(de);
+                    for (j, &x) in state.iter().enumerate() {
+                        let s = self.val(x);
+                        self.store_state(param_off(j as u32), &s);
+                    }
+                    // A notice an fldcw before it owes goes first, as before a call.
+                    self.fcw_note();
+                    let tag = &me[1..];
+                    vec_copy(&mut self.body, self.vmask, false, &format!("{tag}do"));
+                    let (at, next) = (*at as i32, *next as i32);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op})\n  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
+                    );
+                    // Unwinding: the runtime holds the state at the instruction (issue 2433).
+                    self.label(unw);
+                    self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
+                    self.label(back);
+                    vec_copy(&mut self.body, self.vmask, true, &format!("{tag}di"));
+                    let _ = writeln!(self.body, "  br label %{go}");
+                    self.label(go);
                 }
                 Op::Spin(false) => {
                     let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
