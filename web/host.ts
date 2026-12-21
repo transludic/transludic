@@ -2477,7 +2477,7 @@ async function main() {
   for (const [key, value] of envParams(params)) env.push([key, value]);
   // ?env.THESEUS_INPUT_URL=<url>: the scripted input from a file next to the page (envname.ts
   // inputFromUrl), for routes too long for a URL; an inline THESEUS_INPUT wins.
-  env.push(...(await inputFromUrl(env, location.href, (url) => fetch(url, { cache: "no-cache" }))));
+  env.push(...(await inputFromUrl(env, location.href, (url, init) => fetch(url, init))));
   // Code split out of the program's module (worker.ts SplitCode): each DLL's module is one of the
   // program's files (/theseus-split/<dll>.wasm, read when the program loads the DLL), so it's
   // kept in OPFS and downloaded for offline play with the game's files.
