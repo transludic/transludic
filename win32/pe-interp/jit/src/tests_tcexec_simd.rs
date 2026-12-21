@@ -524,7 +524,7 @@ fn cmov_cases() -> Vec<(String, Asm)> {
                     _ => a.fcmovnu(st0, st7)?,
                 }
                 a.fst(qword_ptr(edi + 8 * j))?;
-                a.fxch(st1)?;
+                a.fxch(st0, st1)?;
             }
             a.ret()
         }));
@@ -563,7 +563,7 @@ fn misc_cases() -> Vec<(String, Asm)> {
             a.fninit()?;
             a.fld1()?;
             a.fld(qword_ptr(esi + 0x88))?;
-            a.fadd(st0, st1)?;
+            a.fadd_2(st0, st1)?;
             a.fistp(dword_ptr(edi))?;
             a.fnstsw(word_ptr(edi + 4))?;
             a.ret()
