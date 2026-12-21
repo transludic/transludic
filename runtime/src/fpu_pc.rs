@@ -108,37 +108,75 @@ pub fn x87_to_f32(cw: u16, v: f64) -> f32 {
 /// isn't plain; a stale false only costs the full check against `*cw`, read on that path alone.
 #[inline(always)]
 pub fn x87_add_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
-    if plain { a + b } else { x87_add(*cw, a, b) }
+    if plain { a + b } else { x87_add_n(*cw, a, b) }
 }
 
 /// [`x87_sub`] given `plain` (see [`x87_add_p`]).
 #[inline(always)]
 pub fn x87_sub_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
-    if plain { a - b } else { x87_sub(*cw, a, b) }
+    if plain { a - b } else { x87_sub_n(*cw, a, b) }
 }
 
 /// [`x87_mul`] given `plain` (see [`x87_add_p`]).
 #[inline(always)]
 pub fn x87_mul_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
-    if plain { a * b } else { x87_mul(*cw, a, b) }
+    if plain { a * b } else { x87_mul_n(*cw, a, b) }
 }
 
 /// [`x87_div`] given `plain` (see [`x87_add_p`]).
 #[inline(always)]
 pub fn x87_div_p(plain: bool, cw: &u16, a: f64, b: f64) -> f64 {
-    if plain { a / b } else { x87_div(*cw, a, b) }
+    if plain { a / b } else { x87_div_n(*cw, a, b) }
 }
 
 /// [`x87_sqrt`] given `plain` (see [`x87_add_p`]).
 #[inline(always)]
 pub fn x87_sqrt_p(plain: bool, cw: &u16, a: f64) -> f64 {
-    if plain { a.sqrt() } else { x87_sqrt(*cw, a) }
+    if plain { a.sqrt() } else { x87_sqrt_n(*cw, a) }
 }
 
 /// [`x87_to_f32`] given `plain` (see [`x87_add_p`]): a plain control word rounds to nearest.
 #[inline(always)]
 pub fn x87_to_f32_p(plain: bool, cw: &u16, v: f64) -> f32 {
-    if plain { v as f32 } else { x87_to_f32(*cw, v) }
+    if plain {
+        v as f32
+    } else {
+        x87_to_f32_n(*cw, v)
+    }
+}
+
+/// The six `_p` operations' path when the function's control word isn't known to be plain: the
+/// full check, out of line, so that each x87 operation adds a call to the translated code rather
+/// than the check and the slow path's call (deusex-web issue 2620: tc's x87 functions doubled in
+/// size). Under a control word that isn't plain the slow path's call is taken anyway.
+#[inline(never)]
+fn x87_add_n(cw: u16, a: f64, b: f64) -> f64 {
+    x87_add(cw, a, b)
+}
+
+#[inline(never)]
+fn x87_sub_n(cw: u16, a: f64, b: f64) -> f64 {
+    x87_sub(cw, a, b)
+}
+
+#[inline(never)]
+fn x87_mul_n(cw: u16, a: f64, b: f64) -> f64 {
+    x87_mul(cw, a, b)
+}
+
+#[inline(never)]
+fn x87_div_n(cw: u16, a: f64, b: f64) -> f64 {
+    x87_div(cw, a, b)
+}
+
+#[inline(never)]
+fn x87_sqrt_n(cw: u16, a: f64) -> f64 {
+    x87_sqrt(cw, a)
+}
+
+#[inline(never)]
+fn x87_to_f32_n(cw: u16, v: f64) -> f32 {
+    x87_to_f32(cw, v)
 }
 
 #[cold]
