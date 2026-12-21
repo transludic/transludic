@@ -735,6 +735,23 @@ pub fn ShowWindow(
         };
         (w.visible, w.style, parent)
     });
+    // Wine: dlls/win32u/window.c window_min_maximize: a minimize of the focus window first
+    // gives the focus to its parent (a child) or to none, before WS_MINIMIZE and the move
+    // (ddraw2.c test_coop_level_mode_set: WM_KILLFOCUS, then WM_WINDOWPOSCHANGING; issue 2412);
+    // an already minimized window returns before that (is_iconic: the focus stays; issue 2489).
+    // The state change below compares with the style after WM_KILLFOCUS (Wine's old_style is
+    // set_window_style_bits' after the focus change), so a handler that minimizes the window
+    // itself leaves no second state change (issue 2490).
+    let mut old_style = before.map(|b| b.1);
+    if let Some((_, style, parent)) = before
+        && matches!(_nCmdShow, 2 | 6 | 7 | 11)
+        && style & WS_MINIMIZE == 0
+        && super::wnd::focus_window() == hWnd.to_raw()
+    {
+        let parent = if parent == DESKTOP_HWND { 0 } else { parent };
+        super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
+        old_style = super::wnd::with_window(hWnd, |w| w.style);
+    }
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
@@ -749,7 +766,7 @@ pub fn ShowWindow(
     // Some(whether the host window was activated quietly) when it ran.
     let after = super::wnd::with_window(hWnd, |w| w.style);
     let mut state_activated = None;
-    if let (Some((visible, old, _)), Some(new)) = (before, after)
+    if let (Some((visible, _, _)), Some(old), Some(new)) = (before, old_style, after)
         && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
     {
         state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
