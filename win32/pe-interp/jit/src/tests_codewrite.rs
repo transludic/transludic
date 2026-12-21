@@ -46,7 +46,25 @@ fn bwrite(ctx: &mut Context) -> Cont {
     Cont(Context::return_from_x86, 0)
 }
 
-static BLOCKS: &[(u32, ContFn)] = &[(BWRITE, bwrite)];
+/// A builtin that waits for a host thread (not a guest thread) to write B's imm32 from SRC, as
+/// a wait for an I/O completion or a loader's worker would: the guest learns of a host thread's
+/// write only through such a builtin, which moves the code epoch when it returns.
+fn bwait(ctx: &mut Context) -> Cont {
+    ctx.pop32(); // call_builtin's marker return address
+    let mut m = ctx.memory.unsafe_clone();
+    std::thread::spawn(move || {
+        let v = m.read::<u32>(SRC).to_le_bytes();
+        let at = B as usize + 1;
+        m.bytes[at..at + 4].copy_from_slice(&v);
+    })
+    .join()
+    .unwrap();
+    Cont(Context::return_from_x86, 0)
+}
+
+const BWAIT: u32 = 0x7100_0010;
+
+static BLOCKS: &[(u32, ContFn)] = &[(BWRITE, bwrite), (BWAIT, bwait)];
 
 thread_local! {
     /// This thread's runs go through the JIT (the block hook is process-wide).
@@ -343,6 +361,25 @@ fn codewrite_builtin_from_region_exit() {
             ctx.memory.write::<u32>(IAT, BWRITE);
             put(ctx, A, &|a| {
                 a.call(dword_ptr(IAT))?; // FF 15 imm32: 6 bytes
+                to_b(a)
+            })
+        },
+        A,
+        &[A, A + 6, B],
+        &[],
+        &[A],
+    );
+}
+
+/// A host thread writes the code while a builtin called from a region waits for it.
+#[test]
+fn codewrite_host_thread_under_builtin() {
+    case(
+        "host thread under a builtin",
+        |ctx| {
+            ctx.memory.write::<u32>(IAT, BWAIT);
+            put(ctx, A, &|a| {
+                a.call(dword_ptr(IAT))?;
                 to_b(a)
             })
         },
