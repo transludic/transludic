@@ -487,6 +487,31 @@ fn indirect_leaf_hints() {
 }
 
 #[test]
+fn method_initializer_hints() {
+    let hints = |code: &[u8], image: &[u8]| {
+        let rs = [a(), region(0x2000, code), c()];
+        crate::llvm::Indirect::new(&rs, image, |_| true).targets()
+    };
+    // mov [eax],0x4000 / mov edx,[ebp] / call [edx+4] / ret
+    let table = [0xc7, 0, 0, 0x40, 0, 0, 0x8b, 0x55, 0, 0xff, 0x52, 4, 0xc3];
+    let mut image = vec![0; 0x4004];
+    image[0x4000..].copy_from_slice(&0x3000u32.to_le_bytes());
+    image.extend_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(hints(&table, &image), [0x1000].into());
+    assert!(hints(&table, &image[..0x4007]).is_empty());
+    // A base near UINT_MAX cannot wrap around to an unrelated slot.
+    let mut wrap = table;
+    wrap[2..6].copy_from_slice(&0xffff_fffcu32.to_le_bytes());
+    assert!(hints(&wrap, &0x1000u32.to_le_bytes()).is_empty());
+
+    // mov [esi+8],0x1000 / mov [esi+4],0x3000 / call [eax+8] / ret
+    let slots = [
+        0xc7, 0x46, 8, 0, 0x10, 0, 0, 0xc7, 0x46, 4, 0, 0x30, 0, 0, 0xff, 0x50, 8, 0xc3,
+    ];
+    assert_eq!(hints(&slots, &[]), [0x1000].into());
+}
+
+#[test]
 fn stack_callback_hints() {
     // Pass a function pointer through two wrappers. The first gets it
     // from ESP, the second from EBP. The last call reads a frame slot.

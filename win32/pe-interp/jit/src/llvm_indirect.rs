@@ -64,6 +64,43 @@ fn sources(r: &Region, b: &Block, addr: V) -> Vec<(u32, u32)> {
     result
 }
 
+/// An object member accessed through a register or a loaded vtable.
+/// Displacements are hints only. Ignore stack pushes and absolute stores.
+fn field(b: &Block, v: V) -> Option<(V, u32)> {
+    let (base, offset) = match b.ops[v as usize] {
+        Op::Bin(Bin::Add, x, y) => (x, constant(b, y)?),
+        _ => (v, 0),
+    };
+    (offset < 32
+        && offset % 4 == 0
+        && matches!(
+            b.ops[base as usize],
+            Op::Param(0..=5 | 7) | Op::Load { size: 4, .. }
+        ))
+    .then_some((base, offset))
+}
+
+/// Constructors often install a literal callback or a pointer to a
+/// vtable. The receiver may move to a different register before the loop.
+/// Collect possible initial values by field displacement. The actual
+/// target and its dispatch-cache binding are still checked at the call.
+fn initializers(r: &Region) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut fields = BTreeMap::<u32, BTreeSet<u32>>::new();
+    for b in &r.blocks {
+        for op in &b.ops {
+            if let Op::Store {
+                size: 4, addr, val, ..
+            } = *op
+                && let Some(value) = constant(b, val)
+                && let Some((_, offset)) = field(b, addr)
+            {
+                fields.entry(offset).or_default().insert(value);
+            }
+        }
+    }
+    fields
+}
+
 /// Recognize a stack or frame displacement, including pushes since the
 /// beginning of this block. Only used to choose guarded callback hints.
 fn stack_slot(b: &Block, mut v: V) -> bool {
@@ -162,6 +199,7 @@ impl<'a> Indirect<'a> {
             {
                 continue;
             }
+            let fields = initializers(r);
             let mut budget = 2048;
             for (bi, b) in r.blocks.iter().enumerate() {
                 let Some(Op::Call(c)) = b.ops.last() else {
@@ -179,6 +217,34 @@ impl<'a> Indirect<'a> {
                             && stack_slot(b, addr)
                         {
                             candidates.extend(cb);
+                        }
+                        if let Some((base, offset)) = field(b, addr) {
+                            if let Some(values) = fields.get(&offset) {
+                                candidates.extend(
+                                    values.iter().filter(|pc| leaves.contains_key(*pc)).copied(),
+                                );
+                            }
+                            if let Op::Load {
+                                size: 4,
+                                addr: receiver,
+                                ..
+                            } = b.ops[base as usize]
+                                && let Some((_, member)) = field(b, receiver)
+                                && let Some(tables) = fields.get(&member)
+                            {
+                                for &table in tables {
+                                    if let Some(slot) = table.checked_add(offset)
+                                        && let Some(bytes) = image
+                                            .get(slot as usize..)
+                                            .and_then(|p| p.first_chunk::<4>())
+                                    {
+                                        let pc = u32::from_le_bytes(*bytes);
+                                        if leaves.contains_key(&pc) {
+                                            candidates.insert(pc);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         for (start, stride) in sources(r, b, addr) {
                             let Some(data) = image.get(start as usize..) else {
