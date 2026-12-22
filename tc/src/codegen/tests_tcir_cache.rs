@@ -155,6 +155,7 @@ fn key_covers_every_input() {
     m.llc_args.push(m.opt_args.pop().unwrap());
     for (what, c) in [
         ("opt", o),
+        ("native SSE", cfg().native_sse()),
         ("llc", l),
         ("triple", w),
         ("version", v),

@@ -41,6 +41,7 @@ pub fn hash128(parts: &[&[u8]]) -> String {
 }
 
 /// What, besides the module itself, decides an object's bytes.
+#[derive(Clone)]
 pub struct Config {
     pub opt_args: Vec<String>,
     pub llc_args: Vec<String>,
@@ -49,6 +50,15 @@ pub struct Config {
 }
 
 impl Config {
+    /// These modules already have explicit packed operations. SLP can
+    /// pack independent scalar loop PHIs, only to extract and reinsert
+    /// each lane on every trip because the SSE instructions are opaque.
+    pub fn native_sse(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.opt_args.push("-slp-min-tree-size=8".to_owned());
+        cfg
+    }
+
     /// The configuration's own hash, computed once per build.
     pub fn key(&self) -> String {
         let opt = self.opt_args.join("\0");
@@ -300,6 +310,8 @@ fn main() {
         version: version(&bin.join("opt")) + &version(&bin.join("llc")),
     };
     let ckey = cfg.key();
+    let sse = cfg.native_sse();
+    let sse_key = sse.key();
     let cache = Cache::from_env();
     // At most cargo's job count (NUM_JOBS, from -j; TCIR_LLC_JOBS overrides): a big game's
     // builds run at -j1 to bound memory.
@@ -322,10 +334,15 @@ fn main() {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(ll) = lls.get(k) else { return };
+                    let (cfg, ckey) = if ll.extension().is_some_and(|s| s == "ll-x86_64") {
+                        (&sse, &sse_key)
+                    } else {
+                        (&cfg, &ckey)
+                    };
                     let key = cache.as_ref().map(|_| {
                         let text =
                             std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
-                        object_key(&ckey, &text)
+                        object_key(ckey, &text)
                     });
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.get(key, &objs[k]) {
@@ -333,7 +350,7 @@ fn main() {
                             continue;
                         }
                     }
-                    compile(&bin, &cfg, ll, &objs[k]);
+                    compile(&bin, cfg, ll, &objs[k]);
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);
