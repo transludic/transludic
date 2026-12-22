@@ -2869,20 +2869,72 @@ fn module_tc_inner(
     s
 }
 
+/// Look for a branch around a register move, followed by a loop latch.
+/// With arbitrary entries into the move and latch LLVM cannot fold the
+/// branch to a select. This only guides cloning. LLVM still has to prove
+/// the select and check memory dependencies before vectorizing the loop.
+fn conditional_move_loop(r: &Region) -> bool {
+    r.blocks.iter().enumerate().any(|(i, block)| {
+        let [.., Op::BrIf(_, Target::Block(a)), Op::Br(Target::Block(b))] = &block.ops[..] else {
+            return false;
+        };
+        for (via, join) in [(a, b), (b, a)] {
+            let [moves @ .., Op::Br(Target::Block(next))] = &r.blocks[via.to as usize].ops[..]
+            else {
+                continue;
+            };
+            if next.to != join.to
+                || !moves
+                    .iter()
+                    .all(|op| matches!(op, Op::Param(_) | Op::Const(_)))
+            {
+                continue;
+            }
+            if r.blocks[join.to as usize]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::BrIf(_, Target::Block(edge)) if edge.to as usize == i))
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// The dispatch switch supplies arbitrary input registers to every loop
 /// header, hiding constant trip counts and pointer relationships. Keep a
-/// single-entry version for small packed loops and direct recursion. Bound
+/// single-entry version for selected loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
 fn primary_entry(r: &Region) -> Option<usize> {
-    if r.entries.len() < 2 || r.blocks.len() > 24 || vec_mask(r) & TC_X87 != 0 {
+    if r.entries.len() < 2 || r.blocks.len() > 32 {
+        return None;
+    }
+    let mask = vec_mask(r);
+    if mask & TC_X87 != 0 {
         return None;
     }
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let ops = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    // Branches around moves add short blocks. Allow a few extra blocks
+    // for these integer loops, with a tighter limit on total operations.
+    if mask == 0
+        && !r.split
+        && ops <= 1024
+        && conditional_move_loop(r)
+        && r.blocks
+            .iter()
+            .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
+    {
+        return Some(entry);
+    }
+    if r.blocks.len() > 24 {
+        return None;
+    }
     if !r.split
         && r.blocks.len() == 2
         && ops <= 384
-        && vec_mask(r) == 0
+        && mask == 0
         && matches!(r.blocks[entry].ops.last(), Some(Op::Call(c)) if c.cont.is_some()
              && matches!(r.blocks[entry].ops[c.exit.pc as usize], Op::Const(t) if t != r.pc))
         && ranges::stack_frame(&r.blocks[entry])

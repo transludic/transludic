@@ -3046,6 +3046,50 @@ fn tc_dead_flags_loop() {
 }
 
 #[test]
+fn tc_conditional_move_loop_entry() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        let mut store = a.create_label();
+        a.mov(ecx, 19)?;
+        a.set_label(&mut top)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.add(eax, ebx)?;
+        a.mov(edx, dword_ptr(edi))?;
+        a.cmp(eax, edx)?;
+        a.jle(store)?;
+        a.mov(eax, edx)?;
+        a.set_label(&mut store)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.add(esi, 4)?;
+        a.add(edi, 4)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_conditional_move_loop_entry",
+        vec![fun("signed minimum", body, vec![])],
+        32,
+        &Hooks {
+            prep: &|k, ctx| {
+                // Separate arrays, identical pointers, and loop-carried
+                // dependencies in both directions must all remain valid.
+                ctx.cpu.regs.esi = DATA + 4;
+                ctx.cpu.regs.edi = DATA + [0, 4, 8, 0x80][k % 4];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (hot, fallback) = ll.split_once("define internal i64").unwrap();
+            assert!(hot.contains("icmp eq i32 %pc_in"));
+            assert!(!hot.contains("switch i32 %pc_in"));
+            assert!(fallback.contains("switch i32 %pc_in"));
+        },
+    );
+}
+
+#[test]
 fn tc_packed_loop_entry() {
     let body = b(|a| {
         let mut top = a.create_label();
