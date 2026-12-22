@@ -723,6 +723,19 @@ pub(crate) fn check_ir(
     exact: bool,
     inspect: impl FnOnce(&str),
 ) {
+    check_target(name, cases, runs, hooks, exact, false, inspect);
+}
+
+/// Also exercise the x86-64 module with the host-instruction oracle.
+pub(crate) fn check_target(
+    name: &str,
+    cases: Vec<Fun>,
+    runs: usize,
+    hooks: &Hooks,
+    exact: bool,
+    native_sse: bool,
+    inspect: impl FnOnce(&str),
+) {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let mut slot = 0u32;
@@ -814,7 +827,7 @@ pub(crate) fn check_ir(
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
-    let ll = llvm::module_tc_x87(&refs, &resolve, exact);
+    let ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
     inspect(&ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;

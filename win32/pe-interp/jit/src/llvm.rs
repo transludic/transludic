@@ -111,6 +111,7 @@ struct Lx<'a> {
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
+    native_sse: bool,
     /// Base registers checked for non-wrapping m64 displacements.
     m64_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
@@ -917,6 +918,21 @@ impl Lx<'_> {
                         Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
+                        if self.native_sse {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float"
+                            );
+                            sse_op(
+                                &mut self.body,
+                                &me,
+                                &f[1..],
+                                false,
+                                &format!("{me}fx"),
+                                &format!("{me}fy"),
+                            );
+                            continue;
+                        }
                         if self.tc.is_some() {
                             let _ = writeln!(
                                 self.body,
@@ -1247,6 +1263,11 @@ impl Lx<'_> {
                 // irsimd: sqrtss, sqrtps: x86's NaN when the result is one (ir::Op::F32Sqrt).
                 Op::F32Sqrt(x) => {
                     let x = self.val(*x);
+                    if self.native_sse {
+                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                        sse_op(&mut self.body, &me, "sqrt", false, "", &format!("{me}f"));
+                        continue;
+                    }
                     if self.tc.is_some() {
                         let _ = writeln!(
                             self.body,
@@ -1284,7 +1305,7 @@ impl Lx<'_> {
                 Op::Packed { op, wide, a, b } => {
                     let a = a.map(|x| self.val(x));
                     let b = b.map(|x| self.val(x));
-                    packed(&mut self.body, &me, *op, *wide, &a, &b);
+                    packed(&mut self.body, &me, *op, *wide, &a, &b, self.native_sse);
                 }
                 Op::PackedLane { of, lane } => {
                     // The result vector `packed` named after its op: verify checks it is one.
@@ -1550,7 +1571,7 @@ impl Lx<'_> {
 }
 
 pub fn emit(out: &mut String, r: &Region) {
-    emit_with(out, r, None, &mut Vec::new(), X87Mode::Exact);
+    emit_with(out, r, None, &mut Vec::new(), X87Mode::Exact, false);
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
@@ -1579,6 +1600,37 @@ pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
 
+/// The guest and x86-64 have identical SSE NaN semantics. Tie the first
+/// input to the destination so even commutative ops keep the first NaN's
+/// payload. The asm has no memory effects and touches no integer flags.
+/// A scalar result exposes only the low lane of the physical XMM register.
+fn sse_op(s: &mut String, me: &str, op: &str, packed: bool, a: &str, b: &str) {
+    let (t, suffix) = if packed {
+        ("<4 x float>", "ps")
+    } else {
+        ("float", "ss")
+    };
+    if op == "sqrt" {
+        let _ = writeln!(
+            s,
+            r#"  {me}r = call {t} asm "sqrt{suffix} $1, $0", "=x,x"({t} {b})"#
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            r#"  {me}r = call {t} asm "{op}{suffix} $2, $0", "=x,0,x"({t} {a}, {t} {b})"#
+        );
+    }
+    if packed {
+        let _ = writeln!(
+            s,
+            "  {me}v = bitcast {t} {me}r to <4 x i32>\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+        );
+    } else {
+        let _ = writeln!(s, "  {me} = bitcast float {me}r to i32");
+    }
+}
+
 fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
     let n = lanes.len();
     let mut prev = "poison".to_string();
@@ -1595,7 +1647,15 @@ fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
 /// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their lanes, its
 /// result as dwords in `{me}v` and dword 0 in `{me}` (`PackedLane` reads the rest). LLVM keeps a
 /// chain of these in vector registers: an insert of every extracted lane folds away.
-fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: &[String; 4]) {
+fn packed(
+    s: &mut String,
+    me: &str,
+    op: Packed,
+    wide: bool,
+    a: &[String; 4],
+    b: &[String; 4],
+    native_sse: bool,
+) {
     use crate::ir::Packed::*;
     let n = if wide { 4usize } else { 2 };
     let dv = format!("<{n} x i32>");
@@ -1623,17 +1683,22 @@ fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: 
     let mut rt = t.clone();
     match op {
         AddPs | SubPs | MulPs | DivPs | SqrtPs => {
+            let f = match op {
+                AddPs => "add",
+                SubPs => "sub",
+                MulPs => "mul",
+                DivPs => "div",
+                _ => "sqrt",
+            };
+            if native_sse {
+                sse_op(s, me, f, true, &p, &q);
+                return;
+            }
             let args = if op == SqrtPs {
                 let _ = writeln!(s, "  {me}r = call {t} @llvm.sqrt.v4f32({t} {q})");
                 format!("{dv} {me}b3, {dv} zeroinitializer")
             } else {
-                let f = match op {
-                    AddPs => "fadd",
-                    SubPs => "fsub",
-                    MulPs => "fmul",
-                    _ => "fdiv",
-                };
-                let _ = writeln!(s, "  {me}r = {f} {t} {p}, {q}");
+                let _ = writeln!(s, "  {me}r = f{f} {t} {p}, {q}");
                 format!("{dv} {me}a3, {dv} {me}b3")
             };
             let _ = writeln!(
@@ -1873,6 +1938,17 @@ pub fn module_tc_x87(
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
 ) -> String {
+    module_tc_target(regions, resolve, exact, false)
+}
+
+/// A target-specific variant is only needed for single-precision arithmetic.
+/// Use the build target, never the architecture of the host running tc.
+pub fn module_tc_target(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    exact: bool,
+    native_sse: bool,
+) -> String {
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
@@ -1888,12 +1964,19 @@ pub fn module_tc_x87(
         let mode = if exact || vec_mask(r) & TC_X87 == 0 {
             X87Mode::Exact
         } else if let Some(plan) = x87win::fixed_loop(r) {
-            emit_with(&mut s, r, Some(resolve), &mut decls, X87Mode::Fixed(&plan));
+            emit_with(
+                &mut s,
+                r,
+                Some(resolve),
+                &mut decls,
+                X87Mode::Fixed(&plan),
+                native_sse,
+            );
             X87Mode::OtherEntry
         } else {
             X87Mode::Windows
         };
-        emit_with(&mut s, r, Some(resolve), &mut decls, mode);
+        emit_with(&mut s, r, Some(resolve), &mut decls, mode, native_sse);
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
@@ -1978,6 +2061,7 @@ fn emit_with<'a>(
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     decls: &mut Vec<String>,
     mode: X87Mode<'_>,
+    native_sse: bool,
 ) {
     let mut slow = String::new();
     let mut scratch = 0;
@@ -2100,6 +2184,7 @@ fn emit_with<'a>(
     for bi in 0..r.blocks.len() {
         let mut lx = Lx {
             m64_bases: 0,
+            native_sse,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,
             bi,

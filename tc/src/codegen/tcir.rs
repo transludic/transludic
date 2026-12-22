@@ -893,7 +893,7 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if n.ends_with(".ll") && !names.contains(&n) {
+                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64")) && !names.contains(&n) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -1013,11 +1013,17 @@ pub(crate) fn modules<'a>(
     // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
     // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
     let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
-    regions.iter().map(move |r| {
-        (
-            format!("t_{:x}.ll", r.pc),
-            llvm::module_tc_x87(&[r], resolve, exact),
-        )
+    regions.iter().flat_map(move |r| {
+        let ll = llvm::module_tc_x87(&[r], resolve, exact);
+        // Keep the ordinary .ll portable. Only functions with SSE payload
+        // repairs need a second version, selected at cargo build time.
+        let native = (ll.contains("@tcir_result32(") || ll.contains("@tcir_result4(")).then(|| {
+            (
+                format!("t_{:x}.ll-x86_64", r.pc),
+                llvm::module_tc_target(&[r], resolve, exact, true),
+            )
+        });
+        std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })
 }
 

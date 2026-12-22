@@ -258,3 +258,28 @@ fn cache_evicts_least_recently_used() {
     assert_eq!(small.evict(Duration::from_secs(3600)), (0, 0));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn sse_variant_selected_by_build_target() {
+    use super::tcir_build::module_sources;
+    let d = scratch("sse");
+    let addps = region(0x4000, &[0x0f, 0x58, 0xc1, 0xc3]);
+    let m = texts(&[a(), addps]);
+    assert_eq!(m.len(), 3);
+    assert!(m["t_4000.ll"].contains("@tcir_result4("));
+    assert!(m["t_4000.ll-x86_64"].contains("asm \"addps"));
+    for (n, ll) in &m {
+        std::fs::write(d.join(n), ll).unwrap();
+    }
+    for (target, name) in [
+        ("x86_64-unknown-linux-gnu", "t_4000.ll-x86_64"),
+        ("aarch64-apple-darwin", "t_4000.ll"),
+        ("wasm32-unknown-unknown", "t_4000.ll"),
+    ] {
+        assert_eq!(
+            module_sources(&d, target),
+            [d.join("t_1000.ll"), d.join(name)]
+        );
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}

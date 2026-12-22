@@ -221,6 +221,30 @@ fn version(tool: &Path) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+/// Select before hashing. Both variants have the same object filename,
+/// and every cross build still sees the portable source by default.
+pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
+    let mut lls = Vec::new();
+    let mut native = HashSet::new();
+    for entry in std::fs::read_dir(dir).expect("ir/") {
+        let path = entry.expect("ir/ entry").path();
+        match path.extension().and_then(|s| s.to_str()) {
+            Some("ll") => lls.push(path),
+            Some("ll-x86_64") if target.starts_with("x86_64-") => {
+                native.insert(path.with_extension("ll"));
+            }
+            _ => {}
+        }
+    }
+    lls.sort();
+    for path in &mut lls {
+        if native.contains(path) {
+            path.set_extension("ll-x86_64");
+        }
+    }
+    lls
+}
+
 fn main() {
     let t0 = Instant::now();
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("build.rs: no {k}"));
@@ -253,13 +277,7 @@ fn main() {
                 .join("bin")
         }
     };
-    let mut lls: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .expect("ir/")
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "ll"))
-        .collect();
-    lls.sort();
+    let lls = module_sources(&dir, &target);
     let wasm = target.starts_with("wasm32");
     let triple = if wasm {
         "wasm32-unknown-unknown".to_string()

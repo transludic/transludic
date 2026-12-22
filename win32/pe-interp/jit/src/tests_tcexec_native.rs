@@ -491,7 +491,7 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
     let mut n = 0;
     while !cases.is_empty() {
         let rest = cases.split_off(cases.len().min(24));
-        check_hooked(
+        crate::tests_tcexec_fns::check_target(
             &format!("{name}_{n}"),
             std::mem::replace(&mut cases, rest),
             runs,
@@ -499,6 +499,9 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
                 prep: &prep,
                 oracle: &oracle,
             },
+            false,
+            cfg!(target_arch = "x86_64"),
+            |_| {},
         );
         n += 1;
     }
@@ -517,6 +520,10 @@ fn tc_native_ps() {
             (Sqrtss_xmm_xmmm32, &[]),
             (Sqrtps_xmm_xmmm128, &[]),
             (Addps_xmm_xmmm128, &[]),
+            (Addss_xmm_xmmm32, &[]),
+            (Subps_xmm_xmmm128, &[]),
+            (Subss_xmm_xmmm32, &[]),
+            (Mulps_xmm_xmmm128, &[]),
             (Mulss_xmm_xmmm32, &[]),
             (Minps_xmm_xmmm128, &[]),
             (Cmpss_xmm_xmmm32_imm8, PRED),
