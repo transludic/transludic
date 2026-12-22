@@ -2575,3 +2575,31 @@ fn tc_packed_nan_path() {
         },
     );
 }
+
+#[test]
+fn tc_dirty_registers() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        let mut done = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.test(eax, eax)?;
+        a.jz(done)?;
+        a.add(edx, eax)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_dirty_registers",
+        vec![fun("dirty register through back edge", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            // ecx, edx, esp and flags. eax and the other inputs stay in the CPU.
+            assert_eq!(ll.matches("  store i32 ").count(), 4);
+        },
+    );
+}

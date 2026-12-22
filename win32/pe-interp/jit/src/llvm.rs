@@ -109,6 +109,8 @@ struct Lx<'a> {
     /// target block -> (predecessor label, argument operands)
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
     n: u32,
+    /// Block parameters that may differ from their CPU slots.
+    dirty: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -792,11 +794,18 @@ impl Lx<'_> {
             (kind as u64) << 32
         );
     }
-    fn exit(&mut self, x: &Exit) {
-        for (k, &v) in x.state.iter().enumerate() {
-            let s = self.val(v);
-            self.store_state(param_off(k as u32), &s);
+    fn commit_state(&mut self, state: &[V; NP]) {
+        let writes = self.dirty | changed_args(&self.r.blocks[self.bi], state);
+        for (k, &v) in state.iter().enumerate() {
+            if writes & (1 << k) != 0 {
+                let s = self.val(v);
+                self.store_state(param_off(k as u32), &s);
+            }
         }
+    }
+
+    fn exit(&mut self, x: &Exit) {
+        self.commit_state(&x.state);
         if self.tc.is_some() {
             let pc = self.val(x.pc);
             self.fcw_note();
@@ -1486,10 +1495,7 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
-        for (j, &x) in c.exit.state.iter().enumerate() {
-            let s = self.val(x);
-            self.store_state(param_off(j as u32), &s);
-        }
+        self.commit_state(&c.exit.state);
         let next = c.exit.next as i32;
         let esp = self.val(c.exit.state[6]);
         let _ = writeln!(
@@ -1916,6 +1922,54 @@ enum X87Mode<'a> {
     OtherEntry,
 }
 
+/// Parameters passed through in the same slot retain their incoming
+/// dirty bit. A new value (including a copy of a different slot) sets it.
+fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
+    let mut changed = 0;
+    for (k, &v) in args.iter().enumerate() {
+        if !matches!(block.ops[v as usize], Op::Param(n) if n as usize == k) {
+            changed |= 1 << k;
+        }
+    }
+    changed
+}
+
+/// tc loads parameters from the CPU at every external entry and call
+/// continuation. Only ordinary edges can carry uncommitted values.
+/// Invalidate a whole block if it can modify the CPU behind our back.
+fn dirty_params(r: &Region) -> Vec<u32> {
+    let mut dirty = vec![0; r.blocks.len()];
+    let mut edges = vec![Vec::new(); r.blocks.len()];
+    let mut work = Vec::new();
+    for (i, block) in r.blocks.iter().enumerate() {
+        for op in &block.ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    let to = e.to as usize;
+                    edges[i].push(to);
+                    dirty[to] |= changed_args(block, &e.args);
+                }
+                Op::StoreState(off, _) if (0..NP as u32).any(|k| param_off(k) == *off) => {
+                    dirty[i] = u32::MAX;
+                }
+                Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => dirty[i] = u32::MAX,
+                _ if op.is_helper() => dirty[i] = u32::MAX,
+                _ => {}
+            }
+        }
+    }
+    work.extend((0..dirty.len()).rev().filter(|&i| dirty[i] != 0));
+    while let Some(i) = work.pop() {
+        for &to in &edges[i] {
+            if dirty[i] & !dirty[to] != 0 {
+                dirty[to] |= dirty[i];
+                work.push(to);
+            }
+        }
+    }
+    dirty
+}
+
 fn emit_with<'a>(
     out: &mut String,
     r: &'a Region,
@@ -2040,8 +2094,10 @@ fn emit_with<'a>(
             );
         }
     }
+    let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
         let mut lx = Lx {
+            dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,
             bi,
             body: String::new(),
