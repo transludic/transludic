@@ -143,6 +143,8 @@ pub use hardlink::*;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
+mod tests_getfiletype;
+#[cfg(test)]
 mod tests_k32c;
 #[cfg(test)]
 mod tests_k32d;
