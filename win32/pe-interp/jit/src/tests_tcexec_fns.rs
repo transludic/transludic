@@ -3447,7 +3447,20 @@ fn tc_leaf_wrapper() {
         .iter()
         .map(|(pc, v)| (*pc, &v[..]))
         .collect::<Vec<_>>();
-    let f = front::tcfn::form(CODE, &refs).unwrap();
+    let with_spin = |pc, every| {
+        front::tcfn::form(CODE, &refs)
+            .unwrap()
+            .with_spins([(pc, every)].into())
+    };
+    // The single counted check in a return block can never fire.
+    // An unconditional helper or a check in a continuing block stays out.
+    assert!(!llvm::tc_return_leaf(
+        &front::tcfn::lower(&with_spin(CODE + 1, true)).0
+    ));
+    assert!(!llvm::tc_return_leaf(
+        &front::tcfn::lower(&with_spin(CODE, false)).0
+    ));
+    let f = with_spin(CODE + 1, false);
     let r = front::tcfn::lower(&f).0;
     assert!(llvm::tc_return_leaf(&r));
     let (counted, _) = front::tcfn::lower(&f.with_count(true));
