@@ -298,3 +298,36 @@ fn recursive_x87_paths() {
         },
     );
 }
+
+#[test]
+fn primary_loop_with_multiple_calls() {
+    use crate::tests_tcexec_fns::{CODE, SPAN};
+    let (name, code) = case("resume after either call in a loop", |a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 4)?;
+        a.set_label(&mut again)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.add(ebx, eax)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let callee = case("adjust accumulator", |a| {
+        a.add(eax, ecx)?;
+        a.ret()
+    })
+    .1;
+    check_ir(
+        "primary_loop_with_multiple_calls",
+        vec![fun(&name, code, vec![callee])],
+        8,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(!hot.contains("switch i32 %pc_in"));
+            assert!(hot.contains("tail call i64 @t_1000_windows"));
+        },
+    );
+}

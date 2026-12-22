@@ -2433,10 +2433,11 @@ fn primary_entry(r: &Region) -> Option<usize> {
     {
         return Some(entry);
     }
-    if r.blocks.len() > 8 || ops > 512 {
+    let short = r.blocks.len() <= 8 && ops <= 512;
+    if !short && (r.split || ops > 2048) {
         return None;
     }
-    let (mut packed, mut back) = (false, false);
+    let (mut packed, mut back, mut calls) = (false, false, 0);
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
@@ -2444,14 +2445,20 @@ fn primary_entry(r: &Region) -> Option<usize> {
                     back |= e.to as usize <= i
                 }
                 Op::Packed { wide: true, .. } => packed = true,
-                Op::Call(c) if matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) => {
-                    return Some(entry);
+                Op::Call(c) => {
+                    if short && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
+                        return Some(entry);
+                    }
+                    calls += 1;
                 }
                 _ => {}
             }
         }
     }
-    (packed && back).then_some(entry)
+    // Keep entry dispatch out of loops with several calls. A normal
+    // return goes straight to its continuation. Only trampoline re-entry
+    // needs the arbitrary-PC path and its independent register inputs.
+    (back && ((short && packed) || (!r.split && (2..=8).contains(&calls)))).then_some(entry)
 }
 
 enum EntryMode<'a> {
