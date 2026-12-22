@@ -1537,6 +1537,36 @@ fn tc_divide() {
     });
 }
 
+#[test]
+fn tc_divide_wide_quotient() {
+    let body = b(|a| {
+        let mut finish = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(finish)?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.mov(ebx, eax)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.div(ecx)?;
+        a.mov(edx, ebx)?;
+        a.set_label(&mut finish)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_divide_wide_quotient",
+        vec![fun("wide unsigned quotient", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let (hot, cold) = ll.split_once("define internal").unwrap();
+            assert_eq!(hot.matches("call i32 @tcir_divide_error").count(), 2);
+            assert!(!hot.contains("switch i32 %pc_in"));
+            assert!(cold.contains("switch i32 %pc_in"));
+        },
+    );
+}
+
 /// No divide error goes back to the interpreter, as Rust mode never does: every div and idiv
 /// of the divide cases lowers with its Op::DivError, no exit of the region is an EXIT_NEXT or
 /// EXIT_GAP at one (the interpreter fallback the IR had), and helper_ops counts each in its

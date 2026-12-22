@@ -2372,14 +2372,33 @@ fn module_tc_inner(
 /// single-entry version for small packed loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
 fn primary_entry(r: &Region) -> Option<usize> {
-    if r.entries.len() < 2
-        || r.blocks.len() > 8
-        || vec_mask(r) & TC_X87 != 0
-        || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 512
-    {
+    if r.entries.len() < 2 || r.blocks.len() > 24 || vec_mask(r) & TC_X87 != 0 {
         return None;
     }
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
+    let ops = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    // Integer division helpers split a wide quotient across two divs.
+    // Their fault edges and register reloads inflate the IR. Give these
+    // leaves a little more room so the common path need not load every
+    // alternate entry's arguments and jump through a dispatch table.
+    if !r.split
+        && ops <= 1024
+        && r.blocks.iter().any(|b| {
+            b.ops
+                .iter()
+                .filter(|op| matches!(op, Op::DivError { op: 4, .. }))
+                .nth(1)
+                .is_some()
+        })
+        && r.blocks
+            .iter()
+            .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
+    {
+        return Some(entry);
+    }
+    if r.blocks.len() > 8 || ops > 512 {
+        return None;
+    }
     let (mut packed, mut back) = (false, false);
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
