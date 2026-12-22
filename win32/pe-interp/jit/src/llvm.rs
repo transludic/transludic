@@ -175,6 +175,8 @@ struct Lx<'a> {
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
+    /// The original loop block dominates its nonfaulting copy.
+    divisor_source: Option<usize>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
@@ -212,15 +214,18 @@ struct Lx<'a> {
 
 impl Lx<'_> {
     fn val(&self, v: V) -> String {
-        let ops = &self.r.blocks[self.bi].ops;
+        self.val_at(self.bi, v)
+    }
+    fn val_at(&self, bi: usize, v: V) -> String {
+        let ops = &self.r.blocks[bi].ops;
         match ops.get(v as usize) {
             Some(Op::Const(c)) => format!("{}", *c as i32),
-            Some(Op::Param(k)) => format!("%b{}_p{k}", self.bi),
-            _ if self.copy_flags.is_some_and(|first| v >= first) => {
+            Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
+            _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
-            _ if self.fast.contains(&(v as usize)) => format!("%b{}_v{v}fast", self.bi),
-            _ => format!("%b{}_v{v}", self.bi),
+            _ if bi == self.bi && self.fast.contains(&(v as usize)) => format!("%b{bi}_v{v}fast"),
+            _ => format!("%b{bi}_v{v}"),
         }
     }
     fn fresh(&mut self, what: &str) -> String {
@@ -3087,6 +3092,11 @@ fn emit_with<'a>(
         EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
         _ => Vec::new(),
     };
+    let divided = match mode {
+        EntryMode::Windows | EntryMode::Exact if tc.is_some() => division::loop_copy(r),
+        _ => None,
+    };
+    let r = divided.as_ref().map_or(r, |(_, copy)| copy);
     let dirty = tc.map(|_| dirty_params(r, &forwarded, callbacks));
     let copy = match mode {
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
@@ -3113,6 +3123,9 @@ fn emit_with<'a>(
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
             integer_leaf,
+            divisor_source: divided
+                .as_ref()
+                .and_then(|(source, copy)| (bi + 1 == copy.blocks.len()).then_some(*source)),
             reusable: &reusable,
             copy_flags: None,
             private_regs: false,

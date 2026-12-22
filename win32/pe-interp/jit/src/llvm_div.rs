@@ -7,7 +7,19 @@ impl Lx<'_> {
     /// on the exceptional path keep the old wrapped quotient and zero
     /// remainder. LLVM can share the guard with the DivError branch.
     pub(super) fn signed_div32(&mut self, me: &str, part: DivPart, lo: V, d: V) {
-        let (x, d) = (self.val(lo), self.val(d));
+        let x = self.val(lo);
+        if let Some(source) = self.divisor_source {
+            // Use exactly the SSA value tested on entry to the copy.
+            let d = self.val_at(source, d);
+            let op = match part {
+                DivPart::Quot => "sdiv",
+                DivPart::Rem => "srem",
+                DivPart::Ok => unreachable!("loop_copy replaced the fault predicate"),
+            };
+            let _ = writeln!(self.body, "  {me} = {op} i32 {x}, {d}");
+            return;
+        }
+        let d = self.val(d);
         let _ = writeln!(
             self.body,
             "  {me}min = icmp eq i32 {x}, -2147483648
@@ -250,4 +262,131 @@ impl Lx<'_> {
         self.ops(a.fault..ops.len(), None);
         Some(())
     }
+}
+
+/// A read-only self-loop can keep its divide-error edges outside the
+/// steady state. The normal back edge must preserve each divisor. Follow
+/// the register reload selects only under a guard that no handler ran.
+fn stable_divisors(ops: &[Op], edge: &Edge) -> Option<(Vec<V>, Vec<V>)> {
+    let mut bad = Vec::new();
+    for op in ops {
+        if let Op::DivError {
+            bad: x, op: 0x104, ..
+        } = *op
+        {
+            let Op::Eqz(ok) = ops[x as usize] else {
+                return None;
+            };
+            if !matches!(
+                ops[ok as usize],
+                Op::Div {
+                    part: DivPart::Ok,
+                    ..
+                }
+            ) {
+                return None;
+            }
+            bad.push(x);
+        }
+    }
+    if bad.is_empty() || bad.len() > 8 {
+        return None;
+    }
+    let mut stable = vec![false; ops.len()];
+    let mut divisors = Vec::new();
+    for (v, op) in ops.iter().enumerate() {
+        stable[v] = match *op {
+            Op::Param(k) => matches!(
+                ops[normal(ops, edge.args[k as usize], &bad) as usize],
+                Op::Param(reg) if k == reg
+            ),
+            Op::Const(_) => true,
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Shl | Bin::ShrS | Bin::And, a, b) => {
+                stable[a as usize] && stable[b as usize]
+            }
+            Op::Load { addr, .. } => stable[addr as usize],
+            Op::Select(c, _, value) if bad.contains(&c) => stable[value as usize],
+            Op::Div {
+                signed: true,
+                hi,
+                lo,
+                d,
+                ..
+            } => {
+                let Op::Bin(Bin::ShrS, x, n) = ops[hi as usize] else {
+                    return None;
+                };
+                if !stable[d as usize] || x != lo || !matches!(ops[n as usize], Op::Const(31)) {
+                    return None;
+                }
+                if !divisors.contains(&d) {
+                    divisors.push(d);
+                }
+                false
+            }
+            Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Bin(..)
+            | Op::LoadState(_)
+            | Op::Select(..)
+            | Op::DivError { op: 0x104, .. } => false,
+            _ => return None,
+        };
+    }
+    Some((bad, divisors))
+}
+
+/// Run the first iteration with the ordinary handlers. Only enter the
+/// clone if none fired and every divisor excludes both 0 and -1. Read-only
+/// loads from invariant addresses remain stable until we leave this loop.
+/// No loads are speculated before the first iteration or replayed on error.
+pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
+    let (i, bad, divisors) = r.blocks.iter().enumerate().find_map(|(i, block)| {
+        let [body @ .., Op::BrIf(_, Target::Block(e)), Op::Br(_)] = &block.ops[..] else {
+            return None;
+        };
+        if e.to as usize != i || e.poll.is_some() || body.len() > 384 {
+            return None;
+        }
+        let (bad, divisors) = stable_divisors(body, e)?;
+        Some((i, bad, divisors))
+    })?;
+    let mut copy = r.clone();
+    let to = copy.blocks.len() as B;
+    let mut body = r.blocks[i].clone();
+    for op in &mut body.ops {
+        match op {
+            Op::Div {
+                part: DivPart::Ok, ..
+            } => *op = Op::Const(1),
+            Op::DivError { .. } => *op = Op::Const(0),
+            Op::BrIf(_, Target::Block(e)) => e.to = to,
+            _ => {}
+        }
+    }
+    let ops = &mut copy.blocks[i].ops;
+    let exit = ops.pop()?;
+    let back = ops.pop()?;
+    let Op::BrIf(cond, Target::Block(ref edge)) = back else {
+        return None;
+    };
+    let mut add = |op| {
+        ops.push(op);
+        (ops.len() - 1) as V
+    };
+    let one = add(Op::Const(1));
+    let mut skip = add(Op::Eqz(cond));
+    for v in bad {
+        skip = add(Op::Bin(Bin::Or, skip, v));
+    }
+    for d in divisors {
+        let next = add(Op::Bin(Bin::Add, d, one));
+        let special = add(Op::Bin(Bin::LeU, next, one));
+        skip = add(Op::Bin(Bin::Or, skip, special));
+    }
+    let fast = add(Op::Eqz(skip));
+    add(Op::BrIf(fast, Target::Block(Edge { to, ..edge.clone() })));
+    ops.extend([back, exit]);
+    copy.blocks.push(body);
+    Some((i, copy))
 }

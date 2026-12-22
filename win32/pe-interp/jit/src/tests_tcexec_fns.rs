@@ -1688,6 +1688,64 @@ fn tc_divide_wide_quotient() {
 }
 
 #[test]
+fn tc_divide_loop() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    for change in 0..3 {
+        let body = b(move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 4)?;
+            a.xor(edi, edi)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi + edi * 4))?;
+            a.cdq()?;
+            a.idiv(dword_ptr(esi + 0x34))?;
+            a.cdq()?;
+            a.idiv(ebx)?;
+            match change {
+                1 => a.inc(ebx)?,
+                2 => a.inc(dword_ptr(esi + 0x34))?,
+                _ => (),
+            }
+            a.inc(edi)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                &format!("tc_divide_loop_{change}"),
+                vec![fun("read-only division loop", body, vec![])],
+                6,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        // A later dividend can fault even after one clean
+                        // iteration with -1. A resuming handler can change
+                        // both divisors before the following iteration.
+                        ctx.cpu.regs.ebx = [3, 3, u32::MAX, 3, 0, 5][k];
+                        let divisor = [2, u32::MAX, 1, 0, 3, 7][k];
+                        let data = ctx.cpu.regs.esi;
+                        ctx.memory.write::<u32>(data + 0x34, divisor);
+                        for (i, x) in [40, i32::MIN, -90, 35].into_iter().enumerate() {
+                            ctx.memory.write::<i32>(data + 4 * i as u32, x);
+                        }
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| {
+                    assert_eq!(ll.matches("call i32 @tcir_divide_error(").count(), 2);
+                    assert_eq!(
+                        ll.matches("sdiv i32").count(),
+                        if change == 0 { 4 } else { 2 }
+                    );
+                },
+            );
+        });
+        assert!(calls > 0);
+    }
+}
+
+#[test]
 fn tc_divide_sign_extension() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Changing the low half after CDQ can change the sign and requires
