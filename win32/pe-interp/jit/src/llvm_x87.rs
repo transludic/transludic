@@ -199,6 +199,36 @@ struct Window {
     outputs: Vec<V>,
 }
 
+fn terminal_arithmetic(ops: &[Op]) -> Option<(Window, &Exit, &[Op])> {
+    let (Op::Br(Target::Out(exit)), prefix) = ops.split_last()? else {
+        return None;
+    };
+    // Materializing the block parameters on the cold edge must
+    // not affect an explicit load of the original CPU slots. Reserve
+    // the second return sequence for substantial arithmetic windows.
+    if exit.kind != EXIT_RET
+        || prefix.iter().any(|op| {
+            barrier(op) || matches!(op, Op::Count(_) | Op::LoadState(_) | Op::StoreState(..))
+        })
+        || prefix
+            .iter()
+            .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
+            .nth(2)
+            .is_none()
+    {
+        return None;
+    }
+    let w = Window::new(ops, 0..prefix.len())?;
+    if w.directed_suffix(ops).is_some() {
+        return None;
+    }
+    Some((w, exit, prefix))
+}
+
+pub(super) fn arithmetic_leaf(r: &Region) -> bool {
+    matches!(r.blocks.as_slice(), [b] if r.slots == 0 && vec_mask(r) == TC_X87 && terminal_arithmetic(&b.ops).is_some())
+}
+
 impl Window {
     // Transfers and comparisons do not consult the guest rounding mode or
     // precision. Keep the stack bounds check, including on side entries.
@@ -974,32 +1004,10 @@ impl Lx<'_> {
     // neither an escaping vector allocation nor a live-out argument buffer.
     fn terminal_window(&mut self) -> Option<()> {
         let ops = &self.r.blocks[self.bi].ops;
-        let (Op::Br(Target::Out(exit)), prefix) = ops.split_last()? else {
-            return None;
-        };
-        // Materializing the block parameters on the cold edge must
-        // not affect an explicit load of the original CPU slots. Reserve
-        // the second return sequence for substantial arithmetic windows.
-        if exit.kind != EXIT_RET
-            || self.vmask != TC_X87
-            || self.fcwnote
-            || self.tail.is_some()
-            || self.r.slots != 0
-            || prefix.iter().any(|op| {
-                barrier(op) || matches!(op, Op::Count(_) | Op::LoadState(_) | Op::StoreState(..))
-            })
-            || prefix
-                .iter()
-                .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
-                .nth(2)
-                .is_none()
-        {
+        if self.vmask != TC_X87 || self.fcwnote || self.tail.is_some() || self.r.slots != 0 {
             return None;
         }
-        let w = Window::new(ops, 0..prefix.len())?;
-        if w.directed_suffix(ops).is_some() {
-            return None;
-        }
+        let (w, exit, prefix) = terminal_arithmetic(ops)?;
         let id = self.fresh("x87");
         // A terminal block cannot be its own predecessor. When it is the
         // only x87 user, TOP, FCC and CW still match their CPU values at

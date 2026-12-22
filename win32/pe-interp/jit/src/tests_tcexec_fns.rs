@@ -3319,6 +3319,59 @@ fn tc_inline_leaf() {
         assert_eq!(ll.contains("define internal i64 @t_1200("), inline);
         assert_eq!(ll.contains("declare i64 @t_1200("), !inline);
     }
+    let repeated = lower(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let arithmetic = lower(
+        LEAF,
+        b(|a| {
+            a.fld(qword_ptr(DATA))?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fmul(qword_ptr(DATA + 16))?;
+            a.fsub(qword_ptr(DATA + 8))?;
+            a.fstp(qword_ptr(DATA))?;
+            a.ret()
+        }),
+    );
+    for exact in [true, false] {
+        let (ll, _) = llvm::module_tc_linked(
+            &repeated,
+            &[(LEAF, &arithmetic)].into(),
+            &resolve,
+            exact,
+            &Default::default(),
+        );
+        assert_eq!(ll.contains("define internal i64 @t_1200"), !exact);
+        if !exact {
+            let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_math", &[CODE]) else {
+                return;
+            };
+            for cw in [0x027f, 0x0e7f] {
+                let mut ctx =
+                    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+                ctx.cpu.regs.esp = STACK;
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = cw;
+                ctx.memory.write::<u32>(STACK, DONE);
+                ctx.memory.write::<f64>(DATA, 1.0);
+                ctx.memory.write::<f64>(DATA + 8, 1.0);
+                ctx.memory.write::<f64>(DATA + 16, 2.0);
+                assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
+                assert_eq!(ctx.memory.read::<f64>(DATA), 15.0);
+                assert_eq!(ctx.cpu.fpu.st_top, 8);
+                assert_eq!(ctx.cpu.fpu.st[7], 15.0);
+            }
+        }
+    }
     let (ll, native) = llvm::module_tc_linked(
         &caller,
         &[(LEAF, &leaf)].into(),

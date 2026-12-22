@@ -166,6 +166,7 @@ pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
+    exact: bool,
 ) -> Vec<&'a Region> {
     if caller.blocks.len() > 384 {
         return Vec::new();
@@ -246,17 +247,26 @@ pub(super) fn select<'a>(
             }
             continue;
         }
-        let conditional = blocks
+        let looped = blocks
             .iter()
-            .any(|i| back_edges.iter().any(|range| range.contains(i)))
-            && guarded(r);
+            .any(|i| back_edges.iter().any(|range| range.contains(i)));
+        let conditional = looped && guarded(r);
+        // A single call site inside a loop can execute many times. Keep
+        // the clone budget small and require a terminal arithmetic window
+        // whose exact path stays in its own cold function.
+        let math_loop = !exact
+            && n == 1
+            && looped
+            && caller.blocks.len() <= 48
+            && cost <= 96
+            && x87win::arithmetic_leaf(r);
         let single = chain && r.blocks.len() == 1;
-        if !conditional && ((calls < 2 && !single) || !eligible(r)) {
+        if !conditional && ((calls < 2 && !single && !math_loop) || !eligible(r)) {
             continue;
         }
         let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
         // A lone x87 target also brings its outlined slow path.
-        if n > 1 || small || (single && cost <= 96) {
+        if n > 1 || small || math_loop || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
     }

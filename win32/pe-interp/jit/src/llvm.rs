@@ -2526,7 +2526,7 @@ pub fn module_tc_linked(
     exact: bool,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
-    let mut regions = leaf::select(r, by_pc, resolve);
+    let mut regions = leaf::select(r, by_pc, resolve, exact);
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
         for &body in sites.values().flatten() {
