@@ -9,6 +9,8 @@
 //!   fsave: func.rs writes_fpu_control);
 //! - it has a division whose divide-error handler may resume it with a changed context
 //!   (func.rs func_divide_error), or an interrupt (a flat DOS program's handler);
+//! - it is a flat DOS program's and has a loop: its loop heads serve the program's interrupt
+//!   handlers (func.rs gen_func_block_code);
 //! - it calls (or jumps to) code that isn't the entry of a function of this module that can't,
 //!   through a pointer or into another module;
 //! - it calls a system call (builtin) other than the pure ones of [`builtin_keeps`].
@@ -123,17 +125,15 @@ fn needs(
         CallTarget::Builtin(h) if builtin_keeps(h) => Ok(None),
         _ => Err(()),
     };
+    // A system call: `call [IAT]`, which gather hints with the builtin's name (an indirect
+    // call by its form; gen_func_instr calls the builtin for any hinted call).
+    if m == Mnemonic::Call
+        && let Some(h) = &i.hint
+    {
+        return if builtin_keeps(h) { Ok(None) } else { Err(()) };
+    }
     match i.iced.flow_control() {
-        FlowControl::Call => {
-            if let Some(h) = &i.hint {
-                return if builtin_keeps(h) || super::func::is_inlined_builtin(h) {
-                    Ok(None)
-                } else {
-                    Err(())
-                };
-            }
-            near_target(&i.iced).map_or(Err(()), function)
-        }
+        FlowControl::Call => near_target(&i.iced).map_or(Err(()), function),
         FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
             match near_target(&i.iced) {
                 Some(t) if f.blocks.contains(&t) => Ok(None),
@@ -150,12 +150,16 @@ fn needs(
     }
 }
 
-/// The entries of this module's functions that keep the control word (module doc).
-pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>) -> HashSet<u32> {
+/// The entries of this module's functions that keep the control word (module doc), of a flat
+/// DOS program if `flat_dos`.
+pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>, flat_dos: bool) -> HashSet<u32> {
     // Each candidate's dependencies: the functions it calls or jumps to.
     let mut deps: HashMap<u32, Vec<u32>> = HashMap::new();
     'f: for f in &part.funcs {
         if part.split.contains_key(&f.entry) {
+            continue;
+        }
+        if flat_dos && !super::func::loop_heads(f, part, blocks).is_empty() {
             continue;
         }
         let cfg = Cfg::new(f, blocks, &part.jump_targets);

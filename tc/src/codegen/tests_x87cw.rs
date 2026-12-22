@@ -7,38 +7,38 @@ use super::tests_x87p::{all, state};
 use crate::State;
 use std::collections::HashMap;
 
-const REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
-const GENERIC: &str = "let x87p = P;";
+pub(super) const REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
+pub(super) const GENERIC: &str = "let x87p = P;";
 
-const FLD1: [u8; 2] = [0xd9, 0xe8];
-const FMUL: [u8; 2] = [0xd8, 0xc8]; // fmul st(0), st(0)
-const FSTP: [u8; 2] = [0xdd, 0xd8]; // fstp st(0)
-const RET: [u8; 1] = [0xc3];
-const FLDCW: [u8; 3] = [0xd9, 0x28, 0x90]; // fldcw [eax]; nop
+pub(super) const FLD1: [u8; 2] = [0xd9, 0xe8];
+pub(super) const FMUL: [u8; 2] = [0xd8, 0xc8]; // fmul st(0), st(0)
+pub(super) const FSTP: [u8; 2] = [0xdd, 0xd8]; // fstp st(0)
+pub(super) const RET: [u8; 1] = [0xc3];
+pub(super) const FLDCW: [u8; 3] = [0xd9, 0x28, 0x90]; // fldcw [eax]; nop
 const IDIV: [u8; 2] = [0xf7, 0xf9]; // idiv ecx
 const CALL_EAX: [u8; 2] = [0xff, 0xd0];
 
 /// A rel32 call or jmp (`op` 0xe8 or 0xe9) at `at` to `to`.
-fn rel(op: u8, at: u32, to: u32) -> [u8; 5] {
+pub(super) fn rel(op: u8, at: u32, to: u32) -> [u8; 5] {
     let d = to.wrapping_sub(at + 5).to_le_bytes();
     [op, d[0], d[1], d[2], d[3]]
 }
 
 /// x87cw::keeps of the module `blocks`, functions found from 0x1000.
-fn keeps(s: &State) -> std::collections::HashSet<u32> {
+pub(super) fn keeps(s: &State) -> std::collections::HashSet<u32> {
     let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
-    super::x87cw::keeps(&part, &s.blocks)
+    super::x87cw::keeps(&part, &s.blocks, s.module.is_flat_dos())
 }
 
 /// The text of the function at 0x1000 with x87cw's summary, registers kept in locals if
 /// `regs`.
-fn text(s: &State, regs: bool) -> String {
+pub(super) fn text(s: &State, regs: bool) -> String {
     let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
     let mut cg = CodeGen::new(s, false, true, false);
     if regs {
         cg.reg_writes = super::regmask::writes(&part, &s.blocks);
     }
-    cg.cw_keeps = super::x87cw::keeps(&part, &s.blocks);
+    cg.cw_keeps = super::x87cw::keeps(&part, &s.blocks, s.module.is_flat_dos());
     let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
     cg.gen_function(f, &part, &s.blocks, &HashMap::new());
     cg.buf.clone()
@@ -46,7 +46,7 @@ fn text(s: &State, regs: bool) -> String {
 
 /// 0x1000: fld1; fmul; fmul; call 0x1100; fmul; fmul; fstp; ret, the callee at 0x1100 being
 /// `callee` (and whatever `more` adds).
-fn caller_of(callee: &[u8], more: &[(u32, &[u8])]) -> State {
+pub(super) fn caller_of(callee: &[u8], more: &[(u32, &[u8])]) -> State {
     let head = [&FLD1[..], &FMUL, &FMUL, &rel(0xe8, 0x1006, 0x1100)].concat();
     let tail = [&FMUL[..], &FMUL, &FSTP, &RET].concat();
     let mut blocks: Vec<(u32, &[u8])> = vec![(0x1000, &head), (0x100b, &tail), (0x1100, callee)];

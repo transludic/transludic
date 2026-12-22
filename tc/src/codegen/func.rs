@@ -319,6 +319,27 @@ pub fn partition(
 /// sync the full flags through ctx themselves.
 const SPILL_DF: &str = "";
 
+/// The blocks of `f` that a jump from a block of it at or after them targets (its loop heads).
+/// A flat DOS program serves interrupts at each (gen_func_block_code), so x87cw counts a
+/// function with one as one that can change the control word.
+pub fn loop_heads(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> std::collections::HashSet<u32> {
+    let mut set = std::collections::HashSet::new();
+    for &b in &f.blocks {
+        if let Some(is) = instrs(&blocks[&b]) {
+            for t in edges(is, &part.jump_targets).0 {
+                if t <= b && f.blocks.contains(&t) {
+                    set.insert(t);
+                }
+            }
+        }
+    }
+    set
+}
+
 impl CodeGen<'_> {
     /// Whether `addr` is the target of a jump back from a later block of `f` (a loop head).
     fn is_loop_head(
@@ -330,17 +351,7 @@ impl CodeGen<'_> {
     ) -> bool {
         let mut heads = self.loop_heads.borrow_mut();
         if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            let mut set = std::collections::HashSet::new();
-            for &b in &f.blocks {
-                if let Some(is) = instrs(&blocks[&b]) {
-                    for t in edges(is, &part.jump_targets).0 {
-                        if t <= b && f.blocks.contains(&t) {
-                            set.insert(t);
-                        }
-                    }
-                }
-            }
-            *heads = (f.entry, set);
+            *heads = (f.entry, loop_heads(f, part, blocks));
         }
         heads.1.contains(&addr)
     }

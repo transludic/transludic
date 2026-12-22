@@ -57,6 +57,8 @@ mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87cw;
 #[cfg(test)]
+mod tests_x87cw_paths;
+#[cfg(test)]
 mod tests_x87p;
 #[cfg(test)]
 mod tests_x87pc;
@@ -1572,7 +1574,7 @@ regs.esp = {stack_pointer:#x};
             part.emitted_blocks
         );
         let ret_depths = func::ret_depths(&part, blocks);
-        self.cw_keeps = x87cw::keeps(&part, blocks);
+        self.cw_keeps = x87cw::keeps(&part, blocks, self.module.is_flat_dos());
         log::info!(
             "x87cw: {} of {} functions keep the control word",
             self.cw_keeps.len(),
