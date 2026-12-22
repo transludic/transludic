@@ -1555,6 +1555,100 @@ fn tc_divide() {
 }
 
 #[test]
+fn tc_inline_divide_pair() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    let _serial = crate::tests_exec::serial();
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_inline_divide_pair");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0
+    };
+    const TARGET: u32 = CODE + SPAN;
+    let caller = lower(
+        CODE,
+        b(|a| {
+            for _ in 0..2 {
+                a.mov(eax, 1)?;
+                a.stc()?;
+                a.call(TARGET as u64)?;
+            }
+            a.ret()
+        }),
+    );
+    let mut helper = lower(
+        TARGET,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(esi, esi)?;
+            a.jz(done)?;
+            a.xor(edx, edx)?;
+            a.div(ecx)?;
+            a.mov(eax, dword_ptr(esi + 0x34))?;
+            a.div(ecx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let emit = |r: &ir::Region| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(TARGET, r)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&helper);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("q = udiv i64 %b"));
+    assert!(ll.contains("call i32 @tcir_finish("));
+    helper.split = true;
+    assert!(emit(&helper).contains("call i32 @tcc_1200("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_divide_pair",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (mode, d, limit, want, calls) in [
+        (DivMode::Default, 3, 4, DONE, 0),
+        (DivMode::Resume, 0, 4, DONE, 4),
+        (DivMode::Unwind(DATA), 0, 4, DATA, 1),
+        (DivMode::Default, 0, 3, TARGET, 0),
+    ] {
+        unsafe { *m.limit = limit };
+        ctx.depth = 3;
+        ctx.unwinding = false;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.esi = DATA;
+        ctx.cpu.regs.ecx = d;
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.memory.write::<u32>(DATA + 0x34, 5);
+        let count = with_div_mode(mode, || {
+            assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), want);
+        });
+        assert_eq!(count, calls);
+        assert_eq!((ctx.depth, ctx.unwinding), (3, want != DONE));
+        assert_eq!(
+            ctx.cpu.regs.esp,
+            if want == DONE { STACK + 4 } else { STACK - 4 }
+        );
+        if d != 0 {
+            assert_eq!(ctx.cpu.regs.eax, ((1u64 << 32 | 5) / d as u64) as u32);
+        } else if want == DONE {
+            assert_eq!(ctx.memory.read::<u32>(DATA + 0x34), 9);
+        } else if want == TARGET {
+            assert_ne!(ctx.cpu.flags.bits() & 1, 0);
+        }
+    }
+}
+
+#[test]
 fn tc_divide_wide_quotient() {
     let body = b(|a| {
         let mut finish = a.create_label();

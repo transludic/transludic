@@ -64,7 +64,7 @@ const GUARDED_BLOCKS: usize = 10;
 /// character write that flushes a buffer. Require a direct nonrecursive
 /// call with a continuation, an independent RET path and forward edges.
 /// Only the nested call can observe its inlined caller's depth.
-fn guarded(r: &Region) -> bool {
+pub(super) fn guarded(r: &Region) -> bool {
     if r.split || r.blocks.len() > GUARDED_BLOCKS {
         return false;
     }
@@ -111,7 +111,7 @@ fn guarded(r: &Region) -> bool {
 /// A straight-line wrapper has a single direct call and a continuation
 /// ending in RET. Unlike a guarded helper this frame is always counted
 /// in the Context depth when we inline it.
-pub(super) fn wrapper_target(r: &Region) -> Option<u32> {
+fn wrapper_target(r: &Region) -> Option<u32> {
     let [body, ret] = r.blocks.as_slice() else {
         return None;
     };
@@ -204,15 +204,29 @@ pub(super) fn select<'a>(
         return Vec::new();
     }
     let mut candidates = Vec::new();
+    let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     for (pc, blocks) in sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
-        if pc == caller.pc || r.blocks.len() > GUARDED_BLOCKS {
+        if pc == caller.pc || r.pc != pc {
             continue;
         }
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-        if cost > 512 {
+        // DivError and register reloads inflate a two-limb divide
+        // helper, but LLVM can remove most of them from a chain of
+        // divisions. Count the full cost and clone at most four sites.
+        if !caller.split
+            && caller.blocks.len() <= 128
+            && (2..=4).contains(&n)
+            && cost <= 896
+            && division::inline_pair(r)
+        {
+            budget = 4 * 896;
+            candidates.push((n, cost, false, r));
+            continue;
+        }
+        if r.blocks.len() > GUARDED_BLOCKS || cost > 512 {
             continue;
         }
         if caller.split || caller.blocks.len() > 128 {
@@ -248,7 +262,6 @@ pub(super) fn select<'a>(
     }
     candidates.sort_by_key(|&(n, cost, _, _)| (std::cmp::Reverse(n), cost));
     let mut leaves = Vec::new();
-    let mut budget = 3072;
     let mut large = false;
     for (n, cost, small, r) in candidates {
         // Only the ordinary tcc wrapper for this exact primary entry.

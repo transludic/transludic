@@ -1886,8 +1886,7 @@ impl Lx<'_> {
         // The guarded helper skips a frame, so its nested call must
         // materialize that depth. A wrapper chain counts each frame on
         // entry and can use the next inlined target directly.
-        let nested =
-            self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::wrapper_target(self.r).is_none();
+        let nested = self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::guarded(self.r);
         let inline = target
             .filter(|_| !nested && self.tail.is_none())
             .and_then(|pc| self.leaves.iter().copied().find(|r| r.pc == pc));
@@ -1961,7 +1960,7 @@ impl Lx<'_> {
                 me,
                 leaf.pc,
                 c.exit.state[P_FLAGS as usize],
-                leaf::wrapper_target(leaf).is_none(),
+                leaf::eligible(leaf) || leaf::guarded(leaf),
                 expected,
             );
         } else if let Some(r) = primary {

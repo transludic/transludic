@@ -142,6 +142,21 @@ fn pair(ops: &[Op]) -> Option<(&Edge, Limb, Limb)> {
     Some((e, a, b))
 }
 
+/// Repeated integer helper with a fusible division pair. It can still
+/// fault or unwind, so keep the ordinary full call and depth protocol.
+pub(super) fn inline_pair(r: &Region) -> bool {
+    !r.split
+        && r.entries.iter().any(|&(pc, _)| pc == r.pc)
+        && r.blocks.len() <= 20
+        && vec_mask(r) == 0
+        && !r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::Call(_) | Op::Count(_)))
+        && r.blocks.iter().any(|b| pair(&b.ops).is_some())
+}
+
 /// Keep a short, straight or sign-correcting return sequence separate
 /// from exceptional continuations. Their possibly replaced ESP and GPRs
 /// prevent LLVM from forwarding saved registers through the stack pops.
