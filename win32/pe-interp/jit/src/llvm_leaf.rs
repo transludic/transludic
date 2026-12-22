@@ -258,8 +258,8 @@ pub(super) fn select<'a>(
         // visible to the load even when the call has a single site.
         if !exact
             && !r.split
-            && cost <= 80
-            && vec_mask(caller) == TC_X87
+            && cost <= 96
+            && vec_mask(caller) & TC_X87 != 0
             && r.entries.iter().any(|&(p, _)| p == r.pc)
             && let [b] = r.blocks.as_slice()
             && let Some((Op::Br(Target::Out(exit)), prefix)) = b.ops.split_last()

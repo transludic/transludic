@@ -3535,6 +3535,78 @@ fn tc_inline_leaf() {
 }
 
 #[test]
+fn tc_inline_mixed_control() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let caller = lower_leaf(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(edi, 3)?;
+            a.set_label(&mut again)?;
+            a.movq(xmm2, qword_ptr(DATA))?;
+            a.fld1()?;
+            a.call(LEAF as u64)?;
+            a.fstp(qword_ptr(DATA + 16))?;
+            a.movq(qword_ptr(DATA + 8), xmm2)?;
+            a.dec(edi)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let setter = lower_leaf(
+        LEAF,
+        b(|a| {
+            // Preserve the existing precision while changing only RC.
+            a.fnstcw(word_ptr(DATA + 24))?;
+            a.movzx(eax, word_ptr(DATA + 24))?;
+            a.movzx(ecx, word_ptr(DATA + 26))?;
+            a.and(eax, !0xc00i32)?;
+            a.and(ecx, 0xc00)?;
+            a.or(eax, ecx)?;
+            a.mov(word_ptr(DATA + 28), ax)?;
+            a.fldcw(word_ptr(DATA + 28))?;
+            a.ret()
+        }),
+    );
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &setter)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1200"));
+    assert!(ll.contains("@tcir_fcw_note"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_mixed_control",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (cw, limit) in [(0x067f, 1), (0x0e7f, 1), (0x067f, 0)] {
+        unsafe { *m.limit = limit };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.fpu.control = 0x027f;
+        ctx.cpu.fpu.st_top = 8;
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.memory.write::<u64>(DATA, 0x7ff8000000012345);
+        ctx.memory.write::<u16>(DATA + 26, cw);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(pc, if limit == 0 { LEAF } else { DONE });
+        assert_eq!(ctx.cpu.fpu.control, if limit == 0 { 0x027f } else { cw });
+        assert_eq!(ctx.cpu.fpu.st_top, if limit == 0 { 7 } else { 8 });
+        if limit != 0 {
+            assert_eq!(ctx.memory.read::<u64>(DATA + 8), 0x7ff8000000012345);
+            assert_eq!(ctx.memory.read::<f64>(DATA + 16), 1.0);
+        }
+    }
+}
+
+#[test]
 fn tc_inline_leaf_late_flags() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;
