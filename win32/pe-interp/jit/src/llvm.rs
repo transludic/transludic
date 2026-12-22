@@ -2886,6 +2886,9 @@ fn module_tc_inner(
     if s.contains("call i32 @tcir_call_skipped(") {
         s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
     }
+    if s.contains("@tcir_parallel") {
+        s += "@tcir_parallel = external hidden global i8\n";
+    }
     if s.contains("@tcir_max_depth") {
         // The runtime and the generated objects are linked into the same
         // image. Bind the atomic itself locally, without an indirect pointer.

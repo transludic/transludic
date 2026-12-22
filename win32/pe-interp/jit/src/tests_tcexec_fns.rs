@@ -253,6 +253,8 @@ struct Loaded {
     spins: *mut u32,
     /// Private to this module so tests can simulate an interrupt safely.
     limit: *mut u32,
+    /// The simulated scheduler mode, local to these stubs.
+    parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
 }
@@ -361,7 +363,10 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     assert!(!count.is_null(), "{name}: no tcir_count");
     let limit = unsafe { dlsym(h, c"tcx_limit".as_ptr()) } as *mut u32;
     assert!(!limit.is_null(), "{name}: no tcx_limit");
+    let parallel = unsafe { dlsym(h, c"tcx_parallel".as_ptr()) } as *mut u8;
+    assert!(!parallel.is_null(), "{name}: no tcx_parallel");
     Some(Loaded {
+        parallel,
         fns,
         spins,
         count,
@@ -454,6 +459,7 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
     let mut s = String::from(
         "@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n@tcir_count = global [5 x i64] zeroinitializer\n",
     );
+    s += "@tcir_parallel = alias i8, ptr @tcx_parallel\n@tcx_parallel = global i8 0\n";
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     s += &format!(
         "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
@@ -875,6 +881,8 @@ pub(crate) fn check_target(
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
             let mut gap = None;
             let first = start(&mut ctx, (&f.name, k), &image, hooks, None);
+            // Exercise both sides of any turn-taking guards.
+            unsafe { *m.parallel = (k & 1) as u8 };
             unsafe { *m.spins = 0 };
             // The notices are process-wide (once each): every test that loads a control word
             // holds tests_exec::serial(), as check() does, so none fires between these lines.

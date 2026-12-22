@@ -734,12 +734,12 @@ fn counted_x87_scalar_load() {
         check_ir(
             name,
             vec![fun(name, code, vec![])],
-            offsets.len(),
+            2 * offsets.len(),
             &Hooks {
                 prep: &|k, ctx| {
                     ctx.cpu.fpu.st_top = 8;
                     ctx.cpu.fpu.control = 0x027f;
-                    ctx.cpu.regs.ebx = (DATA + 0xf0).wrapping_add_signed(offsets[k]);
+                    ctx.cpu.regs.ebx = (DATA + 0xf0).wrapping_add_signed(offsets[k / 2]);
                     for j in 0..64 {
                         if single {
                             ctx.memory.write::<f32>(DATA + 8 * j, 2.0);
@@ -755,6 +755,10 @@ fn counted_x87_scalar_load() {
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("_held = load"), !moving && !clobber);
+                assert_eq!(
+                    hot.contains("load atomic i8, ptr @tcir_parallel"),
+                    !moving && !clobber
+                );
             },
         );
     }

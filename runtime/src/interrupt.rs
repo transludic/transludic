@@ -193,6 +193,9 @@ impl Drop for GuestRun {
 /// interpreter runs lock-prefixed instructions and xchg with memory as atomic operations
 /// (interp_isa locked_step). Off, the default (threads take turns), they take the ordinary memory
 /// path, as before parallel threads.
+/// The same mode gates tc's loop-invariant guest-memory optimizations.
+/// gil::install sets it before guest entry, and it stays fixed thereafter.
+#[unsafe(export_name = "tcir_parallel")]
 static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_atomic_locked(on: bool) {
