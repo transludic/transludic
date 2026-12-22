@@ -137,6 +137,9 @@ pub enum Op {
     LoadState(u32),
     StoreState(u32, V),
     Bin(Bin, V, V),
+    /// True if the value is in any of the (start, length) intervals, modulo 2^32.
+    /// Keep the tests together so a back end can skip them all on a span miss.
+    InRanges(V, Box<[(u32, u32)]>),
     Eqz(V),
     Popcnt(V),
     /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
@@ -452,6 +455,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::LoadSlot(s) => *s < r.slots,
                 Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
                 Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
+                Op::InRanges(x, ranges) => ok_v(*x, i) && !ranges.is_empty(),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushF32(x)) => ok_v(*x, i),

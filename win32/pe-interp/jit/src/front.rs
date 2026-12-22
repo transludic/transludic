@@ -1105,16 +1105,23 @@ impl Fe<'_> {
     fn code_hit(&mut self, addr: V, size: u8) -> Option<V> {
         let f = self.f;
         let k = (size.max(1) - 1) as u32;
+        // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
+        let mut ranges = f
+            .ranges
+            .iter()
+            .map(|&(a, len)| (a.wrapping_sub(k), len.wrapping_add(k)));
+        if let Some(x) = self.const_of(addr) {
+            return ranges
+                .any(|(lo, span)| x.wrapping_sub(lo) < span)
+                .then(|| self.c(1));
+        }
+        // A short straight-line check is cheap. For longer lists give wasm one
+        // predicate per store, including each prospective call push.
+        if ranges.len() >= 4 {
+            return Some(self.emit(Op::InRanges(addr, ranges.collect())));
+        }
         let mut hit: Option<V> = None;
-        for &(a, len) in &f.ranges {
-            // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
-            let (lo, span) = (a.wrapping_sub(k), len.wrapping_add(k));
-            if let Some(x) = self.const_of(addr) {
-                if x.wrapping_sub(lo) < span {
-                    return Some(self.c(1));
-                }
-                continue;
-            }
+        for (lo, span) in ranges {
             let t = self.binc(Bin::Sub, addr, lo);
             let h = self.binc(Bin::LtU, t, span);
             hit = Some(match hit {
