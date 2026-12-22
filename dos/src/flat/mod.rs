@@ -321,6 +321,12 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
     // real-mode program: deusex-web issue 1691).
     state().hw.counter_cursor =
         host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
+    // THESEUS_X87_PC=1: x87 precision control (PC = 24) honoured; unset, it is ignored and
+    // reported once (runtime fpu_pc.rs). Here for the same reason, so that a real-mode program
+    // takes it too (deusex-web issue 2792). Only ever turned on: the process starts with it off.
+    if host::env_var("THESEUS_X87_PC").as_deref() == Some("1") {
+        runtime::set_x87_pc(true);
+    }
     // The IVT points each real-mode vector at an iret of its own in the BIOS area (F000:FE00h
     // + n). In a flat program no real-mode code runs, but DPMI 0301h/0302h calls to these
     // addresses run the vector's service (dpmi.rs real_mode_call); in a real-mode program
@@ -512,9 +518,6 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
-    // x87 precision control (PC = 24) is opt-in; off, it is ignored and reported once (runtime
-    // fpu_pc.rs).
-    runtime::set_x87_pc(host::env_var("THESEUS_X87_PC").as_deref() == Some("1"));
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()
