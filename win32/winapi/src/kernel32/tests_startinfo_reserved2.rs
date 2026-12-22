@@ -16,7 +16,12 @@
 //!   whose handles named nothing in the child: with flags 0x01 or 0x41 descriptor 1 is
 //!   GetStdHandle(STD_OUTPUT_HANDLE) and descriptor 3 stays closed; with flags 0x09 (open, pipe)
 //!   the runtime takes the value unchecked (_get_osfhandle returns it) and printf fails; a count
-//!   past what cbReserved2 holds is trusted (handles are read past the block's end).
+//!   past what cbReserved2 holds is trusted (handles are read past the block's end). The same
+//!   runtime started without a block, its standard output a value that names nothing
+//!   (STARTF_USESTDHANDLES, hStdOutput 0xdead0, bInheritHandles TRUE): GetStartupInfo's
+//!   hStdOutput and GetStdHandle are that value, GetFileType of it is 0 with
+//!   ERROR_INVALID_HANDLE, descriptor 1 has no handle (_get_osfhandle -1, _write EBADF) and
+//!   WriteFile to the value fails with ERROR_INVALID_HANDLE.
 //!
 //! Every test runs in its own process: the startup information and the handle table are the
 //! process's.
@@ -42,6 +47,8 @@ const FOPEN: u8 = 0x01;
 const FPIPE: u8 = 0x08;
 const FDEV: u8 = 0x40;
 
+const STARTF_USESTDHANDLES: u32 = 0x100;
+const STD_KEPT: &str = "CreateProcess with bInheritHandles: the child's standard handles keep the parent's values, which name nothing in the child (a child shares no handles)";
 const NOT_INHERITED: &str = "CreateProcess STARTUPINFO.lpReserved2: the handles in the C runtime's block of inherited descriptors aren't inherited (a child shares no handles); the child gets the block as it is and those values stay invalid handles there, so its C runtime opens 0, 1 and 2 on its own standard handles and output meant for the parent's file or pipe doesn't reach it";
 const UNREADABLE: &str = "CreateProcess STARTUPINFO.lpReserved2 that can't be read for cbReserved2 bytes: the child is started without the block (Wine faults in the parent, copying it)";
 
@@ -185,10 +192,11 @@ fn write(ctx: &mut Context, h: u32, text: &[u8]) -> (u32, u32) {
 }
 
 /// What a C runtime's start makes of the block GetStartupInfoA reports: the handle of each of
-/// its descriptors, None for one left closed (Wine: dlls/msvcrt/file.c msvcrt_init_io: a block
-/// of at least 4 bytes; at most (cbReserved2 - 4) / 5 descriptors; one is taken if it's flagged
-/// open and GetFileType of its handle isn't FILE_TYPE_UNKNOWN; 0, 1 and 2 not taken are
-/// GetStdHandle's). With `microsoft`, the VC 7.1 runtime's two differences (this file's
+/// its descriptors, None for one without a handle (Wine: dlls/msvcrt/file.c msvcrt_init_io: a
+/// block of at least 4 bytes; at most (cbReserved2 - 4) / 5 descriptors; one is taken if it's
+/// flagged open and GetFileType of its handle isn't FILE_TYPE_UNKNOWN; 0, 1 and 2 not taken
+/// are GetStdHandle's, or have no handle (MSVCRT_NO_CONSOLE) when GetFileType of that is
+/// FILE_TYPE_UNKNOWN). With `microsoft`, the VC 7.1 runtime's two differences (this file's
 /// comment): the count isn't bounded by cbReserved2, and a descriptor flagged open and pipe is
 /// taken without GetFileType.
 fn runtime_start(ctx: &mut Context, microsoft: bool) -> Vec<Option<u32>> {
@@ -218,7 +226,8 @@ fn runtime_start(ctx: &mut Context, microsoft: bool) -> Vec<Option<u32>> {
         .enumerate()
     {
         if fds[fd].is_none_or(|h| h == INVALID_HANDLE_VALUE) {
-            fds[fd] = Some(GetStdHandle(ctx, std));
+            let h = GetStdHandle(ctx, std);
+            fds[fd] = (GetFileType(ctx, h) != FILE_TYPE_UNKNOWN).then_some(h);
         }
     }
     fds
@@ -658,6 +667,7 @@ fn reserved2_child() {
         "walk-first" | "open-first" => {
             child_with_redirects(&mut ctx, mode == "walk-first", hex(2), hex(3))
         }
+        "std" => child_with_standard_handles(&mut ctx, hex(2), hex(3)),
         "big" => {
             let [(cb, lp), _] = reserved2(&mut ctx);
             let same = cb == 0xffff && guest_bytes(&ctx, lp, 0xffff) == big_block();
@@ -761,6 +771,73 @@ fn child_with_redirects(ctx: &mut Context, walk_first: bool, file: u32, pipe: u3
     bad
 }
 
+/// The child whose parent gave it, with STARTF_USESTDHANDLES and bInheritHandles, its file
+/// (handle `file`) as standard output and its pipe (handle `pipe`) as standard error, and no
+/// block: what isn't as it should be.
+fn child_with_standard_handles(ctx: &mut Context, file: u32, pipe: u32) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        if !ok {
+            bad.push(what);
+        }
+    };
+    // The values as the parent gave them: GetStartupInfoA, GetStartupInfoW and the PEB's
+    // ProcessParameters (hStdOutput at 28, hStdError at 32).
+    let out = scratch(ctx, 2 * 68);
+    GetStartupInfoA(ctx, Ptr::new(out));
+    GetStartupInfoW(ctx, out + 68);
+    let peb = u32_at(ctx, ctx.cpu.regs.fs_base + 0x30);
+    let params = u32_at(ctx, peb + 0x10);
+    for (what, flags, at) in [
+        ("GetStartupInfoA", u32_at(ctx, out + 44), out + 60),
+        ("GetStartupInfoW", u32_at(ctx, out + 68 + 44), out + 68 + 60),
+        ("ProcessParameters", STARTF_USESTDHANDLES, params + 28),
+    ] {
+        let std = (u32_at(ctx, at), u32_at(ctx, at + 4));
+        check(
+            flags & STARTF_USESTDHANDLES != 0 && std == (file, pipe),
+            format!("{what}: flags {flags:#x} hStdOutput and hStdError {std:x?}"),
+        );
+    }
+    check(reserved2(ctx) == [(0, 0); 2], "a block".into());
+    check(logged(STD_KEPT), "the fake isn't logged".into());
+    let walk = |ctx: &mut Context, when: &str, check: &mut dyn FnMut(bool, String)| {
+        for h in [file, pipe] {
+            let t = file_type(ctx, h);
+            check(
+                t == (FILE_TYPE_UNKNOWN, ERROR_INVALID_HANDLE),
+                format!("{when}: GetFileType({h:#x}) {t:?}"),
+            );
+            let wrote = write(ctx, h, b"stray");
+            check(
+                wrote == (0, ERROR_INVALID_HANDLE),
+                format!("{when}: WriteFile({h:#x}) {wrote:?}"),
+            );
+        }
+    };
+    walk(ctx, "at the start", &mut check);
+    let own: Vec<u32> = (0..OWN_FILES)
+        .map(|i| create_file(ctx, &format!("own{i}.txt")))
+        .collect();
+    check(
+        own.iter().any(|&h| h < file)
+            && own.iter().any(|&h| h > pipe)
+            && !own.contains(&file)
+            && !own.contains(&pipe),
+        format!("own files {own:x?} around {file:#x} and {pipe:#x}"),
+    );
+    walk(ctx, "after its own opens", &mut check);
+    for (i, h) in own.into_iter().enumerate() {
+        check(
+            CloseHandle(ctx, crate::HANDLE::from_raw(h)),
+            format!("CloseHandle({h:#x})"),
+        );
+        let len = std::fs::metadata(format!("own{i}.txt")).map(|m| m.len());
+        check(matches!(len, Ok(0)), format!("own{i}.txt: {len:?}"));
+    }
+    bad
+}
+
 /// This test binary again, as `reserved2_child`, its standard output in CHILD_STDOUT.
 fn reserved2_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Command> {
     let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
@@ -852,6 +929,61 @@ fn a_real_childs_output_goes_to_its_standard_handle() {
                     1,
                     "its standard output: {:?}",
                     String::from_utf8_lossy(&out)
+                );
+                for i in 0..OWN_FILES {
+                    let own = std::fs::read(dir.join(format!("own{i}.txt"))).unwrap();
+                    assert!(own.is_empty(), "own{i}.txt: {own:?}");
+                }
+                assert!(
+                    std::fs::read(dir.join("parent-redirect.txt"))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// The same trap without a block, with a real child: its parent gives it a file as standard
+/// output and a pipe as standard error (STARTF_USESTDHANDLES, bInheritHandles). The child's
+/// GetStartupInfo and ProcessParameters report the parent's values (Wine:
+/// create_process_params; with bInheritHandles the values as they are), which name nothing in
+/// it: the fake seed logs. They go on naming nothing after the child opens files of its own
+/// whose handles pass them, so a program that writes to the hStdOutput it was given gets what
+/// Wine 12 gives for a value that is no handle (measured: GetFileType 0 and WriteFile FALSE,
+/// both ERROR_INVALID_HANDLE) and nothing lands in one of its own files. (GetStdHandle in a
+/// child is the host's stream whatever the parent gave: child.rs's fake.)
+#[test]
+fn a_real_childs_standard_handles_stay_invalid() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_real_childs_standard_handles_stay_invalid"
+        ),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32resv2-std");
+            let mut ctx = process();
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(reserved2_spawner);
+            create_file(&mut ctx, "parent-other.txt");
+            let file = create_file(&mut ctx, "parent-redirect.txt");
+            let ends = scratch(&mut ctx, 8);
+            assert!(CreatePipe(&mut ctx, ends, ends + 4, 0, 0));
+            let pipe = u32_at(&ctx, ends + 4);
+            let si = startup(&mut ctx, 0, 0);
+            ctx.memory
+                .write::<u32>(si + 44, STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES);
+            let stdin = GetStdHandle(&mut ctx, STD_INPUT_HANDLE);
+            for (at, h) in [(56, stdin), (60, file), (64, pipe)] {
+                ctx.memory.write::<u32>(si + at, h);
+            }
+            for wide in [false, true] {
+                let line = format!("prog.exe std {file:x} {pipe:x}");
+                assert_eq!(
+                    run_child(&mut ctx, &line, si, wide),
+                    7,
+                    "wide {wide}: 8 is the child's reserved2_child line on stderr"
                 );
                 for i in 0..OWN_FILES {
                     let own = std::fs::read(dir.join(format!("own{i}.txt"))).unwrap();

@@ -366,6 +366,10 @@ pub(super) fn seed(ctx: &mut Context, v: &str, cui: bool) -> bool {
             "CreateProcess with bInheritHandles: the child's standard handles keep the parent's values, which name nothing in the child (a child shares no handles)"
         );
     }
+    // Those values must go on naming nothing: one that came to name a file this process opens
+    // later would send what it writes to its standard handle into that file (issue 2736's trap,
+    // as for the handles in the C runtime's block below).
+    super::startinfo_block::keep_out(info.std);
     if info.title.is_none() {
         crate::faked::faked!(
             kind: "differs",

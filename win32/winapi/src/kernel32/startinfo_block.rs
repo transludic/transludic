@@ -210,6 +210,35 @@ pub(super) fn parse_token(t: &str) -> Option<Option<Vec<u8>>> {
     (!out.is_empty() && out.len() <= MAX_BLOCK).then_some(Some(out))
 }
 
+/// Keeps `handles`, values this process's parent told it of and it has no objects for, out of
+/// its handle table for good: they stay invalid handles instead of coming to name some object
+/// this process makes later (the module's comment). For the handles in the C runtime's block and
+/// for the standard handles a child keeps from its parent (startinfo.rs seed). Values that mean
+/// the same in a child are left alone.
+pub(super) fn keep_out(handles: impl IntoIterator<Item = u32>) {
+    let handles: Vec<u32> = handles
+        .into_iter()
+        .filter(|&h| !same_in_a_child(h))
+        .collect();
+    if handles.is_empty() {
+        return;
+    }
+    let mut state = lock();
+    let live: Vec<u32> = handles
+        .into_iter()
+        .filter(|&h| !state.objects.never_issue(crate::HANDLE::from_raw(h)))
+        .collect();
+    drop(state);
+    for h in live {
+        // Only an object made before any of the program's code ran (the first thread's): never
+        // a file or a pipe, so GetFileType still says FILE_TYPE_UNKNOWN.
+        log::warn!(
+            "{}: handle {h:#x} from the parent is an object of this process already",
+            super::startinfo::VAR
+        );
+    }
+}
+
 /// In the child, at its start: `block` (its parent's, from VAR) copied to the process heap, and
 /// every handle value it names kept out of this process's handle table (the module's comment).
 /// Returns what GetStartupInfo reports as cbReserved2 and lpReserved2; (0, NULL) if the heap
@@ -249,21 +278,6 @@ pub(super) fn adopt(ctx: &mut Context, block: &[u8]) -> (u16, u32) {
         );
         return (0, 0);
     };
-    let mut state = lock();
-    let live: Vec<u32> = descriptors(block)
-        .into_iter()
-        .map(|(_, h)| h)
-        .filter(|&h| !same_in_a_child(h))
-        .filter(|&h| !state.objects.never_issue(crate::HANDLE::from_raw(h)))
-        .collect();
-    drop(state);
-    for h in live {
-        // Only an object made before any of the program's code ran (the first thread's): never
-        // a file or a pipe, so GetFileType still says FILE_TYPE_UNKNOWN.
-        log::warn!(
-            "{}: handle {h:#x} in the C runtime's block of inherited descriptors is an object of this process already",
-            super::startinfo::VAR
-        );
-    }
+    keep_out(descriptors(block).into_iter().map(|(_, h)| h));
     (cb, addr)
 }
