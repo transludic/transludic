@@ -733,6 +733,9 @@ pub struct Block {
 #[derive(Clone, Debug, Default)]
 pub struct Region {
     pub pc: u32,
+    /// A chunk of a split tc function. A call to its own PC may enter
+    /// with live flags from another chunk.
+    pub split: bool,
     pub blocks: Vec<Block>,
     /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
     pub slots: u32,

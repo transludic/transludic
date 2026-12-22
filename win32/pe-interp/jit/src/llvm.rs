@@ -2329,7 +2329,9 @@ fn emit_with<'a>(
         }
     }
     let (recurrence, tail) = match mode {
-        EntryMode::Primary(entry) => {
+        // Only a whole function's entry is guaranteed to clear flags
+        // on each recursive call (runtime::tcir::enter).
+        EntryMode::Primary(entry) if !r.split => {
             let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
             // Asking the resolver about a function can request a C entry for it.
             if (plans.0.is_some() || plans.1.is_some())

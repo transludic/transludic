@@ -2733,7 +2733,17 @@ fn tc_pure_recurrence() {
             });
             fun(&format!("recurrence {k}"), body, vec![])
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let bytes = assemble(&cases[0].body, CODE, "split recursion");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+    let formed = front::tcfn::form(CODE, &refs)
+        .unwrap()
+        .with_siblings(Default::default());
+    let (chunk, _) = front::tcfn::lower(&formed);
+    let resolver = |t| Some(format!("tcc_{t:x}"));
+    assert!(chunk.split);
+    assert!(!llvm::module_tc(&[&chunk], &resolver).contains("@tcir_recursion_room"));
     check_ir(
         "tc_pure_recurrence",
         cases,

@@ -5346,6 +5346,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
     let live = liveness(f);
     let mut r = Region {
         pc: f.pc,
+        split: f.siblings.is_some(),
         blocks: Vec::with_capacity(f.blocks.len()),
         slots: 0,
         frames: f.frames.clone(),

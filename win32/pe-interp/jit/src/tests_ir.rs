@@ -90,6 +90,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         slots,
         frames: vec![vec![]],
         entries: Vec::new(),
+        split: false,
     }
 }
 
@@ -404,6 +405,7 @@ fn op_brif_br_poll() {
         slots: 0,
         frames: vec![vec![]],
         entries: Vec::new(),
+        split: false,
     };
     both(&r, "brif_br_poll");
 }
@@ -458,6 +460,7 @@ fn op_call() {
             slots: 0,
             frames: vec![vec![]],
             entries: Vec::new(),
+            split: false,
         }
     };
     both(&mk(None), "call_out");
