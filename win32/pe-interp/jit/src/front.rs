@@ -1589,6 +1589,25 @@ impl Fe<'_> {
         a
     }
 
+    fn load128(&mut self, addr: V) -> Vec<V> {
+        let of = self.emit(Op::Load128(addr));
+        let mut values = vec![of];
+        for lane in 1..4 {
+            values.push(self.emit(Op::PackedLane { of, lane }));
+        }
+        values
+    }
+
+    fn store128(&mut self, addr: V, lanes: &[V]) {
+        // Invalidate any scalar forwards overlapping this store.
+        self.mem.clear();
+        self.stores.push((addr, 16));
+        self.emit(Op::Store128(
+            addr,
+            lanes.try_into().expect("four XMM lanes"),
+        ));
+    }
+
     fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
         let f = self.aff(addr);
         if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
@@ -1702,17 +1721,25 @@ impl Fe<'_> {
                 s.binc(Bin::Add, a, l * 4)
             }
         };
-        let src: Vec<V> = (0..lanes)
-            .map(|l| {
-                if i.op1_kind() == OpKind::Memory {
-                    let a = at(self, l);
-                    self.load(4, false, a)
-                } else {
-                    self.xget(xr(i.op1_register()), l)
-                }
-            })
-            .collect();
+        let src = if self.f.tc && lanes == 4 && i.op1_kind() == OpKind::Memory {
+            self.load128(addr.expect("memory operand"))
+        } else {
+            (0..lanes)
+                .map(|l| {
+                    if i.op1_kind() == OpKind::Memory {
+                        let a = at(self, l);
+                        self.load(4, false, a)
+                    } else {
+                        self.xget(xr(i.op1_register()), l)
+                    }
+                })
+                .collect()
+        };
         if i.op0_kind() == OpKind::Memory {
+            if self.f.tc && lanes == 4 {
+                self.store128(addr.expect("memory operand"), &src);
+                return;
+            }
             for (l, &v) in src.iter().enumerate() {
                 let a = at(self, l as u32);
                 self.store(4, a, v);
@@ -1956,6 +1983,10 @@ impl Fe<'_> {
                     _ => (0, 2),
                 };
                 let vals: Vec<V> = (from..from + n).map(|l| self.xget(x, l)).collect();
+                if self.f.tc && n == 4 {
+                    self.store128(addr.expect("memory operand"), &vals);
+                    return;
+                }
                 for (k, &v) in vals.iter().enumerate() {
                     let a = at(self, k as u32 * 4);
                     self.store(4, a, v);
@@ -1976,7 +2007,11 @@ impl Fe<'_> {
             }
             Movapd_xmm_xmmm128 | Movupd_xmm_xmmm128 | Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => {
                 let d = xr(i.op0_register());
-                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                let v = if self.f.tc && i.op1_kind() == OpKind::Memory {
+                    self.load128(addr.expect("memory operand"))
+                } else {
+                    (0..4).map(|l| lane(self, 1, l)).collect()
+                };
                 for (l, &x) in v.iter().enumerate() {
                     self.xset(d, l as u32, x);
                 }
@@ -3249,7 +3284,15 @@ impl Fe<'_> {
                     _ if i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8 => 0,
                     _ => n,
                 };
-                let sl: Vec<V> = (0..sn).map(|l| get(self, 1, l)).collect();
+                let sl = if self.f.tc
+                    && sn == 4
+                    && i.op1_kind() == OpKind::Memory
+                    && i.memory_size().size() == 16
+                {
+                    self.load128(addr.expect("memory operand"))
+                } else {
+                    (0..sn).map(|l| get(self, 1, l)).collect()
+                };
                 let r = self.packed(c, &dl, &sl, i);
                 put(self, &r);
             }

@@ -22,6 +22,8 @@ fn barrier(op: &Op) -> bool {
             | Op::StoreSlot(..)
             | Op::RdtscHi(_)
             | Op::BcdHi(_)
+            | Op::Load128(_)
+            | Op::Store128(..)
             | Op::Packed { .. }
             | Op::PackedLane { .. }
             | Op::CmpXchg8 { .. }
@@ -67,6 +69,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::RdtscHi(v)
         | Op::BcdHi(v)
         | Op::CmpXchg8Hi(v)
+        | Op::Load128(v)
         | Op::PackedLane { of: v, .. }
         | Op::Load { addr: v, .. } => use_v(*v),
         Op::Bin(_, a, b)
@@ -111,6 +114,10 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
             expect.iter().chain(new).copied().for_each(use_v);
         }
         Op::FCmp64(_, vs) => vs.iter().copied().for_each(use_v),
+        Op::Store128(addr, lanes) => {
+            use_v(*addr);
+            lanes.iter().copied().for_each(use_v);
+        }
         Op::Packed { a, b, .. } => a.iter().chain(b).copied().for_each(use_v),
         Op::X87(x) => match *x {
             X87::PushF32(v)

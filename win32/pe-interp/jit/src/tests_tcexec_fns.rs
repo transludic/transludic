@@ -2567,6 +2567,8 @@ fn tc_packed_nan_path() {
         false,
         |ll| {
             assert_eq!(ll.matches("call <4 x i32> @tcir_result4(").count(), 3);
+            assert_eq!(ll.matches(" = load <4 x i32>").count(), 2);
+            assert_eq!(ll.matches("  store <4 x i32>").count(), 1);
             assert!(ll.contains("fmul <4 x float>"));
             assert!(ll.contains("fadd <4 x float>"));
             assert!(!ll.contains("@tcir_result32("));

@@ -1149,6 +1149,26 @@ impl Lx<'_> {
                     };
                     let _ = writeln!(self.body, "{w}");
                 }
+                Op::Load128(addr) | Op::Store128(addr, _) => {
+                    let a = self.val(*addr);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
+                    );
+                    if let Op::Store128(_, lanes) = op {
+                        let values = lanes.map(|v| self.val(v));
+                        let vec = pack_lanes(&mut self.body, &me, &values);
+                        let _ = writeln!(
+                            self.body,
+                            "  store <4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}v = load <4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                        );
+                    }
+                }
                 Op::Load { size, signed, addr } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let a = self.val(*addr);
@@ -1258,7 +1278,7 @@ impl Lx<'_> {
                 Op::PackedLane { of, lane } => {
                     // The result vector `packed` named after its op: verify checks it is one.
                     let n = match self.r.blocks[self.bi].ops.get(*of as usize) {
-                        Some(Op::Packed { wide: true, .. }) => 4,
+                        Some(Op::Packed { wide: true, .. } | Op::Load128(_)) => 4,
                         _ => 2,
                     };
                     let _ = writeln!(
@@ -1550,7 +1570,20 @@ fn tc_offset_ok(off: u32) -> bool {
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
-// irsimd:
+
+fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
+    let n = lanes.len();
+    let mut prev = "poison".to_string();
+    for (l, v) in lanes.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "  {name}{l} = insertelement <{n} x i32> {prev}, i32 {v}, i32 {l}"
+        );
+        prev = format!("{name}{l}");
+    }
+    prev
+}
+
 /// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their lanes, its
 /// result as dwords in `{me}v` and dword 0 in `{me}` (`PackedLane` reads the rest). LLVM keeps a
 /// chain of these in vector registers: an insert of every extracted lane folds away.
@@ -1566,14 +1599,7 @@ fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: 
     };
     let t = format!("<{m} x {e}>");
     for (name, x) in [("a", a), ("b", b)] {
-        let mut prev = "poison".to_string();
-        for (l, v) in x.iter().take(n).enumerate() {
-            let _ = writeln!(
-                s,
-                "  {me}{name}{l} = insertelement {dv} {prev}, i32 {v}, i32 {l}"
-            );
-            prev = format!("{me}{name}{l}");
-        }
+        let prev = pack_lanes(s, &format!("{me}{name}"), &x[..n]);
         let _ = writeln!(s, "  {me}{name}t = bitcast {dv} {prev} to {t}");
     }
     let (p, q) = (format!("{me}at"), format!("{me}bt"));
