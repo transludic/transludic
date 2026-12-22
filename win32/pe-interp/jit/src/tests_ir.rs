@@ -783,3 +783,22 @@ fn smc_span_guard() {
         }
     }
 }
+
+/// The span in front of the exact tests holds every address they accept; a range that wraps
+/// through zero gives no span (its hits lie on both sides of any interval), nor does one ending at
+/// 2^32 (its end is not a u32): the exact tests alone are right for both.
+#[test]
+fn smc_span_bounds() {
+    assert_eq!(
+        wasm::span(&[(0x2030, 4), (0x1ffd, 7), (0x2010, 5)]),
+        Some((0x1ffd, 0x2034))
+    );
+    assert_eq!(
+        wasm::span(&[(0xffff_fff0, 15)]),
+        Some((0xffff_fff0, u32::MAX))
+    );
+    for wraps in [(0xffff_fffd, 7), (0xffff_fff0, 16)] {
+        assert_eq!(wasm::span(&[(0x2000, 4), wraps]), None);
+        assert_eq!(wasm::span(&[wraps, (0x2000, 4)]), None);
+    }
+}

@@ -1019,11 +1019,7 @@ impl Fx<'_> {
     /// Most guest writes land outside the entire region. Put the exact tests
     /// inside the if: computing them eagerly would still scan every range.
     fn in_ranges(&mut self, local: u32, ranges: &[(u32, u32)]) {
-        // The front end has already included the store width. A range crossing
-        // zero (e.g. a dword overlapping code at 0) needs the wrapping tests.
-        let bounds = ranges.iter().try_fold((u32::MAX, 0), |(lo, hi), &(a, n)| {
-            Some((lo.min(a), hi.max(a.checked_add(n)?)))
-        });
+        let bounds = span(ranges);
         if let Some((lo, hi)) = bounds {
             self.range_test(local, lo, hi - lo);
             self.i(I::If(BlockType::Result(ValType::I32)));
@@ -1370,4 +1366,13 @@ fn function(r: &Region, o: &Options) -> Function {
     fx.i(I::Unreachable);
     fx.i(I::End);
     fx.f
+}
+
+/// The one interval [lo, hi) that holds every (start, length) range, for `in_ranges`. The front
+/// end has already included the store width, so a range can cross zero (a dword overlapping code
+/// at 0) or end at 2^32: None then, and only the exact wrapping tests are emitted.
+pub(crate) fn span(ranges: &[(u32, u32)]) -> Option<(u32, u32)> {
+    ranges.iter().try_fold((u32::MAX, 0), |(lo, hi), &(a, n)| {
+        Some((lo.min(a), hi.max(a.checked_add(n)?)))
+    })
 }
