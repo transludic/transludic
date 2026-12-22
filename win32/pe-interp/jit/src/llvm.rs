@@ -1871,11 +1871,13 @@ fn emit_with<'a>(
         }
     }
     if let X87Mode::Fixed(plan) = mode {
+        // The loop's windows' guard, hoisted: the control word with the runtime's PC force ORed
+        // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
         let pc = r.pc as i32;
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  %empty = icmp eq i32 %top, 8\n  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pc_rc = and i32 %cw, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %empty\n  %fixed = and i1 %initial, %plain\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  %empty = icmp eq i32 %top, 8\n  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %empty\n  %fixed = and i1 %initial, %plain\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
             r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));

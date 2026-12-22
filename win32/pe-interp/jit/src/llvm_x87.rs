@@ -467,10 +467,13 @@ impl Lx<'_> {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let (lo, span) = (w.lower, w.upper - w.lower);
-        // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
+        // PC=10 or 11 and RC=00, with the runtime's PC force ORed in first (fpu_pc.rs PC_FORCE,
+        // `@tcir_x87_pc_force`: 0x200 unless THESEUS_X87_PC=1), as llvm.rs x87_pc and Rust
+        // mode's x87_cw_plain: PC = 24 is plain by default. PC=01 is reserved: leave it to the
+        // exact copy (unless forced).
         let _ = writeln!(
             self.body,
-            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}\n  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain\n  br i1 %{id}ok, label %{id}fast, label %{id}slow, !prof !5"
+            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}\n  %{id}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %{id}pg = zext i16 %{id}pf to i32\n  %{id}cwf = or i32 {cw}, %{id}pg\n  %{id}cw = and i32 %{id}cwf, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain\n  br i1 %{id}ok, label %{id}fast, label %{id}slow, !prof !5"
         );
         self.label(format!("{id}slow"));
         let _ = writeln!(self.body, "  call void @{name}({args})");
