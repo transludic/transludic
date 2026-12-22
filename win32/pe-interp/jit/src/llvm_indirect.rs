@@ -223,7 +223,7 @@ impl Lx<'_> {
     /// CALL and supply only flags. Loads retain their original SSA values
     /// even when the return address push overwrites the source in memory.
     pub(super) fn flag_suffix<'b>(&self, ops: &'b [Op]) -> Option<(usize, &'b Call)> {
-        if self.indirect.is_empty() || self.vmask != 0 || self.tail.is_some() {
+        if self.indirect.is_empty() || self.tail.is_some() {
             return None;
         }
         let Some(Op::Call(c)) = ops.last() else {

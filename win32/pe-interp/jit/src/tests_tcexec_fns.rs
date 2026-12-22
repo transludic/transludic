@@ -3698,4 +3698,64 @@ fn tc_cached_leaf() {
         assert_eq!(run(&mut rebound, &[LEAF]), DONE);
         assert_eq!(rebound.cpu.regs.ecx, 10);
     }
+
+    // Fixed x87 transfers flush their stack before the guard. Only the
+    // pure arithmetic may move, even if CALL overwrites the CMP input.
+    let mut regions = regions;
+    regions[0] = lower(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            for _ in 0..3 {
+                a.fld1()?;
+                a.fstp(st0)?;
+                a.fnstsw(word_ptr(esp - 12))?;
+            }
+            a.cmp(dword_ptr(esp - 4), 1)?;
+            a.call(dword_ptr(eax * 4 + TABLE))?;
+            a.inc(eax)?;
+            a.cmp(eax, ebx)?;
+            a.jb(again)?;
+            a.ret()
+        }),
+    );
+    let plan = llvm::Indirect::new(&regions, &image, |_| true);
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
+    let main = ll.split("define internal").next().unwrap();
+    assert!(main.contains("%fixed = "));
+    assert!(
+        main.lines()
+            .any(|l| l.contains("_blocked") && l.contains("call i32 @llvm.ctpop"))
+    );
+    let Some(m) = load(&ll, &support, "tc_cached_leaf_x87", &[CODE]) else {
+        return;
+    };
+    ctx.funcs = original;
+    ctx.func_cache.fill((0, None));
+    ctx.lookup_func(LEAF).unwrap();
+    for (target, limit, ret, count) in [
+        (LEAF, 32, DONE, 1),
+        (LEAF, 0, LEAF, 0),
+        (OTHER, 32, DONE, 10),
+    ] {
+        unsafe { *m.limit = limit };
+        ctx.unwinding = false;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.ebx = 1;
+        ctx.cpu.regs.ecx = 0;
+        ctx.memory.write::<u32>(TABLE, target);
+        ctx.memory.write::<u32>(STACK - 4, 0);
+        FALLBACK_FLAGS.store(0, Relaxed);
+        assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), ret);
+        assert_eq!(ctx.cpu.regs.ecx, count);
+        assert_eq!(ctx.cpu.fpu.st_top, 8);
+        if limit == 0 {
+            assert_eq!(ctx.cpu.flags & mask, expected);
+        } else if target == OTHER {
+            assert_eq!(FALLBACK_FLAGS.load(Relaxed) & mask.bits(), expected.bits());
+        }
+    }
 }

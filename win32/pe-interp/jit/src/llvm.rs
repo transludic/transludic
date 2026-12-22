@@ -2897,7 +2897,9 @@ fn emit_with<'a>(
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
             _ => {
-                if let Some((first, c)) = lx.flag_suffix(ops) {
+                if lx.vmask == 0
+                    && let Some((first, c)) = lx.flag_suffix(ops)
+                {
                     lx.ops(0..first, None);
                     let name = lx.val((ops.len() - 1) as V);
                     lx.copy_flags = Some(first as V);

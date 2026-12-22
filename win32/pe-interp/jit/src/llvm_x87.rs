@@ -697,11 +697,24 @@ impl Lx<'_> {
                 delta: top,
                 slots: BTreeMap::new(),
             };
-            self.ops(start..i, Some(&mut stack));
+            // A fixed stack flush has no use for integer flags. Preserve
+            // every x87 operation and its writes before the call, and
+            // rebuild only a pure flag suffix on dispatch or rejection.
+            let deferred = if plan.transfer_call && matches!(op, Op::Call(_)) {
+                self.flag_suffix(ops).filter(|(first, _)| *first >= start)
+            } else {
+                None
+            };
+            let end = deferred.map_or(i, |(first, _)| first);
+            self.ops(start..end, Some(&mut stack));
             let initial = top;
             top = stack.delta;
             stack.flush(self, origin, initial);
-            if let Op::BrIf(cond, Target::Block(edge)) = op
+            if let Some((first, call)) = deferred {
+                let name = self.val(i as V);
+                self.copy_flags = Some(first as V);
+                self.call_tc(call, &name);
+            } else if let Op::BrIf(cond, Target::Block(edge)) = op
                 && plan
                     .resume
                     .get(self.bi)
