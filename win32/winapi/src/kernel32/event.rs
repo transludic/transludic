@@ -1759,7 +1759,7 @@ mod wait_ref_tests {
                     assert!(crate::kernel32::CloseHandle(ctx, h));
                     assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
                 });
-                assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), WAIT_OBJECT_0);
+                assert_eq!(WaitForSingleObject(&mut ctx, h, INFINITE), WAIT_OBJECT_0);
                 // The waiter's reference was the last: the event is gone now.
                 assert!(lock().objects.get(h).is_none());
             },

@@ -136,27 +136,31 @@ fn clock_read_sends_a_held_write_once_due() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let s = primary(ctx);
-            clock::set(T0);
-            let host0 = HOST_PRESENTS.load(Relaxed);
-            lock_unlock(ctx, s);
-            assert_eq!(
-                HOST_PRESENTS.load(Relaxed) - host0,
-                1,
-                "the first write is sent"
-            );
-            lock_unlock(ctx, s);
-            assert!(held(s), "a second write at once is held");
-            clock::set(T0 + PRIMARY_PRESENT_MS - 1);
-            crate::winmm::timeGetTime(ctx);
-            assert!(
-                held(s),
-                "a clock read before the interval has passed sends nothing"
-            );
-            assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 1);
-            clock::set(T0 + PRIMARY_PRESENT_MS);
-            crate::winmm::timeGetTime(ctx);
-            assert!(!held(s));
-            assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 2);
+            // Repeat across the host millisecond counter's wrap. The write is held
+            // for the same interval even when the clock reads a smaller number.
+            for start in [T0, u32::MAX - 3] {
+                clock::set(start);
+                let host0 = HOST_PRESENTS.load(Relaxed);
+                lock_unlock(ctx, s);
+                assert_eq!(
+                    HOST_PRESENTS.load(Relaxed) - host0,
+                    1,
+                    "the first write is sent"
+                );
+                lock_unlock(ctx, s);
+                assert!(held(s), "a second write at once is held");
+                clock::set(start.wrapping_add(PRIMARY_PRESENT_MS - 1));
+                crate::winmm::timeGetTime(ctx);
+                assert!(
+                    held(s),
+                    "a clock read before the interval has passed sends nothing"
+                );
+                assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 1);
+                clock::set(start.wrapping_add(PRIMARY_PRESENT_MS));
+                crate::winmm::timeGetTime(ctx);
+                assert!(!held(s));
+                assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 2);
+            }
         },
     );
 }

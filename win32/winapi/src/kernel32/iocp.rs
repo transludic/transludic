@@ -482,7 +482,10 @@ mod tests {
                 Ptr::new(OV),
             );
             assert!(ok != 0 || GetLastError(&mut ctx) == 997); // ERROR_IO_PENDING
-            assert_eq!(get(&mut ctx, port1, 1000), (true, 0xdead_beef, 4, 777, OV));
+            assert_eq!(
+                get(&mut ctx, port1, INFINITE),
+                (true, 0xdead_beef, 4, 777, OV)
+            );
             let (ok, err, ..) = get(&mut ctx, port1, 0);
             assert!(!ok);
             assert_eq!(err, WAIT_TIMEOUT);
@@ -507,15 +510,21 @@ mod tests {
     /// The waiter thread's GetQueuedCompletionStatus result, once it returns.
     static WAITER: Mutex<Got> = Mutex::new(None);
 
-    /// A thread in GetQueuedCompletionStatus(INFINITE) on `port`, its result into WAITER;
-    /// after 200 ms it is still waiting.
+    /// Don't close or post until GetQueuedCompletionStatus has checked the empty queue.
+    /// Closing before it entered would give INVALID_HANDLE instead of ABANDONED_WAIT_0.
     fn start_waiter(ctx: &mut Context, port: HANDLE) -> HANDLE {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WAITING: AtomicBool = AtomicBool::new(false);
         let (thread, _) = lock().create_thread(ctx, "waiter".into(), false, move |ctx| {
+            crate::gil::after_ready::set(|| WAITING.store(true, Ordering::Release));
             let got = get_at(ctx, port, INFINITE, 0x5100);
             *WAITER.lock().unwrap() = Some(got);
         });
         assert!(!thread.is_null());
-        Sleep(ctx, 200);
+        while !WAITING.load(Ordering::Acquire) {
+            assert_eq!(*WAITER.lock().unwrap(), None, "returned without waiting");
+            Sleep(ctx, 1);
+        }
         assert_eq!(*WAITER.lock().unwrap(), None, "the waiter is still waiting");
         thread
     }
@@ -534,7 +543,7 @@ mod tests {
             assert!(!port.is_null());
             let thread = start_waiter(&mut ctx, port);
             assert!(PostQueuedCompletionStatus(&mut ctx, port, 42, 7, 0x6000));
-            assert_eq!(WaitForSingleObject(&mut ctx, thread, 5000), 0);
+            assert_eq!(WaitForSingleObject(&mut ctx, thread, INFINITE), 0);
             assert_eq!(
                 *WAITER.lock().unwrap(),
                 Some((true, 0xdead_beef, 42, 7, 0x6000))
@@ -555,7 +564,7 @@ mod tests {
             assert!(!port.is_null());
             let thread = start_waiter(&mut ctx, port);
             assert!(CloseHandle(&mut ctx, port));
-            assert_eq!(WaitForSingleObject(&mut ctx, thread, 5000), 0);
+            assert_eq!(WaitForSingleObject(&mut ctx, thread, INFINITE), 0);
             let (ok, err, _, _, ov) = WAITER.lock().unwrap().expect("the waiter returned");
             assert!(!ok);
             assert_eq!(err, ERROR_ABANDONED_WAIT_0);
@@ -563,7 +572,7 @@ mod tests {
         });
     }
 
-    /// A port whose last reference was a wait's (CloseHandle during a WaitForSingleObject on
+    /// A port whose last reference was a wait's (CloseHandle during a WaitForMultipleObjects on
     /// it: event.rs WaitRefs) is gone when the wait ends, so GetQueuedCompletionStatus,
     /// PostQueuedCompletionStatus and an association with it give ERROR_INVALID_HANDLE (Wine:
     /// kernelbase/sync.c on STATUS_INVALID_HANDLE from NtRemoveIoCompletion/NtSetIoCompletion;
@@ -578,13 +587,21 @@ mod tests {
                 let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
                 let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
                 assert!(!port.is_null());
+                let tid = ctx.thread_id;
                 let (closer, _) =
                     lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                        while !super::super::event::test_event_waiters(port).contains(&tid) {
+                            Sleep(ctx, 1);
+                        }
                         assert!(CloseHandle(ctx, port));
+                        assert!(lock().objects.get(port).is_some(), "held by the wait");
                     });
-                // The wait's reference outlives the CloseHandle; the port goes when it ends.
-                WaitForSingleObject(&mut ctx, port, 300);
-                assert_eq!(WaitForSingleObject(&mut ctx, closer, 5000), 0);
+                // Wait for the closer alongside the port. The wait must hold its reference
+                // until after CloseHandle, even if the closer takes a long time to run.
+                assert_eq!(
+                    super::super::event::wait_handles(&mut ctx, &[port, closer], false, INFINITE),
+                    1
+                );
                 assert!(lock().objects.get(port).is_none());
 
                 let (ok, err, _, _, ov) = get(&mut ctx, port, 0);

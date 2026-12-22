@@ -41,9 +41,12 @@ static BLOCKS: [(u32, ContFn); 2] = [
 
 /// A context whose timer runs at `divisor` (PIT_HZ / divisor a second) into pm_tick, IRQ0
 /// unmasked, interrupts on, the pace primed (the next frame waits a whole interval); the pace
-/// and the PIT on the test clock, from the host's now.
+/// and the PIT on the same test clock.
 fn timer_ctx(divisor: u16) -> Context {
-    idle::set_test_clock(Some(host::host().time_ns()));
+    // DUE_NS starts at zero. Start past the first frame interval so priming
+    // never waits or leaves ticks that could be mistaken for the next frame's.
+    const START_NS: u64 = 1_000_000_000;
+    idle::set_test_clock(Some(START_NS));
     idle::set_pit_on_test_clock(true);
     let mut c = ctx_with(&BLOCKS);
     crate::flat::setup_bios(&mut c.memory);
@@ -60,6 +63,7 @@ fn timer_ctx(divisor: u16) -> Context {
     super::super::pace::frames_done(&mut c, 1);
     c.cpu.regs.esp = 0x2_0100;
     returned(&mut c);
+    assert_eq!(idle::clock_ns(), START_NS, "priming waited a frame");
     c.cpu.regs.esp = 0x2_0000;
     for a in (0x3900..0x3b00).step_by(4) {
         c.memory.write::<u32>(a, 0);
@@ -101,11 +105,9 @@ fn a_frame_wait_comes_after_the_function_that_drew_the_frame() {
         // Its next call, still in that function (a call returned: ESP 4 higher).
         c.cpu.regs.esp = 0x2_0004;
         returned(&mut c);
-        let early = idle::clock_ns() - start;
-        assert!(early < 8_000_000, "no wait inside the function: {early} ns");
-        // (A tick that happens to come due in these microseconds is delivered, as anywhere.)
-        let locked = c.memory.read::<u32>(0x3908);
-        assert!(locked <= 1, "{locked} ticks found the lock");
+        // Neither the pace nor the PIT moves between waits on this clock.
+        assert_eq!(idle::clock_ns(), start, "waited inside the function");
+        assert_eq!(c.memory.read::<u32>(0x3908), 0, "a tick found the lock");
         // It unlocks and returns: the wait, with the ticks, at its caller's next call.
         c.memory.write::<u32>(0x3904, 0);
         c.cpu.regs.esp = 0x2_0020;
@@ -116,7 +118,7 @@ fn a_frame_wait_comes_after_the_function_that_drew_the_frame() {
         assert!(n >= 1, "the ticks that came due: {n}");
         assert_eq!(
             c.memory.read::<u32>(0x3908),
-            locked,
+            0,
             "none in the wait found the lock"
         );
         assert_consecutive(&c, n, 7);
@@ -132,13 +134,11 @@ fn a_frame_wait_is_deferred_for_a_bounded_number_of_calls() {
         let mut c = timer_ctx(7954);
         super::super::pace::frames_done(&mut c, 1);
         let start = idle::clock_ns();
-        let mut calls = 0;
-        while idle::clock_ns() - start < 10_000_000 {
+        for call in 1..=64 {
             returned(&mut c);
-            calls += 1;
-            assert!(calls <= 65, "never waited");
+            assert_eq!(idle::clock_ns(), start, "waited on return {call}");
         }
-        assert!(calls > 1, "{calls}");
+        returned(&mut c);
         let waited = idle::clock_ns() - start;
         assert!(waited >= 10_000_000, "a frame's wait: {waited} ns");
     });
@@ -163,9 +163,10 @@ fn a_fast_timer_loses_no_tick_in_a_frame_wait() {
             n as u64 * 2386,
             "each tick the program's time advanced is one the handler ran for"
         );
-        // 2 ms a tick: none dropped (elapsed / 2 ms, less the one in progress).
-        let due = (elapsed / 2_000_000) as u32;
-        assert!(n + 1 >= due, "{n} ticks for {due} due");
+        // The divisor was loaded exactly on a whole second. Count every
+        // complete PIT period, including the last one before the refresh.
+        let due = elapsed * 1_193_182 / 1_000_000_000 / 2386;
+        assert_eq!(u64::from(n), due, "ticks due during the frame wait");
         assert_consecutive(&c, n, 2);
     });
 }

@@ -35,22 +35,38 @@ fn key_and_mouse_polls_wait_after_a_spin() {
     run(|| {
         let mut c = ctx();
         runtime::dos::set_if(true);
-        test_clock();
+        // Start both clocks at a fixed point in the first PIT period.
+        idle::set_test_clock(Some(1_000_000));
+        idle::set_pit_on_test_clock(true);
         idle::take_waits();
-        let n = spin(&mut c, 30, |c| {
-            c.cpu.regs.set_ax(0x0100);
-            int16(c);
-        });
-        let waits = idle::take_waits();
-        assert!(zf(&c), "no key");
-        // Spinning flat out would make 30 000 calls in 30 ms (see no_wait_with_interrupts_off).
-        assert!(waits > 5 && n < 20_000, "{n} polls, {waits} waits");
-        let n = spin(&mut c, 30, |c| {
-            c.cpu.regs.set_ax(0x0003);
-            int33(c);
-        });
-        let waits = idle::take_waits();
-        assert!(waits > 5 && n < 20_000, "{n} mouse polls, {waits} waits");
+        for (name, ax, poll) in [
+            ("key", 0x0100, int16 as fn(&mut Context)),
+            ("mouse", 0x0003, int33),
+        ] {
+            let read = |c: &mut Context| {
+                c.cpu.regs.set_ax(ax);
+                poll(c);
+            };
+            // A fresh streak starts at the first read. At 1 µs per poll the next
+            // 499 reads are still short of the 500 µs spin threshold.
+            idle::progress();
+            read(&mut c);
+            for _ in 0..499 {
+                idle::advance_test_clock(POLL_NS);
+                read(&mut c);
+            }
+            assert_eq!(idle::waits(), 0, "{name} waited before a spin");
+            idle::advance_test_clock(POLL_NS);
+            read(&mut c);
+            assert_eq!(idle::waits(), 1, "{name} didn't wait at the spin threshold");
+            let n = spin(&mut c, 30, read);
+            let waits = idle::take_waits() - 1;
+            if ax == 0x0100 {
+                assert!(zf(&c), "no key");
+            }
+            // Spinning flat out would make 30 000 calls (see no_wait_with_interrupts_off).
+            assert!(waits > 5 && n < 20_000, "{n} {name} polls, {waits} waits");
+        }
     });
 }
 
