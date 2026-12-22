@@ -618,11 +618,96 @@ pub(super) fn spin_heads(
             .collect();
         if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
             heads.insert(head, true);
-        } else if spin_shape(&mut info, &body) {
+        } else if spin_shape(&mut info, &body) || calling_spin(&mut info, &body, part, blocks) {
             heads.insert(head, false);
         }
     }
     heads
+}
+
+/// The most instructions in a callee of a calling spin-wait (calling_spin).
+const SPIN_CALLEE_MAX: usize = 48;
+
+/// Whether a loop's instructions are a spin-wait that tests its condition in a function it
+/// calls (spin_heads; deusex-web issue 2820): at most SPIN_MAX, the only stores the pushes of
+/// arguments, at least one call, every call direct to a small leaf of `part` that only reads
+/// (spin_leaf), and not a scan (spin_shape's rule, the stack pointer aside). Hitman: Blood
+/// Money's main thread polls `loop { mov eax,[esi+14h]; mov ecx,[esi+0Ch]; push eax; call
+/// 4679A0h; test al,al; je }`, the callee comparing floats another thread writes, and hung
+/// under deterministic turns.
+pub(super) fn calling_spin(
+    info: &mut iced_x86::InstructionInfoFactory,
+    body: &[&iced_x86::Instruction],
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> bool {
+    use iced_x86::Register;
+    if body.len() > SPIN_MAX {
+        return false;
+    }
+    let mut calls = 0;
+    for i in body {
+        match i.flow_control() {
+            FlowControl::Call => {
+                let leaf = near_target(i)
+                    .and_then(|t| part.funcs.iter().find(|g| g.entry == t))
+                    .is_some_and(|g| spin_leaf(info, g, blocks));
+                if !leaf {
+                    return false;
+                }
+                calls += 1;
+            }
+            FlowControl::IndirectCall | FlowControl::Interrupt => return false,
+            _ if i.mnemonic() != Mnemonic::Push && stores_memory(info, i) => return false,
+            _ => {}
+        }
+    }
+    if calls == 0 {
+        return false;
+    }
+    // The scan rule without the stack pointer, which the pushes and calls step.
+    let rest: Vec<&iced_x86::Instruction> = body
+        .iter()
+        .copied()
+        .filter(|i| {
+            i.flow_control() != FlowControl::Call
+                && i.mnemonic() != Mnemonic::Push
+                && !(0..i.op_count()).any(|n| i.op_register(n).full_register32() == Register::ESP)
+        })
+        .collect();
+    spin_shape(info, &rest)
+}
+
+/// A calling spin-wait's callee (calling_spin): at most SPIN_CALLEE_MAX instructions, no call
+/// or interrupt, and no store but to its own stack frame (push, or an address based on esp or
+/// ebp).
+fn spin_leaf(
+    info: &mut iced_x86::InstructionInfoFactory,
+    g: &Func,
+    blocks: &HashMap<u32, Block>,
+) -> bool {
+    use iced_x86::Register;
+    let mut n = 0;
+    for b in &g.blocks {
+        let Some(is) = blocks.get(b).and_then(instrs) else {
+            return false;
+        };
+        for i in is.iter().map(|i| &i.iced) {
+            n += 1;
+            let frame = i.mnemonic() == Mnemonic::Push
+                || matches!(i.memory_base(), Register::ESP | Register::EBP);
+            if n > SPIN_CALLEE_MAX
+                || matches!(
+                    i.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
+                )
+                || !frame && stores_memory(info, i)
+            {
+                return false;
+            }
+        }
+    }
+    n > 0
 }
 
 /// Whether a loop's instructions have the spin-wait shape (spin_heads): at most SPIN_MAX, no
