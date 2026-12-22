@@ -130,3 +130,35 @@ impl Lx<'_> {
         );
     }
 }
+
+/// Match the 32-bit overflow flag expression built by `front::cur_flags`.
+/// A signed ADD overflows when equal-sign operands give a different-sign
+/// result. SUB uses differing signs instead. Require the actual sum or
+/// difference of these operands, excluding ADC/SBB and narrower operations.
+pub(super) fn overflow(ops: &[Op], x: V, zero: V) -> Option<(&'static str, V, V)> {
+    let binary = |v: V, kind| match ops[v as usize] {
+        Op::Bin(k, a, b) if k == kind => Some((a, b)),
+        _ => None,
+    };
+    let (both, sign) = binary(x, Bin::And)?;
+    if !matches!(ops[sign as usize], Op::Const(0x8000_0000))
+        || !matches!(ops[zero as usize], Op::Const(0))
+    {
+        return None;
+    }
+    let (inputs, output) = binary(both, Bin::And)?;
+    let (a, rhs) = binary(inputs, Bin::Xor)?;
+    let (lhs, result) = binary(output, Bin::Xor)?;
+    if lhs != a {
+        return None;
+    }
+    match ops[result as usize] {
+        Op::Bin(Bin::Sub, left, b) if left == a && rhs == b => Some(("ssub", a, b)),
+        Op::Bin(Bin::Add, left, b) if left == a => {
+            let (inverted, mask) = binary(rhs, Bin::Xor)?;
+            (inverted == b && matches!(ops[mask as usize], Op::Const(u32::MAX)))
+                .then_some(("sadd", a, b))
+        }
+        _ => None,
+    }
+}

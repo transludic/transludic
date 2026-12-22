@@ -3085,3 +3085,49 @@ fn tc_leaf_wrapper() {
         }
     }
 }
+
+#[test]
+fn tc_leaf_overflow() {
+    let cases = (0..6)
+        .map(|op| {
+            let body = b(move |a| {
+                match op {
+                    0 => a.add(eax, edx)?,
+                    1 => a.sub(eax, edx)?,
+                    2 => a.add(ax, dx)?,
+                    3 => a.sub(al, dl)?,
+                    4 => {
+                        a.stc()?;
+                        a.adc(eax, edx)?;
+                    }
+                    _ => {
+                        a.stc()?;
+                        a.sbb(eax, edx)?;
+                    }
+                }
+                a.ret()
+            });
+            fun(&format!("overflow {op}"), body, vec![])
+        })
+        .collect();
+    let values = [0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 0x7fff, 0x80];
+    check_ir(
+        "tc_leaf_overflow",
+        cases,
+        values.len() * values.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.eax = values[k % values.len()];
+                ctx.cpu.regs.edx = values[k / values.len()];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            for op in ["sadd", "ssub"] {
+                let name = format!("@llvm.{op}.with.overflow.i32(");
+                assert_eq!(ll.matches(&name).count(), 2, "one call and declaration");
+            }
+        },
+    );
+}

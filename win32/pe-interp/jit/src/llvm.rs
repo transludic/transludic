@@ -154,6 +154,8 @@ struct Lx<'a> {
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
     native_sse: bool,
+    /// Short integer leaves often spend more code on flags than on the result.
+    integer_leaf: bool,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// The primary entry exposes the loop's initial induction variables.
@@ -1069,6 +1071,17 @@ impl Lx<'_> {
                     self.store_state(*off, &s);
                 }
                 Op::Bin(bo, x, y) => {
+                    if self.integer_leaf
+                        && *bo == Bin::Ne
+                        && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
+                    {
+                        let (a, b) = (self.val(a), self.val(b));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}ov = call {{i32, i1}} @llvm.{kind}.with.overflow.i32(i32 {a}, i32 {b})\n  {me}c = extractvalue {{i32, i1}} {me}ov, 1\n  {me} = zext i1 {me}c to i32"
+                        );
+                        continue;
+                    }
                     let (x, y) = (self.val(*x), self.val(*y));
                     let cmp = match bo {
                         Bin::Eq => Some("eq"),
@@ -2275,6 +2288,12 @@ fn module_tc_inner(
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
     }
+    for kind in ["sadd", "ssub"] {
+        let name = format!("@llvm.{kind}.with.overflow.i32");
+        if s.contains(&name) {
+            let _ = writeln!(s, "declare {{i32, i1}} {name}(i32, i32)");
+        }
+    }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
     }
@@ -2451,6 +2470,7 @@ fn emit_with<'a>(
     {
         vmask |= TC_LOCAL_ST | (plan.depth() << TC_DEPTH);
     }
+    let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
             b.ops
@@ -2613,6 +2633,7 @@ fn emit_with<'a>(
                 .iter()
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
+            integer_leaf,
             leaves,
             unroll_packed,
             tail,
