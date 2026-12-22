@@ -1266,7 +1266,7 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
                 }
                 Op::X87(x) => match stack.as_deref_mut() {
-                    Some(st) => self.fast_x87(st, *x, &me),
+                    Some(st) => self.fast_x87(st, *x, &me, v),
                     None => self.x87(x, &me),
                 },
                 Op::Sd(x) => self.sd(x, &me),

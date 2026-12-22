@@ -60,6 +60,7 @@ pub(super) struct Loop {
     lo: i32,
     hi: i32,
     stride: i32,
+    forwarded: BTreeMap<usize, V>,
 }
 
 pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
@@ -132,6 +133,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     // before adding each field offset. Mixed directions need two bounds.
     let mut root = None;
     let (mut lo, mut hi, mut stride) = (0, 0, 0i32);
+    let mut paths = BTreeMap::new();
     for (k, (first, last, _)) in bases {
         let (reg, step) = displacement(&b.ops, e.args[k as usize])?;
         let (base, offset) = displacement(&from.ops, edge.args[k as usize])?;
@@ -141,6 +143,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         {
             return None;
         }
+        paths.insert(k, (offset, step));
         lo = lo.min(offset.checked_add(first.min(0))?);
         hi = hi.max(offset.checked_add(last.max(0))?);
         if step.unsigned_abs() > stride.unsigned_abs() {
@@ -153,10 +156,74 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         lo,
         hi,
         stride,
+        forwarded: forward_loads(&b.ops, &paths),
     })
 }
 
+/// The entry check proves every starting address is root + first + t*step
+/// without wrap. Two byte ranges that start disjoint and move apart remain
+/// disjoint in every trip. Reuse within one trip only, never across a back edge.
+fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>) -> BTreeMap<usize, V> {
+    let address = |v| {
+        let (k, disp) = displacement(ops, v)?;
+        let &(start, step) = paths.get(&k)?;
+        Some((i64::from(start) + i64::from(disp), step))
+    };
+    let mut seen = BTreeMap::new();
+    let mut reuse = BTreeMap::new();
+    for (i, op) in ops.iter().enumerate() {
+        match *op {
+            Op::X87(
+                X87::LoadF64(a) | X87::Arith(_, _, FSrc::Mem64(a)) | X87::Com(FSrc::Mem64(a)),
+            ) => {
+                if let Some(key) = address(a) {
+                    let prev = *seen.entry(key).or_insert(i as V);
+                    if prev != i as V {
+                        reuse.insert(i, prev);
+                    }
+                }
+            }
+            Op::X87(X87::StoreF64(a)) | Op::Store { addr: a, .. } => {
+                let size = match *op {
+                    Op::Store { size, .. } => i64::from(size),
+                    _ => 8,
+                };
+                if let Some((dst, inc)) = address(a) {
+                    seen.retain(|&(src, step), _| {
+                        (src + 8 <= dst && step <= inc) || (dst + size <= src && inc <= step)
+                    });
+                } else {
+                    seen.clear();
+                }
+            }
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Load { .. }
+            | Op::LoadState(_)
+            | Op::StoreState(..)
+            | Op::X87(
+                X87::Arith(..)
+                | X87::Pop
+                | X87::PushSt(_)
+                | X87::SetSt(_)
+                | X87::Un(_)
+                | X87::Xch(_),
+            ) => {}
+            _ => seen.clear(),
+        }
+    }
+    reuse
+}
+
 impl Lx<'_> {
+    pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
+        let plan = self.loops.get(self.bi)?.as_ref()?;
+        Some(format!("{}src", self.val(*plan.forwarded.get(&i)?)))
+    }
+
     /// At trip t all addresses are within [root + lo, root + hi] extended
     /// by t * |stride| in the stride direction. Bias the first endpoint
     /// into [0, MAX - width], measuring from MAX for descending loops.

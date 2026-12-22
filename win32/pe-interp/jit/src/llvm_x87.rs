@@ -930,10 +930,13 @@ impl Lx<'_> {
         }
     }
 
-    fn fast_src(&mut self, st: &mut Stack, src: FSrc, me: &str) -> String {
+    fn fast_src(&mut self, st: &mut Stack, src: FSrc, me: &str, i: usize) -> String {
         match src {
             FSrc::St(k) => return st.get(self, k),
             FSrc::Mem64(a) => {
+                if let Some(value) = self.forwarded_load(i) {
+                    return value;
+                }
                 let p = self.guest_ptr(a, me, true);
                 let _ = writeln!(
                     self.body,
@@ -969,7 +972,7 @@ impl Lx<'_> {
         format!("{me}src")
     }
 
-    pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str) {
+    pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str, i: usize) {
         match x {
             X87::LoadF64(a)
             | X87::PushF32(a)
@@ -983,7 +986,7 @@ impl Lx<'_> {
                     X87::PushF64(_, hi) => FSrc::F64(a, hi),
                     _ => FSrc::St(a),
                 };
-                let v = self.fast_src(st, src, me);
+                let v = self.fast_src(st, src, me, i);
                 st.push(v);
             }
             X87::PushI64(lo, hi) => {
@@ -1051,7 +1054,7 @@ impl Lx<'_> {
             }
             X87::Arith(op, d, src) => {
                 let mut a = st.get(self, d);
-                let mut b = self.fast_src(st, src, me);
+                let mut b = self.fast_src(st, src, me, i);
                 if matches!(op, FOp::SubR | FOp::DivR) {
                     std::mem::swap(&mut a, &mut b);
                 }
@@ -1106,7 +1109,7 @@ impl Lx<'_> {
                     _ => unreachable!(),
                 };
                 let a = st.get(self, 0);
-                let b = self.fast_src(st, src, me);
+                let b = self.fast_src(st, src, me, i);
                 let _ = writeln!(
                     self.body,
                     "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}eq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}lt, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
