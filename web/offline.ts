@@ -100,7 +100,9 @@ export const offlineUrls: ((program: string) => string[])[] = [];
 
 /** Put what the page and the program `name` load into the cache: the page, its scripts and
  * styles, the program's module and wasm, its index. What's there already is fetched again only if
- * the server has a newer one (an HTTP revalidation). Returns how many were cached. */
+ * the server has a newer one (an HTTP revalidation). Returns how many were cached. The page goes under
+ * its own URL's key, which after an offline answer to /play.html is /play.html although Pages only ever
+ * refreshes /play: sw.js answers such a navigation with the newer of the two (issue 2728). */
 export async function precache(name: string, index: string | undefined): Promise<{ cached: number; failed: string[] }> {
   const urls = new Set<string>([location.href]);
   for (const e of performance.getEntriesByType("resource")) {
