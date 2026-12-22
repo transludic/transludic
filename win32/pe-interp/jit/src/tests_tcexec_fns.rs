@@ -3434,7 +3434,12 @@ fn tc_cached_leaf() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
     const OTHER: u32 = LEAF + SPAN;
+    const REBIND: u32 = OTHER + SPAN;
+    const REDIRECT: u32 = REBIND + SPAN;
+    // Same runtime cache slot as LEAF. Check for actual eviction below.
+    const COLLIDE: u32 = 0x2c6d;
     const TABLE: u32 = 0x8000;
+    static PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static WRAPPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     use std::sync::atomic::Ordering::Relaxed;
     fn leaf(ctx: &mut Context, _: u32) -> u32 {
@@ -3446,8 +3451,21 @@ fn tc_cached_leaf() {
         ctx.cpu.regs.ecx += 10;
         ctx.pop32()
     }
+    fn rebind(ctx: &mut Context, _: u32) -> u32 {
+        ctx.func_cache.fill((0, None));
+        ctx.funcs = &[(LEAF, other)];
+        ctx.pop32()
+    }
+    fn redirect(ctx: &mut Context, _: u32) -> u32 {
+        ctx.pop32();
+        DONE - 4
+    }
     unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        PROBES.fetch_add(1, Relaxed);
         unsafe { runtime::tcir::cached_leaf(st, LEAF, leaf) }
+    }
+    unsafe extern "C" fn collide(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, COLLIDE, other) }
     }
     let lower = |pc, body| {
         let code = assemble(&body, pc, "tc_cached_leaf");
@@ -3463,8 +3481,25 @@ fn tc_cached_leaf() {
         lower(
             CODE,
             b(|a| {
+                let mut again = a.create_label();
+                a.set_label(&mut again)?;
                 a.stc()?;
                 a.call(dword_ptr(eax * 4 + TABLE))?;
+                let mut skip = a.create_label();
+                a.test(ebp, ebp)?;
+                a.jz(skip)?;
+                a.mov(edx, 1)?;
+                a.div(edx)?; // quotient overflows, low 32 bits still EAX
+                a.set_label(&mut skip)?;
+                let mut resume = a.create_label();
+                a.test(esi, esi)?;
+                a.jz(resume)?;
+                a.xor(esi, esi)?;
+                a.call(REBIND as u64)?;
+                a.set_label(&mut resume)?;
+                a.inc(eax)?;
+                a.cmp(eax, ebx)?;
+                a.jb(again)?;
                 a.ret()
             }),
         ),
@@ -3475,21 +3510,32 @@ fn tc_cached_leaf() {
                 a.ret()
             }),
         ),
+        lower(
+            COLLIDE,
+            b(|a| {
+                a.add(ecx, 10)?;
+                a.ret()
+            }),
+        ),
     ];
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let mut image = vec![0u8; TABLE as usize];
     image.extend_from_slice(&LEAF.to_le_bytes());
+    image.extend_from_slice(&COLLIDE.to_le_bytes());
     let plan = llvm::Indirect::new(&regions, &image, |_| true);
-    assert_eq!(plan.targets(), BTreeSet::from([LEAF]));
+    assert_eq!(plan.targets(), BTreeSet::from([LEAF, COLLIDE]));
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
     assert!(ll.contains("call i32 @tcic_1200("));
     assert!(ll.contains("call i32 @tcir_dispatch("));
-    let mut support = stubs(&BTreeSet::new());
-    support += &format!(
-        "define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
-        cached as *const () as usize
-    );
+    assert!(ll.contains("%checked = alloca i32"));
+    let mut support = stubs(&BTreeSet::from([REBIND]));
+    for (pc, f) in [(LEAF, cached as *const ()), (COLLIDE, collide as *const ())] {
+        support += &format!(
+            "define i32 @tcic_{pc:x}(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+            f as usize
+        );
+    }
     let Some(m) = load(&ll, &support, "tc_cached_leaf", &[CODE]) else {
         return;
     };
@@ -3499,32 +3545,99 @@ fn tc_cached_leaf() {
         0,
         Memory::leak_new(1 << 20),
         &[],
-        &[(LEAF, leaf), (OTHER, other)],
+        &[
+            (LEAF, leaf),
+            (OTHER, other),
+            (REBIND, rebind),
+            (REDIRECT, redirect),
+            (COLLIDE, other),
+        ],
     );
     ctx.memory.write::<u32>(STACK, DONE);
     WRAPPER.store(0, Relaxed);
-    let run = |ctx: &mut Context, target| {
+    let run = |ctx: &mut Context, targets: &[u32]| {
+        ctx.unwinding = false;
         ctx.cpu.regs.esp = STACK;
         ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.ebx = targets.len() as u32;
         ctx.cpu.regs.ecx = 0;
-        ctx.memory.write::<u32>(TABLE, target);
+        for (i, &target) in targets.iter().enumerate() {
+            ctx.memory.write::<u32>(TABLE + i as u32 * 4, target);
+        }
         runtime::tcir::enter(ctx, CODE, CODE, m.fns[0])
+    };
+    let present = |ctx: &mut Context, pc, f| unsafe {
+        runtime::tcir::cached_leaf((&raw mut ctx.cpu).cast(), pc, f) == 1
     };
     // First dispatch fills the cache. Only then may the body run inline.
     for _ in 0..2 {
-        assert_eq!(run(&mut ctx, LEAF), DONE);
+        assert_eq!(run(&mut ctx, &[LEAF]), DONE);
         assert_eq!(ctx.cpu.regs.ecx, 1);
     }
     assert_eq!(WRAPPER.load(Relaxed), 1);
+    // Within an invocation repeated hits only probe the cache once.
+    PROBES.store(0, Relaxed);
+    assert_eq!(run(&mut ctx, &[LEAF; 4]), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 4);
+    assert_eq!(PROBES.load(Relaxed), 1);
+    assert_eq!(ctx.cpu.regs.esp, STACK + 4);
+    assert!(present(&mut ctx, LEAF, leaf));
+    // A handled divide fault can run arbitrary guest code and resume.
+    PROBES.store(0, Relaxed);
+    ctx.cpu.regs.ebp = 1;
+    assert_eq!(run(&mut ctx, &[LEAF; 3]), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 3);
+    assert_eq!(PROBES.load(Relaxed), 3);
+    ctx.cpu.regs.ebp = 0;
+    // A miss on another promoted PC can evict the first entry. The
+    // next LEAF must miss, invoke its wrapper and replace COLLIDE.
+    assert_eq!(run(&mut ctx, &[LEAF, COLLIDE]), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 11);
+    assert!(present(&mut ctx, COLLIDE, other));
+    assert!(!present(&mut ctx, LEAF, leaf));
+    assert_eq!(run(&mut ctx, &[LEAF, LEAF, COLLIDE, LEAF]), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 13);
+    assert_eq!(WRAPPER.load(Relaxed), 3);
+    assert!(present(&mut ctx, LEAF, leaf));
+    assert!(!present(&mut ctx, COLLIDE, other));
     // A changed table entry must select the runtime value.
-    assert_eq!(run(&mut ctx, OTHER), DONE);
+    assert_eq!(run(&mut ctx, &[OTHER]), DONE);
     assert_eq!(ctx.cpu.regs.ecx, 10);
+    assert_eq!(run(&mut ctx, &[LEAF, REDIRECT]), DONE - 4);
+    assert!(ctx.unwinding);
+    assert_eq!(ctx.cpu.regs.esp, STACK);
+    assert_eq!(ctx.cpu.regs.ecx, 1);
+    assert!(present(&mut ctx, LEAF, leaf));
     ctx.depth = u32::MAX;
-    assert_eq!(run(&mut ctx, LEAF), LEAF);
+    assert_eq!(run(&mut ctx, &[LEAF]), LEAF);
     assert_eq!(ctx.cpu.regs.esp, STACK - 4);
     assert_eq!(ctx.cpu.regs.ecx, 0);
     assert!(ctx.unwinding);
     assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+    assert!(present(&mut ctx, LEAF, leaf));
+    ctx.depth = 0;
+    unsafe { *m.limit = 0 };
+    assert_eq!(run(&mut ctx, &[LEAF]), LEAF);
+    assert!(ctx.unwinding);
+    assert_eq!(ctx.cpu.regs.esp, STACK - 4);
+    assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+    assert!(present(&mut ctx, LEAF, leaf));
+    unsafe { *m.limit = u32::MAX };
+    // Both an ordinary direct call and an unrecognized indirect call
+    // can replace all code and clear the cache.
+    let original = ctx.funcs;
+    ctx.cpu.regs.esi = 1;
+    assert_eq!(run(&mut ctx, &[LEAF, LEAF]), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 11);
+    assert!(present(&mut ctx, LEAF, other));
+    ctx.funcs = original;
+    ctx.func_cache.fill((0, None));
+    ctx.lookup_func(LEAF).unwrap();
+    assert!(present(&mut ctx, LEAF, leaf));
+    assert_eq!(run(&mut ctx, &[LEAF, REBIND, LEAF]), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 11);
+    assert!(present(&mut ctx, LEAF, other));
+    assert!(!present(&mut ctx, LEAF, leaf));
     // A new Context can map the same guest address to different code.
     let mut rebound = Context::new(
         CPU::default(),
@@ -3536,7 +3649,7 @@ fn tc_cached_leaf() {
     );
     rebound.memory.write::<u32>(STACK, DONE);
     for _ in 0..2 {
-        assert_eq!(run(&mut rebound, LEAF), DONE);
+        assert_eq!(run(&mut rebound, &[LEAF]), DONE);
         assert_eq!(rebound.cpu.regs.ecx, 10);
     }
 }

@@ -24,14 +24,14 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
+#[path = "llvm_indirect.rs"]
+mod indirect;
 #[path = "llvm_predicate.rs"]
 mod predicate;
 #[path = "llvm_ranges.rs"]
 mod ranges;
 #[path = "llvm_reduce.rs"]
 mod reduce;
-#[path = "llvm_indirect.rs"]
-mod indirect;
 pub use indirect::Indirect;
 #[path = "llvm_leaf.rs"]
 mod leaf;
@@ -163,6 +163,8 @@ struct Lx<'a> {
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
+    /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
+    reusable: &'a [u32],
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
     /// Only set on a primary path with exactly one proven self call.
@@ -1619,6 +1621,7 @@ impl Lx<'_> {
                         "  {me}c = icmp ne i32 {b}, 0\n  br i1 {me}c, label %{de}, label %{go}"
                     );
                     self.label(de);
+                    self.invalidate_indirect();
                     for (j, &x) in state.iter().enumerate() {
                         let s = self.val(x);
                         self.store_state(param_off(j as u32), &s);
@@ -1820,10 +1823,14 @@ impl Lx<'_> {
         }
         let t = self.val(c.exit.pc);
         if let Some(leaf) = inline {
+            if !self.reusable.is_empty() && !leaf::eligible(leaf) {
+                self.invalidate_indirect();
+            }
             self.call_leaf(me, leaf.pc, c.exit.state[P_FLAGS as usize]);
         } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
             self.call_indirect(me, &t, self.indirect, c.exit.state[P_FLAGS as usize]);
         } else {
+            self.invalidate_indirect();
             let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
             let callee = match direct {
                 Some(sym) => {
@@ -2633,6 +2640,14 @@ fn emit_with<'a>(
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
     let mut entry = String::new();
+    let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
+    let reusable = match sites {
+        Some(sites) if !matches!(mode, EntryMode::OtherEntry) => indirect::reusable(r, sites),
+        _ => Vec::new(),
+    };
+    if !reusable.is_empty() {
+        entry += "  %checked = alloca i32, align 4\n  store i32 0, ptr %checked, align 4\n";
+    }
     let mut eargs = Vec::new();
     for k in 0..NP as u32 {
         let off = param_off(k);
@@ -2836,6 +2851,7 @@ fn emit_with<'a>(
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
             integer_leaf,
+            reusable: &reusable,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,

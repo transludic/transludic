@@ -166,7 +166,63 @@ impl<'a> Indirect<'a> {
     }
 }
 
+/// Reuse a positive cache check only within a single invocation of a loop.
+/// The dispatch cache belongs to this Context, disjoint from guest memory
+/// and CPU state. Reject polls and helpers that can call host code. Clear
+/// every bit before dispatch, ordinary or guarded calls and divide faults:
+/// even a different PC can evict a slot or rebind arbitrary code. Interrupts
+/// change the depth limit, which call_leaf still checks on every hit. The
+/// trampoline runs handlers only after we return, losing all local bits.
+pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
+    let mut looped = false;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Div { .. }
+                | Op::Load { .. }
+                | Op::Store { .. }
+                | Op::LoadState(_)
+                | Op::StoreState(S_FCC, _)
+                | Op::LoadSlot(_)
+                | Op::StoreSlot(..)
+                | Op::DivError { .. }
+                | Op::Call(_)
+                | Op::Br(Target::Out(_))
+                | Op::BrIf(_, Target::Out(_)) => {}
+                Op::X87(_) if !op.is_helper() => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {
+                    looped |= e.to as usize <= i;
+                }
+                _ => return vec![],
+            }
+        }
+    }
+    if !looped {
+        return vec![];
+    }
+    sites
+        .values()
+        .flatten()
+        .map(|r| r.pc)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(u32::BITS as usize)
+        .collect()
+}
+
 impl Lx<'_> {
+    pub(super) fn invalidate_indirect(&mut self) {
+        if !self.reusable.is_empty() {
+            self.body += "  store i32 0, ptr %checked, align 4\n";
+        }
+    }
+
     pub(super) fn call_indirect(&mut self, me: &str, target: &str, bodies: &[&Region], flags: V) {
         let slow = self.fresh("dispatch");
         let join = self.fresh("returned");
@@ -182,18 +238,47 @@ impl Lx<'_> {
             self.label(format!("{slow}_{pc:x}"));
             let hit = self.fresh("hit");
             let name = format!("{me}fn{pc:x}");
+            let warm = self
+                .reusable
+                .iter()
+                .position(|&t| t == pc)
+                .map(|i| 1u32 << i);
+            let confirmed = if let Some(bit) = warm {
+                let check = self.fresh("check");
+                let _ = writeln!(
+                    self.body,
+                    "  {name}mask = load i32, ptr %checked, align 4
+  {name}bit = and i32 {name}mask, {bit}
+  {name}warm = icmp ne i32 {name}bit, 0
+  br i1 {name}warm, label %{hit}, label %{check}, !prof !5"
+                );
+                self.label(check);
+                self.fresh("confirmed")
+            } else {
+                hit.clone()
+            };
             let _ = writeln!(
                 self.body,
                 "  {name}cached = call i32 @tcic_{pc:x}(ptr %st)
   {name}hit = icmp ne i32 {name}cached, 0
-  br i1 {name}hit, label %{hit}, label %{slow}, !prof !5"
+  br i1 {name}hit, label %{confirmed}, label %{slow}, !prof !5"
             );
+            if let Some(bit) = warm {
+                self.label(confirmed);
+                let _ = writeln!(
+                    self.body,
+                    "  {name}next = or i32 {name}mask, {bit}
+  store i32 {name}next, ptr %checked, align 4
+  br label %{hit}"
+                );
+            }
             self.label(hit);
             self.call_leaf(&name, pc, flags);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let _ = writeln!(self.body, "  br label %{join}");
         }
         self.label(slow);
+        self.invalidate_indirect();
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})
