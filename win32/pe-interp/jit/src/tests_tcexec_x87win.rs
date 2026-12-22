@@ -45,6 +45,45 @@ fn tc_x87_window_guards() {
 }
 
 #[test]
+fn tc_x87_window_return() {
+    let (name, body) = case("terminal arithmetic with integer live-outs", |a| {
+        a.mov(eax, dword_ptr(esi + 16))?;
+        a.inc(dword_ptr(esi + 16))?;
+        a.fld(qword_ptr(esi))?;
+        a.fadd(qword_ptr(esi + 8))?;
+        a.inc(eax)?;
+        a.fmul(qword_ptr(esi))?;
+        a.fsub(qword_ptr(esi + 8))?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_return",
+        vec![fun(&name, body, vec![])],
+        12,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [0, 1, 7, 8][k % 4];
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 4];
+                ctx.cpu.fpu.st = [0.75; 8];
+                ctx.memory.write::<f64>(DATA, 1.5);
+                ctx.memory.write::<f64>(DATA + 8, f64::EPSILON);
+                ctx.memory.write::<u32>(DATA + 16, 0x7fff_ffff);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("tail call i64 @x87_return_"));
+            assert!(hot.contains("fmul double"));
+            assert!(!hot.contains("%x87out"));
+            assert!(ll.contains("call double @tcir_x87"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_transfers() {
     let (name, body) = case(
         "transfers and comparisons ignore precision and rounding",

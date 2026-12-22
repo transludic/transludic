@@ -772,6 +772,9 @@ impl Lx<'_> {
     }
 
     pub(super) fn windowed_block(&mut self, floating: Option<&recurrence::FloatPlan>) {
+        if floating.is_none() && self.terminal_window().is_some() {
+            return;
+        }
         let ops = &self.r.blocks[self.bi].ops;
         let mut start = 0;
         for w in windows(ops) {
@@ -919,6 +922,126 @@ impl Lx<'_> {
         format!("{me}cut")
     }
 
+    fn window_guard(&mut self, w: &Window, id: &str) -> String {
+        let top = self.load_state(S_FTOP);
+        let control = w
+            .needs_control(&self.r.blocks[self.bi].ops)
+            .then(|| self.load_state(S_FCW));
+        let (lo, span) = (w.lower, w.upper - w.lower);
+        let _ = writeln!(
+            self.body,
+            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}"
+        );
+        let guard = if let Some(cw) = control {
+            // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
+            let _ = writeln!(
+                self.body,
+                "  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain"
+            );
+            "ok"
+        } else {
+            "range"
+        };
+        let _ = writeln!(
+            self.body,
+            "  br i1 %{id}{guard}, label %{id}fast, label %{id}slow, !prof !5"
+        );
+        self.label(format!("{id}slow"));
+        top
+    }
+
+    fn window_stack(&mut self, id: &str, top: &str) -> Stack {
+        self.label(format!("{id}fast"));
+        let _ = writeln!(
+            self.body,
+            "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
+        );
+        Stack {
+            guard_nan: false,
+            directed: false,
+            base: format!("%{id}base"),
+            delta: 0,
+            slots: BTreeMap::new(),
+        }
+    }
+
+    // A terminal arithmetic window can return directly from either path.
+    // Keep the exact copy's locals in its own frame so the hot path needs
+    // neither an escaping vector allocation nor a live-out argument buffer.
+    fn terminal_window(&mut self) -> Option<()> {
+        let ops = &self.r.blocks[self.bi].ops;
+        let (Op::Br(Target::Out(exit)), prefix) = ops.split_last()? else {
+            return None;
+        };
+        // Materializing the block parameters on the cold edge must
+        // not affect an explicit load of the original CPU slots. Reserve
+        // the second return sequence for substantial arithmetic windows.
+        if exit.kind != EXIT_RET
+            || self.vmask != TC_X87
+            || self.fcwnote
+            || self.tail.is_some()
+            || self.r.slots != 0
+            || prefix.iter().any(|op| {
+                barrier(op) || matches!(op, Op::Count(_) | Op::LoadState(_) | Op::StoreState(..))
+            })
+            || prefix
+                .iter()
+                .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
+                .nth(2)
+                .is_none()
+        {
+            return None;
+        }
+        let w = Window::new(ops, 0..prefix.len())?;
+        if w.directed_suffix(ops).is_some() {
+            return None;
+        }
+        let id = self.fresh("x87");
+        let name = format!("x87_return_{:x}_{id}", self.r.pc);
+        let extra = if self.guarded_return {
+            ", i64 %dead_return"
+        } else {
+            ""
+        };
+        let top = self.window_guard(&w, &id);
+        let params = (0..NP)
+            .map(|k| format!("%b{}_p{k}", self.bi))
+            .collect::<Vec<_>>();
+        self.flush_regs(&params);
+        vec_copy(&mut self.body, self.vmask, false, &id);
+        let _ = writeln!(
+            self.body,
+            "  %{id}ret = tail call i64 @{name}(ptr %st, ptr %mem{extra})\n  ret i64 %{id}ret"
+        );
+
+        let body = std::mem::take(&mut self.body);
+        self.cur = "entry".into();
+        let _ = writeln!(
+            self.body,
+            "define internal i64 @{name}(ptr %st, ptr %mem{extra}) noinline cold {{
+entry:
+  %vs = alloca [{STATE_SIZE} x i8], align 16
+  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}
+  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}
+  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1
+  %fcwb = getelementptr inbounds i16, ptr %fccb, i32 1"
+        );
+        vec_copy(&mut self.body, self.vmask, true, "vin");
+        for (k, param) in params.iter().enumerate() {
+            let v = self.load_state(param_off(k as u32));
+            let _ = writeln!(self.body, "  {param} = add i32 {v}, 0");
+        }
+        self.ops(0..ops.len(), None);
+        self.slow.push_str(&self.body);
+        self.slow.push_str("}\n\n");
+        self.body = body;
+        let mut stack = self.window_stack(&id, &top);
+        self.ops(0..prefix.len(), Some(&mut stack));
+        stack.flush(self, Some(&top), 0);
+        self.exit(exit);
+        Some(())
+    }
+
     fn window(&mut self, w: Window) {
         let id = self.fresh("x87");
         let name = format!("x87_slow_{:x}_{id}", self.r.pc);
@@ -957,30 +1080,7 @@ impl Lx<'_> {
         }
         self.slow.push_str("  ret void\n}\n\n");
 
-        let top = self.load_state(S_FTOP);
-        let control = w
-            .needs_control(&self.r.blocks[self.bi].ops)
-            .then(|| self.load_state(S_FCW));
-        let (lo, span) = (w.lower, w.upper - w.lower);
-        let _ = writeln!(
-            self.body,
-            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}"
-        );
-        let guard = if let Some(cw) = control {
-            // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
-            let _ = writeln!(
-                self.body,
-                "  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain"
-            );
-            "ok"
-        } else {
-            "range"
-        };
-        let _ = writeln!(
-            self.body,
-            "  br i1 %{id}{guard}, label %{id}fast, label %{id}slow, !prof !5"
-        );
-        self.label(format!("{id}slow"));
+        let top = self.window_guard(&w, &id);
         let _ = writeln!(self.body, "  call void @{name}({args})");
         for i in 0..w.outputs.len() {
             let _ = writeln!(
@@ -989,18 +1089,7 @@ impl Lx<'_> {
             );
         }
         let _ = writeln!(self.body, "  br label %{id}end");
-        self.label(format!("{id}fast"));
-        let _ = writeln!(
-            self.body,
-            "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
-        );
-        let mut stack = Stack {
-            guard_nan: false,
-            directed: false,
-            base: format!("%{id}base"),
-            delta: 0,
-            slots: BTreeMap::new(),
-        };
+        let mut stack = self.window_stack(&id, &top);
         self.fast = w.range.clone();
         self.ops(w.range, Some(&mut stack));
         self.fast = 0..0;
