@@ -254,6 +254,7 @@ impl Heap {
     }
 
     /// A block from the free list (growing the heap if need be), or a big block.
+    #[inline]
     fn backend_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         if self.grow != 0 && size >= BIG {
             return self.alloc_big(mem, size);
@@ -264,6 +265,11 @@ impl Heap {
         if self.grow == 0 {
             return None;
         }
+        self.grow_segment(mem, size)
+    }
+
+    #[cold]
+    fn grow_segment(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
         let need = size.checked_add(4 + 2 * ALIGN)?;
@@ -827,20 +833,30 @@ impl FreeList {
         self.release(mem, start);
     }
 
+    #[inline]
     fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
         let size = requested.checked_add(4 + SLACK)? & !SLACK;
-        let header = size | (size - 4 - requested);
-        if let Some(addr) = self
+        let addr = match self
             .bins
             .get_mut((size / ALIGN) as usize)
             .and_then(Vec::pop)
         {
-            mem.write::<u32>(addr, header);
-            if let Some(busy) = &mut self.busy {
-                busy.insert(addr.wrapping_add(4));
-            }
-            return Some(addr + 4);
+            Some(addr) => addr,
+            None => self.take_node(mem, size)?,
+        };
+        mem.write::<u32>(addr, size | (size - 4 - requested));
+        if size >= LARGE_BLOCK {
+            self.large.insert(addr);
         }
+        if let Some(busy) = &mut self.busy {
+            busy.insert(addr.wrapping_add(4));
+        }
+        Some(addr + 4)
+    }
+
+    /// The exact bin missed. Find or coalesce a node of the requested
+    /// block size and return its header address.
+    fn take_node(&mut self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A large block's data is 32-byte aligned, at 32 mod 64 (pad: the free bytes left before
         // its header); others take the first fit as it is.
         let pad = |a: u32| {
@@ -864,7 +880,7 @@ impl FreeList {
                         self.release(mem, a);
                     }
                 }
-                return self.alloc(mem, requested);
+                return self.take_node(mem, size);
             }
             None => return None,
         };
@@ -906,14 +922,7 @@ impl FreeList {
             self.top = end;
             runtime::note_guest_top(end);
         }
-        mem.write::<u32>(addr, header);
-        if size >= LARGE_BLOCK {
-            self.large.insert(addr);
-        }
-        if let Some(busy) = &mut self.busy {
-            busy.insert(addr.wrapping_add(4));
-        }
-        Some(addr + 4)
+        Some(addr)
     }
 
     /// Grow the block with its header at `at` from `old_block` to `new_block` bytes (8-byte
@@ -1148,6 +1157,27 @@ mod tests {
         assert_eq!(heap.alloc(&mut mem, 1), small);
         assert_eq!(heap.alloc(&mut mem, BIN_MAX - 4), a);
         assert_eq!(heap.stats().1, before - 2 * BIN_MAX - ALIGN);
+    }
+
+    #[test]
+    fn allocations_keep_busy_and_large_indexes_across_bin_hits() {
+        let mut mem = Memory::leak_new(0x110000);
+        let h = Heap::new(0x10000, 0x100000);
+        let a = h.alloc(&mut mem, 5);
+        assert!(h.is_busy_block(&mem, a));
+        assert!(h.free_live(&mut mem, a));
+        assert!(!h.is_busy_block(&mem, a));
+        let b = h.alloc(&mut mem, 7);
+        assert_eq!(b, a);
+        assert_eq!(h.size(&mut mem, b), 7);
+        assert!(h.is_busy_block(&mem, b));
+        assert!(!h.is_large(b));
+        let c = h.alloc(&mut mem, LARGE_BLOCK);
+        assert!(h.is_large(c));
+        assert!(h.is_busy_block(&mem, c));
+        assert!(h.free_live(&mut mem, c));
+        assert!(!h.is_large(c));
+        assert!(h.is_busy_block(&mem, b));
     }
 
     #[test]
