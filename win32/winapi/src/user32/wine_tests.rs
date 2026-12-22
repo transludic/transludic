@@ -2032,6 +2032,14 @@ fn read_msg_time(ctx: &Context) -> u32 {
 /// CopyRect (FALSE for a NULL one).
 #[test]
 fn union_and_copy_rect() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::union_and_copy_rect"),
+        union_and_copy_rect_body,
+    );
+}
+
+fn union_and_copy_rect_body() {
     let mut ctx = context();
     let ctx = &mut ctx;
     let (d, a, b) = (STR, STR + 0x10, STR + 0x20);

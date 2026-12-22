@@ -41,7 +41,8 @@ fi
 
 # The guest memory per program (runtime GUEST_SIZE, a static array in the module's memory): what
 # the game needs with room to spare (NOTES.md "Memory footprint"); others keep the default 1 GB.
-# web/host.ts PROGRAMS creates each program's memory at least as large as the module says.
+# web/host.ts PROGRAMS creates each program's memory at least as large as the module says. Checked by
+# web/wasm_memory.py: here on the built module, and without a build by web/wasm_memory_test.mjs.
 # The largest guest on the web is 1280 MB (guest-1280m, Halo's; guest-1g or none is the default):
 # guest-2g and guest-3g are native-only.
 guest_feature() {
@@ -73,6 +74,14 @@ guest_feature() {
         # The Oddworld: Abe's Exoddus demo, the same engine: its guest top is 48-64 MB through the
         # menus, the prophecy movie and the first level (deusex-web exoddusdemo, native runs a1..inp3).
         exo_prog) echo "-F runtime/guest-128m" ;;
+        # The Thief Gold demo: its guest top is 133 MB in the first mission natively, 130 MB in the
+        # browser (deusex-web thief/NOTES.md).
+        thf_prog) echo "-F runtime/guest-256m" ;;
+        # The Thief II demo: its guest top is 154 MB in the first mission (deusex-web thief2/NOTES.md).
+        th2_prog) echo "-F runtime/guest-256m" ;;
+        # The Deus Ex demo: the full game's guest (dxp_prog; deusex-web dxdemo/NOTES.md, which has no
+        # guest top of its own for it).
+        dxd_prog) echo "-F runtime/guest-256m" ;;
         # The Halo Trial: its game state is at a fixed 0x4BAD0000-0x4D610000, reached through a
         # 512 MB guest with the address fold (runtime guest-fold; deusex-web halo/translate.sh
         # translates with TC_FOLD_LOW=1, the stack unmasked): CPU within ~2.5% of a 1280 MB
@@ -252,6 +261,10 @@ for package in $packages; do
         fi
     fi
     echo "$file: wasm memory minimum and maximum (MB): $(python3 -I web/wasm_memory.py $out_dir/$file/${file}_bg.wasm)"
+    # It must start with the memory its page creates (a missing guest_feature case is a LinkError
+    # there). WASM_PAGE=<host.ts>: another checkout's page, e.g. a hosted one's, which lists programs
+    # this checkout's doesn't (those are reported as not checked).
+    python3 -I web/wasm_memory.py --page "${WASM_PAGE:-web/host.ts}" --allow-unlisted --wasm $file=$out_dir/$file/${file}_bg.wasm
 done
 
 # build sbaitso in non-worker mode

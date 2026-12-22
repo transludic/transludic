@@ -4,12 +4,14 @@
 //! wrote), from many starting states. The interpreter is the oracle here, as in THESEUS_JIT=2.
 
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use runtime::interp_api::{add_code_range, set_enabled};
 use runtime::{CPU, Context, Flags, Memory};
 
+use crate::{CompLog, KEEP_RETIRED, NAMES, RETIRED_RECS, dump};
 use crate::{
     Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, SLOT, SLOTS, Slots, diff_run, form_region, front,
     hook, install_jit, thread_gone,
@@ -1104,6 +1106,7 @@ fn queue_covered_heads_wait() {
     let inner = CODE + 7;
     let mut j = Jit::new(&ctx).expect("a state slot");
     j.sync = false;
+    let held = hold_back(&mut j);
     let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
     for _ in 0..2 * hot {
         assert!(j.lookup(&ctx, CODE).is_none(), "the compile waited");
@@ -1120,12 +1123,230 @@ fn queue_covered_heads_wait() {
         j.next_id, 1,
         "the covered head asked for a region of its own"
     );
-    j.collect(true);
+    release(&mut j, &held);
     assert!(j.inflight.is_empty());
     assert!(
         matches!(j.map.get(&inner), Some(Ent::Count(0))),
         "the loop head still covered after the publish"
     );
+}
+
+// ---- Heads a region of the batch holds (issue 2742).
+
+/// `contained` on heads 1, 2, ... whose regions run the blocks listed.
+fn contained_of(blocks: &[&[u32]]) -> Vec<bool> {
+    let heads: Vec<u32> = (1..=blocks.len() as u32).collect();
+    let sets: Vec<_> = blocks.iter().map(|b| b.iter().copied().collect()).collect();
+    crate::contained(&heads, &sets)
+}
+
+#[test]
+fn contained_heads() {
+    // Siblings: 2 and 3 are blocks of 1, whichever was asked for first.
+    assert_eq!(contained_of(&[&[1, 2, 3], &[2], &[3]]), [false, true, true]);
+    assert_eq!(contained_of(&[&[1], &[2], &[1, 2, 3]]), [true, true, false]);
+    // A loop's blocks hold each other: the first asked for stays, alone.
+    assert_eq!(contained_of(&[&[1, 2], &[1, 2]]), [false, true]);
+    let l: &[u32] = &[1, 2, 3];
+    assert_eq!(contained_of(&[l, l, l]), [false, true, true]);
+    // A chain: 1 holds 2, 2 holds 3, 1 doesn't hold 3. 3 is only dropped if 2 is kept.
+    for (b, name) in [
+        ([&[1, 2][..], &[2, 3], &[3]], "1 2 3"),
+        ([&[1][..], &[1, 2], &[2, 3]], "3 2 1"),
+        ([&[1][..], &[2, 3], &[3, 1]], "2 3 1"),
+    ] {
+        let out = contained_of(&b);
+        for k in 0..out.len() {
+            let held = b
+                .iter()
+                .zip(&out)
+                .any(|(b, &gone)| !gone && b.contains(&(k as u32 + 1)));
+            assert!(held, "chain {name}: no kept region holds {}", k + 1);
+        }
+        assert_eq!(out.iter().filter(|&&o| o).count(), 1, "chain {name}");
+    }
+    // Nothing in common: all stay.
+    assert_eq!(contained_of(&[&[1], &[2]]), [false, false]);
+}
+
+/// CODE: an entry block, then a loop whose head is at the returned address.
+fn put_loop(ctx: &mut Context, at: u32) -> u32 {
+    let f = case("jmp into a loop", |a| {
+        let mut l = a.create_label();
+        a.mov(edx, 0i32)?;
+        a.jmp(l)?;
+        a.set_label(&mut l)?;
+        a.add(eax, ebx)?;
+        a.dec(ecx)?;
+        a.jne(l)?;
+        a.ret()
+    });
+    put(ctx, at, &f.0, &f.1);
+    at + 7
+}
+
+/// Hold back what `j` asks the compile threads for: nothing is published before `release`,
+/// however slowly the test runs.
+fn hold_back(j: &mut Jit) -> std::sync::mpsc::Receiver<crate::Job> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    j.tx = Some(tx);
+    rx
+}
+
+/// Compile and publish the one batch held back.
+fn release(j: &mut Jit, held: &std::sync::mpsc::Receiver<crate::Job>) {
+    j.tx = None;
+    let job = held.try_recv().expect("a batch");
+    crate::queue().send(job).expect("the compile threads");
+    j.collect(true);
+}
+
+/// Make `heads` hot: waiting for a batch, as `lookup` leaves them.
+fn wait_for_batch(j: &mut Jit, heads: &[u32]) {
+    for &h in heads {
+        j.map.insert(h, Ent::Pending(0));
+        j.pending.push(h);
+    }
+}
+
+/// Of two heads that get hot together, the one the other's region runs is not compiled: it is
+/// Covered until the publish and counts from 0 then; entered HOT times more it gets a region of
+/// its own.
+#[test]
+fn queue_drops_a_contained_sibling() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let inner = put_loop(&mut ctx, CODE);
+    let hot = crate::HOT.load(Relaxed);
+    for sync in [false, true] {
+        let mut j = Jit::new(&ctx).expect("a state slot");
+        j.sync = sync;
+        let held = hold_back(&mut j);
+        wait_for_batch(&mut j, &[inner, CODE]);
+        j.compile_batch(&ctx);
+        if !sync {
+            let heads: Vec<u32> = j.inflight[&0].regions.iter().map(|r| r.pc).collect();
+            assert_eq!(heads, [CODE], "the regions in the batch");
+            assert!(matches!(j.map.get(&inner), Some(Ent::Covered(0))));
+            for _ in 0..3 * hot {
+                let _ = j.lookup(&ctx, inner);
+            }
+            assert_eq!((j.next_id, j.pending.len()), (1, 0), "asked for meanwhile");
+            release(&mut j, &held);
+        }
+        assert!(matches!(j.map.get(&CODE), Some(Ent::Done(_))));
+        assert!(
+            matches!(j.map.get(&inner), Some(Ent::Count(0))),
+            "sync {sync}: the dropped head doesn't count again"
+        );
+        assert_eq!(j.regions.iter().flatten().count(), 1);
+        let mut n = 0;
+        while !matches!(j.map.get(&inner), Some(Ent::Done(_))) {
+            let _ = j.lookup(&ctx, inner);
+            j.collect(true);
+            n += 1;
+            assert!(n <= 3 * hot, "sync {sync}: no region of its own");
+        }
+        assert!(n >= hot, "sync {sync}: compiled after {n} entries");
+    }
+}
+
+/// A head that is only run inside an inline copy (a callee) is contained too, as `covers` has it.
+#[test]
+fn queue_drops_an_inlined_callee() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    // The call is 5 bytes, the ret 1: the callee at CODE + 6.
+    let f = case("call a leaf", |a| {
+        let mut l = a.create_label();
+        a.call(l)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.add(eax, ebx)?;
+        a.ret()
+    });
+    put(&mut ctx, CODE, &f.0, &f.1);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    wait_for_batch(&mut j, &[CODE + 6, CODE]);
+    j.compile_batch(&ctx);
+    let heads: Vec<u32> = j.inflight[&0].regions.iter().map(|r| r.pc).collect();
+    assert_eq!(heads, [CODE]);
+}
+
+/// A head left waiting for the next batch (this one is full) that a region of this one runs is
+/// dropped as well; one that no region holds keeps waiting.
+#[test]
+fn queue_drops_a_contained_waiting_head() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let n = crate::BATCH.load(Relaxed);
+    let mut heads: Vec<u32> = (0..n).map(|k| CODE + k * SPAN).collect();
+    let inner = heads.iter().map(|&h| put_loop(&mut ctx, h)).next_back();
+    let other = put_loop(&mut ctx, CODE + n * SPAN);
+    heads.extend([inner.expect("a head"), other]);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    wait_for_batch(&mut j, &heads);
+    j.compile_batch(&ctx);
+    assert_eq!(j.inflight[&0].regions.len() as u32, n);
+    assert_eq!(j.pending, [other], "still waiting");
+    assert!(matches!(
+        j.map.get(&heads[n as usize]),
+        Some(Ent::Covered(0))
+    ));
+    assert!(matches!(j.map.get(&other), Some(Ent::Pending(_))));
+    j.collect(true);
+    assert!(matches!(j.map.get(&heads[n as usize]), Some(Ent::Count(0))));
+}
+
+/// The queue refuses the batch: a head dropped while it waited for a later batch waits again,
+/// with its count, and the batch's own heads count again.
+#[test]
+fn queue_full_waiting_head_waits_again() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let n = crate::BATCH.load(Relaxed);
+    let mut heads: Vec<u32> = (0..n).map(|k| CODE + k * SPAN).collect();
+    let inner = heads.iter().map(|&h| put_loop(&mut ctx, h)).next_back();
+    let inner = inner.expect("a head");
+    heads.push(inner);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+    j.tx = Some(tx);
+    wait_for_batch(&mut j, &heads);
+    j.map.insert(inner, Ent::Pending(7));
+    j.compile_batch(&ctx);
+    assert!(j.inflight.is_empty(), "the request went through");
+    assert_eq!(j.pending, [inner], "doesn't wait again");
+    assert!(matches!(j.map.get(&inner), Some(Ent::Pending(7))));
+    assert!(matches!(j.map.get(&CODE), Some(Ent::Count(0))));
+}
+
+/// The queue refuses the batch, or its module fails: the dropped head counts again, not
+/// Covered for good.
+#[test]
+fn queue_full_or_failed_uncovers() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let inner = put_loop(&mut ctx, CODE);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    // No room and nobody receiving: try_send fails.
+    let (tx, _rx) = std::sync::mpsc::sync_channel(0);
+    j.tx = Some(tx);
+    wait_for_batch(&mut j, &[inner, CODE]);
+    j.compile_batch(&ctx);
+    assert!(j.inflight.is_empty(), "the request went through");
+    for h in [CODE, inner] {
+        assert!(matches!(j.map.get(&h), Some(Ent::Count(0))), "{h:#x}");
+    }
+    wait_for_batch(&mut j, &[inner, CODE]);
+    let (batch, _) = j.form_batch(&ctx).expect("formed");
+    j.publish(batch, wasmtime::Module::new(crate::engine(), b"junk"));
+    assert!(matches!(j.map.get(&CODE), Some(Ent::Never)));
+    assert!(matches!(j.map.get(&inner), Some(Ent::Count(0))));
 }
 
 /// Code bytes are captured when the region is formed: a write after the request (before the
@@ -1342,8 +1563,10 @@ fn hook_stale_retire_and_cap() {
     for round in 1..=MAX_STALE {
         assert!(hook_until_run(&mut ctx), "round {round}: never ran");
         with_jit(|j| assert_eq!(j.insts, 1, "round {round}: one instance"));
-        // add -> sub (opcode bit 3).
+        // add -> sub (opcode bit 3), by host code: the code epoch moves as when the builtin
+        // that wrote it returns (runtime code_epoch).
         ctx.memory.write::<u8>(CODE, b ^ 0x28);
+        runtime::code_epoch::bump(runtime::code_epoch::Site::Builtin);
         assert!(
             hook_run(&mut ctx).is_none(),
             "round {round}: the stale region ran"
@@ -1361,10 +1584,65 @@ fn hook_stale_retire_and_cap() {
         assert!(recs.iter().all(|r| r.pc != CODE), "its record kept");
         drop(recs);
         ctx.memory.write::<u8>(CODE, b);
+        runtime::code_epoch::bump(runtime::code_epoch::Site::Builtin);
     }
     with_jit(|j| assert!(matches!(j.map.get(&CODE), Some(Ent::Never))));
     assert!(!hook_until_run(&mut ctx), "compiled again past MAX_STALE");
     JIT.with(|j| j.borrow_mut().take());
+}
+
+/// THESEUS_JIT_COMPLOG and THESEUS_JIT_DUMP: a line per published region (its head, blocks and
+/// batch), and the dump keeps a retired region, by the same id. The perf map's name is the head.
+#[test]
+fn complog_dump_and_names() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(format!("jit-complog-{}", std::process::id()));
+    let log: &'static CompLog = Box::leak(Box::new(
+        CompLog::create(path.as_os_str()).expect("the log"),
+    ));
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    KEEP_RETIRED.store(true, Relaxed);
+    NAMES.store(true, Relaxed);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.log_to = Some(log);
+    j.ever_covered.insert(CODE);
+    j.pending = vec![CODE];
+    let (batch, bytes) = j.form_batch(&ctx).expect("formed");
+    NAMES.store(false, Relaxed);
+    let sym = format!("r_{CODE:x}");
+    assert!(
+        bytes.windows(sym.len()).any(|w| w == sym.as_bytes()),
+        "no function name {sym}"
+    );
+    let (blocks, instrs) = (batch.regions[0].blocks, batch.regions[0].instrs.len());
+    j.publish(batch, wasmtime::Module::new(crate::engine(), &bytes));
+    drop(j); // its thread is gone: the region is retired
+    KEEP_RETIRED.store(false, Relaxed);
+    let text = std::fs::read_to_string(&path).expect("the log's text");
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let c: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!(c.len(), 15, "{text}");
+    assert_eq!(c[9], format!("{CODE:x}"));
+    assert_eq!(c[10], "1", "was_covered");
+    assert!(c[11].parse::<u32>().expect("wasm bytes") > 0);
+    assert_eq!(c[12], instrs.to_string());
+    let list: Vec<Vec<&str>> = c[13].split(',').map(|b| b.split(':').collect()).collect();
+    assert_eq!(list.len() as u32, blocks);
+    assert_eq!(list[0][0], format!("{CODE:x}"));
+    let sum: usize = list.iter().map(|b| b[1].parse::<usize>().expect("n")).sum();
+    assert_eq!(sum, instrs, "the blocks' instructions aren't the region's");
+    let recs = std::mem::take(&mut *RETIRED_RECS.lock().unwrap_or_else(|e| e.into_inner()));
+    let id = format!(" id={} retired", c[0]);
+    let d = dump(&[], &recs);
+    assert!(
+        d.lines()
+            .any(|l| l.starts_with(&format!("{CODE:#x} ")) && l.ends_with(&id)),
+        "{id} not in {d}"
+    );
 }
 
 /// A pending interrupt: `hook` declines, so the interpreter serves it where it would.
@@ -2475,6 +2753,8 @@ fn fallback_predecode_dropped_with_code() {
     assert_eq!(ctx.cpu.regs.ecx, 1, "bsf");
     assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsf, true)]);
     ctx.memory.write::<u8>(CODE + 6, 0xBD);
+    // As the builtin that wrote it would on its return (runtime code_epoch).
+    runtime::code_epoch::bump(runtime::code_epoch::Site::Builtin);
     assert!(hook_until_run(&mut ctx), "never ran after the patch");
     assert_eq!(ctx.cpu.regs.ecx, 4, "bsr: the old predecode ran");
     assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsr, true)]);

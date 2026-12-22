@@ -18,10 +18,12 @@ fn watchdog(secs: u64) {
     });
 }
 
-/// The main thread waits (20 s); a second thread pulses the event once the main thread is
-/// blocked. The wait must end with the event, and the event is reset after.
+/// The main thread waits; a second thread pulses the event once the main thread is blocked.
+/// The wait must end with the event, and the event is reset after. The wait's timeout (90 s) is
+/// past the second thread's 60 s hang guard, and the watchdog past both, so on a loaded machine
+/// neither cuts the other short (issue 2569; the wait was 20 s, the watchdog 30 s).
 fn pulse_wakes_a_blocked_waiter(manual: bool) {
-    watchdog(30);
+    watchdog(120);
     let mut ctx = context_of(0x20_0000);
     init_state(0, 0..0);
     lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
@@ -37,19 +39,25 @@ fn pulse_wakes_a_blocked_waiter(manual: bool) {
             worker.thread_id = 2;
             // Once the main thread is blocked in its wait (registered on the event; issue 2133:
             // a fixed sleep assumed it, and a pulse before it blocks is lost).
+            // The 60 s bound is only a hang guard: a loaded machine may be slow to run the main
+            // thread into its wait (issue 2569).
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut blocked = false;
-            for _ in 0..2000 {
+            while std::time::Instant::now() < end {
                 if super::test_event_waiters(ev).contains(&MAIN) {
                     blocked = true;
                     break;
                 }
                 crate::gil::blocking(|| std::thread::sleep(std::time::Duration::from_millis(10)));
             }
-            assert!(blocked, "the main thread never blocked on the event");
+            assert!(
+                blocked,
+                "the main thread never blocked on the event in 60 s"
+            );
             assert!(PulseEvent(&mut worker, ev));
         })
     });
-    assert_eq!(WaitForSingleObject(ctx, ev, 20000), WAIT_OBJECT_0);
+    assert_eq!(WaitForSingleObject(ctx, ev, 90_000), WAIT_OBJECT_0);
     crate::gil::blocking(|| t.join().unwrap());
     assert_eq!(WaitForSingleObject(ctx, ev, 0), WAIT_TIMEOUT);
 }
