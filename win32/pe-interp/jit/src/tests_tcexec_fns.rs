@@ -3628,6 +3628,67 @@ fn tc_inline_mixed_control() {
 }
 
 #[test]
+fn tc_inline_round_leaf() {
+    let _serial = crate::tests_exec::serial();
+    let set = CODE + SPAN;
+    let round = set + SPAN;
+    let caller = lower_leaf(
+        CODE,
+        b(move |a| {
+            a.call(set as u64)?;
+            a.call(round as u64)?;
+            a.fstp(qword_ptr(DATA + 8))?;
+            a.ret()
+        }),
+    );
+    let setter = lower_leaf(
+        set,
+        b(|a| {
+            a.fldcw(word_ptr(DATA + 16))?;
+            a.ret()
+        }),
+    );
+    let leaf = lower_leaf(
+        round,
+        b(|a| {
+            a.fld(qword_ptr(DATA))?;
+            a.frndint()?;
+            a.ret()
+        }),
+    );
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(set, &setter), (round, &leaf)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1400"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_round_leaf",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (rc, value) in [-2.0, -3.0, -2.0, -2.0].into_iter().enumerate() {
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.fpu.control = 0x027f;
+        ctx.cpu.fpu.st_top = 8;
+        let cw = 0x027f | ((rc as u16) << 10);
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.memory.write::<f64>(DATA, -2.5);
+        ctx.memory.write::<u16>(DATA + 16, cw);
+        assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
+        assert_eq!(ctx.cpu.fpu.control, cw);
+        assert_eq!(ctx.cpu.fpu.st_top, 8);
+        assert_eq!(ctx.memory.read::<f64>(DATA + 8), value);
+    }
+}
+
+#[test]
 fn tc_inline_leaf_late_flags() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;

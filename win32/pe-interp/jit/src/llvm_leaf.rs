@@ -283,6 +283,21 @@ pub(super) fn select<'a>(
             .iter()
             .any(|i| back_edges.iter().any(|range| range.contains(i)));
         let conditional = looped && guarded(r);
+        // A small rounding helper can read the control word set up
+        // by the caller. Keep its full-stack case behind the TOP guard.
+        if !exact
+            && n == 1
+            && cost <= 48
+            && vec_mask(caller) & TC_X87 != 0
+            && let [b] = r.blocks.as_slice()
+            && b.ops
+                .iter()
+                .any(|op| matches!(op, Op::X87(X87::Un(FUn::Round))))
+            && eligible(r)
+        {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
         // A single call site inside a loop can execute many times. Keep
         // the clone budget small and require a terminal arithmetic window
         // whose exact path stays in its own cold function.
