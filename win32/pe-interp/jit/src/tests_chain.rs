@@ -273,8 +273,13 @@ struct Left {
 fn run(p: &Prog, jit: bool, pre: u32, init: &(dyn Fn(&mut Context) + Sync)) -> (Left, u64) {
     let mut ctx = context(p);
     let chained = CHAINED.load(Relaxed);
+    // The interpreter alone nests a host call for each guest call: in a debug build about 4 KB,
+    // more than a test thread's 2 MiB for the deepest recursion here (issue 2878). The JIT's runs
+    // keep that size: a chain is to use less.
+    let stack = if jit { 2 << 20 } else { 64 << 20 };
+    let thread = std::thread::Builder::new().stack_size(stack);
     let (to, edges, spins) = std::thread::scope(|s| {
-        s.spawn(|| {
+        let done = thread.spawn_scoped(s, || {
             enter(&mut ctx, 3);
             init(&mut ctx);
             BASE.store(ctx.memory.as_ptr() as usize, Relaxed);
@@ -297,9 +302,8 @@ fn run(p: &Prog, jit: bool, pre: u32, init: &(dyn Fn(&mut Context) + Sync)) -> (
             ON.with(|o| o.set(false));
             JIT.with(|j| j.borrow_mut().take());
             (to, edges_to_spin(), SPINS.load(Relaxed))
-        })
-        .join()
-        .expect("the run's thread")
+        });
+        done.expect("a thread").join().expect("the run's thread")
     });
     let r = &ctx.cpu.regs;
     let bytes = |a: u32, n: usize| ctx.memory.bytes[a as usize..a as usize + n].to_vec();
