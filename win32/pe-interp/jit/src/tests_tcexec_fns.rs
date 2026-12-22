@@ -3482,7 +3482,6 @@ fn tc_cached_leaf() {
     const COLLIDE: u32 = 0x2c6d;
     const TABLE: u32 = 0x8000;
     static FALLBACK_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static WRAPPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     use std::sync::atomic::Ordering::Relaxed;
     fn leaf(ctx: &mut Context, _: u32) -> u32 {
@@ -3507,7 +3506,6 @@ fn tc_cached_leaf() {
         DONE - 4
     }
     unsafe extern "C" fn cached(st: *mut u8) -> u32 {
-        PROBES.fetch_add(1, Relaxed);
         unsafe { runtime::tcir::cached_leaf(st, LEAF, leaf) }
     }
     unsafe extern "C" fn collide(st: *mut u8) -> u32 {
@@ -3592,7 +3590,19 @@ fn tc_cached_leaf() {
             f as usize
         );
     }
-    let Some(m) = load(&ll, &support, "tc_cached_leaf", &[CODE]) else {
+    // Count the caller's checks separately so the probe itself still
+    // obeys memory(read). The test's spin stub only increments a counter.
+    assert!(ll.contains("declare i32 @tcic_1200(ptr) nounwind memory(read)"));
+    assert!(ll.contains("declare i32 @tcir_dispatch(ptr, i32)\n"));
+    let mut instrumented = String::new();
+    for line in ll.lines() {
+        if line.contains("call i32 @tcic_1200(") {
+            instrumented += "  call void @tcir_spin()\n";
+        }
+        instrumented += line;
+        instrumented.push('\n');
+    }
+    let Some(m) = load(&instrumented, &support, "tc_cached_leaf", &[CODE]) else {
         return;
     };
     let mut ctx = Context::new(
@@ -3633,18 +3643,18 @@ fn tc_cached_leaf() {
     }
     assert_eq!(WRAPPER.load(Relaxed), 1);
     // Within an invocation repeated hits only probe the cache once.
-    PROBES.store(0, Relaxed);
+    unsafe { *m.spins = 0 };
     assert_eq!(run(&mut ctx, &[LEAF; 4]), DONE);
     assert_eq!(ctx.cpu.regs.ecx, 4);
-    assert_eq!(PROBES.load(Relaxed), 1);
+    assert_eq!(unsafe { *m.spins }, 1);
     assert_eq!(ctx.cpu.regs.esp, STACK + 4);
     assert!(present(&mut ctx, LEAF, leaf));
     // A handled divide fault can run arbitrary guest code and resume.
-    PROBES.store(0, Relaxed);
+    unsafe { *m.spins = 0 };
     ctx.cpu.regs.ebp = 1;
     assert_eq!(run(&mut ctx, &[LEAF; 3]), DONE);
     assert_eq!(ctx.cpu.regs.ecx, 3);
-    assert_eq!(PROBES.load(Relaxed), 3);
+    assert_eq!(unsafe { *m.spins }, 3);
     ctx.cpu.regs.ebp = 0;
     // A miss on another promoted PC can evict the first entry. The
     // next LEAF must miss, invoke its wrapper and replace COLLIDE.

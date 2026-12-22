@@ -2427,7 +2427,10 @@ fn module_tc_inner(
             .map(|r| r.pc)
             .collect::<std::collections::BTreeSet<_>>()
         {
-            let _ = writeln!(s, "declare i32 @tcic_{pc:x}(ptr)");
+            // The cache probe only reads the resolved entry. It neither
+            // fills the cache nor invokes guest code. A miss still calls
+            // tcir_dispatch, which can change the entire Context.
+            let _ = writeln!(s, "declare i32 @tcic_{pc:x}(ptr) nounwind memory(read)");
         }
     }
     for r in regions {
