@@ -433,6 +433,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     tops[entry] = Some(0);
     let mut back_edge = false;
     let mut x87_loop = false;
+    let mut recursive = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
     let mut calls = 0;
@@ -451,6 +452,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 // post-call guard must be able to resume at exactly that PC.
                 Op::Call(c) if r.entries.contains(&(c.exit.next, c.cont?)) => {
                     calls += 1;
+                    recursive |= matches!(ops[c.exit.pc as usize], Op::Const(t) if t == r.pc);
                     c.cont
                 }
                 // fnstsw observes the preceding compare and its pops. Keep it
@@ -496,7 +498,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     // call-heavy dispatchers for small stretches of arithmetic.
     // A single window in a self loop pays the guard on every trip.
     let small_loop = x87_loop && calls == 1 && r.blocks.len() <= 16;
-    if calls > 0 && (upper != 8 || !back_edge || calls > 4 || (windows < 3 && !small_loop)) {
+    // Branch-heavy recursive walks repeat the same guarded windows via
+    // calls instead of a CFG back edge. Apply the same post-call proof.
+    let recursive = recursive && calls <= 6 && windows >= 6 && r.blocks.len() <= 64;
+    if calls > 0
+        && (upper != 8 || (!recursive && (!back_edge || calls > 4 || (windows < 3 && !small_loop))))
+    {
         return None;
     }
     // A small read-only leaf can retry from entry on an exceptional value.
@@ -509,7 +516,8 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
         && r.blocks.len() <= 16
         && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
         && Window::directed_ops(r.blocks.iter().flat_map(|b| &b.ops), true);
-    if !back_edge && !directed && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8) {
+    if !back_edge && !recursive && !directed && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8)
+    {
         return None;
     }
     let tops = tops.into_iter().collect::<Option<_>>()?;

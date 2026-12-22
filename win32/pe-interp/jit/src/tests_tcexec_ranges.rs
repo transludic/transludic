@@ -252,3 +252,49 @@ fn counted_loop_memory_overlap() {
         );
     }
 }
+
+#[test]
+fn recursive_x87_paths() {
+    let (name, code) = case("recursive comparisons with early return", |a| {
+        let mut entry = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut entry)?;
+        for i in 0..6u32 {
+            a.fld1()?;
+            a.fld(dword_ptr(esi + 4 * i))?;
+            a.fcomp_2(st0, st1)?;
+            a.fstp(qword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            a.jnp(done)?;
+        }
+        a.dec(ecx)?;
+        a.jz(done)?;
+        a.call(entry)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "recursive_x87_paths",
+        vec![fun(&name, code, vec![])],
+        16,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = 3;
+                ctx.cpu.fpu.st_top = if k < 8 { 8 } else { 5 };
+                ctx.cpu.fpu.control = 0x027f;
+                for i in 0..6u32 {
+                    let value = if i == k as u32 % 8 { 0.5 } else { 1.5 };
+                    ctx.memory.write::<f32>(DATA + 4 * i, value);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+            assert!(!hot.contains("call void @x87_slow_"));
+        },
+    );
+}
