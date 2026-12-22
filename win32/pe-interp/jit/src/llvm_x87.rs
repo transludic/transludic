@@ -997,6 +997,23 @@ impl Lx<'_> {
             return None;
         }
         let id = self.fresh("x87");
+        // A terminal block cannot be its own predecessor. When it is the
+        // only x87 user, TOP, FCC and CW still match their CPU values at
+        // entry: ordinary calls reload them and integer leaves preserve them.
+        let clean = self.r.blocks.iter().enumerate().all(|(i, block)| {
+            i == self.bi
+                || block.ops.iter().all(|op| {
+                    !op.is_helper()
+                        && !matches!(
+                            op,
+                            Op::X87(_)
+                                | Op::StoreState(..)
+                                | Op::DivError { .. }
+                                | Op::Ext { .. }
+                                | Op::Fallback { .. }
+                        )
+                })
+        });
         let name = format!("x87_return_{:x}_{id}", self.r.pc);
         let extra = if self.guarded_return {
             ", i64 %dead_return"
@@ -1008,7 +1025,9 @@ impl Lx<'_> {
             .map(|k| format!("%b{}_p{k}", self.bi))
             .collect::<Vec<_>>();
         self.flush_regs(&params);
-        vec_copy(&mut self.body, self.vmask, false, &id);
+        if !clean {
+            vec_copy(&mut self.body, self.vmask, false, &id);
+        }
         let _ = writeln!(
             self.body,
             "  %{id}ret = tail call i64 @{name}(ptr %st, ptr %mem{extra})\n  ret i64 %{id}ret"
@@ -1038,7 +1057,14 @@ entry:
         let mut stack = self.window_stack(&id, &top);
         self.ops(0..prefix.len(), Some(&mut stack));
         stack.flush(self, Some(&top), 0);
+        // Fixed operations write the physical slots directly. With no
+        // explicit state stores only a nonzero stack delta changes metadata.
+        let saved = self.vmask;
+        if clean && w.delta == 0 {
+            self.vmask = 0;
+        }
         self.exit(exit);
+        self.vmask = saved;
         Some(())
     }
 

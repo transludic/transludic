@@ -77,9 +77,45 @@ fn tc_x87_window_return() {
             let hot = ll.split("define internal").next().unwrap();
             assert!(hot.contains("tail call i64 @x87_return_"));
             assert!(hot.contains("fmul double"));
+            assert!(!hot.contains("_vo"), "balanced TOP should stay in place");
             assert!(!hot.contains("%x87out"));
             assert!(ll.contains("call double @tcir_x87"));
         },
+    );
+}
+
+#[test]
+fn tc_x87_window_return_pending() {
+    let (name, body) = case("terminal arithmetic after a push in another block", |a| {
+        let mut done = a.create_label();
+        a.fld1()?;
+        a.test(eax, eax)?;
+        a.jz(done)?;
+        a.fld(qword_ptr(esi))?;
+        a.fadd(qword_ptr(esi + 8))?;
+        a.fmul(qword_ptr(esi))?;
+        a.fsub(qword_ptr(esi + 8))?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_return_pending",
+        vec![fun(&name, body, vec![])],
+        4,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.eax = 1;
+                ctx.cpu.fpu.st_top = [8, 2][k % 2];
+                ctx.cpu.fpu.control = [0x027f, 0x0e7f][k / 2];
+                ctx.memory.write::<f64>(DATA, 1.5);
+                ctx.memory.write::<f64>(DATA + 8, 0.75);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("tail call i64 @x87_return_")),
     );
 }
 
