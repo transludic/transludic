@@ -11,9 +11,11 @@
 //! the group's data starts 8-aligned, block i's header at data + 4 + i * slot. The headers hold
 //! the slot size; the size each block was allocated with is kept in the group (HeapSize).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use runtime::Memory;
+
+use crate::fxhash::FxHashMap;
 
 use super::{BINNED, Heap, SLACK};
 
@@ -65,7 +67,9 @@ pub(super) struct Lfh {
     /// The groups by their data address.
     pub groups: BTreeMap<u32, Group>,
     /// By slot size, the groups with a free block.
-    open: HashMap<u32, BTreeSet<u32>>,
+    /// Slot sizes are aligned and bounded by LFH_MAX_BLOCK. Keep the
+    /// ordered set for each size so the same group is selected on reuse.
+    open: FxHashMap<u32, BTreeSet<u32>>,
 }
 
 /// Wine's bin for a request of `size` bytes: BLOCK_SIZE_BIN of heap_get_block_size's block
@@ -421,6 +425,31 @@ mod tests {
         assert_eq!(h.compat_info(), 2);
         assert!(!h.in_lfh_group(first));
         assert!(h.in_lfh_group(h.alloc(&mut mem, 8)));
+    }
+
+    #[test]
+    fn open_groups_are_ordered_and_separated_by_slot_size() {
+        let mut mem = Memory::leak_new(0x20000);
+        let mut h = Heap::new(0x10000, 0x10000);
+        h.lfh = Some(Default::default());
+        let mut first = Vec::new();
+        for size in [8, 24] {
+            // 17 live backend allocations enable this bin. Fill one
+            // group, then leave two groups with free slots.
+            for _ in 0..17 {
+                h.alloc(&mut mem, size);
+            }
+            let a = h.alloc(&mut mem, size);
+            assert!(h.in_lfh_group(a));
+            for _ in 1..=GROUP_SLOTS {
+                h.alloc(&mut mem, size);
+            }
+            h.free(&mut mem, a);
+            first.push((size, a));
+        }
+        for (size, a) in first {
+            assert_eq!(h.alloc(&mut mem, size), a);
+        }
     }
 
     /// Wine's BLOCK_SIZE_BIN C_ASSERTs (dlls/ntdll/heap.c 239-246), on block sizes: a request
