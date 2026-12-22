@@ -617,10 +617,23 @@ impl Memory<'_> {
     }
 
     /// cmpxchg: the word's old value; it's now `new` if that was `expected`.
+    ///
+    /// A failed compare still writes the value it read back, as x86's locked cmpxchg does (Intel
+    /// SDM vol. 2A CMPXCHG: "the destination operand is written back if the comparison fails"),
+    /// so it is a full barrier either way (issue 2460). A failed compare-exchange alone is only
+    /// a load: on ARM a failed CASAL has no release, so a plain store before it can pass it,
+    /// and Dekker with InterlockedCompareExchange(p, 0, 0) as the fenced read lets both sides
+    /// read 0 (runtime/litmus SB+cas_lds-fail, a64-tc). The write-back is a CAS of the value
+    /// seen; if the word changed in between, the compare runs again on the new value.
     #[inline(always)]
     pub fn atomic_cmpxchg<T: AtomicWord>(&self, addr: u32, expected: T, new: T) -> T {
-        match self.atomic_cas(addr, expected, new) {
-            Ok(v) | Err(v) => v,
+        let (mut want, mut put) = (expected, new);
+        loop {
+            match self.atomic_cas(addr, want, put) {
+                Ok(v) => return v,
+                Err(cur) if cur == expected => (want, put) = (expected, new),
+                Err(cur) => (want, put) = (cur, cur),
+            }
         }
     }
 
@@ -687,6 +700,41 @@ mod atomic_tests {
             }
             assert_eq!(mem.read::<u32>(addr), 4 * N, "fetch_add at {addr:#x}");
             assert_eq!(mem.read::<u32>(addr + 0x100), 4 * N, "cas at {addr:#x}");
+        }
+    }
+
+    /// cmpxchg's failed compare writes back the value it read (issue 2460: a full barrier, as
+    /// on x86): four threads increment one word through cmpxchg loops that fail often, aligned
+    /// and misaligned. A write-back of a stale value would lose increments; a failure that
+    /// returned anything but the word's value would spin forever or skip one.
+    #[test]
+    fn cmpxchg_write_back_loses_no_updates() {
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        const N: u32 = 50_000;
+        for addr in [0x1000u32, 0x2001] {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let m = mem.unsafe_clone();
+                    std::thread::spawn(move || {
+                        let mut cur = m.atomic_load::<u32>(addr);
+                        for _ in 0..N {
+                            loop {
+                                let seen = m.atomic_cmpxchg::<u32>(addr, cur, cur + 1);
+                                if seen == cur {
+                                    cur += 1;
+                                    break;
+                                }
+                                cur = seen;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(mem.read::<u32>(addr), 4 * N, "cmpxchg at {addr:#x}");
         }
     }
 

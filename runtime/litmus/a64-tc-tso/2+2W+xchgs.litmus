@@ -1,0 +1,9 @@
+AArch64 2+2W+xchgs
+"2+2W, second stores by xchg; mapping a64-tc-tso: tc native on M1 with runtime/tso-atomic (acquire loads are LDAPR with FEAT_LRCPC)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0               | P1               ;
+ MOV W4,#2        | MOV W4,#2        ;
+ STLR W4,[X1]     | STLR W4,[X1]     ;
+ MOV W5,#1        | MOV W5,#1        ;
+ SWPAL W5,W6,[X2] | SWPAL W5,W6,[X2] ;
+exists (x=2 /\ y=2)

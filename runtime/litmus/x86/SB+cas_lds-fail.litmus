@@ -1,0 +1,9 @@
+X86_64 SB+cas_lds-fail
+"as SB+cas_lds with flags initially 2, so both cmpxchgs fail; mapping x86: the guest: x86-TSO"
+{ x=2; y=2; }
+ P0                     | P1                     ;
+ movl $3,(x)            | movl $3,(y)            ;
+ movl $0,%eax           | movl $0,%eax           ;
+ movl $0,%edx           | movl $0,%edx           ;
+ lock cmpxchgl (y),%edx | lock cmpxchgl (x),%edx ;
+exists (0:rax=2 /\ 1:rax=2)

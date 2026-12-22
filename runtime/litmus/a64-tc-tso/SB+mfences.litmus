@@ -1,0 +1,9 @@
+AArch64 SB+mfences
+"Dekker with mfence; mapping a64-tc-tso: tc native on M1 with runtime/tso-atomic (acquire loads are LDAPR with FEAT_LRCPC)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0             | P1             ;
+ MOV W4,#1      | MOV W4,#1      ;
+ STLR W4,[X1]   | STLR W4,[X1]   ;
+ DMB ISH        | DMB ISH        ;
+ LDAPR W20,[X2] | LDAPR W20,[X2] ;
+exists (0:X20=0 /\ 1:X20=0)

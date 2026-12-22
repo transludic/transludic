@@ -1,0 +1,8 @@
+X86_64 SB+lockadds
+"Dekker with lock add [private], 0 as the fence; mapping x86: the guest: x86-TSO"
+{ }
+ P0                | P1                ;
+ movl $1,(x)       | movl $1,(y)       ;
+ lock addl $0,(z0) | lock addl $0,(z1) ;
+ movl (y),%ebx     | movl (x),%ebx     ;
+exists (0:rbx=0 /\ 1:rbx=0)
