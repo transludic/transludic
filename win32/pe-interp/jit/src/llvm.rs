@@ -1111,6 +1111,13 @@ impl Lx<'_> {
         }
         let hint = if self.unroll_packed && to as usize == self.bi {
             ", !llvm.loop !6"
+        } else if to as usize == self.bi
+            && self
+                .loops
+                .get(self.bi)
+                .is_some_and(|plan| plan.as_ref().is_some_and(|p| p.unroll_bytes))
+        {
+            ", !llvm.loop !10"
         } else {
             ""
         };
@@ -2649,6 +2656,9 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
+    }
+    if s.contains("!llvm.loop !10") {
+        s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.

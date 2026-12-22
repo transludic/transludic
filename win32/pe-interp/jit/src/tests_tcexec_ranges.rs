@@ -501,3 +501,41 @@ fn counted_loop_single_base() {
         },
     );
 }
+
+#[test]
+fn counted_byte_loop() {
+    let (name, code) = case("counted read-only byte walk with a remainder", |a| {
+        let mut again = a.create_label();
+        a.fld1()?;
+        a.mov(ecx, 19)?;
+        a.set_label(&mut again)?;
+        for j in 0..6u32 {
+            a.movzx(edx, byte_ptr(eax + j))?;
+            a.add(edi, edx)?;
+        }
+        a.add(eax, 6)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fadd(qword_ptr(esi))?;
+        a.ret()
+    });
+    check_ir(
+        "counted_byte_loop",
+        vec![fun(&name, code, vec![])],
+        1,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.eax = DATA;
+                ctx.cpu.regs.esi = DATA + 128;
+                for i in 0..114 {
+                    ctx.memory.write::<u8>(DATA + i, (i * 3) as u8);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("!llvm.loop !10")),
+    );
+}

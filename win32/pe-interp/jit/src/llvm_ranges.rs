@@ -62,6 +62,7 @@ pub(super) struct Loop {
     hi: i32,
     stride: i32,
     forwarded: BTreeMap<usize, V>,
+    pub(super) unroll_bytes: bool,
 }
 
 pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
@@ -134,6 +135,25 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     {
         return None;
     }
+    // Pure byte loops expose several dependent operations per iteration.
+    // Amortize the pointer update after removing the per-trip range guard.
+    // Bound code growth and leave loops with stores, polls and helpers alone.
+    let unroll_bytes = bases.len() == 1
+        && b.ops.len() <= 384
+        && b.ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Param(_)
+                    | Op::Const(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Select(..)
+                    | Op::Load { size: 1, .. }
+                    | Op::Br(Target::Block(Edge { poll: None, .. }))
+                    | Op::BrIf(_, Target::Block(Edge { poll: None, .. }))
+            )
+        });
     // All initial pointer values are displacements of the same predecessor
     // parameter. Include the bases themselves, since guest_ptr widens them
     // before adding each field offset. Mixed directions need two bounds.
@@ -162,6 +182,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         lo,
         hi,
         stride,
+        unroll_bytes,
         forwarded: forward_loads(&b.ops, &paths),
     })
 }
