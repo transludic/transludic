@@ -315,7 +315,7 @@ fn create_process_passes_the_startup_info() {
                 let mut cmd = std::process::Command::new("sh");
                 cmd.args([
                     "-c",
-                    r#"case "$THESEUS_STARTUPINFO" in "1 34343434 45454545 "*) exit 7;; esac; exit 9"#,
+                    r#"case "$THESEUS_STARTUPINFO" in "2 34343434 45454545 "*) exit 7;; esac; exit 9"#,
                 ]);
                 Some(cmd)
             });
@@ -522,42 +522,6 @@ fn startup_with_block(ctx: &mut runtime::Context, desktop: u32, title: u32) {
         BLOCK,
         &BLOCK_BYTES
     ));
-}
-
-/// lpReserved2/cbReserved2 aren't passed to the child, unlike Wine's create_process_params
-/// (runtimeW): faked! "CreateProcess STARTUPINFO.lpReserved2/cbReserved2 (the C runtime's inherited
-/// descriptors) aren't passed to the child". Its GetStartupInfoA/W report 0 and NULL, and
-/// RuntimeInfo (PEB parameters + 136) is empty.
-#[test]
-fn the_reserved_block_is_refused_and_logged() {
-    in_own_process(
-        concat!(module_path!(), "::the_reserved_block_is_refused_and_logged"),
-        || {
-            let mut ctx = process();
-            let refused = || {
-                crate::faked::snapshot()
-                    .iter()
-                    .any(|(_, _, what, _)| what.contains("STARTUPINFO.lpReserved2/cbReserved2"))
-            };
-            // None given: nothing logged.
-            startup(&mut ctx, DESKTOP, TITLE);
-            super::startinfo::encode(&mut ctx, SI, false, 0, true);
-            assert!(!refused());
-            startup_with_block(&mut ctx, DESKTOP, TITLE);
-            let v = super::startinfo::encode(&mut ctx, SI, false, 0, true);
-            assert!(refused(), "the refusal is logged");
-            assert!(super::startinfo::seed(&mut ctx, &v, true), "{v}");
-            child_reads(&mut ctx);
-            for out in [OUT_A, OUT_W] {
-                assert_eq!(ctx.memory.read::<u16>(out + 48), 1, "wShowWindow");
-                assert_eq!(ctx.memory.read::<u16>(out + 50), 0, "cbReserved2");
-                assert_eq!(u32_at(&ctx, out + 52), 0, "lpReserved2");
-            }
-            let p = params(&ctx);
-            assert_eq!(u32_at(&ctx, p + 136), 0, "RuntimeInfo lengths");
-            assert_eq!(u32_at(&ctx, p + 140), 0, "RuntimeInfo.Buffer");
-        },
-    );
 }
 
 /// create_process_params: a STARTF_USESTDHANDLES handle of INVALID_HANDLE_VALUE is NULL in the

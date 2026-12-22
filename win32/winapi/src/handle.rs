@@ -88,6 +88,8 @@ pub struct Handles<V> {
     /// alias -> (the object's own handle, the access granted to the alias)
     aliases: HashMap<HANDLE, (HANDLE, u32)>,
     next: HANDLE,
+    /// Values `reserve` passes over (`never_issue`).
+    never: std::collections::HashSet<HANDLE>,
 }
 
 impl<V> Default for Handles<V> {
@@ -102,13 +104,31 @@ impl<V> Handles<V> {
             map: HashMap::default(),
             aliases: HashMap::default(),
             next: HANDLE::from_raw(start),
+            never: Default::default(),
         }
     }
 
     pub fn reserve(&mut self) -> HANDLE {
-        let handle = self.next;
-        self.next = HANDLE::from_raw(self.next.to_raw() + 1);
-        handle
+        loop {
+            let handle = self.next;
+            self.next = HANDLE::from_raw(self.next.to_raw() + 1);
+            if self.never.is_empty() || !self.never.contains(&handle) {
+                return handle;
+            }
+        }
+    }
+
+    /// Keep `handle` from ever being given out here: a number this process was told about but
+    /// has no object for (kernel32/startinfo.rs: the handles in the block of descriptors a
+    /// parent's C runtime passed, which the child doesn't inherit), so that it stays an invalid
+    /// handle instead of becoming some later object's. False, and nothing kept, if it names an
+    /// object or an alias here already.
+    pub fn never_issue(&mut self, handle: HANDLE) -> bool {
+        if self.map.contains_key(&handle) || self.aliases.contains_key(&handle) {
+            return false;
+        }
+        self.never.insert(handle);
+        true
     }
 
     pub fn set(&mut self, handle: HANDLE, t: V) {

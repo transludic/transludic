@@ -1,4 +1,4 @@
-// provenance-file: wine-informed dlls/kernelbase/process.c; dlls/kernel32/kernel_main.c; dlls/ntdll/unix/env.c; server/process.c
+// provenance-file: wine-informed dlls/kernelbase/process.c; dlls/kernel32/kernel_main.c; dlls/ntdll/unix/env.c; dlls/ntdll/env.c; dlls/msvcrt/file.c; server/process.c
 //! The STARTUPINFO a parent's CreateProcess hands its child, and what the child's GetStartupInfoA,
 //! GetStartupInfoW and PEB ProcessParameters report from it.
 //!
@@ -21,19 +21,33 @@
 //! line child.rs logs for STARTF_USESTDHANDLES).
 //!
 //! lpReserved2/cbReserved2 (the C runtime's block of inherited descriptors, which msvcrt's
-//! _spawn* and system() always pass) aren't passed on, unlike Wine's create_process_params
-//! (runtimeW): the handles in the block name nothing in the child, whose C runtime could take
-//! them for handles of its own (logged with faked!).
+//! _spawn* and system() always pass) reach the child as they are, as Wine's
+//! create_process_params copies them into RuntimeInfo (runtimeW), whatever bInheritHandles. The
+//! block is a count, that many flag bytes, then that many handles (Wine: dlls/msvcrt/file.c
+//! msvcrt_create_io_inherit_block). On Windows the child inherits those handles with their
+//! values; here it shares none, and both processes number their handles from 0x1000, so a value
+//! in the block would sooner or later be one of the child's own objects, and a C runtime that
+//! took it at its start would write into that file (issue 2736). So the child never gives out a
+//! value its block names (startinfo_block.rs adopt, Handles::never_issue): there it stays what
+//! it is on Windows in a child that didn't inherit the handle, an invalid handle. GetFileType answers
+//! FILE_TYPE_UNKNOWN for it, a C runtime's start skips the descriptor (Wine: dlls/msvcrt/file.c
+//! msvcrt_init_io) and opens 0, 1 and 2 on GetStdHandle; reads and writes through it fail with
+//! ERROR_INVALID_HANDLE. The console's three handles are the same numbers in every process, so
+//! those entries do work in the child. That the parent's own files and pipes aren't inherited is
+//! logged with faked! (startinfo_block.rs, which has the details).
 //!
 //! VAR must fit one environment string (Linux's MAX_ARG_STRLEN, else the spawn fails with
 //! E2BIG): a description longer than MAX_VALUE has its title and desktop cut (logged with
-//! faked!).
+//! faked!). The block is never cut: the longest one (cbReserved2 is a WORD) takes two thirds of
+//! the string in base64.
 
 use crate::kernel32::lock;
 use runtime::Context;
 
 /// The environment variable that carries the parent's startup information to the child.
 pub(super) const VAR: &str = "THESEUS_STARTUPINFO";
+/// The first token of VAR's value: its format (2: with the C runtime's block).
+const VERSION: &str = "2";
 
 const STARTF_USESTDHANDLES: u32 = 0x100;
 const DETACHED_PROCESS: u32 = 0x8;
@@ -61,7 +75,9 @@ const NUMBERS_PAST_CONSOLE_HANDLE: u32 = 60;
 const SHOW_PAST_CONSOLE_HANDLE: u32 = 92;
 const TITLE_PAST_CONSOLE_HANDLE: u32 = 96;
 const DESKTOP_PAST_CONSOLE_HANDLE: u32 = 104;
-const PARAMS_LEN: usize = 112;
+/// RuntimeInfo (params + 136, past ShellInfo): Length, MaximumLength, Buffer; not a string.
+const RUNTIME_PAST_CONSOLE_HANDLE: u32 = 120;
+const PARAMS_LEN: usize = 128;
 /// The longest UNICODE_STRING Length that leaves room for its NUL in MaximumLength.
 const MAX_STRING_BYTES: u16 = 0xfffc;
 /// The longest VAR value: one environment string ("THESEUS_STARTUPINFO=value" and its NUL) is
@@ -93,6 +109,9 @@ struct Seeded {
     /// then the wide ones (0 for a NULL string). The ProcessParameters hold wide copies of their
     /// own, from seed.
     copies: Option<[u32; 4]>,
+    /// cbReserved2 and lpReserved2: the parent's block, copied to the process heap by seed
+    /// (0 and NULL without one).
+    runtime: (u16, u32),
 }
 
 /// None in a process no CreateProcess started (or before seed): GetStartupInfo reports zeros.
@@ -207,7 +226,8 @@ fn fit(fixed: usize, desktop: &mut Option<Vec<u16>>, title: &mut Option<Vec<u16>
                 let half = units.len().checked_div(2).unwrap_or(0);
                 units.truncate(half);
             }
-            // Nothing left to cut (cannot happen: `fixed` is short).
+            // Nothing left to cut (cannot happen: `fixed`, even with the longest block, is
+            // well under MAX_VALUE).
             _ => break,
         }
     }
@@ -240,14 +260,9 @@ pub(super) fn encode(
         p => read_string(ctx, p, wide),
     };
     let mut title = read_string(ctx, read_u32(&raw, 12), wide);
-    // cbReserved2 (the WORD past wShowWindow) and lpReserved2.
-    if read_u32(&raw, 48) >> 16 != 0 || read_u32(&raw, 52) != 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateProcess STARTUPINFO.lpReserved2/cbReserved2 (the C runtime's inherited descriptors) aren't passed to the child: its GetStartupInfo reports none (a child shares no handles)"
-        );
-    }
+    // cbReserved2 (the WORD past wShowWindow) and lpReserved2: the C runtime's block.
+    let block =
+        super::startinfo_block::read(ctx, (read_u32(&raw, 48) >> 16) as u16, read_u32(&raw, 52));
     let [.., flags_field] = numbers;
     let mut std = if flags_field & STARTF_USESTDHANDLES != 0 {
         [read_u32(&raw, 56), read_u32(&raw, 60), read_u32(&raw, 64)]
@@ -267,7 +282,7 @@ pub(super) fn encode(
         .zip(CONSOLE_BITS)
         .filter(|&(&h, _)| is_console_handle(h))
         .fold(0u32, |m, (_, bit)| m | bit);
-    let mut v = String::from("1");
+    let mut v = String::from(VERSION);
     for n in numbers {
         v.push_str(&format!(" {n:x}"));
     }
@@ -275,7 +290,8 @@ pub(super) fn encode(
     for h in std {
         v.push_str(&format!(" {h:x}"));
     }
-    v.push_str(&format!(" {console:x} {}", u8::from(inherit)));
+    v.push_str(&format!(" {console:x} {} ", u8::from(inherit)));
+    v.push_str(&super::startinfo_block::token(block.as_deref()));
     fit(v.len().saturating_add(2), &mut desktop, &mut title);
     v.push(' ');
     v.push_str(&string_token(&desktop));
@@ -284,10 +300,11 @@ pub(super) fn encode(
     v
 }
 
-/// The fields of VAR's value `v`: the parameters, the console handles' mask and bInheritHandles.
-fn parse(v: &str) -> Option<(Startup, u32, bool)> {
+/// The fields of VAR's value `v`: the parameters, the console handles' mask, bInheritHandles and
+/// the C runtime's block.
+fn parse(v: &str) -> Option<(Startup, u32, bool, Option<Vec<u8>>)> {
     let t: Vec<&str> = v.split(' ').collect();
-    if t.len() != 17 || t.first() != Some(&"1") {
+    if t.len() != 18 || t.first() != Some(&VERSION) {
         return None;
     }
     let hex = |i: usize| -> Option<u32> { u32::from_str_radix(t.get(i)?, 16).ok() };
@@ -303,8 +320,9 @@ fn parse(v: &str) -> Option<(Startup, u32, bool)> {
         1 => true,
         _ => return None,
     };
-    let desktop = parse_string(t.get(15)?)?;
-    let title = parse_string(t.get(16)?)?;
+    let block = super::startinfo_block::parse_token(t.get(15)?)?;
+    let desktop = parse_string(t.get(16)?)?;
+    let title = parse_string(t.get(17)?)?;
     let info = Startup {
         numbers,
         show,
@@ -312,7 +330,7 @@ fn parse(v: &str) -> Option<(Startup, u32, bool)> {
         desktop,
         title,
     };
-    Some((info, console, inherit))
+    Some((info, console, inherit, block))
 }
 
 /// This process's startup information from VAR's value `v`, `cui` when its image is a console
@@ -323,7 +341,7 @@ fn parse(v: &str) -> Option<(Startup, u32, bool)> {
 // CUI image without STARTF_USESTDHANDLES; a console handle only to a CUI image) and
 // server/process.c create_process (kept with bInheritHandles, else duplicated)
 pub(super) fn seed(ctx: &mut Context, v: &str, cui: bool) -> bool {
-    let Some((mut info, console, inherit)) = parse(v) else {
+    let Some((mut info, console, inherit, block)) = parse(v) else {
         return false;
     };
     let usestd = info.flags() & STARTF_USESTDHANDLES != 0;
@@ -355,14 +373,21 @@ pub(super) fn seed(ctx: &mut Context, v: &str, cui: bool) -> bool {
             "CreateProcess without STARTUPINFO.lpTitle: the child's GetStartupInfo lpTitle is NULL (Wine: the image's path; older Windows: NULL)"
         );
     }
+    // The C runtime's block, whatever bInheritHandles was: one copy, which the parameters'
+    // RuntimeInfo and both GetStartupInfo point at.
+    let runtime = block.map_or((0, 0), |b| super::startinfo_block::adopt(ctx, &b));
     if let Some(base) = super::process::console_handle_addr(ctx) {
         let title = copy_string(ctx, &info.title, true);
         let desktop = copy_string(ctx, &info.desktop, true);
-        if !write_params(ctx, base, &info, title, desktop) {
+        if !write_params(ctx, base, &info, title, desktop, runtime) {
             log::error!("{VAR}: the PEB's ProcessParameters at {base:#x} aren't in memory");
         }
     }
-    *seeded() = Some(Seeded { info, copies: None });
+    *seeded() = Some(Seeded {
+        info,
+        copies: None,
+        runtime,
+    });
     true
 }
 
@@ -390,13 +415,29 @@ fn unicode_string(s: &Option<Vec<u16>>, buffer: u32) -> [u8; 8] {
 }
 
 /// The startup fields into the PEB's ProcessParameters whose ConsoleHandle is at `base`: the
-/// standard handles, dwX..dwFlags, wShowWindow, and the title and desktop (wide guest copies at
-/// `title` and `desktop`, 0 for NULL), where Windows' parent puts them. False if they aren't in
-/// guest memory.
+/// standard handles, dwX..dwFlags, wShowWindow, the title and desktop (wide guest copies at
+/// `title` and `desktop`, 0 for NULL), and RuntimeInfo (`runtime`: the byte count and address of
+/// the C runtime's block, zeros for none), where Windows' parent puts them. False if they
+/// aren't in guest memory.
 // provenance: wine-informed dlls/kernelbase/process.c create_process_params
 // Wine: dlls/kernelbase/process.c create_process_params (dwX..wShowWindow, WindowTitle, Desktop
-// and the handles from the STARTUPINFO)
-fn write_params(ctx: &mut Context, base: u32, info: &Startup, title: u32, desktop: u32) -> bool {
+// and the handles from the STARTUPINFO; runtimeW from cbReserved2 and lpReserved2);
+// dlls/ntdll/unix/env.c (the child's RuntimeInfo: Length and MaximumLength both the byte count)
+fn write_params(
+    ctx: &mut Context,
+    base: u32,
+    info: &Startup,
+    title: u32,
+    desktop: u32,
+    runtime: (u16, u32),
+) -> bool {
+    let (cb, block) = runtime;
+    let runtime: Vec<u8> = cb
+        .to_le_bytes()
+        .into_iter()
+        .chain(cb.to_le_bytes())
+        .chain(block.to_le_bytes())
+        .collect();
     let std: Vec<u8> = info.std.iter().flat_map(|h| h.to_le_bytes()).collect();
     let numbers: Vec<u8> = info
         .numbers
@@ -417,6 +458,7 @@ fn write_params(ctx: &mut Context, base: u32, info: &Startup, title: u32, deskto
             DESKTOP_PAST_CONSOLE_HANDLE,
             unicode_string(&info.desktop, desktop).to_vec(),
         ),
+        (RUNTIME_PAST_CONSOLE_HANDLE, runtime),
     ] {
         ok &= base
             .checked_add(past)
@@ -429,7 +471,8 @@ fn write_params(ctx: &mut Context, base: u32, info: &Startup, title: u32, deskto
 /// that changes them sees the change: test_startupinfo), or None without them.
 // provenance: wine-informed dlls/kernelbase/process.c GetStartupInfoW
 // Wine: dlls/kernelbase/process.c GetStartupInfoW (each field from ProcessParameters; the handles
-// only with STARTF_USESTDHANDLES; cbReserved2/lpReserved2 from RuntimeInfo, empty here)
+// only with STARTF_USESTDHANDLES; cbReserved2 is RuntimeInfo.MaximumLength and lpReserved2 its
+// Buffer, NULL when MaximumLength is 0)
 fn from_params(ctx: &Context) -> Option<([u8; SIZE], usize)> {
     let base = super::process::console_handle_addr(ctx)?;
     let p = crate::guest::bytes(&ctx.memory, base, PARAMS_LEN)?;
@@ -443,11 +486,14 @@ fn from_params(ctx: &Context) -> Option<([u8; SIZE], usize)> {
     }
     let std = [0u32, 4, 8].map(|o| at(STD_PAST_CONSOLE_HANDLE.saturating_add(o)));
     let buffer = |past: u32| at(past.saturating_add(4));
+    // RuntimeInfo's MaximumLength is the WORD past its Length.
+    let runtime_max = (at(RUNTIME_PAST_CONSOLE_HANDLE) >> 16) as u16;
     Some(pack(
         buffer(DESKTOP_PAST_CONSOLE_HANDLE),
         buffer(TITLE_PAST_CONSOLE_HANDLE),
         numbers,
         at(SHOW_PAST_CONSOLE_HANDLE) & 0xffff,
+        (runtime_max, buffer(RUNTIME_PAST_CONSOLE_HANDLE)),
         std,
         true,
     ))
@@ -455,12 +501,18 @@ fn from_params(ctx: &Context) -> Option<([u8; SIZE], usize)> {
 
 /// A STARTUPINFO's 68 bytes, and how many of them GetStartupInfo stores: all, but GetStartupInfoW
 /// (`wide`) leaves the handles alone without STARTF_USESTDHANDLES, where GetStartupInfoA reports
-/// INVALID_HANDLE_VALUE.
+/// INVALID_HANDLE_VALUE. `runtime` is RuntimeInfo's MaximumLength and Buffer: cbReserved2, and
+/// lpReserved2 unless the length is 0 (then NULL).
+// provenance: wine-informed dlls/kernelbase/process.c GetStartupInfoW
+// Wine: dlls/kernelbase/process.c GetStartupInfoW and dlls/kernel32/kernel_main.c
+// copy_startup_info (cbReserved2 = RuntimeInfo.MaximumLength; lpReserved2 = MaximumLength ?
+// Buffer : NULL)
 fn pack(
     desktop: u32,
     title: u32,
     numbers: [u32; 8],
     show: u32,
+    runtime: (u16, u32),
     std: [u32; 3],
     wide: bool,
 ) -> ([u8; SIZE], usize) {
@@ -473,9 +525,10 @@ fn pack(
     };
     let mut fields = vec![SIZE as u32, 0, desktop, title];
     fields.extend_from_slice(&numbers);
-    // wShowWindow, then cbReserved2 (0) in the same dword; lpReserved2 (NULL).
-    fields.push(show);
-    fields.push(0);
+    // wShowWindow, then cbReserved2 in the same dword; lpReserved2.
+    let (cb, block) = runtime;
+    fields.push(show & 0xffff | u32::from(cb) << 16);
+    fields.push(if cb != 0 { block } else { 0 });
     fields.extend_from_slice(&std);
     let mut out = [0u8; SIZE];
     for (dst, f) in out.chunks_mut(4).zip(&fields) {
@@ -530,8 +583,8 @@ fn copy_string(ctx: &mut Context, s: &Option<Vec<u16>>, wide: bool) -> u32 {
 
 /// What GetStartupInfoA (`wide` false) or GetStartupInfoW stores, and how many bytes of it: all
 /// 68, but GetStartupInfoW leaves the handles alone without STARTF_USESTDHANDLES, where
-/// GetStartupInfoA reports INVALID_HANDLE_VALUE. cbReserved2 and lpReserved2 are 0: a child gets
-/// none of its parent's C runtime descriptors (it shares no handles). GetStartupInfoW reads the
+/// GetStartupInfoA reports INVALID_HANDLE_VALUE. cbReserved2 and lpReserved2 are the C runtime's
+/// block its parent passed (seed's copy; 0 and NULL without one). GetStartupInfoW reads the
 /// PEB's ProcessParameters as they are now (from_params); GetStartupInfoA reports its copy of
 /// what the process started with (Wine copies them once, at kernel32's start).
 // provenance: wine-informed dlls/kernel32/kernel_main.c copy_startup_info
@@ -541,9 +594,9 @@ pub(super) fn startup_info(ctx: &mut Context, wide: bool) -> ([u8; SIZE], usize)
     if wide && let Some(out) = from_params(ctx) {
         return out;
     }
-    let (info, copies) = match seeded().as_ref() {
-        Some(s) => (s.info.clone(), s.copies),
-        None => (Startup::default(), Some([0; 4])),
+    let (info, copies, runtime) = match seeded().as_ref() {
+        Some(s) => (s.info.clone(), s.copies, s.runtime),
+        None => (Startup::default(), Some([0; 4]), (0, 0)),
     };
     let copies = match copies {
         Some(c) => c,
@@ -571,6 +624,7 @@ pub(super) fn startup_info(ctx: &mut Context, wide: bool) -> ([u8; SIZE], usize)
         title,
         info.numbers,
         u32::from(info.show),
+        runtime,
         info.std,
         wide,
     )

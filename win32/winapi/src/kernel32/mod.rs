@@ -135,6 +135,7 @@ mod session;
 pub use session::*;
 mod console_rect;
 mod startinfo;
+mod startinfo_block;
 pub use console_rect::*;
 mod console_cp;
 pub use console_cp::*;
@@ -326,6 +327,8 @@ mod tests_shortname;
 mod tests_shortname_overlay;
 #[cfg(test)]
 mod tests_stack_guarantee;
+#[cfg(test)]
+mod tests_startinfo_reserved2;
 #[cfg(test)]
 mod tests_startup_child;
 #[cfg(test)]
