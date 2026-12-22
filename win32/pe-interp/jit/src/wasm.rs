@@ -545,6 +545,7 @@ impl Fx<'_> {
                 let lx = self.l(v);
                 self.widen_raw32(lx);
             }
+            FSrc::Mem64(_) => unreachable!("tc-only m64 operand"),
             FSrc::F64(lo, hi) => {
                 let (ll, lh) = (self.l(lo), self.l(hi));
                 self.i(I::LocalGet(lh));
@@ -839,6 +840,7 @@ impl Fx<'_> {
                 self.push(t, t2, w);
             }
             // irsimd: + fxam, fprem, fprem1.
+            X87::LoadF64(_) | X87::StoreF64(_) => unreachable!("tc-only m64 operand"),
             X87::PushF80(..)
             | X87::Patan
             | X87::Rt(_)

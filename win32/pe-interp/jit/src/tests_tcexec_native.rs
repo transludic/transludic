@@ -17,7 +17,7 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, IcedError, Instruction, MemoryOperand, Register};
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{Hooks, Out, check_hooked, fun};
+use crate::tests_tcexec_fns::{Hooks, Out, check_hooked, check_ir, fun};
 
 unsafe extern "C" {
     fn mmap(
@@ -825,7 +825,13 @@ impl Whole {
 
 /// Functions of [esi + 0..0xff] into [edi + 0..0xff] as `Whole` runs them: the window after the
 /// compiled run and the interpreter's against the host's. `fill` makes run k's input.
-fn whole(name: &str, cases: Vec<(String, Asm)>, fill: &dyn Fn(usize) -> [u8; 0x100], runs: usize) {
+fn whole(
+    name: &str,
+    cases: Vec<(String, Asm)>,
+    fill: &dyn Fn(usize) -> [u8; 0x100],
+    runs: usize,
+    exact_x87: bool,
+) {
     let mut page = Page::new();
     let host: HashMap<String, Whole> = cases
         .iter()
@@ -868,7 +874,9 @@ fn whole(name: &str, cases: Vec<(String, Asm)>, fill: &dyn Fn(usize) -> [u8; 0x1
     let mut n = 0;
     while !cases.is_empty() {
         let rest = cases.split_off(cases.len().min(24));
-        check_hooked(
+        // The x87 cases compare every bit, including the quiet bit of an SNaN
+        // loaded with fld m64 and left in a popped register.
+        check_ir(
             &format!("{name}_{n}"),
             std::mem::replace(&mut cases, rest),
             runs,
@@ -876,6 +884,8 @@ fn whole(name: &str, cases: Vec<(String, Asm)>, fill: &dyn Fn(usize) -> [u8; 0x1
                 prep: &prep,
                 oracle: &oracle,
             },
+            exact_x87,
+            |_| {},
         );
         n += 1;
     }
@@ -977,7 +987,7 @@ fn tc_native_fcomi_fcmov() {
             a.fcmovnu(st0, st)
         }));
     }
-    whole("tc_native_fcomi_fcmov", v, &x87_input, 400);
+    whole("tc_native_fcomi_fcmov", v, &x87_input, 400, true);
 }
 
 /// Integers and halves the conversions round, saturate or refuse: fisttp's input.
@@ -1042,7 +1052,7 @@ fn tc_native_fisttp_fninit() {
         a.fstp(qword_ptr(edi))?;
         a.ret()
     }));
-    whole("tc_native_fisttp_fninit", v, &fisttp_input, 600);
+    whole("tc_native_fisttp_fninit", v, &fisttp_input, 600, true);
 }
 
 /// Group 1's x87 ops on the host: fprem and fprem1 with their condition codes (the loop and one
@@ -1081,7 +1091,7 @@ fn tc_native_fprem_fxam() {
             a.ret()
         }),
     ];
-    whole("tc_native_fprem_fxam", v, &x87_input, 2000);
+    whole("tc_native_fprem_fxam", v, &x87_input, 2000, true);
 }
 
 /// maskmovq and maskmovdqu: the selected bytes of [edi] alone change; movdq2q and movq2dq.
@@ -1128,7 +1138,7 @@ fn tc_native_maskmov() {
             a.ret()
         }),
     ];
-    whole("tc_native_maskmov", v, &x87_input, 400);
+    whole("tc_native_maskmov", v, &x87_input, 400, false);
 }
 
 /// The host's maskmovq or maskmovdqu of `v` by `mask` to `page`[at..].
@@ -1354,7 +1364,7 @@ fn tc_native_x87_more() {
             a.ret()
         }));
     }
-    whole("tc_native_x87_more", v, &bcd_input, 400);
+    whole("tc_native_x87_more", v, &bcd_input, 400, true);
 }
 
 /// cvtpi2pd, cvtpd2pi and cvttpd2pi: two dwords to doubles, two doubles to dwords rounded or

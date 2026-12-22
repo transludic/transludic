@@ -1,0 +1,207 @@
+//! tc x87 windows (2719). Check code shape as well as the executed state: the former
+//! per-op lowering alone would also pass the interpreter comparisons.
+
+use crate::tests_exec::case;
+use crate::tests_tcexec_fns::{CODE, DATA, Fun, Hooks, SPAN, check_ir, fun};
+use iced_x86::code_asm::*;
+
+fn windows(ll: &str) -> usize {
+    ll.matches("call void @x87_slow_").count()
+}
+
+#[test]
+fn tc_x87_window_guards() {
+    let (name, body) = case("push overflow, deep st(i), chop and nearest", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fadd_2(st0, st2)?;
+        a.fistp(dword_ptr(edi))?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            let f = &mut ctx.cpu.fpu;
+            f.st_top = [0, 8, 6, 6][k];
+            f.st = [0.0; 8];
+            f.st[7] = 1.0;
+            f.control = if k == 2 { 0x0e7f } else { 0x027f };
+            ctx.memory.write::<f64>(DATA, 2.75);
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_guards",
+        vec![fun(&name, body, vec![])],
+        4,
+        &hooks,
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 1);
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("@llvm.roundeven.f64(double %"));
+            assert!(!hot.contains("call double @llvm.trunc.f64"));
+            assert!(ll.contains("call double @llvm.trunc.f64"));
+        },
+    );
+}
+
+#[test]
+fn tc_x87_window_state() {
+    let (name, body) = case("callee reads CC and st, side exit and fallthrough", |a| {
+        a.fld1()?;
+        a.fldz()?;
+        a.fcom_2(st0, st1)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.faddp(st1, st0)?;
+        a.test(ebx, 1)?;
+        a.jnz((CODE + 2 * SPAN) as u64)?;
+        a.fchs()?;
+        a.ret()
+    });
+    let callee = case("consume flags, change st0", |a| {
+        a.fnstsw(word_ptr(edi))?;
+        a.fadd_2(st0, st1)?;
+        a.ret()
+    })
+    .1;
+    let exit = case("consume the side exit's st0", |a| {
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    })
+    .1;
+    let f = Fun {
+        leaves: true,
+        ..fun(&name, body, vec![callee, exit])
+    };
+    check_ir(
+        "tc_x87_window_state",
+        vec![f],
+        8,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 3);
+        },
+    );
+}
+
+#[test]
+fn tc_x87_window_rename() {
+    let (name, body) = case("fld st, fxch and fst st", |a| {
+        a.fld1()?;
+        a.fldz()?;
+        a.fld(st1)?;
+        a.fxch(st0, st1)?;
+        a.fst(st2)?;
+        a.fsubp(st1, st0)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_rename",
+        vec![fun(&name, body, vec![])],
+        8,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 1);
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(!hot.contains("load double,"));
+            // Include the stale slot of the popped register, observable through a state image.
+            assert_eq!(hot.matches("store double ").count(), 3);
+        },
+    );
+}
+
+#[test]
+fn tc_x87_window_exact_nan() {
+    // tests_x87nan's native probe: the larger of two quiet significands wins, even
+    // for subtraction with the smaller one in st(0).
+    let (name, body) = case("qA - qB", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fsub(qword_ptr(esi + 8))?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|_, ctx| {
+            ctx.memory.write::<u64>(DATA, 0x7ff8_0000_0000_0001);
+            ctx.memory.write::<u64>(DATA + 8, 0x7ffc_0000_0000_0000);
+        },
+        oracle: &|_, _, out, _| {
+            assert_eq!(
+                out.mem[0x100..0x108],
+                0x7ffc_0000_0000_0000u64.to_le_bytes()
+            );
+            vec![]
+        },
+    };
+    check_ir(
+        "tc_x87_window_exact_nan",
+        vec![fun(&name, body, vec![])],
+        1,
+        &hooks,
+        true,
+        |ll| {
+            assert_eq!(windows(ll), 0);
+            assert!(ll.contains("call double @tcir_x87"));
+        },
+    );
+    // The same operation in default mode has no payload-selection code on the hot path.
+    let (name, body) = case("plain subtraction", |a| {
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fsub(qword_ptr(esi + 0x88))?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_plain",
+        vec![fun(&name, body, vec![])],
+        4,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 1);
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("fsub double"));
+            assert!(!hot.contains("select i1"));
+        },
+    );
+}
+
+/// The back edge has the same TOP on every trip. Only entry with an empty stack and the
+/// plain control word can use the fixed slots. The other runs use the window guards.
+#[test]
+fn tc_x87_window_loop() {
+    let (name, body) = case("balanced loop with a live carry and a result in st0", |a| {
+        let mut again = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        a.fld(st0)?;
+        a.add(eax, 7)?;
+        a.dec(ecx)?;
+        a.faddp(st1, st0)?;
+        a.jnz(again)?;
+        a.setb(dl)?;
+        a.fst(qword_ptr(edi))?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.eax = if k % 2 == 0 { u32::MAX - 16 } else { 17 };
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_loop",
+        vec![fun(&name, body, vec![])],
+        16,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("fadd double"));
+            assert_eq!(windows(hot), 0);
+            assert_eq!(windows(ll), 3);
+        },
+    );
+}

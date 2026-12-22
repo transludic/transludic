@@ -441,6 +441,10 @@ pub enum X87 {
     /// Push the double with these low and high halves, as is (the front end has made a
     /// signalling NaN quiet, as fld m64 does).
     PushF64(V, V),
+    /// tc only: fld / fst m64 at this guest address, as one unaligned access. The
+    /// exact lowering quiets signaling NaNs. A pop after a store is a separate op.
+    LoadF64(V),
+    StoreF64(V),
     /// Push st(i).
     PushSt(u32),
     /// st(i) = st(0).
@@ -481,7 +485,8 @@ pub enum X87 {
     /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
     /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
     /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
-    /// region's X87Mode, the host's where its own could differ; llvm.rs doesn't yet, issue 2511). A NaN
+    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
+    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
     /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
     /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
     /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
@@ -671,6 +676,8 @@ pub enum FSrc {
     /// A single's bits, widened with a NaN kept signalling or quiet (runtime sse.rs
     /// widen_raw32: the arithmetic's NaN rule tells them apart; X87::PushF32 quiets).
     F32(V),
+    /// tc only: m64 at this guest address, as one unaligned access.
+    Mem64(V),
     /// A double's low and high halves, as they are in memory.
     F64(V, V),
     /// An integer (fiadd .. ficom's m16int/m32int, sign-extended to 32 bits), converted
@@ -929,7 +936,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
         let ok_v = |v: V, at: usize| (v as usize) < at;
         let fsrc_ok = |src: FSrc, at: usize| match src {
             FSrc::St(k) => k < 8,
-            FSrc::F32(x) => ok_v(x, at),
+            FSrc::F32(x) | FSrc::Mem64(x) => ok_v(x, at),
             FSrc::F64(x, y) => ok_v(x, at) && ok_v(y, at),
             FSrc::I32(x) => ok_v(x, at),
         };
@@ -1027,7 +1034,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),
-                Op::X87(X87::PushF32(x)) => ok_v(*x, i),
+                Op::X87(X87::PushF32(x) | X87::LoadF64(x) | X87::StoreF64(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF80(x, y, z)) => ok_v(*x, i) && ok_v(*y, i) && ok_v(*z, i),

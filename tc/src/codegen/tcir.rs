@@ -7,6 +7,8 @@
 //! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
+//! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
+//! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1008,9 +1010,15 @@ pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
-    regions
-        .iter()
-        .map(move |r| (format!("t_{:x}.ll", r.pc), llvm::module_tc(&[r], resolve)))
+    // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
+    // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
+    let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
+    regions.iter().map(move |r| {
+        (
+            format!("t_{:x}.ll", r.pc),
+            llvm::module_tc_x87(&[r], resolve, exact),
+        )
+    })
 }
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).

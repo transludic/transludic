@@ -739,6 +739,19 @@ impl Hooks<'_> {
 
 /// `check`, with `hooks`' inputs and native oracle.
 pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hooks) {
+    check_ir(name, cases, runs, hooks, false, |_| {});
+}
+
+/// Inspect the same LLVM module that runs against the oracle. Select exact x87 locally so
+/// concurrent tests never need to change the translator's environment.
+pub(crate) fn check_ir(
+    name: &str,
+    cases: Vec<Fun>,
+    runs: usize,
+    hooks: &Hooks,
+    exact: bool,
+    inspect: impl FnOnce(&str),
+) {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let mut slot = 0u32;
@@ -830,7 +843,8 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
-    let ll = llvm::module_tc(&refs, &resolve);
+    let ll = llvm::module_tc_x87(&refs, &resolve, exact);
+    inspect(&ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
     };
@@ -1387,7 +1401,9 @@ fn tc_x87_arith() {
         }),
         vec![],
     ));
-    v.push(fun(
+    // This case checks the sign bit after negating a NaN and doing arithmetic on it.
+    // Keep the other arithmetic and conversion cases on the default path.
+    let unary = fun(
         "unary and constants",
         b(|a| {
             a.fld1()?;
@@ -1402,7 +1418,15 @@ fn tc_x87_arith() {
             a.ret()
         }),
         vec![],
-    ));
+    );
+    check_ir(
+        "tc_x87_arith_nan",
+        vec![unary],
+        32,
+        &Hooks::none(),
+        true,
+        |_| {},
+    );
     v.push(fun(
         "integers in and out",
         b(|a| {

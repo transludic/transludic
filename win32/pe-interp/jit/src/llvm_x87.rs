@@ -1,0 +1,659 @@
+//! tc only. A straight run of x87 operations (including intervening integer and memory
+//! operations) shares a TOP and control-word guard. Its cold copy is a separate LLVM
+//! function so even a long chain's exact arithmetic stays out of the hot function.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+/// Operations that can observe/change the stack, call out or leave. Also keep multi-result
+/// operations and their projections together in the caller (their extra results aren't i32).
+fn barrier(op: &Op) -> bool {
+    op.is_helper()
+        || match op {
+            Op::BrIf(..)
+            | Op::Br(_)
+            | Op::Call(_)
+            | Op::DivError { .. }
+            | Op::Spin(_)
+            | Op::Fallback { .. }
+            | Op::Ext { .. }
+            | Op::LoadSlot(_)
+            | Op::StoreSlot(..)
+            | Op::RdtscHi(_)
+            | Op::BcdHi(_)
+            | Op::Packed { .. }
+            | Op::PackedLane { .. }
+            | Op::CmpXchg8 { .. }
+            | Op::CmpXchg8Hi(_) => true,
+            // fxam can read the stale sign of physical register zero on an empty stack.
+            Op::X87(
+                X87::Xam | X87::Patan | X87::PushF80(..) | X87::Un(FUn::Sin | FUn::Cos | FUn::Tan),
+            ) => true,
+            Op::LoadState(o) => *o >= S_FTOP,
+            Op::StoreState(o, _) => *o >= S_FTOP && *o != S_FCC,
+            _ => false,
+        }
+}
+
+/// Collect the SSA operands, including those consumed by exits. The only values shared
+/// across windows are i32s. Constants are always inlined, parameters are always live-ins.
+fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
+    let exit = |x: &Exit, f: &mut dyn FnMut(V)| {
+        f(x.pc);
+        x.state.iter().copied().for_each(f);
+    };
+    match op {
+        Op::Param(_)
+        | Op::Const(_)
+        | Op::LoadState(_)
+        | Op::LoadSlot(_)
+        | Op::Spin(_)
+        | Op::Fence
+        | Op::Count(_)
+        | Op::Rdtsc => {}
+        Op::StoreState(_, v)
+        | Op::StoreSlot(_, v)
+        | Op::Eqz(v)
+        | Op::Popcnt(v)
+        | Op::F32ToI32(v)
+        | Op::F32ToI32Near(v)
+        | Op::I32ToF32(v)
+        | Op::F32Sqrt(v)
+        | Op::RtF32(_, v)
+        | Op::FpuImage(_, v)
+        | Op::Ldmxcsr(v)
+        | Op::PortIn(v)
+        | Op::RdtscHi(v)
+        | Op::BcdHi(v)
+        | Op::CmpXchg8Hi(v)
+        | Op::PackedLane { of: v, .. }
+        | Op::Load { addr: v, .. } => use_v(*v),
+        Op::Bin(_, a, b)
+        | Op::Swap {
+            addr: a, val: b, ..
+        }
+        | Op::Locked {
+            addr: a, val: b, ..
+        }
+        | Op::Store {
+            addr: a, val: b, ..
+        }
+        | Op::Bcd {
+            eax: a, flags: b, ..
+        } => {
+            use_v(*a);
+            use_v(*b);
+        }
+        Op::Select(a, b, c)
+        | Op::MaskMov {
+            addr: a,
+            val: b,
+            mask: c,
+        }
+        | Op::CmpXchg {
+            addr: a,
+            expect: b,
+            new: c,
+            ..
+        }
+        | Op::Div {
+            hi: a, lo: b, d: c, ..
+        } => {
+            use_v(*a);
+            use_v(*b);
+            use_v(*c);
+        }
+        Op::CmpXchg8 {
+            addr, expect, new, ..
+        } => {
+            use_v(*addr);
+            expect.iter().chain(new).copied().for_each(use_v);
+        }
+        Op::FCmp64(_, vs) => vs.iter().copied().for_each(use_v),
+        Op::Packed { a, b, .. } => a.iter().chain(b).copied().for_each(use_v),
+        Op::X87(x) => match *x {
+            X87::PushF32(v)
+            | X87::PushI32(v)
+            | X87::Cmov(v, _)
+            | X87::LoadF64(v)
+            | X87::StoreF64(v) => use_v(v),
+            X87::PushF64(a, b) | X87::PushI64(a, b) => {
+                use_v(a);
+                use_v(b);
+            }
+            X87::PushF80(a, b, c) => {
+                use_v(a);
+                use_v(b);
+                use_v(c);
+            }
+            X87::Arith(_, _, src) | X87::Com(src) => match src {
+                FSrc::St(_) => {}
+                FSrc::F64(a, b) => {
+                    use_v(a);
+                    use_v(b);
+                }
+                FSrc::F32(v) | FSrc::I32(v) | FSrc::Mem64(v) => use_v(v),
+            },
+            _ => {}
+        },
+        Op::Sd(
+            Sd::Arith(_, _, s)
+            | Sd::ArithHi(_, _, s)
+            | Sd::Cmp(_, s)
+            | Sd::ToI32(s, _)
+            | Sd::ToF32(s),
+        ) => match *s {
+            SdSrc::Xmm(_) => {}
+            SdSrc::Mem(a, b) => {
+                use_v(a);
+                use_v(b);
+            }
+            SdSrc::I32(v) | SdSrc::F32(v) => use_v(v),
+        },
+        Op::DivError { state, bad, y, .. } => {
+            use_v(*bad);
+            use_v(*y);
+            state.iter().copied().for_each(use_v);
+        }
+        Op::RepStr { state, .. } | Op::Fallback { state, .. } | Op::Ext { state, .. } => {
+            if let Op::Ext { target, .. } = op {
+                use_v(*target);
+            }
+            state.iter().copied().for_each(use_v);
+        }
+        Op::BrIf(_, t) | Op::Br(t) => {
+            if let Op::BrIf(c, _) = op {
+                use_v(*c);
+            }
+            match t {
+                Target::Block(e) => {
+                    e.args.iter().copied().for_each(&mut use_v);
+                    if let Some(x) = &e.poll {
+                        exit(x, &mut use_v);
+                    }
+                }
+                Target::Out(x) => exit(x, &mut use_v),
+            }
+        }
+        Op::Call(c) => exit(&c.exit, &mut use_v),
+    }
+}
+
+/// The guard proves every *physical* slot touched is in 0..8. Checking just the net push
+/// and pop counts would miss a deep st(i) (including fld st(i)'s source before the push).
+#[derive(Default)]
+struct Window {
+    range: Range<usize>,
+    lower: i32,
+    upper: i32,
+    delta: i32,
+    inputs: Vec<V>,
+    outputs: Vec<V>,
+}
+
+impl Window {
+    fn new(ops: &[Op], range: Range<usize>) -> Option<Self> {
+        // Leave unrelated leading/trailing work in the caller.
+        let is_x87 = |op: &Op| matches!(op, Op::X87(_));
+        let start = range.start + ops[range.clone()].iter().position(is_x87)?;
+        let end = range.start + ops[range.clone()].iter().rposition(is_x87)? + 1;
+        let (mut lower, mut upper, mut delta) = (0, 8, 0);
+        for op in &ops[start..end] {
+            let Op::X87(x) = *op else { continue };
+            let src = |s| if let FSrc::St(k) = s { k } else { 0 };
+            let depth = match x {
+                X87::PushSt(k) => k + 1,
+                X87::PushF32(_)
+                | X87::PushF64(..)
+                | X87::PushI32(_)
+                | X87::PushI64(..)
+                | X87::LoadF64(_) => 0,
+                X87::SetSt(k) | X87::Xch(k) | X87::Comi(k) | X87::Cmov(_, k) => k + 1,
+                X87::Arith(_, d, s) => d.max(src(s)) + 1,
+                X87::Com(s) => src(s) + 1,
+                _ => 1,
+            };
+            upper = upper.min(8 - delta - depth as i32);
+            match x {
+                X87::PushSt(_)
+                | X87::PushF32(_)
+                | X87::PushF64(..)
+                | X87::PushI32(_)
+                | X87::PushI64(..)
+                | X87::LoadF64(_) => delta -= 1,
+                X87::Pop => delta += 1,
+                _ => {}
+            }
+            lower = lower.max(-delta);
+            if lower > upper {
+                // No possible entry TOP: emit just the original code.
+                return None;
+            }
+        }
+        Some(Self {
+            range: start..end,
+            lower,
+            upper,
+            delta,
+            ..Self::default()
+        })
+    }
+}
+
+/// In a leaf loop with consistent stack depth, all the windows' range checks can
+/// be proven from a *single* guard at the primary entry. Other entry PCs, TOPs or
+/// control words still run the normal windowed function. In particular a failing
+/// window neither deoptimises to the interpreter nor forces later windows slow.
+pub(super) struct Fixed {
+    pub entry: usize,
+    pub tops: Vec<i32>,
+}
+
+pub(super) fn fixed_loop(r: &Region) -> Option<Fixed> {
+    let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
+    let mut tops = vec![-1; r.blocks.len()];
+    let mut todo = vec![entry];
+    tops[entry] = 8;
+    let mut back_edge = false;
+    while let Some(i) = todo.pop() {
+        let ops = &r.blocks[i].ops;
+        let mut top = tops[i];
+        let mut start = 0;
+        for (j, op) in ops.iter().enumerate() {
+            if !barrier(op) {
+                continue;
+            }
+            let (Op::BrIf(_, target) | Op::Br(target)) = op else {
+                // Includes all operations that can change the control word or change
+                // TOP other than the pushes and pops accounted for in Window::new.
+                return None;
+            };
+            if ops[start..j].iter().any(|op| matches!(op, Op::X87(_))) {
+                let w = Window::new(ops, start..j)?;
+                if !(w.lower..=w.upper).contains(&top) {
+                    return None;
+                }
+                top += w.delta;
+            }
+            start = j + 1;
+            if let Target::Block(e) = target {
+                let to = e.to as usize;
+                back_edge |= to <= i;
+                if tops[to] == -1 {
+                    tops[to] = top;
+                    todo.push(to);
+                } else if tops[to] != top {
+                    return None;
+                }
+            }
+        }
+    }
+    (back_edge && !tops.contains(&-1)).then_some(Fixed { entry, tops })
+}
+
+fn windows(ops: &[Op]) -> Vec<Window> {
+    let mut start = 0;
+    let mut list = Vec::new();
+    let mut owner = vec![None; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        if !barrier(op) {
+            continue;
+        }
+        if let Some(w) = Window::new(ops, start..i) {
+            owner[w.range.clone()].fill(Some(list.len()));
+            list.push(w);
+        }
+        start = i + 1;
+    }
+    if list.is_empty() {
+        return list;
+    }
+    for (i, op) in ops.iter().enumerate() {
+        inputs(op, |v| {
+            let j = v as usize;
+            if matches!(ops[j], Op::Const(_)) {
+                return;
+            }
+            let from = if matches!(ops[j], Op::Param(_)) {
+                None
+            } else {
+                owner[j]
+            };
+            if from != owner[i] {
+                if let Some(k) = from {
+                    list[k].outputs.push(v);
+                }
+                if let Some(k) = owner[i] {
+                    list[k].inputs.push(v);
+                }
+            }
+        });
+    }
+    for w in &mut list {
+        for vs in [&mut w.inputs, &mut w.outputs] {
+            vs.sort_unstable();
+            vs.dedup();
+        }
+        // val() names a parameter by its block argument, even if several
+        // Param ops read it. The call and definition must list it only once.
+        let mut seen = [false; NP];
+        w.inputs.retain(|&v| match ops[v as usize] {
+            Op::Param(k) => !std::mem::replace(&mut seen[k as usize], true),
+            _ => true,
+        });
+    }
+    list
+}
+
+/// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
+/// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
+pub(super) struct Stack {
+    base: String,
+    delta: i32,
+    slots: BTreeMap<i32, (String, bool)>,
+}
+
+impl Stack {
+    fn get(&mut self, lx: &mut Lx, k: u32) -> String {
+        let i = self.delta + k as i32;
+        self.slots.entry(i).or_insert_with(|| {
+            let n = lx.fresh("st");
+            let base = &self.base;
+            let _ = writeln!(lx.body, "  %{n}p = getelementptr double, ptr {base}, i64 {i}\n  %{n} = load double, ptr %{n}p, align 8");
+            (format!("%{n}"), false)
+        }).0.clone()
+    }
+
+    fn set(&mut self, k: u32, value: String) {
+        self.slots.insert(self.delta + k as i32, (value, true));
+    }
+
+    fn push(&mut self, value: String) {
+        self.delta -= 1;
+        self.set(0, value);
+    }
+
+    fn flush(self, lx: &mut Lx, top: Option<&str>) {
+        for (i, (value, dirty)) in self.slots {
+            if dirty {
+                let n = lx.fresh("st");
+                let _ = writeln!(
+                    lx.body,
+                    "  %{n} = getelementptr double, ptr {}, i64 {i}\n  store double {value}, ptr %{n}, align 8",
+                    self.base
+                );
+            }
+        }
+        if let Some(top) = top {
+            if self.delta == 0 {
+                return;
+            }
+            let n = lx.fresh("top");
+            let _ = writeln!(lx.body, "  %{n} = add i32 {top}, {}", self.delta);
+            lx.store_state(S_FTOP, &format!("%{n}"));
+        } else {
+            lx.store_state(S_FTOP, &self.delta.to_string());
+        }
+    }
+}
+
+impl Lx<'_> {
+    /// Addresses are constants in this version, so LLVM can promote %vst across
+    /// blocks too. Commit the dirty slots before each branch, including side exits.
+    pub(super) fn fixed_block(&mut self, mut top: i32) {
+        let ops = &self.r.blocks[self.bi].ops;
+        let mut start = 0;
+        for (i, op) in ops.iter().enumerate() {
+            if !barrier(op) {
+                continue;
+            }
+            let mut stack = Stack {
+                base: "%vst".into(),
+                delta: top,
+                slots: BTreeMap::new(),
+            };
+            self.ops(start..i, Some(&mut stack));
+            top = stack.delta;
+            stack.flush(self, None);
+            self.ops(i..i + 1, None);
+            start = i + 1;
+        }
+    }
+
+    pub(super) fn windowed_block(&mut self) {
+        let ops = &self.r.blocks[self.bi].ops;
+        let mut start = 0;
+        for w in windows(ops) {
+            self.ops(start..w.range.start, None);
+            start = w.range.end;
+            self.window(w);
+        }
+        self.ops(start..ops.len(), None);
+    }
+
+    fn window(&mut self, w: Window) {
+        let id = self.fresh("x87");
+        let name = format!("x87_slow_{:x}_{id}", self.r.pc);
+        let mut args = String::from("ptr %st, ptr %mem, ptr %vs, ptr %vst");
+        for &v in &w.inputs {
+            let _ = write!(args, ", i32 {}", self.val(v));
+        }
+        if !w.outputs.is_empty() {
+            self.scratch = self.scratch.max(w.outputs.len());
+            args.push_str(", ptr %x87out");
+        }
+        // Reuse the unmodified op emitter. The outlined function has its own namespace,
+        // so its input arguments and the values it computes have their usual names.
+        let body = std::mem::take(&mut self.body);
+        let from = std::mem::replace(&mut self.cur, "entry".into());
+        self.ops(w.range.clone(), None);
+        let _ = writeln!(
+            self.slow,
+            "define internal void @{name}({args}) noinline cold {{\nentry:\n{}",
+            self.body
+        );
+        self.body = body;
+        self.cur = from;
+        for (i, &v) in w.outputs.iter().enumerate() {
+            let val = self.val(v);
+            let _ = writeln!(
+                self.slow,
+                "  %out{i} = getelementptr i32, ptr %x87out, i64 {i}\n  store i32 {val}, ptr %out{i}, align 4"
+            );
+        }
+        self.slow.push_str("  ret void\n}\n\n");
+
+        let top = self.load_state(S_FTOP);
+        let cw = self.load_state(S_FCW);
+        let (lo, span) = (w.lower, w.upper - w.lower);
+        // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
+        let _ = writeln!(
+            self.body,
+            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}\n  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain\n  br i1 %{id}ok, label %{id}fast, label %{id}slow, !prof !5"
+        );
+        self.label(format!("{id}slow"));
+        let _ = writeln!(self.body, "  call void @{name}({args})");
+        for i in 0..w.outputs.len() {
+            let _ = writeln!(
+                self.body,
+                "  %{id}p{i} = getelementptr i32, ptr %x87out, i64 {i}\n  %{id}out{i} = load i32, ptr %{id}p{i}, align 4"
+            );
+        }
+        let _ = writeln!(self.body, "  br label %{id}end");
+        self.label(format!("{id}fast"));
+        let _ = writeln!(
+            self.body,
+            "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
+        );
+        let mut stack = Stack {
+            base: format!("%{id}base"),
+            delta: 0,
+            slots: BTreeMap::new(),
+        };
+        self.fast = w.range.clone();
+        self.ops(w.range, Some(&mut stack));
+        self.fast = 0..0;
+        stack.flush(self, Some(&top));
+        let fast = self.cur.clone();
+        let _ = writeln!(self.body, "  br label %{id}end");
+        self.label(format!("{id}end"));
+        for (i, v) in w.outputs.into_iter().enumerate() {
+            let val = self.val(v);
+            let _ = writeln!(
+                self.body,
+                "  {val} = phi i32 [ {val}fast, %{fast} ], [ %{id}out{i}, %{id}slow ]"
+            );
+        }
+    }
+
+    /// A tc m64 operand is a single unaligned access, as in Rust mode. Keep exact-mode
+    /// quieting on fld and fst separate from raw arithmetic operands.
+    pub(super) fn m64_ptr(&mut self, addr: V, me: &str) -> String {
+        let a = self.val(addr);
+        let _ = writeln!(
+            self.body,
+            "  {me}addr = zext i32 {a} to i64\n  {me}mem = getelementptr i8, ptr %mem, i64 {me}addr"
+        );
+        format!("{me}mem")
+    }
+
+    fn fast_src(&mut self, st: &mut Stack, src: FSrc, me: &str) -> String {
+        match src {
+            FSrc::St(k) => return st.get(self, k),
+            FSrc::Mem64(a) => {
+                let p = self.m64_ptr(a, me);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}src = load double, ptr {p}, align 1, !tbaa !4"
+                );
+            }
+            FSrc::I32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(self.body, "  {me}src = sitofp i32 {v} to double");
+            }
+            FSrc::F32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}f = bitcast i32 {v} to float\n  {me}src = fpext float {me}f to double"
+                );
+            }
+            FSrc::F64(..) => {
+                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}src = bitcast i64 {me}y to double");
+            }
+        }
+        format!("{me}src")
+    }
+
+    pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str) {
+        match x {
+            X87::LoadF64(a)
+            | X87::PushF32(a)
+            | X87::PushI32(a)
+            | X87::PushF64(a, _)
+            | X87::PushSt(a) => {
+                let src = match x {
+                    X87::LoadF64(_) => FSrc::Mem64(a),
+                    X87::PushF32(_) => FSrc::F32(a),
+                    X87::PushI32(_) => FSrc::I32(a),
+                    X87::PushF64(_, hi) => FSrc::F64(a, hi),
+                    _ => FSrc::St(a),
+                };
+                let v = self.fast_src(st, src, me);
+                st.push(v);
+            }
+            X87::PushI64(lo, hi) => {
+                self.x87_src(FSrc::F64(lo, hi), me);
+                let _ = writeln!(self.body, "  {me}d = sitofp i64 {me}y to double");
+                st.push(format!("{me}d"));
+            }
+            X87::SetSt(k) => {
+                let v = st.get(self, 0);
+                st.set(k, v);
+            }
+            X87::Xch(k) => {
+                let (a, b) = (st.get(self, 0), st.get(self, k));
+                st.set(k, a);
+                st.set(0, b);
+            }
+            X87::Pop => st.delta += 1,
+            X87::StoreF64(a) => {
+                let v = st.get(self, 0);
+                let p = self.m64_ptr(a, me);
+                let _ = writeln!(self.body, "  store double {v}, ptr {p}, align 1, !tbaa !4");
+            }
+            X87::St0F32 => {
+                let v = st.get(self, 0);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}f = fptrunc double {v} to float\n  {me} = bitcast float {me}f to i32"
+                );
+            }
+            X87::St0Lo | X87::St0Hi => {
+                let v = st.get(self, 0);
+                let sh = if x == X87::St0Hi { 32 } else { 0 };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}w = bitcast double {v} to i64\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
+                );
+            }
+            X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
+                let v = st.get(self, 0);
+                self.x87_int(x, me, Some(&v));
+            }
+            X87::Arith(op, d, src) => {
+                let mut a = st.get(self, d);
+                let mut b = self.fast_src(st, src, me);
+                if matches!(op, FOp::SubR | FOp::DivR) {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let ins = match op {
+                    FOp::Add => "fadd",
+                    FOp::Sub | FOp::SubR => "fsub",
+                    FOp::Mul => "fmul",
+                    FOp::Div | FOp::DivR => "fdiv",
+                };
+                let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
+                st.set(d, format!("{me}r"));
+            }
+            X87::Un(op) => {
+                let a = st.get(self, 0);
+                let ins = match op {
+                    FUn::Abs => format!("call double @llvm.fabs.f64(double {a})"),
+                    FUn::Chs => format!("fneg double {a}"),
+                    FUn::Sqrt => format!("call double @llvm.sqrt.f64(double {a})"),
+                    FUn::Round => format!("call double @llvm.roundeven.f64(double {a})"),
+                    _ => unreachable!("libm call inside x87 window"),
+                };
+                let _ = writeln!(self.body, "  {me}r = {ins}");
+                st.set(0, format!("{me}r"));
+            }
+            X87::Cmov(c, k) => {
+                let (a, b, c) = (st.get(self, 0), st.get(self, k), self.val(c));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, double {b}, double {a}"
+                );
+                st.set(0, format!("{me}r"));
+            }
+            X87::Com(_) | X87::Comi(_) => {
+                let (src, lt, eq, un) = match x {
+                    X87::Com(src) => (src, 0x100, 0x4000, 0x4500),
+                    X87::Comi(k) => (FSrc::St(k), 1, 64, 69),
+                    _ => unreachable!(),
+                };
+                let a = st.get(self, 0);
+                let b = self.fast_src(st, src, me);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}eq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}lt, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
+                );
+            }
+            X87::Xam | X87::PushF80(..) | X87::Patan | X87::Rt(_) | X87::Prem(_) => {
+                unreachable!("barrier inside x87 window")
+            }
+        }
+    }
+}
