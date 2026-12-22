@@ -233,21 +233,23 @@ pub(super) fn select<'a>(
         if r.blocks.len() > GUARDED_BLOCKS || cost > 512 {
             continue;
         }
-        if caller.split || caller.blocks.len() > 128 {
-            // Large dispatchers may call one helper from many cases.
-            // Permit just the majority direct target, with a separate
-            // expansion bound. Never clone a split callee or a sibling:
-            // a sibling entry may inherit flags from this chunk.
-            if n >= 8
-                && n * 2 > direct_calls
-                && cost <= 256
-                && n * cost <= 32768
-                && vec_mask(r) == 0
-                && eligible(r)
-                && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
-            {
-                return vec![r];
-            }
+        // A loop unrolled around a small helper can exhaust the normal
+        // clone budget even in a modest caller. Apply the same bound as
+        // large dispatchers: clone only the majority direct target.
+        // Never clone split callees or siblings that can inherit flags.
+        let restricted = caller.split || caller.blocks.len() > 128;
+        if (restricted || n * cost > budget)
+            && n >= 8
+            && n * 2 > direct_calls
+            && cost <= 256
+            && n * cost <= 32768
+            && vec_mask(r) == 0
+            && eligible(r)
+            && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+        {
+            return vec![r];
+        }
+        if restricted {
             continue;
         }
         // Tiny FLDCW helpers in math libraries often reload the word

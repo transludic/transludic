@@ -4767,6 +4767,51 @@ fn tc_inline_dispatcher_leaf() {
         r
     };
     const LEAF: u32 = CODE + SPAN;
+    // A repeated target in a nonsplit, moderately sized caller can also
+    // exceed the normal 3072-op budget. Allow only the single majority
+    // target, with the same primary-entry requirement as a dispatcher.
+    let many = |other| {
+        lower(
+            CODE,
+            b(move |a| {
+                for _ in 0..20 {
+                    a.call(LEAF as u64)?;
+                    if other {
+                        a.call((LEAF + SPAN) as u64)?;
+                    }
+                }
+                a.ret()
+            }),
+            false,
+        )
+    };
+    let mut heavy = lower(LEAF, b(|a| a.ret()), false);
+    let ops = &mut heavy.blocks[0].ops;
+    let ret = ops.pop().unwrap();
+    ops.resize(199, ir::Op::Const(0));
+    ops.push(ret);
+    ir::verify(&heavy).unwrap();
+    llvm::tc_check(&heavy).unwrap();
+    let cloned = |other, primary| {
+        llvm::module_tc_linked(
+            &many(other),
+            &[(LEAF, &heavy)].into(),
+            &|pc| {
+                if primary {
+                    Some(format!("tcc_{pc:x}"))
+                } else {
+                    None
+                }
+            },
+            false,
+            &Default::default(),
+        )
+        .0
+        .contains("define internal i64 @t_1200(")
+    };
+    assert!(cloned(false, true));
+    assert!(!cloned(true, true));
+    assert!(!cloned(false, false));
     let caller = lower(
         CODE,
         b(|a| {
