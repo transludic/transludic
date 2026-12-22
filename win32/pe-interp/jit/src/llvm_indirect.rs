@@ -217,6 +217,59 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
 }
 
 impl Lx<'_> {
+    /// An indirect switch has several rare users of the same flag word.
+    /// LLVM keeps its construction above the switch. Sink a short suffix
+    /// of pure integer operations into each cold block. It must end at
+    /// CALL and supply only flags. Loads retain their original SSA values
+    /// even when the return address push overwrites the source in memory.
+    pub(super) fn flag_suffix<'b>(&self, ops: &'b [Op]) -> Option<(usize, &'b Call)> {
+        if self.indirect.is_empty() || self.vmask != 0 || self.tail.is_some() {
+            return None;
+        }
+        let Some(Op::Call(c)) = ops.last() else {
+            return None;
+        };
+        let end = ops.len() - 1;
+        let flags = c.exit.state[P_FLAGS as usize] as usize;
+        if flags + 1 != end
+            || !matches!(ops[flags], Op::Bin(Bin::Or, ..))
+            || constant(&self.r.blocks[self.bi], c.exit.pc).is_some()
+        {
+            return None;
+        }
+        let mut first = end;
+        let saved = c
+            .exit
+            .state
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != P_FLAGS as usize)
+            .map(|(_, &v)| v)
+            .fold(c.exit.pc, u32::max) as usize;
+        // A full CMP flag expression takes roughly 33 ops including constants.
+        use Bin::*;
+        while first > (saved + 1).max(end.saturating_sub(36))
+            && matches!(
+                ops[first - 1],
+                Op::Const(_)
+                    | Op::Param(_)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Bin(And | Or | Xor | Shl | ShrU | ShrS | Eq | Ne | LtU, ..)
+            )
+        {
+            first -= 1;
+        }
+        (first < end).then_some((first, c))
+    }
+
+    pub(super) fn restore_call_flags(&mut self, flags: V) {
+        if let Some(first) = self.copy_flags {
+            self.ops(first as usize..flags as usize + 1, None);
+        }
+        self.store_state(S_FLAGS, &self.val(flags));
+    }
+
     pub(super) fn invalidate_indirect(&mut self) {
         if !self.reusable.is_empty() {
             self.body += "  store i32 0, ptr %checked, align 4\n";
@@ -279,6 +332,11 @@ impl Lx<'_> {
         }
         self.label(slow);
         self.invalidate_indirect();
+        // The probe reads only the cache. An unknown target may enter
+        // with live flags and must see the caller's complete state.
+        if self.copy_flags.is_some() {
+            self.restore_call_flags(flags);
+        }
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})

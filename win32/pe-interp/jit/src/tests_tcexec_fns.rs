@@ -3459,6 +3459,7 @@ fn tc_leaf_overflow() {
 #[test]
 fn tc_cached_leaf() {
     let _serial = crate::tests_exec::serial();
+    use runtime::Flags;
     const LEAF: u32 = CODE + SPAN;
     const OTHER: u32 = LEAF + SPAN;
     const REBIND: u32 = OTHER + SPAN;
@@ -3466,6 +3467,7 @@ fn tc_cached_leaf() {
     // Same runtime cache slot as LEAF. Check for actual eviction below.
     const COLLIDE: u32 = 0x2c6d;
     const TABLE: u32 = 0x8000;
+    static FALLBACK_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static WRAPPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     use std::sync::atomic::Ordering::Relaxed;
@@ -3474,7 +3476,10 @@ fn tc_cached_leaf() {
         ctx.cpu.regs.ecx += 1;
         ctx.pop32()
     }
-    fn other(ctx: &mut Context, _: u32) -> u32 {
+    fn other(ctx: &mut Context, pc: u32) -> u32 {
+        if pc == OTHER {
+            FALLBACK_FLAGS.store(ctx.cpu.flags.bits(), Relaxed);
+        }
         ctx.cpu.regs.ecx += 10;
         ctx.pop32()
     }
@@ -3510,7 +3515,8 @@ fn tc_cached_leaf() {
             b(|a| {
                 let mut again = a.create_label();
                 a.set_label(&mut again)?;
-                a.stc()?;
+                // CALL overwrites the operand of the flag-setting CMP.
+                a.cmp(dword_ptr(esp - 4), 1)?;
                 a.call(dword_ptr(eax * 4 + TABLE))?;
                 let mut skip = a.create_label();
                 a.test(ebp, ebp)?;
@@ -3556,6 +3562,15 @@ fn tc_cached_leaf() {
     assert!(ll.contains("call i32 @tcic_1200("));
     assert!(ll.contains("call i32 @tcir_dispatch("));
     assert!(ll.contains("%checked = alloca i32"));
+    // The parity calculation is on the cold paths, never ahead of the switch.
+    assert!(
+        ll.lines()
+            .any(|l| l.contains("_blocked") && l.contains("call i32 @llvm.ctpop"))
+    );
+    assert!(
+        ll.lines()
+            .any(|l| l.contains("_dispatch") && l.contains("call i32 @llvm.ctpop"))
+    );
     let mut support = stubs(&BTreeSet::from([REBIND]));
     for (pc, f) in [(LEAF, cached as *const ()), (COLLIDE, collide as *const ())] {
         support += &format!(
@@ -3585,6 +3600,7 @@ fn tc_cached_leaf() {
     let run = |ctx: &mut Context, targets: &[u32]| {
         ctx.unwinding = false;
         ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK - 4, 0);
         ctx.cpu.regs.eax = 0;
         ctx.cpu.regs.ebx = targets.len() as u32;
         ctx.cpu.regs.ecx = 0;
@@ -3628,7 +3644,10 @@ fn tc_cached_leaf() {
     assert!(present(&mut ctx, LEAF, leaf));
     assert!(!present(&mut ctx, COLLIDE, other));
     // A changed table entry must select the runtime value.
+    let expected = Flags::CF | Flags::PF | Flags::SF; // 0 - 1
+    let mask = expected | Flags::ZF | Flags::OF;
     assert_eq!(run(&mut ctx, &[OTHER]), DONE);
+    assert_eq!(FALLBACK_FLAGS.load(Relaxed) & mask.bits(), expected.bits());
     assert_eq!(ctx.cpu.regs.ecx, 10);
     assert_eq!(run(&mut ctx, &[LEAF, REDIRECT]), DONE - 4);
     assert!(ctx.unwinding);
@@ -3640,14 +3659,14 @@ fn tc_cached_leaf() {
     assert_eq!(ctx.cpu.regs.esp, STACK - 4);
     assert_eq!(ctx.cpu.regs.ecx, 0);
     assert!(ctx.unwinding);
-    assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+    assert_eq!(ctx.cpu.flags & mask, expected);
     assert!(present(&mut ctx, LEAF, leaf));
     ctx.depth = 0;
     unsafe { *m.limit = 0 };
     assert_eq!(run(&mut ctx, &[LEAF]), LEAF);
     assert!(ctx.unwinding);
     assert_eq!(ctx.cpu.regs.esp, STACK - 4);
-    assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+    assert_eq!(ctx.cpu.flags & mask, expected);
     assert!(present(&mut ctx, LEAF, leaf));
     unsafe { *m.limit = u32::MAX };
     // Both an ordinary direct call and an unrecognized indirect call

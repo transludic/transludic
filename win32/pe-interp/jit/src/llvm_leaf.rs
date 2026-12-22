@@ -196,7 +196,7 @@ impl Lx<'_> {
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
         self.label(blocked.clone());
-        self.store_state(S_FLAGS, &self.val(flags));
+        self.restore_call_flags(flags);
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(run.clone());
         self.store_state(S_FLAGS, "0");

@@ -165,6 +165,8 @@ struct Lx<'a> {
     indirect: &'a [&'a Region],
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
+    /// First pure flag operation recomputed under the current cold label.
+    copy_flags: Option<V>,
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
     /// Only set on a primary path with exactly one proven self call.
@@ -195,6 +197,9 @@ impl Lx<'_> {
         match ops.get(v as usize) {
             Some(Op::Const(c)) => format!("{}", *c as i32),
             Some(Op::Param(k)) => format!("%b{}_p{k}", self.bi),
+            _ if self.copy_flags.is_some_and(|first| v >= first) => {
+                format!("%b{}_v{v}.{}", self.bi, self.cur)
+            }
             _ if self.fast.contains(&(v as usize)) => format!("%b{}_v{v}fast", self.bi),
             _ => format!("%b{}_v{v}", self.bi),
         }
@@ -1798,9 +1803,9 @@ impl Lx<'_> {
         let defer = self.vmask != 0
             && c.cont.is_some()
             && inline.is_some_and(|r| vec_mask(r) == 0 && leaf::eligible(r));
-        if inline.is_some() {
-            // A primary entry clears flags. Only a rejected call needs the
-            // guest flags at CALL, so keep their construction off the hot path.
+        if inline.is_some() || self.copy_flags.is_some() {
+            // A primary entry clears flags. Only a rejected call or
+            // dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
         } else {
             self.commit_state(&c.exit.state);
@@ -2852,6 +2857,7 @@ fn emit_with<'a>(
         let mut lx = Lx {
             integer_leaf,
             reusable: &reusable,
+            copy_flags: None,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,
@@ -2890,7 +2896,16 @@ fn emit_with<'a>(
             {
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
-            _ => lx.ops(0..ops.len(), None),
+            _ => {
+                if let Some((first, c)) = lx.flag_suffix(ops) {
+                    lx.ops(0..first, None);
+                    let name = lx.val((ops.len() - 1) as V);
+                    lx.copy_flags = Some(first as V);
+                    lx.call_tc(c, &name);
+                } else {
+                    lx.ops(0..ops.len(), None);
+                }
+            }
         }
         slow = lx.slow;
         scratch = lx.scratch;
