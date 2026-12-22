@@ -1,6 +1,6 @@
 //! What the interpreter adds to the executed-instruction counters (ircount.rs, issue 2693).
 
-use crate::ircount::{self, HEAP, HELPER, STEP};
+use crate::ircount::{self, HEAP, STEP};
 
 fn inc_eax(pc: u32) -> iced_x86::Instruction {
     iced_x86::Decoder::with_ip(32, &[0x40], pc as u64, iced_x86::DecoderOptions::NONE).decode()
@@ -26,8 +26,13 @@ fn steps_and_traps_counted() {
     ircount::set_on(false);
     assert!(step >= 1, "{step} steps in the image");
     assert!(made > heap, "{heap} then {made} steps in run-time code");
-    let at = ircount::get(HELPER);
-    super::trap_step(&mut ctx, 0x1_0000);
-    assert!(ircount::get(HELPER) > at);
-    assert_eq!(ctx.cpu.regs.eax, 5);
+    // trap_step (tc IR's trap helper) exists only in builds tc IR runs in: not under the DOS
+    // features (tools/dos_runtime_tests.sh builds runtime with null_page_check).
+    #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+    {
+        let at = ircount::get(ircount::HELPER);
+        super::trap_step(&mut ctx, 0x1_0000);
+        assert!(ircount::get(ircount::HELPER) > at);
+        assert_eq!(ctx.cpu.regs.eax, 5);
+    }
 }
