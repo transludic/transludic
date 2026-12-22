@@ -3038,7 +3038,13 @@ fn tc_inline_leaf() {
         }),
     );
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let (ll, native) = llvm::module_tc_linked(&caller, &[(LEAF, &leaf)].into(), &resolve, false);
+    let (ll, native) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &leaf)].into(),
+        &resolve,
+        false,
+        &Default::default(),
+    );
     assert_eq!(ll.matches("call i64 @t_1200(").count(), 2);
     assert!(!ll.contains("@tcc_1200"));
     assert!(
@@ -3131,7 +3137,13 @@ fn tc_inline_guarded_call() {
     );
     assert!(!llvm::tc_return_leaf(&helper));
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let (ll, _) = llvm::module_tc_linked(&caller, &[(HELPER, &helper)].into(), &resolve, false);
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(HELPER, &helper)].into(),
+        &resolve,
+        false,
+        &Default::default(),
+    );
     assert!(ll.contains("call i64 @t_1200("));
     assert!(ll.contains("call i32 @tcir_call_nested("));
     for nested in [
@@ -3149,8 +3161,13 @@ fn tc_inline_guarded_call() {
         }),
     ] {
         let rejected = lower(HELPER, nested);
-        let (ordinary, _) =
-            llvm::module_tc_linked(&caller, &[(HELPER, &rejected)].into(), &resolve, false);
+        let (ordinary, _) = llvm::module_tc_linked(
+            &caller,
+            &[(HELPER, &rejected)].into(),
+            &resolve,
+            false,
+            &Default::default(),
+        );
         assert!(ordinary.contains("call i32 @tcc_1200("));
         assert!(!ordinary.contains("@tcir_call_nested"));
     }
@@ -3318,4 +3335,116 @@ fn tc_leaf_overflow() {
             }
         },
     );
+}
+
+#[test]
+fn tc_cached_leaf() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    const OTHER: u32 = LEAF + SPAN;
+    const TABLE: u32 = 0x8000;
+    static WRAPPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    fn leaf(ctx: &mut Context, _: u32) -> u32 {
+        WRAPPER.fetch_add(1, Relaxed);
+        ctx.cpu.regs.ecx += 1;
+        ctx.pop32()
+    }
+    fn other(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.ecx += 10;
+        ctx.pop32()
+    }
+    unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, LEAF, leaf) }
+    }
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_cached_leaf");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks
+            .iter()
+            .map(|(pc, v)| (*pc, &v[..]))
+            .collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        front::tcfn::lower(&f).0
+    };
+    let regions = [
+        lower(
+            CODE,
+            b(|a| {
+                a.stc()?;
+                a.call(dword_ptr(eax * 4 + TABLE))?;
+                a.ret()
+            }),
+        ),
+        lower(
+            LEAF,
+            b(|a| {
+                a.inc(ecx)?;
+                a.ret()
+            }),
+        ),
+    ];
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let mut image = vec![0u8; TABLE as usize];
+    image.extend_from_slice(&LEAF.to_le_bytes());
+    let plan = llvm::Indirect::new(&regions, &image, |_| true);
+    assert_eq!(plan.targets(), BTreeSet::from([LEAF]));
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
+    assert!(ll.contains("call i32 @tcic_1200("));
+    assert!(ll.contains("call i32 @tcir_dispatch("));
+    let mut support = stubs(&BTreeSet::new());
+    support += &format!(
+        "define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+        cached as *const () as usize
+    );
+    let Some(m) = load(&ll, &support, "tc_cached_leaf", &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(LEAF, leaf), (OTHER, other)],
+    );
+    ctx.memory.write::<u32>(STACK, DONE);
+    WRAPPER.store(0, Relaxed);
+    let run = |ctx: &mut Context, target| {
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.ecx = 0;
+        ctx.memory.write::<u32>(TABLE, target);
+        runtime::tcir::enter(ctx, CODE, CODE, m.fns[0])
+    };
+    // First dispatch fills the cache. Only then may the body run inline.
+    for _ in 0..2 {
+        assert_eq!(run(&mut ctx, LEAF), DONE);
+        assert_eq!(ctx.cpu.regs.ecx, 1);
+    }
+    assert_eq!(WRAPPER.load(Relaxed), 1);
+    // A changed table entry must select the runtime value.
+    assert_eq!(run(&mut ctx, OTHER), DONE);
+    assert_eq!(ctx.cpu.regs.ecx, 10);
+    ctx.depth = u32::MAX;
+    assert_eq!(run(&mut ctx, LEAF), LEAF);
+    assert_eq!(ctx.cpu.regs.esp, STACK - 4);
+    assert_eq!(ctx.cpu.regs.ecx, 0);
+    assert!(ctx.unwinding);
+    assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+    // A new Context can map the same guest address to different code.
+    let mut rebound = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(LEAF, other)],
+    );
+    rebound.memory.write::<u32>(STACK, DONE);
+    for _ in 0..2 {
+        assert_eq!(run(&mut rebound, LEAF), DONE);
+        assert_eq!(rebound.cpu.regs.ecx, 10);
+    }
 }

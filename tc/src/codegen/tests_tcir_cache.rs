@@ -36,7 +36,7 @@ fn resolve(t: u32) -> Option<String> {
 }
 
 fn texts(rs: &[ir::Region]) -> std::collections::BTreeMap<String, String> {
-    modules(rs, &resolve).collect()
+    modules(rs, &resolve, Default::default()).collect()
 }
 
 /// A module with an IR function asks the runtime whether it may have one (ir_mode.rs: the
@@ -344,8 +344,8 @@ fn inline_leaf_cache_dependencies() {
     // the same wrapper as an unresolved call without a visible body.
     for owner in [None, Some("tcc_1001".to_owned())] {
         let entries = [a(), caller()];
-        let output =
-            modules(&entries, &|_| owner.clone()).collect::<std::collections::HashMap<_, _>>();
+        let output = modules(&entries, &|_| owner.clone(), Default::default())
+            .collect::<std::collections::HashMap<_, _>>();
         assert!(!output["t_2000.ll"].contains("call i64 @t_1000("));
     }
     let count = |region: &mut ir::Region| {
@@ -385,7 +385,7 @@ fn inline_tiny_siblings() {
     );
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let linked = |entries: &[ir::Region]| {
-        modules(entries, &resolve)
+        modules(entries, &resolve, Default::default())
             .find(|(name, _)| name == "t_2000.ll")
             .unwrap()
             .1
@@ -430,4 +430,45 @@ fn pe_abi_flags_only_at_calls_and_returns() {
     let before = texts(&[jump.clone()]);
     super::tcir::pe_call_flags(&mut jump);
     assert_eq!(before, texts(&[jump]));
+}
+
+#[test]
+fn indirect_leaf_hints() {
+    let caller = || region(0x2000, &[0xff, 0x14, 0x8d, 0, 0x40, 0, 0, 0xc3]); // call [ecx*4+0x4000]
+    let mut image = vec![0; 0x4000];
+    image.extend_from_slice(&0x1000u32.to_le_bytes());
+    let entries = [a(), caller(), c()];
+    let body = |data: &[u8]| {
+        let plan = crate::llvm::Indirect::new(&entries, data, |_| true);
+        modules(&entries, &resolve, plan)
+            .find(|(name, _)| name == "t_2000.ll")
+            .unwrap()
+            .1
+    };
+    let first = body(&image);
+    assert!(first.contains("call i32 @tcic_1000("));
+    assert!(!first.contains("call i32 @tcic_3000("));
+    image.extend_from_slice(&0x3000u32.to_le_bytes());
+    assert!(body(&image).contains("call i32 @tcic_3000("));
+    assert!(!body(&image[..0x4003]).contains("@tcic_"));
+    let cold = crate::llvm::Indirect::new(&entries, &image, |_| false);
+    assert!(cold.targets().is_empty());
+
+    // A vtable's second slot: lea edx,[eax*8+0x4000]; mov ecx,[ebx]; call [ecx+4].
+    let vtable = region(
+        0x2000,
+        &[
+            0x8d, 0x14, 0xc5, 0, 0x40, 0, 0, 0x8b, 0x0b, 0xff, 0x51, 4, 0xc3,
+        ],
+    );
+    let vt = [a(), vtable, c()];
+    let plan = crate::llvm::Indirect::new(&vt, &image, |_| true);
+    assert_eq!(plan.targets(), [0x3000].into());
+
+    // A comparator passed to a direct callee and called via a register.
+    let push = region(0x2000, &[0x68, 0, 0x10, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3]);
+    let callback = region(0x3000, &[0xff, 0xd3, 0xc3]);
+    let rs = [a(), push, callback];
+    let plan = crate::llvm::Indirect::new(&rs, &[], |_| true);
+    assert_eq!(plan.targets(), [0x1000].into());
 }

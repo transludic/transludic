@@ -524,6 +524,20 @@ pub unsafe extern "C-unwind" fn tcir_rep_stos(st: *mut u8, size: u32) {
     unsafe { ctx_of(st) }.rep_stos32(size);
 }
 
+/// Is this the exact function and primary entry that dispatch would call?
+/// Misses must still go through dispatch for thunk resolution, code hooks,
+/// forced interpretation, dynamic modules and the ordinary cache fill.
+///
+/// # Safety
+/// As for `ctx_of`.
+#[inline(always)]
+pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
+    use crate::machine::{Target, func_slot};
+    let ctx = unsafe { ctx_of(st) };
+    matches!(ctx.func_cache[func_slot(pc)], (a, Some(Target::Func(g, entry)))
+        if a == pc && entry == pc && std::ptr::fn_addr_eq(f,g)) as u32
+}
+
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,
 /// cold code): `dispatch`, the return address already pushed.
 ///

@@ -30,6 +30,9 @@ mod predicate;
 mod ranges;
 #[path = "llvm_reduce.rs"]
 mod reduce;
+#[path = "llvm_indirect.rs"]
+mod indirect;
+pub use indirect::Indirect;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_recurrence.rs"]
@@ -158,6 +161,8 @@ struct Lx<'a> {
     integer_leaf: bool,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
+    /// Possible targets for a checked indirect call at this block's end.
+    indirect: &'a [&'a Region],
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
     /// Only set on a primary path with exactly one proven self call.
@@ -1769,6 +1774,8 @@ impl Lx<'_> {
         let t = self.val(c.exit.pc);
         if let Some(pc) = inline {
             self.call_leaf(me, pc, c.exit.state[P_FLAGS as usize]);
+        } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
+            self.call_indirect(me, &t, self.indirect, c.exit.state[P_FLAGS as usize]);
         } else {
             let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
             let callee = match direct {
@@ -1853,7 +1860,16 @@ impl Lx<'_> {
 }
 
 pub fn emit(out: &mut String, r: &Region) {
-    emit_with(out, r, None, &mut Vec::new(), EntryMode::Exact, false, &[]);
+    emit_with(
+        out,
+        r,
+        None,
+        &mut Vec::new(),
+        EntryMode::Exact,
+        false,
+        &[],
+        None,
+    );
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
@@ -2241,7 +2257,7 @@ pub fn module_tc_target(
     exact: bool,
     native_sse: bool,
 ) -> String {
-    module_tc_inner(regions, resolve, exact, native_sse, &[])
+    module_tc_inner(regions, resolve, exact, native_sse, &[], None)
 }
 
 /// The primary entry needs no exit dispatch or observable depth frame.
@@ -2257,10 +2273,19 @@ pub fn module_tc_linked(
     by_pc: &HashMap<u32, &Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
+    plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
     let mut regions = leaf::select(r, by_pc, resolve);
+    let sites = plan.sites.get(&r.pc);
+    if let Some(sites) = sites {
+        for &body in sites.values().flatten() {
+            if !regions.iter().any(|r| r.pc == body.pc) {
+                regions.push(body);
+            }
+        }
+    }
     regions.insert(0, r);
-    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..]);
+    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..], sites);
     let ll = emit(false);
     // An inlined body can introduce FIST even if the caller has none.
     let fist = !exact
@@ -2283,6 +2308,7 @@ fn module_tc_inner(
     exact: bool,
     native_sse: bool,
     leaves: &[&Region],
+    sites: Option<&indirect::Sites<'_>>,
 ) -> String {
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
@@ -2295,6 +2321,16 @@ fn module_tc_inner(
     if regions.iter().any(|r| vec_mask(r) & TC_X87 != 0) {
         s += "@tcir_fpu_cw_off = external global i64\n";
     }
+    if let Some(sites) = sites {
+        for pc in sites
+            .values()
+            .flatten()
+            .map(|r| r.pc)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let _ = writeln!(s, "declare i32 @tcic_{pc:x}(ptr)");
+        }
+    }
     for r in regions {
         let mode = if let Some(entry) = primary_entry(r) {
             emit_with(
@@ -2305,6 +2341,7 @@ fn module_tc_inner(
                 EntryMode::Primary(entry),
                 native_sse,
                 leaves,
+                sites,
             );
             EntryMode::OtherEntry
         } else if exact || vec_mask(r) & TC_X87 == 0 {
@@ -2318,6 +2355,7 @@ fn module_tc_inner(
                 EntryMode::Fixed(&plan),
                 native_sse,
                 leaves,
+                sites,
             );
             if plan.directed {
                 emit_with(
@@ -2328,6 +2366,7 @@ fn module_tc_inner(
                     EntryMode::Directed(&plan),
                     native_sse,
                     leaves,
+                    sites,
                 );
             }
             EntryMode::OtherEntry
@@ -2342,6 +2381,7 @@ fn module_tc_inner(
             mode,
             native_sse,
             leaves,
+            sites,
         );
     }
     for d in decls {
@@ -2527,6 +2567,7 @@ fn emit_with<'a>(
     mode: EntryMode<'_>,
     native_sse: bool,
     leaves: &[&Region],
+    sites: Option<&indirect::Sites<'_>>,
 ) {
     let mut slow = String::new();
     let mut scratch = 0;
@@ -2737,6 +2778,7 @@ fn emit_with<'a>(
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
             integer_leaf,
+            indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,
             tail,

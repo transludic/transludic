@@ -929,7 +929,11 @@ impl CodeGen<'_> {
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
-        for (name, ll) in modules(&ir.regions, &resolve) {
+        let plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
+            part.owner.get(&pc) == Some(&pc) && !cold.contains(&pc)
+        });
+        let checked = plan.targets();
+        for (name, ll) in modules(&ir.regions, &resolve, plan) {
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }
@@ -946,6 +950,13 @@ impl CodeGen<'_> {
         self.line("runtime::ir_mode_check!();");
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
+        }
+        for pc in checked {
+            let name = Self::func_name(pc);
+            self.line(format!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
+                 unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
+            ));
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
@@ -1053,13 +1064,14 @@ impl CodeGen<'_> {
 pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
+    plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
     // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
     // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
     let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact);
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })

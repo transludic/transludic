@@ -22,6 +22,7 @@ pub(super) fn eligible(r: &Region) -> bool {
             | Op::Select(..)
             | Op::Load { .. }
             | Op::Store { .. } => {}
+            Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => {}
             Op::X87(_) if !op.is_helper() => {}
             Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
             Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {

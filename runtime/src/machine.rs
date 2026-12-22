@@ -214,7 +214,7 @@ static BLOCKS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
 /// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
 /// hashing), or neighbours share a slot and evict each other on every call.
 #[inline(always)]
-fn func_slot(addr: u32) -> usize {
+pub(crate) fn func_slot(addr: u32) -> usize {
     (addr.wrapping_mul(0x9E37_79B1) >> (32 - FUNC_CACHE.trailing_zeros())) as usize
 }
 
