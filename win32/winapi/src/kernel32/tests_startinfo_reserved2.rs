@@ -923,13 +923,9 @@ fn a_real_childs_output_goes_to_its_standard_handle() {
                 );
                 assert!(logged(NOT_INHERITED), "the fake is logged");
                 let out = std::fs::read(dir.join(CHILD_STDOUT)).unwrap();
-                let at = out.windows(MARKER.len()).filter(|w| *w == MARKER).count();
-                assert_eq!(
-                    at,
-                    1,
-                    "its standard output: {:?}",
-                    String::from_utf8_lossy(&out)
-                );
+                let out = String::from_utf8_lossy(&out);
+                let at = out.matches(&*String::from_utf8_lossy(MARKER)).count();
+                assert_eq!(at, 1, "its standard output: {out:?}");
                 for i in 0..OWN_FILES {
                     let own = std::fs::read(dir.join(format!("own{i}.txt"))).unwrap();
                     assert!(own.is_empty(), "own{i}.txt: {own:?}");
