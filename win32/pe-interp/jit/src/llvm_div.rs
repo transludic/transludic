@@ -304,7 +304,9 @@ fn stable_divisors(ops: &[Op], edge: &Edge) -> Option<(Vec<V>, Vec<V>)> {
             Op::Bin(Bin::Add | Bin::Sub | Bin::Shl | Bin::ShrS | Bin::And, a, b) => {
                 stable[a as usize] && stable[b as usize]
             }
-            Op::Load { addr, .. } => stable[addr as usize],
+            // Even at an invariant address, another guest thread can
+            // replace the divisor between iterations.
+            Op::Load { .. } => false,
             Op::Select(c, _, value) if bad.contains(&c) => stable[value as usize],
             Op::Div {
                 signed: true,
@@ -337,8 +339,8 @@ fn stable_divisors(ops: &[Op], edge: &Edge) -> Option<(Vec<V>, Vec<V>)> {
 }
 
 /// Run the first iteration with the ordinary handlers. Only enter the
-/// clone if none fired and every divisor excludes both 0 and -1. Read-only
-/// loads from invariant addresses remain stable until we leave this loop.
+/// clone if none fired and every divisor excludes both 0 and -1. Require
+/// each divisor to depend only on constants and unchanged registers.
 /// No loads are speculated before the first iteration or replayed on error.
 pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     let (i, bad, divisors) = r.blocks.iter().enumerate().find_map(|(i, block)| {

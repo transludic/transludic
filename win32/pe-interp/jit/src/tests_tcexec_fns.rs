@@ -1695,15 +1695,25 @@ fn tc_divide_wide_quotient() {
 #[test]
 fn tc_divide_loop() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
-    for change in 0..3 {
+    // The guest can load a divisor once into a register or read the
+    // same address on each trip. Only the register is stable even when
+    // this thread leaves the memory alone (case 3).
+    for change in 0..4 {
         let body = b(move |a| {
             let mut again = a.create_label();
             a.mov(ecx, 4)?;
             a.xor(edi, edi)?;
+            if change < 2 {
+                a.mov(ebp, dword_ptr(esi + 0x34))?;
+            }
             a.set_label(&mut again)?;
             a.mov(eax, dword_ptr(esi + edi * 4))?;
             a.cdq()?;
-            a.idiv(dword_ptr(esi + 0x34))?;
+            if change < 2 {
+                a.idiv(ebp)?;
+            } else {
+                a.idiv(dword_ptr(esi + 0x34))?;
+            }
             a.cdq()?;
             a.idiv(ebx)?;
             match change {
