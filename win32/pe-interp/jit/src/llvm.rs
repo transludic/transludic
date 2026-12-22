@@ -1568,6 +1568,25 @@ impl Lx<'_> {
         vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
         match c.cont {
             Some(cont) => {
+                // Only the fixed, empty-stack path has local physical slots.
+                // A callee can change both TOP and the control word. On a
+                // miss the CPU already holds its complete return state.
+                if self.vmask & TC_LOCAL_ST != 0 {
+                    let top = self.load_state(S_FTOP);
+                    let cw = self.load_state(S_FCW);
+                    let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}empty = icmp eq i32 {top}, 8\n  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain\n  br i1 {me}fixed, label %{ready}, label %{resume}, !prof !5"
+                    );
+                    self.label(resume);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}rest = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {next})\n  ret i64 {me}rest",
+                        self.r.pc
+                    );
+                    self.label(ready);
+                }
                 let args = (0..NP as u32)
                     .map(|k| self.load_state(param_off(k)))
                     .collect();
@@ -1986,7 +2005,7 @@ pub fn module_tc_target(
             EntryMode::OtherEntry
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
-        } else if let Some(plan) = x87win::fixed_leaf(r) {
+        } else if let Some(plan) = x87win::fixed_stack(r) {
             emit_with(
                 &mut s,
                 r,

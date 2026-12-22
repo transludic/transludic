@@ -330,3 +330,50 @@ fn tc_x87_window_status() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_after_call() {
+    let (name, body) = case("guard loop state after a call", |a| {
+        let mut again = a.create_label();
+        a.call((CODE + SPAN) as u64)?;
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        a.fadd(dword_ptr(esi))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let (_, callee) = case("possibly return a float and change precision", |a| {
+        let mut done = a.create_label();
+        a.inc(ebx)?;
+        a.fldcw(word_ptr(esi + 4))?;
+        a.test(edx, edx)?;
+        a.jz(done)?;
+        a.fld1()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu.fpu.control = 0x027f;
+            ctx.cpu.regs.edx = (k & 1) as u32;
+            ctx.memory.write::<u16>(DATA + 4, [0x027f, 0x007f][k / 2]);
+            ctx.memory.write::<f32>(DATA, 0.1);
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_after_call",
+        vec![fun(&name, body, vec![callee])],
+        4,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(windows(hot), 0);
+            assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+        },
+    );
+}

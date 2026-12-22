@@ -248,7 +248,7 @@ impl Window {
     }
 }
 
-/// A leaf with consistent stack depth can check all windows at the primary
+/// A function with consistent stack depth checks its windows at the primary
 /// entry. Keep fixed slots for loops entered with an empty stack. A function
 /// taking x87 arguments can have other, unrelated values below them, so use
 /// constant offsets relative to its incoming TOP.
@@ -276,7 +276,7 @@ impl Fixed {
     }
 }
 
-pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
+pub(super) fn fixed_stack(r: &Region) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
     let mut todo = vec![entry];
@@ -284,6 +284,7 @@ pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
     let mut back_edge = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
+    let mut calls = 0;
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
         let mut top = tops[i]?;
@@ -293,7 +294,14 @@ pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
                 continue;
             }
             let target = match op {
-                Op::BrIf(_, target) | Op::Br(target) => Some(target),
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => Some(e.to),
+                Op::BrIf(_, Target::Out(_)) | Op::Br(Target::Out(_)) => None,
+                // Restart the proof at a call's continuation. A failed
+                // post-call guard must be able to resume at exactly that PC.
+                Op::Call(c) if r.entries.contains(&(c.exit.next, c.cont?)) => {
+                    calls += 1;
+                    c.cont
+                }
                 // fnstsw observes the preceding compare and its pops. Keep it
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
@@ -313,8 +321,11 @@ pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
                 windows += 1;
             }
             start = j + 1;
-            if let Some(Target::Block(e)) = target {
-                let to = e.to as usize;
+            if matches!(op, Op::Call(_)) {
+                top = 0;
+            }
+            if let Some(to) = target {
+                let to = to as usize;
                 back_edge |= to <= i;
                 if tops[to].is_none() {
                     tops[to] = Some(top);
@@ -324,6 +335,12 @@ pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
                 }
             }
         }
+    }
+    // A call can move TOP. Only specialize loops using absolute slots,
+    // where call_tc can recheck for an empty stack. Avoid cloning large
+    // call-heavy dispatchers for small stretches of arithmetic.
+    if calls > 0 && (upper != 8 || !back_edge || calls > 4 || windows < 3) {
+        return None;
     }
     // Limit extra code for straight-line leaves to small branching functions
     // with an x87 argument and multiple windows to merge.
