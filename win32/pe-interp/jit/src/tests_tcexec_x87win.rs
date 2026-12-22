@@ -555,3 +555,46 @@ fn tc_x87_window_chop() {
         |ll| assert!(ll.contains("label %single")),
     );
 }
+
+#[test]
+fn tc_x87_window_chop_live() {
+    let (name, body) = case("PC=24, values left on the stack across fldcw", |a| {
+        a.fdivr(dword_ptr(esi))?;
+        a.fmulp(st1, st0)?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    let pairs = [
+        (3., 7.),
+        (2., 1.), // exact quotient
+        (3., 1. + f64::EPSILON),
+        (f64::from_bits(1), 2.),
+        (0., 0.),
+        (f64::INFINITY, -1.),
+        (f64::from_bits(0x7ff0_0000_0000_0001), 2.),
+    ];
+    check_ir(
+        "tc_x87_window_chop_live",
+        vec![fun(&name, body, vec![])],
+        pairs.len() * 2,
+        &Hooks {
+            prep: &|k, ctx| {
+                let (a, b) = pairs[k % pairs.len()];
+                let f = &mut ctx.cpu.fpu;
+                f.control = 0x0c7f;
+                f.st_top = if k < pairs.len() { 6 } else { 7 };
+                f.st[6] = a;
+                f.st[7] = b;
+                ctx.memory.write::<f32>(DATA, 1.);
+                ctx.memory.write::<f32>(DATA + 4, -0.125);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("%narrow = icmp eq"));
+            assert!(ll.contains("inside = icmp ne"));
+        },
+    );
+}

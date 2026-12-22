@@ -219,13 +219,10 @@ impl Window {
         })
     }
 
-    /// No live-in x87 operands and only single-precision inputs. Every
+    /// Single-precision inputs and checked x87 live-ins. Every
     /// intermediate therefore has at most 24 significant bits after chopping.
     /// No writes until after the last operation that could restart the window.
     fn chop_candidate(&self, ops: &[Op]) -> bool {
-        if self.upper != 8 {
-            return false;
-        }
         let mut count = 0;
         let mut stored = false;
         for op in &ops[self.range.clone()] {
@@ -248,14 +245,14 @@ impl Window {
                     | X87::Com(FSrc::St(_) | FSrc::F32(_)),
                 ) => (),
                 Op::X87(X87::Arith(
-                    FOp::Add | FOp::Sub | FOp::SubR | FOp::Mul,
+                    FOp::Add | FOp::Sub | FOp::SubR | FOp::Mul | FOp::Div | FOp::DivR,
                     _,
                     FSrc::F32(_) | FSrc::St(_),
                 )) if !stored => count += 1,
                 _ => return false,
             }
         }
-        count >= 4
+        count >= 3
     }
 
     fn new(ops: &[Op], range: Range<usize>) -> Option<Self> {
@@ -762,6 +759,24 @@ impl Lx<'_> {
             delta: 0,
             slots: BTreeMap::new(),
         };
+        // FCW can change while wider values remain on the stack. Only
+        // multiply directly if all incoming slots fit in 24 bits.
+        if w.upper < 8 {
+            let mut bits = "0".to_owned();
+            for k in 0..(8 - w.upper) as u32 {
+                let v = stack.get(self, k);
+                let _ = writeln!(
+                    self.body,
+                    "  %in{k} = bitcast double {v} to i64\n  %all{k} = or i64 {bits}, %in{k}"
+                );
+                bits = format!("%all{k}");
+            }
+            let _ = writeln!(
+                self.body,
+                "  %low = and i64 {bits}, 536870911\n  %narrow = icmp eq i64 %low, 0\n  br i1 %narrow, label %checked, label %general, !prof !5"
+            );
+            self.label("checked".into());
+        }
         self.fast = w.range.clone();
         self.ops(w.range.clone(), Some(&mut stack));
         stack.flush(self, Some(&top), 0);
@@ -796,7 +811,17 @@ impl Lx<'_> {
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
         );
         self.label(good);
-        let bits = if op == FOp::Mul {
+        let bits = if matches!(op, FOp::Div | FOp::DivR) {
+            // As in tcir_x87, clearing the low bits is exact between
+            // boundaries. At a boundary the quotient needs its residual.
+            let interior = self.fresh("interior");
+            let _ = writeln!(
+                self.body,
+                "  {me}lo = and i64 {me}bits, 536870911\n  {me}inside = icmp ne i64 {me}lo, 0\n  br i1 {me}inside, label %{interior}, label %general, !prof !5"
+            );
+            self.label(interior);
+            format!("{me}bits")
+        } else if op == FOp::Mul {
             format!("{me}bits")
         } else {
             // TwoSum, as in runtime fpu_pc::add_slow. SubR has already
