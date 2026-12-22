@@ -35,6 +35,36 @@ thread_local! {
     static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The orderings of the host fences guest fence instructions have run on this thread, in
+    /// order (issues 2439, 2646): tests_mfence checks the Mfence arm's without needing the host to
+    /// show a reordering, which a loaded machine may not do. Per thread, so other tests can't move
+    /// it. Noted only while a test has set it to Some (issue 2669): the litmus leaves it None, so
+    /// its mfence half runs no Vec push (and no regrowth copy) between the guest store and load
+    /// that its lfence half doesn't, only this check.
+    pub(crate) static HOST_FENCES: std::cell::RefCell<Option<Vec<std::sync::atomic::Ordering>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A guest fence's host fence, noted under cfg(test) in HOST_FENCES while a test asks
+/// (issues 2646, 2675) with the ordering it runs with. Noting and fencing in one place means a
+/// fence the arm drops or weakens is never noted. What a recorder still can't see, and only
+/// tests_mfence's release litmus checks, is this function noting a fence it doesn't then run
+/// with that ordering: a deleted fence call, a compiler-only fence, a weaker ordering, or a
+/// delay in place of the fence (compiler fence plus PAUSE), which the litmus catches in most
+/// runs but not all (1 of 5 passed in review a9476ff3: the delay lets the store drain).
+#[inline(always)]
+fn host_fence(order: std::sync::atomic::Ordering) {
+    #[cfg(test)]
+    HOST_FENCES.with(|f| {
+        if let Some(noted) = f.borrow_mut().as_mut() {
+            noted.push(order);
+        }
+    });
+    std::sync::atomic::fence(order);
+}
+
 /// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
 /// `interp-unimplemented`) and stop, naming it.
 #[cold]
@@ -1443,7 +1473,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
         // runs between them.
         Mfence if crate::interrupt::atomic_locked() => {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
+            host_fence(std::sync::atomic::Ordering::SeqCst)
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}

@@ -70,6 +70,7 @@ pub mod interp_api {
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
+pub mod code_epoch;
 pub mod dos;
 pub mod interrupt;
 /// The compiled (JIT) region the thread is running, by its guest address; 0 outside one. While
@@ -119,8 +120,9 @@ pub use fpu::{
 };
 pub use fpu_pc::{
     NoticeFn, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw, set_x87_notice,
-    sqrt_slow, x87_add, x87_cw_plain, x87_div, x87_mul, x87_notice_reset, x87_sqrt, x87_sub,
-    x87_to_f32,
+    set_x87_pc, sqrt_slow, x87_add, x87_add_p, x87_cw_plain, x87_div, x87_div_p, x87_mul,
+    x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_sqrt, x87_sqrt_p, x87_sub,
+    x87_sub_p, x87_to_f32, x87_to_f32_p,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
@@ -241,6 +243,7 @@ impl Context {
         let target = sp + 8;
         let mut f = f;
         let guest = interrupt::guest_run();
+        code_epoch::bump(code_epoch::Site::Enter);
         while self.cpu64.regs.rsp != target {
             self.cont_pc = f.1;
             f = f.0(self);
@@ -251,6 +254,7 @@ impl Context {
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
         let _guest = interrupt::guest_run();
+        code_epoch::bump(code_epoch::Site::Enter);
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;

@@ -156,13 +156,13 @@ pub struct STARTUPINFOA {
 pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
     // The caller's cb is an output here, not a size to check: MSVC 7.1's CRT passes its
     // STARTUPINFOA with cb uninitialized, and Windows fills the whole structure regardless.
-    let info = STARTUPINFOA {
-        cb: std::mem::size_of::<STARTUPINFOA>() as u32,
-        ..Default::default()
-    };
-    // Wine: dlls/kernelbase/process.c GetStartupInfoW stores *info (a bad pointer faults:
-    // guest::bad_pointer; the function returns nothing).
-    if lpStartupInfo.write(&mut ctx.memory, info).is_none() {
+    // The fields are the parent's CreateProcess STARTUPINFO's (startinfo.rs).
+    // Wine: dlls/kernel32/kernel_main.c copy_startup_info, stored as dlls/kernelbase/process.c
+    // GetStartupInfoW stores *info (a bad pointer faults: guest::bad_pointer; the function
+    // returns nothing).
+    let (info, len) = super::startinfo::startup_info(ctx, false);
+    let info = info.get(..len).unwrap_or(&info);
+    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo.addr, info) {
         crate::guest::bad_pointer("GetStartupInfoA", lpStartupInfo.addr);
     }
 }

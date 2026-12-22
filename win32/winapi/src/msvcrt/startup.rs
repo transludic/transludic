@@ -712,12 +712,22 @@ mod tests {
     /// as _putenv's, and _putenv sets and removes variables in kernel32's too.
     #[test]
     fn getenv_and_putenv_share_kernel32_env() {
+        // kernel32's state and process heap are process-wide: alone in a process (issue 2677).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::getenv_and_putenv_share_kernel32_env"),
+            getenv_and_putenv_body,
+        );
+    }
+
+    fn getenv_and_putenv_body() {
         let mut ctx = context();
         crate::kernel32::init_state(0x40_0000, 0..0);
         crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
         let s = |ctx: &mut runtime::Context, at: u32, text: &str| {
-            ctx.memory[at..][..text.len()].copy_from_slice(text.as_bytes());
-            ctx.memory.write::<u8>(at + text.len() as u32, 0);
+            // The string's bytes, then its NUL, at at.. (no casts of the length).
+            for (a, b) in (at..).zip(text.bytes().chain([0])) {
+                ctx.memory.write::<u8>(a, b);
+            }
             at
         };
 

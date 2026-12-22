@@ -184,7 +184,7 @@ fn word_pop_in_function_mode() {
     // methods, so the function's local registers are spilled before and reloaded after.
     for bytes in [&[0x66, 0x58][..], &[0x66, 0x50], &[0x66, 0x1f]] {
         let text = gen32_in(bytes, true);
-        let local = super::func::localize(&format!("{text}\n"), false, false);
+        let local = super::func::localize(&format!("{text}\n"), false, false, false);
         assert!(
             local.contains("regs.spill(&mut ctx.cpu.regs)")
                 && local.contains("regs.reload(&ctx.cpu.regs)")

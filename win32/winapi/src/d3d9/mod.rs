@@ -9964,6 +9964,8 @@ mod fog_source_tests;
 #[cfg(test)]
 mod stateblock_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
+mod tests_canvas_frames;
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_cs;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_replica;

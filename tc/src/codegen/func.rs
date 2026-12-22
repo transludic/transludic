@@ -319,6 +319,27 @@ pub fn partition(
 /// sync the full flags through ctx themselves.
 const SPILL_DF: &str = "";
 
+/// The blocks of `f` that a jump from a block of it at or after them targets (its loop heads).
+/// A flat DOS program serves interrupts at each (gen_func_block_code), so x87cw counts a
+/// function with one as one that can change the control word.
+pub fn loop_heads(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> std::collections::HashSet<u32> {
+    let mut set = std::collections::HashSet::new();
+    for &b in &f.blocks {
+        if let Some(is) = instrs(&blocks[&b]) {
+            for t in edges(is, &part.jump_targets).0 {
+                if t <= b && f.blocks.contains(&t) {
+                    set.insert(t);
+                }
+            }
+        }
+    }
+    set
+}
+
 impl CodeGen<'_> {
     /// Whether `addr` is the target of a jump back from a later block of `f` (a loop head).
     fn is_loop_head(
@@ -330,17 +351,7 @@ impl CodeGen<'_> {
     ) -> bool {
         let mut heads = self.loop_heads.borrow_mut();
         if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            let mut set = std::collections::HashSet::new();
-            for &b in &f.blocks {
-                if let Some(is) = instrs(&blocks[&b]) {
-                    for t in edges(is, &part.jump_targets).0 {
-                        if t <= b && f.blocks.contains(&t) {
-                            set.insert(t);
-                        }
-                    }
-                }
-            }
-            *heads = (f.entry, set);
+            *heads = (f.entry, loop_heads(f, part, blocks));
         }
         heads.1.contains(&addr)
     }
@@ -482,13 +493,22 @@ fn needs_sync(text: &str) -> bool {
 }
 
 /// Rewrite block-mode instruction text to operate on the function's local registers/flags
-/// (and MMX registers, when the function keeps them in locals).
-pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
+/// (and MMX registers, when the function keeps them in locals; x87 arithmetic tests the
+/// function's `x87p` when `x87p`, see X87P_REFRESH).
+pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> String {
     let mut text = if mmx {
         text.replace("ctx.cpu.mmx", "mmx")
     } else {
         text.to_string()
     };
+    if x87p {
+        for op in ["add", "sub", "mul", "div", "sqrt", "to_f32"] {
+            text = text.replace(
+                &format!("x87_{op}(ctx.cpu.fpu.control, "),
+                &format!("x87_{op}_p(x87p, &ctx.cpu.fpu.control, "),
+            );
+        }
+    }
     if static_fpu {
         // The last compare result lives in a local too (fcom -> fnstsw -> sahf -> jcc).
         text = text
@@ -533,8 +553,10 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
         } else {
             ("", "cpu")
         };
+        // A Context method may run other code (a flat DOS program's interrupt handler).
+        let x87p = if x87p { X87P_REFRESH } else { "" };
         return format!(
-            "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);\n"
+            "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
         );
     }
     out.replace("ctx.memory.", "mem.")
@@ -1490,6 +1512,45 @@ struct FnMode {
     regs: Option<(u8, HashMap<u32, u8>)>,
     /// Generating block code for structure.rs: jumps within the function are placeholders.
     structured: bool,
+    /// The function has x87 arithmetic, which tests the local `x87p` (X87P_REFRESH) rather than
+    /// the control word in ctx (runtime fpu_pc.rs x87_add_p; deusex-web issue 2620).
+    x87p: bool,
+}
+
+/// `x87p`, the function's copy of whether the control word is plain (runtime x87_cw_plain: RC
+/// nearest, PC 53 or 64 bits): set at every entry into the function body (gen_prologue, which
+/// also covers resumed return addresses and the structured form's entries) and again wherever
+/// other code may have changed the control word since: after each call (reload, reload_after),
+/// each instruction that loads the control word (writes_fpu_control), each Context method
+/// (localize), a divide-error handler's resume (func_divide_error) and a flat DOS interrupt
+/// (gen_func_block_code). Paths that leave the function (translation gaps, unwinding) need none.
+const X87P_REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
+
+/// An x87 operation testing `x87p` (localize), as version_x87_segment finds it.
+const X87P_OP: &str = "_p(x87p, ";
+
+/// The start of a versioned segment (version_x87_segment), as x87p_generic finds it.
+const X87P_SEGMENT: &str = "if x87p {\n";
+
+/// The x87 instructions that set the control word: fldcw, and the state loads and resets.
+pub(super) fn writes_fpu_control(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Fldcw
+            | Fldenv
+            | Frstor
+            | Fxrstor
+            | Fxrstor64
+            | Xrstor
+            | Xrstor64
+            | Xrstors
+            | Xrstors64
+            | Fninit
+            | Finit
+            | Fnsave
+            | Fsave
+    )
 }
 
 impl<'a> CodeGen<'a> {
@@ -1527,14 +1588,19 @@ impl<'a> CodeGen<'a> {
     }
 
     /// After a call: reload the registers the callee may change (`changes`) that this
-    /// function keeps in locals.
-    fn reload_after(&self, mode: &FnMode, changes: u8) -> String {
+    /// function keeps in locals, and `x87p` unless the callee `keeps` the control word
+    /// (x87cw.rs).
+    fn reload_after(&self, mode: &FnMode, changes: u8, keeps: bool) -> String {
         let Some((local, _)) = &mode.regs else {
-            return self.reload(mode);
+            return self.reload(mode, keeps);
         };
         let mut s = format!("regs.reload_m::<{:#x}>(&ctx.cpu.regs);", changes & local);
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
+        }
+        if mode.x87p && !keeps {
+            s.push(' ');
+            s.push_str(X87P_REFRESH);
         }
         s
     }
@@ -1571,8 +1637,8 @@ impl<'a> CodeGen<'a> {
     }
 
     /// After a call. TC_ABI=check (survey for --abi-trust): reload everything, keeping the
-    /// callee-saved registers for abi_after to compare.
-    fn reload(&self, mode: &FnMode) -> String {
+    /// callee-saved registers for abi_after to compare; `x87p` as in reload_after.
+    fn reload(&self, mode: &FnMode, keeps: bool) -> String {
         let mut s = "regs.reload(&ctx.cpu.regs);".to_string();
         if long_mode() {
             s = "regs.reload64(&ctx.cpu64.regs);".to_string();
@@ -1585,6 +1651,10 @@ impl<'a> CodeGen<'a> {
         }
         if mode.mmx {
             s.push_str(" mmx.reload(&ctx.cpu.mmx);");
+        }
+        if mode.x87p && !keeps {
+            s.push(' ');
+            s.push_str(X87P_REFRESH);
         }
         s
     }
@@ -1706,6 +1776,11 @@ impl<'a> CodeGen<'a> {
             pre.push_str("ctx.cpu.fpu.cc = fcc; ");
             back.push_str("fcc = ctx.cpu.fpu.cc; ");
         }
+        if mode.x87p {
+            // The handler may have changed the control word in the context it resumes.
+            back.push_str(X87P_REFRESH);
+            back.push(' ');
+        }
         let reload = if long_mode() {
             "regs.reload64(&ctx.cpu64.regs);"
         } else {
@@ -1801,7 +1876,11 @@ impl<'a> CodeGen<'a> {
         }
         let (spill, reload) = (
             self.spill_at(mode, instr.iced.ip32()),
-            self.reload_after(mode, super::regmask::builtin_writes(func)),
+            self.reload_after(
+                mode,
+                super::regmask::builtin_writes(func),
+                super::x87cw::builtin_keeps(func),
+            ),
         );
         let w = if long_mode() { "64" } else { "" };
         let call = match self.builtin_addrs.get(func) {
@@ -1827,6 +1906,27 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Test `x87p` once for an x87 segment, `(start, end, ops)`: the text from `start` to `end`
+    /// of a run of a block's instructions with no refresh point (X87P_REFRESH) inside, so the
+    /// control word can't change within it, from the first instruction with an x87 operation
+    /// to the last, which have `ops` operations. With two or more, the text is emitted twice:
+    /// the plain version's operations are the bare f64 ones (x87_add_p(true, ..)), the other's
+    /// test the control word each (x87_add_p(false, ..) = x87_add); one operation keeps its own
+    /// test. The plain version calls nothing that values would have to be saved around
+    /// (deusex-web issue 2620: the per-op test and its never-taken call cost fp_matmul +31%
+    /// instructions on the dynamic x87 stack).
+    fn version_x87_segment(&mut self, (start, end, ops): (usize, usize, usize)) {
+        if ops < 2 {
+            return;
+        }
+        let rest = self.buf.split_off(end);
+        let text = self.buf.split_off(start);
+        let plain = text.replace(X87P_OP, "_p(true, ");
+        let other = text.replace(X87P_OP, "_p(false, ");
+        self.line(format!("{X87P_SEGMENT}{plain}}} else {{\n{other}}}"));
+        self.buf.push_str(&rest);
+    }
+
     fn gen_func_instr(&mut self, instr: &Instr, mode: &FnMode) {
         if instr.iced.mnemonic() == Mnemonic::Call {
             if let Some(func) = &instr.hint {
@@ -1846,11 +1946,14 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let text = self.buf.split_off(start);
-        let text = localize(&text, mode.mmx, mode.fpu.is_some());
+        let text = localize(&text, mode.mmx, mode.fpu.is_some(), mode.x87p);
         let text = super::math::expand_divide_errors(&text, |ip, next, trunc| {
             self.func_divide_error(mode, ip, next, trunc)
         });
         self.buf.push_str(&text);
+        if mode.x87p && writes_fpu_control(instr.iced.mnemonic()) {
+            self.line(X87P_REFRESH);
+        }
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
     }
@@ -1918,7 +2021,7 @@ impl<'a> CodeGen<'a> {
         a: u32,
         part: &Partition,
         blocks: &HashMap<u32, Block>,
-    ) -> Option<(u32, String, u8)> {
+    ) -> Option<(u32, String, u8, bool)> {
         let other = self
             .layout
             .and_then(|(l, me)| guards::module_at(l, a).filter(|m| m != me));
@@ -1930,7 +2033,7 @@ impl<'a> CodeGen<'a> {
             let name = guards::crate_name(&l.modules[m].stem);
             let call = format!("m_{name}::exports::x_{a:x}(ctx)");
             self.deps_used.insert(name);
-            return Some((a, call, 0xff));
+            return Some((a, call, 0xff, false));
         }
         // Translated code of this module, past jmp thunks (as for direct calls).
         let CallTarget::Code(c) = resolve_call(blocks, a) else {
@@ -1945,7 +2048,8 @@ impl<'a> CodeGen<'a> {
         } else {
             self.reg_writes.get(&o).copied().unwrap_or(0xff)
         };
-        Some((a, format!("{}(ctx, {c:#x})", Self::func_name(o)), w))
+        let keeps = c == o && self.cw_keeps.contains(&o);
+        Some((a, format!("{}(ctx, {c:#x})", Self::func_name(o)), w, keeps))
     }
 
     /// Code for an indirect operand (call/jmp target) as a u32 expression on local regs.
@@ -2053,11 +2157,12 @@ impl<'a> CodeGen<'a> {
             // Flat DOS programs busy-wait on what their interrupt handlers change (the timer
             // tick, the keyboard state) in loops without calls, where runtime interrupts can't
             // reach them (see runtime::interrupt): each loop iteration checks for one.
-            self.line(
-                "if runtime::interrupt::max_depth() == 0 { regs.spill(&mut ctx.cpu.regs); \
+            let x87p = if mode.x87p { X87P_REFRESH } else { "" };
+            self.line(format!(
+                "if runtime::interrupt::max_depth() == 0 {{ regs.spill(&mut ctx.cpu.regs); \
                  ctx.cpu.flags = flags.to_flags(); runtime::interrupt::serve(ctx); \
-                 regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); }",
-            );
+                 regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); {x87p} }}",
+            ));
         }
         // A spin-wait: a loop on one block that only reads (no store, no call), waiting for
         // another thread to change what it reads (Halo's main thread waits so for its file
@@ -2086,20 +2191,25 @@ impl<'a> CodeGen<'a> {
             }
         }
         let mut skip = 0;
+        // The current x87 segment (version_x87_segment): where its first unit with an x87
+        // operation starts, where its last ends, and how many operations it has.
+        let mut segment: Option<(usize, usize, usize)> = None;
         for (k, instr) in body.iter().enumerate() {
             if skip > 0 {
                 skip -= 1;
                 continue;
             }
+            let unit = self.buf.len();
             // Instructions the program rewrites (smc.rs). The interpreter's exit is appended
             // as is: localize would rewrite its spill to ctx.
             match self.smc_emit(body, k) {
-                super::smc::SiteEmit::None => {}
+                super::smc::SiteEmit::None => self.gen_func_instr(instr, mode),
                 super::smc::SiteEmit::Check(site) => {
                     let what = Self::smc_what(site);
                     // Resume at this instruction (a jump may enter a site in its middle).
                     let exit = format!("{};", self.gap_exit(mode, instr.iced.ip32(), &what));
                     self.gen_smc_check(site, instr.iced.ip32(), &exit, "mem");
+                    self.gen_func_instr(instr, mode);
                 }
                 super::smc::SiteEmit::Full(site, n) => {
                     let what = Self::smc_what(site);
@@ -2107,10 +2217,26 @@ impl<'a> CodeGen<'a> {
                     let mut emit = |cg: &mut Self, i: &Instr| cg.gen_func_instr(i, mode);
                     self.gen_smc_site(site, &body[k..k + n], &mut emit, &exit, "mem");
                     skip = n - 1;
-                    continue;
                 }
             }
-            self.gen_func_instr(instr, mode);
+            if !mode.x87p {
+                continue;
+            }
+            if self.buf[unit..].contains(X87P_REFRESH) {
+                // This unit may change the control word: it ends the segment before it.
+                if let Some(seg) = segment.take() {
+                    self.version_x87_segment(seg);
+                }
+            } else {
+                let ops = self.buf[unit..].matches(X87P_OP).count();
+                if ops > 0 {
+                    let (start, _, n) = segment.unwrap_or((unit, 0, 0));
+                    segment = Some((start, self.buf.len(), n + ops));
+                }
+            }
+        }
+        if let Some(seg) = segment {
+            self.version_x87_segment(seg);
         }
         if !is_terminator {
             let g = self.goto(f, part, mode, next);
@@ -2299,14 +2425,17 @@ impl<'a> CodeGen<'a> {
                 self.line(g);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                // Guarded direct calls (guards.rs): (expected target, call, registers it changes).
-                let mut guards: Vec<(u32, String, u8)> = Vec::new();
-                let (call, changes) = match (
+                // Guarded direct calls (guards.rs): (expected target, call, registers it
+                // changes, whether it keeps the x87 control word).
+                let mut guards: Vec<(u32, String, u8, bool)> = Vec::new();
+                let (call, changes, keeps) = match (
                     flow,
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) if self.cold_target(o) => (format!("ctx.dispatch({t:#x})"), 0xff),
+                        Some(&o) if self.cold_target(o) => {
+                            (format!("ctx.dispatch({t:#x})"), 0xff, false)
+                        }
                         Some(&o) => {
                             if call_profile_on() {
                                 self.line(format!(
@@ -2322,9 +2451,10 @@ impl<'a> CodeGen<'a> {
                                 } else {
                                     self.reg_writes.get(&o).copied().unwrap_or(0xff)
                                 },
+                                t == o && self.cw_keeps.contains(&o),
                             )
                         }
-                        None => (format!("ctx.dispatch({t:#x})"), 0xff),
+                        None => (format!("ctx.dispatch({t:#x})"), 0xff, false),
                     },
                     _ => {
                         let t = self.indirect_target(last);
@@ -2353,16 +2483,16 @@ impl<'a> CodeGen<'a> {
                                 guards.push(g);
                             }
                         }
-                        ("ctx.dispatch(target)".to_string(), 0xff)
+                        ("ctx.dispatch(target)".to_string(), 0xff, false)
                     }
                 };
-                let mut reload = self.reload_after(mode, changes);
+                let mut reload = self.reload_after(mode, changes, keeps);
                 let mut check = self.regmask_check(mode, last.iced.ip32(), changes);
                 let mut call = call;
                 if !guards.is_empty() {
                     // Each arm reloads what its callee may change.
                     let ip = last.iced.ip32();
-                    let arm = |call: &str, w: u8| {
+                    let arm = |call: &str, w: u8, keeps: bool| {
                         let check = self.regmask_check(mode, ip, w);
                         let check = if check.is_empty() {
                             check
@@ -2371,14 +2501,17 @@ impl<'a> CodeGen<'a> {
                         };
                         format!(
                             "{{ let r = {call}; {} {check} r }}",
-                            self.reload_after(mode, w)
+                            self.reload_after(mode, w, keeps)
                         )
                     };
                     let arms: String = guards
                         .iter()
-                        .map(|(a, c, w)| format!("{a:#x} => {}, ", arm(c, *w)))
+                        .map(|(a, c, w, k)| format!("{a:#x} => {}, ", arm(c, *w, *k)))
                         .collect();
-                    call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
+                    call = format!(
+                        "match target {{ {arms}_ => {} }}",
+                        arm(&call, changes, keeps)
+                    );
                     (reload, check) = (String::new(), String::new());
                 }
                 let far = last.iced.op0_kind() == OpKind::Memory
@@ -2622,6 +2755,7 @@ impl<'a> CodeGen<'a> {
             None
         };
         let mmx = function_has_mmx(f, blocks);
+        let x87p = function_has_fpu(f, blocks);
         if fpu.is_some() {
             // The depth analysis only checks stack heights. If an instruction still reads a
             // slot below the mapped stack (real depth exceeds the assumed one), the plan is
@@ -2638,6 +2772,7 @@ impl<'a> CodeGen<'a> {
                     flags_in,
                     regs: self.reg_plan(f, part, blocks),
                     structured: false,
+                    x87p,
                 },
             );
             let text = &self.buf[start..];
@@ -2661,6 +2796,7 @@ impl<'a> CodeGen<'a> {
                 flags_in,
                 regs: self.reg_plan(f, part, blocks),
                 structured: false,
+                x87p,
             },
         );
         false
@@ -2750,6 +2886,9 @@ impl<'a> CodeGen<'a> {
         }
         if mode.mmx {
             self.line("let mut mmx = MMX::entry(&ctx.cpu.mmx);");
+        }
+        if mode.x87p {
+            self.line(format!("let mut {X87P_REFRESH}"));
         }
         if let Some(plan) = &mode.fpu {
             self.line("let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);");
@@ -2954,6 +3093,59 @@ impl<'a> CodeGen<'a> {
                 );
             self.buf.push_str(&text);
         }
+        if mode.x87p {
+            self.x87p_generic(f.entry, start);
+        }
+    }
+
+    /// x87 (deusex-web issue 2620): in a function where nothing may change the control word
+    /// (its only X87P_REFRESH are the declarations at its entries: no call, fldcw, resumable
+    /// fault or interrupt serve), `x87p` is the entry's throughout. If it has a versioned
+    /// segment (version_x87_segment), the body, from `start`, becomes generic over it (`P`).
+    /// The wrapper tests the control word once and runs the plain instance, where every
+    /// segment's other version and every single operation's test fold away, so a caller
+    /// inlines about base's code. The other instance is a cold function of its own (f_X_s).
+    /// Versioning the segments inside the one body had doubled small functions' code, and LLVM
+    /// stopped inlining them: app_ray +10.8% instructions. A function with single operations
+    /// only keeps one body: its tests are cheap, and a second instance would double its code.
+    fn x87p_generic(&mut self, entry: u32, start: usize) {
+        let decl = format!("let mut {X87P_REFRESH}");
+        let text = &self.buf[start..];
+        if !text.contains(X87P_SEGMENT)
+            || text.matches(X87P_REFRESH).count() != text.matches(decl.as_str()).count()
+        {
+            return;
+        }
+        let name = Self::func_name(entry);
+        let text = self
+            .buf
+            .split_off(start)
+            .replacen(
+                &format!("{name}_b(ctx, entry)"),
+                &format!(
+                    "if x87_cw_plain(ctx.cpu.fpu.control) {{ {name}_b::<true>(ctx, entry) }} \
+                     else {{ {name}_s(ctx, entry) }}"
+                ),
+                1,
+            )
+            .replace(&decl, "let x87p = P;")
+            .replace(
+                &format!("fn {name}_b(ctx"),
+                &format!("fn {name}_b<const P: bool>(ctx"),
+            )
+            .replace(
+                &format!("fn {name}_r(ctx"),
+                &format!("fn {name}_r<const P: bool>(ctx"),
+            )
+            .replace(
+                &format!("return {name}_r(ctx, entry)"),
+                &format!("return {name}_r::<P>(ctx, entry)"),
+            );
+        self.buf.push_str(&text);
+        self.line(format!(
+            "#[cold]\n#[inline(never)]\nfn {name}_s(ctx: &mut Context, entry: u32) -> u32 {{ \
+             {name}_b::<false>(ctx, entry) }}\n"
+        ));
     }
 
     /// f_X itself, around its body f_X_b: the depth check (Context::depth, interrupt.rs). A call

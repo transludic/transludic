@@ -598,6 +598,21 @@ pub fn NtCreateFile(
     status
 }
 
+/// NtQueryInformationFile: an open file's information class into `buffer`, Status and
+/// Information in `io` (kernel32/ntquery_file.rs).
+// Wine: dlls/ntdll/unix/file.c NtQueryInformationFile
+#[win32_derive::dllexport]
+pub fn NtQueryInformationFile(
+    ctx: &mut Context,
+    handle: u32,
+    io: u32,
+    buffer: u32,
+    length: u32,
+    class: u32,
+) -> u32 {
+    crate::kernel32::nt_query_information_file(ctx, handle, io, buffer, length, class)
+}
+
 /// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
 /// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
@@ -920,10 +935,15 @@ pub fn NtQueryInformationProcess(
         .flatten()
     {
         r
+    } else if let Some(r) = (class == 24)
+        .then(|| crate::kernel32::query_session(ctx, handle.to_raw(), info, size))
+        .flatten()
+    {
+        r // ProcessSessionInformation (kernel32/session.rs)
     } else {
         crate::faked::faked!(
             "ntdll",
-            "NtQueryInformationProcess: only ProcessVmCounters of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
+            "NtQueryInformationProcess: only ProcessVmCounters and ProcessSessionInformation of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
         );
         (STATUS_INVALID_INFO_CLASS, 0)
     };

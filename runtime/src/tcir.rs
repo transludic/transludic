@@ -12,10 +12,10 @@ use crate::{Context, FuncFn, machine::CPU};
 const EXIT_NEXT: u32 = 0;
 const EXIT_JUMP: u32 = 1;
 const EXIT_RET: u32 = 4;
-const EXIT_ENTRY: u32 = 7;
+const EXIT_ENTRY: u32 = 12;
 /// A call in compiled code returned elsewhere, or a divide error's handler went elsewhere
 /// (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and the Context unwinding.
-const EXIT_UNWIND: u32 = 8;
+const EXIT_UNWIND: u32 = 13;
 const EXIT_GAP: u32 = 9;
 const EXIT_GUARD: u32 = 11;
 

@@ -512,6 +512,9 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
+    // x87 precision control (PC = 24) is opt-in; off, it is ignored and reported once (runtime
+    // fpu_pc.rs).
+    runtime::set_x87_pc(host::env_var("THESEUS_X87_PC").as_deref() == Some("1"));
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()

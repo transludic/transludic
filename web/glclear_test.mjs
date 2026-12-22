@@ -19,7 +19,7 @@ const ts = async (name) => {
   const { code } = await transformWithOxc(src, `${name}.ts`, { lang: "ts" });
   writeFileSync(join(dir, `${name}.js`), code);
 };
-for (const m of ["gpuloss", "webgl", "gljournal", "envname", "readpixels"]) await ts(m);
+for (const m of ["gpuloss", "runningtime", "webgl", "gljournal", "envname", "readpixels"]) await ts(m); // runningtime: gpuloss.ts imports it
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 
 // verifyWebGL's scratch canvas: a context that draws.

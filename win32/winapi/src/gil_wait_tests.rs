@@ -39,29 +39,49 @@ fn single_thread_infinite_wait_sees_a_host_signal() {
 }
 
 /// A finite wait ends at the signal, long before its deadline.
+///
+/// Decided by order, not by how long the wait took (issue 2548: an elapsed bound of 10 s,
+/// which a loaded host's scheduling can use up): the deadline is an hour away, past the
+/// watchdog and in_own_process's 300 s limit, so a wait that returns before then was ended by
+/// the signal. (A wait that sleeps to its deadline still returns Some: `ready` is asked again
+/// after the sleep.) The mixer sets the event only once the wait has looked and found it
+/// unset, so the wait does wait, whatever the load.
 #[test]
 fn single_thread_timed_wait_ends_at_a_host_signal() {
     in_own_process(
         "gil::gil_wait_tests::single_thread_timed_wait_ends_at_a_host_signal",
         || {
-            watchdog(20);
+            // A hang guard only (a thread can go unscheduled for seconds on a loaded host);
+            // a signal that doesn't end the wait ends here.
+            watchdog(60);
             let set = Arc::new(AtomicBool::new(false));
-            let s = set.clone();
+            let looked = Arc::new(AtomicBool::new(false));
+            let (s, l) = (set.clone(), looked.clone());
             let mixer = std::thread::spawn(move || {
+                while !l.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // Most likely asleep by now (the signal's wake-up is what's tested); if not,
+                // the wait reread the signal count before it looked, and sees it moved.
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 s.store(true, Ordering::SeqCst);
                 super::signal();
             });
-            let start = host::host().time();
-            let deadline = start.wrapping_add(60_000);
+            let deadline = host::host().time().wrapping_add(3_600_000);
             let r = super::wait_until(
                 Some(deadline),
-                || set.load(Ordering::SeqCst).then_some(()),
+                || {
+                    let r = set.load(Ordering::SeqCst).then_some(());
+                    if r.is_none() {
+                        looked.store(true, Ordering::SeqCst);
+                    }
+                    r
+                },
                 || None,
             );
             assert_eq!(r, Some(()));
-            let took = host::host().time().wrapping_sub(start);
-            assert!(took < 10_000, "took {took} ms");
+            let left = deadline.wrapping_sub(host::host().time()) as i32;
+            assert!(left > 0, "the wait ran to its deadline ({left} ms)");
             mixer.join().unwrap();
         },
     );
@@ -69,20 +89,52 @@ fn single_thread_timed_wait_ends_at_a_host_signal() {
 
 /// The single-thread wait's block is counted as waiting (on the web, not as the program's work
 /// in the telemetry's frame_busy_ms, host wasm.rs note_wait).
+///
+/// Decided by order, not by the clock (issue 2754: a 30 ms deadline that a loaded host used up
+/// between two clock reads, so wait_until returned None without blocking): the deadline is an
+/// hour away, and the mixer sets the event only once the wait has looked and found it unset.
+/// Past that look the wait blocks through host::waiting before it looks again, so the wait
+/// that ends in Some was counted. That holds with the virtual clock off only: with it on, the
+/// single-thread branch sleeps the whole hour and no signal ends it.
 #[test]
 fn single_thread_wait_counts_as_waiting() {
     in_own_process(
         "gil::gil_wait_tests::single_thread_wait_counts_as_waiting",
         || {
-            watchdog(20);
+            watchdog(60);
             assert!(!super::threaded());
-            let before = host::waits_counted();
-            let deadline = host::host().time().wrapping_add(30);
-            assert_eq!(
-                super::wait_until(Some(deadline), || None::<()>, || None),
-                None
+            assert!(
+                !host::vclock::on(),
+                "the virtual clock is on: no signal ends the wait"
             );
-            assert!(host::waits_counted() > before);
+            let set = Arc::new(AtomicBool::new(false));
+            let looked = Arc::new(AtomicBool::new(false));
+            let (s, l) = (set.clone(), looked.clone());
+            let mixer = std::thread::spawn(move || {
+                while !l.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                s.store(true, Ordering::SeqCst);
+                super::signal();
+            });
+            let before = host::waits_counted();
+            let deadline = host::host().time().wrapping_add(3_600_000);
+            let r = super::wait_until(
+                Some(deadline),
+                || {
+                    let r = set.load(Ordering::SeqCst).then_some(());
+                    if r.is_none() {
+                        looked.store(true, Ordering::SeqCst);
+                    }
+                    r
+                },
+                || None,
+            );
+            assert_eq!(r, Some(()));
+            // WAITS is one count for the whole process: no other thread waits here only because
+            // in_own_process runs this test alone in a process of its own.
+            assert!(host::waits_counted() > before, "the wait wasn't counted");
+            mixer.join().unwrap();
         },
     );
 }

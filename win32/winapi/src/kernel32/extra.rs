@@ -811,8 +811,17 @@ pub fn GetVolumeInformationA(
         _ => root,
     };
     let (label, serial, max_len, flags, fs) = match super::file::cdrom() {
-        Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
-        _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),
+        Some(cd) if is_cdrom(root) => {
+            let serial = super::byhandle_info::VOLUME_SERIAL_CD;
+            (cd.label.as_str(), serial, 110, 0x8_0004, "CDFS")
+        }
+        _ => (
+            "",
+            super::byhandle_info::VOLUME_SERIAL_C,
+            255,
+            0x0000_00ff,
+            "NTFS",
+        ),
     };
     for (p, v) in [
         (lpVolumeSerialNumber, serial),

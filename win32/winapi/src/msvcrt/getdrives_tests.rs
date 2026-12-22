@@ -7,6 +7,14 @@ use super::*;
 
 #[test]
 fn getdrives_is_get_logical_drives() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::getdrives_is_get_logical_drives"),
+        getdrives_is_get_logical_drives_body,
+    );
+}
+
+fn getdrives_is_get_logical_drives_body() {
     let mut c = ctx();
     let mask = _getdrives(&mut c);
     assert_eq!(mask, crate::kernel32::GetLogicalDrives(&mut c));

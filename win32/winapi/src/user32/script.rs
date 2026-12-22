@@ -19,9 +19,23 @@
 //! window losing and getting back the focus (another application taking the foreground, the
 //! user switching back: host::Message::Deactivate and Activate); e.g. `deactivate wait:3
 //! activate` (a paused game may present no frames meanwhile: wait on the clock, not frames).
+//!
+//! `clock:frames` (issue 2644) paces the steps after it on the game's time instead of the host's:
+//! a route clock that moves only at presented frames, by the host time since the previous one but
+//! at most a cap (`clock:frames,MS`; PACE_CAP_MS by default). A game with a variable time step
+//! clamps its frame time the same way (Crysis: max_time_step, 0.25 s), so at a low frame rate the
+//! steps keep their place in the game, and a stopped process (a frozen cgroup) adds one capped
+//! frame instead of releasing every step that came due meanwhile. Each wait counts from when the
+//! one before it was due, not from the poll that saw it, so a long route doesn't drift by a frame
+//! per wait. A route clock stands still while nothing is presented (`deactivate wait:3` hangs):
+//! `clock:wall` goes back to host time. Without either, routes run on host time as before. The
+//! route clock ends with the steps (steps pushed later run on host time), and a `clock:` step that
+//! doesn't parse refuses the whole script: a route meant for the route clock doesn't silently run
+//! on host time (issue 2683).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use host::{KeyMessage, Message, MouseButton, MouseMessage};
 
@@ -56,6 +70,55 @@ enum Step {
     /// The host window loses (false) or gets back (true) the focus: host::Message::Deactivate
     /// or Activate (issue 1626).
     Focus(bool),
+    /// Pace the steps after it on the route clock with this cap (ms), or on host time (0).
+    Clock(u32),
+}
+
+/// The default cap (ms) on one frame's move of the route clock (`clock:frames`): at or under a
+/// game's own clamp on its frame time (Crysis's max_time_step is 250 ms).
+const PACE_CAP_MS: u32 = 100;
+/// The route clock (`clock:frames`, issue 2644): its cap in ms (0: the script runs on host time),
+/// its time in ms, and the host time of the last presented frame. Atomics, not SCRIPT: frames may
+/// be presented on another thread than the one polling the script.
+static PACE_CAP: AtomicU32 = AtomicU32::new(0);
+static PACE_MS: AtomicU32 = AtomicU32::new(0);
+static PACE_LAST: AtomicU32 = AtomicU32::new(NO_FRAME);
+/// PACE_LAST before the route clock's first frame, which only starts it: the host time where the
+/// `clock:` step ran may be another thread's, and on the web each worker's clock has its own origin.
+const NO_FRAME: u32 = u32::MAX;
+
+/// A frame was presented (window.rs dump_frame): with a route clock on, it moves by the host time
+/// since the previous frame, at most the cap. Without one, it doesn't read the clock (on the web
+/// that is a call out to JavaScript).
+pub(crate) fn frame_presented() {
+    // Acquire pairs with Step::Clock's Release: a cap seen here comes with its PACE_MS and
+    // PACE_LAST (issue 2683).
+    let cap = PACE_CAP.load(Ordering::Acquire);
+    if cap == 0 {
+        return;
+    }
+    #[cfg(test)]
+    PRESENT_CLOCK_READS.fetch_add(1, Ordering::Relaxed);
+    let now = host::host().time();
+    let last = PACE_LAST.swap(now, Ordering::Relaxed);
+    if last == NO_FRAME {
+        return;
+    }
+    // Two threads presenting at once may swap in their times out of order: a step back is 0.
+    let dt = now.wrapping_sub(last);
+    let dt = if dt > i32::MAX as u32 { 0 } else { dt.min(cap) };
+    PACE_MS.fetch_add(dt, Ordering::Relaxed);
+}
+
+/// Tests: host clock reads by frame_presented, which a route on host time must not make (on the
+/// web each one is a call out to JavaScript).
+#[cfg(test)]
+pub(super) static PRESENT_CLOCK_READS: AtomicU32 = AtomicU32::new(0);
+
+/// Tests: the last frame's host time, as a frame presented on another thread may leave it.
+#[cfg(test)]
+pub(super) fn set_last_frame(at: u32) {
+    PACE_LAST.store(at, Ordering::Relaxed);
 }
 
 /// Snapshots asked for (`snap` steps) and not yet taken: THESEUS_SNAP_DIR/snap-<n>.bin, the
@@ -112,6 +175,45 @@ mod focus_step_tests {
         assert!(matches!(steps[0], Step::Focus(false)));
         assert!(matches!(steps[1], Step::Wait(3000)));
         assert!(matches!(steps[2], Step::Focus(true)));
+    }
+}
+
+#[cfg(test)]
+mod clock_step_tests {
+    use super::*;
+
+    /// `clock:frames[,CAP]` and `clock:wall` (issue 2644); a cap of 0 or not a number, or another
+    /// clock, doesn't parse.
+    #[test]
+    fn clock_steps_parse() {
+        let caps: Vec<Option<u32>> = [
+            "clock:frames",
+            "clock:frames,40",
+            "clock:wall",
+            "clock:frames,0",
+            "clock:frames,x",
+            "clock:hours",
+        ]
+        .iter()
+        .map(|s| match parse(s).front() {
+            Some(Step::Clock(cap)) => Some(*cap),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(
+            caps,
+            [Some(PACE_CAP_MS), Some(40), Some(0), None, None, None]
+        );
+        assert_eq!(PACE_CAP_MS, 100);
+    }
+
+    /// A `clock:` step that doesn't parse refuses the whole script (issue 2683); another step
+    /// that doesn't parse is only dropped.
+    #[test]
+    fn mistyped_clock_refuses_the_script() {
+        assert!(parse("clock:frame wait:1 key:A").is_empty());
+        assert!(parse("key:A clock:frames,0").is_empty());
+        assert_eq!(parse("clock:frames wiat:1 key:A").len(), 2);
     }
 }
 
@@ -224,7 +326,8 @@ struct Script {
     steps: VecDeque<Step>,
     /// Script time (ms): host time, except that a gap between two polls counts as at most
     /// MAX_GAP_MS. A process that was stopped meanwhile (a frozen cgroup, a debugger) didn't run
-    /// the game either, so the steps keep their timing relative to the game.
+    /// the game either, so the steps keep their timing relative to the game. After `clock:frames`
+    /// the route clock's time (PACE_MS).
     clock: u32,
     last_poll: u32,
     next_at: u32,
@@ -313,6 +416,15 @@ fn parse(spec: &str) -> VecDeque<Step> {
             "wheel" => arg.parse().ok().map(Step::Wheel),
             "frames" => arg.parse().ok().map(|n| Step::Frames(n, None)),
             "snap" => Some(Step::Snap),
+            "clock" => match arg {
+                "wall" => Some(Step::Clock(0)),
+                "frames" => Some(Step::Clock(PACE_CAP_MS)),
+                _ => arg
+                    .strip_prefix("frames,")
+                    .and_then(|cap| cap.parse::<u32>().ok())
+                    .filter(|&cap| cap > 0)
+                    .map(Step::Clock),
+            },
             "deactivate" => Some(Step::Focus(false)),
             "activate" => Some(Step::Focus(true)),
             "view" => arg
@@ -355,10 +467,30 @@ fn parse(spec: &str) -> VecDeque<Step> {
         };
         match step {
             Some(s) => steps.push_back(s),
+            // A route written for the route clock would run on host time without it: the whole
+            // script is refused (issue 2683).
+            None if cmd == "clock" => {
+                log::error!("THESEUS_INPUT: can't parse {tok:?}: no scripted input");
+                return VecDeque::new();
+            }
             None => log::warn!("THESEUS_INPUT: can't parse {tok:?}"),
         }
     }
     steps
+}
+
+/// The script from THESEUS_INPUT, its time starting now.
+fn new_script(host_now: u32) -> Script {
+    let start = host_now;
+    Script {
+        steps: host::env_var("THESEUS_INPUT")
+            .map(|s| parse(&s))
+            .unwrap_or_default(),
+        clock: start,
+        last_poll: host_now,
+        next_at: start,
+        mouse: (0, 0),
+    }
 }
 
 /// Queue more steps (THESEUS_INPUT syntax) after those left: the test bots' actions (bot.rs).
@@ -366,16 +498,9 @@ fn parse(spec: &str) -> VecDeque<Step> {
 pub fn push(text: &str) {
     let mut guard = SCRIPT.lock().unwrap();
     let now = host::host().time();
-    let script = guard.get_or_insert_with(|| Script {
-        steps: host::env_var("THESEUS_INPUT")
-            .map(|s| parse(&s))
-            .unwrap_or_default(),
-        clock: now,
-        last_poll: now,
-        next_at: now,
-        mouse: (0, 0),
-    });
+    let script = guard.get_or_insert_with(|| new_script(now));
     if script.steps.is_empty() {
+        // The route clock ended with the steps before these (due_events).
         script.clock = now;
         script.last_poll = now;
         script.next_at = now;
@@ -392,16 +517,12 @@ pub fn due_events() -> Vec<Message> {
         return Vec::new();
     }
     let host_now = host::host().time();
-    let script = guard.get_or_insert_with(|| Script {
-        steps: host::env_var("THESEUS_INPUT")
-            .map(|s| parse(&s))
-            .unwrap_or_default(),
-        clock: host_now,
-        last_poll: host_now,
-        next_at: host_now,
-        mouse: (0, 0),
-    });
-    script.clock += host_now.wrapping_sub(script.last_poll).min(MAX_GAP_MS);
+    let script = guard.get_or_insert_with(|| new_script(host_now));
+    if PACE_CAP.load(Ordering::Relaxed) != 0 {
+        script.clock = PACE_MS.load(Ordering::Relaxed);
+    } else {
+        script.clock += host_now.wrapping_sub(script.last_poll).min(MAX_GAP_MS);
+    }
     script.last_poll = host_now;
     let now = script.clock;
     let mut out = Vec::new();
@@ -415,6 +536,8 @@ pub fn due_events() -> Vec<Message> {
                     break;
                 }
                 script.steps.pop_front();
+                // The waits after a gate count from when it opened.
+                script.next_at = now;
                 log::info!("THESEUS_INPUT: frame {frames} at {now} ms");
                 continue;
             }
@@ -436,6 +559,7 @@ pub fn due_events() -> Vec<Message> {
                     *w = None;
                     drop(w);
                     script.steps.pop_front();
+                    script.next_at = now;
                     log::info!("THESEUS_INPUT: pixel matched at {now} ms");
                     runtime::interrupt::input_matched();
                     continue;
@@ -481,7 +605,30 @@ pub fn due_events() -> Vec<Message> {
             time: None,
         };
         match step {
-            Step::Wait(ms) => script.next_at = now + ms,
+            // On the route clock from when the wait was due, so waits don't add up a frame's
+            // lateness each (issue 2644); on host time from now, as before.
+            // A wait too long for the clock (`wait:inf`) stays pending rather than wrapping
+            // round to now (issue 2683).
+            Step::Wait(ms) if PACE_CAP.load(Ordering::Relaxed) != 0 => {
+                script.next_at = script.next_at.saturating_add(ms)
+            }
+            Step::Wait(ms) => script.next_at = now.saturating_add(ms),
+            Step::Clock(cap) => {
+                if cap != 0 {
+                    PACE_MS.store(now, Ordering::Relaxed);
+                    PACE_LAST.store(NO_FRAME, Ordering::Relaxed);
+                }
+                // Release after the two stores above: frame_presented sees them with the cap.
+                PACE_CAP.store(cap, Ordering::Release);
+                log::info!(
+                    "THESEUS_INPUT: clock: {} at {now} ms",
+                    if cap != 0 {
+                        format!("frames, cap {cap} ms")
+                    } else {
+                        "wall".into()
+                    }
+                );
+            }
             Step::Move(x, y) => {
                 script.mouse = (x, y);
                 out.push(Message::MouseMove(mouse(
@@ -549,6 +696,11 @@ pub fn due_events() -> Vec<Message> {
             Step::Frames(..) | Step::Until { .. } => unreachable!(),
         }
         log::info!("THESEUS_INPUT: step at {now} ms (host clock {host_now} ms)");
+    }
+    // The route clock ends with the route: steps pushed later (bot.rs) run on host time, and
+    // presents stop reading the host clock (issue 2683).
+    if script.steps.is_empty() && PACE_CAP.swap(0, Ordering::Relaxed) != 0 {
+        log::info!("THESEUS_INPUT: steps done at {now} ms; clock: wall");
     }
     out
 }

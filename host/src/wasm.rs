@@ -6,6 +6,8 @@ use std::sync::{
 use web_sys::wasm_bindgen::prelude::*;
 
 use crate as host;
+// The frame clock (note_wait, frame_busy_ms): frameclock.rs, on every target.
+use crate::frameclock::{frame_busy_ms, frame_times, note_wait};
 
 /// Frames the program sent the page (2D renders and GL frames), for test harnesses: frames sent
 /// that the page doesn't show are frames lost on the way; none sent while the page shows none is
@@ -613,36 +615,6 @@ pub(crate) fn wait_refresh(seen: u32, ms: f64) {
     let _ = (seen, ms);
 }
 
-thread_local! {
-    /// When the last frame ended, and how long this worker has been blocked since (waiting for
-    /// the page, or sleeping): what's left of the interval is the program's own work.
-    static FRAME_CLOCK: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
-}
-
-/// Count `ms` of blocking against the current frame.
-pub(crate) fn note_wait(ms: f64) {
-    FRAME_CLOCK.with(|c| {
-        let (end, waited) = c.get();
-        c.set((end, waited + ms));
-    });
-}
-
-/// A frame ends: the ms the program worked on it (time since the last frame, less waits), for
-/// the page's telemetry (?telemetry), which reports it as the worker's time per frame. On a
-/// device that caps the frame rate this, not fps, is what optimisations save (battery).
-fn frame_busy_ms() -> f64 {
-    let now = now_ms();
-    FRAME_CLOCK.with(|c| {
-        let (end, waited) = c.get();
-        c.set((now, 0.0));
-        if end == 0.0 {
-            0.0
-        } else {
-            (now - end - waited).max(0.0)
-        }
-    })
-}
-
 impl Host {
     /// WebGL runs on the page (see opengl32's remote.rs): have it run the GL commands in `cmds`,
     /// then store 0 to `busy` and notify it. `frame`: they end a frame (the page may hold
@@ -659,7 +631,10 @@ impl Host {
             args.push(&JsValue::from(v));
         }
         if frame {
-            args.push(&JsValue::from(frame_busy_ms()));
+            // host.ts gl_run's workerMs and guestWaitMs.
+            let times = frame_times();
+            args.push(&JsValue::from(times.work));
+            args.push(&JsValue::from(times.guest_wait));
             note_present();
         }
         send_to_host("gl_run", args, 0);

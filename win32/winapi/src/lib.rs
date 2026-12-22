@@ -17,7 +17,16 @@ pub mod bot {
     pub fn on() -> bool {
         false
     }
-    pub fn init() {}
+    /// Deterministic turns (bot.rs `deterministic_init`) need gil.rs's parked turns: Linux
+    /// x86-64 only. Elsewhere the switch has no effect at all (gil::mode doesn't apply it
+    /// either), which this says.
+    pub fn init() {
+        if crate::gil::deterministic_asked() {
+            log::warn!(
+                "THESEUS_DETERMINISTIC=1 ignored: deterministic turns are Linux x86-64 only; threads keep THESEUS_THREADS's mode, in host order"
+            );
+        }
+    }
     pub fn wants_frame() -> bool {
         false
     }
@@ -723,6 +732,21 @@ pub mod test_util {
         ctx
     }
 
+    /// This thread's CPU time (user and system). A test's bound on how long a computation of
+    /// its own takes goes on this, not the wall clock: a loaded machine (buildq: nice 10,
+    /// CPUWeight=1) that deschedules the thread, or quiet.sh freezing the slice, adds wall time
+    /// but no CPU time (issue 2569).
+    #[cfg(unix)]
+    pub fn thread_cpu_time() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid timespec to fill; every unix has CLOCK_THREAD_CPUTIME_ID.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     /// Run `f` in a test process of its own, this test (`test`: its path, as
     /// `concat!(module_path!(), "::name")` gives it) alone in it: for tests of global state
     /// (user32's window and input, d3d9's device, dsound's buffers) or of code that reaches the
@@ -820,6 +844,12 @@ pub mod test_util {
     }
 
     const OWN_PROCESS_VAR: &str = "THESEUS_OWN_PROCESS_TEST";
+
+    /// Whether this is an own-process test child (in_own_process): kernel32::init_state's
+    /// guard (issue 2678) refuses to reset process-wide state anywhere else.
+    pub(crate) fn is_own_process_child() -> bool {
+        envvar::var(OWN_PROCESS_VAR).is_ok()
+    }
     const OWN_PROCESS_TIMEOUT_VAR: &str = "THESEUS_OWN_PROCESS_TIMEOUT";
     /// How long past the watchdog thread's limit the kernel's timers end a child.
     const OWN_PROCESS_GRACE: u64 = 5;
@@ -1033,6 +1063,8 @@ pub mod test_util {
             return;
         };
         assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+        // A hang guard only (issue 2569): the signal is the proof; loose, as gates run at the
+        // idle weight and quiet.sh may freeze them.
         assert!(start.elapsed() < std::time::Duration::from_secs(120));
     }
 
@@ -1163,6 +1195,8 @@ pub mod test_util {
         .unwrap();
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        // A hang guard only (issue 2569): the signal is the proof; loose, as gates run at the
+        // idle weight and quiet.sh may freeze them.
         assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 

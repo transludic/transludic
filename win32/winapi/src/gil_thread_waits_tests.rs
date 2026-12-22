@@ -3,30 +3,35 @@
 //! a thread that takes the lock uncontended records nothing, and with the stats off nothing is
 //! timed at all.
 
-use super::{plock, thread_waits};
+use super::{WAITING, plock, thread_waits};
 use crate::test_util::in_own_process;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The waiter's thread id, how long the whole contention took (lock to join), and the table
-/// after the waiter waited for the main thread's lock, held `hold` after the waiter started.
-/// Empty when the waiter was descheduled for longer than `hold` before it asked (a loaded host).
-fn contend(hold: Duration) -> (u64, Duration, Vec<(u64, u64, u64, u64)>) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    STARTED.store(false, Ordering::SeqCst);
+/// after the waiter waited for the main thread's lock. The lock is let go only once the waiter
+/// waits for it (WAITING: past its spins, on its way to sleep on the lock's word), whatever the
+/// host's load, so the waiter always found it taken (issue 2548: a fixed 100 ms hold, tried 5
+/// times, could pass with the waiter never scheduled).
+fn contend() -> (u64, Duration, Vec<(u64, u64, u64, u64)>) {
     let start = Instant::now();
     plock::lock();
     let waiter = std::thread::spawn(|| {
-        STARTED.store(true, Ordering::SeqCst);
         plock::lock();
         plock::unlock();
         // SAFETY: gettid has no preconditions.
         u64::try_from(unsafe { libc::gettid() }).unwrap()
     });
-    while !STARTED.load(Ordering::SeqCst) {
-        std::thread::yield_now();
+    // A hang guard only, as generous as a loaded host needs (a thread unscheduled for
+    // seconds): a waiter that never asks for the lock is a failure, not a slow host. Below
+    // in_own_process's 300 s limit.
+    while WAITING.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the waiter never found the lock taken"
+        );
+        std::thread::sleep(Duration::from_micros(100));
     }
-    std::thread::sleep(hold);
     plock::unlock();
     let tid = waiter.join().unwrap();
     (tid, start.elapsed(), thread_waits::take())
@@ -43,12 +48,9 @@ fn contended_wait_is_counted_for_the_waiting_thread() {
             plock::lock();
             plock::unlock();
             assert!(thread_waits::take().is_empty());
-            // Count-based, not timed: under load the waiter may ask late, so only the count,
-            // a nonzero wait no longer than the whole contention, and the owner are checked.
-            let (tid, whole, t) = (0..5)
-                .map(|_| contend(Duration::from_millis(100)))
-                .find(|(_, _, t)| !t.is_empty())
-                .expect("the waiter never found the lock taken in 5 tries");
+            // Count-based, not timed: only the count, a nonzero wait no longer than the whole
+            // contention, and the owner are checked.
+            let (tid, whole, t) = contend();
             assert_eq!(t.len(), 1, "{t:?}");
             let (who, n, ns, max) = t[0];
             assert_eq!(who, tid);
@@ -69,7 +71,7 @@ fn nothing_is_counted_with_the_stats_off() {
         || {
             // SAFETY: in its own process, before any thread reads the environment.
             unsafe { envvar::remove_var("THESEUS_THREAD_STATS") };
-            let (_, _, t) = contend(Duration::from_millis(30));
+            let (_, _, t) = contend();
             assert!(t.is_empty(), "{t:?}");
         },
     );
