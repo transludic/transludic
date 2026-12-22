@@ -7,7 +7,7 @@ use super::*;
 /// In particular, reject guard exits, polls, traps, nested calls, counting
 /// and helpers that could observe the Context. The scalar x87 rounding
 /// helper takes only numeric operands and cannot inspect the call stack.
-fn eligible(r: &Region) -> bool {
+pub(super) fn eligible(r: &Region) -> bool {
     if r.split || r.blocks.len() > 8 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
         return false;
     }

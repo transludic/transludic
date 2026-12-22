@@ -2127,6 +2127,12 @@ pub fn module_tc_target(
     module_tc_inner(regions, resolve, exact, native_sse, &[])
 }
 
+/// The primary entry needs no exit dispatch or observable depth frame.
+/// The same proof is used by the inliner and the public Rust wrapper.
+pub fn tc_return_leaf(r: &Region) -> bool {
+    leaf::eligible(r)
+}
+
 /// A tc module with one public function and optional internal leaves.
 /// Both variants include the same dependencies for the object cache.
 pub fn module_tc_linked(

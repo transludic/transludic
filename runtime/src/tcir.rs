@@ -144,6 +144,35 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
     unsafe { callee(st, entry) }
 }
 
+/// A tc function whose primary entry has only return exits and cannot
+/// observe Context depth (the translator's `tc_return_leaf` proof). Keep
+/// the trampoline check for every entry. On the primary path the wrapper's
+/// balanced depth changes cancel and the low half is always the RET address.
+#[inline(always)]
+pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return entry;
+    }
+    if entry != func {
+        return call_leaf_side(ctx, entry, func, t);
+    }
+    ctx.cpu.flags = crate::Flags::empty();
+    let mem = ctx.memory.base_ptr();
+    let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
+    debug_assert_eq!((result >> 32) as u32, EXIT_RET);
+    result as u32
+}
+
+/// A side entry can have live flags or require dispatch (EXIT_ENTRY).
+#[cold]
+#[inline(never)]
+fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    ctx.depth += 1;
+    let pc = enter(ctx, entry, func, t);
+    ctx.depth -= 1;
+    pc
+}
+
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
 /// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
 /// none at the function's own entry (calls end flag liveness), the Context's with DF clear at

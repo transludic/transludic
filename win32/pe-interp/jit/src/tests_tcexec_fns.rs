@@ -3034,3 +3034,54 @@ fn tc_inline_leaf() {
         }
     }
 }
+
+#[test]
+fn tc_leaf_wrapper() {
+    let _serial = crate::tests_exec::serial();
+    let body = b(|a| {
+        a.nop()?;
+        a.adc(eax, 1)?;
+        a.ret()
+    });
+    let code = assemble(&body, CODE, "tc_leaf_wrapper");
+    let blocks = blocks_of(&code, CODE, &[CODE + 1]);
+    let refs = blocks
+        .iter()
+        .map(|(pc, v)| (*pc, &v[..]))
+        .collect::<Vec<_>>();
+    let f = front::tcfn::form(CODE, &refs).unwrap();
+    let r = front::tcfn::lower(&f).0;
+    assert!(llvm::tc_return_leaf(&r));
+    let (counted, _) = front::tcfn::lower(&f.with_count(true));
+    assert!(!llvm::tc_return_leaf(&counted));
+
+    let ll = llvm::module_tc(&[&r], &|_| None);
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_leaf_wrapper", &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    ctx.memory.write::<u32>(STACK, DONE);
+    for entry in [CODE, CODE + 1] {
+        for depth in [3, u32::MAX] {
+            ctx.depth = depth;
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.eax = 0;
+            ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::DF;
+            let pc = runtime::tcir::call_leaf(&mut ctx, entry, CODE, m.fns[0]);
+            assert_eq!(ctx.depth, depth);
+            assert!(!ctx.unwinding);
+            if depth == u32::MAX {
+                assert_eq!(pc, entry);
+                assert_eq!(ctx.cpu.regs.esp, STACK);
+                assert_eq!(ctx.cpu.regs.eax, 0);
+                assert_eq!(ctx.cpu.flags, runtime::Flags::CF | runtime::Flags::DF);
+            } else {
+                assert_eq!(pc, DONE);
+                assert_eq!(ctx.cpu.regs.esp, STACK + 4);
+                // A side entry preserves carry. Both entries clear DF.
+                assert_eq!(ctx.cpu.regs.eax, if entry == CODE { 1 } else { 2 });
+                assert!(!ctx.cpu.flags.contains(runtime::Flags::DF));
+            }
+        }
+    }
+}
