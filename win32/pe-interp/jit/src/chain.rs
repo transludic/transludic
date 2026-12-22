@@ -36,14 +36,15 @@ use wasmtime::{Engine, Extern, Func, Instance, Memory, Module, Ref, Store, Table
 use crate::ir::*;
 
 /// Links (a power of two), and an entry's fields: the region's head (0: free), its vector
-/// registers (front::Stats::xmm), the code epoch its code was last found unchanged at, and the
-/// entries from chains.
+/// registers (front::Stats::xmm), the code epoch its code was last found unchanged at, and, in
+/// the tests, the entries from chains.
 const LINKS_LOG: u32 = 16;
 const LINKS: u32 = 1 << LINKS_LOG;
 const ENTRY_LOG: u32 = 5;
 const E_PC: u32 = 0;
 const E_MASK: u32 = 4;
 const E_VALID: u32 = 8;
+#[cfg(test)]
 const E_RUNS: u32 = 16;
 /// The link memory, in bytes.
 pub(crate) const LINK_BYTES: usize = 1 << (LINKS_LOG + ENTRY_LOG);
@@ -319,12 +320,17 @@ fn transfer(kind: u32, code_map: u32) -> Function {
         I::I32Const(1),
         I::I32Sub,
         set(S_LEFT),
+    ]);
+    #[cfg(test)]
+    e(&[
         I::LocalGet(link),
         I::LocalGet(link),
         I::I32Load(at_entry(E_RUNS, 2)),
         I::I32Const(1),
         I::I32Add,
         I::I32Store(at_entry(E_RUNS, 2)),
+    ]);
+    e(&[
         I::LocalGet(ST),
         I::LocalGet(link),
         I::I32Const(ENTRY_LOG as i32),
@@ -495,6 +501,7 @@ impl Links {
             .set(&mut *store, link as u64, Ref::Func(Some(func)))
             .ok()?;
         self.put(link, E_MASK, mask);
+        #[cfg(test)]
         self.put(link, E_RUNS, 0);
         self.set_valid(link, 0);
         self.put(link, E_PC, pc);
@@ -509,6 +516,7 @@ impl Links {
     }
 
     /// The entries `link`'s region had from chains.
+    #[cfg(test)]
     pub fn runs(&self, link: u32) -> u32 {
         self.get(link, E_RUNS)
     }

@@ -79,8 +79,6 @@ pub(crate) fn e2e_hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
     }
 }
 
-type AsmFn = dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>;
-
 pub(crate) fn put(
     ctx: &mut Context,
     at: u32,

@@ -170,6 +170,8 @@ struct Rec {
 /// two Arcs they were two cache misses there.
 #[derive(Default)]
 struct Counts {
+    /// Entries from the host (those from chains are in CHAINED only: THESEUS_JIT_DUMP, which
+    /// lists the regions, doesn't chain).
     execs: AtomicU64,
     instrs: AtomicU64,
 }
@@ -952,7 +954,6 @@ impl Drop for Jit {
             ));
         }
         for r in self.regions.iter().flatten() {
-            count_runs(self.links.as_ref(), r);
             retire_rec(&r.counts);
         }
         let given = GIVEN
@@ -999,13 +1000,6 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
     let ext = Func::wrap(&mut store, ext);
     let log = Func::wrap(&mut store, log_store);
     (store, mem, fallback, ext, log)
-}
-
-/// Add region `r`'s entries from chains, which its link counts, to its executions.
-fn count_runs(links: Option<&chain::Links>, r: &Compiled) {
-    if let (Some(l), Some(k)) = (links, r.link) {
-        r.counts.execs.fetch_add(l.runs(k) as u64, Relaxed);
-    }
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
@@ -1859,7 +1853,6 @@ impl Jit {
             return;
         };
         self.free.push(i);
-        count_runs(self.links.as_ref(), &r);
         if let (Some(l), Some(k)) = (&self.links, r.link) {
             l.remove(&mut self.store, k);
         }
@@ -1899,7 +1892,6 @@ impl Jit {
                 inst.get_typed_func::<i32, i32>(&mut store, &format!("r{}", r.export))
                     .ok()
             });
-            count_runs(self.links.as_ref(), r);
             r.link = None;
             match func {
                 Some(f) => {
@@ -2972,6 +2964,7 @@ extern "C" fn report() {
         execs += r.counts.execs.load(Relaxed);
         instrs += r.counts.instrs.load(Relaxed);
     }
+    execs += CHAINED.load(Relaxed);
     let n = COMPILES.load(Relaxed).max(1);
     let (lo, mo, ins) = (
         NS_LOWER.load(Relaxed),
