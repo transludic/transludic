@@ -32,19 +32,19 @@ use crate::tests_x87p::copy_exit;
 use crate::{Ent, FLIPS, FORCE_GENERIC, HOT, JIT, Jit, fast_slot, hook, install_jit};
 
 /// fld [esi]; fadd, fmul, fdiv [esi + 8] into [esi + 16], [esi + 24], [esi + 32]; ret.
-const A: u32 = CODE;
+pub(crate) const A: u32 = CODE;
 /// fld [esi]; fsub [esi + 8] into [esi + 16]; ret: another head (its region may take A's index).
 const B: u32 = CODE + 0x60;
 /// call F; mov dword [esi + 48], 1; ret, where F loads [esi + 40] into the control word and
 /// multiplies: a mode exit inside the inline call.
-const C: u32 = CODE + 0x90;
+pub(crate) const C: u32 = CODE + 0x90;
 const F: u32 = CODE + 0xc0;
 /// fld [esi]; fdiv [esi + 8]; fsqrt into [esi + 16]; fld [esi]; fsqrt; fdiv [esi + 8] into
 /// [esi + 24]; ret: x87 host operations (wasm.rs x87_host) with no control word write.
 const H: u32 = CODE + 0xe0;
 
 const PLAIN: u16 = 0x027f;
-const PC24: u16 = 0x007f;
+pub(crate) const PC24: u16 = 0x007f;
 const CHOP: u16 = 0x0e7f;
 /// PC 24 bits, RC up.
 const UP24: u16 = 0x087f;
@@ -65,7 +65,7 @@ const VECS: [(u64, u64); 6] = [
     (0x4009_21fb_5444_2d18, 0x3fe6_a09e_667f_3bcd),
 ];
 
-fn setup() -> Context {
+pub(crate) fn setup() -> Context {
     let mut ctx = test_ctx(1);
     let (n, f) = case("fadd fmul fdiv", |a| {
         for (k, op) in [0u32, 1, 2].into_iter().enumerate() {
@@ -118,9 +118,9 @@ fn setup() -> Context {
 
 /// This thread's Jit, compiling in place; dropped (its regions retired, its slot given back)
 /// with the returned guard.
-struct ThreadJit;
+pub(crate) struct ThreadJit;
 impl ThreadJit {
-    fn new(ctx: &Context) -> Self {
+    pub(crate) fn new(ctx: &Context) -> Self {
         JIT.with(|j| {
             let mut n = Jit::new(ctx).expect("a state slot");
             n.sync = true;
@@ -128,16 +128,16 @@ impl ThreadJit {
         });
         ThreadJit
     }
-    fn with<R>(&self, f: impl FnOnce(&Jit) -> R) -> R {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&Jit) -> R) -> R {
         JIT.with(|j| f(j.borrow().as_ref().expect("a Jit")))
     }
-    fn done(&self, pc: u32) -> Option<usize> {
+    pub(crate) fn done(&self, pc: u32) -> Option<usize> {
         self.with(|j| match j.map.get(&pc) {
             Some(&Ent::Done(i)) => Some(i),
             _ => None,
         })
     }
-    fn flips(&self, pc: u32) -> u8 {
+    pub(crate) fn flips(&self, pc: u32) -> u8 {
         self.with(|j| j.flips.get(&pc).copied().unwrap_or(0))
     }
 }
@@ -183,7 +183,7 @@ fn to_done(ctx: &mut Context, x: BlockExit) {
 
 /// Enter `head` through `hook` as the interpreter would, then interpret to the return: the
 /// region's exit if one ran (instrs 0: it left at its entry), and the results.
-fn enter(
+pub(crate) fn enter(
     ctx: &mut Context,
     head: u32,
     cw: u16,
@@ -203,7 +203,7 @@ fn enter(
 }
 
 /// The same run interpreted only.
-fn interp(
+pub(crate) fn interp(
     ctx: &mut Context,
     head: u32,
     cw: u16,
@@ -223,7 +223,7 @@ fn interp(
 
 /// Enter `head` under `cw` until a region runs it (not only leaves at its entry), each run
 /// against the interpreter's: the region's exit.
-fn until_ran(ctx: &mut Context, head: u32, cw: u16, bad: &mut Vec<String>) -> BlockExit {
+pub(crate) fn until_ran(ctx: &mut Context, head: u32, cw: u16, bad: &mut Vec<String>) -> BlockExit {
     let hot = HOT.load(Relaxed);
     for n in 0..3 * hot as usize + 3 {
         let v = VECS[n % VECS.len()];

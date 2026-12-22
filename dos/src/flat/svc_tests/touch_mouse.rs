@@ -184,7 +184,7 @@ impl EnvVar {
     fn set(key: &'static str, value: &str) -> Self {
         // SAFETY: the environment is process-wide and set_var needs no concurrent reader. The
         // service tests run one at a time on the worker thread (mod.rs `run`), and nothing else
-        // in this crate's tests touches THESEUS_DOS_COUNTER_CURSOR.
+        // in this crate's tests touches THESEUS_DOS_COUNTER_CURSOR or THESEUS_X87_PC.
         unsafe { envvar::set_var(key, value) };
         EnvVar(key)
     }
@@ -221,5 +221,31 @@ fn the_counter_cursor_opt_in_reaches_a_real_mode_program() {
             state().hw.counter_cursor,
             "a real-mode program's loader takes the opt-in"
         );
+    });
+}
+
+/// THESEUS_X87_PC=1 reaches a real-mode program as THESEUS_DOS_COUNTER_CURSOR does
+/// (flat::setup_bios; deusex-web issue 2792): x87 precision control honoured.
+#[test]
+fn the_x87_precision_control_opt_in_reaches_a_real_mode_program() {
+    run(|| {
+        let exe = runtime::EXEData {
+            image_base: 0x2100 << 4,
+            resources: 0..0,
+            blocks: &[],
+            funcs: &[],
+            init: |_, _, _| {},
+            entry_point: runtime::Cont(dummy_entry, 0),
+        };
+        let was = runtime::x87_pc_on();
+        {
+            let _var = EnvVar::set("THESEUS_X87_PC", "1");
+            let _c = crate::load_image_path(&exe, None, "C:\\PLAYFATE.EXE");
+            assert!(
+                runtime::x87_pc_on(),
+                "a real-mode program's loader takes the opt-in"
+            );
+        }
+        runtime::set_x87_pc(was);
     });
 }
