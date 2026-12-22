@@ -760,7 +760,7 @@ impl Lx<'_> {
 
     /// PC=24 keeps the exponent range. A product of two 24-bit operands
     /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
-    /// which case the runtime checks the sign of the residual (round_cw).
+    /// which case the sign of its residual decides (runtime round_cw).
     /// Restart on exceptional values before any memory or state writes.
     fn chop_result(&mut self, me: &str, op: FOp, a: &str, b: &str) -> String {
         let good = self.fresh("finite");
@@ -776,37 +776,42 @@ impl Lx<'_> {
   {me}ok = or i1 {me}normal, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
         );
-        self.label(good.clone());
-        let _ = writeln!(
-            self.body,
-            "  {me}high = and i64 {me}bits, {mask}\n  {me}cut = bitcast i64 {me}high to double"
-        );
-        if op == FOp::Mul {
-            return format!("{me}cut");
-        }
-        // SubR already exchanged the operands in fast_x87.
-        let op = if op == FOp::Add {
-            TC_X87_ADD
+        self.label(good);
+        let bits = if op == FOp::Mul {
+            format!("{me}bits")
         } else {
-            TC_X87_SUB
+            // TwoSum, as in runtime fpu_pc::add_slow. SubR has already
+            // swapped a and b. An error opposite in sign to the rounded
+            // sum means its magnitude was rounded up. Subtracting one
+            // before masking affects only an exact 24-bit boundary.
+            let rhs = if op == FOp::Add {
+                b.to_owned()
+            } else {
+                let _ = writeln!(self.body, "  {me}neg = fneg double {b}");
+                format!("{me}neg")
+            };
+            let _ = writeln!(
+                self.body,
+                r#"  {me}bb = fsub double {me}r, {a}
+  {me}aa = fsub double {me}r, {me}bb
+  {me}da = fsub double {a}, {me}aa
+  {me}db = fsub double {rhs}, {me}bb
+  {me}error = fadd double {me}da, {me}db
+  {me}ebits = bitcast double {me}error to i64
+  {me}sign = and i64 {me}bits, -9223372036854775808
+  {me}relative = xor i64 {me}sign, {me}ebits
+  {me}delta = bitcast i64 {me}relative to double
+  {me}above = fcmp olt double {me}delta, 0.0
+  {me}step = zext i1 {me}above to i64
+  {me}adjusted = sub i64 {me}bits, {me}step"#
+            );
+            format!("{me}adjusted")
         };
-        let (exact, done) = (self.fresh("residual"), self.fresh("chopped"));
         let _ = writeln!(
             self.body,
-            "  {me}edge = icmp eq i64 {me}bits, {me}high\n  br i1 {me}edge, label %{exact}, label %{done}"
+            "  {me}high = and i64 {bits}, {mask}\n  {me}cut = bitcast i64 {me}high to double"
         );
-        self.label(exact.clone());
-        let cw = self.load_state(S_FCW);
-        let _ = writeln!(
-            self.body,
-            "  {me}fix = call double @tcir_x87(i32 {op}, i32 {cw}, double {a}, double {b})\n  br label %{done}"
-        );
-        self.label(done);
-        let _ = writeln!(
-            self.body,
-            "  {me}value = phi double [ {me}cut, %{good} ], [ {me}fix, %{exact} ]"
-        );
-        format!("{me}value")
+        format!("{me}cut")
     }
 
     fn window(&mut self, w: Window) {
