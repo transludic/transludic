@@ -111,7 +111,7 @@ pub(super) fn suspended_get(mem: &mut runtime::Memory, h: u32, lp: u32) -> Optio
     }
     let end = areas
         .iter()
-        .map(|(o, b)| o + b.len() as u32)
+        .map(|(o, b)| o.saturating_add(b.len() as u32))
         .max()
         .unwrap_or(4);
     let Some(out) = crate::guest::user_bytes_mut(mem, lp, end as usize) else {
