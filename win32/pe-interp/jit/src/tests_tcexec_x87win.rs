@@ -176,6 +176,8 @@ fn tc_x87_window_exact_nan() {
         true,
         |ll| {
             assert_eq!(windows(ll), 0);
+            assert!(ll.contains("call i64 @tcir_x87_nan("));
+            assert_eq!(ll.matches("define internal i64 @tcir_x87_nan(").count(), 1);
             assert!(ll.contains("call double @tcir_x87"));
         },
     );

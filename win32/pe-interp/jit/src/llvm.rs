@@ -109,6 +109,31 @@ pub fn module(regions: &[&Region]) -> String {
     s
 }
 
+/// Select the x87 NaN (runtime sse.rs x87_nan64). Unsigned magnitude
+/// orders quiet NaNs above signaling NaNs, then by payload, and both
+/// above infinity. On a tie keep the sign only if both signs are set.
+/// Invalid arithmetic without a NaN input uses the default negative NaN.
+fn x87_nan(body: &mut String, me: &str, a: &str, b: &str) {
+    let abs = i64::MAX;
+    let inf = f64::INFINITY.to_bits() as i64;
+    let quiet = 1i64 << 51;
+    let default = i64::MIN | inf | quiet;
+    let _ = writeln!(
+        body,
+        r#"  {me}am = and i64 {a}, {abs}
+  {me}bm = and i64 {b}, {abs}
+  {me}ag = icmp ugt i64 {me}am, {me}bm
+  {me}bg = icmp ugt i64 {me}bm, {me}am
+  {me}ab = and i64 {a}, {b}
+  {me}t = select i1 {me}bg, i64 {b}, i64 {me}ab
+  {me}pick = select i1 {me}ag, i64 {a}, i64 {me}t
+  {me}mag = and i64 {me}pick, {abs}
+  {me}has = icmp ugt i64 {me}mag, {inf}
+  {me}q = or i64 {me}pick, {quiet}
+  {me}nan = select i1 {me}has, i64 {me}q, i64 {default}"#
+    );
+}
+
 /// FIST[P] can read the physical slot under any RC or consume a window's
 /// SSA value under its guarded rounding mode.
 enum IntInput<'a> {
@@ -755,16 +780,6 @@ impl Lx<'_> {
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                let (abs, inf, qb, dn) = (
-                    i64::MAX,
-                    0x7ff0_0000_0000_0000i64,
-                    1i64 << 51,
-                    0xfff8_0000_0000_0000u64 as i64,
-                );
-                // The x87's NaN (runtime sse.rs x87_nan64): two NaNs: a QNaN over an SNaN,
-                // else the larger significand quieted (equal: quiet(a & b)); one: it quieted;
-                // none: the default NaN.
-                let fm = (1i64 << 52) - 1;
                 // tc: under the control word (`x87_pc`).
                 let rf = if self.tc.is_some() { "rq" } else { "rf" };
                 let _ = writeln!(
@@ -780,10 +795,37 @@ impl Lx<'_> {
                     };
                     self.x87_pc(me, op, &format!("{me}af"), &format!("{me}bf"));
                 }
-                let _ = writeln!(
-                    self.body,
-                    "  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {a}, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {b}, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {a}, {qb}\n  {me}bq = or i64 {b}, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}ab = and i64 {a}, {b}\n  {me}tq = or i64 {me}ab, {qb}\n  {me}fa = and i64 {a}, {fm}\n  {me}fb = and i64 {b}, {fm}\n  {me}gb = icmp ugt i64 {me}fb, {me}fa\n  {me}t3 = select i1 {me}gb, i64 {me}bq, i64 {me}tq\n  {me}ga = icmp ugt i64 {me}fa, {me}fb\n  {me}t2 = select i1 {me}ga, i64 {me}aq, i64 {me}t3\n  {me}qa0 = and i64 {a}, {qb}\n  {me}sa = icmp eq i64 {me}qa0, 0\n  {me}qb0 = and i64 {b}, {qb}\n  {me}sb = icmp eq i64 {me}qb0, 0\n  {me}t1 = select i1 {me}sa, i64 {me}bq, i64 {me}aq\n  {me}df = xor i1 {me}sa, {me}sb\n  {me}t0 = select i1 {me}df, i64 {me}t1, i64 {me}t2\n  {me}nn = and i1 {me}an, {me}bn\n  {me}s3 = select i1 {me}nn, i64 {me}t0, i64 {me}s2\n  {me}r = select i1 {me}rn, i64 {me}s3, i64 {me}r0\n  store i64 {me}r, ptr {p}, align 8"
-                );
+                let _ = writeln!(self.body, "  {me}r0 = bitcast double {me}rf to i64");
+                if self.tc.is_some() {
+                    // Keep payload selection off the non-NaN path and
+                    // share the cold helper across this module's arithmetic.
+                    let from = self.cur.clone();
+                    let nan = self.fresh("x87nan");
+                    let end = self.fresh("x87ok");
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}ordered = fcmp ord double {me}rf, {me}rf\n  br i1 {me}ordered, label %{end}, label %{nan}"
+                    );
+                    self.label(nan.clone());
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}fix = call i64 @tcir_x87_nan(i64 {a}, i64 {b})\n  br label %{end}"
+                    );
+                    self.label(end);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}r = phi i64 [ {me}r0, %{from} ], [ {me}fix, %{nan} ]"
+                    );
+                } else {
+                    x87_nan(&mut self.body, &format!("{me}fix"), &a, &b);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}rm = and i64 {me}r0, {}\n  {me}rn = icmp ugt i64 {me}rm, {}\n  {me}r = select i1 {me}rn, i64 {me}fixnan, i64 {me}r0",
+                        i64::MAX,
+                        0x7ff0_0000_0000_0000i64
+                    );
+                }
+                let _ = writeln!(self.body, "  store i64 {me}r, ptr {p}, align 8");
             }
             X87::Un(op) => {
                 // st(0) = op st(0), a sqrt NaN fixed to x86's bits (ir::X87::Un).
@@ -2261,6 +2303,11 @@ fn module_tc_inner(
     }
     if s.contains("call i32 @tcir_recursion_room(") {
         s += "declare i32 @tcir_recursion_room(ptr)\n";
+    }
+    if s.contains("@tcir_x87_nan(") {
+        s += "define internal i64 @tcir_x87_nan(i64 %a, i64 %b) noinline cold {\n";
+        x87_nan(&mut s, "%n", "%a", "%b");
+        s += "  ret i64 %nnan\n}\n";
     }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
