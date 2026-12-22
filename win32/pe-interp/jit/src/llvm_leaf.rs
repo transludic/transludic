@@ -109,7 +109,7 @@ pub(super) fn select<'a>(
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
 ) -> Vec<&'a Region> {
-    if caller.split || caller.blocks.len() > 128 {
+    if caller.blocks.len() > 384 {
         return Vec::new();
     }
     let mut sites = std::collections::BTreeMap::new();
@@ -143,6 +143,7 @@ pub(super) fn select<'a>(
         return Vec::new();
     }
     let mut candidates = Vec::new();
+    let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     for (pc, blocks) in sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
@@ -151,6 +152,23 @@ pub(super) fn select<'a>(
         }
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
         if cost > 512 {
+            continue;
+        }
+        if caller.split || caller.blocks.len() > 128 {
+            // Large dispatchers may call one helper from many cases.
+            // Permit just the majority direct target, with a separate
+            // expansion bound. Never clone a split callee or a sibling:
+            // a sibling entry may inherit flags from this chunk.
+            if n >= 8
+                && n * 2 > direct_calls
+                && cost <= 256
+                && n * cost <= 32768
+                && vec_mask(r) == 0
+                && eligible(r)
+                && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+            {
+                return vec![r];
+            }
             continue;
         }
         let conditional = blocks

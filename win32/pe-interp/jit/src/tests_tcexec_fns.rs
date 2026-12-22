@@ -4098,3 +4098,83 @@ fn tc_linked_return_flags() {
         );
     }
 }
+
+#[test]
+fn tc_inline_dispatcher_leaf() {
+    let _serial = crate::tests_exec::serial();
+    let lower = |pc, body, split| {
+        let code = assemble(&body, pc, "tc_inline_dispatcher_leaf");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let mut f = front::tcfn::form(pc, &refs).unwrap();
+        if split {
+            f = f.with_siblings(Default::default());
+        }
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    const LEAF: u32 = CODE + SPAN;
+    let caller = lower(
+        CODE,
+        b(|a| {
+            for _ in 0..10 {
+                a.stc()?;
+                a.call(LEAF as u64)?;
+            }
+            a.ret()
+        }),
+        true,
+    );
+    let compile = |split| {
+        let leaf = lower(
+            LEAF,
+            b(|a| {
+                a.adc(eax, 1)?;
+                a.ret()
+            }),
+            split,
+        );
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    assert!(!compile(true).contains("define internal i64 @t_1200("));
+    let ll = compile(false);
+    assert_eq!(ll.matches("call i64 @t_1200(").count(), 10);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_dispatcher_leaf",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for limit in [0, 5] {
+        unsafe { *m.limit = limit };
+        ctx.depth = 2;
+        ctx.unwinding = false;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.eax = 0;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(ctx.depth, 2);
+        if limit == 0 {
+            assert_eq!(pc, LEAF);
+            assert!(ctx.unwinding);
+            assert_ne!(ctx.cpu.flags.bits() & 1, 0);
+        } else {
+            assert_eq!(pc, DONE);
+            assert!(!ctx.unwinding);
+            assert_eq!(ctx.cpu.regs.eax, 10);
+        }
+    }
+}
