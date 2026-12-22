@@ -1,5 +1,5 @@
 //! Recognize byte-at-a-time scans for a zero terminator. Only accelerate
-//! edges entering a pure scan. A side entry still runs the scalar loop.
+//! edges entering a scan or a copy. A side entry still runs the scalar loop.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7,6 +7,8 @@ enum Value {
     Const(u32),
     Reg(u32),
     High(u32),
+    Destination(u32),
+    Stored,
     Next(u32),
     Byte,
     LowByte(u32),
@@ -14,9 +16,10 @@ enum Value {
 }
 
 /// Prove that each iteration advances a single pointer and can only
-/// replace a low byte with the current input. Replaying the last iteration
-/// from the original registers then reconstructs every live result.
-fn scan(block: &Block, to: B) -> Option<u32> {
+/// replace a low byte with the current input. A single store is allowed
+/// when it copies this byte at a loop-invariant displacement. Replaying
+/// the final scalar iteration reconstructs every live result.
+fn scan(block: &Block, to: B) -> Option<(u32, Option<u32>)> {
     use Value::*;
     let [
         body @ ..,
@@ -36,6 +39,7 @@ fn scan(block: &Block, to: B) -> Option<u32> {
         return None;
     }
     let mut ptr = None;
+    let mut copy = None;
     let mut values = Vec::with_capacity(body.len());
     for op in body {
         let val = |v: V| values[v as usize];
@@ -51,11 +55,27 @@ fn scan(block: &Block, to: B) -> Option<u32> {
                 ptr = Some(k);
                 Byte
             }
+            Op::Store {
+                addr,
+                size: 1,
+                val: x,
+            } if copy.is_none() && val(x) == Byte => {
+                let Destination(k) = val(addr) else {
+                    return None;
+                };
+                if !matches!(block.ops[back.args[k as usize] as usize], Op::Param(p) if p == k) {
+                    return None;
+                }
+                copy = Some(k);
+                Stored
+            }
             Op::Bin(op, a, b) => match (op, val(a), val(b)) {
                 (Bin::And, Reg(k), Const(0xffffff00)) => High(k),
                 (Bin::And, LowByte(_), Const(255)) | (Bin::And, Byte, Const(255) | Byte) => Byte,
                 (Bin::Or, High(k), Byte) => LowByte(k),
                 (Bin::Add, Reg(k), Const(1)) => Next(k),
+                (Bin::Add, Reg(a), Reg(b)) if Some(a) == ptr => Destination(b),
+                (Bin::Add, Reg(a), Reg(b)) if Some(b) == ptr => Destination(a),
                 (Bin::Ne, Byte, Const(0)) => Nonzero,
                 _ => return None,
             },
@@ -79,7 +99,7 @@ fn scan(block: &Block, to: B) -> Option<u32> {
             return None;
         }
     }
-    Some(ptr)
+    Some((ptr, copy))
 }
 
 impl Lx<'_> {
@@ -87,9 +107,13 @@ impl Lx<'_> {
         if self.tc.is_none() || to as usize == self.bi {
             return;
         }
-        let Some(ptr) = scan(&self.r.blocks[to as usize], to) else {
+        let Some((ptr, copy)) = scan(&self.r.blocks[to as usize], to) else {
             return;
         };
+        if let Some(delta) = copy {
+            self.copy_prefix(ptr, delta, args);
+            return;
+        }
         let tag = self.fresh("scan");
         let start = &self.cur;
         let p = &args[ptr as usize];
@@ -123,6 +147,49 @@ impl Lx<'_> {
   {t}last = add i32 {t}pos, {t}lane"#
         );
         args[ptr as usize] = format!("{t}last");
+        self.cur = format!("{tag}done");
+    }
+
+    /// Each vector iteration loads before storing. A destination fewer
+    /// than 16 bytes ahead can replace a later input within the chunk, so
+    /// keep that case scalar. Longer dependencies across chunks remain
+    /// ordered. Fall back before a page-crossing read or a wrapping store.
+    fn copy_prefix(&mut self, ptr: u32, delta: u32, args: &mut [String]) {
+        let tag = self.fresh("copy");
+        let start = &self.cur;
+        let p = &args[ptr as usize];
+        let d = &args[delta as usize];
+        let t = format!("%{tag}");
+        let _ = writeln!(
+            self.body,
+            r#"  {t}far = icmp uge i32 {d}, 16
+  br label {t}
+{tag}:
+  {t}pos = phi i32 [ {p}, %{start} ], [ {t}next, {t}write ]
+  {t}page = and i32 {t}pos, 4095
+  {t}fits = icmp ule i32 {t}page, 4080
+  {t}dest = add i32 {t}pos, {d}
+  {t}linear = icmp ule i32 {t}dest, -16
+  {t}canread = and i1 {t}far, {t}fits
+  {t}safe = and i1 {t}canread, {t}linear
+  br i1 {t}safe, label {t}read, label {t}done
+{tag}read:
+  {t}offset = zext i32 {t}pos to i64
+  {t}ptr = getelementptr i8, ptr %mem, i64 {t}offset
+  {t}bytes = load <16 x i8>, ptr {t}ptr, align 1, !tbaa !4
+  {t}zeros = icmp eq <16 x i8> {t}bytes, zeroinitializer
+  {t}bits = bitcast <16 x i1> {t}zeros to i16
+  {t}full = icmp eq i16 {t}bits, 0
+  br i1 {t}full, label {t}write, label {t}done
+{tag}write:
+  {t}index = zext i32 {t}dest to i64
+  {t}dst = getelementptr i8, ptr %mem, i64 {t}index
+  store <16 x i8> {t}bytes, ptr {t}dst, align 1, !tbaa !4
+  {t}next = add i32 {t}pos, 16
+  br label {t}
+{tag}done:"#
+        );
+        args[ptr as usize] = format!("{t}pos");
         self.cur = format!("{tag}done");
     }
 }

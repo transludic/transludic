@@ -406,3 +406,50 @@ fn scan_with_counter() {
         |ll| assert!(!ll.contains("@llvm.cttz.i32")),
     );
 }
+
+#[test]
+fn zero_byte_copy() {
+    let (name, code) = case("copy through the first NUL with a fixed displacement", |a| {
+        let mut again = a.create_label();
+        a.mov(eax, esi)?;
+        a.mov(edx, edi)?;
+        a.sub(edx, eax)?;
+        a.set_label(&mut again)?;
+        a.mov(cl, byte_ptr(eax))?;
+        a.mov(byte_ptr(edx + eax), cl)?;
+        a.inc(eax)?;
+        a.test(cl, cl)?;
+        a.jnz(again)?;
+        a.sub(eax, esi)?;
+        a.ret()
+    });
+    check_ir(
+        "zero_byte_copy",
+        vec![fun(&name, code, vec![])],
+        64,
+        &Hooks {
+            prep: &|k, ctx| {
+                let src = DATA + 64 + (k % 16) as u32;
+                let (dst, len) = match k / 16 {
+                    0 => (DATA + 256, 64 + (k % 16) as u32),
+                    1 => (src - 3, 47),
+                    2 => (src, 38),
+                    _ => (src + 15, 12),
+                };
+                ctx.cpu.regs.esi = src;
+                ctx.cpu.regs.edi = dst;
+                ctx.cpu.regs.ecx = 0xdeadbeef;
+                for i in 0..len {
+                    ctx.memory.write::<u8>(src + i, (i + 128) as u8);
+                }
+                ctx.memory.write::<u8>(src + len, 0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("store <16 x i8>"));
+            assert!(!ll.contains("@llvm.cttz.i32"));
+        },
+    );
+}
