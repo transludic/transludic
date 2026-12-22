@@ -3339,6 +3339,40 @@ fn tc_inline_leaf() {
             a.ret()
         }),
     );
+    let set_control = lower(
+        LEAF,
+        b(|a| {
+            a.fldcw(word_ptr(DATA + 32))?;
+            a.ret()
+        }),
+    );
+    let (ll, _) = llvm::module_tc_linked(
+        &repeated,
+        &[(LEAF, &set_control)].into(),
+        &resolve,
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1200"));
+    assert!(ll.contains("call void @tcir_fcw_note"));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_fldcw", &[CODE]) else {
+        return;
+    };
+    for (cw, limit) in [(0x0e7f, 1), (0x037f, 1), (0x037f, 0)] {
+        unsafe { *m.limit = limit };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.fpu.control = 0x027f;
+        ctx.cpu.fpu.st_top = 8;
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.memory.write::<f64>(DATA, 1.0);
+        ctx.memory.write::<u16>(DATA + 32, cw);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(pc, if limit == 0 { LEAF } else { DONE });
+        assert_eq!(ctx.cpu.fpu.control, if limit == 0 { 0x027f } else { cw });
+        assert_eq!(ctx.cpu.fpu.st_top, 8);
+        assert_eq!(ctx.cpu.fpu.st[7], 2.0);
+    }
     let arithmetic = lower(
         LEAF,
         b(|a| {

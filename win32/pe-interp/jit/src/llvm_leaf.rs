@@ -247,6 +247,33 @@ pub(super) fn select<'a>(
             }
             continue;
         }
+        // Tiny FLDCW helpers in math libraries often reload the word
+        // immediately after the caller stored it. Keep the ordinary
+        // frame and control-word notice. Inlining makes the store
+        // visible to the load even when the call has a single site.
+        if !exact
+            && !r.split
+            && cost <= 80
+            && vec_mask(caller) == TC_X87
+            && r.entries.iter().any(|&(p, _)| p == r.pc)
+            && let [b] = r.blocks.as_slice()
+            && let Some((Op::Br(Target::Out(exit)), prefix)) = b.ops.split_last()
+            && exit.kind == EXIT_RET
+            && prefix
+                .iter()
+                .any(|op| matches!(op, Op::StoreState(S_FCW, _)))
+            && prefix.iter().all(|op| {
+                !matches!(op, Op::X87(_))
+                    && (scalar(op)
+                        || matches!(
+                            op,
+                            Op::StoreState(S_FCW | S_FCWNOTE, _) | Op::LoadState(S_FCWNOTE)
+                        ))
+            })
+        {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
         let looped = blocks
             .iter()
             .any(|i| back_edges.iter().any(|range| range.contains(i)));
