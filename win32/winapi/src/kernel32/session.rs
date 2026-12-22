@@ -13,11 +13,34 @@ pub const SESSION_ID: u32 = 1;
 /// PEB->SessionId in a 32-bit PEB. Wine: include/winternl.h PEB32 (SessionId /* 01d4 */).
 pub(super) const PEB_SESSION_ID: u32 = 0x1d4;
 
-/// Write the session id into the PEB at `peb` (init_process; the PEB is mapped PEB_SIZE long).
+/// The PEB fields a process starts with besides its image's (32-bit PEB offset, value), shared by
+/// this process's PEB (init_process, `seed_peb`) and a suspended child's (child_image.rs), so
+/// the two agree (kernel32 tests process.c 4109-4123 compare a child's to the parent's own):
+/// the session id, and the critical section timeout and heap sizes Wine reads from the
+/// registry's Session Manager key, at their defaults (no such values are faked into it).
+// Wine: dlls/ntdll/unix/env.c init_peb (CriticalSectionTimeout: 30 days in 100 ns units,
+// negative = relative; HeapSegmentReserve 0x100000, HeapSegmentCommit 0x10000,
+// HeapDeCommitTotalFreeThreshold 0x10000, HeapDeCommitFreeBlockThreshold 0x1000);
+// offsets: include/winternl.h PEB32
+pub(super) fn peb_seed() -> [(u32, Vec<u8>); 6] {
+    let timeout = (30i64 * 24 * 60 * 60) * -10_000_000;
+    [
+        (PEB_SESSION_ID, SESSION_ID.to_le_bytes().to_vec()),
+        (0x70, timeout.to_le_bytes().to_vec()), // CriticalSectionTimeout
+        (0x78, 0x10_0000u32.to_le_bytes().to_vec()), // HeapSegmentReserve
+        (0x7c, 0x1_0000u32.to_le_bytes().to_vec()), // HeapSegmentCommit
+        (0x80, 0x1_0000u32.to_le_bytes().to_vec()), // HeapDeCommitTotalFreeThreshold
+        (0x84, 0x1000u32.to_le_bytes().to_vec()), // HeapDeCommitFreeBlockThreshold
+    ]
+}
+
+/// Write `peb_seed` into the PEB at `peb` (init_process; the PEB is mapped PEB_SIZE long).
 pub(super) fn seed_peb(mem: &mut runtime::Memory, peb: u32) {
-    let at = peb.checked_add(PEB_SESSION_ID);
-    if !at.is_some_and(|at| crate::guest::write_bytes(mem, at, &SESSION_ID.to_le_bytes())) {
-        log::error!("init_process: PEB {peb:#x} has no SessionId field");
+    for (off, bytes) in peb_seed() {
+        let at = peb.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(mem, at, &bytes)) {
+            log::error!("init_process: PEB {peb:#x} has no field at +{off:#x}");
+        }
     }
 }
 

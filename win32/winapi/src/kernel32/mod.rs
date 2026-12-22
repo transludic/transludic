@@ -1,6 +1,7 @@
 mod apc;
 mod change;
 mod child;
+mod child_context;
 mod child_image;
 mod child_vm;
 mod codepage_wine;
@@ -152,6 +153,8 @@ mod waitreg;
 pub use waitreg::*;
 mod hardlink;
 pub use hardlink::*;
+mod namedpipe_call;
+pub use namedpipe_call::*;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
@@ -285,6 +288,8 @@ mod tests_k32e_refused;
 mod tests_k32ntquery;
 #[cfg(test)]
 mod tests_k32ntquery2;
+#[cfg(test)]
+mod tests_k32proc3;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]

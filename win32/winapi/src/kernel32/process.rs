@@ -278,6 +278,10 @@ pub fn OpenProcess(
 // Wine: dlls/kernelbase/thread.c GetThreadContext
 #[win32_derive::dllexport]
 pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> bool {
+    // A suspended child's first thread, before it runs: the registers it will start with.
+    if let Some(ok) = super::child_context::suspended_get(&mut ctx.memory, hThread, lpContext) {
+        return ok;
+    }
     // NULL, or anything but a thread, is ERROR_INVALID_HANDLE (thread_id_of).
     if super::thread::thread_id_of(ctx, crate::HANDLE::from_raw(hThread)).is_none() {
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
