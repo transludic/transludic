@@ -1740,8 +1740,11 @@ impl Lx<'_> {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
         };
-        let inline =
-            target.filter(|&pc| self.tail.is_none() && self.leaves.iter().any(|r| r.pc == pc));
+        // Nested calls need to materialize the skipped depth even when
+        // their target was selected for another inline site.
+        let nested = self.leaves.iter().any(|r| r.pc == self.r.pc);
+        let inline = target
+            .filter(|&pc| !nested && self.tail.is_none() && self.leaves.iter().any(|r| r.pc == pc));
         if inline.is_some() {
             // A primary entry clears flags. Only a rejected call needs the
             // guest flags at CALL, so keep their construction off the hot path.
@@ -1777,7 +1780,12 @@ impl Lx<'_> {
                 }
                 None => "tcir_dispatch".to_string(),
             };
-            if self.tail.is_some() {
+            if nested {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}r = call i32 @tcir_call_nested(ptr %st, i32 {t}, i32 {next}, ptr @{callee})"
+                );
+            } else if self.tail.is_some() {
                 let _ = writeln!(
                     self.body,
                     "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
@@ -2371,6 +2379,9 @@ fn module_tc_inner(
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
+    if s.contains("call i32 @tcir_call_nested(") {
+        s += "declare i32 @tcir_call_nested(ptr, i32, i32, ptr)\n";
+    }
     if s.contains("call i32 @tcir_call_skipped(") {
         s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
     }

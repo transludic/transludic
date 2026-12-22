@@ -375,6 +375,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_recursion_room", "i32", &["ptr"]),
     ("tcir_call_skipped", "i32", &["ptr", "i32", "i32", "ptr"]),
+    ("tcir_call_nested", "i32", &["ptr", "i32", "i32", "ptr"]),
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -412,6 +413,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
     [
         t::tcir_recursion_room as *const () as usize,
         t::tcir_call_skipped as *const () as usize,
+        t::tcir_call_nested as *const () as usize,
         t::tcir_rdtsc as *const () as usize,
         t::tcir_rcpss as *const () as usize,
         t::tcir_rsqrtss as *const () as usize,
@@ -3087,6 +3089,137 @@ fn tc_inline_leaf() {
             );
             assert_eq!(ctx.memory.read::<u32>(STACK - 4), saved);
         }
+    }
+}
+
+#[test]
+fn tc_inline_guarded_call() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = HELPER + SPAN;
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_inline_guarded_call");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    let caller = lower(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let helper = lower(
+        HELPER,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.call(CHILD as u64)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    assert!(!llvm::tc_return_leaf(&helper));
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let (ll, _) = llvm::module_tc_linked(&caller, &[(HELPER, &helper)].into(), &resolve, false);
+    assert!(ll.contains("call i64 @t_1200("));
+    assert!(ll.contains("call i32 @tcir_call_nested("));
+    for nested in [
+        b(|a| {
+            a.call(CHILD as u64)?;
+            a.ret()
+        }),
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.call(HELPER as u64)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    ] {
+        let rejected = lower(HELPER, nested);
+        let (ordinary, _) =
+            llvm::module_tc_linked(&caller, &[(HELPER, &rejected)].into(), &resolve, false);
+        assert!(ordinary.contains("call i32 @tcc_1200("));
+        assert!(!ordinary.contains("@tcir_call_nested"));
+    }
+    // The nested target sees its caller's depth and checks its own
+    // trampoline limit. Simulate a normal RET or a redirected RET 4.
+    let next = helper
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .find_map(|op| {
+            if let ir::Op::Call(c) = op {
+                Some(c.exit.next)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let mut probe = stubs(&BTreeSet::new());
+    probe += &r#"define i32 @tcc_1400(ptr %st, i32 %pc) {
+  %room = call i32 @tcir_recursion_room(ptr %st)
+  store i32 %room, ptr %st
+  %ok = icmp ne i32 %room, 0
+  br i1 %ok, label %run, label %blocked
+blocked:
+  ret i32 %pc
+run:
+  %ep = getelementptr i8, ptr %st, i64 8
+  %target = load i32, ptr %ep
+  %swap = icmp ne i32 %target, 0
+  %sp = getelementptr i8, ptr %st, i64 24
+  %esp = load i32, ptr %sp
+  %pop = select i1 %swap, i32 8, i32 4
+  %out = add i32 %esp, %pop
+  store i32 %out, ptr %sp
+  %ret = select i1 %swap, i32 %target, i32 NEXT
+  ret i32 %ret
+}
+"#
+    .replace("NEXT", &next.to_string());
+    let Some(m) = load(&ll, &probe, "tc_inline_guarded_call", &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let max = runtime::max_depth();
+    unsafe { *m.limit = max };
+    // Redirecting to the *outer* continuation resumes its code, but the
+    // skipped wrapper must still have recorded its own unwind.
+    for (depth, run, redirect, target, result, expected_sp, unwind) in [
+        (3, 0, 0, DONE, 7, STACK + 4, false),
+        (3, 1, 0, DONE, max - 4, STACK + 4, false),
+        (3, 1, DATA, DATA, max - 4, STACK, true),
+        (3, 1, CODE + 5, DONE, max - 4, STACK + 4, true),
+        (max - 1, 1, 0, CHILD, 0, STACK - 8, true),
+        (max, 1, 0, HELPER, 7, STACK - 4, true),
+    ] {
+        ctx.depth = depth;
+        ctx.unwinding = false;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.eax = 7;
+        ctx.cpu.regs.ebx = run;
+        ctx.cpu.regs.ecx = 1;
+        ctx.cpu.regs.edx = redirect;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (target, result, expected_sp)
+        );
+        assert_eq!((ctx.depth, ctx.unwinding), (depth, unwind));
     }
 }
 

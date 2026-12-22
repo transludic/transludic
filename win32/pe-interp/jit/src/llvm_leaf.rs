@@ -33,8 +33,59 @@ pub(super) fn eligible(r: &Region) -> bool {
     returns
 }
 
-/// Inline a repeated direct target and a few small integer leaves in
-/// multi-call functions. Bound the cloned IR, and break ties by guest PC
+const GUARDED_BLOCKS: usize = 10;
+
+/// Some small integer helpers call out on only one path, e.g. a
+/// character write that flushes a buffer. Require a direct nonrecursive
+/// call with a continuation, an independent RET path and forward edges.
+/// Only the nested call can observe its inlined caller's depth.
+fn guarded(r: &Region) -> bool {
+    if r.split || r.blocks.len() > GUARDED_BLOCKS {
+        return false;
+    }
+    let Some(&(_, entry)) = r.entries.iter().find(|&&(pc, _)| pc == r.pc) else {
+        return false;
+    };
+    let mut bypass = [false; GUARDED_BLOCKS];
+    bypass[entry as usize] = true;
+    let mut returns = false;
+    let mut call = false;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Store { .. } => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.poll.is_none() && e.to as usize > i =>
+                {
+                    bypass[e.to as usize] |= bypass[i];
+                }
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
+                    returns |= bypass[i];
+                }
+                Op::Call(c)
+                    if !call
+                        && c.cont.is_some_and(|to| to as usize > i)
+                        && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t != r.pc) =>
+                {
+                    call = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    call && returns
+}
+
+/// Inline repeated direct targets and small integer leaves. Include a
+/// guarded helper when a backward edge spans its call, as in a character
+/// output loop. Bound the cloned IR, and break ties by guest PC
 /// for stable cache keys. Single-site x87 bodies can be large after lowering.
 pub(super) fn select<'a>(
     caller: &Region,
@@ -46,34 +97,46 @@ pub(super) fn select<'a>(
     }
     let mut sites = std::collections::BTreeMap::new();
     let mut calls = 0;
-    for b in &caller.blocks {
+    let mut back_edges = Vec::new();
+    for (i, b) in caller.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
                 Op::Count(_) => return Vec::new(),
                 Op::Call(c) => {
                     calls += 1;
                     if let Op::Const(pc) = b.ops[c.exit.pc as usize] {
-                        *sites.entry(pc).or_insert(0usize) += 1;
+                        sites.entry(pc).or_insert_with(Vec::new).push(i);
                     }
+                }
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to as usize <= i => {
+                    back_edges.push(e.to as usize..=i);
                 }
                 _ => {}
             }
         }
     }
-    if calls < 2 {
+    if calls < 2 && back_edges.is_empty() {
         return Vec::new();
     }
     let mut candidates = Vec::new();
-    for (pc, n) in sites {
+    for (pc, blocks) in sites {
+        let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
-        if pc == caller.pc || r.blocks.len() > 8 {
+        if pc == caller.pc || r.blocks.len() > GUARDED_BLOCKS {
             continue;
         }
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-        if cost > 512 || !eligible(r) {
+        if cost > 512 {
             continue;
         }
-        let small = r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0;
+        let conditional = blocks
+            .iter()
+            .any(|i| back_edges.iter().any(|range| range.contains(i)))
+            && guarded(r);
+        if !conditional && (calls < 2 || !eligible(r)) {
+            continue;
+        }
+        let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
         if n > 1 || small {
             candidates.push((n, cost, small, r));
         }
@@ -104,8 +167,8 @@ impl Lx<'_> {
     /// The normal call path has pushed the guest return address and
     /// committed the GPRs. The trampoline check precedes the flags reset:
     /// a full stack or pending interrupt returns the target PC unchanged.
-    /// The body cannot observe depth, so the wrapper's balanced increment
-    /// and decrement cancel. Use the actual RET address even on an unwind.
+    /// Only guarded nested calls can observe depth. Those materialize
+    /// the skipped frame and record unwinds in tcir_call_nested.
     pub(super) fn call_leaf(&mut self, me: &str, pc: u32, flags: V) {
         let blocked = self.fresh("blocked");
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));

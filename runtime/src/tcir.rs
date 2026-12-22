@@ -156,6 +156,27 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
     unsafe { callee(st, entry) }
 }
 
+/// A guarded inline body can execute a nested call. Materialize its
+/// skipped frame for the duration of that call. On a redirected return
+/// the inlined wrapper would have processed EXIT_UNWIND in `enter`, even
+/// if the redirect happens to be its caller's continuation.
+///
+/// # Safety
+/// As for `tcir_call_skipped` with one skipped frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call_nested(
+    st: *mut u8,
+    entry: u32,
+    next: u32,
+    callee: unsafe extern "C-unwind" fn(*mut u8, u32) -> u32,
+) -> u32 {
+    let pc = unsafe { tcir_call_skipped(st, entry, 1, callee) };
+    if pc != next {
+        unsafe { ctx_of(st) }.unwinding = true;
+    }
+    pc
+}
+
 /// A tc function whose primary entry has only return exits and cannot
 /// observe Context depth (the translator's `tc_return_leaf` proof). Keep
 /// the trampoline check for every entry. On the primary path the wrapper's
