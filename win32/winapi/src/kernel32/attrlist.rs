@@ -220,7 +220,7 @@ pub(super) fn check_extended(ctx: &Context, flags: u32, startup: u32) -> Result<
         let value = ctx.memory.read::<u32>(entry.wrapping_add(8));
         if attr == PARENT_PROCESS {
             let parent = ctx.memory.read::<u32>(value);
-            let is_process = parent == super::CURRENT_PROCESS_HANDLE
+            let is_process = super::selfproc::is_current(parent)
                 || super::child::child_of(parent, false).is_some();
             if !is_process {
                 return Err(ERROR_INVALID_HANDLE);

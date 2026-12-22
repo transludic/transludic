@@ -644,6 +644,21 @@ pub(crate) fn suspended_child<R>(
     }
 }
 
+/// Run `f` on the image of the CREATE_SUSPENDED child whose first thread is handle `h`, before
+/// that thread has run; None for any other handle, a started child, or one with no image.
+pub(crate) fn suspended_thread<R>(
+    h: u32,
+    f: impl FnOnce(&super::child_image::ChildImage) -> R,
+) -> Option<R> {
+    let state = child_of(h, true)?;
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.pending.is_none() {
+        return None;
+    }
+    s.ensure_image();
+    s.image.as_ref().map(f)
+}
+
 /// Start `cmd` as child process `pid`, with the channel for requests into it (xproc.rs:
 /// NtAllocateVirtualMemory of its handle) made just before and served once it is spawned. A
 /// CREATE_SUSPENDED child gets it at its first ResumeThread (ChildState::start), so one that

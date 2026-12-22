@@ -764,7 +764,7 @@ pub fn CreateRemoteThread(
     dwCreationFlags: u32,
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
-    if hProcess != kernel32::process::CURRENT_PROCESS_HANDLE {
+    if !kernel32::selfproc::is_current(hProcess) {
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return HANDLE::null();
     }

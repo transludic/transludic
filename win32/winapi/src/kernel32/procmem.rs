@@ -26,7 +26,7 @@ pub fn K32GetProcessMemoryInfo(
         super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }
-    if Process != super::process::CURRENT_PROCESS_HANDLE {
+    if !super::selfproc::is_current(Process) {
         if super::child::child_of(Process, false).is_some() {
             crate::faked::faked!(
                 "kernel32",

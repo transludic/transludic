@@ -60,7 +60,9 @@ pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
         log::info!("handle {raw:#x}: a pseudo, standard or token handle, open without an object");
         return true;
     }
-    raw == ctx.thread_handle || crate::kernel32::lock().objects.get(handle).is_some()
+    raw == ctx.thread_handle
+        || crate::kernel32::lock().objects.get(handle).is_some()
+        || crate::kernel32::selfproc::is_open(raw)
 }
 
 /// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
@@ -834,7 +836,7 @@ fn write_u32s(ctx: &mut Context, ptr: u32, vals: impl IntoIterator<Item = u32>) 
 pub fn NtUnmapViewOfSection(ctx: &mut Context, process: HANDLE, addr: u32) -> u32 {
     const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
     let h = process.to_raw();
-    if h == crate::kernel32::CURRENT_PROCESS_HANDLE {
+    if crate::kernel32::selfproc::is_current(h) {
         let err = crate::kernel32::last_error();
         let ok = crate::kernel32::UnmapViewOfFile(ctx, addr);
         crate::kernel32::set_last_error(err);
@@ -927,7 +929,7 @@ pub fn NtQueryInformationProcess(
     size: u32,
     ret_len: u32,
 ) -> u32 {
-    let current = handle.to_raw() == crate::kernel32::CURRENT_PROCESS_HANDLE;
+    let current = crate::kernel32::selfproc::is_current(handle.to_raw());
     let (status, len) = if class == 3 && current {
         if size < 44 {
             (STATUS_INFO_LENGTH_MISMATCH, 48)
