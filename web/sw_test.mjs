@@ -59,14 +59,17 @@ for (const stale of [new Response("stale bytes", { status: 200 }), undefined]) {
 // Offline page navigations (issue 2728). Cloudflare Pages answers /play.html with a 308 to /play, so only
 // /play is ever stored; a browser that doesn't keep the 308 itself (Safari, by the report) asks here for
 // /play.html again. Links and the store's keys as the worker sees them:
-const navigate = async ({ url, online, store = {} }) => {
+const navigate = async ({ url, online, store = {}, mode = "navigate" }) => {
   const seen = { put: [], fetched: [], matched: [] };
   const ls = {};
   const ctx = vm.createContext({
     self: { ...self, addEventListener: (t, f) => (ls[t] = f) },
     caches: {
       open: async () => ({ put: async (key) => void seen.put.push(key) }),
-      match: async (key) => (seen.matched.push(key), key in store ? new Response(store[key], { status: 200 }) : undefined),
+      // (A stored value: its body, or [body, its Date header].)
+      match: async (key) => (seen.matched.push(key), key in store
+        ? new Response([store[key]].flat()[0], { status: 200, headers: [store[key]].flat()[1] ? { Date: store[key][1] } : {} })
+        : undefined),
     },
     fetch: async (r) => {
       seen.fetched.push(r.url);
@@ -79,7 +82,7 @@ const navigate = async ({ url, online, store = {} }) => {
   let answered;
   const keep = [];
   ls.fetch({
-    request: { method: "GET", url, mode: "navigate", cache: "default", headers: new Headers() },
+    request: { method: "GET", url, mode, cache: "default", headers: new Headers() },
     respondWith: (p) => (answered = p),
     waitUntil: (p) => keep.push(p),
   });
@@ -109,8 +112,20 @@ for (const [path, body] of [["/index.html", "landing"], ["/?x=1", "landing"], ["
   assert.equal(await v.response?.text(), body, path);
 }
 assert.equal(await (await navigate({ url: at("/sub/index.html"), store: { [at("/sub/")]: "sub" } })).response?.text(), "sub");
-// Its own key wins where both are stored (a server without pretty URLs).
-assert.equal(await (await navigate({ url: at("/play.html"), store: { ...page, [at("/play.html")]: "own" } })).response.text(), "own");
+// Both stored: the newer copy by its Date (Pages refreshes only /play; a page precache kept under /play.html after an
+// offline answer goes stale there; on a server without pretty URLs /play.html is the fresh one); no Dates or a tie: its own.
+const [older, later] = ["Mon, 21 Dec 2026 10:00:00 GMT", "Mon, 21 Dec 2026 12:00:00 GMT"];
+for (const [own, other, want] of [[undefined, undefined, "own"], [older, older, "own"], [older, later, "play page"], [later, older, "own"], [undefined, older, "play page"], [older, undefined, "own"]]) {
+  const store = { ...page, [at("/play")]: other ? ["play page", other] : "play page", [at("/play.html")]: own ? ["own", own] : "own" };
+  assert.equal(await (await navigate({ url: at("/play.html?exe=duk_prog"), store })).response.text(), want, `own ${own}, /play ${other}`);
+}
+// Not a navigation (a script's fetch of /play.html): its own key only, the network's failure passed on.
+{
+  const v = await navigate({ url: at("/play.html"), store: page, mode: "same-origin" });
+  assert.equal(v.response, undefined);
+  assert.match(String(v.error), /Load failed/);
+  assert.deepEqual(v.matched, [at("/play.html")]);
+}
 // Nothing stored: the network's own failure, not another page.
 for (const store of [{}, { [at("/")]: "landing" }]) {
   const v = await navigate({ url: at("/play.html?exe=duk_prog"), store });
