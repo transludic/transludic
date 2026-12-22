@@ -2187,24 +2187,51 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     }
 }
 
-// Wine: dlls/kernelbase/file.c GetFileType
+// provenance: wine-informed dlls/kernelbase/file.c GetFileType
+/// GetFileType. STD_INPUT/OUTPUT/ERROR_HANDLE (-10, -11, -12) stand for the standard handle
+/// they name. The console's handles (the standard ones and CreateConsoleScreenBuffer's) are
+/// FILE_TYPE_CHAR, a file FILE_TYPE_DISK, a pipe end FILE_TYPE_PIPE. A mailslot is
+/// FILE_TYPE_UNKNOWN with last error NO_ERROR. Any other handle (a mapping, mutex, thread or
+/// process, the -1/-2 pseudo-handles, NULL, a closed or never-opened number) is
+/// FILE_TYPE_UNKNOWN with ERROR_INVALID_HANDLE (issue 2735).
+// Wine: dlls/kernelbase/file.c GetFileType (3324-3327: the STD_* values through GetStdHandle;
+// NtQueryVolumeInformationFile(FileFsDeviceInformation) fails for a handle that isn't a file's,
+// STATUS_INVALID_HANDLE or STATUS_OBJECT_TYPE_MISMATCH, both ERROR_INVALID_HANDLE; console
+// devices FILE_TYPE_CHAR, named pipes FILE_TYPE_PIPE, the rest FILE_TYPE_DISK). Windows'
+// answers from kernel32 tests file.c test_GetFileType 3285-3372: a file mapping is UNKNOWN with
+// ERROR_INVALID_HANDLE (3323-3345, todo_wine) and a mailslot UNKNOWN with NO_ERROR (3347-3353,
+// todo_wine): Microsoft's behaviour is followed where Wine's differs.
 #[win32_derive::dllexport]
 pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
-    let FILE_TYPE_DISK = 0x1;
-    let FILE_TYPE_CHAR = 0x2;
-    let FILE_TYPE_UNKNOWN = 0x8;
-    match hFile {
-        STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE => return FILE_TYPE_CHAR,
+    const FILE_TYPE_UNKNOWN: u32 = 0x0;
+    const FILE_TYPE_DISK: u32 = 0x1;
+    const FILE_TYPE_CHAR: u32 = 0x2;
+    const FILE_TYPE_PIPE: u32 = 0x3;
+    let hFile = match std_slot(hFile) {
+        Some(i) => STD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .copied()
+            .unwrap_or(0),
+        None => hFile,
+    };
+    if matches!(hFile, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
+        || super::console::is_created_buffer(hFile)
+    {
+        return FILE_TYPE_CHAR;
+    }
+    match lock().objects.get(crate::HANDLE::from_raw(hFile)) {
+        Some(Object::File(_)) => return FILE_TYPE_DISK,
+        Some(Object::Pipe(_)) => return FILE_TYPE_PIPE,
+        Some(Object::Mailslot(_)) => {
+            super::set_last_error(0); // NO_ERROR
+            return FILE_TYPE_UNKNOWN;
+        }
         _ => {}
     }
-    if let Some(Object::File(_)) = lock().objects.get(crate::HANDLE::from_raw(hFile)) {
-        return FILE_TYPE_DISK;
-    }
-    if super::pipe::is_pipe(crate::HANDLE::from_raw(hFile)) {
-        return 0x3; // FILE_TYPE_PIPE
-    }
-
-    log::error!("GetFileType({hFile:?}) unknown handle");
+    log::warn!("GetFileType({hFile:#x}): not a file, pipe or console handle");
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
     FILE_TYPE_UNKNOWN
 }
 

@@ -167,6 +167,8 @@ fn parse(v: &str) -> Option<Inherited> {
 // IMAGE_SUBSYSTEM_WINDOWS_CUI image); dlls/kernelbase/console.c init_console (CONSOLE_HANDLE_ALLOC:
 // alloc_console only when the exe's OptionalHeader.Subsystem is IMAGE_SUBSYSTEM_WINDOWS_CUI)
 pub fn seed_inherited_console(ctx: &mut Context) {
+    // And the parent's STARTUPINFO (startinfo.rs), which needs the image's subsystem too.
+    super::startinfo::seed_from_env(ctx);
     let Some(v) = host::env_var(VAR) else {
         return;
     };
@@ -197,7 +199,7 @@ pub fn seed_inherited_console(ctx: &mut Context) {
 /// aren't there).
 // Wine: dlls/kernelbase/console.c init_console (RtlImageNtHeader( GetModuleHandleW( NULL )
 // )->OptionalHeader.Subsystem)
-fn own_subsystem(ctx: &Context) -> Option<u16> {
+pub(super) fn own_subsystem(ctx: &Context) -> Option<u16> {
     let base = super::image_base()?;
     let read32 = |at: u32| crate::Ptr::<u32>::new(at).read(&ctx.memory);
     if crate::Ptr::<u16>::new(base).read(&ctx.memory)? != 0x5a4d {

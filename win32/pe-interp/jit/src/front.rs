@@ -110,6 +110,18 @@ impl Formed {
     pub fn blocks(&self) -> usize {
         self.blocks.len()
     }
+
+    /// Each block's address, instruction count and inline frame (0: the region's own level).
+    pub fn block_list(&self) -> Vec<(u32, u32, u32)> {
+        self.blocks
+            .iter()
+            .map(|b| {
+                // A block's instructions are instrs[from..to]: `to` is never below `from`.
+                debug_assert!(b.to >= b.from, "block {:#x} ends before it starts", b.pc);
+                (b.pc, b.to.saturating_sub(b.from) as u32, b.frame)
+            })
+            .collect()
+    }
 }
 
 fn is_jcc_or_jmp(m: Mnemonic) -> bool {

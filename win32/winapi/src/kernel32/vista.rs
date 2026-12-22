@@ -155,14 +155,15 @@ pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
     host::host().time() as u64
 }
 
-/// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): all zero.
+/// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): the parent's
+/// CreateProcess STARTUPINFO's fields (startinfo.rs); the handles only with STARTF_USESTDHANDLES.
 #[win32_derive::dllexport]
 pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
     // Wine: dlls/kernelbase/process.c GetStartupInfoW stores the structure (a bad pointer
     // faults: guest::bad_pointer) (issue 1086: the store sliced guest memory raw).
-    let mut info = [0u8; 68];
-    info[..4].copy_from_slice(&68u32.to_le_bytes());
-    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo, &info) {
+    let (info, len) = super::startinfo::startup_info(ctx, true);
+    let info = info.get(..len).unwrap_or(&info);
+    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo, info) {
         crate::guest::bad_pointer("GetStartupInfoW", lpStartupInfo);
     }
 }
