@@ -3228,6 +3228,93 @@ fn tc_inline_leaf() {
 }
 
 #[test]
+fn tc_inline_wrapper_chain() {
+    let _serial = crate::tests_exec::serial();
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_inline_wrapper_chain");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = HELPER + SPAN;
+    let caller = lower(
+        CODE,
+        b(|a| {
+            a.stc()?;
+            a.call(HELPER as u64)?;
+            a.add(eax, 100)?;
+            a.ret()
+        }),
+    );
+    let wrapper = lower(
+        HELPER,
+        b(|a| {
+            a.stc()?;
+            a.call(CHILD as u64)?;
+            a.add(eax, 10)?;
+            a.ret()
+        }),
+    );
+    let child = lower(
+        CHILD,
+        b(|a| {
+            a.adc(eax, 1)?;
+            a.mov(dword_ptr(esp), edx)?;
+            a.ret()
+        }),
+    );
+    let by_pc = [(HELPER, &wrapper), (CHILD, &child)].into();
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let (ll, _) = llvm::module_tc_linked(&caller, &by_pc, &resolve, false, &Default::default());
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1400("));
+    assert!(!ll.contains("call i32 @tcir_call_nested("));
+    assert!(ll.contains("call i32 @tcir_finish("));
+    let rejected = |pc| if pc == CHILD { None } else { resolve(pc) };
+    let (ordinary, _) =
+        llvm::module_tc_linked(&caller, &by_pc, &rejected, false, &Default::default());
+    assert!(!ordinary.contains("define internal i64 @t_1200("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_wrapper_chain",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let next = HELPER + 6;
+    for (limit, redirect, target, result, expected_sp) in [
+        (5, next, DONE, 111, STACK + 4),
+        (5, DATA, DATA, 1, STACK - 4),
+        (4, next, CHILD, 0, STACK - 8),
+        (3, next, HELPER, 0, STACK - 4),
+    ] {
+        unsafe { *m.limit = limit };
+        ctx.depth = 3;
+        ctx.unwinding = false;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.edx = redirect;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (target, result, expected_sp)
+        );
+        assert_eq!((ctx.depth, ctx.unwinding), (3, target != DONE));
+        if limit < 5 {
+            assert_ne!(ctx.cpu.flags.bits() & 1, 0);
+        }
+    }
+}
+
+#[test]
 fn tc_inline_leaf_vectors() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;

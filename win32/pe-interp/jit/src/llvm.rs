@@ -1880,9 +1880,11 @@ impl Lx<'_> {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
         };
-        // Nested calls need to materialize the skipped depth even when
-        // their target was selected for another inline site.
-        let nested = self.leaves.iter().any(|r| r.pc == self.r.pc);
+        // The guarded helper skips a frame, so its nested call must
+        // materialize that depth. A wrapper chain counts each frame on
+        // entry and can use the next inlined target directly.
+        let nested =
+            self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::wrapper_target(self.r).is_none();
         let inline = target
             .filter(|_| !nested && self.tail.is_none())
             .and_then(|pc| self.leaves.iter().copied().find(|r| r.pc == pc));
@@ -1952,7 +1954,13 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, leaf.pc);
-            self.call_primary(me, leaf.pc, c.exit.state[P_FLAGS as usize], true, expected);
+            self.call_primary(
+                me,
+                leaf.pc,
+                c.exit.state[P_FLAGS as usize],
+                leaf::wrapper_target(leaf).is_none(),
+                expected,
+            );
         } else if let Some(r) = primary {
             self.invalidate_indirect();
             let expected = self.dead_return(c, r.pc);

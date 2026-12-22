@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// Scalar operations with no side exits or Context observers.
+fn scalar(op: &Op) -> bool {
+    match op {
+        Op::Const(_)
+        | Op::Param(_)
+        | Op::Bin(..)
+        | Op::Eqz(_)
+        | Op::Popcnt(_)
+        | Op::Select(..)
+        | Op::Load { .. }
+        | Op::Store { .. } => true,
+        Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => true,
+        Op::X87(_) if !op.is_helper() => true,
+        _ => false,
+    }
+}
+
 /// A normal entry to this function has no possible result except EXIT_RET.
 /// In particular, reject guard exits, polls, traps, nested calls, counting
 /// and helpers that could observe the Context. The scalar x87 rounding
@@ -19,16 +36,7 @@ pub(super) fn eligible(r: &Region) -> bool {
         .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
     {
         match op {
-            Op::Const(_)
-            | Op::Param(_)
-            | Op::Bin(..)
-            | Op::Eqz(_)
-            | Op::Popcnt(_)
-            | Op::Select(..)
-            | Op::Load { .. }
-            | Op::Store { .. } => {}
-            Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => {}
-            Op::X87(_) if !op.is_helper() => {}
+            _ if scalar(op) => {}
             // A backward jump to a shared RET can insert a loop counter.
             // A single counter in a terminal block can run at most once
             // per invocation, so it cannot reach the spin helper.
@@ -100,6 +108,56 @@ fn guarded(r: &Region) -> bool {
     call && returns
 }
 
+/// A straight-line wrapper has a single direct call and a continuation
+/// ending in RET. Unlike a guarded helper this frame is always counted
+/// in the Context depth when we inline it.
+pub(super) fn wrapper_target(r: &Region) -> Option<u32> {
+    let [body, ret] = r.blocks.as_slice() else {
+        return None;
+    };
+    let (Op::Call(c), prefix) = body.ops.split_last()? else {
+        return None;
+    };
+    let (Op::Br(Target::Out(x)), suffix) = ret.ops.split_last()? else {
+        return None;
+    };
+    let Op::Const(pc) = body.ops[c.exit.pc as usize] else {
+        return None;
+    };
+    (!r.split
+        && r.entries.contains(&(r.pc, 0))
+        && c.cont == Some(1)
+        && x.kind == EXIT_RET
+        && prefix.iter().chain(suffix).all(scalar))
+    .then_some(pc)
+}
+
+/// Clone at most two wrappers followed by one small eligible leaf.
+/// Require the whole chain to resolve, excluding cycles and side entries.
+fn wrappers<'a>(
+    caller: &Region,
+    by_pc: &HashMap<u32, &'a Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+) -> Option<Vec<&'a Region>> {
+    let mut pc = wrapper_target(caller)?;
+    let mut chain = Vec::new();
+    for _ in 0..3 {
+        let &r = by_pc.get(&pc)?;
+        let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        if pc == caller.pc || r.pc != pc || cost > 224 || resolve(pc) != Some(format!("tcc_{pc:x}"))
+        {
+            return None;
+        }
+        chain.push(r);
+        if r.blocks.len() == 1 {
+            let limit = if vec_mask(r) == 0 { 192 } else { 96 };
+            return (chain.len() > 1 && cost <= limit && eligible(r)).then_some(chain);
+        }
+        pc = wrapper_target(r)?;
+    }
+    None
+}
+
 /// Inline repeated direct targets and small integer leaves. Include a
 /// guarded helper when a backward edge spans its call, as in a character
 /// output loop. Bound the cloned IR, and break ties by guest PC
@@ -139,6 +197,9 @@ pub(super) fn select<'a>(
         && caller.blocks.len() == 2
         && matches!(caller.blocks[0].ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
         && matches!(caller.blocks[1].ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET);
+    if chain && let Some(wrappers) = wrappers(caller, by_pc, resolve) {
+        return wrappers;
+    }
     if !chain && calls < 2 && back_edges.is_empty() {
         return Vec::new();
     }
