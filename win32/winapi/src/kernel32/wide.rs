@@ -924,8 +924,29 @@ fn delete_file_w(name: &str, call: &str) -> bool {
     }
 }
 
+/// Whether `name` holds a character no NT file name may (INVALID_NT_CHARS: '*', '?', '<', '>',
+/// '|', '"'), a \\?\ or \\.\ prefix aside: ntdll refuses such a name,
+/// STATUS_OBJECT_NAME_INVALID (ERROR_INVALID_NAME).
+// Wine: dlls/ntdll/unix/file.c INVALID_NT_CHARS, nt_to_unix_file_name_no_root and
+// lookup_unix_name
+fn invalid_nt_name(name: &str) -> bool {
+    let bare = ["\\\\?\\", "\\\\.\\"]
+        .iter()
+        .find_map(|p| name.strip_prefix(*p))
+        .unwrap_or(name);
+    bare.contains(['*', '?', '<', '>', '|', '"'])
+}
+
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
 fn move_file(from: &str, to: &str, replace: bool) -> bool {
+    // Wine: dlls/kernelbase/file.c MoveFileWithProgressW opens the source (a wildcard in its
+    // name: STATUS_OBJECT_NAME_INVALID), then renames it to the target, whose name ntdll
+    // refuses the same way: ERROR_INVALID_NAME, nothing moved or made (kernel32 tests file.c
+    // test_MoveFileA 2148-2152, "wild?.*"). A missing source is reported first (move_guest).
+    if invalid_nt_name(from) || (invalid_nt_name(to) && host::fs::exists(&resolve_path(from))) {
+        set_last_error(123); // ERROR_INVALID_NAME
+        return false;
+    }
     // Windows refuses to rename a file an open handle doesn't share FILE_SHARE_DELETE with
     // (ERROR_SHARING_VIOLATION); the host renames it anyway (share.rs, issue 1387).
     if super::share::delete_unshared(from) {

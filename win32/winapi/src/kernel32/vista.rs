@@ -1480,14 +1480,24 @@ fn create_file_mapping(
         return HANDLE::null();
     };
     let max = (dwMaximumSizeHigh as u64) << 32 | dwMaximumSizeLow as u64;
-    let size = if max != 0 {
-        max
-    } else {
-        let pos = file.stream_position().unwrap_or(0);
-        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(pos));
-        len
-    };
+    let pos = file.stream_position().unwrap_or(0);
+    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(pos));
+    // Wine: server/mapping.c create_mapping: the size of an empty file is no size
+    // (STATUS_MAPPED_FILE_SIZE_ZERO: ERROR_FILE_INVALID); past the file's end beyond NTFS's
+    // limit (2^54 bytes) is STATUS_SECTION_TOO_BIG (ERROR_NOT_ENOUGH_MEMORY) (kernel32 tests
+    // file.c test_MapFile 3266-3276).
+    if max == 0 && len == 0 {
+        drop(k);
+        set_last_error(1006); // ERROR_FILE_INVALID
+        return HANDLE::null();
+    }
+    if max > len && max >> 54 != 0 {
+        drop(k);
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return HANDLE::null();
+    }
+    let size = if max != 0 { max } else { len };
     const SEC_IMAGE: u32 = 0x0100_0000;
     let image = flProtect & SEC_IMAGE != 0;
     if image {

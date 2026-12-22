@@ -1149,6 +1149,10 @@ pub(super) fn create_file(
     if let Some(h) = console_device(name, dwDesiredAccess) {
         return h;
     }
+    if let Some(code) = super::k32file3::name_refusal(name) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
     // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
     // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
     let write = access_grants(dwDesiredAccess, true);
@@ -1184,6 +1188,15 @@ pub(super) fn create_file(
     // or copied up as a file (issues 1268, 1275, 1276; TRUNCATE_EXISTING without GENERIC_WRITE
     // was refused above, 87, as Windows orders them).
     let real = resolve_real(name);
+    if let Some(code) = super::k32file3::trailing_separator_refusal(
+        name,
+        is_merged_dir(&real),
+        creates,
+        dwFlagsAndAttributes & FILE_FLAG_BACKUP_SEMANTICS != 0,
+    ) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
     if is_merged_dir(&real) {
         let h = open_directory(
             &real,
@@ -2524,7 +2537,8 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                     }
                     n = next_dot;
                 }
-                break;
+                // Wine's `break` here leaves the switch, not the outer loop: the name's last
+                // part is then matched against the rest of the mask ("<<" finds "a.a").
             }
             '?' => {
                 m = m.saturating_add(1);
@@ -2566,7 +2580,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
 /// "New001").
 // provenance: wine-port dlls/ntdll/unix/file.c match_filename (LGPL-2.1-or-later)
 // Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
-fn dos_match(pattern: &str, name: &str) -> bool {
+pub(super) fn dos_match(pattern: &str, name: &str) -> bool {
     let mask = fixup_mask(pattern);
     let mut name: Vec<char> = name.chars().collect();
     if name == ['.', '.'] {
@@ -2577,6 +2591,9 @@ fn dos_match(pattern: &str, name: &str) -> bool {
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
 pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
+    if let Some(device) = super::k32file3::device_entries(pattern) {
+        return device;
+    }
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
         // "C:\name": the root's entries ("C:" alone is the drive's current directory).
@@ -2614,7 +2631,12 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let alias = super::shortname::long_for_pattern(file_pattern, &listing);
     let matched: Vec<&host::fs::DirEntry> = listing
         .iter()
-        .filter(|e| dos_match(file_pattern, &e.name) || alias.as_deref() == Some(e.name.as_str()))
+        .filter(|e| {
+            let long = dos_match(file_pattern, &e.name);
+            // Wine: dlls/ntdll/unix/file.c append_entry, the short name when the long misses.
+            long || super::find_short_wine::matches_short(file_pattern, &e.name, long)
+                || alias.as_deref() == Some(e.name.as_str())
+        })
         .collect();
     // The short names (cAlternateFileName), numbered over the whole listing as GetShortPathName
     // and opens number them (shortname.rs; Wine: dlls/ntdll/unix/file.c get_dir_data_entry's
@@ -2666,7 +2688,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         }
     }
     if entries.is_empty() {
-        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        super::set_last_error(super::k32file3::empty_find_error(&dir));
     }
     entries
 }
