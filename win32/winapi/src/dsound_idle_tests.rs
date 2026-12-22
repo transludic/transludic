@@ -4,28 +4,17 @@
 //! COMI: 60123 underruns once its buffers went). Releasing the last device lets the stream go.
 
 use super::*;
-use crate::test_util::{context, in_own_process};
+use crate::test_util::context;
+use std::time::Duration;
 
 const DS: u32 = 0x2100;
 
 fn queued() -> u32 {
-    lock().stream().queued_bytes()
-}
-
-/// Wait for the host to play the queue below `below` bytes. Headless (test_util's context) there
-/// is no audio device: the queue drains by the host's clock (host::Drain, whole ms), so this
-/// waits on the queue itself, not a fixed sleep (issue 2569). The 60 s bound is only a hang
-/// guard for a queue that never drains.
-fn wait_until_played(below: u32) {
-    let start = std::time::Instant::now();
-    while queued() >= below {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(60),
-            "the host played none in 60 s: queue {} of {below}",
-            queued()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    lock()
+        .stream
+        .as_ref()
+        .expect("output stream")
+        .queued_bytes()
 }
 
 /// The virtual host drains only when we advance it. Reading queued_bytes advances
@@ -67,10 +56,15 @@ fn idle_device_keeps_the_queue_at_its_target() {
             assert!(lock().buffers.is_empty());
             for _ in 0..3 {
                 // 60 ms is a whole number of stereo frames at 44.1 kHz.
-                host::vclock::advance(std::time::Duration::from_millis(60));
+                host::vclock::advance(Duration::from_millis(60));
                 assert_eq!(queued(), target - 2646 * HOST_FRAME_BYTES, "60 ms played");
                 pump_fills(ctx, "idle device");
             }
+            // A freeze can empty the entire queue (issue 2112). Even then an open
+            // device plays on, and the next pump must refill it from empty.
+            host::vclock::advance(Duration::from_secs(120));
+            assert_eq!(queued(), 0);
+            pump_fills(ctx, "idle device after an underrun");
             // The mixer thread's top-up takes the same test (a host stream that plays: the
             // page's ring, a real device; the null device here doesn't).
             assert!(
@@ -94,7 +88,7 @@ fn idle_device_keeps_the_queue_at_its_target() {
 /// buffers and the stream): the pump stops there rather than open a stream nothing feeds.
 #[test]
 fn device_released_by_a_timer_mid_pump_opens_no_stream() {
-    in_own_process(
+    test_clock::run(
         concat!(
             module_path!(),
             "::device_released_by_a_timer_mid_pump_opens_no_stream"
@@ -111,10 +105,7 @@ fn device_released_by_a_timer_mid_pump_opens_no_stream() {
                 b.addr = 0;
             }
             device::adopt(DS, 0x7200);
-            pump(ctx);
-            assert!(lock().stream.is_some(), "playing: a stream");
-            // The pump runs the timer only between chunks, so only once the host has played some.
-            wait_until_played(target_queue_bytes());
+            pump_fills(ctx, "playing");
             crate::winmm::add_test_audio_timer(0x7300_0001, crate::test_util::CALLBACK_A);
             let calls = std::rc::Rc::new(std::cell::Cell::new(0));
             let c = calls.clone();
@@ -126,6 +117,10 @@ fn device_released_by_a_timer_mid_pump_opens_no_stream() {
                     }
                 }))
             });
+            // No chunk to mix while full. A millisecond of playback makes room for one.
+            pump(ctx);
+            assert_eq!(calls.get(), 0, "timer ran on a full queue");
+            host::vclock::advance(Duration::from_millis(1));
             pump(ctx);
             crate::test_util::ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
             assert!(calls.get() >= 1, "the timer ran in the pump");
