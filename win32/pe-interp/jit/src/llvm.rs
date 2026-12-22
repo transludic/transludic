@@ -210,39 +210,81 @@ impl Lx<'_> {
         self.store_state(S_FTOP, &t);
     }
 
+    /// CVTSD2SI uses default host MXCSR, as in runtime fpu.rs nearest_i32
+    /// and nearest_i64. Other guest rounding modes start with CVTTSD2SI.
+    fn x87_native_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
+        let (ty, suffix, min) = if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
+            ("i64", "64", i64::MIN)
+        } else {
+            ("i32", "", i32::MIN as i64)
+        };
+        let val = if let Some(v) = nearest {
+            v.to_owned()
+        } else {
+            self.st_ptr(0, &format!("{me}p"));
+            let _ = writeln!(self.body, "  {me}d = load double, ptr {me}p, align 8");
+            format!("{me}d")
+        };
+        let dst = if x == X87::St0I32 {
+            me.to_owned()
+        } else {
+            format!("{me}k")
+        };
+        let rn = if nearest.is_some() {
+            dst.clone()
+        } else {
+            format!("{me}rn")
+        };
+        let _ = writeln!(
+            self.body,
+            "  {me}vec = insertelement <2 x double> zeroinitializer, double {val}, i32 0\n  {rn} = call {ty} @llvm.x86.sse2.cvtsd2si{suffix}(<2 x double> {me}vec)"
+        );
+        if nearest.is_none() {
+            // For an in-range conversion the truncated value is exactly
+            // representable as a double, even for i64 (the original f64
+            // already had no fractional bits above 2^53). Correct by one
+            // for floor/ceil. Preserve MIN on invalid input or an exact
+            // minimum, and let MAX + 1 wrap to integer indefinite.
+            let cw = self.load_state(S_FCW);
+            let _ = writeln!(
+                self.body,
+                r#"  {me}rc = and i32 {cw}, 3072
+  {me}near = icmp eq i32 {me}rc, 0
+  {me}floor = icmp eq i32 {me}rc, 1024
+  {me}ceil = icmp eq i32 {me}rc, 2048
+  {me}tr = call {ty} @llvm.x86.sse2.cvttsd2si{suffix}(<2 x double> {me}vec)
+  {me}back = sitofp {ty} {me}tr to double
+  {me}below = fcmp olt double {val}, {me}back
+  {me}above = fcmp ogt double {val}, {me}back
+  {me}dec = and i1 {me}floor, {me}below
+  {me}inc = and i1 {me}ceil, {me}above
+  {me}neg = sext i1 {me}dec to {ty}
+  {me}step = select i1 {me}inc, {ty} 1, {ty} {me}neg
+  {me}adj = add {ty} {me}tr, {me}step
+  {me}invalid = icmp eq {ty} {me}tr, {min}
+  {me}dir = select i1 {me}invalid, {ty} {min}, {ty} {me}adj
+  {dst} = select i1 {me}near, {ty} {rn}, {ty} {me}dir"#
+            );
+        }
+        if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
+            let sh = if x == X87::St0I64Hi { 32 } else { 0 };
+            let _ = writeln!(
+                self.body,
+                "  {me}h = lshr i64 {me}k, {sh}\n  {me} = trunc i64 {me}h to i32"
+            );
+        } else if x == X87::St0I16 {
+            let _ = writeln!(
+                self.body,
+                "  {me}bias = add i32 {me}k, 32768\n  {me}in = icmp ult i32 {me}bias, 65536\n  {me} = select i1 {me}in, i32 {me}k, i32 -32768"
+            );
+        }
+    }
+
     /// fist[p]: round according to RC (known nearest in a window), then use the
     /// integer indefinite for NaN or an out-of-range result.
     fn x87_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
-        // Same contract as runtime fpu.rs nearest_i32 and nearest_i64.
-        // The guest cannot change host MXCSR, so CVTSD2SI rounds to nearest
-        // even and returns integer indefinite for NaNs and overflow.
-        if self.native_sse
-            && let Some(v) = nearest
-        {
-            let _ = writeln!(
-                self.body,
-                "  {me}vec = insertelement <2 x double> zeroinitializer, double {v}, i32 0"
-            );
-            if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
-                let sh = if x == X87::St0I64Hi { 32 } else { 0 };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}k = call i64 @llvm.x86.sse2.cvtsd2si64(<2 x double> {me}vec)\n  {me}h = lshr i64 {me}k, {sh}\n  {me} = trunc i64 {me}h to i32"
-                );
-            } else {
-                let dest = if x == X87::St0I16 { "k" } else { "" };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}{dest} = call i32 @llvm.x86.sse2.cvtsd2si(<2 x double> {me}vec)"
-                );
-                if x == X87::St0I16 {
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}bias = add i32 {me}k, 32768\n  {me}in = icmp ult i32 {me}bias, 65536\n  {me} = select i1 {me}in, i32 {me}k, i32 -32768"
-                    );
-                }
-            }
-            return;
+        if self.native_sse {
+            return self.x87_native_int(x, me, nearest);
         }
         let (lo, hi, min) = match x {
             X87::St0I16 => (-32768.0f64, 32768.0f64, i16::MIN as i32),
@@ -2141,6 +2183,12 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
+    }
+    if s.contains("@llvm.x86.sse2.cvttsd2si(") {
+        s += "declare i32 @llvm.x86.sse2.cvttsd2si(<2 x double>)\n";
+    }
+    if s.contains("@llvm.x86.sse2.cvttsd2si64(") {
+        s += "declare i64 @llvm.x86.sse2.cvttsd2si64(<2 x double>)\n";
     }
     if s.contains("@llvm.x86.sse2.cvtsd2si(") {
         s += "declare i32 @llvm.x86.sse2.cvtsd2si(<2 x double>)\n";

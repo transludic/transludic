@@ -430,6 +430,12 @@ fn tc_x87_window_native_fist() {
         -0.0,
         32_767.5,
         -32_769.0,
+        32_767.25,
+        -32_768.25,
+        -32_767.75,
+        2_147_483_647.25,
+        -2_147_483_648.25,
+        -2_147_483_647.75,
         2_147_483_647.5,
         -2_147_483_649.0,
         (1_u64 << 63) as f64 - 1024.0,
@@ -459,7 +465,9 @@ fn tc_x87_window_native_fist() {
             assert!(hot.contains("call i32 @llvm.x86.sse2.cvtsd2si("));
             assert!(hot.contains("call i64 @llvm.x86.sse2.cvtsd2si64("));
             assert!(!hot.contains("call double @llvm.roundeven.f64"));
-            assert!(ll.contains("call double @llvm.roundeven.f64"));
+            assert!(ll.contains("call i32 @llvm.x86.sse2.cvttsd2si("));
+            assert!(ll.contains("call i64 @llvm.x86.sse2.cvttsd2si64("));
+            assert!(!ll.contains("call double @llvm.roundeven.f64"));
         },
     );
 }
