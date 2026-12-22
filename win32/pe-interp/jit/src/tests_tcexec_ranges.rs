@@ -336,3 +336,73 @@ fn primary_loop_with_multiple_calls() {
         },
     );
 }
+
+#[test]
+fn zero_byte_scan() {
+    let (name, code) = case("find NUL and preserve the high bytes of ecx", |a| {
+        let mut again = a.create_label();
+        a.mov(eax, esi)?;
+        a.set_label(&mut again)?;
+        a.mov(cl, byte_ptr(eax))?;
+        a.inc(eax)?;
+        a.test(cl, cl)?;
+        a.jnz(again)?;
+        a.sub(eax, esi)?;
+        a.ret()
+    });
+    check_ir(
+        "zero_byte_scan",
+        vec![fun(&name, code, vec![])],
+        64,
+        &Hooks {
+            prep: &|k, ctx| {
+                let start = DATA + (k % 16) as u32;
+                ctx.cpu.regs.esi = start;
+                ctx.cpu.regs.ecx = 0xdeadbeef;
+                let len = [0, 1, 17, 79][k / 16];
+                for i in DATA..start {
+                    ctx.memory.write::<u8>(i, 0);
+                }
+                for i in 0..len {
+                    ctx.memory.write::<u8>(start + i, (i + 128) as u8);
+                }
+                ctx.memory.write::<u8>(start + len, 0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("call i32 @llvm.cttz.i32"), "{ll}");
+            assert!(ll.contains("load <16 x i8>"));
+        },
+    );
+}
+
+#[test]
+fn scan_with_counter() {
+    let (name, code) = case("scan has a live loop-carried count", |a| {
+        let mut again = a.create_label();
+        a.mov(eax, esi)?;
+        a.set_label(&mut again)?;
+        a.mov(cl, byte_ptr(eax))?;
+        a.inc(eax)?;
+        a.inc(ebx)?;
+        a.test(cl, cl)?;
+        a.jnz(again)?;
+        a.sub(eax, esi)?;
+        a.ret()
+    });
+    check_ir(
+        "scan_with_counter",
+        vec![fun(&name, code, vec![])],
+        2,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.memory.write::<u32>(DATA, 0x0003_0201);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(!ll.contains("@llvm.cttz.i32")),
+    );
+}

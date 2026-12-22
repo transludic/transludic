@@ -34,6 +34,8 @@ mod predicate;
 mod ranges;
 #[path = "llvm_reduce.rs"]
 mod reduce;
+#[path = "llvm_scan.rs"]
+mod scan;
 pub use indirect::Indirect;
 #[path = "llvm_leaf.rs"]
 mod leaf;
@@ -1092,6 +1094,7 @@ impl Lx<'_> {
                 }
                 self.check_loop_entry(e);
                 let mut args: Vec<_> = e.args.iter().map(|&a| self.val(a)).collect();
+                self.scan_prefix(e.to, &mut args);
                 self.reduce_prefix(e.to, &mut args);
                 self.edge(e.to, args);
             }
@@ -2490,6 +2493,9 @@ fn module_tc_inner(
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+    }
+    if s.contains("@llvm.cttz.i32") {
+        s += "declare i32 @llvm.cttz.i32(i32, i1 immarg)\n";
     }
     for kind in ["sadd", "ssub"] {
         let name = format!("@llvm.{kind}.with.overflow.i32");
