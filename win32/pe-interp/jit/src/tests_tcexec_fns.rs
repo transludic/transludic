@@ -4470,6 +4470,101 @@ fn tc_inline_leaf_vectors() {
 }
 
 #[test]
+fn tc_inline_guarded_tail() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = CODE + 2 * SPAN;
+    fn child(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.eax += ctx.depth;
+        let pc = ctx.pop32();
+        if ctx.cpu.regs.edx != 0 { DATA } else { pc }
+    }
+    let caller = lower_leaf(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.call(HELPER as u64)?;
+            a.ret()
+        }),
+    );
+    let helper = lower_leaf(
+        HELPER,
+        b(|a| {
+            let mut done = a.create_label();
+            let mut jump = a.create_label();
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.cmp(ebx, 1)?;
+            a.je(jump)?;
+            a.call(CHILD as u64)?;
+            a.ret()?;
+            a.set_label(&mut jump)?;
+            a.jmp(CHILD as u64)?;
+            a.set_label(&mut done)?;
+            a.inc(eax)?;
+            a.ret()
+        }),
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(HELPER, &helper)].into(),
+        &resolve,
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i32 @tcir_finish("));
+    assert!(!ll.contains("@tcir_call_nested"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&[CHILD].into()),
+        "tc_inline_guarded_tail",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(CHILD, child)],
+    );
+    // Three normal returns, three tail jumps or three nested calls.
+    // Both ways of reaching the child must see the helper's real depth.
+    for (mode, redirect, limit, target, amount, expected_sp) in [
+        (0, 0, 3, DONE, 3, STACK + 4),
+        (1, 0, 3, DONE, 9, STACK + 4),
+        (2, 0, 3, DONE, 9, STACK + 4),
+        (1, 1, 3, DATA, 3, STACK),
+        (2, 1, 3, DATA, 3, STACK - 4),
+        (1, 0, 2, HELPER, 0, STACK - 4),
+    ] {
+        unsafe { *m.limit = limit };
+        ctx.depth = 2;
+        ctx.unwinding = false;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.ecx = 2;
+        ctx.cpu.regs.ebx = mode;
+        ctx.cpu.regs.edx = redirect;
+        ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (target, amount, expected_sp)
+        );
+        assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
+    }
+}
+
+#[test]
 fn tc_inline_guarded_call() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;

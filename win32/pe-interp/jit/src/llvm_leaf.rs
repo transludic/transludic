@@ -65,6 +65,12 @@ const GUARDED_BLOCKS: usize = 10;
 /// call with a continuation, an independent RET path and forward edges.
 /// Only the nested call can observe its inlined caller's depth.
 pub(super) fn guarded(r: &Region) -> bool {
+    guarded_body(r, false)
+}
+
+/// A direct tail jump can dispatch through the runtime. Such helpers
+/// need a real depth frame and full exit handling even when inlined.
+pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
     if r.split || r.blocks.len() > GUARDED_BLOCKS {
         return false;
     }
@@ -94,6 +100,10 @@ pub(super) fn guarded(r: &Region) -> bool {
                 Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
                     returns |= bypass[i];
                 }
+                Op::Br(Target::Out(x))
+                    if allow_tail
+                        && x.kind == EXIT_JUMP
+                        && matches!(b.ops[x.pc as usize], Op::Const(t) if t != r.pc) => {}
                 Op::Call(c)
                     if !call
                         && c.cont.is_some_and(|to| to as usize > i)
@@ -282,7 +292,7 @@ pub(super) fn select<'a>(
         let looped = blocks
             .iter()
             .any(|i| back_edges.iter().any(|range| range.contains(i)));
-        let conditional = looped && guarded(r);
+        let conditional = looped && guarded_body(r, n >= 2);
         // A small rounding helper can read the control word set up
         // by the caller. Keep its full-stack case behind the TOP guard.
         if !exact
