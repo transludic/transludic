@@ -2816,3 +2816,77 @@ fn flat_same_is_code_same() {
     let flat = flat_code(&[take(&ctx, CODE, 16)]);
     assert!(!flat_same(&ctx, &flat[..flat.len() - 1]));
 }
+
+// The interpreter checks the architectural result but cannot distinguish an empty
+// scan from skipping the bank. Count the scans on this test's guest thread too.
+thread_local! {
+    static BANK_SCANS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+pub(super) fn bank_scan(bank: usize) {
+    BANK_SCANS.with(|scans| {
+        let mut counts = scans.get();
+        counts[bank] += 1;
+        scans.set(counts);
+    });
+}
+
+#[test]
+fn vec_skip_unused_banks() {
+    // Each region calls xmm_in and xmm_out once, plus one pair around DIV.
+    let n = VALS.len() * VALS.len();
+    for (program, expected) in [
+        (
+            case("scalar", |a| {
+                a.add(eax, ebx)?;
+                a.ret()
+            }),
+            [0; 4],
+        ),
+        (
+            case("x87 only", |a| {
+                a.fld(dword_ptr(esi))?;
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            }),
+            [0; 4],
+        ),
+        (
+            case("xmm7", |a| {
+                a.movd(eax, xmm7)?;
+                a.movd(xmm7, ebx)?;
+                a.ret()
+            }),
+            [n, 0, n, 0],
+        ),
+        (
+            case("mm7", |a| {
+                a.movd(eax, mm7)?;
+                a.movd(mm7, ebx)?;
+                a.ret()
+            }),
+            [0, n, 0, n],
+        ),
+        (
+            case("both across a fallback", |a| {
+                a.movd(xmm7, eax)?;
+                a.movd(mm7, ebx)?;
+                a.xor(edx, edx)?;
+                a.div(ecx)?; // ecx is 1..=5 in inits()
+                a.movd(ebx, xmm7)?;
+                a.movd(ecx, mm7)?;
+                a.ret()
+            }),
+            [2 * n; 4],
+        ),
+    ] {
+        let name = program.0.clone();
+        BANK_SCANS.set([0; 4]);
+        check(vec![program], false);
+        assert_eq!(
+            BANK_SCANS.get(),
+            expected,
+            "{name}: XMM/MMX in, XMM/MMX out"
+        );
+    }
+}

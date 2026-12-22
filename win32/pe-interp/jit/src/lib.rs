@@ -2047,13 +2047,23 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
             }
         }
     }
-    for r in (0..8).filter(|r| mask & 1 << r != 0) {
-        let v = ctx.cpu64.xmm[r].to_le_bytes();
-        unsafe {
-            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
-            std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
+    // Test a whole bank before scanning its lanes or building the MMX array.
+    if mask & 0xff != 0 {
+        #[cfg(test)]
+        tests_exec::bank_scan(0);
+        for r in (0..8).filter(|r| mask & 1 << r != 0) {
+            let v = ctx.cpu64.xmm[r].to_le_bytes();
+            unsafe {
+                let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+                std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
+            }
         }
     }
+    if mask & 0xff00 == 0 {
+        return;
+    }
+    #[cfg(test)]
+    tests_exec::bank_scan(1);
     let mm = mm_regs(&ctx.cpu.mmx);
     for r in (0..8).filter(|r| mask & 1 << (8 + r) != 0) {
         let v = mm[r].to_le_bytes();
@@ -2080,14 +2090,24 @@ fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
             }
         }
     }
-    for r in (0..8).filter(|r| mask & 1 << r != 0) {
-        let mut v = [0u8; 16];
-        unsafe {
-            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
-            std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 16);
+    // Test a whole bank before scanning its lanes or building the MMX array.
+    if mask & 0xff != 0 {
+        #[cfg(test)]
+        tests_exec::bank_scan(2);
+        for r in (0..8).filter(|r| mask & 1 << r != 0) {
+            let mut v = [0u8; 16];
+            unsafe {
+                let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+                std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 16);
+            }
+            ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
         }
-        ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
     }
+    if mask & 0xff00 == 0 {
+        return;
+    }
+    #[cfg(test)]
+    tests_exec::bank_scan(3);
     let m = &mut ctx.cpu.mmx;
     let regs = [
         &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
