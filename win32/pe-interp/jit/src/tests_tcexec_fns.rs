@@ -3267,6 +3267,58 @@ fn tc_pure_recurrence() {
 }
 
 #[test]
+fn tc_recursive_decision_tree() {
+    let _serial = crate::tests_exec::serial();
+    let body = b(|a| {
+        let mut entry = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut entry)?;
+        for i in 0..8 {
+            a.cmp(ecx, i)?;
+            a.je(done)?;
+        }
+        a.dec(ecx)?;
+        a.call(entry)?;
+        a.inc(eax)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let mut r = lower_leaf(CODE, body);
+    assert!(r.blocks.len() > 8);
+    let emit = |r: &ir::Region| {
+        let resolve = |pc| Some(format!("tcc_{pc:x}"));
+        let by_pc = [(CODE, r)].into();
+        llvm::module_tc_linked(r, &by_pc, &resolve, false, &Default::default()).0
+    };
+    let ll = emit(&r);
+    assert!(ll.contains("%active = alloca"));
+    assert!(ll.contains("switch i32 %pc_in"));
+    r.split = true;
+    assert!(!emit(&r).contains("%active = alloca"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&[CODE].into()),
+        "tc_recursive_decision_tree",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for n in [0u32, 3, 7, 8, 31] {
+        ctx.cpu.regs.ecx = n;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (DONE, n.saturating_sub(7), STACK + 4)
+        );
+        assert_eq!((ctx.depth, ctx.unwinding), (0, false));
+    }
+}
+
+#[test]
 fn tc_single_site_recursion() {
     let _serial = crate::tests_exec::serial();
     let body = b(|a| {

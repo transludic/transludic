@@ -3016,6 +3016,12 @@ fn primary_entry(r: &Region) -> Option<usize> {
             }
         }
     }
+    // A single recursive call can carry the registers around a backedge
+    // even in a larger decision tree. Only buy a second copy outside the
+    // usual short-function budget when the entire body qualifies.
+    if calls == 1 && !short && !r.split && mask == 0 && recurrence::self_loop(r, entry).is_some() {
+        return Some(entry);
+    }
     // Keep entry dispatch out of loops with several calls. A normal
     // return goes straight to its continuation. Only trampoline re-entry
     // needs the arbitrary-PC path and its independent register inputs.
