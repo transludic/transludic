@@ -24,6 +24,8 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
+#[path = "llvm_predicate.rs"]
+mod predicate;
 #[path = "llvm_ranges.rs"]
 mod ranges;
 #[path = "llvm_leaf.rs"]
@@ -962,6 +964,14 @@ impl Lx<'_> {
         }
     }
 
+    fn branch_if(&mut self, cond: &str, t: &Target) {
+        let (yes, no) = (self.fresh("t"), self.fresh("f"));
+        let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}");
+        self.label(yes);
+        self.target(t);
+        self.label(no);
+    }
+
     fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
         for v in range {
@@ -1558,14 +1568,8 @@ impl Lx<'_> {
                 }
                 Op::BrIf(c, t) => {
                     let c = self.val(*c);
-                    let (yes, no) = (self.fresh("t"), self.fresh("f"));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}c = icmp ne i32 {c}, 0\n  br i1 {me}c, label %{yes}, label %{no}"
-                    );
-                    self.label(yes);
-                    self.target(t);
-                    self.label(no);
+                    let _ = writeln!(self.body, "  {me}c = icmp ne i32 {c}, 0");
+                    self.branch_if(&format!("{me}c"), t);
                 }
                 Op::Br(t) => self.target(t),
                 Op::Call(c) => {

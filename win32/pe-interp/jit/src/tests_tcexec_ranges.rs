@@ -114,3 +114,50 @@ fn unsigned_division_quotient_boundary() {
         },
     );
 }
+
+#[test]
+fn x87_status_parity_branch() {
+    // C0 xor C2 is ordered less-than. Including TOP in the parity test
+    // makes this depend on an additional bit, so retain the integer chain.
+    for (name, mask) in [("x87_parity", 5), ("x87_parity_top", 13)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            a.fld(dword_ptr(esi))?;
+            a.add(esi, 4)?;
+            a.fcomp_2(st0, st1)?;
+            a.fnstsw(ax)?;
+            a.test(ah, mask)?;
+            a.jnp(again)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 5 };
+                    ctx.cpu.fpu.control = 0x027f;
+                    let first = [-1.0f32, 1.0, 2.0, f32::NAN][k % 4];
+                    let base = ctx.cpu.regs.esi;
+                    ctx.memory.write::<f32>(base, first);
+                    ctx.memory.write::<f32>(base + 4, 0.0);
+                    ctx.memory.write::<f32>(base + 8, 2.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("fcmp olt double"));
+                assert_eq!(
+                    hot.lines()
+                        .any(|l| l.contains("br i1") && l.contains("lt,")),
+                    mask == 5
+                );
+            },
+        );
+    }
+}

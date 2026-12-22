@@ -657,6 +657,10 @@ impl Lx<'_> {
                     self.r.pc
                 );
                 self.label(no);
+            } else if let Op::BrIf(cond, target) = op
+                && let Some(bit) = self.predicate(i, *cond)
+            {
+                self.branch_if(&bit, target);
             } else {
                 self.ops(i..i + 1, None);
             }
