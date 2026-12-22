@@ -586,12 +586,16 @@ thread_local! {
 }
 
 /// The tests' divide-error hook. The process has one (runtime::set_divide_error_hook, first
-/// caller wins), so it is the runtime's default except on a thread inside `with_div_mode`:
-/// tests that never ask for a mode see no difference, whichever runs first.
+/// caller wins), so every test that needs a handler installs this one (`install_div_hook`): on a
+/// thread inside `with_div_mode` it handles as the mode says; elsewhere it is tests_x87p's
+/// `handler`, which is the runtime's default unless that test has set a control word to resume
+/// with. Tests that never ask for either see no difference, whichever runs first. (Two hooks,
+/// one per test module, made the release jit run fail whichever lost the race: tests_x87p's
+/// resume test then hit the default's #DE panic.)
 fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     DIV_CALLS.set(DIV_CALLS.get() + 1);
     match DIV_MODE.get() {
-        DivMode::Default => runtime::default_divide_error(ctx, ip, next, zero),
+        DivMode::Default => crate::tests_x87p::handler(ctx, ip, next, zero),
         DivMode::Resume => {
             let r = &mut ctx.cpu.regs;
             r.eax = 0x600d_0000 | (ip & 0xffff);
@@ -612,11 +616,16 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     }
 }
 
+/// Installs the tests' divide-error hook (`div_hook`), once per process.
+pub(crate) fn install_div_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| runtime::set_divide_error_hook(div_hook));
+}
+
 /// `f` with this thread's divide errors handled as `mode` says (the hook installed first): the
 /// handler's calls meanwhile.
 pub(crate) fn with_div_mode(mode: DivMode, f: impl FnOnce()) -> u32 {
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| runtime::set_divide_error_hook(div_hook));
+    install_div_hook();
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {

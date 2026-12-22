@@ -344,7 +344,7 @@ fn a_fallback_control_word_change_is_seen_by_the_next_op() {
 /// while zero there is no handler (runtime default_divide_error), as for the other tests.
 static HANDLER_CW: AtomicU16 = AtomicU16::new(0);
 
-fn handler(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
+pub(crate) fn handler(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     match HANDLER_CW.load(Relaxed) {
         0 => runtime::default_divide_error(ctx, ip, next, zero),
         cw => {
@@ -368,7 +368,9 @@ fn a_handler_resume_control_word_change_is_seen_by_the_next_op() {
     runtime::set_x87_pc(true);
     let _serial = serial();
     let _reset = NoHandler;
-    runtime::set_divide_error_hook(handler);
+    // The process's one test hook (tests_tcexec div_hook), which runs `handler` outside
+    // with_div_mode.
+    crate::tests_tcexec::install_div_hook();
     each_muls(resumed);
 }
 
