@@ -2482,3 +2482,47 @@ fn jit_sahf() {
     ];
     crate::tests_exec::check(cases, true);
 }
+
+#[test]
+fn tc_partial_flags() {
+    check(
+        "tc_partial_flags",
+        vec![
+            fun(
+                "carry across a loop and direction across arithmetic",
+                b(|a| {
+                    let mut top = a.create_label();
+                    a.std()?;
+                    a.mov(ecx, 3)?;
+                    a.add(eax, edx)?;
+                    a.set_label(&mut top)?;
+                    a.adc(eax, ebx)?;
+                    a.dec(ecx)?;
+                    a.jnz(top)?;
+                    a.setb(dl)?;
+                    a.test(eax, eax)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+            fun(
+                "different live flags on either branch",
+                b(|a| {
+                    let mut taken = a.create_label();
+                    a.add(eax, ebx)?;
+                    a.jb(taken)?;
+                    a.setp(dl)?;
+                    a.test(edx, edx)?;
+                    a.ret()?;
+                    a.set_label(&mut taken)?;
+                    a.setle(dl)?;
+                    a.seto(dh)?;
+                    a.test(edx, edx)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+        ],
+        32,
+    );
+}

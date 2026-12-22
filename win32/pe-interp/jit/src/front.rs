@@ -527,8 +527,8 @@ fn liveness(f: &Formed) -> Vec<u32> {
             let (ss, exits) = &succs[bi];
             let mut out = if *exits { TRACKED } else { 0 };
             for &(s, polls) in ss {
-                // A back edge may poll: its exit needs the flags.
-                out |= if polls { TRACKED } else { live[s] };
+                // Only JIT back edges can exit through a poll.
+                out |= if polls && !f.tc { TRACKED } else { live[s] };
             }
             let v = used[bi] | (out & !def[bi]);
             if v != live[bi] {
@@ -964,8 +964,8 @@ impl Fe<'_> {
         self.applied = false;
     }
 
-    /// The state as block arguments (flags materialised when `flags_live`).
-    fn state(&mut self, flags_live: bool) -> [V; NP] {
+    /// The state as block arguments. Only internal edges may discard tracked flags.
+    fn state(&mut self, live: u32) -> [V; NP] {
         let mut s = [0; NP];
         for (k, r) in [
             Register::EAX,
@@ -984,22 +984,36 @@ impl Fe<'_> {
                 *x = self.reg32(r);
             }
         }
-        s[P_FLAGS as usize] = if flags_live {
-            self.cur_flags()
-        } else if self.f.tc {
-            // An intervening inc/dec may have materialised a whole *previous* flags
-            // word for its carry. Don't keep that arithmetic alive across a loop when
-            // no successor can observe it. Preserve DF and all other untracked bits.
-            let f = self.old_flags();
-            self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF))
-        } else {
+        let flags = if live == 0 {
             self.old_flags()
+        } else {
+            self.cur_flags()
+        };
+        s[P_FLAGS as usize] = if self.f.tc && live != TRACKED {
+            // Map iced's liveness bits to EFLAGS. Mask even a previous word
+            // materialised by inc/dec so LLVM can drop e.g. parity when only
+            // carry crosses an edge. DF and all untracked bits pass through.
+            let mut keep = !(CF | PF | ZF | SF | OF);
+            for (bit, mask) in [
+                (RflagsBits::CF, CF),
+                (RflagsBits::PF, PF),
+                (RflagsBits::ZF, ZF),
+                (RflagsBits::SF, SF),
+                (RflagsBits::OF, OF),
+            ] {
+                if live & bit != 0 {
+                    keep |= mask;
+                }
+            }
+            self.binc(Bin::And, flags, keep)
+        } else {
+            flags
         };
         s
     }
 
     fn exit(&mut self, kind: u32, at: u32, count: u32, pc: V, frame: u32, next: u32) -> Exit {
-        let state = self.state(true);
+        let state = self.state(TRACKED);
         Exit {
             kind,
             at,
@@ -1020,7 +1034,7 @@ impl Fe<'_> {
                     let t = self.c(pc);
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
-                let live = self.live.get(to).copied().unwrap_or(TRACKED) != 0;
+                let live = self.live.get(to).copied().unwrap_or(TRACKED);
                 Target::Block(Edge {
                     to: to as B,
                     args: self.state(live),
@@ -1066,7 +1080,7 @@ impl Fe<'_> {
     }
 
     fn fallback(&mut self, k: u32, count: u32) {
-        let state = self.state(true);
+        let state = self.state(TRACKED);
         self.emit(Op::Fallback {
             k,
             count,
@@ -1102,7 +1116,7 @@ impl Fe<'_> {
             Register::GS => 5,
             _ => 3,
         };
-        let state = self.state(true);
+        let state = self.state(TRACKED);
         self.emit(Op::RepStr {
             movs,
             size: string_size(i),
@@ -1330,7 +1344,7 @@ impl Fe<'_> {
                 // and the call's frame returns where the builtin returned (to the inline
                 // caller when that is the address its call pushed). Declined, the jump leaves.
                 let t = self.ind_target(i);
-                let state = self.state(true);
+                let state = self.state(TRACKED);
                 let done = self.emit(Op::Ext { target: t, state });
                 self.reload();
                 let declined = self.emit(Op::Eqz(done));
@@ -4680,7 +4694,7 @@ impl Fe<'_> {
                 };
                 let bad = self.emit(Op::Eqz(ok));
                 if self.f.tc {
-                    let state = self.state(true);
+                    let state = self.state(TRACKED);
                     self.emit(Op::DivError {
                         bad,
                         y,
@@ -5075,7 +5089,7 @@ impl Fe<'_> {
             // delivered in place as div's (Intel SDM vol. 2A AAM: #DE for an immediate of 0).
             Aam if i.immediate8() == 0 => {
                 let (bad, y) = (self.c(1), self.c(0));
-                let state = self.state(true);
+                let state = self.state(TRACKED);
                 self.emit(Op::DivError {
                     bad,
                     y,
