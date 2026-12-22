@@ -4748,15 +4748,31 @@ impl Fe<'_> {
                     lo,
                     d,
                 };
-                // Unsigned edx:eax / d fits in eax iff edx < d. Prove
-                // this before introducing a handler edge, so a nonfaulting
-                // divide need not break the surrounding x87 stack proof.
-                if self.f.tc && size == 4 && !signed {
-                    let high = match self.ops[hi as usize] {
-                        Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => Some(0),
-                        _ => self.const_of(hi),
+                // Prove that a 32-bit quotient fits before introducing a
+                // handler edge, so a nonfaulting divide need not break the
+                // surrounding x87 stack or register forwarding proofs.
+                if self.f.tc
+                    && size == 4
+                    && let Some(d) = self.const_of(d)
+                {
+                    let safe = if signed {
+                        // CDQ sign-extends this very dividend. Only a zero
+                        // divisor or INT_MIN / -1 can fault.
+                        d != 0
+                            && d != u32::MAX
+                            && matches!(
+                                self.ops[hi as usize],
+                                Op::Bin(Bin::ShrS, x, n) if x == lo && self.const_of(n) == Some(31)
+                            )
+                    } else {
+                        // Unsigned edx:eax / d fits iff edx < d.
+                        let high = match self.ops[hi as usize] {
+                            Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => Some(0),
+                            _ => self.const_of(hi),
+                        };
+                        high.is_some_and(|h| h < d)
                     };
-                    if matches!((high, self.const_of(d)), (Some(h), Some(d)) if h < d) {
+                    if safe {
                         let q = self.emit(div(DivPart::Quot));
                         let r = self.emit(div(DivPart::Rem));
                         self.set_reg(Register::EAX, q);

@@ -1789,6 +1789,45 @@ fn tc_divide_sign_extension() {
 }
 
 #[test]
+fn tc_divide_signed_constant() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    for (d, changed) in [
+        (1000, false),
+        (-3, false),
+        (0, false),
+        (-1, false),
+        (1, true),
+    ] {
+        let body = b(move |a| {
+            a.cdq()?;
+            if changed {
+                a.inc(eax)?;
+            }
+            a.mov(ecx, d)?;
+            a.idiv(ecx)?;
+            a.ret()
+        });
+        let fault = changed || d == 0 || d == -1;
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                "tc_divide_signed_constant",
+                vec![fun("IDIV by constant after CDQ", body, vec![])],
+                6,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.eax = [0, 1, -1, i32::MIN, i32::MAX, -2345][k] as u32;
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| assert_eq!(ll.contains("call i32 @tcir_divide_error"), fault),
+            );
+        });
+        assert_eq!(calls > 0, fault, "divisor {d}, changed {changed}");
+    }
+}
+
+#[test]
 fn tc_divide_pair_resume() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Force the zero-divisor case as well as large operands. Both divides
