@@ -476,3 +476,48 @@ fn tc_x87_window_scalar_addresses() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_chop() {
+    let (name, body) = case("PC=24 chop, products and sums of singles", |a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fsub(dword_ptr(esi + 8))?;
+        a.fld(dword_ptr(esi + 12))?;
+        a.fmul(dword_ptr(esi + 16))?;
+        a.faddp(st1, st0)?;
+        a.fst(dword_ptr(edi + 16))?;
+        a.fcom(dword_ptr(esi + 20))?;
+        a.fnstsw(ax)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        [0.31568, 0.86341, -2.542, 0.20317, 0.91624],
+        // Subtracting a tiny amount from 1 rounds back to 1 in f64,
+        // but PC=24 chop must return the preceding representable value.
+        [1., 1., 2f32.powi(-60), 0., 0.],
+        [f32::MAX, f32::MAX, 1., 1., 1.],
+        [f32::from_bits(1), f32::from_bits(1), 0., 0., 0.],
+        [-0., 1., 0., -0., 1.],
+        [f32::INFINITY, 0., 0., 1., 1.],
+        [1., 1., 1., f32::from_bits(0xff81_23ab), 2.],
+    ];
+    check_ir(
+        "tc_x87_window_chop",
+        vec![fun(&name, body, vec![])],
+        values.len() * 3,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = [0x0c7f, 0x007f, 0x027f][k / values.len()];
+                for (i, v) in values[k % values.len()].iter().enumerate() {
+                    ctx.memory.write::<f32>(DATA + 4 * i as u32, *v);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("label %single")),
+    );
+}

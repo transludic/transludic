@@ -200,6 +200,45 @@ struct Window {
 }
 
 impl Window {
+    /// No live-in x87 operands and only single-precision inputs. Every
+    /// intermediate therefore has at most 24 significant bits after chopping.
+    /// No writes until after the last operation that could restart the window.
+    fn chop_candidate(&self, ops: &[Op]) -> bool {
+        if self.upper != 8 {
+            return false;
+        }
+        let mut count = 0;
+        let mut stored = false;
+        for op in &ops[self.range.clone()] {
+            match *op {
+                Op::Store { .. } => stored = true,
+                Op::Param(_)
+                | Op::Const(_)
+                | Op::Load { .. }
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::X87(
+                    X87::PushF32(_)
+                    | X87::PushSt(_)
+                    | X87::Xch(_)
+                    | X87::SetSt(_)
+                    | X87::Pop
+                    | X87::St0F32
+                    | X87::Com(FSrc::St(_) | FSrc::F32(_)),
+                ) => (),
+                Op::X87(X87::Arith(
+                    FOp::Add | FOp::Sub | FOp::SubR | FOp::Mul,
+                    _,
+                    FSrc::F32(_) | FSrc::St(_),
+                )) if !stored => count += 1,
+                _ => return false,
+            }
+        }
+        count >= 4
+    }
+
     fn new(ops: &[Op], range: Range<usize>) -> Option<Self> {
         // Leave unrelated leading/trailing work in the caller.
         let is_x87 = |op: &Op| matches!(op, Op::X87(_));
@@ -472,6 +511,7 @@ fn windows(ops: &[Op]) -> Vec<Window> {
 /// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
 pub(super) struct Stack {
+    chop: bool,
     base: String,
     delta: i32,
     slots: BTreeMap<i32, (String, bool)>,
@@ -632,6 +672,7 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
+                chop: false,
                 base: base.into(),
                 delta: top,
                 slots: BTreeMap::new(),
@@ -680,6 +721,94 @@ impl Lx<'_> {
         self.ops(start..ops.len(), None);
     }
 
+    // A second fast path inside the outlined copy. Keep it out of the
+    // ordinary PC=53 path, including its control-word test.
+    fn chop_window(&mut self, w: &Window) {
+        let top = self.load_state(S_FTOP);
+        let cw = self.load_state(S_FCW);
+        let _ = writeln!(
+            self.body,
+            "  %mode = and i32 {cw}, 3840\n  %chop = icmp eq i32 %mode, 3072\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %chop, %room\n  br i1 %use, label %single, label %general",
+            w.lower,
+            w.upper - w.lower
+        );
+        self.label("single".into());
+        let _ = writeln!(
+            self.body,
+            "  %idx = zext i32 {top} to i64\n  %base = getelementptr double, ptr %vst, i64 %idx"
+        );
+        let mut stack = Stack {
+            chop: true,
+            base: "%base".into(),
+            delta: 0,
+            slots: BTreeMap::new(),
+        };
+        self.fast = w.range.clone();
+        self.ops(w.range.clone(), Some(&mut stack));
+        stack.flush(self, Some(&top), 0);
+        for (i, &v) in w.outputs.iter().enumerate() {
+            let val = self.val(v);
+            let _ = writeln!(
+                self.body,
+                "  %out{i}fast = getelementptr i32, ptr %x87out, i64 {i}\n  store i32 {val}, ptr %out{i}fast, align 4"
+            );
+        }
+        self.fast = 0..0;
+        self.body.push_str("  ret void\n");
+        self.label("general".into());
+    }
+
+    /// PC=24 keeps the exponent range. A product of two 24-bit operands
+    /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
+    /// which case the runtime checks the sign of the residual (round_cw).
+    /// Restart on exceptional values before any memory or state writes.
+    fn chop_result(&mut self, me: &str, op: FOp, a: &str, b: &str) -> String {
+        let good = self.fresh("finite");
+        let mask = -(1i64 << (53 - 24));
+        let _ = writeln!(
+            self.body,
+            r#"  {me}bits = bitcast double {me}r to i64
+  {me}exp = lshr i64 {me}bits, 52
+  {me}e = and i64 {me}exp, 2047
+  {me}bias = sub i64 {me}e, 1
+  {me}normal = icmp ult i64 {me}bias, 2046
+  {me}zero = fcmp oeq double {me}r, 0.0
+  {me}ok = or i1 {me}normal, {me}zero
+  br i1 {me}ok, label %{good}, label %general, !prof !5"#
+        );
+        self.label(good.clone());
+        let _ = writeln!(
+            self.body,
+            "  {me}high = and i64 {me}bits, {mask}\n  {me}cut = bitcast i64 {me}high to double"
+        );
+        if op == FOp::Mul {
+            return format!("{me}cut");
+        }
+        // SubR already exchanged the operands in fast_x87.
+        let op = if op == FOp::Add {
+            TC_X87_ADD
+        } else {
+            TC_X87_SUB
+        };
+        let (exact, done) = (self.fresh("residual"), self.fresh("chopped"));
+        let _ = writeln!(
+            self.body,
+            "  {me}edge = icmp eq i64 {me}bits, {me}high\n  br i1 {me}edge, label %{exact}, label %{done}"
+        );
+        self.label(exact.clone());
+        let cw = self.load_state(S_FCW);
+        let _ = writeln!(
+            self.body,
+            "  {me}fix = call double @tcir_x87(i32 {op}, i32 {cw}, double {a}, double {b})\n  br label %{done}"
+        );
+        self.label(done);
+        let _ = writeln!(
+            self.body,
+            "  {me}value = phi double [ {me}cut, %{good} ], [ {me}fix, %{exact} ]"
+        );
+        format!("{me}value")
+    }
+
     fn window(&mut self, w: Window) {
         let id = self.fresh("x87");
         let name = format!("x87_slow_{:x}_{id}", self.r.pc);
@@ -695,6 +824,9 @@ impl Lx<'_> {
         // so its input arguments and the values it computes have their usual names.
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
+        if w.chop_candidate(&self.r.blocks[self.bi].ops) {
+            self.chop_window(&w);
+        }
         self.ops(w.range.clone(), None);
         let _ = writeln!(
             self.slow,
@@ -735,6 +867,7 @@ impl Lx<'_> {
             "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
         );
         let mut stack = Stack {
+            chop: false,
             base: format!("%{id}base"),
             delta: 0,
             slots: BTreeMap::new(),
@@ -846,10 +979,23 @@ impl Lx<'_> {
             }
             X87::St0F32 => {
                 let v = st.get(self, 0);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}f = fptrunc double {v} to float\n  {me} = bitcast float {me}f to i32"
-                );
+                let _ = writeln!(self.body, "  {me}f = fptrunc double {v} to float");
+                if st.chop {
+                    // Handle overflow and the single subnormal range too.
+                    // Step back one float if nearest rounds away from zero.
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}back = fpext float {me}f to double
+  {me}rounded = call double @llvm.fabs.f64(double {me}back)
+  {me}abs = call double @llvm.fabs.f64(double {v})
+  {me}above = fcmp ogt double {me}rounded, {me}abs
+  {me}step = zext i1 {me}above to i32
+  {me}bits = bitcast float {me}f to i32
+  {me} = sub i32 {me}bits, {me}step"#
+                    );
+                } else {
+                    let _ = writeln!(self.body, "  {me} = bitcast float {me}f to i32");
+                }
             }
             X87::St0Lo | X87::St0Hi => {
                 let v = st.get(self, 0);
@@ -876,7 +1022,12 @@ impl Lx<'_> {
                     FOp::Div | FOp::DivR => "fdiv",
                 };
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
-                st.set(d, format!("{me}r"));
+                let result = if st.chop {
+                    self.chop_result(me, op, &a, &b)
+                } else {
+                    format!("{me}r")
+                };
+                st.set(d, result);
             }
             X87::Un(op) => {
                 let a = st.get(self, 0);
