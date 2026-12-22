@@ -144,7 +144,7 @@ pub(crate) fn query_session(
     const STATUS_SUCCESS: u32 = 0;
     const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
     const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
-    if handle != super::CURRENT_PROCESS_HANDLE {
+    if !super::selfproc::is_current(handle) {
         return None;
     }
     if size != 4 {

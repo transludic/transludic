@@ -279,7 +279,7 @@ pub fn SetThreadStackGuarantee(ctx: &mut Context, StackSizeInBytes: u32) -> bool
 // provenance: wine-informed dlls/kernelbase/process.c GetProcessId
 #[win32_derive::dllexport]
 pub fn GetProcessId(ctx: &mut Context, Process: u32) -> u32 {
-    if Process == super::process::CURRENT_PROCESS_HANDLE {
+    if super::selfproc::is_current(Process) {
         return super::GetCurrentProcessId(ctx);
     }
     // A child process (child.rs): the id CreateProcess reported.

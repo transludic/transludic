@@ -147,6 +147,7 @@ mod console_input;
 pub use console_input::*;
 mod console_inherit;
 pub use console_inherit::seed_inherited_console;
+pub(crate) mod selfproc;
 mod sysinfo2;
 pub use sysinfo2::*;
 mod waitreg;

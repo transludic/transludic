@@ -251,8 +251,8 @@ pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
 
-/// OpenProcess: the only process is the program (GetCurrentProcessId), opened as the
-/// current-process pseudo handle (CloseHandle accepts it; other processes aren't run here).
+/// OpenProcess: the only process is the program (GetCurrentProcessId), opened as a handle of
+/// its own with the access asked for (selfproc.rs; other processes aren't run here).
 /// Another id is ERROR_INVALID_PARAMETER, as Wine's NtOpenProcess of an unknown id
 /// (STATUS_INVALID_CID; tools/wineprobe/kernel32_push_missing.c).
 // provenance: wine-informed dlls/kernelbase/process.c OpenProcess
@@ -264,12 +264,13 @@ pub fn OpenProcess(
     bInheritHandle: bool,
     dwProcessId: u32,
 ) -> u32 {
-    let _ = (dwDesiredAccess, bInheritHandle);
+    let _ = bInheritHandle;
     if dwProcessId != kernel32::GetCurrentProcessId(ctx) {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    CURRENT_PROCESS_HANDLE
+    // Wine: server/process.c DECL_HANDLER(open_process) (a new handle, the access mapped)
+    super::selfproc::open(super::selfproc::map_access(dwDesiredAccess))
 }
 
 /// GetThreadContext: a handle that isn't a thread is ERROR_INVALID_HANDLE (Wine); another
@@ -471,6 +472,26 @@ pub fn DuplicateHandle(
         (ctx.thread_handle, true)
     } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
         (src, false) // the standard handles: no object, always open
+    } else if let Some(access) = super::selfproc::granted(src) {
+        // OpenProcess of this process: a new handle, with the same or the requested access.
+        // Wine: server/handle.c DECL_HANDLER(dup_handle) (DUPLICATE_SAME_ACCESS keeps it)
+        let access = if dwOptions & DUPLICATE_SAME_ACCESS != 0 {
+            access
+        } else {
+            super::selfproc::map_access(dwDesiredAccess)
+        };
+        let dup = super::selfproc::open(access);
+        if lpTargetHandle != 0
+            && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes())
+        {
+            super::selfproc::close(dup);
+            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+            return false;
+        }
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+            super::selfproc::close(src);
+        }
+        return true;
     } else if let Some(dup) = if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
         // A mutex, semaphore or timer: a handle with the requested access (issue 1654), one
         // more reference to the object.
@@ -611,7 +632,12 @@ pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
 pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> bool {
     // The program's own process (the CRT's abort path, or the end of a fatal error box) exits
     // as ExitProcess does; there are no other processes to end.
-    if hProcess == CURRENT_PROCESS_HANDLE {
+    if super::selfproc::is_current(hProcess) {
+        // Wine: server/process.c DECL_HANDLER(terminate_process) (PROCESS_TERMINATE)
+        if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_TERMINATE) {
+            kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+            return false;
+        }
         ExitProcess(ctx, uExitCode);
     }
     // A child process (child.rs) ends with uExitCode.
@@ -632,7 +658,7 @@ pub fn GetPriorityClass(_ctx: &mut Context, hProcess: HANDLE) -> u32 {
     // Wine: dlls/kernelbase/process.c GetPriorityClass (NtQueryInformationProcess): the
     // class SetPriorityClass set, NORMAL_PRIORITY_CLASS at first; a handle that isn't a
     // process is ERROR_INVALID_HANDLE (the only process here is the program itself).
-    if hProcess != CURRENT_PROCESS_HANDLE {
+    if !super::selfproc::is_current(hProcess) {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -658,7 +684,7 @@ pub fn SetPriorityClass(
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    if hProcess != CURRENT_PROCESS_HANDLE {
+    if !super::selfproc::is_current(hProcess) {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
@@ -800,7 +826,7 @@ fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> 
 // ProcessWow64Information: 0 in a 32-bit prefix)
 #[win32_derive::dllexport]
 pub fn IsWow64Process(ctx: &mut Context, hProcess: HANDLE, Wow64Process: u32) -> bool {
-    if hProcess != CURRENT_PROCESS_HANDLE {
+    if !super::selfproc::is_current(hProcess) {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
@@ -815,7 +841,7 @@ pub fn IsWow64Process(ctx: &mut Context, hProcess: HANDLE, Wow64Process: u32) ->
 // ProcessBasicInformation's ExitStatus)
 #[win32_derive::dllexport]
 pub fn GetExitCodeProcess(ctx: &mut Context, hProcess: u32, lpExitCode: u32) -> bool {
-    let code = if hProcess == CURRENT_PROCESS_HANDLE {
+    let code = if super::selfproc::is_current(hProcess) {
         259 // STILL_ACTIVE
     } else if let Some(state) = super::child::child_of(hProcess, false) {
         super::child::exit_code_or_active(&state)

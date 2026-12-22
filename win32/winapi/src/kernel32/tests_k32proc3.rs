@@ -312,3 +312,250 @@ fn call_named_pipe_of_no_pipe_fails() {
             .any(|(_, _, w, n)| w.contains("CallNamedPipe: named pipes aren't modelled") && *n > 0)
     );
 }
+
+/// OpenProcess(GetCurrentProcessId()) gives a handle of its own that holds the access asked
+/// for: VirtualAllocEx/VirtualFreeEx need PROCESS_VM_OPERATION, VirtualQueryEx
+/// PROCESS_QUERY_(LIMITED_)INFORMATION, ReadProcessMemory PROCESS_VM_READ, each else
+/// ERROR_ACCESS_DENIED; a refused VirtualFreeEx leaves the region for VirtualFree.
+// Wine: dlls/kernel32/tests/process.c test_OpenProcess (1828-1925; win8+ for the
+// QUERY_LIMITED VirtualQueryEx)
+#[test]
+fn open_process_of_this_process_checks_access() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::open_process_of_this_process_checks_access"
+        ),
+        || {
+            const ERROR_ACCESS_DENIED: u32 = 5;
+            const PROCESS_VM_OPERATION: u32 = 0x8;
+            const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const PROCESS_ALL_ACCESS_NT4: u32 = 0x1f_0fff;
+            const MEM_RESERVE: u32 = 0x2000;
+            const MEM_RELEASE: u32 = 0x8000;
+            const MEM_PRIVATE: u32 = 0x2_0000;
+            const PAGE_NOACCESS: u32 = 1;
+            let mut ctx = crate::test_util::context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            ctx.memory.null_page = false;
+            init_state(0x40_0000, 0..0);
+            let pid = GetCurrentProcessId(&mut ctx);
+            // Buffers in committed memory (ReadProcessMemory refuses an unmapped one).
+            let page = VirtualAllocEx(&mut ctx, 0xffff_ffff, 0, 0x1000, 0x3000, 4);
+            assert_ne!(page, 0);
+            let (buf, nread, info) = (page, page + 0x10, page + 0x100); // DWORD, SIZE_T, MBI
+            let read = |ctx: &mut runtime::Context, h: u32, at: u32| {
+                ctx.memory.write::<u32>(nread, 0xdead_beef);
+                set_last_error(0xdead_beef);
+                ReadProcessMemory(ctx, h, at, buf, 4, nread)
+            };
+
+            // Without PROCESS_VM_OPERATION: no allocation; reading is allowed.
+            let h = OpenProcess(
+                &mut ctx,
+                PROCESS_ALL_ACCESS_NT4 & !PROCESS_VM_OPERATION,
+                false,
+                pid,
+            );
+            assert_ne!(h, 0);
+            assert_ne!(h, 0xffff_ffff, "a handle of its own, not the pseudo handle");
+            set_last_error(0xdead_beef);
+            assert_eq!(
+                VirtualAllocEx(&mut ctx, h, 0, 0xfffc, MEM_RESERVE, PAGE_NOACCESS),
+                0
+            );
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+            assert!(read(&mut ctx, h, buf), "error {}", last_error());
+            assert_eq!(ctx.memory.read::<u32>(nread), 4);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+
+            // PROCESS_VM_OPERATION alone: allocate, but neither query nor read.
+            let h = OpenProcess(&mut ctx, PROCESS_VM_OPERATION, false, pid);
+            assert_ne!(h, 0);
+            let addr1 = VirtualAllocEx(&mut ctx, h, 0, 0xfffc, MEM_RESERVE, PAGE_NOACCESS);
+            assert_ne!(addr1, 0, "error {}", last_error());
+            set_last_error(0xdead_beef);
+            assert_eq!(VirtualQueryEx(&mut ctx, h, addr1, info, 28), 0);
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+            assert!(!read(&mut ctx, h, addr1));
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+            assert_eq!(ctx.memory.read::<u32>(nread), 0);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+
+            // PROCESS_QUERY_INFORMATION, then PROCESS_QUERY_LIMITED_INFORMATION: query, not free.
+            for access in [PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION] {
+                let h = OpenProcess(&mut ctx, access, false, pid);
+                assert_ne!(h, 0);
+                assert_eq!(
+                    VirtualQueryEx(&mut ctx, h, addr1, info, 28),
+                    28,
+                    "{access:#x}"
+                );
+                let f = |o: u32| ctx.memory.read::<u32>(info + o);
+                assert_eq!(
+                    [f(0), f(4), f(8), f(12), f(16), f(20), f(24)],
+                    [
+                        addr1,
+                        addr1,
+                        PAGE_NOACCESS,
+                        0x1_0000,
+                        MEM_RESERVE,
+                        0,
+                        MEM_PRIVATE
+                    ],
+                    "{access:#x}"
+                );
+                set_last_error(0xdead_beef);
+                assert!(!VirtualFreeEx(&mut ctx, h, addr1, 0, MEM_RELEASE));
+                assert_eq!(last_error(), ERROR_ACCESS_DENIED, "{access:#x}");
+                assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+                set_last_error(0xdead_beef);
+                assert!(
+                    !CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)),
+                    "closed once"
+                );
+            }
+            assert!(VirtualFree(&mut ctx, Ptr::new(addr1), 0, MEM_RELEASE));
+        },
+    );
+}
+
+/// The access an OpenProcess handle gets: generic rights mapped to process rights and the
+/// implied ones added, MAXIMUM_ALLOWED all of it.
+// Wine: server/process.c process_type generic mapping and process_map_access, server/handle.c
+// alloc_handle_no_access_check (MAXIMUM_ALLOWED)
+#[test]
+fn open_process_access_mapping() {
+    use super::selfproc::map_access;
+    assert_eq!(
+        map_access(0x400),
+        0x1400,
+        "QUERY_INFORMATION brings QUERY_LIMITED"
+    );
+    assert_eq!(
+        map_access(0x200),
+        0x2200,
+        "SET_INFORMATION brings SET_LIMITED"
+    );
+    assert_eq!(
+        map_access(0x28),
+        0x1028,
+        "VM_OPERATION | VM_WRITE bring QUERY_LIMITED"
+    );
+    assert_eq!(map_access(0x8), 0x8);
+    assert_eq!(
+        map_access(0x0200_0000),
+        0x1f_ffff,
+        "MAXIMUM_ALLOWED: PROCESS_ALL_ACCESS"
+    );
+    assert_eq!(map_access(0x1000_0000), 0x1f_ffff, "GENERIC_ALL");
+    assert_eq!(map_access(0x8000_0000), 0x2_1410, "GENERIC_READ");
+    assert_eq!(map_access(0x4000_0000), 0x2_3bea, "GENERIC_WRITE");
+    assert_eq!(map_access(0x2000_0000), 0x12_1001, "GENERIC_EXECUTE");
+}
+
+/// DuplicateHandle of an OpenProcess handle to this process: a new handle, with the source's
+/// access under DUPLICATE_SAME_ACCESS or else the access asked for; DUPLICATE_CLOSE_SOURCE
+/// closes the source.
+// Wine: server/handle.c DECL_HANDLER(dup_handle) (DUPLICATE_SAME_ACCESS, DUPLICATE_CLOSE_SOURCE);
+// expected values from MS docs DuplicateHandle (dwOptions) and process.c test_OpenProcess's
+// access rules
+#[test]
+fn duplicate_of_an_open_process_handle() {
+    in_own_process(
+        concat!(module_path!(), "::duplicate_of_an_open_process_handle"),
+        || {
+            const ME: u32 = 0xffff_ffff;
+            const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+            const DUPLICATE_SAME_ACCESS: u32 = 2;
+            const MEM_RESERVE: u32 = 0x2000;
+            const MEM_RELEASE: u32 = 0x8000;
+            let mut ctx = crate::test_util::context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            ctx.memory.null_page = false;
+            init_state(0x40_0000, 0..0);
+            let pid = GetCurrentProcessId(&mut ctx);
+            let page = VirtualAllocEx(&mut ctx, ME, 0, 0x1000, 0x3000, 4);
+            assert_ne!(page, 0);
+            let (out, info) = (page, page + 0x100);
+            let h = OpenProcess(&mut ctx, 0x400, false, pid); // PROCESS_QUERY_INFORMATION
+            assert_ne!(h, 0);
+
+            assert!(DuplicateHandle(
+                &mut ctx,
+                ME,
+                h,
+                ME,
+                out,
+                0x8,
+                false,
+                DUPLICATE_SAME_ACCESS
+            ));
+            let same = ctx.memory.read::<u32>(out);
+            assert!(same != 0 && same != h && same != ME, "{same:#x}");
+            assert_eq!(VirtualQueryEx(&mut ctx, same, page, info, 28), 28);
+            set_last_error(0xdead_beef);
+            assert_eq!(VirtualAllocEx(&mut ctx, same, 0, 0x1000, MEM_RESERVE, 1), 0);
+            assert_eq!(
+                last_error(),
+                5,
+                "the source's access, not the 0x8 asked for"
+            );
+
+            let opts = DUPLICATE_CLOSE_SOURCE;
+            assert!(DuplicateHandle(&mut ctx, ME, h, ME, out, 0x8, false, opts));
+            let vmop = ctx.memory.read::<u32>(out);
+            let a = VirtualAllocEx(&mut ctx, vmop, 0, 0x1000, MEM_RESERVE, 1);
+            assert_ne!(
+                a,
+                0,
+                "PROCESS_VM_OPERATION, asked for: error {}",
+                last_error()
+            );
+            assert_eq!(VirtualQueryEx(&mut ctx, vmop, page, info, 28), 0);
+            assert_eq!(last_error(), 5);
+            assert!(
+                !CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)),
+                "source closed"
+            );
+            for d in [same, vmop] {
+                assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(d)));
+            }
+            assert!(VirtualFree(&mut ctx, Ptr::new(a), 0, MEM_RELEASE));
+        },
+    );
+}
+
+/// The calls that take a process handle and act on this process accept an OpenProcess handle
+/// as they do GetCurrentProcess(); TerminateProcess needs PROCESS_TERMINATE.
+// Wine: dlls/kernelbase/process.c GetProcessId, GetExitCodeProcess (STILL_ACTIVE),
+// IsWow64Process, GetPriorityClass (NORMAL_PRIORITY_CLASS); server/process.c
+// DECL_HANDLER(terminate_process) (PROCESS_TERMINATE, else STATUS_ACCESS_DENIED)
+#[test]
+fn open_process_handle_names_this_process() {
+    in_own_process(
+        concat!(module_path!(), "::open_process_handle_names_this_process"),
+        || {
+            let mut ctx = crate::test_util::context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            ctx.memory.null_page = false;
+            init_state(0x40_0000, 0..0);
+            let pid = GetCurrentProcessId(&mut ctx);
+            let page = VirtualAllocEx(&mut ctx, 0xffff_ffff, 0, 0x1000, 0x3000, 4);
+            assert_ne!(page, 0);
+            let h = OpenProcess(&mut ctx, 0x1000, false, pid); // QUERY_LIMITED_INFORMATION
+            assert_eq!(GetProcessId(&mut ctx, h), pid);
+            assert!(GetExitCodeProcess(&mut ctx, h, page));
+            assert_eq!(ctx.memory.read::<u32>(page), 259, "STILL_ACTIVE");
+            assert!(IsWow64Process(&mut ctx, h, page + 4));
+            assert_eq!(GetPriorityClass(&mut ctx, h), 0x20);
+            set_last_error(0xdead_beef);
+            assert!(!TerminateProcess(&mut ctx, h, 3), "no PROCESS_TERMINATE");
+            assert_eq!(last_error(), 5);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+            set_last_error(0xdead_beef);
+            assert_eq!(GetProcessId(&mut ctx, h), 0, "closed");
+        },
+    );
+}

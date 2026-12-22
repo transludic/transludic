@@ -44,6 +44,7 @@ const MAX_WORDS: u32 = 0x4000;
 pub(crate) const STATUS_SUCCESS: u32 = 0;
 const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
 const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
 const STATUS_NO_MEMORY: u32 = 0xc000_0017;
@@ -658,14 +659,23 @@ enum Target {
 // provenance: wine-informed server/handle.c get_handle_obj (its statuses)
 // Wine: server/handle.c get_handle_obj: a handle (or a pseudo-handle, get_magic_handle: -2 is
 // the current thread) of another type is STATUS_OBJECT_TYPE_MISMATCH, no handle
-// STATUS_INVALID_HANDLE. No handle here names this process but the pseudo-handle:
-// OpenProcess(GetCurrentProcessId()) and DuplicateHandle(GetCurrentProcess()) both give it.
+// STATUS_INVALID_HANDLE. This process is the pseudo-handle (DuplicateHandle(GetCurrentProcess())
+// gives it back) or a handle OpenProcess(GetCurrentProcessId()) opened (selfproc.rs).
 fn target(process: u32) -> Target {
     const CURRENT_THREAD: u32 = 0xffff_fffe; // NtCurrentThread()
     match process {
         CURRENT_PROCESS => return Target::Own,
         CURRENT_THREAD => return Target::Bad(STATUS_OBJECT_TYPE_MISMATCH),
         _ => {}
+    }
+    // OpenProcess of this process: allocating, freeing and protecting need PROCESS_VM_OPERATION
+    // (Wine: server/thread.c queue_apc, APC_VIRTUAL_ALLOC/FREE/PROTECT...).
+    if let Some(access) = super::selfproc::granted(process) {
+        return if access & super::selfproc::PROCESS_VM_OPERATION != 0 {
+            Target::Own
+        } else {
+            Target::Bad(STATUS_ACCESS_DENIED)
+        };
     }
     let state = match super::lock().objects.get(crate::HANDLE::from_raw(process)) {
         Some(super::Object::Process(p)) if !p.thread => p.state.clone(),
@@ -828,9 +838,9 @@ pub(crate) fn status_error(status: u32) -> u32 {
         | STATUS_NOT_MAPPED_VIEW
         | STATUS_FREE_VM_NOT_AT_BASE
         | STATUS_MEMORY_NOT_ALLOCATED => 487, // ERROR_INVALID_ADDRESS
-        STATUS_ALREADY_COMMITTED | STATUS_PROCESS_IS_TERMINATING => 5, // ERROR_ACCESS_DENIED
-        STATUS_NOT_SUPPORTED => 50,     // ERROR_NOT_SUPPORTED
-        STATUS_UNSUCCESSFUL => 31,      // ERROR_GEN_FAILURE
+        STATUS_ALREADY_COMMITTED | STATUS_PROCESS_IS_TERMINATING | STATUS_ACCESS_DENIED => 5, // ERROR_ACCESS_DENIED
+        STATUS_NOT_SUPPORTED => 50, // ERROR_NOT_SUPPORTED
+        STATUS_UNSUCCESSFUL => 31,  // ERROR_GEN_FAILURE
         // STATUS_INVALID_PARAMETER(_3), STATUS_UNABLE_TO_FREE_VM, STATUS_INVALID_PAGE_PROTECTION
         _ => 87, // ERROR_INVALID_PARAMETER
     }
