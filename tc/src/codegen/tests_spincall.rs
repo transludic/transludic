@@ -78,3 +78,30 @@ fn a_callee_that_stores_or_calls_isnt_a_spin() {
     let (heads, _) = spins_of(&s2);
     assert!(heads.is_empty(), "{heads:?}");
 }
+
+/// IR mode (tcir.rs try_ir) gives the polling loop's head the same check: an Op::Spin heading
+/// its block at 0x1000, and none for a callee that stores.
+#[test]
+fn the_ir_of_a_loop_polling_a_reading_leaf_has_a_spin_check() {
+    use crate::ir::Op;
+    let spin_at_head = |state: &crate::State| {
+        let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+        let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+        let r = CodeGen::new(state, false, false, false)
+            .try_ir(f, &part, &state.blocks)
+            .map_err(|e| e.0)
+            .expect("lowered");
+        r.blocks
+            .iter()
+            .any(|b| b.pc == 0x1000 && b.ops.iter().any(|op| matches!(op, Op::Spin(false))))
+    };
+    let leaf = [
+        0x8b, 0x41, 0x18, 0x3b, 0x44, 0x24, 0x04, 0x0f, 0x94, 0xc0, 0xc2, 0x04, 0x00,
+    ];
+    assert!(spin_at_head(&poll(&leaf)), "no Op::Spin at the loop head");
+    let stores = [0x89, 0x41, 0x18, 0xc2, 0x04, 0x00];
+    assert!(
+        !spin_at_head(&poll(&stores)),
+        "a storing callee got Op::Spin"
+    );
+}
