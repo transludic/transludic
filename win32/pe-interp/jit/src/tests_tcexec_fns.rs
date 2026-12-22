@@ -2941,6 +2941,8 @@ fn tc_overlapping_jump_tables() {
 
 #[test]
 fn tc_x87_recurrence() {
+    // Control words with PC = 24: the default force (runtime x87_pc_scope), whatever other tests set.
+    let _pc = runtime::x87_pc_scope(false);
     let cases = (0..3)
         .map(|variant| {
             let body = b(move |a| {

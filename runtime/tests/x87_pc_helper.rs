@@ -26,7 +26,7 @@ fn helper_pc24_short_cut_only_when_pc_on() {
         "default, PC = 24, chop"
     );
     assert_eq!(third(0x087f), 0x3fd5_5555_5555_5556, "default, PC = 24, up");
-    runtime::set_x87_pc(true);
+    let _pc = runtime::x87_pc_scope(true);
     assert_eq!(third(0x0c7f), 0x3fd5_5555_4000_0000, "PC = 24 on, chop");
     assert_eq!(third(0x087f), 0x3fd5_5555_6000_0000, "PC = 24 on, up");
 }

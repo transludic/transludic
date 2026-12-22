@@ -896,10 +896,6 @@ pub const S_NEXT: u32 = 72;
 pub const S_POLL: u32 = 76;
 /// `Op::Ext`: the address the builtin returned to.
 pub const S_RES: u32 = 80;
-/// The x87 operation the host runs for a region (wasm.rs X87_EXT): its operands' bits (f64), and
-/// the result in S_X87A.
-pub const S_X87A: u32 = 96;
-pub const S_X87B: u32 = 104;
 /// Nonzero once the region stored into a page of compiled code (wasm.rs, Options::code_map):
 /// the host moves runtime::code_epoch on and clears it (lib.rs `exec`).
 pub const S_CW: u32 = 84;
@@ -915,6 +911,11 @@ pub const S_LEFT: u32 = 100;
 pub const S_SP: u32 = 104;
 /// The running region's index (lib.rs Jit::regions), which each region stores as it starts.
 pub const S_CUR: u32 = 108;
+/// The x87 operation the host runs for a region (wasm.rs X87_EXT): its operands' bits (f64), and
+/// the result in S_X87A. After the chain's words: none of the state struct's fields overlap
+/// (tests_state_layout.rs).
+pub const S_X87A: u32 = 112;
+pub const S_X87B: u32 = 120;
 /// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
 /// the registers such a region uses in and out around it (front.rs Stats::xmm).
 pub const S_XMM: u32 = 128;

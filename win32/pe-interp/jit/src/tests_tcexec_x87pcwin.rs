@@ -33,7 +33,7 @@ extern "C" fn x87_default(op: u32, cw: u32, a: f64, b: f64) -> f64 {
 
 #[test]
 fn tc_x87_pc_directed_default() {
-    runtime::set_x87_pc(true);
+    let _pc = runtime::x87_pc_scope(true);
     let _serial = crate::tests_exec::serial();
     // tests_tcexec_x87win's tc_x87_window_chop shape (a directed window: single inputs, three
     // operations, the window ending at fnstsw), as 1 * 1 - sub + 0 * 0.

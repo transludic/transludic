@@ -41,6 +41,8 @@ mod diffwin;
 #[cfg(test)]
 mod tests_chain;
 #[cfg(test)]
+mod tests_chain_x87exit;
+#[cfg(test)]
 mod tests_codewrite;
 #[cfg(test)]
 mod tests_defaults;
@@ -66,6 +68,8 @@ mod tests_lowered3;
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
+#[cfg(test)]
+mod tests_state_layout;
 #[cfg(test)]
 mod tests_storegroups;
 #[cfg(test)]

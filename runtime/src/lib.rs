@@ -119,10 +119,10 @@ pub use fpu::{
     ldmxcsr, set_faked,
 };
 pub use fpu_pc::{
-    NoticeFn, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw, set_x87_notice,
-    set_x87_pc, sqrt_slow, x87_add, x87_add_p, x87_cw_plain, x87_div, x87_div_p, x87_mul,
-    x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_sqrt, x87_sqrt_p, x87_sub,
-    x87_sub_p, x87_to_f32, x87_to_f32_p,
+    NoticeFn, X87PcScope, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw,
+    set_x87_notice, set_x87_pc, sqrt_slow, x87_add, x87_add_p, x87_cw_plain, x87_div, x87_div_p,
+    x87_mul, x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_pc_scope,
+    x87_sqrt, x87_sqrt_p, x87_sub, x87_sub_p, x87_to_f32, x87_to_f32_p,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};

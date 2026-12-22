@@ -19,7 +19,7 @@ fn exported() -> u16 {
 fn pc_force_is_exported_for_compiled_code() {
     assert_eq!(exported(), 0x200, "PC = 24 ignored by default");
     assert_eq!(exported(), runtime::x87_pc_force());
-    runtime::set_x87_pc(true);
+    let _pc = runtime::x87_pc_scope(true);
     assert_eq!(exported(), 0, "THESEUS_X87_PC=1");
     assert_eq!(exported(), runtime::x87_pc_force());
 }
