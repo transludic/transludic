@@ -340,7 +340,8 @@ impl Heap {
             for i in 0..GROUP_SLOTS {
                 mem.write::<u32>(g.wrapping_add(4).wrapping_add(i.wrapping_mul(slot)), BINNED);
             }
-            self.backend_free(mem, g);
+            let header = mem.read(g.wrapping_sub(4));
+            self.backend_free(mem, g, header);
         }
         true
     }

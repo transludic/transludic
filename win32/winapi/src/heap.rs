@@ -133,6 +133,14 @@ pub fn pool_stats() -> (u32, usize) {
     (pool.iter().map(|r| r.end - r.start).sum(), pool.len())
 }
 
+/// Result of validating a block. A regular segment block carries the
+/// header already read by the validator. Other blocks have their own
+/// allocation records (the big-block map or an LFH group).
+enum LiveBlock {
+    Regular(u32),
+    Other,
+}
+
 impl Heap {
     /// A heap of one fixed range (no growth).
     pub fn new(addr: u32, size: u32) -> Self {
@@ -355,9 +363,10 @@ impl Heap {
     /// Whether `addr` can be a block of this heap: a big block's address, or one whose header
     /// (the 4 bytes before it) is in a segment. Checked before a block's header is trusted.
     pub fn owns(&self, addr: u32) -> bool {
-        if self.big.borrow().contains_key(&addr) {
-            return true;
-        }
+        self.big.borrow().contains_key(&addr) || self.in_segment(addr)
+    }
+
+    fn in_segment(&self, addr: u32) -> bool {
         addr >= 4
             && self
                 .segments
@@ -369,24 +378,33 @@ impl Heap {
     /// Whether `addr` is a block of this heap that is allocated now: owned (`owns`), and neither
     /// waiting in a bin nor inside a free range (a freed block's address, issue 1409).
     pub fn is_live(&self, mem: &Memory, addr: u32) -> bool {
+        self.live_block(mem, addr).is_some()
+    }
+
+    fn live_block(&self, mem: &Memory, addr: u32) -> Option<LiveBlock> {
         if self.big.borrow().contains_key(&addr) {
-            return true;
+            return Some(LiveBlock::Other);
         }
         if let Some(live) = self.lfh_is_live(addr) {
-            return live;
+            return live.then_some(LiveBlock::Other);
         }
-        if !self.owns(addr) {
-            return false;
+        if !self.in_segment(addr) {
+            return None;
         }
         let at = addr.wrapping_sub(4);
-        if mem.read::<u32>(at) & BINNED != 0 {
-            return false;
+        let header = mem.read::<u32>(at);
+        if header & BINNED != 0 {
+            return None;
         }
         let f = self.freelist.borrow();
         let i = f.nodes.partition_point(|n| n.addr <= at);
-        !i.checked_sub(1)
+        if i.checked_sub(1)
             .and_then(|j| f.nodes.get(j))
             .is_some_and(|n| n.range().contains(&at))
+        {
+            return None;
+        }
+        Some(LiveBlock::Regular(header))
     }
 
     /// Whether `addr` is in one of the LFH's groups (tests).
@@ -608,6 +626,21 @@ impl Heap {
         true
     }
 
+    /// HeapFree validates before freeing, with no guest code in between.
+    /// Retain the classification locally so a regular block needn't repeat
+    /// the ownership, LFH and header checks.
+    pub(crate) fn free_live(&self, mem: &mut Memory, addr: u32) -> bool {
+        match self.live_block(mem, addr) {
+            Some(LiveBlock::Regular(header)) => {
+                self.padded.borrow_mut().remove(&addr);
+                self.free_regular(mem, addr, header);
+            }
+            Some(LiveBlock::Other) => self.free(mem, addr),
+            None => return false,
+        }
+        true
+    }
+
     pub fn free(&self, mem: &mut Memory, addr: u32) {
         self.padded.borrow_mut().remove(&addr);
         if self.lfh_free(mem, addr) {
@@ -622,21 +655,25 @@ impl Heap {
             log::error!("free of addr not on heap");
             return;
         }
-        let header = mem.read::<u32>(at);
+        let header = mem.read(at);
+        self.free_regular(mem, addr, header);
+    }
+
+    fn free_regular(&self, mem: &mut Memory, addr: u32, header: u32) {
         if header & BINNED == 0 {
             // (The size it was allocated with: Wine counts a bin's frees by its block size.)
             let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
             self.lfh_count(size, false);
         }
-        self.backend_free(mem, addr);
+        self.backend_free(mem, addr, header);
     }
 
     /// Free a block of the free list's, and give back the grown segment it was the last block
     /// of.
-    fn backend_free(&self, mem: &mut Memory, addr: u32) {
+    fn backend_free(&self, mem: &mut Memory, addr: u32, header: u32) {
         let at = addr.wrapping_sub(4);
         let large = self.freelist.borrow().large.contains(&at);
-        self.freelist.borrow_mut().free(mem, addr);
+        self.freelist.borrow_mut().free_header(mem, at, header);
         self.release_empty_segment(at, large);
     }
 
@@ -947,8 +984,12 @@ impl FreeList {
     }
 
     fn free(&mut self, mem: &mut Memory, addr: u32) {
-        let addr = addr - 4;
-        let header = mem.read::<u32>(addr);
+        let at = addr - 4;
+        let header = mem.read(at);
+        self.free_header(mem, at, header);
+    }
+
+    fn free_header(&mut self, mem: &mut Memory, addr: u32, header: u32) {
         if header & BINNED != 0 {
             log::warn!("ignoring double free");
             return;
@@ -1107,6 +1148,43 @@ mod tests {
         assert_eq!(heap.alloc(&mut mem, 1), small);
         assert_eq!(heap.alloc(&mut mem, BIN_MAX - 4), a);
         assert_eq!(heap.stats().1, before - 2 * BIN_MAX - ALIGN);
+    }
+
+    #[test]
+    fn checked_free_keeps_validation_and_padding() {
+        let mut mem = Memory::leak_new(0x20000);
+        let h = Heap::new(0x10000, 0x10000);
+        for p in [0, 1, 0x10000, 0x20004, u32::MAX] {
+            assert!(!h.free_live(&mut mem, p));
+        }
+        let a = h.alloc_padded(&mut mem, 5).unwrap();
+        let b = h.alloc(&mut mem, 1025);
+        let c = h.alloc(&mut mem, 1045);
+        for p in [a, b, c] {
+            assert!(h.is_live(&mem, p));
+            assert!(h.free_live(&mut mem, p));
+            assert!(!h.free_live(&mut mem, p));
+        }
+        assert!(!h.free_live(&mut mem, c)); // interior of the coalesced range
+        assert_eq!(h.alloc(&mut mem, 5 + PADDING), a);
+        assert_eq!(h.size(&mut mem, a), 5 + PADDING);
+    }
+
+    #[test]
+    fn checked_free_rejects_invalid_group_pointers() {
+        let mut mem = Memory::leak_new(0x20000);
+        let mut h = Heap::new(0x10000, 0x10000);
+        h.lfh = Some(Default::default());
+        for _ in 0..17 {
+            let p = h.alloc(&mut mem, 8);
+            assert!(h.free_live(&mut mem, p));
+        }
+        let p = h.alloc(&mut mem, 8);
+        assert!(h.in_lfh_group(p));
+        assert!(!h.free_live(&mut mem, p + 1));
+        assert!(h.free_live(&mut mem, p));
+        assert!(!h.free_live(&mut mem, p));
+        assert_eq!(h.alloc(&mut mem, 8), p);
     }
 
     #[test]
