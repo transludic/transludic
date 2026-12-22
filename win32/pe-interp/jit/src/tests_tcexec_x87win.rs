@@ -292,3 +292,41 @@ fn tc_x87_window_argument() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_status() {
+    let (name, body) = case("fnstsw observes a compare and pop in a loop", |a| {
+        let mut again = a.create_label();
+        a.set_label(&mut again)?;
+        a.fld1()?;
+        a.fldz()?;
+        a.fnstsw(word_ptr(edi))?;
+        a.fcomp_2(st0, st1)?;
+        a.fnstsw(ax)?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.fpu.st_top = if k == 0 { 8 } else { 5 };
+            ctx.cpu.fpu.control = 0x027f;
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_status",
+        vec![fun(&name, body, vec![])],
+        2,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("fcmp olt double"));
+            assert_eq!(windows(hot), 0);
+            assert_eq!(windows(ll), 3);
+        },
+    );
+}

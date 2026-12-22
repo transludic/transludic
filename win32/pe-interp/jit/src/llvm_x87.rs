@@ -292,10 +292,14 @@ pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
             if !barrier(op) {
                 continue;
             }
-            let (Op::BrIf(_, target) | Op::Br(target)) = op else {
-                // Includes all operations that can change the control word or change
-                // TOP other than the pushes and pops accounted for in Window::new.
-                return None;
+            let target = match op {
+                Op::BrIf(_, target) | Op::Br(target) => Some(target),
+                // fnstsw observes the preceding compare and its pops. Keep it
+                // as a window boundary so fixed_block flushes TOP first.
+                Op::LoadState(S_FCC | S_FTOP) => None,
+                // Reject anything that can change the control word or TOP
+                // outside the pushes and pops accounted for in Window::new.
+                _ => return None,
             };
             if ops[start..j].iter().any(|op| matches!(op, Op::X87(_))) {
                 let w = Window::new(ops, start..j)?;
@@ -309,7 +313,7 @@ pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
                 windows += 1;
             }
             start = j + 1;
-            if let Target::Block(e) = target {
+            if let Some(Target::Block(e)) = target {
                 let to = e.to as usize;
                 back_edge |= to <= i;
                 if tops[to].is_none() {
