@@ -720,6 +720,10 @@ struct Fe<'a> {
     ops: Vec<Op>,
     regs: [Option<V>; 8],
     flags: Option<V>,
+    /// (packed arithmetic result, word before this chain of arithmetic).
+    /// Both words agree on every untracked bit. A non-arithmetic update
+    /// changes the SSA index and automatically invalidates this shortcut.
+    flag_base: Option<(V, V)>,
     pending: Option<Pending>,
     /// `pending` is already folded into `flags`. Set only by `cur_flags`, cleared by every new
     /// pending computation (`set_pending`). It was the folded computation's result value, which
@@ -953,9 +957,17 @@ impl Fe<'_> {
         let old = self.old_flags();
         let kept = self.binc(Bin::And, old, !mask);
         let f = self.bin(Bin::Or, kept, bits);
+        self.flag_base = Some((f, self.untracked_source(old)));
         self.flags = Some(f);
         self.applied = true;
         f
+    }
+
+    fn untracked_source(&self, word: V) -> V {
+        match self.flag_base {
+            Some((result, base)) if word == result => base,
+            _ => word,
+        }
     }
 
     /// A new flag computation, not yet in `flags`.
@@ -989,7 +1001,16 @@ impl Fe<'_> {
         } else {
             self.cur_flags()
         };
-        s[P_FLAGS as usize] = if self.f.tc && live != TRACKED {
+        s[P_FLAGS as usize] = if self.f.tc && live == 0 {
+            // A masked PHI can still carry the previous trip's entire
+            // arithmetic chain. Forward the original word when possible.
+            let base = self.untracked_source(flags);
+            if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) {
+                base
+            } else {
+                self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
+            }
+        } else if self.f.tc && live != TRACKED {
             // Map iced's liveness bits to EFLAGS. Mask even a previous word
             // materialised by inc/dec so LLVM can drop e.g. parity when only
             // carry crosses an edge. DF and all untracked bits pass through.
@@ -5336,6 +5357,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             ops: Vec::new(),
             regs: [None; 8],
             flags: None,
+            flag_base: None,
             pending: None,
             applied: false,
             from_state: false,

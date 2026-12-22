@@ -2616,3 +2616,27 @@ fn tc_dirty_registers() {
         },
     );
 }
+
+#[test]
+fn tc_dead_flags_loop() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.add(eax, 16)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_dead_flags_loop",
+        vec![fun("carry only needed on loop exit", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let flags = ll.lines().find(|l| l.contains("%b1_p8 = phi")).unwrap();
+            assert!(flags.contains("[ %b1_p8,"), "{flags}");
+        },
+    );
+}
