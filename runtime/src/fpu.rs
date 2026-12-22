@@ -245,6 +245,16 @@ impl FPU {
         }
     }
 
+    /// fxtract: st(0) split into its exponent, left in st(1), and its significand, pushed: in
+    /// [1, 2) with st(0)'s sign. Zero: the exponent -inf, the significand the zero (the masked
+    /// zero-divide); infinity: +inf and the infinity; NaN: the NaN twice (Intel SDM vol. 2A
+    /// FXTRACT). A double's subnormal is an 80-bit normal: its exponent is exact.
+    pub fn fxtract(&mut self) {
+        let (sig, exp) = fxtract_parts(self.get(0));
+        self.set(0, exp);
+        self.push(sig);
+    }
+
     /// Whether the control word rounds to nearest, as it does unless a program changes it.
     #[inline(always)]
     fn rounds_to_nearest(&self) -> bool {
@@ -955,6 +965,69 @@ impl crate::Context {
             |j| tags >> (2 * j) & 3 != TAG_EMPTY,
             Some((&regs, &mut cpu.mmx)),
         );
+    }
+}
+
+/// fxtract's (significand, exponent) of `x` (FPU::fxtract).
+pub fn fxtract_parts(x: f64) -> (f64, f64) {
+    if x == 0.0 {
+        return (x, f64::NEG_INFINITY);
+    }
+    if x.is_nan() {
+        return (x, x);
+    }
+    if x.is_infinite() {
+        return (x, f64::INFINITY);
+    }
+    let bits = x.to_bits();
+    let frac = (1u64 << 52) - 1;
+    let (mut e, mut m) = (((bits >> 52) & 0x7ff) as i32, bits & frac);
+    if e == 0 {
+        // A subnormal: normalised, the leading one at bit 52.
+        let sh = m.leading_zeros() - 11;
+        m = (m << sh) & frac;
+        e = 1 - sh as i32;
+    }
+    let sig = f64::from_bits(bits & (1 << 63) | 1023 << 52 | m);
+    (sig, (e - 1023) as f64)
+}
+
+/// The packed BCD integer indefinite fbstp stores for NaN, infinity or out of range (Intel SDM
+/// vol. 1 table 4-5).
+const BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
+
+impl crate::Context {
+    /// fbld: the 18-digit packed BCD integer at `addr` (low digit first, byte 9's bit 7 the
+    /// sign) pushed, rounded to the model's double (Intel SDM vol. 2A FBLD).
+    pub fn fbld(&mut self, addr: u32) {
+        let b: [u8; 10] = self.read_bytes(addr);
+        let mut n = 0u64;
+        for k in (0..9).rev() {
+            n = n * 100 + u64::from(b[k] >> 4) * 10 + u64::from(b[k] & 15);
+        }
+        let v = n as f64;
+        self.cpu.fpu.push(if b[9] & 0x80 != 0 { -v } else { v });
+    }
+
+    /// fbstp: st(0) rounded by the control word, stored as an 18-digit packed BCD integer (the
+    /// indefinite past 18 digits or for NaN and infinity), then popped (Intel SDM vol. 2A FBSTP).
+    pub fn fbstp(&mut self, addr: u32) {
+        let fpu = &self.cpu.fpu;
+        let r = fpu.round(fpu.get(0));
+        let b = if r.is_nan() || r.abs() >= 1e18 {
+            BCD_INDEFINITE
+        } else {
+            let mut n = r.abs() as u64;
+            let mut b = [0u8; 10];
+            for x in &mut b[..9] {
+                *x = (n % 10) as u8 | ((n / 10 % 10) as u8) << 4;
+                n /= 100;
+            }
+            b[9] = if r.is_sign_negative() { 0x80 } else { 0 };
+            b
+        };
+        self.write_bytes(addr, &b);
+        self.cpu.fpu.pop();
     }
 }
 

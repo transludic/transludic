@@ -25,110 +25,174 @@ pub(crate) const DONE: u32 = 0xE_E000;
 
 pub(crate) type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
 
-/// The JIT's statics (the engine's memory base, the code ranges): one test at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-/// The test thread that last took SERIAL, and when.
+/// The test thread holding SERIAL (the JIT's statics: the engine's memory base, the code
+/// ranges): one test at a time.
 static SERIAL_HOLDER: Holder = Mutex::new(None);
 
 /// The longest one holder may keep SERIAL while others wait: far longer than any one test
-/// holds it, so it only runs out when a holder never released it.
+/// holds it, so it only runs out when a live holder never released it (it hangs).
 const SERIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
 
-/// The thread holding a `lock_bounded` lock (its name and id), and since when; None while
-/// the lock is free. A guard leaked instead of dropped leaves its holder here.
-pub(crate) type Holder = Mutex<Option<(String, std::thread::ThreadId, std::time::Instant)>>;
+/// A `lock_bounded` lock: its holder, None while free. A guard leaked instead of dropped
+/// leaves its holder here.
+pub(crate) type Holder = Mutex<Option<Taker>>;
 
-/// One JIT test at a time (tests_ext and tests_flags too). A guard skipped instead of dropped
-/// (a non-local exit past its frame) would hang every later test, so the wait is bounded and
-/// names the last holder.
-pub(crate) fn serial() -> Bounded<'static> {
-    lock_bounded(&SERIAL, &SERIAL_HOLDER, SERIAL_WAIT)
+/// Who took a `lock_bounded` lock (thread name and id), when, and whether that thread is
+/// still running.
+#[derive(Clone)]
+pub(crate) struct Taker {
+    who: String,
+    id: std::thread::ThreadId,
+    at: std::time::Instant,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// A `lock_bounded` lock held: dropping it clears its holder, then unlocks.
+/// Cleared when its thread exits (thread-local destructors run after a panic too).
+struct Alive(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static ALIVE: Alive = Alive(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+}
+
+/// One JIT test at a time (tests_ext and tests_flags too). A guard skipped instead of dropped
+/// (a non-local exit past its frame: a panic unwinding through compiled code) must not fail
+/// every later test: the lock is taken over once its holder's thread has exited, and the wait
+/// on a live holder is bounded and names it.
+pub(crate) fn serial() -> Bounded<'static> {
+    lock_bounded(&SERIAL_HOLDER, SERIAL_WAIT)
+}
+
+/// A `lock_bounded` lock held: dropping it frees the lock if this thread still holds it.
 pub(crate) struct Bounded<'a> {
-    _guard: std::sync::MutexGuard<'a, ()>,
     holder: &'a Holder,
+    id: std::thread::ThreadId,
 }
 
 impl Drop for Bounded<'_> {
     fn drop(&mut self) {
-        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut h = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if h.as_ref().is_some_and(|t| t.id == self.id) {
+            *h = None;
+        }
     }
 }
 
-/// `m` locked (poison ignored), this thread recorded in `holder` until the guard drops.
-/// Panics naming the holder if, while this thread waits, one holder has kept `m` for `limit`,
-/// and at once if this thread holds it already (it would wait on itself).
-pub(crate) fn lock_bounded<'a>(
-    m: &'a Mutex<()>,
-    holder: &'a Holder,
-    limit: std::time::Duration,
-) -> Bounded<'a> {
+/// The lock `holder` taken (poison ignored) for this thread until the guard drops; taken over
+/// from a holder whose thread has exited without dropping its guard. Panics naming the holder
+/// if, while this thread waits, one live holder has kept it for `limit`, and at once if this
+/// thread holds it already (it would wait on itself).
+pub(crate) fn lock_bounded(holder: &Holder, limit: std::time::Duration) -> Bounded<'_> {
+    let me = std::thread::current();
     loop {
-        let g = match m.try_lock() {
-            Ok(g) => Some(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
+        let mut h = holder.lock().unwrap_or_else(|e| e.into_inner());
+        let free = match &*h {
+            None => true,
+            Some(t) if !t.alive.load(std::sync::atomic::Ordering::SeqCst) => {
+                eprintln!(
+                    "test lock: {} exited holding it (its guard skipped by a non-local exit); \
+                     taken over by {}",
+                    t.who,
+                    me.name().unwrap_or("unnamed")
+                );
+                true
+            }
+            Some(t) if t.id == std::thread::current().id() => {
+                panic!(
+                    "test lock taken again by {}, which holds it: it would wait on itself",
+                    t.who
+                )
+            }
+            Some(t) if t.at.elapsed() >= limit => panic!(
+                "test lock held for {limit:?}, last taken by {}: it hangs (its thread is still \
+                 running)",
+                t.who
+            ),
+            Some(_) => false,
         };
-        if let Some(g) = g {
-            let me = std::thread::current();
-            *holder.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-                me.name().unwrap_or("unnamed").to_string(),
-                me.id(),
-                std::time::Instant::now(),
-            ));
-            return Bounded { _guard: g, holder };
+        if free {
+            *h = Some(Taker {
+                who: me.name().unwrap_or("unnamed").to_string(),
+                id: me.id(),
+                at: std::time::Instant::now(),
+                alive: ALIVE.with(|a| a.0.clone()),
+            });
+            return Bounded {
+                holder,
+                id: me.id(),
+            };
         }
-        let last = holder.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((who, id, _)) = &last
-            && *id == std::thread::current().id()
-        {
-            panic!("test lock taken again by {who}, which holds it: it would wait on itself");
-        }
-        if let Some((who, _, _)) = last.filter(|(_, _, at)| at.elapsed() >= limit) {
-            panic!(
-                "test lock held for {limit:?}, last taken by {who}: its guard was never \
-                 dropped (a non-local exit past its frame) or it hangs"
-            );
-        }
+        drop(h);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
-/// A guard leaked by a thread that has exited fails the next taker within the limit, naming
-/// the thread that leaked it, instead of hanging the suite (the 8.5 h div-suite hang).
+/// A guard leaked by a thread that has exited (a panic through compiled code skipping its
+/// drop) is taken over by the next taker instead of failing every later test.
 #[test]
-fn lock_bounded_names_a_leaker() {
-    static M: Mutex<()> = Mutex::new(());
+fn lock_bounded_takes_over_from_a_leaker() {
     static H: Holder = Mutex::new(None);
-    let limit = std::time::Duration::from_millis(300);
+    let limit = std::time::Duration::from_secs(600);
     std::thread::Builder::new()
         .name("leaker".into())
-        .spawn(move || std::mem::forget(lock_bounded(&M, &H, limit)))
+        .spawn(move || std::mem::forget(lock_bounded(&H, limit)))
         .unwrap()
         .join()
         .unwrap();
-    let e = std::panic::catch_unwind(|| drop(lock_bounded(&M, &H, limit)))
-        .expect_err("the leaked lock times out");
+    let t0 = std::time::Instant::now();
+    let g = lock_bounded(&H, limit);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "waited on a dead holder"
+    );
+    let who = H.lock().unwrap().as_ref().map(|t| t.who.clone());
+    assert_eq!(who.as_deref(), std::thread::current().name());
+    drop(g);
+    assert!(H.lock().unwrap().is_none(), "the guard frees the lock");
+}
+
+/// A live holder that keeps the lock past the limit fails the waiter, naming the holder,
+/// instead of hanging the suite (the 8.5 h div-suite hang).
+#[test]
+fn lock_bounded_names_a_hanging_holder() {
+    static H: Holder = Mutex::new(None);
+    let limit = std::time::Duration::from_millis(300);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::Builder::new()
+        .name("hanger".into())
+        .spawn(move || {
+            let _g = lock_bounded(&H, limit);
+            held_tx.send(()).unwrap();
+            let _ = rx.recv();
+        })
+        .unwrap();
+    held_rx.recv().unwrap();
+    let e = std::panic::catch_unwind(|| drop(lock_bounded(&H, limit)))
+        .expect_err("the held lock times out");
+    tx.send(()).unwrap();
+    t.join().unwrap();
     let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(msg.contains("last taken by leaker"), "{msg}");
+    assert!(msg.contains("last taken by hanger"), "{msg}");
 }
 
 /// A thread that takes the lock it already holds fails at once instead of waiting on itself;
 /// taking it again after dropping it is fine.
 #[test]
 fn lock_bounded_refuses_reentry() {
-    static M: Mutex<()> = Mutex::new(());
     static H: Holder = Mutex::new(None);
     let limit = std::time::Duration::from_secs(600);
     let e = std::thread::Builder::new()
         .name("reentrant".into())
         .spawn(move || {
-            drop(lock_bounded(&M, &H, limit));
-            let _held = lock_bounded(&M, &H, limit);
-            drop(lock_bounded(&M, &H, limit));
+            drop(lock_bounded(&H, limit));
+            let _held = lock_bounded(&H, limit);
+            drop(lock_bounded(&H, limit));
         })
         .unwrap()
         .join()

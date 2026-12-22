@@ -293,7 +293,14 @@ mod tests {
         let (state, i) = super::super::tests_tcdos::instrs32(bytes);
         let mut cg = super::super::CodeGen::new(&state, false, false, false);
         cg.gen_instr(&i[0]).unwrap();
-        cg.buf.trim().to_string()
+        // The statement alone: gen_instr heads it with a `// address disassembly` line.
+        let code: Vec<&str> = cg
+            .buf
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect();
+        code.join("\n")
     }
 
     /// maskmovq, maskmovdqu, movdq2q and movq2dq: the statements the runtime's native tests run

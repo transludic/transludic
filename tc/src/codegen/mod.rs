@@ -375,8 +375,10 @@ impl<'a> CodeGen<'a> {
         }
         if instr.memory_index() != None {
             if instr.memory_index_scale() != 1 {
+                // Wrapping, as the address arithmetic around it (an index of 2^30 or more
+                // times 4 overflowed a debug build: xadd_tc.txt).
                 expr.push(format!(
-                    "({}*{})",
+                    "{}.wrapping_mul({})",
                     get_reg(instr.memory_index()),
                     instr.memory_index_scale()
                 ));

@@ -249,8 +249,13 @@ fn stubs(decls: &[String], tcc: usize) -> String {
 
 /// The module's .ll compiled with the stubs into a shared object, loaded.
 fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
-    let dir =
-        std::env::temp_dir().join(format!("theseus-jit-tcexec-{}-{name}", std::process::id()));
+    // A directory per load: dlopen of a path already open hands back that library.
+    static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "theseus-jit-tcexec-{}-{n}-{name}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let decls: Vec<String> = ll
         .lines()
@@ -589,7 +594,11 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
             r.ebx = r.ebx.wrapping_add(0x10);
             let data = r.esi.wrapping_add(0x34);
             ctx.cpu.flags.toggle(runtime::Flags::CF);
-            *ctx.cpu.fpu.st0() = 2.5;
+            // st(0), when the stack holds one (st_top 8: empty, the model's encoding).
+            let f = &mut ctx.cpu.fpu;
+            if let Some(x) = f.st.get_mut(f.st_top) {
+                *x = 2.5;
+            }
             ctx.cpu64.xmm[0] = 0x4040_0000;
             ctx.memory.write::<u32>(data, 9);
             Some(next)

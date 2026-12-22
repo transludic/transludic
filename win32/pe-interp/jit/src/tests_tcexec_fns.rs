@@ -275,7 +275,14 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
         eprintln!("{name}: no cc; skipped");
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("theseus-tcexec-{}-{name}", std::process::id()));
+    // A directory per load: dlopen of a path already open hands back that library, so a
+    // second module of the same name ran the first's code (tc_rep_bulk's 16 cases, all
+    // "tc_rep_bulk", ran the df-false movsb module; tc_rewritten_sites' counted build ran the
+    // uncounted one).
+    static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("theseus-tcexec-{}-{n}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut objs = Vec::new();
     for (k, text) in [ll, stubs].iter().enumerate() {
@@ -915,7 +922,8 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
                 assert_eq!(
                     (inline + helper + called, helper),
                     (STEPS.get(), h),
-                    "{}, run {k}: counted (all, helper) vs the interpreter's steps",
+                    "{}, run {k}: counted (all, helper) vs the interpreter's steps (inline \
+                     {inline}, callees {called})",
                     f.name
                 );
             }

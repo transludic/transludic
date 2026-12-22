@@ -1766,10 +1766,11 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fldln2 => ctx.cpu.fpu.push(std::f64::consts::LN_2),
         Fldl2t => ctx.cpu.fpu.push(std::f64::consts::LOG2_10),
         Fldlg2 => ctx.cpu.fpu.push(std::f64::consts::LOG10_2),
-        Fst | Fstp => {
+        // fstpnce: fstp st(i)'s alias at d9 d8+i (iced decodes df d0+i, df d8+i as Fstp).
+        Fst | Fstp | Fstpnce => {
             let v = st0(ctx);
             fpu_set(ctx, i, 0, v);
-            if m == Fstp {
+            if m != Fst {
                 ctx.cpu.fpu.pop();
             }
         }
@@ -1974,6 +1975,21 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         }
         Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
         Ffree => {}
+        // ffreep st(i): the register freed (no tags in the model), then a pop.
+        Ffreep => ctx.cpu.fpu.pop(),
+        // fneni, fndisi: the 8087's interrupt mask; no-ops from the 80287 on.
+        Fneni | Fndisi => {}
+        // fdecstp: TOP - 1 mod 8 (an empty stack's 8 is TOP 0, so 7).
+        Fdecstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top + 7) & 7,
+        Fxtract => ctx.cpu.fpu.fxtract(),
+        Fbld => {
+            let a = ea(ctx, i);
+            ctx.fbld(a);
+        }
+        Fbstp => {
+            let a = ea(ctx, i);
+            ctx.fbstp(a);
+        }
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
         Fninit => {
             ctx.cpu.fpu.set_control(0x037f);
@@ -2193,7 +2209,15 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     if is_wide(i)
         && !matches!(
             m,
-            Cvttps2pi | Cvtps2pi | Cvtpi2ps | Movdq2q | Movq2dq | Maskmovdqu
+            Cvttps2pi
+                | Cvtps2pi
+                | Cvtpi2ps
+                | Cvtpi2pd
+                | Cvtpd2pi
+                | Cvttpd2pi
+                | Movdq2q
+                | Movq2dq
+                | Maskmovdqu
         )
     {
         return xmm_int(ctx, i);
@@ -2265,6 +2289,26 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             };
             let v = m64(cvtps2pi(src, m == Cvtps2pi));
             mset(ctx, i, 0, v);
+        }
+        // The SSE2 forms between doubles and an MMX register (66 0f 2a, 66 0f 2d, 66 0f 2c):
+        // cvtpi2pd writes the whole XMM register; cvt(t)pd2pi reads all 128 bits.
+        #[cfg(feature = "x64")]
+        Cvtpi2pd => {
+            let src = match i.op1_kind() {
+                OpKind::Register => m64_to_u64(mget(ctx, i, 1)),
+                _ => get_mem64(ctx, i),
+            };
+            xmm_set_reg(ctx, i.op0_register(), cvtdq2pd(src as u128));
+        }
+        #[cfg(feature = "x64")]
+        Cvtpd2pi | Cvttpd2pi => {
+            let src = xget(ctx, i, 1);
+            let v = if m == Cvtpd2pi {
+                cvtpd2dq(src)
+            } else {
+                cvttpd2dq(src)
+            };
+            mset(ctx, i, 0, m64(v as u64));
         }
         #[cfg(feature = "x64")]
         Cvtpi2ps => {

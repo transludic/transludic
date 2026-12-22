@@ -511,9 +511,9 @@ fn rewritten_site_in_ir() {
         vec![c(0x1800, 4, 0xffff, 0xc381)]
     );
     assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
-    // mov [1802h], eax over `lea eax, [ecx+edx+5]; mov ecx, eax; inc edx`, from 1801h: 6 bytes
-    // in two compares, the displacement (1804h) left out; from inside the site, the
-    // instructions from there on.
+    // mov [1802h], eax over `lea eax, [ecx+edx+5]; mov ecx, eax; inc edx`, from 1801h: a site
+    // for each instruction it reaches (smc_sites merges overlapping spans, not adjacent ones),
+    // each compared without its displacement (1804h).
     let s = state(
         &[0xa3, 0x02, 0x18, 0x00, 0x00, 0xc3],
         &[
@@ -524,19 +524,37 @@ fn rewritten_site_in_ir() {
             (0x1805, &[0x8b, 0xc8, 0x42, 0xc3]),
         ],
     );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let site = &s.smc_sites[0];
-    assert_eq!((site.start, site.end), (0x1801, 0x1807));
+    let spans: Vec<(u32, u32)> = s.smc_sites.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(spans, vec![(0x1801, 0x1805), (0x1805, 0x1807)]);
     let cg = super::CodeGen::new(&s, false, false, false);
     assert_eq!(
-        cg.smc_byte_checks(site, 0x1801),
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1801),
+        vec![c(0x1801, 4, 0x00ff_ffff, 0x0011_448d)]
+    );
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[1], 0x1805),
+        vec![c(0x1805, 2, 0xffff, 0xc88b)]
+    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1801, 0x1805]));
+    assert_eq!(guards(&s, 0x1805), Ok(vec![0x1805]));
+    // One site over both (a constant store's variant grows a site so): 6 bytes in two compares;
+    // entered inside, the instructions from there on.
+    let both = crate::SmcSite {
+        start: 0x1801,
+        end: 0x1807,
+        variants: vec![vec![0x8d, 0x44, 0x11, 0x05, 0x8b, 0xc8]],
+    };
+    assert_eq!(
+        cg.smc_byte_checks(&both, 0x1801),
         vec![
             c(0x1801, 4, 0x00ff_ffff, 0x0011_448d),
             c(0x1805, 2, 0xffff, 0xc88b),
         ]
     );
-    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1801]));
-    assert_eq!(guards(&s, 0x1805), Ok(vec![0x1805]));
+    assert_eq!(
+        cg.smc_byte_checks(&both, 0x1805),
+        vec![c(0x1805, 2, 0xffff, 0xc88b)]
+    );
     let odd = crate::SmcSite {
         start: 0x1800,
         end: 0x1803,

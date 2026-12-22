@@ -55,6 +55,9 @@ impl Native {
             0x0f, 0x6f, 0x47, 0x20, // movq mm0, [rdi+32]
             0x0f, 0x6f, 0x4f, 0x28, // movq mm1, [rdi+40]
             0x8b, 0x47, 0x30, // mov eax, [rdi+48]
+            // A general register source is ecx (Form::reg_of(Gpr, 1)): pinsrw's (issue 2444:
+            // the host read whatever ecx held).
+            0x8b, 0x4f, 0x30, // mov ecx, [rdi+48]
         ];
         c.extend_from_slice(body);
         c.extend_from_slice(&[
@@ -67,7 +70,7 @@ impl Native {
             0xc3,
         ]);
         let at = page.put(&c);
-        // SAFETY: the bytes above are a SysV function of one pointer: it touches only rax, xmm0,
+        // SAFETY: the bytes above are a SysV function of one pointer: it touches only rax, rcx, xmm0,
         // xmm1, the x87/MMX state (emms at the end) and *rdi.
         Native(unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Regs)>(at) })
     }
@@ -386,21 +389,23 @@ impl Want {
     fn check(&self, k: usize, c: &Out) -> Vec<String> {
         let i = input(k);
         let f = &self.form;
-        let regs = |d: usize, s: u128, ms: u64| Regs {
+        // A general register source: ecx, or ebx in the (3, 3) run (the compiled run's g[1],
+        // g[3]).
+        let regs = |d: usize, s: u128, ms: u64, g: usize| Regs {
             d: i.x[d],
             s,
             md: i.mm[d],
             ms,
-            a: if f.d == Class::Gpr { 0 } else { i.g[1] as u64 },
+            a: if f.d == Class::Gpr { 0 } else { i.g[g] as u64 },
             flags: 0,
         };
         let runs = [
-            (0, self.reg.run(regs(0, i.x[1], i.mm[1])), "reg"),
+            (0, self.reg.run(regs(0, i.x[1], i.mm[1], 1)), "reg"),
             match &self.mem {
-                Some(n) => (2, n.run(regs(2, i.m, i.m as u64)), "mem"),
-                None => (2, self.reg.run(regs(2, i.x[1], i.mm[1])), "reg 2"),
+                Some(n) => (2, n.run(regs(2, i.m, i.m as u64, 1)), "mem"),
+                None => (2, self.reg.run(regs(2, i.x[1], i.mm[1], 1)), "reg 2"),
             },
-            (3, self.reg.run(regs(3, i.x[3], i.mm[3])), "same"),
+            (3, self.reg.run(regs(3, i.x[3], i.mm[3], 3)), "same"),
         ];
         let mut bad = Vec::new();
         for (n, (r, w, what)) in runs.into_iter().enumerate() {
@@ -665,6 +670,12 @@ fn tc_vector_forms_lowered() {
         if !info.is_instruction() || info.encoding() != EncodingKind::Legacy || !info.mode32() {
             continue;
         }
+        // fstcw, fstsw, finit, fclex, feni, fdisi: iced's encoder forms with fwait (9b) in
+        // front; its decoder reads the 9b as its own Wait, then the fn- form, so no decoded
+        // program holds them.
+        if info.fwait() {
+            continue;
+        }
         if !code
             .cpuid_features()
             .iter()
@@ -715,7 +726,8 @@ fn tc_vector_forms_lowered() {
                     }
                 }
             }
-            if mem && !has_mem {
+            // A memory-only form, the memory pass's already; a register-free one, only here.
+            if mem != has_mem {
                 continue;
             }
             if !known {
@@ -1236,4 +1248,126 @@ fn tc_native_maskmov_pages() {
         );
         n += 1;
     }
+}
+
+/// x87_input with packed BCD integers (fbld's operand) at [esi + 0x40], of up to 18 digits,
+/// and at [esi + 0x60], of up to 15: digits only (Intel SDM vol. 1 4.7: other nibbles are
+/// undefined), either sign. The second round-trips through the f64 model exactly (15 digits
+/// fit 53 bits); the first's 16 to 18 digits only through the hardware's 64-bit significand.
+fn bcd_input(k: usize) -> [u8; 0x100] {
+    let mut b = fisttp_input(k);
+    let mut r = 0xbcd ^ (k as u64) << 24;
+    for (at, most) in [(0x40, 18), (0x60, 15)] {
+        // A few digits, all of them or none.
+        let digits = [0, 1, 4, 15, most][(mix(&mut r) % 5) as usize];
+        b[at..at + 10].fill(0);
+        for d in 0..digits {
+            b[at + d / 2] |= ((mix(&mut r) % 10) as u8) << (4 * (d % 2));
+        }
+        b[at + 9] = if mix(&mut r) % 2 == 0 { 0 } else { 0x80 };
+    }
+    b
+}
+
+/// The rest of the x87 forms a program can hold (ticket 2444): fxtract; fbld and fbstp under
+/// every rounding control; fstp st(i)'s aliases fstp1 (d9 d8+i), fstp8 (df d0+i) and fstp9
+/// (df d8+i); ffreep st(0); fneni and fndisi; fdecstp's TOP; movnti beside them.
+#[test]
+fn tc_native_x87_more() {
+    let mut v = vec![
+        case("fxtract", |a| {
+            a.fninit()?;
+            a.fld(qword_ptr(esi))?;
+            a.fxtract()?;
+            a.fstp(qword_ptr(edi))?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.ret()
+        }),
+        case("fbld", |a| {
+            a.fninit()?;
+            a.fbld(tword_ptr(esi + 0x40))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fbld(tword_ptr(esi + 0x60))?;
+            a.fst(qword_ptr(edi + 0x8))?;
+            a.fbstp(tword_ptr(edi + 0x10))?;
+            a.ret()
+        }),
+        case("fstp aliases", |a| {
+            a.fninit()?;
+            for n in 0..4 {
+                a.fld(qword_ptr(esi + 8 * n))?;
+            }
+            // fstp1 st(1), fstp8 st(1), fstp9 st(0): each a pop.
+            a.db(&[0xd9, 0xd9, 0xdf, 0xd1, 0xdf, 0xd8])?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }),
+        case("ffreep st0", |a| {
+            a.fninit()?;
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.ffreep(st0)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }),
+        case("fneni fndisi", |a| {
+            a.fninit()?;
+            a.fld(qword_ptr(esi))?;
+            a.db(&[0xdb, 0xe0, 0xdb, 0xe1])?;
+            a.fnstsw(ax)?;
+            // TOP and C0-C3: the model keeps no exception flags (fld of a signaling NaN sets IE).
+            a.and(ax, 0x7f00)?;
+            a.mov(word_ptr(edi + 8), ax)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }),
+        case("fdecstp", |a| {
+            a.fninit()?;
+            a.fdecstp()?;
+            a.fnstsw(ax)?;
+            a.mov(word_ptr(edi), ax)?;
+            a.fninit()?;
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fdecstp()?;
+            a.fnstsw(ax)?;
+            a.and(ax, 0x7f00)?;
+            a.mov(word_ptr(edi + 8), ax)?;
+            a.fninit()?;
+            a.ret()
+        }),
+        case("movnti", |a| {
+            a.mov(eax, dword_ptr(esi + 0x28))?;
+            a.movnti(dword_ptr(edi + 4), eax)?;
+            a.ret()
+        }),
+    ];
+    for rc in 0..4u32 {
+        let cw = 0x037f | rc << 10;
+        v.push(case(format!("fbstp rc {rc}"), move |a| {
+            a.fninit()?;
+            a.mov(dword_ptr(edi + 0x40), cw)?;
+            a.fldcw(word_ptr(edi + 0x40))?;
+            a.fld(qword_ptr(esi))?;
+            a.fbstp(tword_ptr(edi))?;
+            a.fninit()?;
+            a.ret()
+        }));
+    }
+    whole("tc_native_x87_more", v, &bcd_input, 400);
+}
+
+/// cvtpi2pd, cvtpd2pi and cvttpd2pi: two dwords to doubles, two doubles to dwords rounded or
+/// truncated, the integer indefinite out of range (Intel SDM vol. 2A).
+#[test]
+fn tc_native_cvtpi_pd() {
+    native(
+        "tc_native_cvtpi_pd",
+        &[
+            (Cvtpi2pd_xmm_mmm64, &[]),
+            (Cvtpd2pi_mm_xmmm128, &[]),
+            (Cvttpd2pi_mm_xmmm128, &[]),
+        ],
+        400,
+    );
 }

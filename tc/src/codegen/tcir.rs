@@ -317,6 +317,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Jecxz
             | Jmp
             | Jne
+            | Lahf
             | Lddqu
             | Ldmxcsr
             | Lds
@@ -537,6 +538,20 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Xor
             | Xorpd
             | Xorps
+            // irx87 (2444): the remaining x87 and MMX/SSE2 forms (tests_tcexec_native
+            // tc_native_x87_more, tc_native_cvtpi_pd; tests_tcexec tc_movnti).
+            | Movnti
+            | Fstpnce
+            | Ffreep
+            | Fneni
+            | Fndisi
+            | Fdecstp
+            | Fxtract
+            | Fbld
+            | Fbstp
+            | Cvtpi2pd
+            | Cvtpd2pi
+            | Cvttpd2pi
     )
 }
 

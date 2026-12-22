@@ -610,6 +610,10 @@ pub enum FpuImage {
     // irsimd: fxsave, fxrstor's 512-byte image (x87, MMX, xmm0-7, MXCSR): operation words 8, 9.
     FxSave,
     FxRstor,
+    // fxtract, fbld, fbstp (the runtime's, on the state written back): 16, 17, 18.
+    Xtract,
+    Bld,
+    Bstp,
 }
 
 impl FpuImage {
@@ -623,6 +627,9 @@ impl FpuImage {
             FpuImage::Rstor(w) => (3, w),
             FpuImage::FxSave => return 8,
             FpuImage::FxRstor => return 9,
+            FpuImage::Xtract => return 16,
+            FpuImage::Bld => return 17,
+            FpuImage::Bstp => return 18,
         };
         k | (wide as u32) << 2
     }

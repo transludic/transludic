@@ -2563,7 +2563,9 @@ impl Fe<'_> {
                 let a4 = a(self, 4);
                 self.store(4, a4, hi);
             }
-            Fst_sti | Fstp_sti => {
+            // fstp1 (d9 d8+i) and fstp8/fstp9 (df d0+i, df d8+i): fstp st(i)'s aliases (iced
+            // Fstpnce_sti, Fstp_sti_DFD0, Fstp_sti_DFD8; runtime interp_isa.rs Fstp).
+            Fst_sti | Fstp_sti | Fstpnce_sti | Fstp_sti_DFD0 | Fstp_sti_DFD8 => {
                 self.emit(Op::X87(X87::SetSt(sti(0))));
             }
             Fstp_m80fp => {
@@ -2646,6 +2648,39 @@ impl Fe<'_> {
                 }
             }
             Fincstp => {}
+            // ffreep st(i): st(i) freed, then a pop; the model has no tags, so the pop
+            // (runtime interp_isa.rs Ffreep).
+            Ffreep_sti => {
+                self.emit(Op::X87(X87::Pop));
+            }
+            // fneni, fndisi: the 8087's interrupt mask; a no-op from the 80287 on (the host
+            // runs them as such: tc_native_x87_more).
+            Fneni | Fndisi => {}
+            // fdecstp: TOP - 1 mod 8 (Intel SDM vol. 2A FDECSTP), on the model's top
+            // (runtime fpu.rs FPU::decstp: physical register j is st[j], an empty stack's 8 is
+            // TOP 0).
+            Fdecstp => {
+                let top = self.emit(Op::LoadState(S_FTOP));
+                let t = self.binc(Bin::Add, top, 7);
+                let t = self.binc(Bin::And, t, 7);
+                self.emit(Op::StoreState(S_FTOP, t));
+            }
+            // fxtract, fbld, fbstp: the runtime's, on the state written back (tcir_fpu_image;
+            // runtime fpu.rs FPU::fxtract, Context::fbld, fbstp, which the interpreter runs).
+            Fxtract => {
+                let z = self.c(0);
+                self.emit(Op::FpuImage(FpuImage::Xtract, z));
+            }
+            Fbld_m80bcd | Fbstp_m80bcd => {
+                let a0 = a(self, 0);
+                let op = if c == Fbld_m80bcd {
+                    FpuImage::Bld
+                } else {
+                    FpuImage::Bstp
+                };
+                self.emit(Op::FpuImage(op, a0));
+                self.mem.clear();
+            }
             // irsimd: fisttp: st(0) truncated whatever RC says (the control word's RC set to
             // toward zero around the conversion), the integer indefinite out of range or for a
             // NaN, as fist; then the pop (runtime interp_isa.rs).
@@ -2721,6 +2756,9 @@ impl Fe<'_> {
                 | Fstp_m64fp
                 | Fstp_m80fp
                 | Fstp_sti
+                | Fstpnce_sti
+                | Fstp_sti_DFD0
+                | Fstp_sti_DFD8
                 | Fistp_m16int
                 | Fistp_m32int
                 | Fistp_m64int
@@ -3046,6 +3084,32 @@ impl Fe<'_> {
                     self.stores.push((addr, 4));
                 }
                 self.mem.clear();
+            }
+            // Two dwords to doubles, exact (Intel SDM vol. 2A CVTPI2PD; runtime sse.rs
+            // cvtdq2pd).
+            Cvtpi2pd_xmm_mmm64 => {
+                let (a, b) = (get(self, 1, 0), get(self, 1, 1));
+                let d = vr(i.op0_register());
+                self.xmm_used |= 1 << d;
+                self.emit(Op::Sd(Sd::Arith(SdOp::Mov, d, SdSrc::I32(a))));
+                self.emit(Op::Sd(Sd::ArithHi(SdOp::Mov, d, SdSrc::I32(b))));
+                for l in 0..4 {
+                    self.xmm[(d * 4 + l) as usize] = None;
+                }
+            }
+            // Two doubles to dwords in mm, rounded by MXCSR (nearest: not modelled) or
+            // truncated, the integer indefinite out of range (Intel SDM vol. 2A CVTPD2PI,
+            // CVTTPD2PI; runtime sse.rs cvtpd2dq, cvttpd2dq).
+            Cvtpd2pi_mm_xmmm128 | Cvttpd2pi_mm_xmmm128 => {
+                let near = i.code() == Cvtpd2pi_mm_xmmm128;
+                let v: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
+                let w: Vec<V> = (0..2)
+                    .map(|q| {
+                        let s = SdSrc::Mem(v[2 * q], v[2 * q + 1]);
+                        self.emit(Op::Sd(Sd::ToI32(s, near)))
+                    })
+                    .collect();
+                put(self, &w);
             }
             // irsimd: two dwords to singles, to nearest even, in the low half; the high kept
             // (runtime sse.rs cvtpi2ps).
@@ -3930,7 +3994,9 @@ impl Fe<'_> {
             _ if x87_code(i.code()) => self.x87(i, addr),
             _ if sreg_code(i.code()) => self.sreg(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
-            Mov => {
+            // movnti: a store as mov's (the non-temporal hint is no-op in the model; runtime
+            // interp_isa.rs Movnti).
+            Mov | Movnti => {
                 let v = self.read(i, 1, size, addr);
                 self.write(i, 0, size, addr, v);
             }
@@ -4907,6 +4973,17 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            // ah = SF ZF 0 AF 0 PF 1 CF (Intel SDM vol. 2A LAHF), AF as 0: the flags model
+            // has no AF (runtime interp_isa.rs Lahf, Rust mode's misc.rs). The flags stay.
+            Lahf => {
+                let f = self.cur_flags();
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+                let bits = self.binc(Bin::And, f, SF | ZF | PF | CF);
+                let ah = self.binc(Bin::Or, bits, 2);
+                self.set_reg(Register::AH, ah);
+            }
             // One reading of the counter: eax its low half, edx its high (runtime interp_isa.rs
             // Rdtsc, Rust mode's `rdtsc()`); the flags stay.
             Rdtsc => {
@@ -5579,7 +5656,22 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Movsldup
                 | Mnemonic::Shufpd
                 | Mnemonic::Ucomiss
+                | Mnemonic::Lahf
+                | Mnemonic::Movnti
+                | Mnemonic::Fstpnce
+                | Mnemonic::Ffreep
+                | Mnemonic::Fneni
+                | Mnemonic::Fndisi
+                | Mnemonic::Fdecstp
+                | Mnemonic::Fxtract
+                | Mnemonic::Fbld
+                | Mnemonic::Fbstp
+                | Mnemonic::Cvtpi2pd
+                | Mnemonic::Cvtpd2pi
+                | Mnemonic::Cvttpd2pi
         )
+        && i.code() != Code::Fstp_sti_DFD0
+        && i.code() != Code::Fstp_sti_DFD8
         && i.code() != Code::Cmpsd_xmm_xmmm64_imm8
         && !vec_tc_code(i.code())
         && i.code() != Code::Fld_m80fp
@@ -5652,7 +5744,8 @@ pub fn supported(i: &Instruction) -> bool {
     }
     if !matches!(
         m,
-        Mov | Movzx
+        Mov | Movnti
+            | Movzx
             | Movsx
             | Add
             | Sub
@@ -5703,6 +5796,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Wait
             | Cld
             | Std
+            | Lahf
             | Sahf
             | Sfence
             | Lfence
@@ -6085,6 +6179,9 @@ fn vec_tc_code(c: Code) -> bool {
             | Movdq2q_mm_xmm
             | Movq2dq_xmm_mm
             | Cvtpi2ps_xmm_mmm64
+            | Cvtpi2pd_xmm_mmm64
+            | Cvtpd2pi_mm_xmmm128
+            | Cvttpd2pi_mm_xmmm128
             | Maskmovq_rDI_mm_mm
             | Maskmovdqu_rDI_xmm_xmm
     )
@@ -6254,6 +6351,16 @@ fn x87_code(c: Code) -> bool {
             | Fninit
             | Ffree_sti
             | Fincstp
+            | Fstpnce_sti
+            | Fstp_sti_DFD0
+            | Fstp_sti_DFD8
+            | Ffreep_sti
+            | Fneni
+            | Fndisi
+            | Fdecstp
+            | Fxtract
+            | Fbld_m80bcd
+            | Fbstp_m80bcd
             | Fisttp_m16int
             | Fisttp_m32int
             | Fisttp_m64int

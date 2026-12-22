@@ -13,7 +13,7 @@ use crate::tests_tcexec_fns::{CODE, Fun, SPAN, check, fun};
 
 /// The patched instructions, after the 5-byte call at CODE: (bytes, the offset of the constant
 /// the callee patches, which is a displacement (else the immediate), its size).
-const SECTION: [(&[u8], u32, bool, usize); 18] = [
+const SECTION: [(&[u8], u32, bool, usize); 19] = [
     // mov eax, [DATA+0x80] (moffs): DATA + (8k & 0x78).
     (&[0xa1, 0x80, 0x00, 0x0c, 0x00], 1, true, 4),
     // add eax, 0x12345678: edx.
@@ -24,8 +24,9 @@ const SECTION: [(&[u8], u32, bool, usize); 18] = [
     (&[0xb9, 0x44, 0x33, 0x22, 0x11], 1, false, 4),
     // mov ebx, [edi+0x80] (disp32): 4k & 0x7c.
     (&[0x8b, 0x9f, 0x80, 0x00, 0x00, 0x00], 2, true, 4),
-    // mov ebp, [edi+0x10] (disp8, sign-extended): -4k.
-    (&[0x8b, 0x6f, 0x10], 2, true, 1),
+    // lea ebp, [edi+0x10] (disp8, sign-extended): -4k (lea: the address itself, so zero
+    // extension shows whatever memory holds).
+    (&[0x8d, 0x6f, 0x10], 2, true, 1),
     // sub ax, 0x1234: dx.
     (&[0x66, 0x2d, 0x34, 0x12], 2, false, 2),
     // shld edx, eax, 1: k + 3.
@@ -46,8 +47,11 @@ const SECTION: [(&[u8], u32, bool, usize); 18] = [
     (&[0xc8, 0x10, 0x00, 0x00], 1, false, 2),
     // mov edi, esp; leave
     (&[0x89, 0xe7, 0xc9], 0, false, 0),
-    // shl eax, 1: k, so 0 (no flag changes: shld's stay) in the first run. The last to set
-    // flags.
+    // jmp +0: the shl heads a block, so the flags it keeps at count 0 come in from the block
+    // before (live across the edge: a patched count defines no flags).
+    (&[0xeb, 0x00], 0, false, 0),
+    // shl eax, 1: k, so 0 (no flag changes: shld's and rcr's stay) in the first run. The last
+    // to set flags.
     (&[0xc1, 0xe0, 0x01], 2, false, 1),
     // pop esi; ret
     (&[0x5e, 0xc3], 0, false, 0),
@@ -119,7 +123,7 @@ fn tc_patched_operands() {
         a.lea(ecx, ptr(ebx * 2 + 3))?;
         a.mov(byte_ptr(at(13)), cl)?;
         a.mov(word_ptr(at(14)), dx)?;
-        a.mov(byte_ptr(at(16)), bl)?;
+        a.mov(byte_ptr(at(17)), bl)?;
         a.ret()
     });
     let f = Fun {

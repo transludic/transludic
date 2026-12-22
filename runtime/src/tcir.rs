@@ -278,6 +278,10 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
     match op {
         8 => return ctx.fxsave(addr),
         9 => return ctx.fxrstor(addr),
+        // fxtract, fbld, fbstp (ir::FpuImage::Xtract, Bld, Bstp): the interpreter's.
+        16 => return ctx.cpu.fpu.fxtract(),
+        17 => return ctx.fbld(addr),
+        18 => return ctx.fbstp(addr),
         _ => {}
     }
     match op & 3 {

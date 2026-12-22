@@ -5,8 +5,9 @@
 //! Every run compares three whole pages, so a byte written beside the selected ones shows. The
 //! destination starts at each offset around a page boundary; masks are all zero, all set, the
 //! sign bits alone, everything but them, and random. Segment overrides: ds is the default's own
-//! (the host's 64-bit code ignores it, bases being 0), and fs is matched by the host's gs with
-//! the same base.
+//! (the host's 64-bit code ignores it, bases being 0); fs's base the guest adds, and the host
+//! stores to the flat address that names (as theseus-jit's tc_native_maskmov_pages: setting a
+//! host gs base, arch_prctl(ARCH_SET_GS), is refused where the build queue runs).
 
 use std::arch::asm;
 
@@ -45,17 +46,6 @@ const SEGS: [Seg; 5] = [
     Seg::Di,
 ];
 
-fn set_gs(base: u64) {
-    let mut r = 158u64; // arch_prctl
-    // SAFETY: ARCH_SET_GS (0x1001): the thread's gs base, which x86-64 user code here (libc,
-    // std) doesn't use.
-    unsafe {
-        asm!("syscall", inout("rax") r, in("rdi") 0x1001u64, in("rsi") base,
-            out("rcx") _, out("r11") _, options(nostack))
-    };
-    assert_eq!(r, 0, "arch_prctl(ARCH_SET_GS)");
-}
-
 /// The host's maskmovq (`wide` false) or maskmovdqu of `v` by `mask` to `p`[at].
 fn native(p: &mut Pages, at: usize, seg: Seg, wide: bool, v: u128, mask: u128) {
     assert!(at + 16 <= LEN);
@@ -80,13 +70,9 @@ fn native(p: &mut Pages, at: usize, seg: Seg, wide: bool, v: u128, mask: u128) {
         };
     }
     match seg {
-        Seg::Default | Seg::Di => go!("", to),
+        // fs: the flat address base + edi is `to` (the module comment).
+        Seg::Default | Seg::Di | Seg::Fs(_) => go!("", to),
         Seg::Ds => go!(".byte 0x3e\n", to),
-        Seg::Fs(base) => {
-            set_gs(base as i32 as i64 as u64);
-            go!(".byte 0x65\n", to.wrapping_sub(base as i32 as i64 as u64));
-            set_gs(0);
-        }
     }
 }
 
