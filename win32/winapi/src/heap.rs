@@ -426,7 +426,11 @@ impl Heap {
     pub fn stats(&self) -> (u32, u32, u32) {
         let f = self.freelist.borrow();
         let free = f.nodes.iter().map(|n| n.size).sum::<u32>()
-            + f.bins.iter().map(|(s, v)| s * v.len() as u32).sum::<u32>();
+            + f.bins
+                .iter()
+                .enumerate()
+                .map(|(i, v)| i as u32 * ALIGN * v.len() as u32)
+                .sum::<u32>();
         (f.size + self.big_blocks().1, free, f.top)
     }
 
@@ -718,7 +722,9 @@ impl Heap {
 #[derive(Default)]
 struct FreeList {
     nodes: Vec<FreeNode>,
-    bins: std::collections::HashMap<u32, Vec<u32>>,
+    /// Exact block size divided by ALIGN. At most BIN_MAX / ALIGN + 1
+    /// entries, allocated only through the largest size freed so far.
+    bins: Vec<Vec<u32>>,
     /// The headers of the live blocks allocated as large blocks (LARGE_BLOCK), which never grow
     /// in place (grow_in_place).
     large: std::collections::BTreeSet<u32>,
@@ -784,7 +790,11 @@ impl FreeList {
     fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
         let size = requested.checked_add(4 + SLACK)? & !SLACK;
         let header = size | (size - 4 - requested);
-        if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
+        if let Some(addr) = self
+            .bins
+            .get_mut((size / ALIGN) as usize)
+            .and_then(Vec::pop)
+        {
             mem.write::<u32>(addr, header);
             if let Some(busy) = &mut self.busy {
                 busy.insert(addr.wrapping_add(4));
@@ -807,7 +817,7 @@ impl FreeList {
         {
             Some(i) => i,
             None if !self.bins.is_empty() => {
-                for (_, addrs) in std::mem::take(&mut self.bins) {
+                for addrs in std::mem::take(&mut self.bins) {
                     for a in addrs {
                         let s = mem.read::<u32>(a) & !BINNED;
                         mem.write::<u32>(a, s);
@@ -915,7 +925,12 @@ impl FreeList {
                 return false;
             }
             let s = header & !BINNED;
-            let Some(bin) = self.bins.get_mut(&s) else {
+            // An arbitrary guest word must match the exact size, including
+            // the zero low bits, before we remove any adjacent block.
+            if s & SLACK != 0 {
+                return false;
+            }
+            let Some(bin) = self.bins.get_mut((s / ALIGN) as usize) else {
                 return false;
             };
             let Some(pos) = bin.iter().position(|&a| a == cur) else {
@@ -944,7 +959,11 @@ impl FreeList {
         let size = header & !SLACK;
         if size <= BIN_MAX {
             mem.write::<u32>(addr, size | BINNED);
-            self.bins.entry(size).or_default().push(addr);
+            let i = (size / ALIGN) as usize;
+            if i >= self.bins.len() {
+                self.bins.resize_with(i + 1, Vec::new);
+            }
+            self.bins[i].push(addr);
             return;
         }
         self.release(mem, addr);
@@ -1065,6 +1084,40 @@ mod tests {
         free.free(&mut mem, b);
         // 32 bytes left in the list; the two binned 16-byte blocks must coalesce for this.
         assert_eq!(free.alloc(&mut mem, HEAP_SIZE - 4), Some(BASE + 4));
+    }
+
+    #[test]
+    fn bins_keep_exact_sizes_lifo_and_stats() {
+        let mut mem = Memory::leak_new(0x20000);
+        let heap = Heap::new(0x10000, 0x10000);
+        let before = heap.stats().1;
+        let small = heap.alloc(&mut mem, 0);
+        let a = heap.alloc(&mut mem, BIN_MAX - 4);
+        let b = heap.alloc(&mut mem, BIN_MAX - 5);
+        let large = heap.alloc(&mut mem, BIN_MAX);
+        for p in [a, small, b, large] {
+            heap.free(&mut mem, p);
+        }
+        assert_eq!(heap.stats().1, before);
+        assert_eq!(heap.alloc(&mut mem, BIN_MAX - 6), b);
+        assert_eq!(heap.size(&mut mem, b), BIN_MAX - 6);
+        assert_eq!(heap.alloc(&mut mem, 1), small);
+        assert_eq!(heap.alloc(&mut mem, BIN_MAX - 4), a);
+        assert_eq!(heap.stats().1, before - 2 * BIN_MAX - ALIGN);
+    }
+
+    #[test]
+    fn binned_neighbor_requires_an_exact_header() {
+        let mut mem = make_memory();
+        let mut free = FreeList::new(BASE, HEAP_SIZE);
+        let a = alloc(&mut free, &mut mem, 12);
+        let b = alloc(&mut free, &mut mem, 12);
+        free.free(&mut mem, b);
+        mem.write(b - 4, BINNED | 17);
+        assert!(!free.grow_in_place(&mut mem, a - 4, 16, 32));
+        mem.write(b - 4, BINNED | 16);
+        assert!(free.grow_in_place(&mut mem, a - 4, 16, 32));
+        assert_ne!(alloc(&mut free, &mut mem, 12), b);
     }
 
     /// Snapshot of the free-list nodes as (addr, size) pairs.
