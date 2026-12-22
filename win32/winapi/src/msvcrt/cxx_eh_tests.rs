@@ -52,6 +52,14 @@ fn cdecl(ctx: &mut Context, f: fn(&mut Context) -> runtime::Cont, args: &[u32]) 
 /// slot, which then holds the caller's ebp, and leaves ebp there and esp at the frame.
 #[test]
 fn eh_prolog_frame() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::eh_prolog_frame"),
+        eh_prolog_frame_body,
+    );
+}
+
+fn eh_prolog_frame_body() {
     let mut ctx = ctx();
     let (fs, head) = (0x6000u32, 0x6100u32);
     ctx.cpu.regs.fs_base = fs;
@@ -83,6 +91,14 @@ fn eh_prolog_frame() {
 
 #[test]
 fn uncaught_exception_outside_a_throw() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::uncaught_exception_outside_a_throw"),
+        uncaught_exception_outside_a_throw_body,
+    );
+}
+
+fn uncaught_exception_outside_a_throw_body() {
     let mut ctx = ctx();
     wine_in(
         CXX1,
@@ -228,6 +244,14 @@ fn typeid_of_null_throws_bad_typeid() {
 /// dynamic_cast<void*> of NULL is NULL (no RTTI read).
 #[test]
 fn cast_to_void_of_null() {
+    // kernel32's state and process heap are process-wide: alone in a process (issue 2678).
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::cast_to_void_of_null"),
+        cast_to_void_of_null_body,
+    );
+}
+
+fn cast_to_void_of_null_body() {
     let mut ctx = ctx();
     let p = cdecl(&mut ctx, __RTCastToVoid_stdcall, &[0]);
     wine_in(CXX1, &format!("dynamic_cast void* from null: {p:08X}"));

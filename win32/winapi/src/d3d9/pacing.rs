@@ -170,7 +170,22 @@ fn sleep_until(t: u64) {
         tv_sec: t.checked_div(SEC).unwrap_or(0) as libc::time_t,
         tv_nsec: t.checked_rem(SEC).unwrap_or(0) as libc::c_long,
     };
+    // Apple platforms have no clock_nanosleep: a relative nanosleep to the same monotonic deadline.
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = ts;
+        let left = t.saturating_sub(now_ns());
+        if left > 0 {
+            let rel = libc::timespec {
+                tv_sec: left.checked_div(SEC).unwrap_or(0) as libc::time_t,
+                tv_nsec: left.checked_rem(SEC).unwrap_or(0) as libc::c_long,
+            };
+            // SAFETY: a relative sleep; EINTR just ends this step early.
+            unsafe { libc::nanosleep(&rel, std::ptr::null_mut()) };
+        }
+    }
     // SAFETY: an absolute sleep on the monotonic clock; EINTR just ends this step early.
+    #[cfg(not(target_vendor = "apple"))]
     unsafe {
         libc::clock_nanosleep(
             libc::CLOCK_MONOTONIC,
@@ -240,6 +255,10 @@ pub fn after_show() {
         LAST_SHOWN.set(Some(now_ns()));
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "pacing_tests_sleep.rs"]
+mod tests_sleep;
 
 #[cfg(test)]
 mod tests {

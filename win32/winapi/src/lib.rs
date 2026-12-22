@@ -844,6 +844,12 @@ pub mod test_util {
     }
 
     const OWN_PROCESS_VAR: &str = "THESEUS_OWN_PROCESS_TEST";
+
+    /// Whether this is an own-process test child (in_own_process): kernel32::init_state's
+    /// guard (issue 2678) refuses to reset process-wide state anywhere else.
+    pub(crate) fn is_own_process_child() -> bool {
+        envvar::var(OWN_PROCESS_VAR).is_ok()
+    }
     const OWN_PROCESS_TIMEOUT_VAR: &str = "THESEUS_OWN_PROCESS_TIMEOUT";
     /// How long past the watchdog thread's limit the kernel's timers end a child.
     const OWN_PROCESS_GRACE: u64 = 5;

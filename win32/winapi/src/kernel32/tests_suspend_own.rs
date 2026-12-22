@@ -10,6 +10,8 @@ use super::*;
 use crate::test_util::{context_of, in_own_process};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Rounds the counting thread started (before its `step`) and finished (after it).
+static STARTED: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -23,20 +25,6 @@ fn parallel_first_thread(ctx: &runtime::Context) {
     let first = first_thread_object(ctx.thread_id);
     lock().objects.add(first);
     crate::gil::install();
-}
-
-/// COUNT's value once it stops changing for 100 ms (None if it doesn't within 5 s).
-fn settled(ctx: &mut runtime::Context) -> Option<u64> {
-    let mut last = COUNT.load(Ordering::Relaxed);
-    for _ in 0..50 {
-        Sleep(ctx, 100);
-        let now = COUNT.load(Ordering::Relaxed);
-        if now == last {
-            return Some(now);
-        }
-        last = now;
-    }
-    None
 }
 
 /// COUNT moved on from `from` within 5 s.
@@ -60,17 +48,34 @@ fn suspend_stops_it(test: &str, step: fn()) {
             // Its code runs outside winapi, without the lock.
             let _guest = runtime::interrupt::guest_run();
             while !STOP.load(Ordering::Relaxed) {
+                STARTED.fetch_add(1, Ordering::SeqCst);
                 step();
-                COUNT.fetch_add(1, Ordering::Relaxed);
+                COUNT.fetch_add(1, Ordering::SeqCst);
             }
         });
         assert!(moves_on(&mut ctx, 0), "the thread counts");
         assert_eq!(SuspendThread(&mut ctx, h), 0);
-        let stopped = settled(&mut ctx).expect("a suspended thread stops counting");
+        // Decided by order, not by how long the count holds still (issue 2754: one unchanged
+        // 100 ms sample called a thread stopped that the host had only paused between its
+        // `step` and its count, and it counted once more). A round started before
+        // SuspendThread returned may have passed its check already and finish, or stop in its
+        // `step` (one waiting for the lock SuspendThread held checks after it); a round started
+        // after it stops in its `step` and never finishes. So however the host schedules the
+        // thread, no more than `started` rounds finish and at most one more starts.
+        let started = STARTED.load(Ordering::SeqCst);
         Sleep(&mut ctx, 300);
-        assert_eq!(COUNT.load(Ordering::Relaxed), stopped, "and stays stopped");
+        let (s, c) = (STARTED.load(Ordering::SeqCst), COUNT.load(Ordering::SeqCst));
+        assert!(
+            s <= started + 1,
+            "a suspended thread stops counting ({s} rounds started, {started} before)"
+        );
+        assert!(
+            c <= started,
+            "and stays stopped ({c} rounds finished, {started} started before)"
+        );
         assert_eq!(ResumeThread(&mut ctx, h), 1);
-        assert!(moves_on(&mut ctx, stopped), "resumed, it counts again");
+        // Past `started`: a round started after SuspendThread finished, so the thread ran on.
+        assert!(moves_on(&mut ctx, started), "resumed, it counts again");
         STOP.store(true, Ordering::Relaxed);
         assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), 0);
     });

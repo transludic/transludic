@@ -80,21 +80,25 @@ const SLOW_WINDOWS = 3;
 
 /** Watches frames at an automatic scale (`fps`: the page's frame cap, 0 for none): when the frame
  * interval misses the cap by 20% at the median for SLOW_WINDOWS windows in a row while the
- * program's own work (the worker's time per frame) fits in 70% of it, so the time goes to drawing
- * the frame's pixels, the next start draws at one step less. Returns the per-frame hook. */
+ * program's own time fits in 70% of it, so the time goes to drawing the frame's pixels, the next
+ * start draws at one step less. The program's time is the worker's work on the frame plus its waits
+ * inside the program, for another of its threads or a timeout (host/src/frameclock.rs FrameTimes):
+ * those aren't the GPU's either (issue 2739). Returns the per-frame hook; a module built before
+ * `guestWaitMs` leaves it undefined. */
 export function watchScale(program: string, fps: number, canvas: () => HTMLCanvasElement | undefined, log: (text: string) => void) {
   if (fps <= 0) return undefined;
   const target = 1000 / fps;
   let start = 0, windowStart = 0, last = 0, slow = 0, done = false;
   let intervals: number[] = [], work: number[] = [];
   const median = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1] ?? 0;
-  return (workerMs: number | undefined) => {
+  return (workerMs: number | undefined, guestWaitMs?: number) => {
     const now = performance.now();
     if (done) return;
     if (!start) [start, windowStart] = [now, now + SKIP_MS];
     if (last && now - last < LOAD_MS && now > windowStart) {
       intervals.push(now - last);
-      if (workerMs !== undefined && workerMs > 0) work.push(workerMs);
+      const programMs = (workerMs ?? 0) + (guestWaitMs ?? 0);
+      if (programMs > 0) work.push(programMs);
     }
     last = now;
     if (now - windowStart < WINDOW_MS || intervals.length < 50) return;

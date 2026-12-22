@@ -288,26 +288,112 @@ fn waits_after_a_pixel_gate_count_from_it() {
     );
 }
 
-/// Steps queued once the route is done (bot.rs) start at the route clock's time: their waits
-/// don't count from host time, which a freeze put far ahead of it.
+/// The route clock ends with the route (issue 2683): steps queued once it is done (bot.rs) run
+/// on host time, frames or none.
 #[test]
-fn steps_pushed_later_start_on_the_route_clock() {
+fn steps_pushed_later_run_on_host_time() {
     crate::test_util::in_own_process(
-        concat!(
-            module_path!(),
-            "::steps_pushed_later_start_on_the_route_clock"
-        ),
+        concat!(module_path!(), "::steps_pushed_later_run_on_host_time"),
         || {
             virtual_clock();
             script::push("clock:frames key:A");
             assert_eq!(poll(), ["down 0x41", "up 0x41"]);
-            // Host time goes 300 s ahead, the route clock 50 ms.
-            frame(300_000);
             frame(50);
             script::push("wait:0.1 key:B");
             assert!(poll().is_empty());
-            assert!(frame(50).is_empty());
-            assert_eq!(frame(50), ["down 0x42", "up 0x42"]);
+            pass(99);
+            assert!(poll().is_empty());
+            pass(1);
+            assert_eq!(poll(), ["down 0x42", "up 0x42"]);
+        },
+    );
+}
+
+/// A frame whose host time is behind the last one's (another thread presented in between, or
+/// a worker with a later clock origin) moves the route clock by nothing, not by the cap.
+#[test]
+fn a_step_back_counts_nothing() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::a_step_back_counts_nothing"),
+        || {
+            virtual_clock();
+            script::push("clock:frames wait:0.1 key:A");
+            assert!(poll().is_empty());
+            assert!(
+                frame(60).is_empty(),
+                "the first frame moved the route clock"
+            );
+            script::set_last_frame(host::host().time() + 1_000);
+            assert!(frame(60).is_empty(), "a step back moved the route clock");
+            assert!(frame(60).is_empty());
+            assert_eq!(frame(60), ["down 0x41", "up 0x41"]);
+        },
+    );
+}
+
+/// Without a route clock, presents don't read the host clock (on the web, a call out to
+/// JavaScript per frame): neither on a host-time route nor once a route clock's route is done.
+#[test]
+fn presents_read_no_clock_without_a_route_clock() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::presents_read_no_clock_without_a_route_clock"
+        ),
+        || {
+            use std::sync::atomic::Ordering::Relaxed;
+            virtual_clock();
+            script::push("wait:0.1 key:A");
+            for _ in 0..3 {
+                frame(50);
+            }
+            assert_eq!(script::PRESENT_CLOCK_READS.load(Relaxed), 0);
+            script::push("clock:frames wait:0.1 key:B");
+            assert!(poll().is_empty());
+            frame(60);
+            frame(60);
+            let reads = script::PRESENT_CLOCK_READS.load(Relaxed);
+            assert_eq!(reads, 2, "presents on the route clock read the clock");
+            assert_eq!(frame(60), ["down 0x42", "up 0x42"]);
+            for _ in 0..3 {
+                frame(50);
+            }
+            assert_eq!(script::PRESENT_CLOCK_READS.load(Relaxed), reads + 1);
+        },
+    );
+}
+
+/// A wait longer than the clock can count (`wait:inf`) stays pending on either clock instead of
+/// wrapping round to now (issue 2683).
+#[test]
+fn an_endless_wait_stays_pending() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::an_endless_wait_stays_pending"),
+        || {
+            virtual_clock();
+            script::push("clock:frames key:A wait:inf key:B");
+            assert_eq!(poll(), ["down 0x41", "up 0x41"]);
+            for _ in 0..20 {
+                assert!(frame(100).is_empty(), "the route clock's wait:inf ended");
+            }
+        },
+    );
+}
+
+/// The same on host time: `now + ms` overflowed there.
+#[test]
+fn an_endless_wait_stays_pending_on_host_time() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::an_endless_wait_stays_pending_on_host_time"
+        ),
+        || {
+            virtual_clock();
+            script::push("wait:inf key:C");
+            assert!(poll().is_empty());
+            pass(1_000);
+            assert!(poll().is_empty());
         },
     );
 }
