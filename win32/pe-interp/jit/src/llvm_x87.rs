@@ -244,10 +244,11 @@ impl Window {
                     | X87::St0F32
                     | X87::Com(FSrc::St(_) | FSrc::F32(_)),
                 ) => (),
+                Op::X87(X87::PushI32(_)) if !stored => (),
                 Op::X87(X87::Arith(
                     FOp::Add | FOp::Sub | FOp::SubR | FOp::Mul | FOp::Div | FOp::DivR,
                     _,
-                    FSrc::F32(_) | FSrc::St(_),
+                    FSrc::F32(_) | FSrc::St(_) | FSrc::I32(_),
                 )) if !stored => count += 1,
                 _ => return false,
             }
@@ -1002,6 +1003,16 @@ impl Lx<'_> {
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
+                if st.directed {
+                    // FILD preserves the full integer regardless of PC.
+                    // The 48-bit product bound needs a 24-bit input.
+                    let narrow = self.fresh("narrow");
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}biased = add i32 {v}, 16777216\n  {me}fits = icmp ule i32 {me}biased, 33554432\n  br i1 {me}fits, label %{narrow}, label %general, !prof !5"
+                    );
+                    self.label(narrow);
+                }
                 let _ = writeln!(self.body, "  {me}src = sitofp i32 {v} to double");
             }
             FSrc::F32(v) => {

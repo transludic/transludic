@@ -608,3 +608,45 @@ fn tc_x87_window_chop_live() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_directed_integer() {
+    let (name, body) = case("PC=24, signed integer inputs", |a| {
+        a.fild(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fiadd(dword_ptr(esi + 8))?;
+        a.fmul(dword_ptr(esi + 12))?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    let inputs = [
+        0,
+        117,
+        -19,
+        1 << 24,
+        -(1 << 24),
+        (1 << 24) + 1,
+        -(1 << 24) - 1,
+        i32::MAX,
+        i32::MIN,
+    ];
+    check_ir(
+        "tc_x87_window_directed_integer",
+        vec![fun(&name, body, vec![])],
+        inputs.len() * 2,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = [0x087f, 0x0c7f][k / inputs.len()];
+                ctx.memory.write::<i32>(DATA, inputs[k % inputs.len()]);
+                ctx.memory.write::<f32>(DATA + 4, -1.0000001);
+                ctx.memory
+                    .write::<i32>(DATA + 8, inputs[(k + 2) % inputs.len()]);
+                ctx.memory.write::<f32>(DATA + 12, 0.3311);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("33554432").count(), 2),
+    );
+}
