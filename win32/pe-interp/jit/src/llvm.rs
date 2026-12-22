@@ -1184,7 +1184,7 @@ impl Lx<'_> {
                     );
                     if let Op::Store128(_, lanes) = op {
                         let values = lanes.map(|v| self.val(v));
-                        let vec = pack_lanes(&mut self.body, &me, &values);
+                        let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                         let _ = writeln!(
                             self.body,
                             "  store <4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
