@@ -312,18 +312,26 @@ impl Lx<'_> {
     }
 }
 
-/// Match the 32-bit overflow flag expression built by `front::cur_flags`.
+/// Match 32-bit overflow tests from the front end.
 /// A signed ADD overflows when equal-sign operands give a different-sign
 /// result. SUB uses differing signs instead. Require the actual sum or
 /// difference of these operands, excluding ADC/SBB and narrower operations.
-pub(super) fn overflow(ops: &[Op], x: V, zero: V) -> Option<(&'static str, V, V)> {
+pub(super) fn overflow(ops: &[Op], x: V, y: V) -> Option<(&'static str, V, V)> {
     let binary = |v: V, kind| match ops[v as usize] {
         Op::Bin(k, a, b) if k == kind => Some((a, b)),
         _ => None,
     };
+    // IMUL sets CF and OF when the high half differs from the sign
+    // extension of the low half of the same signed product.
+    if let Some((a, b)) = binary(x, Bin::MulHS) {
+        let (lo, count) = binary(y, Bin::ShrS)?;
+        return (matches!(ops[count as usize], Op::Const(31))
+            && binary(lo, Bin::Mul) == Some((a, b)))
+        .then_some(("smul", a, b));
+    }
     let (both, sign) = binary(x, Bin::And)?;
     if !matches!(ops[sign as usize], Op::Const(0x8000_0000))
-        || !matches!(ops[zero as usize], Op::Const(0))
+        || !matches!(ops[y as usize], Op::Const(0))
     {
         return None;
     }

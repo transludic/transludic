@@ -3486,7 +3486,7 @@ fn tc_leaf_wrapper() {
 
 #[test]
 fn tc_leaf_overflow() {
-    let cases = (0..6)
+    let cases = (0..8)
         .map(|op| {
             let body = b(move |a| {
                 match op {
@@ -3494,6 +3494,8 @@ fn tc_leaf_overflow() {
                     1 => a.sub(eax, edx)?,
                     2 => a.add(ax, dx)?,
                     3 => a.sub(al, dl)?,
+                    6 => a.imul_2(eax, edx)?,
+                    7 => a.imul_2(ax, dx)?,
                     4 => {
                         a.stc()?;
                         a.adc(eax, edx)?;
@@ -3522,7 +3524,7 @@ fn tc_leaf_overflow() {
         },
         false,
         |ll| {
-            for op in ["sadd", "ssub"] {
+            for op in ["sadd", "ssub", "smul"] {
                 let name = format!("@llvm.{op}.with.overflow.i32(");
                 assert_eq!(ll.matches(&name).count(), 2, "one call and declaration");
             }

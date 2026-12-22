@@ -2609,7 +2609,7 @@ fn module_tc_inner(
     if s.contains("@llvm.cttz.i32") {
         s += "declare i32 @llvm.cttz.i32(i32, i1 immarg)\n";
     }
-    for kind in ["sadd", "ssub"] {
+    for kind in ["sadd", "ssub", "smul"] {
         let name = format!("@llvm.{kind}.with.overflow.i32");
         if s.contains(&name) {
             let _ = writeln!(s, "declare {{i32, i1}} {name}(i32, i32)");
