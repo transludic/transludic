@@ -132,7 +132,8 @@ fn wrapper_target(r: &Region) -> Option<u32> {
     .then_some(pc)
 }
 
-/// Clone at most two wrappers followed by one small eligible leaf.
+/// Inline short wrapper chains under a combined operation budget. A
+/// hard depth limit also bounds chains made of tiny forwarding stubs.
 /// Require the whole chain to resolve, excluding cycles and side entries.
 fn wrappers<'a>(
     caller: &Region,
@@ -141,9 +142,11 @@ fn wrappers<'a>(
 ) -> Option<Vec<&'a Region>> {
     let mut pc = wrapper_target(caller)?;
     let mut chain = Vec::new();
-    for _ in 0..3 {
+    let mut budget = 1024usize;
+    for _ in 0..8 {
         let &r = by_pc.get(&pc)?;
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        budget = budget.checked_sub(cost)?;
         if pc == caller.pc || r.pc != pc || cost > 224 || resolve(pc) != Some(format!("tcc_{pc:x}"))
         {
             return None;
