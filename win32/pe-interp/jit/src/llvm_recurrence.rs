@@ -1,4 +1,4 @@
-//! Fold two overlapping pure self calls into a bounded loop. Prove the
+//! Fold pure recursive calls into bounded loops. Prove the
 //! recurrence on the lowered IR, including the effects on the caller's
 //! registers and stack. Leave the original calls available for side entries,
 //! interrupts, depth limits and frames spanning a page boundary.
@@ -12,6 +12,7 @@ enum Value {
     Sp(i32),
     Ret,
     Arg(i32),
+    Nonzero(i32),
     Recurse,
     First,
     Second,
@@ -50,6 +51,8 @@ impl Value {
                 x.wrapping_sub(k as i32)
             }),
             (GeS | GeU, Arg(0), Const(2)) => Recurse,
+            (And, Arg(x), Arg(y)) if x == y => Arg(x),
+            (Ne, Arg(x) | Nonzero(x), Const(0)) => Nonzero(x),
             (op, First, Second) | (op, Second, First) => Combine(match op {
                 Add => "add",
                 Mul => "mul",
@@ -288,5 +291,158 @@ finish:
         args[8] = "0".into();
         lx.edge(last, args);
         lx.label("calls".into());
+    }
+}
+
+/// A chain of checks for n == 0, 1, ..., step-1, followed by one self
+/// call on n-step. The leaf cases can return different values. Keep the
+/// leaf and a real call at each page boundary, folding the pushes in between.
+#[derive(Clone, Copy)]
+pub(super) struct Tail {
+    pub(super) block: B,
+    step: i32,
+    delta: i32,
+    next: i32,
+}
+
+pub(super) fn tail(r: &Region, entry: usize) -> Option<Tail> {
+    let mut frame = Frame::default();
+    let mut initial = std::array::from_fn(Reg);
+    initial[6] = Sp(0);
+    initial[8] = Const(0);
+    let (mut at, mut regs) = (entry, initial);
+    let mut step: i32 = 0;
+    let mut seen = vec![false; r.blocks.len()];
+    // Prove a single path to the call, with one immediate return per
+    // excluded argument. Reject loops, polls, counted operations and writes.
+    loop {
+        if std::mem::replace(&mut seen[at], true) {
+            return None;
+        }
+        let (term, ops) = r.blocks[at].ops.split_last()?;
+        if matches!(term, Op::Call(_)) {
+            break;
+        }
+        let Op::Br(Target::Block(fall)) = term else {
+            return None;
+        };
+        let (edge, v) = if let Some(i) = ops.iter().position(|op| matches!(op, Op::BrIf(..))) {
+            let Op::BrIf(cond, Target::Block(next)) = &ops[i] else {
+                return None;
+            };
+            let v = frame.eval(&ops[..i], regs)?;
+            if v[*cond as usize] != Nonzero(-step) || !frame.pushes.is_empty() {
+                return None;
+            }
+            // Flag materialization can follow BrIf on the fall-through path.
+            let mut base = ops.to_vec();
+            base[i] = Op::Const(0);
+            let values = frame.eval(&base, regs)?;
+            if fall.poll.is_some() || std::mem::replace(&mut seen[fall.to as usize], true) {
+                return None;
+            }
+            frame.result(
+                &r.blocks[fall.to as usize],
+                fall.args.map(|x| values[x as usize]),
+            )?;
+            step += 1;
+            (next, v)
+        } else {
+            (fall, frame.eval(ops, regs)?)
+        };
+        if edge.poll.is_some() || !frame.pushes.is_empty() {
+            return None;
+        }
+        at = edge.to as usize;
+        regs = edge.args.map(|x| v[x as usize]);
+    }
+    // Moving down one activation changes only EAX (an affine expression
+    // of the argument) and ESP at this block. Replay its original operations
+    // on the adjusted inputs, including the flags visible on a depth exit.
+    let Arg(offset) = regs[0] else { return None };
+    let mut expected = initial;
+    expected[0] = regs[0];
+    expected[8] = regs[8];
+    if step == 0 || regs != expected || regs[8].bits() != 0 {
+        return None;
+    }
+    let (c, mut state) = frame.call(&r.blocks[at], regs, r.pc)?;
+    let last = c.cont? as usize;
+    expected[0] = state[0];
+    expected[6] = Sp(-4);
+    expected[8] = state[8];
+    if state != expected || frame.pushes != [Arg(-step)] || c.exit.next == r.pc || seen[last] {
+        return None;
+    }
+    seen[last] = true;
+    state[0] = First;
+    state[8] = ReturnedFlags;
+    if !seen.into_iter().all(|x| x) || frame.result(&r.blocks[last], state)? != First {
+        return None;
+    }
+    Some(Tail {
+        block: at as B,
+        step,
+        delta: (-step).wrapping_sub(offset),
+        next: c.exit.next as i32,
+    })
+}
+
+impl Tail {
+    /// Fold at most the current page. Leave the last call to the normal
+    /// block so it handles the base case and every possible unwind.
+    pub(super) fn prepare(self, lx: &mut Lx<'_>, args: &mut [String]) {
+        let Self {
+            step, delta, next, ..
+        } = self;
+        let (n, sp) = (&args[0], &args[6]);
+        // depth excludes the real call. Do not skip a single call if
+        // this chain can run out of depth or an interrupt is pending.
+        // Bound the optimization to two pages worth of activations. Each
+        // chunk stays on one page, including the argument of the real call.
+        // The last pair becomes [ESP] and [ESP+4] when replaying its block.
+        let _ = writeln!(
+            lx.body,
+            r#"  %arg = add i32 {n}, {delta}
+  %depth = udiv i32 %arg, {step}
+  %room = call i32 @tcir_recursion_room(ptr %st)
+  %fits = icmp ult i32 %depth, %room
+  %bounded = icmp ult i32 %depth, 1024
+  %within = and i1 %fits, %bounded
+  %push = sub i32 {sp}, 4
+  %page = and i32 %push, 4095
+  %one_page = icmp ule i32 %page, 4092
+  %safe = and i1 %within, %one_page
+  %limit = lshr i32 %page, 3
+  %short = icmp ult i32 %depth, %limit
+  %frames = select i1 %short, i32 %depth, i32 %limit
+  %skip = select i1 %safe, i32 %frames, i32 0
+  %empty = icmp eq i32 %skip, 0
+  %bytes = shl i32 %skip, 3
+  %offset = mul i32 %skip, {step}
+  %shift_n = sub i32 {n}, %offset
+  %shift_sp = sub i32 {sp}, %bytes
+  br i1 %empty, label %replay, label %prepare
+prepare:
+  %top = zext i32 %push to i64
+  %base = getelementptr i8, ptr %mem, i64 %top
+  br label %pushes
+pushes:
+  %i = phi i32 [ 0, %prepare ], [ %inc, %pushes ]
+  %frame = phi ptr [ %base, %prepare ], [ %down, %pushes ]
+  %delta = mul i32 %i, {step}
+  %val = sub i32 %arg, %delta
+  store i32 %val, ptr %frame, align 1, !tbaa !4
+  %rpc = getelementptr i8, ptr %frame, i64 -4
+  store i32 {next}, ptr %rpc, align 1, !tbaa !4
+  %down = getelementptr i8, ptr %frame, i64 -8
+  %inc = add nuw i32 %i, 1
+  %done = icmp eq i32 %inc, %skip
+  br i1 %done, label %replay, label %pushes
+replay:"#
+        );
+        lx.cur = "replay".into();
+        args[0] = "%shift_n".into();
+        args[6] = "%shift_sp".into();
     }
 }

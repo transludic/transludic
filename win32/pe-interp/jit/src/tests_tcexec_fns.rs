@@ -365,6 +365,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
 /// runtime's own function (`extern_fns`).
 const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_recursion_room", "i32", &["ptr"]),
+    ("tcir_call_skipped", "i32", &["ptr", "i32", "i32", "ptr"]),
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -401,6 +402,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
     use runtime::tcir as t;
     [
         t::tcir_recursion_room as *const () as usize,
+        t::tcir_call_skipped as *const () as usize,
         t::tcir_rdtsc as *const () as usize,
         t::tcir_rcpss as *const () as usize,
         t::tcir_rsqrtss as *const () as usize,
@@ -2750,6 +2752,72 @@ fn tc_pure_recurrence() {
         },
         false,
         |ll| assert_eq!(ll.matches("call i32 @tcir_recursion_room(").count(), 2),
+    );
+}
+
+#[test]
+fn tc_tail_countdown() {
+    let cases = (0..5)
+        .map(|case| {
+            let body = b(move |a| {
+                let mut enter = a.create_label();
+                let mut more = a.create_label();
+                let mut recurse = a.create_label();
+                a.set_label(&mut enter)?;
+                a.mov(eax, dword_ptr(esp + 4))?;
+                a.test(eax, eax)?;
+                a.jnz(more)?;
+                a.mov(eax, 17)?;
+                a.ret()?;
+                a.set_label(&mut more)?;
+                if case != 0 {
+                    a.dec(eax)?;
+                    a.test(eax, eax)?;
+                    a.jnz(recurse)?;
+                    a.mov(eax, 31)?;
+                    a.ret()?;
+                    a.set_label(&mut recurse)?;
+                }
+                if case == 4 {
+                    // The replayed block must also see the adjusted argument
+                    // through memory, even when it ignores incoming EAX.
+                    a.mov(eax, dword_ptr(esp + 4))?;
+                    a.sub(eax, 2)?;
+                } else {
+                    a.dec(eax)?;
+                }
+                if case == 2 {
+                    a.inc(dword_ptr(DATA))?;
+                }
+                a.push(eax)?;
+                a.call(enter)?;
+                a.add(esp, 4)?;
+                if case == 3 {
+                    a.inc(eax)?;
+                }
+                a.ret()
+            });
+            fun(&format!("countdown {case}"), body, vec![])
+        })
+        .collect();
+    check_ir(
+        "tc_tail_countdown",
+        cases,
+        18,
+        &Hooks {
+            prep: &|k, ctx| {
+                let n = k.min(15) as u32;
+                // The last two cases take the depth fallback and a partial page.
+                ctx.depth = if k == 16 { u32::MAX - 2 } else { 0 };
+                let esp0 = if k == 17 { STACK + 32 } else { STACK };
+                ctx.cpu.regs.esp = esp0;
+                ctx.memory.write::<u32>(esp0, DONE);
+                ctx.memory.write::<u32>(esp0 + 4, n);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("call i32 @tcir_call_skipped(").count(), 3),
     );
 }
 

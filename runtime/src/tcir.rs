@@ -115,6 +115,35 @@ pub unsafe extern "C" fn tcir_recursion_room(st: *mut u8) -> u32 {
     crate::interrupt::max_depth().saturating_sub(unsafe { ctx_of(st) }.depth)
 }
 
+/// Call the real entry after materializing `skipped` tail-recursive frames.
+/// Its depth check and any unwind must see the original logical call stack.
+///
+/// # Safety
+/// As for `ctx_of`. The caller checked `skipped` against `tcir_recursion_room`
+/// and `callee` is the translated target's C entry.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call_skipped(
+    st: *mut u8,
+    entry: u32,
+    skipped: u32,
+    callee: unsafe extern "C-unwind" fn(*mut u8, u32) -> u32,
+) -> u32 {
+    if skipped == 0 {
+        return unsafe { callee(st, entry) };
+    }
+    struct Restore(*mut u8, u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the callee has returned or unwound past its Context borrow.
+            unsafe { ctx_of(self.0) }.depth = self.1;
+        }
+    }
+    let ctx = unsafe { ctx_of(st) };
+    let _restore = Restore(st, ctx.depth);
+    ctx.depth += skipped;
+    unsafe { callee(st, entry) }
+}
+
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
 /// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
 /// none at the function's own entry (calls end flag liveness), the Context's with DF clear at

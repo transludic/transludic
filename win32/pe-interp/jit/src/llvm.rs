@@ -115,6 +115,8 @@ struct Lx<'a> {
     native_sse: bool,
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
+    /// Only set on a primary path with exactly one proven self call.
+    tail: Option<recurrence::Tail>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
@@ -873,7 +875,10 @@ impl Lx<'_> {
         let pc = self.val(x.pc);
         let _ = writeln!(self.body, "  ret i32 {pc}");
     }
-    fn edge(&mut self, to: B, args: Vec<String>) {
+    fn edge(&mut self, to: B, mut args: Vec<String>) {
+        if let Some(plan) = self.tail.filter(|p| p.block == to) {
+            plan.prepare(self, &mut args);
+        }
         let hint = if self.unroll_packed && to as usize == self.bi {
             ", !llvm.loop !6"
         } else {
@@ -1580,9 +1585,17 @@ impl Lx<'_> {
             None => "tcir_dispatch".to_string(),
         };
         let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
+        if self.tail.is_some() {
+            let _ = writeln!(
+                self.body,
+                "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
+            );
+        } else {
+            let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
+        }
         let _ = writeln!(
             self.body,
-            "  {me}r = call i32 @{callee}(ptr %st, i32 {t})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
+            "  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
         );
         // Unwinding: the callee left the runtime's state as it should be; nothing to copy. Out
         // as EXIT_UNWIND, so that `enter` marks the Context unwinding (issue 2433).
@@ -1611,9 +1624,15 @@ impl Lx<'_> {
                     );
                     self.label(ready);
                 }
-                let args = (0..NP as u32)
+                let mut args: Vec<_> = (0..NP as u32)
                     .map(|k| self.load_state(param_off(k)))
                     .collect();
+                if self.tail.is_some() {
+                    // Only the normal return reaches here. The outer epilogue
+                    // will compute its flags from its own pre-cleanup ESP.
+                    let _ = writeln!(self.body, "  %outer_sp = add i32 {}, %bytes", args[6]);
+                    args[6] = "%outer_sp".into();
+                }
                 self.edge(cont, args);
             }
             None => self.ret_tc(c.after, &format!("{next}")),
@@ -2067,6 +2086,9 @@ pub fn module_tc_target(
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
+    if s.contains("call i32 @tcir_call_skipped(") {
+        s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
+    }
     if s.contains("call i32 @tcir_recursion_room(") {
         s += "declare i32 @tcir_recursion_room(ptr)\n";
     }
@@ -2306,10 +2328,19 @@ fn emit_with<'a>(
             );
         }
     }
-    let recurrence = match mode {
-        EntryMode::Primary(entry) => recurrence::plan(r, entry)
-            .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))),
-        _ => None,
+    let (recurrence, tail) = match mode {
+        EntryMode::Primary(entry) => {
+            let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
+            // Asking the resolver about a function can request a C entry for it.
+            if (plans.0.is_some() || plans.1.is_some())
+                && tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))
+            {
+                plans
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
     };
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
@@ -2328,6 +2359,7 @@ fn emit_with<'a>(
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
             unroll_packed,
+            tail,
             linear_bases: 0,
             native_sse,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
