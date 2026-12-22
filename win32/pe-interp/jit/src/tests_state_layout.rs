@@ -41,9 +41,17 @@ fn the_state_fields_do_not_overlap() {
     assert!(S_X87A >= S_CUR + 4, "S_X87A after S_CUR");
     assert!(S_X87B + 8 <= S_XMM, "S_X87B ends at or before S_XMM");
     // Every S_* word ir.rs declares is in the list: a new one can't slip past the check.
-    for line in include_str!("ir.rs").lines() {
-        if let Some(rest) = line.strip_prefix("pub const S_") {
-            let name = format!("S_{}", rest.split(':').next().unwrap());
+    // (Any visibility or indentation: `pub(crate) const S_..`, `const S_..` in a block.)
+    for line in include_str!("ir.rs").lines().map(str::trim) {
+        if line.starts_with("//") {
+            continue;
+        }
+        if let Some(at) = line.find("const S_") {
+            let name = line[at + "const ".len()..]
+                .split(':')
+                .next()
+                .unwrap()
+                .trim();
             assert!(
                 fields.iter().any(|f| f.0 == name),
                 "{name} isn't in the_state_fields_do_not_overlap's list"

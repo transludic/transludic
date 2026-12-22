@@ -1397,10 +1397,15 @@ impl Lx<'_> {
                     let a = self.val(*a);
                     let tag = &me[1..];
                     // irsimd: fxsave and fxrstor's image holds the MMX and xmm registers too.
-                    let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
-                        self.vmask
-                    } else {
-                        self.vmask & (TC_X87 | TC_LOCAL_ST)
+                    // fnsave/fsave read the MMX registers (an empty slot's register is the
+                    // aliasing mm, runtime fpu.rs image_reg) and frstor writes all eight
+                    // (load_stack): the mm locals (bits 8-15) go and come back (issue 2881).
+                    let x87 = match k {
+                        FpuImage::FxSave | FpuImage::FxRstor => self.vmask,
+                        FpuImage::Save(_) | FpuImage::Rstor(_) => {
+                            self.vmask & (TC_X87 | TC_LOCAL_ST | 0xff00)
+                        }
+                        _ => self.vmask & (TC_X87 | TC_LOCAL_ST),
                     };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(

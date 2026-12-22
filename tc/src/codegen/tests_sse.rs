@@ -14,7 +14,7 @@ fn function_text(code: &[u8]) -> String {
 }
 
 /// The function-mode text of `code` (one block at 0x1000) in a `bits`-bit Windows module, --sse.
-fn function_text_in(bits: u32, code: &[u8]) -> String {
+pub(super) fn function_text_in(bits: u32, code: &[u8]) -> String {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut state = State {
         module: Module::Windows(WindowsModule {

@@ -43,7 +43,8 @@ use std::sync::{Mutex, MutexGuard};
 static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
 
 /// Whether precision control applies (THESEUS_X87_PC=1): set once at startup, before any code
-/// runs or is compiled (the JIT bakes it into its regions). Tests use `x87_pc_scope` instead.
+/// runs or is compiled (the JIT bakes it into its regions). Tests use `x87_pc_scope` instead
+/// (theseus-jit's: its tests_exec::pc_scope, which holds its test lock too).
 pub fn set_x87_pc(on: bool) {
     PC_FORCE.store(if on { 0 } else { 0x200 }, Ordering::Relaxed);
 }

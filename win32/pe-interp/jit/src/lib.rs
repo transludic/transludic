@@ -65,6 +65,8 @@ mod tests_lowered2;
 #[cfg(test)]
 mod tests_lowered3;
 #[cfg(test)]
+mod tests_pc_scope;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
@@ -75,11 +77,15 @@ mod tests_storegroups;
 #[cfg(test)]
 mod tests_tcexec;
 #[cfg(test)]
+mod tests_tcexec_aam;
+#[cfg(test)]
 mod tests_tcexec_dirty;
 #[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
 mod tests_tcexec_fns;
+#[cfg(test)]
+mod tests_tcexec_fnsave_mmx;
 #[cfg(test)]
 mod tests_tcexec_gate;
 #[cfg(test)]
@@ -130,6 +136,8 @@ mod tests_x87nan;
 mod tests_x87p;
 #[cfg(test)]
 mod tests_x87pc;
+#[cfg(test)]
+mod tests_xchg_lock;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};

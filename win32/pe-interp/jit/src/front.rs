@@ -544,8 +544,11 @@ fn liveness(f: &Formed) -> Vec<u32> {
             }
             u |= i.rflags_read() & TRACKED & !d;
             // A divide error leaves at the div (Op::Div) with the flags it came in with (the
-            // exception's context has them).
-            if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
+            // exception's context has them). aam 0 too (Op::DivError; Intel SDM vol. 2A AAM:
+            // #DE with an immediate of 0; issue 2882).
+            if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+                || (i.mnemonic() == Mnemonic::Aam && i.immediate8() == 0)
+            {
                 u |= TRACKED & !d;
             }
             // (A rep form defines nothing: it may run no iteration. flags_defined.)
@@ -2981,6 +2984,13 @@ impl Fe<'_> {
                 let a0 = a(self, 0);
                 self.emit(Op::FpuImage(k, a0));
                 self.mem.clear();
+                // frstor rewrites the eight MMX registers from the image's (runtime fpu.rs
+                // load_stack): what the front end holds of them (lanes 32-63) goes (issue 2881).
+                if matches!(k, FpuImage::Rstor(_)) {
+                    for l in &mut self.xmm[32..] {
+                        *l = None;
+                    }
+                }
             }
             // irsimd: fxsave, fxrstor: the 512-byte image through the same helper (runtime
             // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7; MXCSR stored as 0x1f80, and
@@ -5018,11 +5028,13 @@ impl Fe<'_> {
                 self.write(i, 0, size, addr, v);
             }
             // Registers or memory with a register (runtime interp_isa.rs Xchg: operand 0 is
-            // written first). The memory form's implied lock has no other agent to order
-            // against: threads take turns (winapi gil.rs).
-            // With memory under TC_ATOMICS: the atomic swap Rust mode does (gen_locked).
-            // xchg with memory is locked on x86: under TC_ATOMICS the atomic swap Rust mode
-            // emits (codegen/mod.rs, ctx.memory.atomic_swap; issue 2529).
+            // written first). xchg with memory is locked on x86 (Intel SDM vol. 2D XCHG: the
+            // processor's locking protocol applies whatever LOCK's presence). Under TC_ATOMICS:
+            // the atomic swap Rust mode emits (codegen/mod.rs, ctx.memory.atomic_swap; issue
+            // 2529). Without it, tc's plain read and write are only safe because tc's threads
+            // take turns (winapi gil.rs). The memory form is tc only: the JIT has no atomic swap
+            // and may run beside other guest threads (THESEUS_THREADS=parallel), so
+            // jit_supported leaves it to the interpreter's locked step (issue 2880).
             Xchg if self.f.atomics && addr.is_some() => {
                 let r = if i.op0_kind() == OpKind::Register {
                     0
@@ -5848,6 +5860,11 @@ pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
         // irops: tc only (Op::Locked; rol/ror by cl, which no JIT test runs yet).
         && !i.has_lock_prefix()
+        // xchg with memory: locked without the prefix (SDM XCHG). The JIT's lowering is a
+        // plain read and write, not atomic beside parallel guest threads, so the interpreter's
+        // locked step runs it (interp_isa.rs lockish; issue 2880).
+        && !(i.mnemonic() == Mnemonic::Xchg
+            && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory))
         && !(matches!(i.mnemonic(), Mnemonic::Rol | Mnemonic::Ror)
             && i.op1_kind() == OpKind::Register)
         && !matches!(
