@@ -2763,6 +2763,53 @@ fn tc_jump_table() {
 }
 
 #[test]
+fn tc_jump_table_flags() {
+    let labels: Labels = Rc::new(RefCell::new(Vec::new()));
+    let cases = labels.clone();
+    let body = b(move |a| {
+        let mut dflt = a.create_label();
+        let mut dead = a.create_label();
+        let mut live = a.create_label();
+        a.cmp(eax, 1)?;
+        a.ja(dflt)?;
+        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+        a.set_label(&mut live)?;
+        a.adc(edx, 0)?;
+        a.ret()?;
+        a.set_label(&mut dead)?;
+        a.xor(edx, edx)?;
+        a.set_label(&mut dflt)?;
+        // The guard path needs the CMP flags, the other edge needs XOR's.
+        a.lahf()?;
+        a.seto(dl)?;
+        a.ret()?;
+        cases.borrow_mut().extend([live, dead]);
+        Ok(())
+    });
+    let mut f = fun("switch flags", body, vec![b(|a| a.ret())]);
+    f.table = Some((TABLE, labels));
+    f.leaves = true;
+    let inputs = [0, 1, 2, 0x8000_0000, u32::MAX, 0];
+    check_ir(
+        "tc_jump_table_flags",
+        vec![f],
+        inputs.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.eax = inputs[k];
+                if k == inputs.len() - 1 {
+                    // An unrecognized target must leave with all CMP flags.
+                    ctx.memory.write::<u32>(TABLE, CODE + SPAN);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("and i32 %b1_p8, -2246")),
+    );
+}
+
+#[test]
 fn tc_x87_calls() {
     let mut v = Vec::new();
     v.push(fun(

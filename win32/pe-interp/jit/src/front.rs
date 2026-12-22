@@ -1005,7 +1005,12 @@ impl Fe<'_> {
             // A masked PHI can still carry the previous trip's entire
             // arithmetic chain. Forward the original word when possible.
             let base = self.untracked_source(flags);
-            if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) {
+            // At a jump table the incoming comparison is observable on
+            // an unknown-target exit. Mask dead case edges so that a later
+            // PHI cannot keep that comparison live on every dispatch.
+            if matches!(self.ops[base as usize], Op::Param(P_FLAGS))
+                && self.f.blocks[self.bi].end != End::JmpInd
+            {
                 base
             } else {
                 self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
