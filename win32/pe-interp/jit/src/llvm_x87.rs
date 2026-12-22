@@ -71,6 +71,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::CmpXchg8Hi(v)
         | Op::Load128(v)
         | Op::PackedLane { of: v, .. }
+        | Op::InRanges(v, _)
         | Op::Load { addr: v, .. } => use_v(*v),
         Op::Bin(_, a, b)
         | Op::Swap {

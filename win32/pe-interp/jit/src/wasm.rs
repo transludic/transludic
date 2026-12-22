@@ -1285,6 +1285,35 @@ impl Fx<'_> {
         self.i(I::End);
     }
 
+    fn range_test(&mut self, local: u32, lo: u32, span: u32) {
+        self.i(I::LocalGet(local));
+        self.i(I::I32Const(lo as i32));
+        self.i(I::I32Sub);
+        self.i(I::I32Const(span as i32));
+        self.i(I::I32LtU);
+    }
+
+    /// Most guest writes land outside the entire region. Put the exact tests
+    /// inside the if: computing them eagerly would still scan every range.
+    fn in_ranges(&mut self, local: u32, ranges: &[(u32, u32)]) {
+        let bounds = span(ranges);
+        if let Some((lo, hi)) = bounds {
+            self.range_test(local, lo, hi - lo);
+            self.i(I::If(BlockType::Result(ValType::I32)));
+        }
+        for (i, &(a, n)) in ranges.iter().enumerate() {
+            self.range_test(local, a, n);
+            if i != 0 {
+                self.i(I::I32Or);
+            }
+        }
+        if bounds.is_some() {
+            self.i(I::Else);
+            self.i(I::I32Const(0));
+            self.i(I::End);
+        }
+    }
+
     fn block(&mut self, b: &Block, depth: u32) {
         // The difftest logs each store through the host: no groups there.
         let groups = match self.o.code_map {
@@ -1327,6 +1356,10 @@ impl Fx<'_> {
             Op::StoreState(off, x) => {
                 let lx = self.l(*x);
                 self.store_state(*off, |s| s.i(I::LocalGet(lx)));
+            }
+            Op::InRanges(x, ranges) => {
+                self.in_ranges(self.l(*x), ranges);
+                self.i(I::LocalSet(lv));
             }
             Op::Bin(Bin::MulHS, x, y) => {
                 let (lx, ly) = (self.l(*x), self.l(*y));
@@ -1692,4 +1725,13 @@ fn function(r: &Region, o: &Options) -> Function {
     fx.i(I::Unreachable);
     fx.i(I::End);
     fx.f
+}
+
+/// The one interval [lo, hi) that holds every (start, length) range, for `in_ranges`. The front
+/// end has already included the store width, so a range can cross zero (a dword overlapping code
+/// at 0) or end at 2^32: None then, and only the exact wrapping tests are emitted.
+pub(crate) fn span(ranges: &[(u32, u32)]) -> Option<(u32, u32)> {
+    ranges.iter().try_fold((u32::MAX, 0), |(lo, hi), &(a, n)| {
+        Some((lo.min(a), hi.max(a.checked_add(n)?)))
+    })
 }

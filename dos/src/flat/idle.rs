@@ -217,7 +217,7 @@ fn now_us() -> u64 {
 thread_local! {
     /// The svc tests' clock (host ns), when one is set: see `clock_ns`.
     static TEST_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
-    /// The PIT runs on the test clock too (pace tests): see `pit_clock_ns`.
+    /// The PIT runs on the test clock too (see `pit_clock_ns`).
     static PIT_ON_TEST_CLOCK: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -245,9 +245,8 @@ fn sleep_ns(ns: u64) {
     host::sleep_or_input(Duration::from_nanos(ns));
 }
 
-/// The clock the PIT runs on (hw.rs pit_now): the host's. The pace tests (issue 1941) put it
-/// on the test clock with `clock_ns`'s other readers, so that the ticks a frame's wait delivers
-/// come on the clock the wait runs on; the idle tests keep it on the host's.
+/// The PIT (hw.rs pit_now) normally runs on the host clock. The pace and input polling
+/// tests put it on the same clock as the waits that deliver the ticks (issues 1941, 1939).
 #[inline]
 pub fn pit_clock_ns() -> u64 {
     #[cfg(test)]
@@ -271,7 +270,7 @@ pub fn set_test_clock(ns: Option<u64>) {
     TEST_CLOCK.set(ns);
 }
 
-/// Run the PIT on the test clock too (true), or on the host's (svc_tests: pace tests).
+/// Run the PIT on the test clock too (true), or on the host's.
 #[cfg(test)]
 pub fn set_pit_on_test_clock(on: bool) {
     PIT_ON_TEST_CLOCK.set(on);

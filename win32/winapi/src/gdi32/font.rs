@@ -3514,11 +3514,21 @@ mod tests {
     /// OUT_TT_ONLY_PRECIS takes no bitmap face (Wine: font_SelectFont's can_use_bitmap).
     #[test]
     fn tt_only_precision_skips_bitmap_faces() {
-        let mut l = lf("MS Sans Serif", 12, 400);
-        l.out_precision = OUT_TT_ONLY_PRECIS;
-        let r = Realized::new(&l);
-        assert!(r.bitmap.is_none());
-        assert_ne!(r.face.family, "MS Sans Serif");
+        // Compare the same face list in both selections, even if another test adds
+        // and removes sserife.fon in between (issue 790).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::tt_only_precision_skips_bitmap_faces"),
+            || {
+                let mut l = lf("MS Sans Serif", 12, 400);
+                let normal = Realized::new(&l);
+                assert_eq!(normal.face.family, "MS Sans Serif");
+                assert!(normal.bitmap.is_some());
+                l.out_precision = OUT_TT_ONLY_PRECIS;
+                let r = Realized::new(&l);
+                assert!(r.bitmap.is_none());
+                assert_ne!(r.face.family, "MS Sans Serif");
+            },
+        );
     }
 
     // provenance: wine-data/fact fonts/*.fon via sfnt2fon (Wine's FNT char tables) (borderline: see plans/PROVENANCE_INVENTORY.md)

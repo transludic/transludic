@@ -181,3 +181,119 @@ fn folded_result_flags_hardware() {
 fn folded_result_flags() {
     check(cases(), true);
 }
+
+/// A loop like HBM 0x49e462. The ordinary edge needs only the untracked
+/// bits, the poll needs CMP's flags, and a write into code needs ADD's.
+#[test]
+fn self_loop_flags() {
+    use crate::ir::{Op, P_FLAGS, Target};
+    use crate::{diff_run, front};
+    use runtime::interp_api::Flow;
+
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = test_ctx(1);
+    for name in [
+        "plain",
+        "early store",
+        "partial then store",
+        "zero shift then store",
+        "carry",
+        "shift",
+        "std",
+        "cld",
+        "fallback",
+    ] {
+        let (_, f) = case(name, move |a| {
+            let mut l = a.create_label();
+            a.set_label(&mut l)?;
+            match name {
+                "early store" => a.mov(dword_ptr(edi + ecx * 4), ebx)?,
+                // Liveness calls every incoming flag dead (ADD writes them all),
+                // but the store can leave with the ones INC or SHL 0 kept.
+                "partial then store" => {
+                    a.inc(ebx)?;
+                    a.mov(dword_ptr(edi + ecx * 4), ebx)?;
+                }
+                "zero shift then store" => {
+                    a.shl(ebx, 0)?;
+                    a.mov(dword_ptr(edi + ecx * 4), ebx)?;
+                }
+                "carry" => {
+                    a.inc(ebx)?;
+                    a.adc(eax, 0)?;
+                }
+                "shift" => {
+                    a.shl(ebx, 0)?;
+                    a.sbb(eax, 0)?;
+                }
+                _ => {}
+            }
+            a.movzx(ebx, word_ptr(esi + ecx * 2))?;
+            a.add(ebx, eax)?;
+            a.mov(dword_ptr(edi + ecx * 4), ebx)?;
+            match name {
+                "std" => a.std()?,
+                "cld" => a.cld()?,
+                "fallback" => a.bswap(eax)?,
+                _ => {}
+            }
+            a.inc(ecx)?;
+            a.cmp(ecx, edx)?;
+            a.jb(l)?;
+            a.ret()
+        });
+        put(&mut ctx, CODE, name, &f);
+        let formed = front::form(CODE, &|a| ctx.memory.read(a), &|a| {
+            (CODE..CODE + SPAN).contains(&a)
+        })
+        .unwrap();
+        let (r, st) = front::lower(&formed);
+        assert_eq!(st.fallbacks, u32::from(name == "fallback"), "{name}");
+        let ops = &r.blocks[0].ops;
+        let edge = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::BrIf(_, Target::Block(e)) if e.to == 0 => Some(e),
+                _ => None,
+            })
+            .expect("self edge");
+        let arg = edge.args[P_FLAGS as usize];
+        let poll = edge.poll.as_ref().unwrap().state[P_FLAGS as usize];
+        assert_eq!(
+            matches!(ops[arg as usize], Op::Param(P_FLAGS)),
+            name == "plain",
+            "{name}"
+        );
+        assert_eq!(arg != poll, name == "plain", "{name}");
+
+        let mut j = Jit::new(&ctx).unwrap();
+        j.sync = true;
+        j.log_stores = true;
+        j.pending = vec![CODE];
+        j.compile_batch(&ctx);
+        let Ent::Done(i) = j.map[&CODE] else {
+            panic!("{name}: not compiled")
+        };
+        // Fall through after three iterations, poll during a longer run,
+        // then overwrite the first instruction on the third iteration.
+        let period = crate::POLL.load(std::sync::atomic::Ordering::Relaxed);
+        for (limit, dest) in [(3, DATA + 0x400), (period + 1, DATA + 0x400), (3, CODE - 8)] {
+            let g = &mut ctx.cpu.regs;
+            (g.eax, g.ecx, g.edx, g.esi, g.edi, g.esp) = (u32::MAX, 0, limit, DATA, dest, STACK);
+            ctx.cpu.flags = Flags::from_bits_retain(if name == "std" { 2 } else { 0x452 });
+            ctx.memory.write::<u32>(STACK, DONE);
+            ctx.memory.write::<u16>(DATA + 4, 1);
+            let ((x, _), bad) = diff_run(&mut j, &mut ctx, i);
+            assert!(bad.is_empty(), "{name} {limit} {dest:#x}: {bad:?}");
+            if dest < CODE {
+                assert!(matches!(x.flow, Flow::Next));
+                assert_eq!(ctx.cpu.regs.ecx, 2);
+            } else if limit > 3 {
+                assert!(matches!(x.flow, Flow::Jump(CODE)));
+                assert_eq!(ctx.cpu.regs.ecx, period);
+            } else {
+                assert!(matches!(x.flow, Flow::Ret(DONE)));
+            }
+        }
+    }
+}

@@ -647,6 +647,16 @@ pub(crate) mod test_clock {
     const UNSET: u64 = u64::MAX;
     static NOW: AtomicU64 = AtomicU64::new(UNSET);
 
+    /// Keep the headless stream's drain and kernel waits on virtual time too. The
+    /// queue has a known 100 ms target, independent of the player's audio settings.
+    pub fn run(test: &str, f: impl FnOnce()) {
+        crate::test_util::in_own_process_with_env(
+            test,
+            &[("THESEUS_VCLOCK", "1"), ("THESEUS_AUDIO_MS", "100")],
+            f,
+        );
+    }
+
     pub fn get() -> Option<u32> {
         let now = NOW.load(Ordering::Relaxed);
         (now != UNSET).then_some(now as u32)

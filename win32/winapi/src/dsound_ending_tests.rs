@@ -4,6 +4,8 @@
 //!
 //! The ending is timed against `test_clock`, held still and stepped by each test: a loaded machine
 //! taking more than PLAY_LAG_MS between two calls can't end it under them (issue 1656).
+//! The waits for notifications advance the virtual host clock. Their timeout still catches
+//! a lost notification even when the machine pauses before the wait can pump the mixer.
 //!
 //! Adapted from Wine's dlls/dsound/tests/dsound.c test_notify and test_notifications_noloop
 //! (LGPL, attribution only: test expectations, Windows' values).
@@ -12,7 +14,7 @@ use super::edge_tests::buffer;
 use super::*;
 use crate::Ptr;
 use crate::kernel32::{CreateEventA, WaitForSingleObject, init_state};
-use crate::test_util::{context, in_own_process};
+use crate::test_util::context;
 
 const THIS: u32 = 0x7400_0001;
 const STATUS: u32 = 0x3000;
@@ -59,7 +61,7 @@ fn short_one_shot(ctx: &mut Context) -> u32 {
 /// mixes the whole buffer; Stop reads stopped and signals DSBPN_OFFSETSTOP.
 #[test]
 fn short_one_shot_playing_until_stop() {
-    in_own_process(
+    test_clock::run(
         concat!(module_path!(), "::short_one_shot_playing_until_stop"),
         || {
             let mut ctx = context();
@@ -89,7 +91,7 @@ fn short_one_shot_playing_until_stop() {
 /// PLAYING with the event unsignalled.
 #[test]
 fn short_one_shot_stops_once_heard() {
-    in_own_process(
+    test_clock::run(
         concat!(module_path!(), "::short_one_shot_stops_once_heard"),
         || {
             let mut ctx = context();
@@ -124,13 +126,14 @@ fn short_one_shot_stops_once_heard() {
 /// Play again while it is heard to its end starts it over: playing, and read by the mixer again.
 #[test]
 fn play_during_ending_starts_over() {
-    in_own_process(
+    test_clock::run(
         concat!(module_path!(), "::play_during_ending_starts_over"),
         || {
             let mut ctx = context();
             let h = crate::HANDLE::from_raw(short_one_shot(&mut ctx));
             assert_eq!(IDirectSoundBuffer::Play(&mut ctx, THIS, 0, 0, 0), DS_OK);
             assert_eq!(status(&mut ctx), DSBSTATUS_PLAYING);
+            let _ = ending_at(); // Play must actually interrupt an ending.
             assert_eq!(IDirectSoundBuffer::Play(&mut ctx, THIS, 0, 0, 0), DS_OK);
             // The first play's DSBPN_OFFSETSTOP is dropped: signalled after the restart it
             // would read as the new shot stopping (issue 1779, dsound_restart_tests).
@@ -217,7 +220,7 @@ fn resampled_chunk_ending_at_the_end_ends_it() {
 /// the buffer reads stopped.
 #[test]
 fn near_end_notify_waits_for_the_stop() {
-    in_own_process(
+    test_clock::run(
         concat!(module_path!(), "::near_end_notify_waits_for_the_stop"),
         || {
             let mut ctx = context();

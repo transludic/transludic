@@ -930,6 +930,19 @@ impl Lx<'_> {
                     let s = self.val(*x);
                     self.store_state(*off, &s);
                 }
+                Op::InRanges(x, ranges) => {
+                    // Same wrapping comparisons as the short form in front::code_hit.
+                    let x = self.val(*x);
+                    let mut any = "false".to_string();
+                    for (i, &(lo, n)) in ranges.iter().enumerate() {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}d{i} = sub i32 {x}, {lo}\n  {me}c{i} = icmp ult i32 {me}d{i}, {n}\n  {me}a{i} = or i1 {any}, {me}c{i}"
+                        );
+                        any = format!("{me}a{i}");
+                    }
+                    let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
+                }
                 Op::Bin(bo, x, y) => {
                     let (x, y) = (self.val(*x), self.val(*y));
                     let cmp = match bo {
