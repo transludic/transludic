@@ -109,6 +109,14 @@ pub fn module(regions: &[&Region]) -> String {
     s
 }
 
+/// FIST[P] can read the physical slot under any RC or consume a window's
+/// SSA value under its guarded rounding mode.
+enum IntInput<'a> {
+    Slot,
+    Nearest(&'a str),
+    Directed(&'a str),
+}
+
 struct Lx<'a> {
     r: &'a Region,
     bi: usize,
@@ -216,34 +224,55 @@ impl Lx<'_> {
 
     /// CVTSD2SI uses default host MXCSR, as in runtime fpu.rs nearest_i32
     /// and nearest_i64. Other guest rounding modes start with CVTTSD2SI.
-    fn x87_native_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
+    fn x87_native_int(&mut self, x: X87, me: &str, input: IntInput<'_>) {
         let (ty, suffix, min) = if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
             ("i64", "64", i64::MIN)
         } else {
             ("i32", "", i32::MIN as i64)
         };
-        let val = if let Some(v) = nearest {
-            v.to_owned()
-        } else {
-            self.st_ptr(0, &format!("{me}p"));
-            let _ = writeln!(self.body, "  {me}d = load double, ptr {me}p, align 8");
-            format!("{me}d")
+        let val = match input {
+            IntInput::Nearest(v) | IntInput::Directed(v) => v.to_owned(),
+            IntInput::Slot => {
+                self.st_ptr(0, &format!("{me}p"));
+                let _ = writeln!(self.body, "  {me}d = load double, ptr {me}p, align 8");
+                format!("{me}d")
+            }
         };
         let dst = if x == X87::St0I32 {
             me.to_owned()
         } else {
             format!("{me}k")
         };
-        let rn = if nearest.is_some() {
+        let rn = if matches!(input, IntInput::Nearest(_)) {
             dst.clone()
         } else {
             format!("{me}rn")
         };
         let _ = writeln!(
             self.body,
-            "  {me}vec = insertelement <2 x double> zeroinitializer, double {val}, i32 0\n  {rn} = call {ty} @llvm.x86.sse2.cvtsd2si{suffix}(<2 x double> {me}vec)"
+            "  {me}vec = insertelement <2 x double> zeroinitializer, double {val}, i32 0"
         );
-        if nearest.is_none() {
+        if matches!(input, IntInput::Directed(_)) {
+            // Only ceil and chop can reach here. Preserve integer
+            // indefinite even on positive overflow.
+            let _ = writeln!(
+                self.body,
+                r#"  {me}tr = call {ty} @llvm.x86.sse2.cvttsd2si{suffix}(<2 x double> {me}vec)
+  {me}back = sitofp {ty} {me}tr to double
+  {me}above = fcmp ogt double {val}, {me}back
+  {me}ok = icmp ne {ty} {me}tr, {min}
+  {me}inc = and i1 %ceil, {me}above
+  {me}step = and i1 {me}inc, {me}ok
+  {me}add = zext i1 {me}step to {ty}
+  {dst} = add {ty} {me}tr, {me}add"#
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {rn} = call {ty} @llvm.x86.sse2.cvtsd2si{suffix}(<2 x double> {me}vec)"
+            );
+        }
+        if matches!(input, IntInput::Slot) {
             // For an in-range conversion the truncated value is exactly
             // representable as a double, even for i64 (the original f64
             // already had no fractional bits above 2^53). Correct by one
@@ -284,11 +313,11 @@ impl Lx<'_> {
         }
     }
 
-    /// fist[p]: round according to RC (known nearest in a window), then use the
+    /// fist[p]: round according to RC, then use the
     /// integer indefinite for NaN or an out-of-range result.
-    fn x87_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
+    fn x87_int(&mut self, x: X87, me: &str, input: IntInput<'_>) {
         if self.native_sse {
-            return self.x87_native_int(x, me, nearest);
+            return self.x87_native_int(x, me, input);
         }
         let (lo, hi, min) = match x {
             X87::St0I16 => (-32768.0f64, 32768.0f64, i16::MIN as i32),
@@ -296,10 +325,17 @@ impl Lx<'_> {
             _ => (-9.223372036854775808e18, 9.223372036854775808e18, 0),
         };
         let (lo, hi) = (lo.to_bits(), hi.to_bits());
-        if let Some(v) = nearest {
+        if let IntInput::Nearest(v) = input {
             let _ = writeln!(
                 self.body,
                 "  {me}r = call double @llvm.roundeven.f64(double {v})"
+            );
+        } else if let IntInput::Directed(v) = input {
+            let _ = writeln!(
+                self.body,
+                r#"  {me}up = call double @llvm.ceil.f64(double {v})
+  {me}chop = call double @llvm.trunc.f64(double {v})
+  {me}r = select i1 %ceil, double {me}up, double {me}chop"#
             );
         } else {
             self.st_ptr(0, &format!("{me}p"));
@@ -699,7 +735,7 @@ impl Lx<'_> {
                 );
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
-                self.x87_int(*x, me, None);
+                self.x87_int(*x, me, IntInput::Slot);
             }
             X87::Arith(op, d, src) => {
                 // x = st(d), y = the source, (a, b) the interpreter's operands (reversed for

@@ -269,6 +269,10 @@ impl Window {
                     | X87::SetSt(_)
                     | X87::Pop
                     | X87::St0F32
+                    | X87::St0I16
+                    | X87::St0I32
+                    | X87::St0I64Lo
+                    | X87::St0I64Hi
                     | X87::Com(FSrc::St(_) | FSrc::F32(_) | FSrc::Mem64(_)),
                 ) => (),
                 Op::X87(X87::PushI32(_)) if !stored => (),
@@ -1038,7 +1042,12 @@ impl Lx<'_> {
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
                 let v = st.get(self, 0);
-                self.x87_int(x, me, Some(&v));
+                let input = if st.directed {
+                    IntInput::Directed(&v)
+                } else {
+                    IntInput::Nearest(&v)
+                };
+                self.x87_int(x, me, input);
             }
             X87::Arith(op, d, src) => {
                 let mut a = st.get(self, d);

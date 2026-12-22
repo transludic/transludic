@@ -764,3 +764,68 @@ fn tc_x87_window_directed_suffix() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_directed_fist() {
+    let modes = [0x087f, 0x0c7f, 0x027f, 0x047f];
+    let values = [
+        -1.75f32,
+        1.25,
+        0.0,
+        -32768.5,
+        32767.5,
+        i32::MIN as f32,
+        i32::MAX as f32,
+        i64::MIN as f32,
+        i64::MAX as f32,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    for native in [
+        false,
+        #[cfg(target_arch = "x86_64")]
+        true,
+    ] {
+        let (name, body) = case("PC=24 arithmetic followed by FIST and FISTP", |a| {
+            a.fld(dword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 4))?;
+            a.fadd(dword_ptr(esi + 8))?;
+            a.fmul(dword_ptr(esi + 4))?;
+            a.fist(word_ptr(edi))?;
+            a.fist(dword_ptr(edi + 4))?;
+            a.fistp(qword_ptr(edi + 8))?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            if native {
+                "tc_x87_native_directed_fist"
+            } else {
+                "tc_x87_directed_fist"
+            },
+            vec![fun(&name, body, vec![])],
+            values.len() * modes.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = modes[k / values.len()];
+                    ctx.memory.write::<f32>(DATA, values[k % values.len()]);
+                    ctx.memory.write::<f32>(DATA + 4, 1.0);
+                    ctx.memory.write::<f32>(DATA + 8, 0.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let (_, tail) = ll.split_once("single:\n").unwrap();
+                let (fast, _) = tail.split_once("general:\n").unwrap();
+                assert_eq!(
+                    fast.contains("call i64 @llvm.x86.sse2.cvttsd2si64("),
+                    native
+                );
+                assert_eq!(fast.contains("call double @llvm.ceil.f64("), !native);
+            },
+        );
+    }
+}
