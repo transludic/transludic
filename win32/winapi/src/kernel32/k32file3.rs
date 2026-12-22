@@ -168,23 +168,27 @@ fn hold(holder: Holder, key: String) {
 }
 
 fn release(holder: Holder) {
-    let key = {
-        let mut h = HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(i) = h.iter().position(|(x, _)| *x == holder) else {
-            return;
-        };
-        h.swap_remove(i).1
+    let mut key = None;
+    HOLDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(x, k)| {
+            let this = key.is_none() && *x == holder;
+            if this {
+                key = Some(k.clone());
+            }
+            !this
+        });
+    let Some(key) = key else {
+        return;
     };
     let mut m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = m.iter().position(|(k, _)| *k == key) {
-        let left = m.get(i).map_or(0, |e| e.1.saturating_sub(1));
-        match m.get_mut(i) {
-            Some(e) if left > 0 => e.1 = left,
-            _ => {
-                m.swap_remove(i);
-            }
+    for (k, n) in m.iter_mut() {
+        if *k == key {
+            *n = n.saturating_sub(1);
         }
     }
+    m.retain(|(_, n)| *n > 0);
 }
 
 /// CreateFileMapping made mapping `mapping` of file handle `file`.
