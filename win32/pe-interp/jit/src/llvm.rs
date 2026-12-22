@@ -31,6 +31,33 @@ mod x87win;
 pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
+// LLVM may choose any NaN. Only a NaN result needs the x86 payload
+// rules (quiet the first NaN, else the second, else indefinite). Keep
+// the ordinary result in an FP register until its next use.
+const F32_RESULT: &str = r#"
+define internal i32 @tcir_result32(float %r, i32 %x, i32 %y) alwaysinline {
+  %ok = fcmp ord float %r, %r
+  br i1 %ok, label %normal, label %fix, !prof !5
+normal:
+  %bits = bitcast float %r to i32
+  ret i32 %bits
+fix:
+  %fixed = call i32 @tcir_nan32(i32 %x, i32 %y)
+  ret i32 %fixed
+}
+define internal i32 @tcir_nan32(i32 %x, i32 %y) noinline cold {
+  %ax = and i32 %x, 2147483647
+  %ay = and i32 %y, 2147483647
+  %nx = icmp ugt i32 %ax, 2139095040
+  %ny = icmp ugt i32 %ay, 2139095040
+  %qx = or i32 %x, 4194304
+  %qy = or i32 %y, 4194304
+  %dy = select i1 %ny, i32 %qy, i32 -4194304
+  %dx = select i1 %nx, i32 %qx, i32 %dy
+  ret i32 %dx
+}
+"#;
+
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
     let mut s = String::from(HEADER);
@@ -847,6 +874,13 @@ impl Lx<'_> {
                         Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
+                        if self.tc.is_some() {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = call i32 @tcir_result32(float {me}fr, i32 {x}, i32 {y})"
+                            );
+                            continue;
+                        }
                         // ir::Bin::FAdd: x86's NaN when the result is one (LLVM leaves it open).
                         let nan = |v: &str, n: &str| {
                             format!(
@@ -1150,6 +1184,13 @@ impl Lx<'_> {
                 // irsimd: sqrtss, sqrtps: x86's NaN when the result is one (ir::Op::F32Sqrt).
                 Op::F32Sqrt(x) => {
                     let x = self.val(*x);
+                    if self.tc.is_some() {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = call i32 @tcir_result32(float {me}q, i32 {x}, i32 0)"
+                        );
+                        continue;
+                    }
                     let _ = writeln!(
                         self.body,
                         "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me}r = bitcast float {me}q to i32\n  {me}ra = and i32 {me}r, 2147483647\n  {me}rn = icmp ugt i32 {me}ra, 2139095040\n  {me}xa = and i32 {x}, 2147483647\n  {me}xn = icmp ugt i32 {me}xa, 2139095040\n  {me}xq = or i32 {x}, 4194304\n  {me}d = select i1 {me}xn, i32 {me}xq, i32 -4194304\n  {me} = select i1 {me}rn, i32 {me}d, i32 {me}r"
@@ -1769,6 +1810,9 @@ pub fn module_tc_x87(
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+    }
+    if s.contains("@tcir_result32(") {
+        s += F32_RESULT;
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.

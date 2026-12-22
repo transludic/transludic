@@ -2526,3 +2526,25 @@ fn tc_partial_flags() {
         32,
     );
 }
+
+#[test]
+fn tc_scalar_nan_path() {
+    let body = b(|a| {
+        a.movss(xmm0, dword_ptr(esi))?;
+        a.mulss(xmm0, dword_ptr(esi + 4))?;
+        a.sqrtss(xmm1, xmm0)?;
+        a.addss(xmm1, xmm0)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_scalar_nan_path",
+        vec![fun("scalar NaN repairs", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(ll.matches("call i32 @tcir_result32(").count(), 3);
+            assert_eq!(ll.matches("define internal i32 @tcir_nan32(").count(), 1);
+        },
+    );
+}
