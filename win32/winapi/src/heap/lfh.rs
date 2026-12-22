@@ -170,7 +170,9 @@ impl Heap {
             return;
         }
         bin.alloc = bin.alloc.wrapping_add(1);
-        if bin.enabled {
+        // Count requests before an XP heap opts in, but defer the threshold
+        // checks until HeapSetInformation can actually enable a bin.
+        if bin.enabled || (self.lfh_opt_in && self.compat.get() != 2) {
             return;
         }
         let used = u64::from(bin.alloc.wrapping_sub(bin.freed));
@@ -178,8 +180,7 @@ impl Heap {
             || (b < 0x30 && bin.alloc > 0x800)
             || (b < 0x30 && used > 0x10)
             || used > 0x40_0000u64.checked_div(wine_bin_size(b)).unwrap_or(0);
-        // (2000/XP: only once HeapSetInformation has set 2.)
-        if enable && (!self.lfh_opt_in || self.compat.get() == 2) {
+        if enable {
             bin.enabled = true;
             if self.compat.get() == 0 {
                 self.compat.set(2);
@@ -241,6 +242,11 @@ impl Heap {
     /// The group holding `addr` and the index of the block whose data `addr` is (None when it
     /// is inside the group but not a block's data address).
     pub(super) fn lfh_find(&self, addr: u32) -> Option<(u32, Option<u32>)> {
+        // Enabling the first bin sets compatibility 2. It can never go back
+        // to 0, so 0 also rules out every group.
+        if self.compat.get() != 2 {
+            return None;
+        }
         let l = self.lfh.as_ref()?.borrow();
         let (&g, group) = l.groups.range(..=addr).next_back()?;
         if addr >= g.saturating_add(group.bytes()) {
@@ -375,6 +381,46 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counters_survive_lfh_opt_in() {
+        let mut mem = Memory::leak_new(0x20000);
+        let mut h = Heap::new(0x10000, 0x10000);
+        h.lfh = Some(Default::default());
+        h.lfh_opt_in = true;
+        // The first bin enables after 16 requests, but never before opt-in.
+        for _ in 0..24 {
+            let p = h.alloc(&mut mem, 8);
+            assert_eq!(h.compat_info(), 0);
+            assert!(h.is_live(&mem, p));
+            h.free(&mut mem, p);
+        }
+        h.set_compat_info(2).unwrap();
+        let a = h.alloc(&mut mem, 8);
+        let b = h.alloc(&mut mem, 8);
+        assert!(!h.in_lfh_group(a));
+        assert!(h.in_lfh_group(b));
+        assert!(h.is_live(&mem, b));
+        h.free(&mut mem, b);
+        assert!(!h.is_live(&mem, b));
+        assert!(h.set_compat_info(0).is_err());
+    }
+
+    #[test]
+    fn first_enabled_bin_activates_groups_automatically() {
+        let mut mem = Memory::leak_new(0x20000);
+        let mut h = Heap::new(0x10000, 0x10000);
+        h.lfh = Some(Default::default());
+        for _ in 0..16 {
+            let p = h.alloc(&mut mem, 8);
+            h.free(&mut mem, p);
+            assert_eq!(h.compat_info(), 0);
+        }
+        let first = h.alloc(&mut mem, 8);
+        assert_eq!(h.compat_info(), 2);
+        assert!(!h.in_lfh_group(first));
+        assert!(h.in_lfh_group(h.alloc(&mut mem, 8)));
+    }
 
     /// Wine's BLOCK_SIZE_BIN C_ASSERTs (dlls/ntdll/heap.c 239-246), on block sizes: a request
     /// of n bytes is the block max(n, 8) + 8.

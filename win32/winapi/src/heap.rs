@@ -234,7 +234,10 @@ impl Heap {
     /// `alloc`, or None when the heap is full and can't grow (malloc's NULL): from an LFH group
     /// when the LFH serves the size (heap/lfh.rs), otherwise from the free list.
     pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
-        if let Some(addr) = self.lfh_alloc(mem, size) {
+        // lfh_count sets compatibility 2 when it enables the first bin.
+        if self.compat.get() == 2
+            && let Some(addr) = self.lfh_alloc(mem, size)
+        {
             return Some(addr);
         }
         let addr = self.backend_alloc(mem, size)?;
