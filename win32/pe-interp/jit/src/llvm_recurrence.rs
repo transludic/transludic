@@ -298,6 +298,117 @@ finish:
     }
 }
 
+// With just one self-call site every pending frame expects the same
+// return PC. The guest stack already contains the data for each frame.
+// A depth counter is enough to distinguish an internal RET from the final
+// one. A redirected RET cannot match any of the pending continuations.
+#[derive(Clone, Copy)]
+pub(super) struct SelfLoop {
+    entry: B,
+    cont: B,
+    next: i32,
+}
+
+pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
+    let mut plan = None;
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Store { .. } => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
+                Op::Call(c)
+                    if plan.is_none()
+                        && matches!(b.ops[c.exit.pc as usize], Op::Const(pc) if pc == r.pc)
+                        && c.exit.next != r.pc =>
+                {
+                    plan = Some(SelfLoop {
+                        entry: entry as B,
+                        cont: c.cont?,
+                        next: c.exit.next as i32,
+                    });
+                }
+                // No operation may inspect the Context or exit to a helper
+                // while the logical depth and registers are private.
+                _ => return None,
+            }
+        }
+    }
+    plan
+}
+
+impl SelfLoop {
+    pub(super) fn init(out: &mut String) {
+        *out += "  %active = alloca i32, align 4
+  %depth_off = load i64, ptr @tcir_depth_off
+  %depth_ptr = getelementptr i8, ptr %st, i64 %depth_off
+  %outer = load i32, ptr %depth_ptr, align 4, !tbaa !9
+  store i32 %outer, ptr %active, align 4\n";
+    }
+
+    pub(super) fn descend(self, lx: &mut Lx<'_>, c: &Call, me: &str) {
+        let (go, blocked) = (lx.fresh("descend"), lx.fresh("blocked"));
+        let mut args = c.exit.state.map(|v| lx.val(v));
+        let _ = writeln!(
+            lx.body,
+            "  {me}sp = sub i32 {}, 4
+  {me}addr = zext i32 {me}sp to i64
+  {me}ptr = getelementptr i8, ptr %mem, i64 {me}addr
+  store i32 {}, ptr {me}ptr, align 1, !tbaa !4
+  {me}depth = load i32, ptr %active, align 4
+  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+  {me}ok = icmp ult i32 {me}depth, {me}limit
+  br i1 {me}ok, label %{go}, label %{blocked}, !prof !5",
+            args[6], self.next
+        );
+        args[6] = format!("{me}sp");
+        lx.label(blocked);
+        lx.flush_regs(&args);
+        lx.ret_tc(EXIT_UNWIND, &lx.val(c.exit.pc));
+        lx.label(go);
+        let _ = writeln!(
+            lx.body,
+            "  {me}child = add nuw i32 {me}depth, 1\n  store i32 {me}child, ptr %active, align 4"
+        );
+        args[P_FLAGS as usize] = "0".into();
+        lx.edge(self.entry, args.into());
+    }
+
+    pub(super) fn resume(self, lx: &mut Lx<'_>, x: &Exit) {
+        let (outer, inner) = (lx.fresh("outer"), lx.fresh("inner"));
+        let (go, redirect) = (lx.fresh("resume"), lx.fresh("redirect"));
+        let me = format!("%{}", lx.fresh("level"));
+        let pc = lx.val(x.pc);
+        let _ = writeln!(
+            lx.body,
+            "  {me} = load i32, ptr %active, align 4
+  {me}pending = icmp ne i32 {me}, %outer
+  br i1 {me}pending, label %{inner}, label %{outer}
+{inner}:
+  {me}match = icmp eq i32 {pc}, {}
+  br i1 {me}match, label %{go}, label %{redirect}, !prof !5",
+            self.next
+        );
+        lx.label(redirect);
+        lx.commit_state(&x.state);
+        lx.ret_tc(EXIT_UNWIND, &pc);
+        lx.label(go);
+        let _ = writeln!(
+            lx.body,
+            "  {me}parent = sub nuw i32 {me}, 1\n  store i32 {me}parent, ptr %active, align 4"
+        );
+        lx.edge(self.cont, x.state.map(|v| lx.val(v)).into());
+        lx.label(outer);
+    }
+}
+
 /// A chain of checks for n == 0, 1, ..., step-1, followed by one self
 /// call on n-step. The leaf cases can return different values. Keep the
 /// leaf and a real call at each page boundary, folding the pushes in between.

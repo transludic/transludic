@@ -195,6 +195,7 @@ struct Lx<'a> {
     unroll_packed: bool,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
+    self_loop: Option<recurrence::SelfLoop>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     loops: &'a [Option<ranges::Loop>],
@@ -1100,6 +1101,9 @@ impl Lx<'_> {
     }
 
     fn exit(&mut self, x: &Exit) {
+        if let Some(plan) = self.self_loop {
+            plan.resume(self, x);
+        }
         let flags = x.state[P_FLAGS as usize];
         if self.guarded_return
             && x.kind == EXIT_RET
@@ -2016,6 +2020,9 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
+        if let Some(plan) = self.self_loop {
+            return plan.descend(self, c, me);
+        }
         let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
@@ -3255,6 +3262,18 @@ fn emit_with<'a>(
         }
         _ => (None, None),
     };
+    let self_loop = match mode {
+        EntryMode::Primary(i)
+            if !r.split
+                && tail.is_none()
+                && recurrence.is_none()
+                && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
+        {
+            recurrence::self_loop(r, i)
+                .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
+        }
+        _ => None,
+    };
     let floating = if matches!(mode, EntryMode::Windows) {
         recurrence::floating(r)
             .filter(|_| tc.and_then(|f| f(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
@@ -3270,7 +3289,9 @@ fn emit_with<'a>(
         _ => None,
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
-    let dirty = tc.map(|_| dirty_params(r, &forwarded, callbacks));
+    let dirty = tc
+        .filter(|_| self_loop.is_none())
+        .map(|_| dirty_params(r, &forwarded, callbacks));
     let copy = match mode {
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
@@ -3313,6 +3334,7 @@ fn emit_with<'a>(
             leaves,
             unroll_packed,
             tail,
+            self_loop,
             linear_bases: 0,
             loops: &loops,
             native_sse,
@@ -3423,6 +3445,9 @@ fn emit_with<'a>(
     let _ = writeln!(out, "{head}\nentry:");
     if scratch != 0 {
         let _ = writeln!(out, "  %x87out = alloca [{scratch} x i32], align 4");
+    }
+    if self_loop.is_some() {
+        recurrence::SelfLoop::init(out);
     }
     let _ = writeln!(out, "{entry}");
     for (bi, body) in bodies.iter().enumerate() {

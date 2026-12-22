@@ -3112,6 +3112,90 @@ fn tc_pure_recurrence() {
 }
 
 #[test]
+fn tc_single_site_recursion() {
+    let _serial = crate::tests_exec::serial();
+    let body = b(|a| {
+        let mut entry = a.create_label();
+        let mut again = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut entry)?;
+        a.test(ecx, ecx)?;
+        a.jnz(again)?;
+        a.test(edx, edx)?;
+        a.jz(done)?;
+        a.mov(dword_ptr(esp), edx)?;
+        a.set_label(&mut done)?;
+        a.ret()?;
+        a.set_label(&mut again)?;
+        a.dec(ecx)?;
+        a.stc()?;
+        a.call(entry)?;
+        a.inc(eax)?;
+        a.ret()
+    });
+    let code = assemble(&body, CODE, "tc_single_site_recursion");
+    let blocks = blocks_of(&code, CODE, &[]);
+    let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+    let r = front::tcfn::lower(&front::tcfn::form(CODE, &refs).unwrap()).0;
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let by_pc = [(CODE, &r)].into();
+    let (ll, _) = llvm::module_tc_linked(&r, &by_pc, &resolve, false, &Default::default());
+    assert!(ll.contains("%active = alloca"));
+    let (fallback, _) = llvm::module_tc_linked(&r, &by_pc, &|_| None, false, &Default::default());
+    assert!(!fallback.contains("%active = alloca"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&[CODE].into()),
+        "tc_single_site_recursion",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let next = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last()? {
+            ir::Op::Call(c) => Some(c.exit.next),
+            _ => None,
+        })
+        .unwrap();
+    for (depth, redirect, pc, result, expected_sp) in [
+        (2, 0, DONE, 23, STACK + 4),
+        (2, DATA, DATA, 0, STACK - 88),
+        (u32::MAX - 2, 0, CODE, 0, STACK - 12),
+    ] {
+        ctx.depth = depth;
+        ctx.unwinding = false;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.ecx = 23;
+        ctx.cpu.regs.edx = redirect;
+        ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let target = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (target, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (pc, result, expected_sp)
+        );
+        assert_eq!((ctx.depth, ctx.unwinding), (depth, pc != DONE));
+        if pc == CODE {
+            assert_eq!(ctx.cpu.regs.ecx, 20);
+            assert_ne!(ctx.cpu.flags.bits() & 1, 0);
+        }
+        for n in 1..=if pc == CODE { 3 } else { 23 } {
+            let value = if n == 23 && redirect != 0 {
+                redirect
+            } else {
+                next
+            };
+            assert_eq!(ctx.memory.read::<u32>(STACK - 4 * n), value);
+        }
+    }
+}
+
+#[test]
 fn tc_tail_countdown() {
     let cases = (0..5)
         .map(|case| {
