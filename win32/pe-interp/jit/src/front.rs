@@ -812,6 +812,33 @@ impl Fe<'_> {
         }
     }
 
+    /// Can a self-loop pass its original flags word on another iteration?
+    /// Liveness accounts for x86 flag reads, but a store can also leave with
+    /// EXIT_SMC. Only allow register moves, plain loads and address arithmetic
+    /// before the first full overwrite. None can leave with the incoming flags.
+    fn reuse_entry_flags(&self) -> bool {
+        use Mnemonic::*;
+        // Host steps can replace the whole word. Of the instructions we lower,
+        // only CLD and STD change a bit outside the tracked five.
+        if self.from_state {
+            return false;
+        }
+        let b = &self.f.blocks[self.bi];
+        let body = &self.f.instrs[b.from..b.to];
+        if body.iter().any(|i| matches!(i.mnemonic(), Cld | Std)) {
+            return false;
+        }
+        for i in body {
+            if i.op0_kind() != OpKind::Register {
+                return false;
+            }
+            if !matches!(i.mnemonic(), Mov | Movzx | Movsx | Lea) {
+                return flags_defined(i) == TRACKED && i.rflags_read() & TRACKED == 0;
+            }
+        }
+        false
+    }
+
     /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`). A jump
     /// (`kind` EXIT_JUMP) back to `at` or before polls (see EXIT_POLL).
     fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
@@ -822,9 +849,15 @@ impl Fe<'_> {
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
                 let live = self.live.get(to).copied().unwrap_or(TRACKED) != 0;
+                let mut args = self.state(live);
+                // The poll just cached the full flags in old_flags(). Keep
+                // that snapshot for the poll, off the ordinary loop path.
+                if !live && to == self.bi && poll.is_some() && self.reuse_entry_flags() {
+                    args[P_FLAGS as usize] = self.param(P_FLAGS);
+                }
                 Target::Block(Edge {
                     to: to as B,
-                    args: self.state(live),
+                    args,
                     count,
                     poll,
                 })
@@ -1105,16 +1138,23 @@ impl Fe<'_> {
     fn code_hit(&mut self, addr: V, size: u8) -> Option<V> {
         let f = self.f;
         let k = (size.max(1) - 1) as u32;
+        // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
+        let mut ranges = f
+            .ranges
+            .iter()
+            .map(|&(a, len)| (a.wrapping_sub(k), len.wrapping_add(k)));
+        if let Some(x) = self.const_of(addr) {
+            return ranges
+                .any(|(lo, span)| x.wrapping_sub(lo) < span)
+                .then(|| self.c(1));
+        }
+        // A short straight-line check is cheap. For longer lists give wasm one
+        // predicate per store, including each prospective call push.
+        if ranges.len() >= 4 {
+            return Some(self.emit(Op::InRanges(addr, ranges.collect())));
+        }
         let mut hit: Option<V> = None;
-        for &(a, len) in &f.ranges {
-            // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
-            let (lo, span) = (a.wrapping_sub(k), len.wrapping_add(k));
-            if let Some(x) = self.const_of(addr) {
-                if x.wrapping_sub(lo) < span {
-                    return Some(self.c(1));
-                }
-                continue;
-            }
+        for (lo, span) in ranges {
             let t = self.binc(Bin::Sub, addr, lo);
             let h = self.binc(Bin::LtU, t, span);
             hit = Some(match hit {
