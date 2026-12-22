@@ -192,8 +192,7 @@ impl Fx<'_> {
             X87Mode::Plain => {}
             X87Mode::Pc24 => self.pc24(op, a, b, r),
             _ => {
-                self.i(I::LocalGet(0));
-                self.i(I::I32Load(ma(S_FCW as u64, 2)));
+                self.load_fcw_pc();
                 self.i(I::I32Const(0xf00));
                 self.i(I::I32And);
                 self.i(I::I32Const(0x100));
@@ -204,6 +203,18 @@ impl Fx<'_> {
                 self.x87_host(op, a, b, r);
                 self.i(I::End);
             }
+        }
+    }
+
+    /// The control word from the state struct, read for its precision control: PC = 24 read as
+    /// 53 while it is ignored (the default; runtime x87_pc_force, baked in at compile time).
+    fn load_fcw_pc(&mut self) {
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        let force = runtime::x87_pc_force();
+        if force != 0 {
+            self.i(I::I32Const(force as i32));
+            self.i(I::I32Or);
         }
     }
 
@@ -218,8 +229,7 @@ impl Fx<'_> {
             X87Mode::Pc24 => (0xf00, false),
             X87Mode::Near => (0xc00, false),
         };
-        self.i(I::LocalGet(0));
-        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.load_fcw_pc();
         self.i(I::I32Const(mask));
         self.i(I::I32And);
         if plain {

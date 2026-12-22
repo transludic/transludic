@@ -245,6 +245,8 @@ fn until_ran(ctx: &mut Context, head: u32, cw: u16, bad: &mut Vec<String>) -> Bl
 
 #[test]
 fn modes_of_control_words() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     for (cw, arith, m) in [
         (0x027f, true, X87Mode::Plain),
         (0x037f, true, X87Mode::Plain),
@@ -277,6 +279,8 @@ fn modes_of_control_words() {
 /// word): the JIT's must be these, as the interpreter's are.
 #[test]
 fn pc24_vectors_round_to_24_bits() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let mut ctx = setup();
     let mut bad = Vec::new();
@@ -312,6 +316,8 @@ fn pc24_vectors_round_to_24_bits() {
 /// word in turn, with no more exits.
 #[test]
 fn a_head_entered_under_both_modes_settles_to_generic() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let mut ctx = setup();
     let jit = ThreadJit::new(&ctx);
@@ -345,6 +351,8 @@ fn a_head_entered_under_both_modes_settles_to_generic() {
 /// (counting toward a new region), never B's region.
 #[test]
 fn a_dropped_region_is_never_entered_again() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let mut ctx = setup();
     let jit = ThreadJit::new(&ctx);
@@ -388,6 +396,8 @@ fn a_dropped_region_is_never_entered_again() {
 /// call (its frames), so C's store after the call runs, and only then drops the region.
 #[test]
 fn a_mode_exit_inside_an_inline_call_returns_through_it() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let mut ctx = setup();
     let jit = ThreadJit::new(&ctx);
@@ -421,6 +431,8 @@ fn a_mode_exit_inside_an_inline_call_returns_through_it() {
 /// THESEUS_JIT_X87_GENERIC (FORCE_GENERIC): regions compiled for any control word.
 #[test]
 fn forced_generic_regions_run_under_any_control_word() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let mut ctx = setup();
     let jit = ThreadJit::new(&ctx);
@@ -461,6 +473,8 @@ fn mode_exits(r: &crate::ir::Region) -> usize {
 /// it), one region, no flips (no exit at its entry), the interpreter's results.
 #[test]
 fn host_operations_leave_no_mode_exit() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let mut ctx = setup();
     let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);

@@ -24,14 +24,43 @@
 //! itself for 24-bit operands, since 53 >= 2*24+2, but x87 operands may have 53 bits.) The
 //! sign comes from an exact residual: TwoSum for a sum, fma for a product, quotient and root.
 //! PC = 53 (and 64) with a directed RC is the same with no bits dropped.
+//!
+//! Precision control is opt-in (user, 2026-12-21): by default PC = 24 is ignored and computed at
+//! 53 bits, as if PC were 53 (`x87_pc_force`), and reported once (`note_control`). RC always
+//! applies. THESEUS_X87_PC=1, read once at startup (winapi interp::configure, dos flat::run;
+//! `set_x87_pc`), turns PC = 24 on in every engine: the interpreter and tc's Rust through
+//! `x87_cw_plain` and `round_cw`, the JIT through its modes (jit ir.rs X87Mode::of and the
+//! control-word tests it emits).
 
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
+
+/// The bits OR'd into the control word before its precision control is read: 0x200 (PC = 53)
+/// while PC = 24 is ignored (the default), 0 with THESEUS_X87_PC=1.
+static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
+
+/// Whether precision control applies (THESEUS_X87_PC=1): set once at startup, before any code
+/// runs or is compiled (the JIT bakes it into its regions). Tests of PC = 24 set it on.
+pub fn set_x87_pc(on: bool) {
+    PC_FORCE.store(if on { 0 } else { 0x200 }, Ordering::Relaxed);
+}
+
+/// Whether precision control applies (`set_x87_pc`).
+pub fn x87_pc_on() -> bool {
+    x87_pc_force() == 0
+}
+
+/// What to OR into a control word before reading its PC: 0x200 while PC = 24 is ignored, else 0.
+#[inline(always)]
+pub fn x87_pc_force() -> u16 {
+    PC_FORCE.load(Ordering::Relaxed)
+}
 
 /// Whether the f64 operation's result is the x87's (RC nearest, PC 53 or 64 bits or the
-/// reserved 01): the common control words 0x027f and 0x037f.
+/// reserved 01): the common control words 0x027f and 0x037f; with PC = 24 ignored (the default,
+/// `x87_pc_force`), any control word with RC nearest.
 #[inline(always)]
 pub fn x87_cw_plain(cw: u16) -> bool {
-    matches!(cw & 0xf00, 0x100..=0x300)
+    matches!((cw | x87_pc_force()) & 0xf00, 0x100..=0x300)
 }
 
 /// fadd and its forms: `a + b` under the control word `cw`.
@@ -278,6 +307,7 @@ fn overflow_cw(cw: u16, x: f64) -> f64 {
 /// sign decides. NaN, infinities and zeros pass through.
 #[inline]
 pub fn round_cw(cw: u16, x: f64, delta: impl FnOnce() -> f64) -> f64 {
+    let cw = cw | x87_pc_force();
     if !x.is_finite() || x == 0.0 {
         return x;
     }
@@ -392,7 +422,12 @@ fn note_slow(bit: u8, cw: u16) {
     if NOTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
         return;
     }
-    let what = if bit == 1 {
+    let what = if bit == 1 && !x87_pc_on() {
+        format!(
+            "x87 precision control 24 bits (fldcw {cw:#06x}) ignored: arithmetic computed at 53 \
+             bits (THESEUS_X87_PC=1 rounds significands to 24 bits)"
+        )
+    } else if bit == 1 {
         format!(
             "x87 precision control 24 bits (fldcw {cw:#06x}): significands rounded to 24 bits; \
              the extended exponent range is not modelled (f64 stack: results outside a double's \

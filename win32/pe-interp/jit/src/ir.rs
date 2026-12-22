@@ -395,9 +395,10 @@ pub enum X87Mode {
 
 impl X87Mode {
     /// The mode a region compiled under control word `cw` gets: `arith` if it has X87::Arith or
-    /// fsqrt (PC and RC), else it has only fst m32 (RC).
+    /// fsqrt (PC and RC), else it has only fst m32 (RC). With PC = 24 ignored (the default,
+    /// runtime x87_pc_force) a control word is read as PC = 53: never Pc24.
     pub fn of(cw: u16, arith: bool) -> X87Mode {
-        let c = cw & 0xf00;
+        let c = (cw | runtime::x87_pc_force()) & 0xf00;
         match (c & 0xc00 != 0, arith, c == 0) {
             (true, _, _) => X87Mode::Generic,
             (false, false, _) => X87Mode::Near,
@@ -408,7 +409,7 @@ impl X87Mode {
 
     /// Whether control word `cw` is of this mode.
     pub fn fits(self, cw: u16) -> bool {
-        let c = cw & 0xf00;
+        let c = (cw | runtime::x87_pc_force()) & 0xf00;
         match self {
             X87Mode::Generic => true,
             X87Mode::Plain => c.wrapping_sub(0x100) < 0x300,

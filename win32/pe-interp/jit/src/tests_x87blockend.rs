@@ -13,6 +13,8 @@ use crate::tests_x87p::{changed_inside, mul};
 
 #[test]
 fn an_inlined_fldcw_ret_is_seen_by_the_callers_next_op() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     changed_inside(
         "fldcw; ret",
         |a| {
@@ -31,6 +33,8 @@ fn an_inlined_fldcw_ret_is_seen_by_the_callers_next_op() {
 
 #[test]
 fn fldcw_then_a_branch_is_seen_by_the_next_blocks_op() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     changed_inside(
         "fldcw; jnz",
         |a| {

@@ -1191,8 +1191,15 @@ impl Fe<'_> {
         }
         let cw = self.emit(Op::LoadState(S_FCW));
         Some(match self.mode {
-            // (cw & 0xf00) - 0x100 >= 0x300 unsigned: RC isn't nearest, or PC is 24 bits.
+            // (cw & 0xf00) - 0x100 >= 0x300 unsigned: RC isn't nearest, or PC is 24 bits (read
+            // as 53 while PC = 24 is ignored: runtime x87_pc_force).
             X87Mode::Plain => {
+                let force = runtime::x87_pc_force();
+                let cw = if force == 0 {
+                    cw
+                } else {
+                    self.binc(Bin::Or, cw, force as u32)
+                };
                 let c = self.binc(Bin::And, cw, 0xf00);
                 let d = self.binc(Bin::Sub, c, 0x100);
                 self.binc(Bin::GeU, d, 0x300)

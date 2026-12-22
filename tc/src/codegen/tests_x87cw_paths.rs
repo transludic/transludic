@@ -173,3 +173,22 @@ fn a_flat_dos_loop_serves_interrupts_so_doesnt_keep_it() {
         }
     }
 }
+
+#[test]
+fn a_fall_through_into_unknown_code_doesnt_keep_it() {
+    // 0x1000: call 0x1100; fld1; fmul; fstp; ret. 0x1100: fld1; fstp, falling through to 0x1104,
+    // where gather found no code (data, or code it couldn't decode): no function's, so nothing
+    // is known about what it does to the control word. With a ret there it keeps it.
+    let head = rel(0xe8, 0x1000, 0x1100);
+    let tail = [&FLD1[..], &FMUL, &FSTP, &RET].concat();
+    let falls = [&FLD1[..], &FSTP].concat();
+    for (what, more, kept) in [("no code", None, false), ("a ret", Some(&RET[..]), true)] {
+        let mut code: Vec<(u32, &[u8])> = vec![(0x1000, &head), (0x1005, &tail), (0x1100, &falls)];
+        code.extend(more.map(|m| (0x1104, m)));
+        let s = state(false, &code);
+        let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        assert_eq!(part.owner.get(&0x1104).is_none(), more.is_none(), "{what}");
+        let k = keeps(&s);
+        assert_eq!(k.contains(&0x1100), kept, "{what}: {k:x?}");
+    }
+}

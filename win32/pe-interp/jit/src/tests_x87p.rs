@@ -292,6 +292,8 @@ fn changed_inside_once(name: &str, body: Body, fallback: bool) {
 
 #[test]
 fn fldcw_is_seen_by_the_next_op() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     changed_inside(
         "fldcw",
         |a| {
@@ -306,6 +308,8 @@ fn fldcw_is_seen_by_the_next_op() {
 
 #[test]
 fn a_callee_control_word_change_is_seen_by_the_next_op() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     changed_inside(
         "callee",
         |a| {
@@ -320,6 +324,8 @@ fn a_callee_control_word_change_is_seen_by_the_next_op() {
 
 #[test]
 fn a_fallback_control_word_change_is_seen_by_the_next_op() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     changed_inside(
         "fldenv",
         |a| {
@@ -358,6 +364,8 @@ impl Drop for NoHandler {
 
 #[test]
 fn a_handler_resume_control_word_change_is_seen_by_the_next_op() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     let _serial = serial();
     let _reset = NoHandler;
     runtime::set_divide_error_hook(handler);
@@ -419,6 +427,8 @@ fn resumed() {
 /// the host's: the region runs to its end (no mode exit).
 #[test]
 fn a_loop_rounds_by_each_control_word() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    runtime::set_x87_pc(true);
     const TIMES: u32 = 3;
     let _serial = serial();
     let mut ctx = setup(|a| {

@@ -27,6 +27,9 @@ pub fn configure() {
     // at PC = 24; runtime fpu_pc.rs, issue 2463) goes to the faked registry, kind "differs".
     runtime::set_x87_notice(crate::faked::hit_dyn);
     let var = |k: &str| host::env_var(k);
+    // x87 precision control (PC = 24) is opt-in; off, it is ignored and reported once (runtime
+    // fpu_pc.rs). Before any code runs or is compiled.
+    runtime::set_x87_pc(var("THESEUS_X87_PC").as_deref() == Some("1"));
     if var("THESEUS_INTERP").as_deref() == Some("0") {
         set_enabled(false);
     }
