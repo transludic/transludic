@@ -19,6 +19,7 @@ import { transformWithOxc } from "vite";
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 globalThis.location = { search: "" };
 globalThis.window = globalThis;
@@ -30,18 +31,26 @@ for (const name of ["audio", "audiostate", "resample"]) writeFileSync(join(dir, 
 // A page's audio for openAudio/closeAudio: a context whose suspend can be held, and nodes.
 let suspendGate;
 const nodes = [];
+let startState = "running";
 globalThis.AudioContext = class {
-  state = "running"; sampleRate = 44100; destination = {};
+  state = startState; sampleRate = 44100; destination = {};
   audioWorklet = { addModule: async () => {} };
-  suspend() { this.state = "suspended"; return suspendGate ?? Promise.resolve(); }
-  resume() { this.state = "running"; return Promise.resolve(); }
+  /** A state change; with `fire` (issue 2729's checks), its statechange event, as a browser sends. */
+  set(s) {
+    if (this.state === s) return;
+    this.state = s;
+    if (this.fire) queueMicrotask(() => this.onstatechange?.());
+  }
+  suspend() { this.set("suspended"); return suspendGate ?? Promise.resolve(); }
+  resume() { this.set("running"); return Promise.resolve(); }
 };
 globalThis.AudioWorkletNode = class {
   constructor() { this.port = { postMessage: (m) => (this.posted ??= []).push(m) }; nodes.push(this); }
   connect() {}
   disconnect() {}
 };
-const { processor, audioStats, noteStreamStats, endStreamStats, openAudio, closeAudio, setAudioPaused, audioRetry = {} } = await import(join(dir, "audio.mjs"));
+const { processor, audioStats, noteStreamStats, endStreamStats, openAudio, closeAudio, setAudioPaused, audioRetry } = await import(join(dir, "audio.mjs"));
+if (!audioRetry) throw new Error("audio.ts exports no audioRetry");
 const { WRITE, READ, RUNNING, RELEASED } = await import(join(dir, "audiostate.mjs"));
 
 // ---- the worklet's processor, with an AudioWorkletGlobalScope's names
@@ -231,12 +240,12 @@ await (async () => {
   const addr = 0x6100;
   await openAudio(wasmMemory, addr, addr + 16, 4096, 22050, 2, () => {});
   const c = globalThis.audioContext;
+  c.fire = true;
   setAudioPaused(false);
   await sleep(30);
 
   // The browser stops it itself (iOS's "interrupted", a lost output device): no gesture follows.
-  c.state = "interrupted";
-  c.onstatechange();
+  c.set("interrupted");
   await sleep(60);
   test("a context the browser stopped while the page plays runs again by itself", () => assert(c.state === "running", c.state));
 
@@ -246,7 +255,7 @@ await (async () => {
   c.resume = function () {
     calls++;
     if (calls === 1) return new Promise(() => {});
-    this.state = "running";
+    this.set("running");
     return Promise.resolve();
   };
   setAudioPaused(false);
@@ -259,7 +268,7 @@ await (async () => {
   c.resume = function () {
     calls++;
     if (calls === 1) return Promise.reject(Object.assign(new Error("not allowed"), { name: "NotAllowedError" }));
-    this.state = "running";
+    this.set("running");
     return Promise.resolve();
   };
   setAudioPaused(false);
@@ -269,15 +278,64 @@ await (async () => {
   // Paused (a hidden page): the browser's stop isn't undone, nor retried, until the page shows.
   setAudioPaused(true);
   calls = 0;
-  c.state = "interrupted";
-  c.onstatechange();
+  c.set("interrupted");
   await sleep(60);
   test("no resume while the page is paused", () => assert(c.state === "interrupted" && calls === 0, `${c.state}, ${calls} calls`));
   setAudioPaused(false);
   await sleep(60);
   test("...and it runs once the page shows", () => assert(c.state === "running", c.state));
+
+  // A resume() WebKit held from before a pause, carried out once the page is hidden.
+  let late;
+  c.resume = function () {
+    return new Promise((ok) => (late = () => (this.set("running"), ok())));
+  };
+  c.set("interrupted");
+  await sleep(10);
+  setAudioPaused(true);
+  await sleep(10);
+  late();
+  await sleep(30);
+  test("a resume carried out while the page is paused is silenced again", () => assert(c.state === "suspended", c.state));
   delete c.resume;
+  setAudioPaused(false);
+  await sleep(30);
   closeAudio(addr);
+})();
+
+await (async () => {
+  // Issue 2729, a fresh page: the context starts only at a gesture (iOS, Safari), which the
+  // statechange tells, and is then resumed by itself after a stop like any other.
+  startState = "suspended";
+  const audio = await import(pathToFileURL(join(dir, "audio.mjs")).href + "?fresh");
+  audio.audioRetry.firstMs = 5;
+  audio.audioRetry.maxMs = 20;
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const addr = 0x7100;
+  const before = globalThis.audioContext;
+  await audio.openAudio(wasmMemory, addr, addr + 16, 4096, 22050, 2, () => {});
+  const c = globalThis.audioContext;
+  test("a fresh page's context starts suspended", () => assert(c !== before && c.state === "suspended", `${c === before ? "the old context" : c.state}`));
+  c.fire = true;
+  let calls = 0;
+  c.resume = function () {
+    calls++;
+    if (!this.gesture) return Promise.reject(Object.assign(new Error("not allowed"), { name: "NotAllowedError" }));
+    // The start shows in the statechange; the promise itself settles only later (WebKit).
+    this.set("running");
+    return new Promise(() => {});
+  };
+  c.set("interrupted");
+  await sleep(60);
+  test("before the first gesture's start, no resume by itself", () => assert(c.state === "interrupted" && calls === 0, `${c.state}, ${calls} calls`));
+  c.gesture = true;
+  audio.unlockAudio();
+  await sleep(10);
+  c.set("interrupted");
+  await sleep(60);
+  test("once a gesture started it, a stop is resumed by itself", () => assert(c.state === "running" && calls >= 2, `${c.state}, ${calls} calls`));
+  audio.closeAudio(addr);
+  startState = "running";
 })();
 
 if (failed) {

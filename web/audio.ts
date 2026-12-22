@@ -278,7 +278,7 @@ function context(): AudioContext {
       // program's queue then drains by the clock (audiostate.ts).
       for (const { counters } of rings.values()) publishAudioState(ctx!.state, counters);
       // Stopped while the page plays (not our suspend: the browser's, an interruption): start it again.
-      if (ctx!.state === "running") ran = true;
+      if (ctx!.state === "running") ranAgain(ctx!);
       else keepRunning();
     };
   }
@@ -314,14 +314,36 @@ export const audioRetry = { firstMs: 500, maxMs: 8000 };
 let retryMs = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
+let refusalReported = false;
+
+// The resume() calls a stuck context collects (a retry's, each gesture's) all settle at once when it
+// starts or closes (the Web Audio spec's pending resume promises), so they don't pile up for good.
 function tryResume(c: AudioContext) {
   c.resume().then(
     () => {
-      if (c.state === "running") ran = true;
+      if (c.state === "running") ranAgain(c);
     },
-    (e) => report(`audio: resume refused (${e?.name ?? e}); trying again`),
+    (e) => {
+      // Paused or closed: nothing tries again, so nothing to say.
+      if (paused || c.state === "closed" || refusalReported) return;
+      refusalReported = true; // once per stop: a long interruption refuses every retry
+      report(`audio: resume refused (${e?.name ?? e}); trying again until it runs`);
+    },
   );
   armRetry();
+}
+
+/** The context runs (a resume, ours or the browser's). Paused, it's a resume() still pending from
+ * before the pause that WebKit carried out late: silence it again. Else the retries are done, and
+ * the next stop's first retry comes soon again. */
+function ranAgain(c: AudioContext) {
+  ran = true;
+  if (paused) {
+    c.suspend().catch(() => {});
+    return;
+  }
+  resetRetry();
+  refusalReported = false;
 }
 
 /** Retries start over (a gesture, a show) or stop (a pause). */
@@ -364,7 +386,7 @@ export function setAudioPaused(on: boolean) {
     // (Even if it reads "running": a suspend() still under way ends in "suspended", which
     // onstatechange then resumes. Not keepRunning: a page hidden before the first gesture's start
     // may try here, a refusal then costs nothing, and the retries wait for `ran`.)
-    tryResume(ctx);
+    if (ctx.state !== "closed") tryResume(ctx);
   }
 }
 
