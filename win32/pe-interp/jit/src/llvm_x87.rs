@@ -248,24 +248,45 @@ impl Window {
     }
 }
 
-/// In a leaf loop with consistent stack depth, all the windows' range checks can
-/// be proven from a *single* guard at the primary entry. Other entry PCs, TOPs or
-/// control words still run the normal windowed function. In particular a failing
-/// window neither deoptimises to the interpreter nor forces later windows slow.
+/// A leaf with consistent stack depth can check all windows at the primary
+/// entry. Keep fixed slots for loops entered with an empty stack. A function
+/// taking x87 arguments can have other, unrelated values below them, so use
+/// constant offsets relative to its incoming TOP.
 pub(super) struct Fixed {
     pub entry: usize,
-    pub tops: Vec<i32>,
+    tops: Vec<i32>,
+    lower: i32,
+    upper: i32,
 }
 
-pub(super) fn fixed_loop(r: &Region) -> Option<Fixed> {
+impl Fixed {
+    pub(super) fn relative(&self) -> bool {
+        self.upper < 8
+    }
+
+    pub(super) fn guard(&self) -> String {
+        if !self.relative() {
+            return "%valid_top = icmp eq i32 %top, 8".into();
+        }
+        format!(
+            "%adjusted = sub i32 %top, {}\n  %valid_top = icmp ule i32 %adjusted, {}\n  %slot = zext i32 %top to i64\n  %origin = getelementptr double, ptr %vst, i64 %slot",
+            self.lower,
+            self.upper - self.lower
+        )
+    }
+}
+
+pub(super) fn fixed_leaf(r: &Region) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
-    let mut tops = vec![-1; r.blocks.len()];
+    let mut tops = vec![None; r.blocks.len()];
     let mut todo = vec![entry];
-    tops[entry] = 8;
+    tops[entry] = Some(0);
     let mut back_edge = false;
+    let (mut lower, mut upper) = (0, 8);
+    let mut windows = 0;
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
-        let mut top = tops[i];
+        let mut top = tops[i]?;
         let mut start = 0;
         for (j, op) in ops.iter().enumerate() {
             if !barrier(op) {
@@ -278,25 +299,40 @@ pub(super) fn fixed_loop(r: &Region) -> Option<Fixed> {
             };
             if ops[start..j].iter().any(|op| matches!(op, Op::X87(_))) {
                 let w = Window::new(ops, start..j)?;
-                if !(w.lower..=w.upper).contains(&top) {
+                // Intersect the permitted entry TOPs along every path.
+                lower = lower.max(w.lower - top);
+                upper = upper.min(w.upper - top);
+                if lower > upper {
                     return None;
                 }
                 top += w.delta;
+                windows += 1;
             }
             start = j + 1;
             if let Target::Block(e) = target {
                 let to = e.to as usize;
                 back_edge |= to <= i;
-                if tops[to] == -1 {
-                    tops[to] = top;
+                if tops[to].is_none() {
+                    tops[to] = Some(top);
                     todo.push(to);
-                } else if tops[to] != top {
+                } else if tops[to] != Some(top) {
                     return None;
                 }
             }
         }
     }
-    (back_edge && !tops.contains(&-1)).then_some(Fixed { entry, tops })
+    // Limit extra code for straight-line leaves to small branching functions
+    // with an x87 argument and multiple windows to merge.
+    if !back_edge && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8) {
+        return None;
+    }
+    let tops = tops.into_iter().collect::<Option<_>>()?;
+    Some(Fixed {
+        entry,
+        tops,
+        lower,
+        upper,
+    })
 }
 
 fn windows(ops: &[Op]) -> Vec<Window> {
@@ -381,7 +417,7 @@ impl Stack {
         self.set(0, value);
     }
 
-    fn flush(self, lx: &mut Lx, top: Option<&str>) {
+    fn flush(self, lx: &mut Lx, top: Option<&str>, initial: i32) {
         for (i, (value, dirty)) in self.slots {
             if dirty {
                 let n = lx.fresh("st");
@@ -393,7 +429,7 @@ impl Stack {
             }
         }
         if let Some(top) = top {
-            if self.delta == 0 {
+            if self.delta == initial {
                 return;
             }
             let n = lx.fresh("top");
@@ -498,9 +534,14 @@ impl Lx<'_> {
         }
     }
 
-    /// Addresses are constants in this version, so LLVM can promote %vst across
-    /// blocks too. Commit the dirty slots before each branch, including side exits.
-    pub(super) fn fixed_block(&mut self, mut top: i32) {
+    /// Commit dirty slots before each branch, including side exits. In the
+    /// relative case TOP may return to its entry value after earlier pushes.
+    pub(super) fn fixed_block(&mut self, plan: &Fixed) {
+        let (base, origin, mut top) = if plan.relative() {
+            ("%origin", Some("%top"), plan.tops[self.bi])
+        } else {
+            ("%vst", None, 8 + plan.tops[self.bi])
+        };
         self.check_displacements();
         let ops = &self.r.blocks[self.bi].ops;
         let mut start = 0;
@@ -509,13 +550,14 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
-                base: "%vst".into(),
+                base: base.into(),
                 delta: top,
                 slots: BTreeMap::new(),
             };
             self.ops(start..i, Some(&mut stack));
+            let initial = top;
             top = stack.delta;
-            stack.flush(self, None);
+            stack.flush(self, origin, initial);
             self.ops(i..i + 1, None);
             start = i + 1;
         }
@@ -594,7 +636,7 @@ impl Lx<'_> {
         self.fast = w.range.clone();
         self.ops(w.range, Some(&mut stack));
         self.fast = 0..0;
-        stack.flush(self, Some(&top));
+        stack.flush(self, Some(&top), 0);
         let fast = self.cur.clone();
         let _ = writeln!(self.body, "  br label %{id}end");
         self.label(format!("{id}end"));

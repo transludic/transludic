@@ -251,3 +251,44 @@ fn tc_x87_window_displacements() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_argument() {
+    let (name, body) = case("branch with an x87 argument at any valid depth", |a| {
+        let mut join = a.create_label();
+        a.fld(st0)?;
+        a.test(ebx, 1)?;
+        a.jnz(join)?;
+        a.fchs()?;
+        a.set_label(&mut join)?;
+        // Return TOP to its entry value after the push in the first block.
+        a.faddp(st1, st0)?;
+        a.fst(qword_ptr(edi))?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.regs.ebx = k as u32 & 1;
+            let f = &mut ctx.cpu.fpu;
+            f.st_top = (k / 2) % 9;
+            f.control = if k < 18 { 0x027f } else { 0x0e7f };
+            f.st = std::array::from_fn(|i| i as f64 + 1.5);
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_argument",
+        vec![fun(&name, body, vec![])],
+        36,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(windows(hot), 0);
+            assert_eq!(windows(ll), 3);
+            assert!(hot.contains("sub i32 %top, 1"));
+            assert!(hot.contains("icmp ule i32 %adjusted, 6"));
+            assert!(hot.contains("getelementptr double, ptr %origin, i64 -1"));
+        },
+    );
+}
