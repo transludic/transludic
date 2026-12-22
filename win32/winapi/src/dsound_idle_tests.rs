@@ -65,6 +65,14 @@ fn idle_device_keeps_the_queue_at_its_target() {
             host::vclock::advance(Duration::from_secs(120));
             assert_eq!(queued(), 0);
             pump_fills(ctx, "idle device after an underrun");
+            // A 1 ms drain consumes 44.1 frames. Refill only the 44 whole frames:
+            // the fractional shortfall reads as one byte and must not cause an overfill.
+            host::vclock::advance(Duration::from_millis(1));
+            assert_eq!(queued(), target - 177);
+            pump(ctx);
+            assert_eq!(queued(), target - 1, "idle refill stops within one frame");
+            pump(ctx);
+            assert_eq!(queued(), target - 1, "a partial frame is no room to mix");
             // The mixer thread's top-up takes the same test (a host stream that plays: the
             // page's ring, a real device; the null device here doesn't).
             assert!(
