@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 
-/// The selected return-only bodies for each caller and call site.
+/// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
@@ -87,7 +87,7 @@ impl<'a> Indirect<'a> {
         let leaves: HashMap<_, _> = regions
             .iter()
             .filter_map(|r| {
-                if !leaf::eligible(r) {
+                if !leaf::eligible(r) && !leaf::guarded(r) {
                     return None;
                 }
                 let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
@@ -134,14 +134,16 @@ impl<'a> Indirect<'a> {
                 }
             }
         }
-        // Keep propagation bounded and independent of function order.
+        // A shared sort routine can pass either of two comparators to
+        // its small-array helper. Bound both the number of candidates
+        // and forwarding depth, independent of function order.
         for _ in 0..2 {
             let mut next = Vec::new();
             for &(from, to) in &forwards {
                 if let Some(hints) = callbacks.get(&from)
-                    && hints.len() == 1
+                    && hints.len() <= 2
                 {
-                    next.push((to, *hints.first().unwrap()));
+                    next.extend(hints.iter().map(|&pc| (to, pc)));
                 }
             }
             for (to, pc) in next {
@@ -270,6 +272,7 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
     sites
         .values()
         .flatten()
+        .filter(|r| leaf::eligible(r))
         .map(|r| r.pc)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -400,6 +403,12 @@ impl Lx<'_> {
                 );
             }
             self.label(hit);
+            // A guarded callback can make a nested call on its exceptional
+            // path. As for direct guarded helpers, that call can rebind
+            // functions or evict a slot from the dispatch cache.
+            if leaf::guarded(body) {
+                self.invalidate_indirect();
+            }
             let expected = self.dead_return(c, pc);
             self.call_primary(&name, pc, flags, true, expected);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));

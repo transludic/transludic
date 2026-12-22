@@ -507,6 +507,19 @@ fn stack_callback_hints() {
     assert!(expected.contains("call i32 @tcir_dispatch("));
     entries.reverse();
     assert_eq!(expected, body(&entries));
+    // Two different callers can pass different comparators to the
+    // same sorting wrapper. Keep both hints through the second wrapper.
+    let mut pair = entries.to_vec();
+    pair.push(region(0x6000, &[0xc3]));
+    pair.push(region(
+        0x7000,
+        &[0x68, 0, 0x60, 0, 0, 0xe8, 0xf6, 0xbf, 0xff, 0xff, 0xc3],
+    ));
+    let both = body(&pair);
+    assert!(both.contains("call i32 @tcic_1000("));
+    assert!(both.contains("call i32 @tcic_6000("));
+    pair.reverse();
+    assert_eq!(both, body(&pair));
     // A load through EAX gives no stack forwarding hint.
     entries[1] = region(0x4000, &[0xff, 0x70, 8, 0xe8, 0xf8, 0x0f, 0, 0, 0xc3]);
     assert!(!body(&entries).contains("@tcic_"));
