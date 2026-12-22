@@ -650,6 +650,32 @@ const freezeFor = (e, ms) => {
   await done2;
   assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
 }
+{
+  // The recreate wait and watchRestore count the page's hides too (issue 2676): the step across a
+  // hide no check saw counts nothing, so each decides a step late.
+  const e = env(), g = new GpuLoss(e);
+  g.attach(word());
+  const done = g.lost("WebGPU device", () => new Promise(() => {}), { d3d9: "gl" });
+  await e.advance(GpuLoss.RECREATE_MS - STEP_MS);
+  e.hideCount++; // hidden and shown again, no check between
+  await e.advance(STEP_MS);
+  assert.deepEqual(e.reloaded, [], "the recreate's step across an unseen hide counts nothing");
+  await e.advance(STEP_MS);
+  await done;
+  assert.deepEqual(e.reloaded[0]?.params, { d3d9: "gl" }, "RECREATE_MS of running time: the fallback");
+  const c = { h: {} };
+  c.addEventListener = (k, f) => ((c.h[k] ??= []).push(f));
+  const ec = env();
+  let timedOut = 0;
+  watchRestore(c, "WebGL context", 1000, () => timedOut++, ec);
+  c.h.webglcontextlost.forEach((f) => f({}));
+  await ec.advance(1000 - STEP_MS);
+  ec.hideCount++;
+  await ec.advance(STEP_MS);
+  assert.equal(timedOut, 0, "the restore's step across an unseen hide counts nothing");
+  await ec.advance(STEP_MS);
+  assert.equal(timedOut, 1, "1000 ms of running time: the last resort");
+}
 
 console.log("gpuloss_test: ok");
 process.exit(0);

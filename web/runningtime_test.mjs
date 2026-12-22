@@ -1,6 +1,7 @@
 // Offline checks of the page's running time (runningtime.ts; deusex-web issue 2619): a page-side wait
 // that decides for good counts only the time the page ran, so a page frozen (its browser process
-// suspended) or hidden while it waits doesn't use it up, and a wait ends late, never early. Its users'
+// suspended) or hidden while it waits doesn't use it up. A wait ends late, and early only by a step
+// (STEP_MS) per pause or freeze no check saw (runningtime.ts' summary). Its users'
 // deadlines (gpuloss.ts) are checked in gpuloss_test.mjs section 9.
 // Run: third_party/node22/bin/node web/runningtime_test.mjs (needs web/node_modules: vite's oxc
 // transform turns the TypeScript into JavaScript).
@@ -18,7 +19,9 @@ const ts = async (name) => {
 await ts("runningtime");
 // The page's document and window, there before runningtime.ts loads: its hide count (pageHides)
 // listens to them from then on, as on the page. Each its own listeners (an event fired at one doesn't
-// reach the other's: deusex-web issue 2667, R1/R2).
+// reach the other's: deusex-web issue 2667, R1/R2). A browser's visibilitychange, fired at the
+// document, also bubbles to the window, which the fakes don't do: a counter that listened at the
+// window as well would count each hide twice in a browser, and here only once (issue 2676).
 function target(props = {}) {
   const lists = new Map();
   const t = {
