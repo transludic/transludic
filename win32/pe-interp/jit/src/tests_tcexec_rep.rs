@@ -346,8 +346,13 @@ fn tc_rep_movs_fault() {
             };
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
-            // The bulk copy counts at its end; the loop has counted the elements it stored.
-            assert!(rust.contains(&format!("ecx {} ", 8 - done)), "{rust}");
+            // The bulk copy counts at its end; the loop has counted the elements it stored. Only
+            // in the debug build: the release build may keep the element loop's ecx in a register
+            // and store it once at the end (rep32 owes the fault handler no earlier store), as Rust
+            // mode and the IR alike (the equality above). Issue 2769.
+            if cfg!(debug_assertions) {
+                assert!(rust.contains(&format!("ecx {} ", 8 - done)), "{rust}");
+            }
             assert!(rust.contains(&format!("df {}", way == "down")), "{rust}");
         }
         return;

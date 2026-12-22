@@ -43,7 +43,10 @@ unsafe extern "C" {
 }
 const RTLD_NOW: c_int = 2;
 
-type TFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> u64;
+// "C-unwind", as runtime::tcir::TFn: a trap's panic (tcir_trap) unwinds out of the compiled code.
+// Through an `extern "C"` pointer the call is nounwind, and the release build drops the
+// catch_unwind around it (tc_trap, tc_ops2_traps failed only in release).
+type TFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u64;
 
 thread_local! {
     /// The instructions `interp_until` stepped on this thread (the counted build's oracle).
