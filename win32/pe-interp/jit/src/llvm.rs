@@ -994,7 +994,11 @@ impl Lx<'_> {
         );
     }
     fn commit_state(&mut self, state: &[V; NP]) {
-        let writes = self.dirty | changed_args(&self.r.blocks[self.bi], state);
+        self.commit_masked(state, u32::MAX);
+    }
+
+    fn commit_masked(&mut self, state: &[V; NP], mask: u32) {
+        let writes = (self.dirty | changed_args(&self.r.blocks[self.bi], state)) & mask;
         for (k, &v) in state.iter().enumerate() {
             if writes & (1 << k) != 0 {
                 let s = self.val(v);
@@ -1732,7 +1736,19 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
-        self.commit_state(&c.exit.state);
+        let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
+            Some(Op::Const(k)) => Some(*k),
+            _ => None,
+        };
+        let inline =
+            target.filter(|&pc| self.tail.is_none() && self.leaves.iter().any(|r| r.pc == pc));
+        if inline.is_some() {
+            // A primary entry clears flags. Only a rejected call needs the
+            // guest flags at CALL, so keep their construction off the hot path.
+            self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
+        } else {
+            self.commit_state(&c.exit.state);
+        }
         let next = c.exit.next as i32;
         let esp = self.val(c.exit.state[6]);
         let _ = writeln!(
@@ -1748,14 +1764,8 @@ impl Lx<'_> {
             &format!("{}vo", &me[1..]),
         );
         let t = self.val(c.exit.pc);
-        let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
-            Some(Op::Const(k)) => Some(*k),
-            _ => None,
-        };
-        if let Some(pc) =
-            target.filter(|&pc| self.tail.is_none() && self.leaves.iter().any(|r| r.pc == pc))
-        {
-            self.call_leaf(me, pc);
+        if let Some(pc) = inline {
+            self.call_leaf(me, pc, c.exit.state[P_FLAGS as usize]);
         } else {
             let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
             let callee = match direct {

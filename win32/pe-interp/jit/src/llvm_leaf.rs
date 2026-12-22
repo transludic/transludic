@@ -102,12 +102,12 @@ pub(super) fn select<'a>(
 
 impl Lx<'_> {
     /// The normal call path has pushed the guest return address and
-    /// committed its state. The trampoline check precedes the flags reset:
+    /// committed the GPRs. The trampoline check precedes the flags reset:
     /// a full stack or pending interrupt returns the target PC unchanged.
     /// The body cannot observe depth, so the wrapper's balanced increment
     /// and decrement cancel. Use the actual RET address even on an unwind.
-    pub(super) fn call_leaf(&mut self, me: &str, pc: u32) {
-        let from = self.cur.clone();
+    pub(super) fn call_leaf(&mut self, me: &str, pc: u32, flags: V) {
+        let blocked = self.fresh("blocked");
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));
         // The depth and interrupt bound are disjoint from guest bytes and
         // CPU registers. A volatile monotonic load keeps one interrupt check
@@ -120,8 +120,11 @@ impl Lx<'_> {
   {me}limitp = load ptr, ptr @tcir_depth_limit
   {me}limit = load atomic volatile i32, ptr {me}limitp monotonic, align 4, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
-  br i1 {me}ok, label %{run}, label %{join}, !prof !5"
+  br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
+        self.label(blocked.clone());
+        self.store_state(S_FLAGS, &self.val(flags));
+        let _ = writeln!(self.body, "  br label %{join}");
         self.label(run.clone());
         self.store_state(S_FLAGS, "0");
         let _ = writeln!(
@@ -133,7 +136,7 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(
             self.body,
-            "  {me}r = phi i32 [ {pc}, %{from} ], [ {me}ret, %{run} ]"
+            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]"
         );
     }
 }
