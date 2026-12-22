@@ -3780,6 +3780,68 @@ fn tc_leaf_wrapper() {
 }
 
 #[test]
+fn tc_stack_add_window_inputs() {
+    let _serial = crate::tests_exec::serial();
+    let code = assemble(
+        &b(|a| {
+            a.add(esp, 12)?;
+            a.ret()
+        }),
+        CODE,
+        "tc_stack_add_window_inputs",
+    );
+    let blocks = blocks_of(&code, CODE, &[]);
+    let refs = blocks
+        .iter()
+        .map(|(pc, v)| (*pc, &v[..]))
+        .collect::<Vec<_>>();
+    let mut r = front::tcfn::lower(&front::tcfn::form(CODE, &refs).unwrap()).0;
+    // Recombine the same carry and packed flags inside an x87 window.
+    // Its outlined copy receives those operands but neither the original
+    // stack pointer nor the intermediate parity bit.
+    use ir::{Bin, Op, Target, X87};
+    let ops = &mut r.blocks[0].ops;
+    let Op::Br(Target::Out(mut x)) = ops.pop().unwrap() else {
+        panic!()
+    };
+    let Op::Bin(Bin::Or, kept, new) = ops[x.state[ir::P_FLAGS as usize] as usize] else {
+        panic!()
+    };
+    let update = ops[new as usize].clone();
+    let c = ops.len() as u32;
+    ops.push(Op::Const(1));
+    ops.push(Op::X87(X87::PushI32(c)));
+    let v = ops.len() as u32;
+    ops.push(update);
+    ops.push(Op::X87(X87::Pop));
+    x.state[ir::P_FLAGS as usize] = ops.len() as u32;
+    ops.push(Op::Bin(Bin::Or, kept, v));
+    ops.push(Op::Br(Target::Out(x)));
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let ll = llvm::module_tc(&[&r], &|_| None);
+    let (_, slow) = ll.split_once("define internal void @x87_slow_").unwrap();
+    assert!(!slow.contains("lowsp"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_stack_add_window_inputs",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for top in [8, 0] {
+        ctx.cpu.regs.esp = STACK - 12;
+        ctx.cpu.fpu.st_top = top;
+        ctx.memory.write::<u32>(STACK, DONE);
+        assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
+        assert_eq!(ctx.cpu.regs.esp, STACK + 4);
+        assert_eq!(ctx.cpu.flags.bits() & 0x8c5, 4);
+    }
+}
+
+#[test]
 fn tc_stack_add_flags() {
     let values = [
         0,

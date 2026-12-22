@@ -499,8 +499,13 @@ fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
 }
 
 impl Lx<'_> {
-    pub(super) fn stack_add_flags(&mut self, me: &str, x: V, y: V) -> Option<()> {
+    pub(super) fn stack_add_flags(&mut self, me: &str, x: V, y: V, start: usize) -> Option<()> {
         let (sp, bound, parity) = stack_add(&self.r.blocks[self.bi].ops, x, y)?;
+        // An outlined window receives only its direct inputs. The
+        // expanded expression also needs the original SP and parity.
+        if (sp as usize) < start || (parity as usize) < start {
+            return None;
+        }
         let (sp, parity, x, y) = (self.val(sp), self.val(parity), self.val(x), self.val(y));
         // A positive immediate and a nonnegative SP below the bound make
         // the sum positive and non-overflowing. Let LLVM sink the rest of

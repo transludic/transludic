@@ -1167,6 +1167,7 @@ impl Lx<'_> {
 
     fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
+        let start = range.start;
         let end = range.end;
         let mut merged_until = 0;
         for v in range {
@@ -1204,7 +1205,7 @@ impl Lx<'_> {
                         // The checked return already sinks arithmetic flags. Do
                         // not introduce an earlier branch for the same work.
                         && !self.guarded_return
-                        && self.stack_add_flags(&me, *x, *y).is_some()
+                        && self.stack_add_flags(&me, *x, *y, start).is_some()
                     {
                         continue;
                     }
