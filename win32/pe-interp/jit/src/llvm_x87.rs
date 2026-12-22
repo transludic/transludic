@@ -362,7 +362,7 @@ impl Fixed {
         self.comparison || self.upper < 8
     }
 
-    /// With TOP = 8 at entry and after each call, lower is the maximum
+    /// With TOP = 8 at entry and checked after each call, lower is the maximum
     /// number of slots occupied on any path, including popped stale slots.
     /// Recursive callers use CPU slots directly. A branch that returns
     /// early then leaves any untouched slots alone, while a recursive
@@ -438,6 +438,15 @@ fn table_exits(r: &Region) -> Option<Vec<Vec<B>>> {
     (!resume.is_empty()).then_some(resume)
 }
 
+/// A continuation that immediately consumes an x87 result needs at least
+/// that many occupied slots. Pick the shallowest feasible stack and
+/// guard the actual return against it before using fixed slots.
+pub(super) fn return_top(block: &Block) -> i32 {
+    let ops = &block.ops;
+    let end = ops.iter().position(barrier).unwrap_or(ops.len());
+    Window::new(ops, 0..end).map_or(8, |w| w.upper)
+}
+
 fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
@@ -471,6 +480,8 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 // fnstsw observes the preceding compare and its pops. Keep it
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
+                // REP helpers update only the GPRs and guest memory.
+                Op::RepStr { .. } => None,
                 // Reject anything that can change the control word or TOP
                 // outside the pushes and pops accounted for in Window::new.
                 _ => return None,
@@ -489,7 +500,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
             }
             start = j + 1;
             if matches!(op, Op::Call(_)) {
-                top = 0;
+                top = return_top(&r.blocks[target? as usize]) - 8;
             }
             if let Some(to) = target {
                 if matches!(op, Op::BrIf(..)) && resume.get(i).is_some_and(|v| v.contains(&to)) {
@@ -508,15 +519,20 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
         }
     }
     // A call can move TOP. Only specialize loops using absolute slots,
-    // where call_tc can recheck for an empty stack. Avoid cloning large
+    // where call_tc rechecks the expected depth. Avoid cloning large
     // call-heavy dispatchers for small stretches of arithmetic.
     // A single window in a self loop pays the guard on every trip.
     let small_loop = x87_loop && calls == 1 && r.blocks.len() <= 16;
     // Branch-heavy recursive walks repeat the same guarded windows via
     // calls instead of a CFG back edge. Apply the same post-call proof.
     let recursive = recursive && calls <= 6 && windows >= 6 && r.blocks.len() <= 64;
+    // A loop with several x87 windows per call benefits from a fixed
+    // stack even when there are multiple cold call sites in the function.
+    let dense_loop = calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls;
     if calls > 0
-        && (upper != 8 || (!recursive && (!back_edge || calls > 4 || (windows < 3 && !small_loop))))
+        && (upper != 8
+            || (!recursive
+                && (!back_edge || (calls > 4 && !dense_loop) || (windows < 3 && !small_loop))))
     {
         return None;
     }
@@ -552,7 +568,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     }
     let tops = tops.into_iter().collect::<Option<_>>()?;
     Some(Fixed {
-        // A call with a static stack plan always expects TOP=8 on return.
+        // A call with a static stack plan checks TOP on return.
         // Only arithmetic additionally needs the control-word check.
         transfer_call: calls > 0 && !needs_control,
         recursive,

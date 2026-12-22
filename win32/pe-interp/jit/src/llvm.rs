@@ -1946,21 +1946,23 @@ impl Lx<'_> {
         }
         match c.cont {
             Some(cont) => {
-                // An empty-stack plan rechecks TOP after any guest call.
+                // A fixed plan rechecks TOP after every guest call.
                 // Only arithmetic also depends on the control word.
                 if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0 {
                     let top = self.load_state(S_FTOP);
                     let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
-                    let _ = writeln!(self.body, "  {me}empty = icmp eq i32 {top}, 8");
+                    let expected = x87win::return_top(&self.r.blocks[cont as usize]);
+                    let check = if expected == 8 { "empty" } else { "result_top" };
+                    let _ = writeln!(self.body, "  {me}{check} = icmp eq i32 {top}, {expected}");
                     let guard = if let Some(cw) = cw {
                         let _ = writeln!(
                             self.body,
-                            "  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain"
+                            "  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}{check}, {me}plain"
                         );
                         "fixed"
                     } else {
-                        "empty"
+                        check
                     };
                     let _ = writeln!(
                         self.body,

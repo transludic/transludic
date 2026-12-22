@@ -1005,3 +1005,61 @@ fn tc_x87_window_f32_roundtrip() {
         |ll| assert!(ll.contains("exact = fcmp oeq double")),
     );
 }
+
+#[test]
+fn tc_x87_window_call_result() {
+    let (name, body) = case("loop consuming a floating-point return", |a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 2)?;
+        a.fld1()?;
+        a.fstp(qword_ptr(edi))?;
+        a.set_label(&mut again)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.fadd(dword_ptr(esi))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fld1()?;
+        a.mov(ecx, 3)?;
+        a.rep().movsb()?;
+        a.fstp(qword_ptr(edi + 16))?;
+        a.ret()
+    });
+    let (_, callee) = case("push one or two values and select precision", |a| {
+        let mut done = a.create_label();
+        a.fldcw(word_ptr(esi + 4))?;
+        a.fld1()?;
+        a.test(edx, edx)?;
+        a.jz(done)?;
+        a.fld1()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_call_result",
+        vec![fun(&name, body, vec![callee])],
+        4,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.edx = (k & 1) as u32;
+                ctx.memory.write::<u16>(DATA + 4, [0x027f, 0x007f][k / 2]);
+                ctx.memory.write::<f32>(DATA, 0.1);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(windows(hot), 0);
+            assert!(hot.contains("call void @tcir_rep_movs"));
+            assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+            assert!(
+                hot.lines()
+                    .any(|l| l.contains("icmp eq i32") && l.ends_with(", 7"))
+            );
+            assert_eq!(hot.matches("pc_rc = and i32").count(), 2);
+        },
+    );
+}
