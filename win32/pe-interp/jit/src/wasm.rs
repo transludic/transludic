@@ -4,6 +4,9 @@
 //! `(target: i32) -> i32`, `Op::Ext`) and, for the difftest, a store log ("env" "log",
 //! `(addr: i32, size: i32)`, called before each store).
 //!
+//! With `Options::chain` the module also imports chain.rs's helpers, which a region's exits
+//! tail-call instead of returning.
+//!
 //! A region's blocks share one function: the block parameters are locals (one per guest
 //! register and the flags), loaded from the state struct on entry; an edge assigns them and
 //! branches to a dispatch loop (`br_table` on the target block), which the engine turns into a
@@ -21,6 +24,7 @@ use wasm_encoder::{
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::chain;
 use crate::ir::*;
 
 fn ma(offset: u64, align: u32) -> MemArg {
@@ -42,6 +46,9 @@ pub struct Options {
     /// compiled code or the one before it): a store into such a page sets S_CW. Its low 20 bits
     /// must be 0 (a store's page number is ORed into it).
     pub code_map: Option<u32>,
+    /// Chain the regions' exits (chain.rs), whose indices in lib.rs `Jit::regions` these are.
+    /// Not with `log_stores`.
+    pub chain: Option<Vec<u32>>,
 }
 
 /// Code-page map checks compiled (issue 2590 (c)): one per store not in a group, one per group,
@@ -156,6 +163,13 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> (Vec<u8>, Vec<u32>) {
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32], [ValType::I32]); // regions, fallback
     types.ty().function([ValType::I32, ValType::I32], []); // log
+    if o.chain.is_some() {
+        for k in 0..chain::HELPERS.len() as u32 {
+            types
+                .ty()
+                .function(vec![ValType::I32; chain::helper_params(k)], [ValType::I32]);
+        }
+    }
     m.section(&types);
     let mut imports = ImportSection::new();
     imports.import(
@@ -172,8 +186,14 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> (Vec<u8>, Vec<u32>) {
     imports.import("env", "fallback", EntityType::Function(0));
     imports.import("env", "ext", EntityType::Function(0));
     let nimp = if o.log_stores {
+        debug_assert!(o.chain.is_none(), "wasm: the difftest doesn't chain");
         imports.import("env", "log", EntityType::Function(1));
         3
+    } else if o.chain.is_some() {
+        for (k, name) in chain::HELPERS.iter().enumerate() {
+            imports.import("env", name, EntityType::Function(2 + k as u32));
+        }
+        F_CHAIN + chain::HELPERS.len() as u32
     } else {
         2
     };
@@ -190,8 +210,9 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> (Vec<u8>, Vec<u32>) {
     m.section(&exports);
     let mut code = CodeSection::new();
     let mut sizes = Vec::new();
-    for r in regions {
-        let f = function(r, o);
+    for (i, r) in regions.iter().enumerate() {
+        let id = o.chain.as_ref().map(|ids| ids[i]);
+        let f = function(r, o, id);
         sizes.push(f.byte_len() as u32);
         code.function(&f);
     }
@@ -213,6 +234,8 @@ struct Fx<'a> {
     o: &'a Options,
     /// Local of value 0 of the block being emitted.
     vb: u32,
+    /// Region::frames.
+    frames: &'a [Vec<u32>],
     slots: u32,
     nblocks: u32,
     /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`), one f64
@@ -224,6 +247,8 @@ struct Fx<'a> {
 const F_FALLBACK: u32 = 0;
 const F_EXT: u32 = 1;
 const F_LOG: u32 = 2;
+/// chain.rs's helpers (HELPERS, in order; never with the store log).
+const F_CHAIN: u32 = 2;
 
 // Locals: 0 the state pointer, 1..=NP the block parameters, then the instruction count, the
 // poll countdown, the dispatch selector, the slots and the values.
@@ -935,6 +960,9 @@ impl Fx<'_> {
             s.i(I::I32Add);
         });
         self.store_state(S_POLL, |s| s.i(I::LocalGet(L_POLL)));
+        if self.o.chain.is_some() && self.chain(x) {
+            return;
+        }
         for (off, val) in [
             (S_KIND, x.kind),
             (S_AT, x.at),
@@ -946,6 +974,45 @@ impl Fx<'_> {
         let l = self.l(x.pc);
         self.i(I::LocalGet(l));
         self.i(I::Return);
+    }
+
+    /// The rest of an exit whose target may be a region: a tail call of chain.rs's helper for
+    /// it. False if the exit is the host's (or may be: an exit from inline calls, when they
+    /// don't fit in the chain's), which the caller then emits.
+    fn chain(&mut self, x: &Exit) -> bool {
+        let helper = match x.kind {
+            EXIT_NEXT => chain::NEXT,
+            EXIT_JUMP => chain::JUMP,
+            EXIT_CALL => chain::CALL,
+            // From an inline call it returned to another address than its call pushed.
+            EXIT_RET if x.frame == 0 => chain::RET,
+            _ => return false,
+        };
+        let frame = match self.frames.get(x.frame as usize) {
+            Some(f) if f.len() <= chain::PUSH_MAX => f.clone(),
+            _ => return false,
+        };
+        if !frame.is_empty() {
+            self.i(I::LocalGet(0));
+            self.i(I::I32Const(frame.len() as i32));
+            for k in 0..chain::PUSH_MAX {
+                self.i(I::I32Const(frame.get(k).copied().unwrap_or(0) as i32));
+            }
+            self.i(I::Call(F_CHAIN + chain::PUSH));
+            self.i(I::If(BlockType::Empty));
+        }
+        let l = self.l(x.pc);
+        self.i(I::LocalGet(0));
+        self.i(I::LocalGet(l));
+        self.i(I::I32Const(x.at as i32));
+        if helper == chain::CALL {
+            self.i(I::I32Const(x.next as i32));
+        }
+        self.i(I::ReturnCall(F_CHAIN + helper));
+        if !frame.is_empty() {
+            self.i(I::End);
+        }
+        frame.is_empty()
     }
 
     /// `depth`: the branch depth of the dispatch loop from here.
@@ -1317,7 +1384,7 @@ impl Fx<'_> {
     }
 }
 
-fn function(r: &Region, o: &Options) -> Function {
+fn function(r: &Region, o: &Options, id: Option<u32>) -> Function {
     let nvals = r.blocks.iter().map(|b| b.ops.len()).max().unwrap_or(0) as u32;
     let vb = L_SLOTS + r.slots;
     let f = Function::new([
@@ -1330,6 +1397,7 @@ fn function(r: &Region, o: &Options) -> Function {
         f,
         o,
         vb,
+        frames: &r.frames,
         slots: r.slots,
         nblocks: r.blocks.len() as u32,
         t: vb + nvals,
@@ -1346,6 +1414,14 @@ fn function(r: &Region, o: &Options) -> Function {
     fx.i(I::LocalGet(0));
     fx.i(I::I32Load(ma(S_POLL as u64, 2)));
     fx.i(I::LocalSet(L_POLL));
+    if let Some(id) = id {
+        // Which region runs, for the host's calls and a fault, and the instructions the chain's
+        // regions before it ran.
+        fx.store_state(S_CUR, |s| s.i(I::I32Const(id as i32)));
+        fx.i(I::LocalGet(0));
+        fx.i(I::I32Load(ma(S_COUNT as u64, 2)));
+        fx.i(I::LocalSet(L_CNT));
+    }
     let _ = fx.slots;
     // loop { block_{n-1} { ... block_0 { br_table } code_0 } ... code_{n-1} }
     let n = fx.nblocks;
