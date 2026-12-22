@@ -3038,6 +3038,33 @@ fn tc_inline_leaf() {
         }),
     );
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let chain = lower(
+        CODE,
+        b(|a| {
+            a.call(LEAF as u64)?;
+            a.add(eax, 3)?;
+            a.ret()
+        }),
+    );
+    let one = lower(
+        LEAF,
+        b(|a| {
+            a.fld1()?;
+            a.fstp(qword_ptr(DATA))?;
+            a.ret()
+        }),
+    );
+    for (body, inline) in [(&one, true), (&leaf, false)] {
+        let (ll, _) = llvm::module_tc_linked(
+            &chain,
+            &[(LEAF, body)].into(),
+            &resolve,
+            false,
+            &Default::default(),
+        );
+        assert_eq!(ll.contains("call i64 @t_1200("), inline);
+        assert_eq!(ll.contains("@tcc_1200"), !inline);
+    }
     let (ll, native) = llvm::module_tc_linked(
         &caller,
         &[(LEAF, &leaf)].into(),

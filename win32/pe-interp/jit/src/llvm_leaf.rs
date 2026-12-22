@@ -116,7 +116,14 @@ pub(super) fn select<'a>(
             }
         }
     }
-    if calls < 2 && back_edges.is_empty() {
+    // A short wrapper can pass arguments straight on to a leaf and
+    // continue processing them after it returns. Keep the depth check,
+    // but let LLVM see through the intervening CPU state transfers.
+    let chain = calls == 1
+        && caller.blocks.len() == 2
+        && matches!(caller.blocks[0].ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
+        && matches!(caller.blocks[1].ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET);
+    if !chain && calls < 2 && back_edges.is_empty() {
         return Vec::new();
     }
     let mut candidates = Vec::new();
@@ -134,11 +141,13 @@ pub(super) fn select<'a>(
             .iter()
             .any(|i| back_edges.iter().any(|range| range.contains(i)))
             && guarded(r);
-        if !conditional && (calls < 2 || !eligible(r)) {
+        let single = chain && r.blocks.len() == 1;
+        if !conditional && ((calls < 2 && !single) || !eligible(r)) {
             continue;
         }
         let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
-        if n > 1 || small {
+        // A lone x87 target also brings its outlined slow path.
+        if n > 1 || small || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
     }
