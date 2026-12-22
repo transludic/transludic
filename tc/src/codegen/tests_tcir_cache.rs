@@ -110,15 +110,25 @@ fn modules_stable_under_reorder_and_add() {
 }
 
 fn cfg() -> Config {
-    Config {
-        opt_args: vec!["-O2".into(), "-mtriple=x86_64-unknown-linux-gnu".into()],
-        llc_args: vec![
-            "-O2".into(),
-            "-filetype=obj".into(),
-            "-mtriple=x86_64-unknown-linux-gnu".into(),
-            "-relocation-model=pic".into(),
-        ],
-        version: "LLVM version 21.1.8-rust-1.94.1-stable\n".into(),
+    Config::for_target(
+        "x86_64-unknown-linux-gnu",
+        "LLVM version 21.1.8-rust-1.94.1-stable\n".into(),
+    )
+}
+
+#[test]
+fn x86_byte_load_workaround_is_target_specific() {
+    let flag = "-fixup-byte-word-insts=false";
+    for (target, x86) in [
+        ("x86_64-unknown-linux-gnu", true),
+        ("i686-pc-windows-msvc", true),
+        ("aarch64-apple-darwin", false),
+        ("wasm32-unknown-unknown", false),
+    ] {
+        let cfg = Config::for_target(target, String::new());
+        assert!(cfg.opt_args.iter().all(|s| s != flag));
+        assert_eq!(cfg.llc_args.iter().any(|s| s == flag), x86, "{target}");
+        assert_eq!(cfg.native_sse().llc_args, cfg.llc_args);
     }
 }
 

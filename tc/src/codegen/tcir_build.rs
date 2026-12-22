@@ -50,6 +50,39 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn for_target(target: &str, version: String) -> Self {
+        let wasm = target.starts_with("wasm32");
+        let triple = if wasm {
+            "wasm32-unknown-unknown".to_string()
+        } else {
+            target.to_owned()
+        };
+        let mut llc_args = vec![
+            "-O2".to_string(),
+            "-filetype=obj".to_string(),
+            format!("-mtriple={triple}"),
+        ];
+        if wasm {
+            llc_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
+        } else {
+            llc_args.push("-relocation-model=pic".into());
+        }
+        // Keep the workaround in .cargo/config.toml in sync. Cargo's rustflags
+        // do not reach this separate llc process. X86FixupBWInsts can widen
+        // a load into AL to MOVZX EAX, losing AH (see .cargo/llvm-fixupbw.ll).
+        if matches!(
+            target.split('-').next().unwrap_or_default(),
+            "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
+        ) {
+            llc_args.push("-fixup-byte-word-insts=false".into());
+        }
+        Self {
+            opt_args: vec!["-O2".to_string(), format!("-mtriple={triple}")],
+            llc_args,
+            version,
+        }
+    }
+
     /// These modules already have explicit packed operations. SLP can
     /// pack independent scalar loop PHIs, only to extract and reinsert
     /// each lane on every trip because the SSE instructions are opaque.
@@ -288,27 +321,10 @@ fn main() {
         }
     };
     let lls = module_sources(&dir, &target);
-    let wasm = target.starts_with("wasm32");
-    let triple = if wasm {
-        "wasm32-unknown-unknown".to_string()
-    } else {
-        target.clone()
-    };
-    let mut llc_args = vec![
-        "-O2".to_string(),
-        "-filetype=obj".to_string(),
-        format!("-mtriple={triple}"),
-    ];
-    if wasm {
-        llc_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
-    } else {
-        llc_args.push("-relocation-model=pic".into());
-    }
-    let cfg = Config {
-        opt_args: vec!["-O2".to_string(), format!("-mtriple={triple}")],
-        llc_args,
-        version: version(&bin.join("opt")) + &version(&bin.join("llc")),
-    };
+    let cfg = Config::for_target(
+        &target,
+        version(&bin.join("opt")) + &version(&bin.join("llc")),
+    );
     let ckey = cfg.key();
     let sse = cfg.native_sse();
     let sse_key = sse.key();
