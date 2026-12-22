@@ -114,6 +114,9 @@ fn tc_x87_window_comparison_leaf() {
             assert!(hot.contains("%origin = getelementptr double"));
             assert!(hot.contains("fcond"));
             assert!(hot.contains("fflags"));
+            assert!(hot.contains("fcmp ult double"));
+            assert!(hot.contains("fcmp ueq double"));
+            assert!(hot.contains("fcmp olt double"));
             assert!(!hot.contains("%pc_rc"));
             assert_eq!(windows(hot), 0);
             assert_eq!(windows(cold), 1);

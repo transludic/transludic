@@ -1160,9 +1160,12 @@ impl Lx<'_> {
                 };
                 let a = st.get(self, 0);
                 let b = self.fast_src(st, src, me, i);
+                // Keep lt/eq ordered for predicate and flag_update. The
+                // final unordered select overrides both packed results,
+                // so use the hardware carry and zero tests for those.
                 let _ = writeln!(
                     self.body,
-                    "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}eq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}lt, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
+                    "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}ult, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
                 );
             }
             X87::Xam | X87::PushF80(..) | X87::Patan | X87::Rt(_) | X87::Prem(_) => {
