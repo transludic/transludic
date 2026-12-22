@@ -99,6 +99,8 @@ mod tests_tcexec_x87pcdefault;
 #[cfg(test)]
 mod tests_tcexec_x87pcwin;
 #[cfg(test)]
+mod tests_tcexec_x87pcvec;
+#[cfg(test)]
 mod tests_tcexec_x87win;
 #[cfg(test)]
 mod tests_tcexec_x87win3;
