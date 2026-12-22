@@ -683,6 +683,150 @@ fn chain_keeps_the_depth_bound() {
     assert!(chained > 0, "no chain");
 }
 
+/// `p` run from at(0) until its thread panics: the message, the registers and the stack it left,
+/// and the entries chains made.
+fn run_to_panic(
+    p: &Prog,
+    jit: bool,
+    init: &(dyn Fn(&mut Context) + Sync),
+) -> (String, [u32; 8], Vec<u8>, u64) {
+    let mut ctx = context(p);
+    let chained = CHAINED.load(Relaxed);
+    let msg = std::thread::scope(|s| {
+        s.spawn(|| {
+            enter(&mut ctx, 3);
+            init(&mut ctx);
+            if jit {
+                install(&ctx, p);
+                ON.with(|o| o.set(true));
+            }
+            let x = BlockExit {
+                at: at(0),
+                next: at(0),
+                flow: Flow::Next,
+                instrs: 0,
+            };
+            let r = catch_unwind(AssertUnwindSafe(|| resume(&mut ctx, x)));
+            ON.with(|o| o.set(false));
+            JIT.with(|j| j.borrow_mut().take());
+            let e = r.expect_err("it returned");
+            let text = e.downcast_ref::<String>().cloned();
+            text.unwrap_or_else(|| "a panic without a message".to_string())
+        })
+        .join()
+        .expect("the run's thread")
+    });
+    let r = &ctx.cpu.regs;
+    (
+        msg,
+        [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi],
+        ctx.memory.bytes[STACK as usize - 0x100..STACK as usize + 0x100].to_vec(),
+        CHAINED.load(Relaxed) - chained,
+    )
+}
+
+/// at(0) goes on at at(2), by a jump the chain takes; `last` is at(2)'s end, with ebx = 0.
+fn to_null(name: &str, last: &AsmFn) {
+    let p = Prog {
+        code: vec![
+            (0, &|a| {
+                a.add(eax, 3)?;
+                a.jmp(edi)
+            }),
+            (2, last),
+        ],
+        heads: vec![at(0), at(2)],
+    };
+    set_block_hook(e2e_hook);
+    let null = |ctx: &mut Context| ctx.cpu.regs.ebx = 0;
+    let want = run_to_panic(&p, false, &null);
+    assert!(want.0.starts_with("jmp to unknown addr 0;"), "{}", want.0);
+    let got = run_to_panic(&p, true, &null);
+    assert_eq!(got.0, want.0, "{name}: the failure");
+    assert_eq!(got.1.map(Hex), want.1.map(Hex), "{name}: the registers");
+    assert!(got.2 == want.2, "{name}: the stack");
+    assert!(got.3 > 0, "{name}: no chain");
+}
+
+/// A null pointer called in a chain: address 0, which marks a free link, is no region's. It
+/// fails as the interpreter's call does, with the return address pushed.
+#[test]
+fn chain_call_to_null() {
+    let _serial = serial();
+    to_null("call", &|a| {
+        a.add(eax, 5)?;
+        a.call(ebx)
+    });
+}
+
+/// A jump to a null pointer in a chain.
+#[test]
+fn chain_jump_to_null() {
+    let _serial = serial();
+    to_null("jmp", &|a| {
+        a.add(eax, 5)?;
+        a.jmp(ebx)
+    });
+}
+
+/// Returns to address 0 in a chain: out of its first region's function, with no call of the
+/// chain open (the word below S_RETS, which holds 0, is no return address), and out of a call,
+/// whose callee changed its return address to 0.
+#[test]
+fn chain_return_to_null() {
+    let _serial = serial();
+    let none_open = Prog {
+        code: vec![(0, &|a| a.jmp(edi)), (2, &|a| a.ret())],
+        heads: vec![at(0), at(2)],
+    };
+    let left = same("no call open", &none_open, 0, 1, &|ctx| {
+        ctx.memory.write::<u32>(STACK, 0)
+    });
+    assert_eq!((left.to, left.regs[4]), (0, STACK + 4));
+    let out_of_a_call = Prog {
+        code: vec![
+            (0, &call_ebx),
+            (1, &|a| {
+                a.mov(dword_ptr(esp), 0)?;
+                a.ret()
+            }),
+            (7, &|a| a.ret()),
+        ],
+        heads: vec![at(0), K, at(1)],
+    };
+    let left = same("out of a call", &out_of_a_call, 0, 1, &|_| ());
+    assert_eq!((left.to, left.regs[4]), (0, STACK));
+}
+
+/// A `ret` with no call of the chain open is the host's whatever the word below S_RETS holds:
+/// here the address of a region.
+#[test]
+fn chain_return_with_no_call_open() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![(0, &|a| a.ret()), (2, &|a| a.ret())],
+        heads: vec![at(0), at(2)],
+    };
+    let mut ctx = context(&p);
+    enter(&mut ctx, 0);
+    ctx.memory.write::<u32>(STACK, at(2));
+    install(&ctx, &p);
+    JIT.with(|j| {
+        let mut j = j.borrow_mut();
+        let j = j.as_mut().unwrap();
+        let slot = j.store.data().slot;
+        // SAFETY: in the state slot, between S_FCW and S_RETS.
+        unsafe { (slot.add(ir::S_RETS as usize - 4) as *mut u32).write(at(2)) };
+        let i = index(j, at(0));
+        let (x, last, _) = j.exec_chain(&mut ctx, i, CHAIN_MAX);
+        // SAFETY: as above; the next thread's slot is as a new one.
+        unsafe { (slot.add(ir::S_RETS as usize - 4) as *mut u32).write(0) };
+        assert_eq!((flow_key(x.next, &x.flow), last), ((RET, at(2)), i));
+        assert_eq!(j.open.n, 0);
+    });
+    JIT.with(|j| j.borrow_mut().take());
+}
+
 /// Recursion out of an inline call: each level opens two calls at once, the inline one and the
 /// one it makes, until the chain has no room for both.
 #[test]

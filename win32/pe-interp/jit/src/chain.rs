@@ -23,8 +23,8 @@
 //! first prepared by the host (lib.rs `prepare`): it compares the code and copies the registers
 //! in, as at an entry from outside.
 //!
-//! What stays with the host, and so ends a chain: a target that isn't a region, or whose code
-//! changed; a store into a page of compiled code (S_CW), also the push of the return address;
+//! What stays with the host, and so ends a chain: a target that isn't a region (address 0, a
+//! null pointer called, never is), or whose code changed; a store into a page of compiled code (S_CW), also the push of the return address;
 //! the back edge the poll countdown ends on; a 17th open call; and CHAIN_MAX transfers
 //! (S_LEFT). An interrupt that waits ends it at the next `prepare`.
 
@@ -196,6 +196,8 @@ fn transfer(kind: u32, code_map: u32) -> Function {
         I::BrIf(0),
     ]);
     e(&[I::LocalGet(ST), st(S_CW), I::BrIf(0)]);
+    // Address 0 marks a free link (E_PC), so it would find one.
+    e(&[I::LocalGet(PC), I::I32Eqz, I::BrIf(0)]);
     if kind == RET {
         // The return address its call pushed: S_RETS[S_SP - 1], S_SP in 1..=RETS.
         e(&[
@@ -511,8 +513,9 @@ impl Links {
         unsafe { (self.field(link, off) as *mut u32).write(v) }
     }
 
-    /// Link the region `func` at `pc`, with its `index` (Jit::regions): its link's place; None if both of its places are taken
-    /// (by another region at `pc` too): it is then entered from the host only.
+    /// Link the region `func` at `pc`, with its `index` (Jit::regions): its link's place; None if
+    /// both of its places are taken (by another region at `pc` too), or at address 0, which marks
+    /// a free link: it is then entered from the host only.
     pub fn insert<T: 'static>(
         &self,
         store: &mut Store<T>,
