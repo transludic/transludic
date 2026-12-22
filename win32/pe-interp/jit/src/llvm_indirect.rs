@@ -63,11 +63,26 @@ fn sources(r: &Region, b: &Block, addr: V) -> Vec<(u32, u32)> {
     result
 }
 
+/// Recognize a stack or frame displacement, including pushes since the
+/// beginning of this block. Only used to choose guarded callback hints.
+fn stack_slot(b: &Block, mut v: V) -> bool {
+    for _ in 0..8 {
+        match b.ops[v as usize] {
+            Op::Param(6 | 7) => return true,
+            Op::Bin(Bin::Add | Bin::Sub | Bin::And, base, offset)
+                if constant(b, offset).is_some() =>
+            {
+                v = base
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 impl<'a> Indirect<'a> {
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
         let mut plan = Self::default();
-        // A function pointer passed as a stack argument is often called
-        // through a register in the direct callee. Track one hop only.
         let leaves: HashMap<_, _> = regions
             .iter()
             .filter_map(|r| {
@@ -78,7 +93,10 @@ impl<'a> Indirect<'a> {
                 (cost <= 256 && available(r.pc)).then_some((r.pc, (cost, r)))
             })
             .collect();
+        // A callback is often passed as an immediate, then forwarded
+        // through a stack argument by a small wrapper.
         let mut callbacks = HashMap::<u32, BTreeSet<u32>>::new();
+        let mut forwards = Vec::new();
         for r in regions {
             for b in &r.blocks {
                 let Some(Op::Call(c)) = b.ops.last() else {
@@ -87,19 +105,50 @@ impl<'a> Indirect<'a> {
                 let Some(dst) = constant(b, c.exit.pc) else {
                     continue;
                 };
+                let mut forward = false;
                 for op in &b.ops {
-                    if let Op::Store { size: 4, val, .. } = op
-                        && let Some(pc) = constant(b, *val)
-                        && leaves.contains_key(&pc)
-                    {
-                        callbacks.entry(dst).or_default().insert(pc);
+                    let Op::Store {
+                        size: 4, val, addr, ..
+                    } = *op
+                    else {
+                        continue;
+                    };
+                    match b.ops[val as usize] {
+                        Op::Const(pc) if leaves.contains_key(&pc) => {
+                            callbacks.entry(dst).or_default().insert(pc);
+                        }
+                        Op::Load {
+                            size: 4, addr: src, ..
+                        } if stack_slot(b, src) && stack_slot(b, addr) => {
+                            forward = true;
+                        }
+                        _ => {}
                     }
+                }
+                if forward && dst != r.pc {
+                    forwards.push((r.pc, dst));
                 }
             }
         }
+        // Keep propagation bounded and independent of function order.
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for &(from, to) in &forwards {
+                if let Some(hints) = callbacks.get(&from)
+                    && hints.len() == 1
+                {
+                    next.push((to, *hints.first().unwrap()));
+                }
+            }
+            for (to, pc) in next {
+                callbacks.entry(to).or_default().insert(pc);
+            }
+        }
         for r in regions {
+            let callback = callbacks.get(&r.pc);
             if r.split
-                || r.blocks.len() > 64
+                || r.blocks.len() > 128
+                || (r.blocks.len() > 64 && callback.is_none())
                 || r.blocks
                     .iter()
                     .flat_map(|b| &b.ops)
@@ -115,11 +164,16 @@ impl<'a> Indirect<'a> {
                 let mut candidates = BTreeSet::new();
                 match b.ops[c.exit.pc as usize] {
                     Op::Param(_) => {
-                        if let Some(cb) = callbacks.get(&r.pc) {
+                        if let Some(cb) = callback {
                             candidates.extend(cb);
                         }
                     }
                     Op::Load { size: 4, addr, .. } => {
+                        if let Some(cb) = callback
+                            && stack_slot(b, addr)
+                        {
+                            candidates.extend(cb);
+                        }
                         for (start, stride) in sources(r, b, addr) {
                             let Some(data) = image.get(start as usize..) else {
                                 continue;

@@ -479,3 +479,33 @@ fn indirect_leaf_hints() {
     let plan = crate::llvm::Indirect::new(&rs, &[], |_| true);
     assert_eq!(plan.targets(), [0x1000].into());
 }
+
+#[test]
+fn stack_callback_hints() {
+    // Pass a function pointer through two wrappers. The first gets it
+    // from ESP, the second from EBP. The last call reads a frame slot.
+    let push = region(0x2000, &[0x68, 0, 0x10, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3]);
+    let first = region(0x3000, &[0xff, 0x74, 0x24, 4, 0xe8, 0xf7, 0x0f, 0, 0, 0xc3]);
+    let second = region(0x4000, &[0xff, 0x75, 8, 0xe8, 0xf8, 0x0f, 0, 0, 0xc3]);
+    let callback = region(0x5000, &[0xff, 0x55, 8, 0xc3]);
+    let body = |rs: &[ir::Region]| {
+        let plan = crate::llvm::Indirect::new(rs, &[], |_| true);
+        modules(rs, &resolve, plan)
+            .find(|(name, _)| name == "t_5000.ll")
+            .unwrap()
+            .1
+    };
+    let mut entries = [a(), push, first, second, callback];
+    let expected = body(&entries);
+    assert!(expected.contains("call i32 @tcic_1000("));
+    assert!(expected.contains("call i32 @tcir_dispatch("));
+    entries.reverse();
+    assert_eq!(expected, body(&entries));
+    // A load through EAX gives no stack forwarding hint.
+    entries[1] = region(0x4000, &[0xff, 0x70, 8, 0xe8, 0xf8, 0x0f, 0, 0, 0xc3]);
+    assert!(!body(&entries).contains("@tcic_"));
+    // A direct callee may also call through a displaced ESP without forwarding.
+    entries[2] = region(0x3000, &[0xff, 0x94, 0x24, 0x20, 1, 0, 0, 0xc3]);
+    let plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    assert_eq!(plan.targets(), [0x1000].into());
+}
