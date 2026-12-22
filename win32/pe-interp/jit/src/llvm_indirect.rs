@@ -225,7 +225,7 @@ impl<'a> Indirect<'a> {
 /// and CPU state. Reject polls and helpers that can call host code. Clear
 /// every bit before dispatch, ordinary or guarded calls and divide faults:
 /// even a different PC can evict a slot or rebind arbitrary code. Interrupts
-/// change the depth limit, which call_leaf still checks on every hit. The
+/// change the depth limit, which call_primary still checks on every hit. The
 /// trampoline runs handlers only after we return, losing all local bits.
 pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
     let mut looped = false;
@@ -380,7 +380,7 @@ impl Lx<'_> {
                 );
             }
             self.label(hit);
-            self.call_leaf(&name, pc, flags);
+            self.call_primary(&name, pc, flags, true);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let _ = writeln!(self.body, "  br label %{join}");
         }

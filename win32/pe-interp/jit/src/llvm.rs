@@ -24,10 +24,10 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-#[path = "llvm_indirect.rs"]
-mod indirect;
 #[path = "llvm_div.rs"]
 mod division;
+#[path = "llvm_indirect.rs"]
+mod indirect;
 #[path = "llvm_predicate.rs"]
 mod predicate;
 #[path = "llvm_ranges.rs"]
@@ -149,6 +149,13 @@ enum IntInput<'a> {
     Directed(&'a str),
 }
 
+#[derive(Clone, Copy, Default)]
+struct Links<'a> {
+    sites: Option<&'a indirect::Sites<'a>>,
+    /// Only a linked tc translation can call another LLVM definition.
+    by_pc: Option<&'a HashMap<u32, &'a Region>>,
+}
+
 struct Lx<'a> {
     r: &'a Region,
     bi: usize,
@@ -170,6 +177,7 @@ struct Lx<'a> {
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
+    by_pc: Option<&'a HashMap<u32, &'a Region>>,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
@@ -1794,6 +1802,12 @@ impl Lx<'_> {
         }
     }
 
+    fn declare(&mut self, d: String) {
+        if !self.decls.contains(&d) {
+            self.decls.push(d);
+        }
+    }
+
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
@@ -1807,6 +1821,22 @@ impl Lx<'_> {
         let inline = target
             .filter(|_| !nested && self.tail.is_none())
             .and_then(|pc| self.leaves.iter().copied().find(|r| r.pc == pc));
+        // Only bypass the C entry when it is the wrapper for the exact
+        // non-split primary definition in this translation. Resume PCs,
+        // counters, skipped frames and unresolved entries keep their shims.
+        let primary = target
+            .filter(|_| !nested && self.tail.is_none() && inline.is_none())
+            .and_then(|pc| self.by_pc?.get(&pc).copied())
+            .filter(|r| {
+                !r.split
+                    && r.entries.iter().any(|&(p, _)| p == r.pc)
+                    && self.tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))
+                    && !r
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.ops)
+                        .any(|op| matches!(op, Op::Count(_)))
+            });
         // A return-only integer leaf cannot observe or change vector or
         // x87 state. Keep it local across the call. Any exit before the
         // continuation must still write the caller's pending values.
@@ -1822,7 +1852,7 @@ impl Lx<'_> {
                     self.store_state(param_off(k as u32), &self.val(v));
                 }
             }
-        } else if inline.is_some() || self.copy_flags.is_some() {
+        } else if inline.is_some() || primary.is_some() || self.copy_flags.is_some() {
             // A primary entry clears flags. Only a rejected call or
             // dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
@@ -1850,7 +1880,13 @@ impl Lx<'_> {
             if !self.reusable.is_empty() && !leaf::eligible(leaf) {
                 self.invalidate_indirect();
             }
-            self.call_leaf(me, leaf.pc, c.exit.state[P_FLAGS as usize]);
+            self.call_primary(me, leaf.pc, c.exit.state[P_FLAGS as usize], true);
+        } else if let Some(r) = primary {
+            self.invalidate_indirect();
+            if r.pc != self.r.pc {
+                self.declare(format!("declare i64 @t_{:x}(ptr, ptr, i32)", r.pc));
+            }
+            self.call_primary(me, r.pc, c.exit.state[P_FLAGS as usize], leaf::eligible(r));
         } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
             self.call_indirect(me, &t, self.indirect, c.exit.state[P_FLAGS as usize]);
         } else {
@@ -1858,9 +1894,7 @@ impl Lx<'_> {
             let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
             let callee = match direct {
                 Some(sym) => {
-                    if !self.decls.contains(&sym) {
-                        self.decls.push(sym.clone());
-                    }
+                    self.declare(format!("declare i32 @{sym}(ptr, i32)"));
                     sym
                 }
                 None => "tcir_dispatch".to_string(),
@@ -1978,7 +2012,7 @@ pub fn emit(out: &mut String, r: &Region) {
         EntryMode::Exact,
         false,
         &[],
-        None,
+        Links::default(),
     );
 }
 
@@ -2364,7 +2398,7 @@ pub fn module_tc_target(
     exact: bool,
     native_sse: bool,
 ) -> String {
-    module_tc_inner(regions, resolve, exact, native_sse, &[], None)
+    module_tc_inner(regions, resolve, exact, native_sse, &[], Links::default())
 }
 
 /// The primary entry needs no exit dispatch or observable depth frame.
@@ -2392,7 +2426,16 @@ pub fn module_tc_linked(
         }
     }
     regions.insert(0, r);
-    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..], sites);
+    let counted = r
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::Count(_)));
+    let links = Links {
+        sites,
+        by_pc: (!counted).then_some(by_pc),
+    };
+    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
     let ll = emit(false);
     // An inlined body can introduce FIST even if the caller has none.
     let fist = !exact
@@ -2415,8 +2458,9 @@ fn module_tc_inner(
     exact: bool,
     native_sse: bool,
     leaves: &[&Region],
-    sites: Option<&indirect::Sites<'_>>,
+    links: Links<'_>,
 ) -> String {
+    let sites = links.sites;
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
@@ -2448,7 +2492,7 @@ fn module_tc_inner(
                 EntryMode::Primary(entry),
                 native_sse,
                 leaves,
-                sites,
+                links,
             );
             EntryMode::OtherEntry
         } else if exact || vec_mask(r) & TC_X87 == 0 {
@@ -2462,7 +2506,7 @@ fn module_tc_inner(
                 EntryMode::Fixed(&plan),
                 native_sse,
                 leaves,
-                sites,
+                links,
             );
             if plan.directed {
                 emit_with(
@@ -2473,7 +2517,7 @@ fn module_tc_inner(
                     EntryMode::Directed(&plan),
                     native_sse,
                     leaves,
-                    sites,
+                    links,
                 );
             }
             EntryMode::OtherEntry
@@ -2488,11 +2532,11 @@ fn module_tc_inner(
             mode,
             native_sse,
             leaves,
-            sites,
+            links,
         );
     }
     for d in decls {
-        let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+        let _ = writeln!(s, "{d}");
     }
     if s.contains("@llvm.cttz.i32") {
         s += "declare i32 @llvm.cttz.i32(i32, i1 immarg)\n";
@@ -2685,8 +2729,9 @@ fn emit_with<'a>(
     mode: EntryMode<'_>,
     native_sse: bool,
     leaves: &[&Region],
-    sites: Option<&indirect::Sites<'_>>,
+    links: Links<'_>,
 ) {
+    let sites = links.sites;
     let mut slow = String::new();
     let mut scratch = 0;
     let mut bodies = Vec::new();
@@ -2916,6 +2961,7 @@ fn emit_with<'a>(
             copy_flags: None,
             private_regs: false,
             can_forward: !forwarded.is_empty(),
+            by_pc: links.by_pc,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,

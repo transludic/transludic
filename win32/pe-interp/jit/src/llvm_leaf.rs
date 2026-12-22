@@ -207,9 +207,10 @@ impl Lx<'_> {
     /// The normal call path has pushed the guest return address and
     /// committed the GPRs. The trampoline check precedes the flags reset:
     /// a full stack or pending interrupt returns the target PC unchanged.
-    /// Only guarded nested calls can observe depth. Those materialize
-    /// the skipped frame and record unwinds in tcir_call_nested.
-    pub(super) fn call_leaf(&mut self, me: &str, pc: u32, flags: V) {
+    /// Inline leaf bodies account for any skipped depth themselves.
+    /// General direct targets execute with a real frame and process
+    /// non-RET results through the same runtime path as the C entry.
+    pub(super) fn call_primary(&mut self, me: &str, pc: u32, flags: V, leaf: bool) {
         let blocked = self.fresh("blocked");
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));
         // The depth and interrupt bound are disjoint from guest bytes and
@@ -235,17 +236,48 @@ impl Lx<'_> {
         } else {
             "%st"
         };
+        if !leaf {
+            let _ = writeln!(
+                self.body,
+                "  {me}deeper = add i32 {me}depth, 1\n  store i32 {me}deeper, ptr {me}dp, align 4, !tbaa !9"
+            );
+        }
         let _ = writeln!(
             self.body,
             "  {me}res = call i64 @t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})
-  {me}ret = trunc i64 {me}res to i32
-  br label %{join}"
+  {me}ret = trunc i64 {me}res to i32"
         );
+        let mut extra = String::new();
+        if leaf {
+            let _ = writeln!(self.body, "  br label %{join}");
+        } else {
+            self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+            let slow = self.fresh("finish");
+            let _ = writeln!(
+                self.body,
+                "  {me}kind = lshr i64 {me}res, 32
+  {me}normal = icmp eq i64 {me}kind, {EXIT_RET}
+  br i1 {me}normal, label %{join}, label %{slow}, !prof !5"
+            );
+            self.label(slow.clone());
+            let _ = writeln!(
+                self.body,
+                "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)
+  br label %{join}"
+            );
+            extra = format!(", [ {me}other, %{slow} ]");
+        }
         self.label(join);
         let _ = writeln!(
             self.body,
-            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]"
+            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]{extra}"
         );
+        if !leaf {
+            let _ = writeln!(
+                self.body,
+                "  store i32 {me}depth, ptr {me}dp, align 4, !tbaa !9"
+            );
+        }
     }
 }
 

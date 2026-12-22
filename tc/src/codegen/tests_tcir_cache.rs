@@ -376,10 +376,15 @@ fn inline_leaf_cache_dependencies() {
             }
         }
         let output = texts(&[r, l]);
-        assert!(
-            output["t_2000.ll"].contains("call i32 @tcc_1000("),
-            "case {case}"
-        );
+        let caller = &output["t_2000.ll"];
+        assert!(!caller.contains("define internal i64 @t_1000("));
+        if case < 4 {
+            assert!(caller.contains("call i32 @tcc_1000("), "case {case}");
+        } else {
+            // A nested call or guard requires full exit processing.
+            assert!(caller.contains("declare i64 @t_1000("));
+            assert!(caller.contains("call i32 @tcir_finish("));
+        }
     }
 }
 
@@ -403,11 +408,12 @@ fn inline_tiny_siblings() {
     assert!(body.contains("define internal i64 @t_3000("));
     assert_eq!(body.matches("load atomic volatile i32,").count(), 2);
     assert!(!body.contains("@tcc_"));
-    // Keep the small site eligible if the other target needs a wrapper.
+    // Keep the small site eligible if the other target needs a depth frame.
     let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret
     let mixed = linked(&[caller, a(), other]);
     assert!(mixed.contains("define internal i64 @t_1000("));
-    assert!(mixed.contains("call i32 @tcc_3000("));
+    assert!(mixed.contains("declare i64 @t_3000("));
+    assert!(mixed.contains("call i32 @tcir_finish("));
 }
 
 #[test]

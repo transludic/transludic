@@ -376,6 +376,7 @@ const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_recursion_room", "i32", &["ptr"]),
     ("tcir_call_skipped", "i32", &["ptr", "i32", "i32", "ptr"]),
     ("tcir_call_nested", "i32", &["ptr", "i32", "i32", "ptr"]),
+    ("tcir_finish", "i32", &["ptr", "i32", "i64"]),
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -414,6 +415,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_recursion_room as *const () as usize,
         t::tcir_call_skipped as *const () as usize,
         t::tcir_call_nested as *const () as usize,
+        t::tcir_finish as *const () as usize,
         t::tcir_rdtsc as *const () as usize,
         t::tcir_rcpss as *const () as usize,
         t::tcir_rsqrtss as *const () as usize,
@@ -3110,8 +3112,9 @@ fn tc_inline_leaf() {
             false,
             &Default::default(),
         );
-        assert_eq!(ll.contains("call i64 @t_1200("), inline);
-        assert_eq!(ll.contains("@tcc_1200"), !inline);
+        assert!(ll.contains("call i64 @t_1200("));
+        assert_eq!(ll.contains("define internal i64 @t_1200("), inline);
+        assert_eq!(ll.contains("declare i64 @t_1200("), !inline);
     }
     let (ll, native) = llvm::module_tc_linked(
         &caller,
@@ -3349,7 +3352,8 @@ fn tc_inline_guarded_call() {
             false,
             &Default::default(),
         );
-        assert!(ordinary.contains("call i32 @tcc_1200("));
+        assert!(ordinary.contains("declare i64 @t_1200("));
+        assert!(ordinary.contains("call i32 @tcir_finish("));
         assert!(!ordinary.contains("@tcir_call_nested"));
     }
     // The nested target sees its caller's depth and checks its own
@@ -3828,6 +3832,98 @@ fn tc_cached_leaf() {
             assert_eq!(ctx.cpu.flags & mask, expected);
         } else if target == OTHER {
             assert_eq!(FALLBACK_FLAGS.load(Relaxed) & mask.bits(), expected.bits());
+        }
+    }
+}
+
+/// A linked direct call runs at caller depth + 1. A blocked call preserves
+/// the pre-call flags, a primary entry clears them, and even a redirected
+/// return to the expected PC must process EXIT_UNWIND.
+#[test]
+fn tc_linked_primary() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_linked_primary");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        front::tcfn::lower(&f).0
+    };
+    let caller = lower(
+        CODE,
+        b(|a| {
+            a.stc()?;
+            a.call(TARGET as u64)?;
+            a.ret()
+        }),
+    );
+    let mut callee = lower(
+        TARGET,
+        b(|a| {
+            a.rdtsc()?;
+            a.ret()
+        }),
+    );
+    let emit = |callee: &ir::Region| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(TARGET, callee)].into(),
+            &|t| Some(format!("tcc_{t:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&callee);
+    assert!(ll.contains("call i64 @t_1200(ptr %st,"));
+    assert!(ll.contains("call i32 @tcir_finish("));
+    callee.split = true;
+    assert!(emit(&callee).contains("call i32 @tcc_1200("));
+    let mut support = stubs(&BTreeSet::new());
+    support += r#"define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {
+  %off = load i64, ptr @tcir_depth_off
+  %dp = getelementptr i8, ptr %st, i64 %off
+  %d = load i32, ptr %dp
+  store i32 %d, ptr %st
+  %fp = getelementptr i8, ptr %st, i64 52
+  %flags = load i32, ptr %fp
+  %ecx = getelementptr i8, ptr %st, i64 4
+  store i32 %flags, ptr %ecx
+  %sp = getelementptr i8, ptr %st, i64 24
+  %s = load i32, ptr %sp
+  %addr = getelementptr i8, ptr %mem, i32 %s
+  %ret = load i32, ptr %addr, align 1
+  %popped = add i32 %s, 4
+  store i32 %popped, ptr %sp
+  %edx = getelementptr i8, ptr %st, i64 8
+  %kind = load i32, ptr %edx
+  %kw = zext i32 %kind to i64
+  %bits = shl i64 %kw, 32
+  %v = zext i32 %ret to i64
+  %r = or i64 %bits, %v
+  ret i64 %r
+}
+"#;
+    let Some(m) = load(&ll, &support, "tc_linked_primary", &[CODE]) else {
+        return;
+    };
+    for (limit, kind) in [(2, ir::EXIT_RET), (3, ir::EXIT_RET), (3, ir::EXIT_UNWIND)] {
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.edx = kind;
+        ctx.depth = 2;
+        ctx.memory.write::<u32>(STACK, DONE);
+        unsafe { *m.limit = limit };
+        let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(ctx.depth, 2);
+        assert_eq!(ctx.unwinding, limit == 2 || kind == ir::EXIT_UNWIND);
+        if limit == 2 {
+            assert_eq!((ret, ctx.cpu.regs.esp), (TARGET, STACK - 4));
+            assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+        } else {
+            assert_eq!((ret, ctx.cpu.regs.esp), (DONE, STACK + 4));
+            assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ecx), (3, 0));
         }
     }
 }

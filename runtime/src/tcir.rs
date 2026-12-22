@@ -221,6 +221,22 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
+    finish(ctx, func, r)
+}
+
+/// Complete the non-RET exit of a directly called IR primary entry.
+/// Keep the callee depth active until any dispatch or fault has returned.
+///
+/// # Safety
+/// `st` must be the CPU pointer supplied to the completed function.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_finish(st: *mut u8, func: u32, r: u64) -> u32 {
+    finish(unsafe { ctx_of(st) }, func, r)
+}
+
+#[inline(always)]
+fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
     let (kind, pc) = ((r >> 32) as u32, r as u32);
     match kind {
         EXIT_RET => pc,
