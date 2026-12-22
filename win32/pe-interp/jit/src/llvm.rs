@@ -58,6 +58,38 @@ define internal i32 @tcir_nan32(i32 %x, i32 %y) noinline cold {
 }
 "#;
 
+// One check for all lanes. The cold path selects the corrected payload
+// only in lanes that actually produced NaN.
+const F32X4_RESULT: &str = r#"
+declare i1 @llvm.vector.reduce.or.v4i1(<4 x i1>)
+define internal <4 x i32> @tcir_result4(<4 x float> %r, <4 x i32> %x, <4 x i32> %y) alwaysinline {
+  %bits = bitcast <4 x float> %r to <4 x i32>
+  %nan = fcmp uno <4 x float> %r, %r
+  %any = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %nan)
+  %ok = xor i1 %any, true
+  br i1 %ok, label %normal, label %fix, !prof !5
+normal:
+  ret <4 x i32> %bits
+fix:
+  %fixed = call <4 x i32> @tcir_nan4(<4 x i32> %bits, <4 x i32> %x, <4 x i32> %y)
+  ret <4 x i32> %fixed
+}
+define internal <4 x i32> @tcir_nan4(<4 x i32> %r, <4 x i32> %x, <4 x i32> %y) noinline cold {
+  %ax = and <4 x i32> %x, splat (i32 2147483647)
+  %ay = and <4 x i32> %y, splat (i32 2147483647)
+  %ar = and <4 x i32> %r, splat (i32 2147483647)
+  %nx = icmp ugt <4 x i32> %ax, splat (i32 2139095040)
+  %ny = icmp ugt <4 x i32> %ay, splat (i32 2139095040)
+  %nr = icmp ugt <4 x i32> %ar, splat (i32 2139095040)
+  %qx = or <4 x i32> %x, splat (i32 4194304)
+  %qy = or <4 x i32> %y, splat (i32 4194304)
+  %dy = select <4 x i1> %ny, <4 x i32> %qy, <4 x i32> splat (i32 -4194304)
+  %dx = select <4 x i1> %nx, <4 x i32> %qx, <4 x i32> %dy
+  %out = select <4 x i1> %nr, <4 x i32> %dx, <4 x i32> %r
+  ret <4 x i32> %out
+}
+"#;
+
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
     let mut s = String::from(HEADER);
@@ -1519,15 +1551,16 @@ pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
 // irsimd:
-/// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their bytes or words, its
+/// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their lanes, its
 /// result as dwords in `{me}v` and dword 0 in `{me}` (`PackedLane` reads the rest). LLVM keeps a
 /// chain of these in vector registers: an insert of every extracted lane folds away.
 fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: &[String; 4]) {
     use crate::ir::Packed::*;
     let n = if wide { 4usize } else { 2 };
     let dv = format!("<{n} x i32>");
-    // Lanes: bytes or words.
+    // Lanes: bytes, words or singles.
     let (m, e) = match op {
+        AddPs | SubPs | MulPs | DivPs | SqrtPs => (n, "float"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
     };
@@ -1555,6 +1588,26 @@ fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: 
     // The result, of type `rt`.
     let mut rt = t.clone();
     match op {
+        AddPs | SubPs | MulPs | DivPs | SqrtPs => {
+            let args = if op == SqrtPs {
+                let _ = writeln!(s, "  {me}r = call {t} @llvm.sqrt.v4f32({t} {q})");
+                format!("{dv} {me}b3, {dv} zeroinitializer")
+            } else {
+                let f = match op {
+                    AddPs => "fadd",
+                    SubPs => "fsub",
+                    MulPs => "fmul",
+                    _ => "fdiv",
+                };
+                let _ = writeln!(s, "  {me}r = {f} {t} {p}, {q}");
+                format!("{dv} {me}a3, {dv} {me}b3")
+            };
+            let _ = writeln!(
+                s,
+                "  {me}v = call {dv} @tcir_result4({t} {me}r, {args})\n  {me} = extractelement {dv} {me}v, i32 0"
+            );
+            return;
+        }
         AddB | SubB => {
             let o = if op == AddB { "add" } else { "sub" };
             let _ = writeln!(s, "  {me}r = {o} {t} {p}, {q}");
@@ -1810,6 +1863,12 @@ pub fn module_tc_x87(
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+    }
+    if s.contains("@llvm.sqrt.v4f32(") {
+        s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
+    }
+    if s.contains("@tcir_result4(") {
+        s += F32X4_RESULT;
     }
     if s.contains("@tcir_result32(") {
         s += F32_RESULT;

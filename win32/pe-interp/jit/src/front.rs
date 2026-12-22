@@ -3692,6 +3692,12 @@ impl Fe<'_> {
                 let m = i.immediate8() as usize;
                 vec![d[m & 3], d[m >> 2 & 3], s[m >> 4 & 3], s[m >> 6 & 3]]
             }
+            // Keep all four lanes together for tc, including the x86 NaN check.
+            Addps_xmm_xmmm128 if self.f.tc => pk(self, Packed::AddPs),
+            Subps_xmm_xmmm128 if self.f.tc => pk(self, Packed::SubPs),
+            Mulps_xmm_xmmm128 if self.f.tc => pk(self, Packed::MulPs),
+            Divps_xmm_xmmm128 if self.f.tc => pk(self, Packed::DivPs),
+            Sqrtps_xmm_xmmm128 if self.f.tc => pk(self, Packed::SqrtPs),
             // Bin::FAdd..: x86's NaN per lane, as the interpreter's (issue 2278).
             Addps_xmm_xmmm128 | Subps_xmm_xmmm128 | Mulps_xmm_xmmm128 | Divps_xmm_xmmm128 => {
                 let op = match c {

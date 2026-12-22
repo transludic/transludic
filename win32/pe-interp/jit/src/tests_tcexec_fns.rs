@@ -2548,3 +2548,28 @@ fn tc_scalar_nan_path() {
         },
     );
 }
+
+#[test]
+fn tc_packed_nan_path() {
+    let body = b(|a| {
+        a.movups(xmm0, xmmword_ptr(esi + 1))?;
+        a.mulps(xmm0, xmmword_ptr(esi + 16))?;
+        a.sqrtps(xmm1, xmm0)?;
+        a.addps(xmm1, xmm0)?;
+        a.movups(xmmword_ptr(edi + 3), xmm1)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_packed_nan_path",
+        vec![fun("packed NaN repairs", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(ll.matches("call <4 x i32> @tcir_result4(").count(), 3);
+            assert!(ll.contains("fmul <4 x float>"));
+            assert!(ll.contains("fadd <4 x float>"));
+            assert!(!ll.contains("@tcir_result32("));
+        },
+    );
+}

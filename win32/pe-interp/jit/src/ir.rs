@@ -311,7 +311,7 @@ pub enum Op {
     /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
     /// (`tcir_ldmxcsr`).
     Ldmxcsr(V),
-    // irsimd: the packed byte and word forms (tc only).
+    // irsimd: the packed integer and floating-point forms (tc only).
     /// A packed operation on two registers' dwords, `a` the destination's: all four (`wide`:
     /// xmm), or the first two (mm; the others are ignored). The value: the result's dword 0;
     /// `PackedLane` takes the others.
@@ -398,6 +398,13 @@ pub enum Op {
 /// are bytes, `W` words, `D` dwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
+    /// Four singles, with the same per-lane NaN bits as Bin::FAdd
+    /// and F32Sqrt. SqrtPs uses only the source (b).
+    AddPs,
+    SubPs,
+    MulPs,
+    DivPs,
+    SqrtPs,
     /// paddb, psubb: wrapping.
     AddB,
     SubB,
@@ -951,7 +958,11 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && v.iter().all(|x| ok_v(*x, i))
                 }
                 // irsimd:
-                Op::Packed { a, b, .. } => a.iter().chain(b).all(|x| ok_v(*x, i)),
+                Op::Packed { op, wide, a, b } => {
+                    use Packed::*;
+                    (*wide || !matches!(op, AddPs | SubPs | MulPs | DivPs | SqrtPs))
+                        && a.iter().chain(b).all(|x| ok_v(*x, i))
+                }
                 Op::MaskMov { addr, val, mask } => ok_v(*addr, i) && ok_v(*val, i) && ok_v(*mask, i),
                 Op::PackedLane { of, lane } => {
                     ok_v(*of, i)
