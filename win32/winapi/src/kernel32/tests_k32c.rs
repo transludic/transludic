@@ -364,7 +364,7 @@ fn install_wait_callback() {
                 }
                 BLOCK => {
                     super::SetEvent(ctx, HANDLE::from_raw(WAIT_STARTED.load(SeqCst)));
-                    assert_eq!(super::WaitForSingleObject(ctx, event, 10_000), 0);
+                    assert_eq!(super::WaitForSingleObject(ctx, event, u32::MAX), 0);
                 }
                 _ => super::Sleep(ctx, 1),
             }
@@ -381,22 +381,25 @@ fn thread_context() -> Context {
     ctx
 }
 
-/// Poll (bounded) until `done`.
-fn wait_until(ctx: &mut Context, what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..1000 {
-        if done() {
-            return;
-        }
-        super::Sleep(ctx, 10);
+/// Hand over until the worker reaches the state under test. The own-process
+/// watchdog covers hangs, including a worker that never finishes.
+fn wait_until(ctx: &mut Context, mut done: impl FnMut() -> bool) {
+    while !done() {
+        super::Sleep(ctx, 1);
     }
-    panic!("timed out waiting for {what}");
+}
+
+/// UnregisterWait drops the registration's reference to the cancel event. The
+/// worker drops the last one after its last callback (waitreg.rs).
+fn wait_for_worker_exit(ctx: &mut Context, w: HANDLE) {
+    wait_until(ctx, || super::lock().objects.get(w).is_none());
 }
 
 // Wine: kernel32/tests/thread.c test_RegisterWaitForSingleObject: the signalled case (the
 // callback gets FALSE; UnregisterWait once it has finished: TRUE), the cancel case (UnregisterWait
 // before the object is signalled: TRUE), UnregisterWait while the callback runs (FALSE,
 // ERROR_IO_PENDING), the timeout case (a 0 ms timeout: TRUE), UnregisterWait(NULL)
-// (ERROR_INVALID_HANDLE). Wine's Sleep()s are handshakes and bounded polls here.
+// (ERROR_INVALID_HANDLE). The callbacks and the test synchronize through events.
 #[test]
 fn registered_wait_callbacks() {
     crate::test_util::in_own_process(
@@ -419,14 +422,12 @@ fn registered_wait_callbacks() {
                 8,
             );
             assert!(!w.is_null());
-            assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, complete, u32::MAX), 0);
             let seen = wait_seen();
             assert_eq!(seen.len(), 1, "{seen:x?}");
             assert_ne!(seen[0].0, ctx.thread_id, "callback on the caller's thread");
             assert_eq!((seen[0].1, seen[0].2), (complete.to_raw(), 0));
-            wait_until(ctx, "the callback to finish", || {
-                super::waitreg::idle(w.to_raw())
-            });
+            wait_until(ctx, || super::waitreg::idle(w.to_raw()));
             assert!(super::UnregisterWait(ctx, w.to_raw()));
 
             // Cancelled before the object is signalled: no callback.
@@ -442,7 +443,7 @@ fn registered_wait_callbacks() {
             assert!(!w.is_null());
             assert!(super::UnregisterWait(ctx, w.to_raw()));
             assert!(super::SetEvent(ctx, handle));
-            super::Sleep(ctx, 100);
+            wait_for_worker_exit(ctx, w);
             assert_eq!(wait_seen().len(), 1);
 
             // UnregisterWait while the callback runs.
@@ -458,10 +459,11 @@ fn registered_wait_callbacks() {
                 8,
             );
             assert!(!w.is_null());
-            assert_eq!(super::WaitForSingleObject(ctx, started, 5000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, started, u32::MAX), 0);
             set_last_error(0);
             assert_eq!(err_of(super::UnregisterWait(ctx, w.to_raw())), (false, 997));
             assert!(super::SetEvent(ctx, complete));
+            wait_for_worker_exit(ctx, w);
             WAIT_MODE.store(SIGNAL, SeqCst);
             let n = wait_seen().len();
             assert_eq!(n, 2);
@@ -470,13 +472,11 @@ fn registered_wait_callbacks() {
             assert!(super::ResetEvent(ctx, handle));
             let w = super::RegisterWaitForSingleObjectEx(ctx, handle, cb, complete.to_raw(), 0, 8);
             assert!(!w.is_null());
-            assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, complete, u32::MAX), 0);
             let seen = wait_seen();
             assert_eq!(seen.len(), n + 1, "{seen:x?}");
             assert_eq!((seen[n].1, seen[n].2), (complete.to_raw(), 1));
-            wait_until(ctx, "the callback to finish", || {
-                super::waitreg::idle(w.to_raw())
-            });
+            wait_until(ctx, || super::waitreg::idle(w.to_raw()));
             assert!(super::UnregisterWait(ctx, w.to_raw()));
 
             set_last_error(0xdead_beef);
@@ -513,12 +513,12 @@ fn unregistered_wait_stops_firing() {
                 0,
             );
             assert!(!w.is_null());
-            wait_until(ctx, "three callbacks", || wait_seen().len() >= 3);
+            wait_until(ctx, || wait_seen().len() >= 3);
             set_last_error(0);
             let r = err_of(super::UnregisterWait(ctx, w.to_raw()));
             let n = wait_seen().len();
             assert!(r == (true, 0) || r == (false, 997), "{r:?}");
-            super::Sleep(ctx, 200);
+            wait_for_worker_exit(ctx, w);
             assert_eq!(wait_seen().len(), n, "callbacks after UnregisterWait");
 
             // Signalled, unregistered at once: TRUE and no callback, or ERROR_IO_PENDING.
@@ -536,7 +536,7 @@ fn unregistered_wait_stops_firing() {
                 assert!(!w.is_null());
                 set_last_error(0);
                 let r = err_of(super::UnregisterWait(ctx, w.to_raw()));
-                super::Sleep(ctx, 20);
+                wait_for_worker_exit(ctx, w);
                 match r {
                     (true, _) => assert_eq!(wait_seen().len(), n, "callback after TRUE"),
                     other => assert_eq!(other, (false, 997)),
@@ -576,14 +576,12 @@ fn registered_wait_handles() {
             8,
         );
         assert!(!w.is_null());
-        assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+        assert_eq!(super::WaitForSingleObject(ctx, complete, u32::MAX), 0);
         assert_eq!(
             wait_seen().last().map(|s| (s.1, s.2)),
             Some((complete.to_raw(), 1))
         );
-        wait_until(ctx, "the callback to finish", || {
-            super::waitreg::idle(w.to_raw())
-        });
+        wait_until(ctx, || super::waitreg::idle(w.to_raw()));
         assert!(super::UnregisterWait(ctx, w.to_raw()));
 
         // STD_INPUT_HANDLE stands for the standard input's handle.
@@ -598,14 +596,12 @@ fn registered_wait_handles() {
             8,
         );
         assert!(!w.is_null());
-        assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+        assert_eq!(super::WaitForSingleObject(ctx, complete, u32::MAX), 0);
         assert_eq!(
             wait_seen().last().map(|s| (s.1, s.2)),
             Some((complete.to_raw(), 0))
         );
-        wait_until(ctx, "the callback to finish", || {
-            super::waitreg::idle(w.to_raw())
-        });
+        wait_until(ctx, || super::waitreg::idle(w.to_raw()));
         assert!(super::UnregisterWait(ctx, w.to_raw()));
 
         // The thread can't start.

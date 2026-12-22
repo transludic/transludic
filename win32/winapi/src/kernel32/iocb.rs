@@ -254,7 +254,7 @@ mod tests {
                     crate::Ptr::new(OV),
                 );
                 assert!(ok != 0 || GetLastError(&mut ctx) == 997); // ERROR_IO_PENDING
-                assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                assert_eq!(WaitForSingleObject(&mut ctx, sem, u32::MAX), 0);
                 let seen = SEEN.lock().unwrap().clone();
                 assert_eq!(seen.len(), 1, "{seen:x?}");
                 assert_ne!(seen[0].0, ctx.thread_id, "callback on the I/O's own thread");
@@ -276,7 +276,7 @@ mod tests {
                     assert!(POOL.lock().unwrap().threads <= POOL_THREADS);
                 }
                 for _ in 0..BURST {
-                    assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                    assert_eq!(WaitForSingleObject(&mut ctx, sem, u32::MAX), 0);
                 }
                 let seen = SEEN.lock().unwrap().clone();
                 assert_eq!(seen.len() as u32, 1 + BURST, "{seen:x?}");
@@ -363,7 +363,7 @@ mod tests {
                     &mut ctx, h, BUF, 0x10, false, 2, 0, OV, 0
                 ));
                 assert!(CreateDirectoryW(&mut ctx, crate::Ptr::new(SUB), 0));
-                assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                assert_eq!(WaitForSingleObject(&mut ctx, sem, u32::MAX), 0);
                 assert_eq!(SEEN.lock().unwrap()[0].1, [1022, 0, OV]); // ERROR_NOTIFY_ENUM_DIR
 
                 ctx.memory.write::<[u32; 5]>(OV, [0; 5]);
@@ -371,7 +371,7 @@ mod tests {
                     &mut ctx, h, BUF, 0x1000, false, 2, 0, OV, 0
                 ));
                 assert!(CloseHandle(&mut ctx, h));
-                assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                assert_eq!(WaitForSingleObject(&mut ctx, sem, u32::MAX), 0);
                 let seen = SEEN.lock().unwrap().clone();
                 assert_eq!(seen.len(), 2, "{seen:x?}");
                 assert_eq!(seen[1].1, [745, 0, OV]); // ERROR_NOTIFY_CLEANUP

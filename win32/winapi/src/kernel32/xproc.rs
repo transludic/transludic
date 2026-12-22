@@ -286,6 +286,14 @@ mod link {
     /// parent's requests unanswered until it exits (then the end of stream answers them).
     static PARENT: std::sync::OnceLock<Arc<Link>> = std::sync::OnceLock::new();
 
+    /// A test child lives until TerminateProcess, or EOF if its parent failed first.
+    #[cfg(test)]
+    pub(super) fn wait_for_parent_exit() {
+        let parent = PARENT.get().expect("no link to test parent");
+        let replies = parent.replies.lock().unwrap();
+        drop(parent.arrived.wait_while(replies, |r| !r.closed).unwrap());
+    }
+
     /// Every open link of this process: its parent's, then its children's.
     pub(crate) fn all_links() -> Vec<Arc<Link>> {
         let mut v: Vec<Arc<Link>> = PARENT.get().into_iter().cloned().collect();
@@ -417,6 +425,14 @@ mod link {
             Err(e) => log::warn!("xproc: no service for the parent: {e}"),
         }
     }
+}
+
+/// Keep a test child alive without an independent wall-clock lifetime (issue 2385).
+#[cfg(test)]
+pub(super) fn wait_for_parent_exit() -> ! {
+    #[cfg(unix)]
+    link::wait_for_parent_exit();
+    std::process::exit(3)
 }
 
 /// In a child: serve the parent's requests (see `link::serve_parent`).

@@ -1,6 +1,9 @@
 //! Child processes (issue 1459, child.rs): CreateProcess through a registered spawner, waits on
 //! the process and thread handles, exit codes, TerminateProcess, what the child is given.
-//! The spawner here runs sh: the checks are about kernel32's side, not pe-interp's.
+//! Children run a shell script or the test binary's vm_child. The latter stays alive
+//! until TerminateProcess or the parent disappears. Even a freeze longer than a minute
+//! can't end it before the running-child checks (issue 2385). Liveness waits use
+//! INFINITE, leaving hang detection to in_own_process. The timeout checks stay finite.
 
 use super::*;
 use crate::Ptr;
@@ -66,7 +69,7 @@ fn child_exits_with_its_code() {
             assert_ne!(pid, tid);
             assert_eq!(GetProcessId(&mut ctx, hp), pid);
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
             assert_eq!(exit_code(&mut ctx, hp), 7);
@@ -103,7 +106,7 @@ fn terminate_a_running_child() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
-            set_spawner(sh("exec sleep 60"));
+            set_spawner(super::tests_child_vm::vm_child_spawner);
             let (hp, ht, _, _) = create(&mut ctx, "prog").expect("started");
             assert_eq!(exit_code(&mut ctx, hp), STILL_ACTIVE);
             let handles = [hp, ht];
@@ -116,7 +119,7 @@ fn terminate_a_running_child() {
             );
             assert!(TerminateProcess(&mut ctx, hp, 3));
             assert_eq!(
-                WaitForMultipleObjects(&mut ctx, 2, Ptr::new(0x3200), true, 5_000),
+                WaitForMultipleObjects(&mut ctx, 2, Ptr::new(0x3200), true, u32::MAX),
                 0
             );
             assert_eq!(exit_code(&mut ctx, hp), 3);
@@ -139,7 +142,7 @@ fn suspend_a_childs_thread() {
         let mut ctx = context();
         init_state(0x40_0000, 0..0);
         std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
-        set_spawner(sh("exec sleep 60"));
+        set_spawner(super::tests_child_vm::vm_child_spawner);
         let (hp, ht, _, _) = create(&mut ctx, "prog").expect("started");
         let t = crate::HANDLE::from_raw(ht);
         assert_eq!(SuspendThread(&mut ctx, t), 0);
@@ -162,7 +165,7 @@ fn suspend_a_childs_thread() {
         assert_eq!(last_error(), 156); // ERROR_SIGNAL_REFUSED (STATUS_SUSPEND_COUNT_EXCEEDED)
         assert_eq!(ResumeThread(&mut ctx, t), 127);
         assert!(TerminateProcess(&mut ctx, hp, 3));
-        assert_eq!(WaitForSingleObject(&mut ctx, t, 5_000), 0);
+        assert_eq!(WaitForSingleObject(&mut ctx, t, u32::MAX), 0);
         assert_eq!(SuspendThread(&mut ctx, t), u32::MAX);
         assert_eq!(last_error(), 5);
         let _ = std::fs::remove_dir_all(&dir);
@@ -180,7 +183,7 @@ fn create_suspended_starts_at_count_one() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
-            set_spawner(sh("exec sleep 60"));
+            set_spawner(super::tests_child_vm::vm_child_spawner);
             put_a(&mut ctx, 0x2000, "prog");
             const CREATE_SUSPENDED: u32 = 0x4;
             assert!(CreateProcessA(
@@ -247,7 +250,9 @@ fn create_suspended_runs_nothing_until_resumed() {
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
             set_spawner(sh("touch started.mark; exit 5"));
             let (hp, ht) = create_suspended(&mut ctx);
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            // spawn_linked installs the channel before returning. A live shell
+            // still has it, and one that has already run leaves the marker.
+            assert!(!super::xproc::linked(), "the suspended child started");
             assert!(
                 !dir.join("started.mark").exists(),
                 "ran before ResumeThread"
@@ -259,7 +264,7 @@ fn create_suspended_runs_nothing_until_resumed() {
             );
             assert_eq!(ResumeThread(&mut ctx, crate::HANDLE::from_raw(ht)), 1);
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
             assert_eq!(exit_code(&mut ctx, hp), 5);
@@ -285,7 +290,7 @@ fn terminate_a_suspended_child() {
             let (hp, ht) = create_suspended(&mut ctx);
             assert!(TerminateProcess(&mut ctx, hp, 3));
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 5_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
             assert_eq!(
@@ -294,7 +299,7 @@ fn terminate_a_suspended_child() {
             );
             assert_eq!(exit_code(&mut ctx, hp), 3);
             let _ = ResumeThread(&mut ctx, crate::HANDLE::from_raw(ht));
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!super::xproc::linked(), "a terminated child started");
             assert!(!dir.join("started.mark").exists(), "a terminated child ran");
             assert_eq!(exit_code(&mut ctx, hp), 3);
             let _ = std::fs::remove_dir_all(&dir);
@@ -338,7 +343,7 @@ fn missing_programs_and_environment() {
             ));
             let (hp, ..) = create(&mut ctx, "\"prog.exe\"").expect("started");
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
             assert_eq!(exit_code(&mut ctx, hp), 0);
@@ -353,7 +358,7 @@ fn missing_programs_and_environment() {
             ));
             let hp = ctx.memory.read::<u32>(0x3000);
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
             assert_eq!(exit_code(&mut ctx, hp), 4);
@@ -407,7 +412,7 @@ fn debug_flags_are_logged() {
             ));
             let hp = ctx.memory.read::<u32>(0x3000);
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
         }
