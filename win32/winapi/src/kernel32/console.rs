@@ -1092,13 +1092,6 @@ pub fn WriteConsoleInputW(
     }) else {
         return false;
     };
-    if nLength > 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "WriteConsoleInputW: records are queued as written (conhost's processed-input Ctrl+C handling isn't modelled)"
-        );
-    }
     if let Some(e) = event {
         super::SetEvent(ctx, crate::HANDLE::from_raw(e));
     }

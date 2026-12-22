@@ -10,7 +10,9 @@
 //! - a read that would wait (no CONSOLE_READ_NOWAIT, an empty queue, room for a record) returns
 //!   no records at once: nothing can type into this console while the program waits;
 //! - a single mouse-move record written behind a queued mouse move replaces it, as Windows does
-//!   (Wine queues both: console.c test_WriteConsoleInputA/W's todo_wine counts).
+//!   (Wine queues both: console.c test_WriteConsoleInputA/W's todo_wine counts);
+//! - a Ctrl+C key record (processed input) or a Ctrl+Break one is queued as input: conhost
+//!   takes it out and raises the control event instead.
 
 use runtime::Context;
 
@@ -24,6 +26,12 @@ const MOUSE_EVENT: u16 = 2;
 const MOUSE_MOVED: u32 = 1;
 /// KEY_EVENT_RECORD.uChar (at record offset 14).
 const KEY_UCHAR: usize = 14;
+/// GetConsoleMode's ENABLE_PROCESSED_INPUT; KEY_EVENT_RECORD.dwControlKeyState's ENHANCED_KEY
+/// and LEFT_CTRL_PRESSED; VK_CANCEL (wincon.h, winuser.h).
+const ENABLE_PROCESSED_INPUT: u32 = 1;
+const ENHANCED_KEY: u32 = 0x100;
+const LEFT_CTRL_PRESSED: u32 = 8;
+const VK_CANCEL: u16 = 3;
 
 /// ReadConsoleInputEx's flags (wincon.h).
 const CONSOLE_READ_NOREMOVE: u32 = 1;
@@ -42,11 +50,53 @@ fn is_mouse_move(r: &[u8; RECORD]) -> bool {
     event_type(r) == MOUSE_EVENT && u32::from_le_bytes([a, b, c, d]) & MOUSE_MOVED != 0
 }
 
+/// Whether conhost turns key record `r` into a control event instead of queuing it: Ctrl+C
+/// (uChar 3, not an enhanced key) under ENABLE_PROCESSED_INPUT, or Ctrl+Break (uChar 0,
+/// VK_CANCEL, exactly LEFT_CTRL_PRESSED).
+// Wine: programs/conhost/conhost.c map_to_ctrlevent
+fn is_ctrl_key(input_mode: u32, r: &[u8; RECORD]) -> bool {
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        v0,
+        v1,
+        _,
+        _,
+        c0,
+        c1,
+        s0,
+        s1,
+        s2,
+        s3,
+    ] = *r;
+    let (vk, ch) = (u16::from_le_bytes([v0, v1]), u16::from_le_bytes([c0, c1]));
+    let state = u32::from_le_bytes([s0, s1, s2, s3]);
+    event_type(r) == KEY_EVENT
+        && ((input_mode & ENABLE_PROCESSED_INPUT != 0 && ch == 3 && state & ENHANCED_KEY == 0)
+            || (ch == 0 && vk == VK_CANCEL && state == LEFT_CTRL_PRESSED))
+}
+
 /// Queues `records` on the console's input (WriteConsoleInputW/A).
-// Wine: programs/conhost/conhost.c write_console_input (appends every record). Windows merges a
-// lone mouse move into a queued one: kernel32/tests/console.c test_WriteConsoleInputA (lines
-// 1978, 2018) and test_WriteConsoleInputW (2215, 2255), todo_wine there, so Windows' count.
+// Wine: programs/conhost/conhost.c write_console_input (appends every record but those
+// map_to_ctrlevent takes: their key-down raises IOCTL_CONDRV_CTRL_EVENT). Windows merges a lone
+// mouse move into a queued one: kernel32/tests/console.c test_WriteConsoleInputA (lines 1978,
+// 2018) and test_WriteConsoleInputW (2215, 2255), todo_wine there, so Windows' count.
 pub(super) fn queue_input(c: &mut Console, records: &[[u8; RECORD]]) {
+    if records.iter().any(|r| is_ctrl_key(c.input_mode, r)) {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "WriteConsoleInput: a Ctrl+C (processed input) or Ctrl+Break key record is queued as input; conhost raises the control event instead"
+        );
+    }
     if let [one] = records
         && is_mouse_move(one)
         && c.input.back().is_some_and(is_mouse_move)
@@ -147,6 +197,8 @@ fn read(
     let bytes: Vec<u8> = records.iter().flatten().copied().collect();
     if !crate::guest::write_bytes(&mut ctx.memory, buffer, &bytes) {
         crate::guest::bad_pointer(name, buffer);
+        // Wine: dlls/kernelbase/console.c console_ioctl (a failed ioctl stores 0 in *read).
+        set_count(ctx, 0);
         return false;
     }
     if flags & CONSOLE_READ_NOREMOVE == 0 && n > 0 {

@@ -148,7 +148,8 @@ pub(super) fn ctrl_handlers() -> Vec<u32> {
 ///   removed; removing one that isn't there is FALSE, ERROR_INVALID_PARAMETER (kernel32 tests
 ///   console.c 761-762, 791-792).
 ///
-/// GenerateConsoleCtrlEvent (console_ctrl.rs) calls them.
+/// GenerateConsoleCtrlEvent (console_ctrl.rs) calls them; nothing else does (faked!): close,
+/// logoff and shutdown events, and Ctrl+C or Ctrl+Break typed or written as console input.
 // Wine: dlls/kernelbase/console.c SetConsoleCtrlHandler (the list is searched from its most
 // recent entry)
 #[win32_derive::dllexport]
@@ -171,6 +172,11 @@ pub fn SetConsoleCtrlHandler(ctx: &mut Context, HandlerRoutine: u32, Add: bool) 
     }
     let mut handlers = CTRL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
     if Add {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "SetConsoleCtrlHandler: only GenerateConsoleCtrlEvent reaches the handler (close, logoff and shutdown events, and Ctrl+C or Ctrl+Break typed as input, never do)"
+        );
         handlers.push(HandlerRoutine);
         return true;
     }
