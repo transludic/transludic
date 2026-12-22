@@ -1,0 +1,10 @@
+AArch64 MP+mfences
+"MP, both sides fenced; mapping a64-tc: tc native on Apple M1 (LSE), default build; also wasm on an LSE engine"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0          | P1           ;
+ MOV W4,#1   | LDR W20,[X1] ;
+ STR W4,[X1] | DMB ISH      ;
+ DMB ISH     | LDR W21,[X2] ;
+ MOV W4,#1   |              ;
+ STR W4,[X2] |              ;
+exists (1:X20=1 /\ 1:X21=0)

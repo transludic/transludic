@@ -1,0 +1,12 @@
+C SB+xchgs
+"Dekker with the flag stored by xchg (InterlockedExchange); mapping c11: language level (Rust/LLVM, wasm spec), default build; plain as relaxed (optimistic)"
+{  }
+P0 (atomic_int* x, atomic_int* y) {
+  int x0 = atomic_exchange_explicit(x, 1, memory_order_seq_cst);
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+}
+P1 (atomic_int* x, atomic_int* y) {
+  int x0 = atomic_exchange_explicit(y, 1, memory_order_seq_cst);
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+}
+exists (0:r0=0 /\ 1:r0=0)

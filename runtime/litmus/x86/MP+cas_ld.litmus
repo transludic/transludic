@@ -1,0 +1,9 @@
+X86_64 MP+cas_ld
+"MP, flag read by InterlockedCompareExchange(p,0,0); mapping x86: the guest: x86-TSO"
+{ }
+ P0          | P1                     ;
+ movl $1,(x) | movl $0,%eax           ;
+ movl $1,(y) | movl $0,%edx           ;
+             | lock cmpxchgl (y),%edx ;
+             | movl (x),%ebx          ;
+exists (1:rax=1 /\ 1:rbx=0)

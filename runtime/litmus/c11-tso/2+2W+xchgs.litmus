@@ -1,0 +1,12 @@
+C 2+2W+xchgs
+"2+2W, second stores by xchg; mapping c11-tso: language level with tso-atomic (Rust Acquire/Release; wasm makes them seq_cst)"
+{  }
+P0 (atomic_int* x, atomic_int* y) {
+  atomic_store_explicit(x, 2, memory_order_release);
+  int x1 = atomic_exchange_explicit(y, 1, memory_order_seq_cst);
+}
+P1 (atomic_int* x, atomic_int* y) {
+  atomic_store_explicit(y, 2, memory_order_release);
+  int x1 = atomic_exchange_explicit(x, 1, memory_order_seq_cst);
+}
+exists (x=2 /\ y=2)

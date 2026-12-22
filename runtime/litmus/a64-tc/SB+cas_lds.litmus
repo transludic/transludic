@@ -1,0 +1,15 @@
+AArch64 SB+cas_lds
+"Dekker reading the other flag with InterlockedCompareExchange(p,0,0); mapping a64-tc: tc native on Apple M1 (LSE), default build; also wasm on an LSE engine"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0                | P1                ;
+ MOV W4,#1         | MOV W4,#1         ;
+ STR W4,[X1]       | STR W4,[X1]       ;
+ MOV W20,#0        | MOV W20,#0        ;
+ MOV W5,#0         | MOV W5,#0         ;
+ CASAL W20,W5,[X2] | CASAL W20,W5,[X2] ;
+ CBZ W20,L01       | CBZ W20,L11       ;
+ MOV W7,W20        | MOV W7,W20        ;
+ CASAL W7,W20,[X2] | CASAL W7,W20,[X2] ;
+ SUB W9,W7,W20     | SUB W9,W7,W20     ;
+ L01:              | L11:              ;
+exists (0:X20=0 /\ 1:X20=0 /\ 0:X9=0 /\ 1:X9=0)

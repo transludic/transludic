@@ -1,0 +1,11 @@
+AArch64 SB+xchgs
+"Dekker with the flag stored by xchg (InterlockedExchange); mapping a64-interp: interpreter (and the JIT, which leaves locked ops and mfence to it) on M1"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0               | P1               ;
+ MOV W5,#1        | MOV W5,#1        ;
+ LDAR W6,[X1]     | LDAR W6,[X1]     ;
+ MOV W7,W6        | MOV W7,W6        ;
+ CASAL W7,W5,[X1] | CASAL W7,W5,[X1] ;
+ SUB W9,W7,W6     | SUB W9,W7,W6     ;
+ LDR W20,[X2]     | LDR W20,[X2]     ;
+exists (0:X20=0 /\ 1:X20=0 /\ 0:X9=0 /\ 1:X9=0)

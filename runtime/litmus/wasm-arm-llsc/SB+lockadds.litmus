@@ -1,0 +1,14 @@
+AArch64 SB+lockadds
+"Dekker with lock add [private], 0 as the fence; mapping wasm-arm-llsc: wasm (tc/interp/JIT) on an ARM engine lowering RMWs to ldaxr/stlxr (assumed)"
+{ 0:X1=x; 0:X2=z0; 0:X3=y; 1:X1=y; 1:X2=z1; 1:X3=x; }
+ P0               | P1               ;
+ MOV W4,#1        | MOV W4,#1        ;
+ STR W4,[X1]      | STR W4,[X1]      ;
+ LDAR W6,[X2]     | LDAR W6,[X2]     ;
+ LDAXR W7,[X2]    | LDAXR W7,[X2]    ;
+ CMP W7,W6        | CMP W7,W6        ;
+ B.NE L01         | B.NE L11         ;
+ STLXR W8,W6,[X2] | STLXR W8,W6,[X2] ;
+ L01:             | L11:             ;
+ LDR W20,[X3]     | LDR W20,[X3]     ;
+exists (0:X20=0 /\ 1:X20=0 /\ 0:X8=0 /\ 1:X8=0)

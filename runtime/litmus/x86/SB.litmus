@@ -1,0 +1,7 @@
+X86_64 SB
+"store buffering, no fence: allowed on x86; mapping x86: the guest: x86-TSO"
+{ }
+ P0            | P1            ;
+ movl $1,(x)   | movl $1,(y)   ;
+ movl (y),%ebx | movl (x),%ebx ;
+exists (0:rbx=0 /\ 1:rbx=0)

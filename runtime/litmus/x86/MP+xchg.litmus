@@ -1,0 +1,8 @@
+X86_64 MP+xchg
+"MP, flag published by xchg (a lock release), read plainly; mapping x86: the guest: x86-TSO"
+{ }
+ P0             | P1            ;
+ movl $1,(x)    | movl (y),%ebx ;
+ movl $1,%ecx   | movl (x),%esi ;
+ xchgl %ecx,(y) |               ;
+exists (1:rbx=1 /\ 1:rsi=0)

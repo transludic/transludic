@@ -1,0 +1,18 @@
+C SB+lockadds
+"Dekker with lock add [private], 0 as the fence; mapping c11: language level (Rust/LLVM, wasm spec), default build; plain as relaxed (optimistic)"
+{ e0=0; e1=0; }
+P0 (atomic_int* x, atomic_int* y, atomic_int* z0, int* e0) {
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+  int o1 = atomic_load_explicit(z0, memory_order_seq_cst);
+  *e0 = o1;
+  int c1 = atomic_compare_exchange_strong_explicit(z0, e0, o1, memory_order_seq_cst, memory_order_seq_cst);
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+}
+P1 (atomic_int* x, atomic_int* y, atomic_int* z1, int* e1) {
+  atomic_store_explicit(y, 1, memory_order_relaxed);
+  int o1 = atomic_load_explicit(z1, memory_order_seq_cst);
+  *e1 = o1;
+  int c1 = atomic_compare_exchange_strong_explicit(z1, e1, o1, memory_order_seq_cst, memory_order_seq_cst);
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+}
+exists (0:r0=0 /\ 1:r0=0)

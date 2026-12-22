@@ -1,0 +1,18 @@
+AArch64 SB+cas_lds
+"Dekker reading the other flag with InterlockedCompareExchange(p,0,0); mapping wasm-arm-llsc: wasm (tc/interp/JIT) on an ARM engine lowering RMWs to ldaxr/stlxr (assumed)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0                | P1                ;
+ MOV W4,#1         | MOV W4,#1         ;
+ STR W4,[X1]       | STR W4,[X1]       ;
+ LDAXR W20,[X2]    | LDAXR W20,[X2]    ;
+ CBNZ W20,L01      | CBNZ W20,L11      ;
+ MOV W5,#0         | MOV W5,#0         ;
+ STLXR W8,W5,[X2]  | STLXR W8,W5,[X2]  ;
+ B L02             | B L12             ;
+ L01:              | L11:              ;
+ LDAXR W7,[X2]     | LDAXR W7,[X2]     ;
+ SUB W9,W7,W20     | SUB W9,W7,W20     ;
+ CBNZ W9,L02       | CBNZ W9,L12       ;
+ STLXR W8,W20,[X2] | STLXR W8,W20,[X2] ;
+ L02:              | L12:              ;
+exists (0:X20=0 /\ 1:X20=0 /\ 0:X8=0 /\ 0:X9=0 /\ 1:X8=0 /\ 1:X9=0)
