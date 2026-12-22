@@ -187,6 +187,7 @@ struct Window {
     range: Range<usize>,
     lower: i32,
     upper: i32,
+    delta: i32,
     inputs: Vec<V>,
     outputs: Vec<V>,
 }
@@ -234,9 +235,61 @@ impl Window {
             range: start..end,
             lower,
             upper,
+            delta,
             ..Self::default()
         })
     }
+}
+
+/// In a leaf loop with consistent stack depth, all the windows' range checks can
+/// be proven from a *single* guard at the primary entry. Other entry PCs, TOPs or
+/// control words still run the normal windowed function. In particular a failing
+/// window neither deoptimises to the interpreter nor forces later windows slow.
+pub(super) struct Fixed {
+    pub entry: usize,
+    pub tops: Vec<i32>,
+}
+
+pub(super) fn fixed_loop(r: &Region) -> Option<Fixed> {
+    let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
+    let mut tops = vec![-1; r.blocks.len()];
+    let mut todo = vec![entry];
+    tops[entry] = 8;
+    let mut back_edge = false;
+    while let Some(i) = todo.pop() {
+        let ops = &r.blocks[i].ops;
+        let mut top = tops[i];
+        let mut start = 0;
+        for (j, op) in ops.iter().enumerate() {
+            if !barrier(op) {
+                continue;
+            }
+            let (Op::BrIf(_, target) | Op::Br(target)) = op else {
+                // Includes all operations that can change the control word or change
+                // TOP other than the pushes and pops accounted for in Window::new.
+                return None;
+            };
+            if ops[start..j].iter().any(|op| matches!(op, Op::X87(_))) {
+                let w = Window::new(ops, start..j)?;
+                if !(w.lower..=w.upper).contains(&top) {
+                    return None;
+                }
+                top += w.delta;
+            }
+            start = j + 1;
+            if let Target::Block(e) = target {
+                let to = e.to as usize;
+                back_edge |= to <= i;
+                if tops[to] == -1 {
+                    tops[to] = top;
+                    todo.push(to);
+                } else if tops[to] != top {
+                    return None;
+                }
+            }
+        }
+    }
+    (back_edge && !tops.contains(&-1)).then_some(Fixed { entry, tops })
 }
 
 fn windows(ops: &[Op]) -> Vec<Window> {
@@ -314,7 +367,7 @@ impl Stack {
         self.set(0, value);
     }
 
-    fn flush(self, lx: &mut Lx, top: &str) {
+    fn flush(self, lx: &mut Lx, top: Option<&str>) {
         for (i, (value, dirty)) in self.slots {
             if dirty {
                 let n = lx.fresh("st");
@@ -325,15 +378,42 @@ impl Stack {
                 );
             }
         }
-        if self.delta != 0 {
+        if let Some(top) = top {
+            if self.delta == 0 {
+                return;
+            }
             let n = lx.fresh("top");
             let _ = writeln!(lx.body, "  %{n} = add i32 {top}, {}", self.delta);
             lx.store_state(S_FTOP, &format!("%{n}"));
+        } else {
+            lx.store_state(S_FTOP, &self.delta.to_string());
         }
     }
 }
 
 impl Lx<'_> {
+    /// Addresses are constants in this version, so LLVM can promote %vst across
+    /// blocks too. Commit the dirty slots before each branch, including side exits.
+    pub(super) fn fixed_block(&mut self, mut top: i32) {
+        let ops = &self.r.blocks[self.bi].ops;
+        let mut start = 0;
+        for (i, op) in ops.iter().enumerate() {
+            if !barrier(op) {
+                continue;
+            }
+            let mut stack = Stack {
+                base: "%vst".into(),
+                delta: top,
+                slots: BTreeMap::new(),
+            };
+            self.ops(start..i, Some(&mut stack));
+            top = stack.delta;
+            stack.flush(self, None);
+            self.ops(i..i + 1, None);
+            start = i + 1;
+        }
+    }
+
     pub(super) fn windowed_block(&mut self) {
         let ops = &self.r.blocks[self.bi].ops;
         let mut start = 0;
@@ -407,7 +487,7 @@ impl Lx<'_> {
         self.fast = w.range.clone();
         self.ops(w.range, Some(&mut stack));
         self.fast = 0..0;
-        stack.flush(self, &top);
+        stack.flush(self, Some(&top));
         let fast = self.cur.clone();
         let _ = writeln!(self.body, "  br label %{id}end");
         self.label(format!("{id}end"));

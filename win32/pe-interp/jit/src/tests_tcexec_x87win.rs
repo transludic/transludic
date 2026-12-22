@@ -166,3 +166,42 @@ fn tc_x87_window_exact_nan() {
         },
     );
 }
+
+/// The back edge has the same TOP on every trip. Only entry with an empty stack and the
+/// plain control word can use the fixed slots. The other runs use the window guards.
+#[test]
+fn tc_x87_window_loop() {
+    let (name, body) = case("balanced loop with a live carry and a result in st0", |a| {
+        let mut again = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        a.fld(st0)?;
+        a.add(eax, 7)?;
+        a.dec(ecx)?;
+        a.faddp(st1, st0)?;
+        a.jnz(again)?;
+        a.setb(dl)?;
+        a.fst(qword_ptr(edi))?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.eax = if k % 2 == 0 { u32::MAX - 16 } else { 17 };
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_loop",
+        vec![fun(&name, body, vec![])],
+        16,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("fadd double"));
+            assert_eq!(windows(hot), 0);
+            assert_eq!(windows(ll), 3);
+        },
+    );
+}

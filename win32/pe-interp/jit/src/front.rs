@@ -986,6 +986,12 @@ impl Fe<'_> {
         }
         s[P_FLAGS as usize] = if flags_live {
             self.cur_flags()
+        } else if self.f.tc {
+            // An intervening inc/dec may have materialised a whole *previous* flags
+            // word for its carry. Don't keep that arithmetic alive across a loop when
+            // no successor can observe it. Preserve DF and all other untracked bits.
+            let f = self.old_flags();
+            self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF))
         } else {
             self.old_flags()
         };
