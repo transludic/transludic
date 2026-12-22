@@ -2752,3 +2752,55 @@ fn tc_pure_recurrence() {
         |ll| assert_eq!(ll.matches("call i32 @tcir_recursion_room(").count(), 2),
     );
 }
+
+#[test]
+fn tc_overlapping_jump_tables() {
+    let labels: Labels = Rc::new(RefCell::new(Vec::new()));
+    let cases = labels.clone();
+    let body = b(move |a| {
+        let mut top = a.create_label();
+        let mut other = a.create_label();
+        let mut x = a.create_label();
+        let mut y = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut top)?;
+        a.fadd(dword_ptr(esi))?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.mov(eax, ebx)?;
+        a.and(eax, 1)?;
+        a.test(ebx, 2)?;
+        a.jnz(other)?;
+        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+        a.set_label(&mut x)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()?;
+        a.set_label(&mut other)?;
+        a.fld1()?;
+        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+        a.set_label(&mut y)?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()?;
+        cases.borrow_mut().extend([x, y]);
+        Ok(())
+    });
+    let mut f = fun("both target sets at two x87 depths", body, vec![]);
+    f.table = Some((TABLE, labels));
+    check_ir(
+        "tc_overlapping_jump_tables",
+        vec![f],
+        8,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.fpu.st_top = 8;
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(hot.matches("tail call i64 @t_1000_windows").count(), 3);
+        },
+    );
+}

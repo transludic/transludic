@@ -255,6 +255,7 @@ impl Window {
 pub(super) struct Fixed {
     pub entry: usize,
     tops: Vec<i32>,
+    resume: Vec<Vec<B>>,
     lower: i32,
     upper: i32,
 }
@@ -277,6 +278,60 @@ impl Fixed {
 }
 
 pub(super) fn fixed_stack(r: &Region) -> Option<Fixed> {
+    analyze(r, Vec::new()).or_else(|| analyze(r, table_exits(r)?))
+}
+
+// The gatherer reads jump tables in both directions to handle negative
+// indices. Adjacent tables can consequently have identical candidate sets
+// even when their dispatches have different x87 depths. On a failed proof,
+// try keeping each case with the nearest preceding dispatch in code order.
+// This is only a layout heuristic. Every other edge still compares the
+// actual guest target and resumes the multi-entry implementation there.
+fn table_exits(r: &Region) -> Option<Vec<Vec<B>>> {
+    let mut tables = BTreeMap::<Vec<B>, Vec<usize>>::new();
+    for (i, b) in r.blocks.iter().enumerate() {
+        if !matches!(b.ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_JUMP) {
+            continue;
+        }
+        let targets: Vec<_> = b
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => Some(e.to),
+                _ => None,
+            })
+            .collect();
+        if targets.len() > 1 {
+            tables.entry(targets).or_default().push(i);
+        }
+    }
+    let mut resume = Vec::new();
+    for (targets, dispatch) in tables {
+        if dispatch.len() < 2 {
+            continue;
+        }
+        for to in targets {
+            let pc = r.blocks[to as usize].pc;
+            let owner = dispatch
+                .iter()
+                .min_by_key(|&&i| pc.wrapping_sub(r.blocks[i].pc))?;
+            if !r.entries.contains(&(pc, to)) {
+                return None;
+            }
+            if resume.is_empty() {
+                resume.resize_with(r.blocks.len(), Vec::new);
+            }
+            for &i in &dispatch {
+                if i != *owner {
+                    resume[i].push(to);
+                }
+            }
+        }
+    }
+    (!resume.is_empty()).then_some(resume)
+}
+
+fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
     let mut todo = vec![entry];
@@ -325,6 +380,9 @@ pub(super) fn fixed_stack(r: &Region) -> Option<Fixed> {
                 top = 0;
             }
             if let Some(to) = target {
+                if matches!(op, Op::BrIf(..)) && resume.get(i).is_some_and(|v| v.contains(&to)) {
+                    continue;
+                }
                 let to = to as usize;
                 back_edge |= to <= i;
                 if tops[to].is_none() {
@@ -349,6 +407,7 @@ pub(super) fn fixed_stack(r: &Region) -> Option<Fixed> {
     }
     let tops = tops.into_iter().collect::<Option<_>>()?;
     Some(Fixed {
+        resume,
         entry,
         tops,
         lower,
@@ -579,7 +638,31 @@ impl Lx<'_> {
             let initial = top;
             top = stack.delta;
             stack.flush(self, origin, initial);
-            self.ops(i..i + 1, None);
+            if let Op::BrIf(cond, Target::Block(edge)) = op
+                && plan
+                    .resume
+                    .get(self.bi)
+                    .is_some_and(|v| v.contains(&edge.to))
+            {
+                let (yes, no) = (self.fresh("resume"), self.fresh("case"));
+                let value = self.val(*cond);
+                let pc = self.r.blocks[edge.to as usize].pc;
+                let _ = writeln!(
+                    self.body,
+                    "  %{no}c = icmp eq i32 {value}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
+                );
+                self.label(yes.clone());
+                self.commit_state(&edge.args);
+                vec_copy(&mut self.body, self.vmask, false, &yes);
+                let _ = writeln!(
+                    self.body,
+                    "  %{yes}r = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{yes}r",
+                    self.r.pc
+                );
+                self.label(no);
+            } else {
+                self.ops(i..i + 1, None);
+            }
             start = i + 1;
         }
     }
