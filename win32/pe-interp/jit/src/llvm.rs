@@ -168,9 +168,10 @@ struct Lx<'a> {
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
-    /// Use the private register frame during one inlined integer call.
+    /// Use the private register frame during one inlined leaf call.
     private_regs: bool,
     can_forward: bool,
+    forward_callbacks: bool,
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
@@ -1878,8 +1879,14 @@ impl Lx<'_> {
         // A guarded helper may call out, even when its own mask is zero.
         let integer =
             c.cont.is_some() && inline.is_some_and(|r| vec_mask(r) == 0 && leaf::eligible(r));
-        let defer = self.vmask != 0 && integer;
-        let forward = self.can_forward && integer;
+        let callback = self.forward_callbacks
+            && !self.indirect.is_empty()
+            && c.cont.is_some()
+            && !nested
+            && target.is_none()
+            && self.tail.is_none();
+        let defer = self.vmask != 0 && (integer || callback);
+        let forward = (self.can_forward && integer) || callback;
         if forward {
             self.private_regs = true;
             for (k, &v) in c.exit.state.iter().enumerate() {
@@ -2339,17 +2346,26 @@ pub fn vec_mask(r: &Region) -> u32 {
 /// A tc function's vector and x87 state (`mask`) between the runtime and its locals: `into`
 /// the locals (entry, after a call), or back (before a call or exit). `tag` names the values.
 fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
+    vec_copy_frame(out, mask, into, tag, false);
+}
+
+fn vec_copy_frame(out: &mut String, mask: u32, into: bool, tag: &str, private: bool) {
+    let (cpu, fcc, fcw) = if private {
+        ("%leaf_regs", "%leaf_fcc", "%leaf_fcw")
+    } else {
+        ("%st", "%fccb", "%fcwb")
+    };
     // (runtime base, runtime offset, local, local offset, runtime type)
     let mut words: Vec<(String, u32, &str, u32, &str)> = Vec::new();
     if mask & TC_X87 != 0 {
-        words.push(("%st".into(), TC_FPU_TOP, "%vs", S_FTOP, "i32"));
-        words.push(("%fccb".into(), 0, "%vs", S_FCC, "i16"));
-        words.push(("%fcwb".into(), 0, "%vs", S_FCW, "i16"));
+        words.push((cpu.into(), TC_FPU_TOP, "%vs", S_FTOP, "i32"));
+        words.push((fcc.into(), 0, "%vs", S_FCC, "i16"));
+        words.push((fcw.into(), 0, "%vs", S_FCW, "i16"));
     }
     if mask & TC_DEPTH_MASK != 0 {
         let depth = (mask & TC_DEPTH_MASK) >> TC_DEPTH;
         for k in 8 - depth..8 {
-            words.push(("%st".into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
+            words.push((cpu.into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
         }
     }
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
@@ -2732,7 +2748,7 @@ fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
 /// External entries and ordinary call continuations load from the CPU.
 /// Internal edges and private leaf continuations can carry unsaved values.
 /// Invalidate a whole block if it can modify the CPU behind our back.
-fn dirty_params(r: &Region, forwarded: &[u32]) -> Vec<u32> {
+fn dirty_params(r: &Region, forwarded: &[u32], callbacks: bool) -> Vec<u32> {
     let mut dirty = vec![0; r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
     let mut work = Vec::new();
@@ -2746,7 +2762,10 @@ fn dirty_params(r: &Region, forwarded: &[u32]) -> Vec<u32> {
                 }
                 Op::Call(c) if !forwarded.is_empty() => {
                     if let Some(to) = c.cont
-                        && matches!(block.ops[c.exit.pc as usize], Op::Const(pc) if forwarded.contains(&pc))
+                        && match block.ops[c.exit.pc as usize] {
+                            Op::Const(pc) => forwarded.contains(&pc),
+                            _ => callbacks,
+                        }
                     {
                         // The call continuation receives values still in SSA.
                         dirty[to as usize] = u32::MAX;
@@ -2798,15 +2817,32 @@ fn emit_with<'a>(
         .is_some_and(|targets| targets.contains(&r.pc))
         && !leaves.iter().any(|l| l.pc == r.pc)
         && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
-    let forwarded = leaf::forwardable(r, leaves);
-    if !forwarded.is_empty() {
+    let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
+    let transfer = sites.is_some()
+        && matches!(mode, EntryMode::Fixed(plan) if plan.transfer_call)
+        && vec_mask(r) == TC_X87;
+    let forwarded = leaf::forwardable(r, leaves, transfer);
+    let callbacks = transfer
+        && !forwarded.is_empty()
+        && sites.is_some_and(|s| s.values().flatten().all(|l| forwarded.contains(&l.pc)));
+    if callbacks {
+        // Match the runtime layout for the complete x87 state. TOP is
+        // pointer-sized on the target, with FCC and FCW immediately after.
+        let _ = writeln!(
+            entry,
+            "  %leaf_regs = alloca [{} x i8], align 8
+  %leaf_top = getelementptr inbounds i8, ptr %leaf_regs, i64 {TC_FPU_TOP}
+  %leaf_fcc = getelementptr inbounds ptr, ptr %leaf_top, i32 1
+  %leaf_fcw = getelementptr inbounds i16, ptr %leaf_fcc, i32 1",
+            TC_FPU_TOP + 8 + 4
+        );
+    } else if !forwarded.is_empty() {
         let _ = writeln!(
             entry,
             "  %leaf_regs = alloca [{} x i8], align 4",
             S_FLAGS + 4
         );
     }
-    let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
     let reusable = match sites {
         Some(sites) if !matches!(mode, EntryMode::OtherEntry) => indirect::reusable(r, sites),
         _ => Vec::new(),
@@ -3000,7 +3036,7 @@ fn emit_with<'a>(
         EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
         _ => Vec::new(),
     };
-    let dirty = tc.map(|_| dirty_params(r, &forwarded));
+    let dirty = tc.map(|_| dirty_params(r, &forwarded, callbacks));
     let copy = match mode {
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
@@ -3033,6 +3069,7 @@ fn emit_with<'a>(
             by_pc: links.by_pc,
             dead_returns: links.dead_returns,
             guarded_return,
+            forward_callbacks: callbacks,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,

@@ -3809,11 +3809,24 @@ fn tc_cached_leaf() {
             a.ret()
         }),
     );
+    // The comparison modifies FCC and a stale physical slot even though
+    // the callback leaves the stack empty.
+    regions[1] = lower(
+        LEAF,
+        b(|a| {
+            a.fld(qword_ptr(DATA))?;
+            a.fcomp(qword_ptr(DATA + 8))?;
+            a.inc(ecx)?;
+            a.ret()
+        }),
+    );
     let plan = llvm::Indirect::new(&regions, &image, |_| true);
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
     let main = ll.split("define internal").next().unwrap();
     assert!(main.contains("%fixed = "));
+    assert!(main.contains("call i64 @t_1200(ptr %leaf_regs,"));
+    assert!(main.contains("call i32 @tcir_dispatch(ptr %st,"));
     assert!(
         main.lines()
             .any(|l| l.contains("_blocked") && l.contains("call i32 @llvm.ctpop"))
@@ -3835,12 +3848,22 @@ fn tc_cached_leaf() {
         ctx.cpu.regs.eax = 0;
         ctx.cpu.regs.ebx = 1;
         ctx.cpu.regs.ecx = 0;
+        ctx.cpu.fpu.st = [23.; 8];
+        ctx.cpu.fpu.cc = 0x4000;
+        ctx.cpu.fpu.control = 0x0c7f;
+        ctx.memory.write::<f64>(DATA, -2.0);
+        ctx.memory.write::<f64>(DATA + 8, 3.0);
         ctx.memory.write::<u32>(TABLE, target);
         ctx.memory.write::<u32>(STACK - 4, 0);
         FALLBACK_FLAGS.store(0, Relaxed);
         assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), ret);
         assert_eq!(ctx.cpu.regs.ecx, count);
         assert_eq!(ctx.cpu.fpu.st_top, 8);
+        let hit = target == LEAF && limit > 0;
+        assert_eq!(ctx.cpu.fpu.cc, if hit { 0x100 } else { 0x4000 });
+        assert_eq!(ctx.cpu.fpu.st[7], if hit { -2.0 } else { 1.0 });
+        assert_eq!(ctx.cpu.fpu.st[..7], [23.; 7]);
+        assert_eq!(ctx.cpu.fpu.control, 0x0c7f);
         if limit == 0 {
             assert_eq!(ctx.cpu.flags & mask, expected);
         } else if target == OTHER {

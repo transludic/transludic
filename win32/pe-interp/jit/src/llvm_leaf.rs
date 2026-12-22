@@ -173,10 +173,10 @@ pub(super) fn select<'a>(
     leaves
 }
 
-/// Inside a call to a pure integer leaf the runtime cannot observe CPU
-/// registers. A private frame lets SROA forward the leaf's outputs to the
-/// continuation. Exclude callers with implicit register observers.
-pub(super) fn forwardable(r: &Region, leaves: &[&Region]) -> Vec<u32> {
+/// A private frame lets SROA forward a pure leaf's outputs to the
+/// continuation. Transfer-loop callbacks also have room for x87 state.
+/// Exclude callers with implicit register observers.
+pub(super) fn forwardable(r: &Region, leaves: &[&Region], callback: bool) -> Vec<u32> {
     if leaves.is_empty()
         || leaves.iter().any(|l| l.pc == r.pc)
         || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
@@ -192,7 +192,7 @@ pub(super) fn forwardable(r: &Region, leaves: &[&Region]) -> Vec<u32> {
     }
     leaves
         .iter()
-        .filter(|l| vec_mask(l) == 0 && eligible(l))
+        .filter(|l| (vec_mask(l) == 0 || callback && vec_mask(l) == TC_X87) && eligible(l))
         .map(|l| l.pc)
         .collect()
 }
@@ -253,11 +253,31 @@ impl Lx<'_> {
             Some(ret) => format!("@t_{pc:x}_ret(ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})"),
         };
+        // Copy all physical slots (including stale ones) only on the
+        // resolved edge. Inlining removes untouched slots when TOP is known.
+        let scratch = self.private_regs
+            && self
+                .indirect
+                .iter()
+                .any(|r| r.pc == pc && vec_mask(r) == TC_X87);
+        let mask = TC_X87 | (8 << TC_DEPTH);
+        if scratch {
+            vec_copy_frame(
+                &mut self.body,
+                mask,
+                false,
+                &format!("{}out", &me[1..]),
+                true,
+            );
+        }
         let _ = writeln!(
             self.body,
             "  {me}res = call i64 {call}
   {me}ret = trunc i64 {me}res to i32"
         );
+        if scratch {
+            vec_copy_frame(&mut self.body, mask, true, &format!("{}in", &me[1..]), true);
+        }
         let mut extra = String::new();
         if leaf {
             let _ = writeln!(self.body, "  br label %{join}");

@@ -334,6 +334,18 @@ impl Lx<'_> {
         }
     }
 
+    // A dispatch miss can observe and change the complete Context. Move
+    // all private guest state to the CPU before it and reload on return.
+    fn dispatch_state(&mut self, into: bool, tag: &str) {
+        self.private_regs = !into;
+        let args: Vec<_> = (0..NP as u32)
+            .map(|k| self.load_state(param_off(k)))
+            .collect();
+        self.private_regs = into;
+        self.flush_regs(&args);
+        vec_copy(&mut self.body, self.vmask, into, tag);
+    }
+
     pub(super) fn call_indirect(&mut self, me: &str, target: &str, bodies: &[&Region], flags: V) {
         let slow = self.fresh("dispatch");
         let join = self.fresh("returned");
@@ -392,14 +404,21 @@ impl Lx<'_> {
         self.invalidate_indirect();
         // The probe reads only the cache. An unknown target may enter
         // with live flags and must see the caller's complete state.
-        if self.copy_flags.is_some() {
+        if self.copy_flags.is_some() || self.private_regs {
             self.restore_call_flags(flags);
+        }
+        let private = self.private_regs;
+        if private {
+            self.dispatch_state(false, &format!("{}out", &me[1..]));
         }
         let _ = writeln!(
             self.body,
-            "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})
-  br label %{join}"
+            "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})"
         );
+        if private {
+            self.dispatch_state(true, &format!("{}in", &me[1..]));
+        }
+        let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);
         let _ = writeln!(self.body, "  {me}r = phi i32 {}", incoming.join(", "));
     }
