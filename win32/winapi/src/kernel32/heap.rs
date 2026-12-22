@@ -371,11 +371,10 @@ pub fn HeapFree(
     // RtlFreeHeap -> unsafe_block_from_ptr: a pointer that isn't a live block of the heap (a
     // stray one, or one freed already: freeing it again would put it in its bin twice and hand
     // it out twice, issue 1813) is FALSE, ERROR_INVALID_PARAMETER, and nothing is freed.
-    if !heap.is_live(&ctx.memory, lpMem.addr) {
+    if !heap.free_live(&mut ctx.memory, lpMem.addr) {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    heap.free(&mut ctx.memory, lpMem.addr);
     true
 }
 
