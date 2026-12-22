@@ -834,3 +834,37 @@ fn tc_x87_window_directed_fist() {
         );
     }
 }
+
+#[test]
+fn tc_x87_window_short_difference() {
+    let (name, body) = case("PC=24 difference in a short window", |a| {
+        a.fsubp(st1, st0)?;
+        a.ret()
+    });
+    let pairs = [
+        (0.125, 2.0),
+        (2f64.powi(-60), 1.0),
+        (-2f64.powi(-60), 1.0),
+        (1.0 + f64::EPSILON, 1.0),
+        (f64::MAX, -f64::MAX),
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NAN, 0.0),
+    ];
+    let modes = [0x0c7f, 0x087f, 0x027f, 0x047f];
+    check_ir(
+        "tc_x87_window_short_difference",
+        vec![fun(&name, body, vec![])],
+        pairs.len() * modes.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                let f = &mut ctx.cpu.fpu;
+                f.st_top = 6;
+                f.control = modes[k / pairs.len()];
+                (f.st[6], f.st[7]) = pairs[k % pairs.len()];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("label %single")),
+    );
+}

@@ -284,7 +284,10 @@ impl Window {
                 _ => return false,
             }
         }
-        count >= 3
+        // In an outlined copy even one arithmetic operation avoids an
+        // expensive control-word helper in PC=24. Keep the higher bar
+        // for cloning the entire function.
+        count >= if whole { 3 } else { 1 }
     }
 
     fn new(ops: &[Op], range: Range<usize>) -> Option<Self> {
