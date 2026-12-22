@@ -210,7 +210,14 @@ impl Lx<'_> {
     /// Inline leaf bodies account for any skipped depth themselves.
     /// General direct targets execute with a real frame and process
     /// non-RET results through the same runtime path as the C entry.
-    pub(super) fn call_primary(&mut self, me: &str, pc: u32, flags: V, leaf: bool) {
+    pub(super) fn call_primary(
+        &mut self,
+        me: &str,
+        pc: u32,
+        flags: V,
+        leaf: bool,
+        expected: Option<u32>,
+    ) {
         let blocked = self.fresh("blocked");
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));
         // The depth and interrupt bound are disjoint from guest bytes and
@@ -242,9 +249,13 @@ impl Lx<'_> {
                 "  {me}deeper = add i32 {me}depth, 1\n  store i32 {me}deeper, ptr {me}dp, align 4, !tbaa !9"
             );
         }
+        let call = match expected {
+            Some(ret) => format!("@t_{pc:x}_ret(ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})"),
+            None => format!("@t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})"),
+        };
         let _ = writeln!(
             self.body,
-            "  {me}res = call i64 @t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})
+            "  {me}res = call i64 {call}
   {me}ret = trunc i64 {me}res to i32"
         );
         let mut extra = String::new();

@@ -11,6 +11,7 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 #[derive(Default)]
 pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
+    pub(super) dead_returns: BTreeSet<u32>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -105,6 +106,9 @@ impl<'a> Indirect<'a> {
                 let Some(dst) = constant(b, c.exit.pc) else {
                     continue;
                 };
+                if c.flags_dead && c.cont.is_some() && available(dst) {
+                    plan.dead_returns.insert(dst);
+                }
                 let mut forward = false;
                 for op in &b.ops {
                     let Op::Store {
@@ -380,7 +384,7 @@ impl Lx<'_> {
                 );
             }
             self.label(hit);
-            self.call_primary(&name, pc, flags, true);
+            self.call_primary(&name, pc, flags, true, None);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let _ = writeln!(self.body, "  br label %{join}");
         }

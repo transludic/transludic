@@ -3940,3 +3940,89 @@ fn tc_linked_primary() {
         }
     }
 }
+
+/// Liveness applies to the expected continuation only. DF survives even
+/// there. A caller using CF and an arbitrary dispatch both see full flags.
+#[test]
+fn tc_linked_return_flags() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_linked_return_flags");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0
+    };
+    let regions = [
+        lower(
+            CODE,
+            b(|a| {
+                a.call(TARGET as u64)?;
+                a.add(ecx, 1)?;
+                a.ret()
+            }),
+        ),
+        lower(
+            TARGET,
+            b(|a| {
+                a.std()?;
+                a.cmp(eax, 1)?;
+                a.ret()
+            }),
+        ),
+        lower(
+            CODE + 2 * SPAN,
+            b(|a| {
+                a.call(TARGET as u64)?;
+                a.adc(ecx, 1)?;
+                a.ret()
+            }),
+        ),
+    ];
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let emit = |i: usize| {
+        llvm::module_tc_linked(
+            &regions[i],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &plan,
+        )
+        .0
+    };
+    let dead = |i: usize| match regions[i].blocks[0].ops.last().unwrap() {
+        ir::Op::Call(c) => c.flags_dead,
+        _ => panic!(),
+    };
+    assert!(dead(0));
+    assert!(!dead(2));
+    let mut ll = emit(1);
+    assert!(ll.contains("icmp eq i64"));
+    ll += r#"define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
+  %r = call i64 @t_1200_ret(ptr %st, ptr %mem, i32 4608, i64 4101)
+  ret i64 %r
+}
+"#;
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_linked_return_flags",
+        &[CODE, TARGET],
+    ) else {
+        return;
+    };
+    for (idx, pc) in [(0, CODE + 5), (0, DONE), (1, CODE + 5), (1, u32::MAX)] {
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK, pc);
+        let entry = regions[idx].pc;
+        let ret = runtime::tcir::enter(&mut ctx, entry, entry, m.fns[idx]);
+        assert_eq!(ret, pc);
+        assert!(ctx.cpu.flags.contains(runtime::Flags::DF));
+        assert_eq!(
+            ctx.cpu.flags.contains(runtime::Flags::CF),
+            idx != 0 || pc != CODE + 5
+        );
+    }
+}

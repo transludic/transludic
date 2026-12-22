@@ -152,6 +152,7 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     sites: Option<&'a indirect::Sites<'a>>,
+    dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
 }
@@ -178,6 +179,8 @@ struct Lx<'a> {
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
+    dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
+    guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
@@ -1038,7 +1041,39 @@ impl Lx<'_> {
     }
 
     fn exit(&mut self, x: &Exit) {
-        self.commit_state(&x.state);
+        let flags = x.state[P_FLAGS as usize];
+        if self.guarded_return
+            && x.kind == EXIT_RET
+            && !matches!(
+                self.r.blocks[self.bi].ops[flags as usize],
+                Op::Const(_) | Op::Param(_)
+            )
+        {
+            // The caller can discard arithmetic flags only on the edge back
+            // to its own continuation. Keep DF and every untracked bit.
+            self.commit_masked(&x.state, !(1 << P_FLAGS));
+            let (cold, join) = (self.fresh("full_flags"), self.fresh("exit_flags"));
+            let tag = self.fresh("test_return");
+            let word = self.val(flags);
+            let pc = self.val(x.pc);
+            // EFLAGS bit positions for CF, PF, ZF, SF and OF.
+            let keep = !((1i32 << 0) | (1 << 2) | (1 << 6) | (1 << 7) | (1 << 11));
+            let _ = writeln!(
+                self.body,
+                "  %{tag}pc = zext i32 {pc} to i64\n  %{tag}ok = icmp eq i64 %{tag}pc, %dead_return\n  %{tag}base = and i32 {word}, {keep}\n  br i1 %{tag}ok, label %{join}, label %{cold}, !prof !5"
+            );
+            let prev = self.cur.clone();
+            self.label(cold.clone());
+            let _ = writeln!(self.body, "  br label %{join}");
+            self.label(join);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}word = phi i32 [ %{tag}base, %{prev} ], [ {word}, %{cold} ]"
+            );
+            self.store_state(S_FLAGS, &format!("%{tag}word"));
+        } else {
+            self.commit_state(&x.state);
+        }
         if self.tc.is_some() {
             let pc = self.val(x.pc);
             self.fcw_note();
@@ -1880,13 +1915,27 @@ impl Lx<'_> {
             if !self.reusable.is_empty() && !leaf::eligible(leaf) {
                 self.invalidate_indirect();
             }
-            self.call_primary(me, leaf.pc, c.exit.state[P_FLAGS as usize], true);
+            self.call_primary(me, leaf.pc, c.exit.state[P_FLAGS as usize], true, None);
         } else if let Some(r) = primary {
             self.invalidate_indirect();
+            let expected = (c.flags_dead
+                && c.cont.is_some()
+                && self.dead_returns.is_some_and(|s| s.contains(&r.pc)))
+            .then_some(c.exit.next);
             if r.pc != self.r.pc {
-                self.declare(format!("declare i64 @t_{:x}(ptr, ptr, i32)", r.pc));
+                self.declare(if expected.is_some() {
+                    format!("declare i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
+                } else {
+                    format!("declare i64 @t_{:x}(ptr, ptr, i32)", r.pc)
+                });
             }
-            self.call_primary(me, r.pc, c.exit.state[P_FLAGS as usize], leaf::eligible(r));
+            self.call_primary(
+                me,
+                r.pc,
+                c.exit.state[P_FLAGS as usize],
+                leaf::eligible(r),
+                expected,
+            );
         } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
             self.call_indirect(me, &t, self.indirect, c.exit.state[P_FLAGS as usize]);
         } else {
@@ -2436,6 +2485,7 @@ pub fn module_tc_linked(
     let links = Links {
         sites,
         by_pc: (!counted).then_some(by_pc),
+        dead_returns: (!counted).then_some(&plan.dead_returns),
     };
     let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
     let ll = emit(false);
@@ -2740,6 +2790,14 @@ fn emit_with<'a>(
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
     let mut entry = String::new();
+    // The ordinary symbol passes -1, which cannot match a zero-extended
+    // guest PC. Resumes, other entries and recursive slow paths can
+    // always return a complete flag word.
+    let guarded_return = links
+        .dead_returns
+        .is_some_and(|targets| targets.contains(&r.pc))
+        && !leaves.iter().any(|l| l.pc == r.pc)
+        && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
     let forwarded = leaf::forwardable(r, leaves);
     if !forwarded.is_empty() {
         let _ = writeln!(
@@ -2973,6 +3031,8 @@ fn emit_with<'a>(
             private_regs: false,
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
+            dead_returns: links.dead_returns,
+            guarded_return,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,
@@ -3050,6 +3110,10 @@ fn emit_with<'a>(
         ),
         (true, _) if leaves.iter().any(|l| l.pc == r.pc) => format!(
             "define internal i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) alwaysinline {{",
+            r.pc
+        ),
+        (true, _) if guarded_return => format!(
+            "define i64 @t_{0:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n  %r = tail call i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) {{",
             r.pc
         ),
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
