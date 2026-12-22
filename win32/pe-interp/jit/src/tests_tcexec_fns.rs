@@ -3498,6 +3498,40 @@ fn tc_leaf_wrapper() {
 }
 
 #[test]
+fn tc_stack_add_flags() {
+    let values = [
+        0,
+        3,
+        STACK,
+        0x7fff_fff3,
+        0x7fff_fff4,
+        0x8000_0000,
+        0xffff_fff3,
+        0xffff_fff4,
+        u32::MAX,
+    ];
+    for delta in [12i32, 0, -12] {
+        let body = b(move |a| {
+            a.add(esp, delta)?;
+            a.mov(ebx, esp)?;
+            a.mov(esp, STACK)?;
+            a.ret()
+        });
+        check_ir(
+            &format!("tc_stack_add_flags_{delta}"),
+            vec![fun("stack add", body, vec![])],
+            values.len(),
+            &Hooks {
+                prep: &|k, ctx| ctx.cpu.regs.esp = values[k],
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("lowsp") && ll.contains("highsp"), delta > 0),
+        );
+    }
+}
+
+#[test]
 fn tc_leaf_overflow() {
     let cases = (0..8)
         .map(|op| {

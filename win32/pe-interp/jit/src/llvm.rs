@@ -1185,6 +1185,14 @@ impl Lx<'_> {
                         );
                         continue;
                     }
+                    if *bo == Bin::Or
+                        && self.tc.is_some()
+                        && self.fast.is_empty()
+                        && self.copy_flags.is_none()
+                        && self.stack_add_flags(&me, *x, *y).is_some()
+                    {
+                        continue;
+                    }
                     let y = if *bo == Bin::Or && stack.is_some() && self.fast.is_empty() {
                         self.flag_update(v, *x, *y).unwrap_or_else(|| self.val(*y))
                     } else {

@@ -367,3 +367,70 @@ pub(super) fn overflow(ops: &[Op], x: V, y: V) -> Option<(&'static str, V, V)> {
         _ => None,
     }
 }
+
+/// The ADD ESP flags after a call normally depend only on parity. Check
+/// the complete expression for CF, OF, ZF and SF. Pass through the other
+/// term as-is, so even a noncanonical parity computation is preserved.
+fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
+    let bin = |v: V, kind| match ops[v as usize] {
+        Op::Bin(k, a, b) if k == kind => Some((a, b)),
+        _ => None,
+    };
+    let shift = |v, n| {
+        let (x, s) = bin(v, Bin::Shl)?;
+        matches!(ops[s as usize], Op::Const(k) if k == n).then_some(x)
+    };
+    let (sum, sp) = bin(carry, Bin::LtU)?;
+    let (a, imm) = bin(sum, Bin::Add)?;
+    if a != sp || !matches!(ops[sp as usize], Op::Param(6)) {
+        return None;
+    }
+    let Op::Const(delta @ 1..=0x7fff_ffff) = ops[imm as usize] else {
+        return None;
+    };
+    let (rest, of) = bin(packed, Bin::Or)?;
+    let (input, zero) = bin(shift(of, 11)?, Bin::Ne)?;
+    if overflow(ops, input, zero)? != ("sadd", sp, imm) {
+        return None;
+    }
+    let (zs, parity) = bin(rest, Bin::Or)?;
+    let (zf, sf) = bin(zs, Bin::Or)?;
+    let (sign, sf_zero) = bin(shift(sf, 7)?, Bin::Ne)?;
+    let (r, mask) = bin(sign, Bin::And)?;
+    if bin(shift(zf, 6)?, Bin::Eq)? != (sum, zero)
+        || sf_zero != zero
+        || r != sum
+        || !matches!(ops[mask as usize], Op::Const(0x8000_0000))
+    {
+        return None;
+    }
+    Some((sp, 0x8000_0000 - delta, parity))
+}
+
+impl Lx<'_> {
+    pub(super) fn stack_add_flags(&mut self, me: &str, x: V, y: V) -> Option<()> {
+        let (sp, bound, parity) = stack_add(&self.r.blocks[self.bi].ops, x, y)?;
+        let (sp, parity, x, y) = (self.val(sp), self.val(parity), self.val(x), self.val(y));
+        // A positive immediate and a nonnegative SP below the bound make
+        // the sum positive and non-overflowing. Let LLVM sink the rest of
+        // the original flag expressions to the rare high/wrapping case.
+        let (low, high, join) = (
+            self.fresh("lowsp"),
+            self.fresh("highsp"),
+            self.fresh("spflags"),
+        );
+        let _ = writeln!(self.body,
+            "  {me}small = icmp ult i32 {sp}, {bound}\n  br i1 {me}small, label %{low}, label %{high}, !prof !5
+{low}:
+  br label %{join}
+{high}:
+  {me}full = or i32 {x}, {y}
+  br label %{join}");
+        self.label(join);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {parity}, %{low} ], [ {me}full, %{high} ]"
+        );
+        Some(())
+    }
+}
