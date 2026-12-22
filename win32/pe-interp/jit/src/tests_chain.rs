@@ -50,6 +50,8 @@ const BEDGES: u32 = 0x7200_0020;
 const BCOUNT: u32 = 0x7200_0030;
 const BXMM: u32 = 0x7200_0040;
 const BUNWIND: u32 = 0x7200_0050;
+/// Calls the guest function at at(5).
+const BCALLS: u32 = 0x7200_0060;
 
 fn bwrite(ctx: &mut Context) -> Cont {
     ctx.pop32(); // call_builtin's marker return address
@@ -89,6 +91,13 @@ fn bunwind(ctx: &mut Context) -> Cont {
     Cont(Context::return_from_x86, 0)
 }
 
+fn bcalls(ctx: &mut Context) -> Cont {
+    ctx.pop32();
+    let f = ctx.indirect32(at(5));
+    ctx.call_guest(f, &[]);
+    Cont(Context::return_from_x86, 0)
+}
+
 static BLOCKS: &[(u32, ContFn)] = &[
     (BWRITE, bwrite),
     (BREQUEST, brequest),
@@ -96,6 +105,8 @@ static BLOCKS: &[(u32, ContFn)] = &[
     (BCOUNT, bcount),
     (BXMM, bxmm),
     (BUNWIND, bunwind),
+    (BCALLS, bcalls),
+    (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
 /// A program: its pieces' numbers (`at`) and code, and which pieces are compiled, each a region
@@ -667,6 +678,37 @@ fn chain_length_is_bounded() {
     assert_eq!((r.flow, r.hops()), ((JUMP, at(0)), 63));
 }
 
+/// A chain is one wasm frame however long it is: 18,000 calls and returns, for which a frame each
+/// would overflow wasm's stack (wasmtime's max_wasm_stack, 512 KiB).
+#[test]
+fn chain_does_not_grow_the_stack() {
+    let _serial = serial();
+    // `call ebx` 150 times, 60 times over (under the countdown's 64).
+    const CALLS: u32 = 150;
+    let p = Prog {
+        code: vec![(0, &|a| a.jmp(LONG as u64)), (1, &|a| a.ret())],
+        heads: [at(0), at(1)]
+            .into_iter()
+            .chain((1..=CALLS).map(|k| LONG + 2 * k))
+            .collect(),
+    };
+    let r = one(&p, u32::MAX, &|ctx| {
+        put(ctx, LONG, &|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top)?;
+            for _ in 0..CALLS {
+                a.call(ebx)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        ctx.cpu.regs.ecx = 60;
+    });
+    assert_eq!((r.flow, r.hops()), ((RET, DONE), 60 * CALLS * 2));
+    assert_eq!(r.ctx.cpu.regs.esp, STACK + 4);
+}
+
 /// The poll countdown across chained back edges: a loop over three regions whose spin waits (each
 /// adds to the dword the loop sums) come at the interpreter's iterations, wherever the thread's
 /// count stood at the start; with a builtin in the loop that sees the count, and one that adds to
@@ -1096,6 +1138,66 @@ fn chain_from_inline_calls() {
     assert_eq!((r.flow, r.open.clone()), ((CALL, at(1)), vec![]));
     assert_ne!(r.frame, 0);
     same("inline calls", &p, 0, 4, &|_| {});
+}
+
+/// A builtin in a region a chain entered calls guest code back, which counts back edges, writes
+/// memory and makes calls of its own to a region of the chain (the JIT is busy, so it is all
+/// interpreted). The chain ends there, and the caller's return is the host's; later the builtin
+/// is the host's from the start, and the callback chains.
+#[test]
+fn chain_callback() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![
+            (0, &call_ebx),
+            (1, &|a| {
+                a.add(edx, dword_ptr(esi))?;
+                a.call(at(3) as u64)?;
+                a.add(edx, eax)?;
+                a.ret()
+            }),
+            (2, &|a| {
+                let mut out = a.create_label();
+                a.dec(ecx)?;
+                a.jz(out)?;
+                a.jmp(ebp)?;
+                a.set_label(&mut out)?;
+                a.ret()
+            }),
+            (3, &|a| a.jmp(dword_ptr(IAT))),
+            (4, &|a| {
+                a.add(dword_ptr(OUT), ecx)?;
+                a.ret()
+            }),
+            (5, &|a| {
+                let mut top = a.create_label();
+                a.push(ecx)?;
+                a.mov(ecx, 5)?;
+                a.set_label(&mut top)?;
+                a.mov(eax, at(4) as i32)?;
+                a.call(eax)?;
+                a.dec(ecx)?;
+                a.jnz(top)?;
+                a.pop(ecx)?;
+                a.mov(eax, dword_ptr(OUT))?;
+                a.ret()
+            }),
+            (7, &|a| a.jmp(edi)),
+        ],
+        heads: vec![at(0), K, at(1), at(2), at(4), at(5)],
+    };
+    let init = |ctx: &mut Context| {
+        ctx.cpu.regs.ecx = 1000;
+        ctx.memory.write::<u32>(IAT, BCALLS);
+    };
+    let r = one(&p, CHAIN_MAX, &init);
+    assert_eq!((r.flow, r.runs(at(1)), r.runs(K)), ((RET, K), 1, 0));
+    assert_eq!(r.open, [K]);
+    assert_eq!(r.ctx.memory.read::<u32>(OUT), 5 + 4 + 3 + 2 + 1);
+    for pre in [0, 37, 4090] {
+        let w = same("callback", &p, pre, 2000, &init);
+        assert_eq!(w.regs[1], 0);
+    }
 }
 
 /// An exception in a region a chain entered, handled two calls up (a builtin run in place, as
