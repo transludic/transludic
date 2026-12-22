@@ -109,10 +109,17 @@ impl Lx<'_> {
     pub(super) fn call_leaf(&mut self, me: &str, pc: u32) {
         let from = self.cur.clone();
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));
+        // The depth and interrupt bound are disjoint from guest bytes and
+        // CPU registers. A volatile monotonic load keeps one interrupt check
+        // per call, including on shared-memory targets.
         let _ = writeln!(
             self.body,
-            "  {me}room = call i32 @tcir_recursion_room(ptr %st)
-  {me}ok = icmp ne i32 {me}room, 0
+            "  {me}offset = load i64, ptr @tcir_depth_off
+  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
+  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
+  {me}limitp = load ptr, ptr @tcir_depth_limit
+  {me}limit = load atomic volatile i32, ptr {me}limitp monotonic, align 4, !tbaa !9
+  {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{join}, !prof !5"
         );
         self.label(run.clone());

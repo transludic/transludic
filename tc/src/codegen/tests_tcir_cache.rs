@@ -394,7 +394,7 @@ fn inline_tiny_siblings() {
     assert_eq!(body, linked(&[c(), a(), caller.clone()]));
     assert!(body.contains("define internal i64 @t_1000("));
     assert!(body.contains("define internal i64 @t_3000("));
-    assert_eq!(body.matches("call i32 @tcir_recursion_room(").count(), 2);
+    assert_eq!(body.matches("load atomic volatile i32,").count(), 2);
     assert!(!body.contains("@tcc_"));
     // Keep the small site eligible if the other target needs a wrapper.
     let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret

@@ -2352,6 +2352,10 @@ fn module_tc_inner(
     if s.contains("call i32 @tcir_call_skipped(") {
         s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
     }
+    if s.contains("@tcir_depth_limit") {
+        s += "@tcir_depth_off = external constant i64\n@tcir_depth_limit = external constant ptr\n";
+        s += "!8 = !{!\"depth\", !0, i64 0}\n!9 = !{!8, !8, i64 0}\n";
+    }
     if s.contains("call i32 @tcir_recursion_room(") {
         s += "declare i32 @tcir_recursion_room(ptr)\n";
     }

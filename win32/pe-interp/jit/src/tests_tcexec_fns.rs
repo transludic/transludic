@@ -251,6 +251,8 @@ struct Loaded {
     fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     spins: *mut u32,
+    /// Private to this module so tests can simulate an interrupt safely.
+    limit: *mut u32,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
 }
@@ -357,7 +359,14 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     let cname = CString::new("tcir_count").unwrap();
     let count = unsafe { dlsym(h, cname.as_ptr()) } as *mut [u64; 4];
     assert!(!count.is_null(), "{name}: no tcir_count");
-    Some(Loaded { fns, spins, count })
+    let limit = unsafe { dlsym(h, c"tcx_limit".as_ptr()) } as *mut u32;
+    assert!(!limit.is_null(), "{name}: no tcx_limit");
+    Some(Loaded {
+        fns,
+        spins,
+        count,
+        limit,
+    })
 }
 
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
@@ -444,6 +453,10 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_fpu_cw_off,
         runtime::tcir::tcir_mmx_off,
         runtime::tcir::tcir_mmx_stride
+    );
+    s += &format!(
+        "@tcir_depth_off = constant i64 {}\n@tcir_depth_limit = constant ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        runtime::tcir::tcir_depth_off
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
         let decl: Vec<String> = params
@@ -3036,7 +3049,14 @@ fn tc_inline_leaf() {
             return;
         };
         // Ordinary return, an altered return address, and a trampoline exit.
-        for (depth, other) in [(3, 0), (3, DONE - 4), (u32::MAX, 0)] {
+        for (depth, limit, other) in [
+            (3, 4, 0),
+            (3, 4, DONE - 4),
+            (3, 3, 0),
+            (u32::MAX, u32::MAX, 0),
+            (0, 0, 0),
+        ] {
+            unsafe { *m.limit = limit };
             ctx.depth = depth;
             ctx.unwinding = false;
             ctx.cpu.regs.esp = STACK;
@@ -3047,7 +3067,7 @@ fn tc_inline_leaf() {
             ctx.memory.write::<u32>(DATA + 4, 0);
             let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
             assert_eq!(ctx.depth, depth);
-            let blocked = depth == u32::MAX;
+            let blocked = depth >= limit;
             assert_eq!(ctx.unwinding, blocked || other != 0);
             assert_eq!(
                 ctx.memory.read::<u32>(DATA + 4),
