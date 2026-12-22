@@ -28,7 +28,7 @@
 //! Natively the wasm memory *is* the guest memory: wasmtime takes the runtime's 4 GiB
 //! allocation (plus its 64 KiB tail as the guard) through a MemoryCreator, so guest accesses
 //! compile to a plain load/store off the base with no bounds check. Each thread's CPU state
-//! struct is a 128-byte slot in the guest's top 64 KiB (0xFFFF0000-, never user memory on
+//! struct is a slot (ir::STATE_SIZE) in the guest's top 64 KiB (0xFFFF0000-, never user memory on
 //! Windows), copied from and back to the Context around each region.
 
 mod chain;
@@ -575,8 +575,9 @@ struct HostData {
     ext_cache: [(u32, u8); EXT_CACHE],
     stop: Option<(u32, u32, Flow)>,
     /// The vector registers (XMM and MMX) of the region `exec` entered (front::Stats::xmm), and
-    /// those `prepare` added for others of the chain (ir::S_HAVE is the same), which live in the state struct while it runs: `fallback` and
-    /// `ext` copy them out to ctx and back around the host's step.
+    /// those `prepare` added for others of the chain (ir::S_HAVE is the same), which live in the
+    /// state struct while it runs: `fallback` and `ext` copy them out to ctx and back around the
+    /// host's step.
     /// The x87 stack too (front::X87_USED).
     xmm: u32,
     /// The difftest's log of what the JIT wrote: address, bytes before.
