@@ -87,6 +87,8 @@ mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_patch_flags;
 #[cfg(test)]
+mod tests_tcexec_ranges;
+#[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_simd;
@@ -98,6 +100,8 @@ mod tests_tcexec_trapcount;
 mod tests_tcexec_x87pc;
 #[cfg(test)]
 mod tests_tcexec_x87pcdefault;
+#[cfg(test)]
+mod tests_tcexec_x87pcfixed;
 #[cfg(test)]
 mod tests_tcexec_x87pcvec;
 #[cfg(test)]

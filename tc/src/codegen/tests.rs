@@ -731,19 +731,24 @@ fn ir_split_chunks() {
         }),
         ..Default::default()
     };
-    let wrapper = |f: &super::func::Func| {
+    let wrapper = |f: &super::func::Func, leaf| {
         let mut cg = CodeGen::new(&state, false, false, false);
-        cg.gen_ir_wrapper(f, &part);
+        cg.gen_ir_wrapper(f, &part, leaf);
         cg.buf
     };
-    let w = wrapper(&part.funcs[1]);
+    let w = wrapper(&part.funcs[1], true);
     assert!(
         w.contains("runtime::tcir::enter(ctx, entry, 0x1000, t_1020)"),
         "{w}"
     );
-    let w = wrapper(&part.funcs[2]);
+    let w = wrapper(&part.funcs[2], false);
     assert!(
         w.contains("runtime::tcir::enter(ctx, entry, 0x1040, t_1040)"),
+        "{w}"
+    );
+    let w = wrapper(&part.funcs[2], true);
+    assert!(
+        w.contains("runtime::tcir::call_leaf(ctx, entry, 0x1040, t_1040)"),
         "{w}"
     );
 }

@@ -1,5 +1,5 @@
 //! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
-//! own function, and the key (tcir_build.rs, the generated build.rs) covers every input.
+//! own function and inlined dependencies, and the key (tcir_build.rs, the generated build.rs) covers every input.
 
 use std::time::{Duration, SystemTime};
 
@@ -318,4 +318,87 @@ fn sse_variant_selected_by_build_target() {
         );
     }
     std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn inline_leaf_cache_dependencies() {
+    let caller = || {
+        region(
+            0x2000,
+            &[
+                0xe8, 0xfb, 0xef, 0xff, 0xff, 0xe8, 0xf6, 0xef, 0xff, 0xff, 0xc3,
+            ],
+        )
+    };
+    let rendered = texts(&[caller(), a(), c()]);
+    let linked = &rendered["t_2000.ll"];
+    assert_eq!(linked.matches("call i64 @t_1000(").count(), 2);
+    assert!(linked.contains("define internal i64 @t_1000("));
+    assert!(rendered["t_1000.ll"].contains("define i64 @t_1000("));
+    assert_eq!(rendered, texts(&[c(), a(), caller()]));
+    let changed = texts(&[caller(), region(0x1000, &[0xb8, 2, 0, 0, 0, 0xc3]), c()]);
+    assert_ne!(linked, &changed["t_2000.ll"]);
+    assert_eq!(rendered["t_3000.ll"], changed["t_3000.ll"]);
+
+    // A call to a different owner or a dispatch target must go through
+    // the same wrapper as an unresolved call without a visible body.
+    for owner in [None, Some("tcc_1001".to_owned())] {
+        let entries = [a(), caller()];
+        let output =
+            modules(&entries, &|_| owner.clone()).collect::<std::collections::HashMap<_, _>>();
+        assert!(!output["t_2000.ll"].contains("call i64 @t_1000("));
+    }
+    let count = |region: &mut ir::Region| {
+        let ops = &mut region.blocks[0].ops;
+        ops.insert(ops.len() - 1, ir::Op::Count([1, 0]));
+        ir::verify(region).unwrap();
+    };
+    for case in 0..6 {
+        let (mut r, mut l) = (caller(), a());
+        match case {
+            0 => l.split = true,
+            1 => l.entries.clear(),
+            2 => count(&mut l),
+            3 => count(&mut r),
+            4 => l = region(0x1000, &[0xe8, 0xfb, 0x1f, 0, 0, 0xc3]),
+            _ => {
+                let Some(ir::Op::Br(ir::Target::Out(exit))) = l.blocks[0].ops.last_mut() else {
+                    panic!("expected ret");
+                };
+                exit.kind = ir::EXIT_GUARD;
+            }
+        }
+        let output = texts(&[r, l]);
+        assert!(
+            output["t_2000.ll"].contains("call i32 @tcc_1000("),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn inline_tiny_siblings() {
+    // One call each to the two integer leaves. The resolver knows both.
+    let caller = region(
+        0x2000,
+        &[0xe8, 0xfb, 0xef, 0xff, 0xff, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3],
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let linked = |entries: &[ir::Region]| {
+        modules(entries, &resolve)
+            .find(|(name, _)| name == "t_2000.ll")
+            .unwrap()
+            .1
+    };
+    let body = linked(&[caller.clone(), a(), c()]);
+    assert_eq!(body, linked(&[c(), a(), caller.clone()]));
+    assert!(body.contains("define internal i64 @t_1000("));
+    assert!(body.contains("define internal i64 @t_3000("));
+    assert_eq!(body.matches("load atomic volatile i32,").count(), 2);
+    assert!(!body.contains("@tcc_"));
+    // Keep the small site eligible if the other target needs a wrapper.
+    let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret
+    let mixed = linked(&[caller, a(), other]);
+    assert!(mixed.contains("define internal i64 @t_1000("));
+    assert!(mixed.contains("call i32 @tcc_3000("));
 }

@@ -105,6 +105,18 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
+/// An inlined return-only call checks the same two words as
+/// tcir_recursion_room. The offset can be negative on a 32-bit-only build.
+/// Take the address of the actual interrupt bound so the check observes
+/// changes made by the host between two calls.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_depth_off: i64 =
+    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64;
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_depth_limit: &std::sync::atomic::AtomicU32 = &crate::interrupt::MAX_DEPTH;
+
 /// How many further translated calls can enter without a trampoline exit.
 /// A pending interrupt sets the bound to zero.
 ///
@@ -142,6 +154,35 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
     let _restore = Restore(st, ctx.depth);
     ctx.depth += skipped;
     unsafe { callee(st, entry) }
+}
+
+/// A tc function whose primary entry has only return exits and cannot
+/// observe Context depth (the translator's `tc_return_leaf` proof). Keep
+/// the trampoline check for every entry. On the primary path the wrapper's
+/// balanced depth changes cancel and the low half is always the RET address.
+#[inline(always)]
+pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return entry;
+    }
+    if entry != func {
+        return call_leaf_side(ctx, entry, func, t);
+    }
+    ctx.cpu.flags = crate::Flags::empty();
+    let mem = ctx.memory.base_ptr();
+    let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
+    debug_assert_eq!((result >> 32) as u32, EXIT_RET);
+    result as u32
+}
+
+/// A side entry can have live flags or require dispatch (EXIT_ENTRY).
+#[cold]
+#[inline(never)]
+fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    ctx.depth += 1;
+    let pc = enter(ctx, entry, func, t);
+    ctx.depth -= 1;
+    pc
 }
 
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's

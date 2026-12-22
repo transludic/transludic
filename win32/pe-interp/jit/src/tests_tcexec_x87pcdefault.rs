@@ -30,8 +30,9 @@ const THIRD_PC24: u64 = 0x3fd5_5555_6000_0000;
 const THIRD_53: u64 = 0x3fd5_5555_5555_5555;
 
 /// Every precision-control test in `ll` (`and i32 x, 3840`: llvm.rs x87_pc; `and i32 x, 3584`:
-/// the windows' and the fixed loop's guards) is of the control word ORed with the force, and
-/// how many there are of each. `check_target` runs it on every module the tcexec tests compile.
+/// the windows' and the fixed loop's guards; `and i32 x, 2816`: the fixed entry's PC = 24
+/// directed test) is of the control word ORed with the force, and how many there are of the
+/// first two. `check_target` runs it on every module the tcexec tests compile.
 pub(crate) fn pc_tests(ll: &str) -> (usize, usize) {
     let defs: std::collections::HashMap<&str, &str> = ll
         .lines()
@@ -52,6 +53,7 @@ pub(crate) fn pc_tests(ll: &str) -> (usize, usize) {
         match mask {
             "3840" => n.0 += 1,
             "3584" => n.1 += 1,
+            "2816" => {}
             _ => continue,
         }
         let or = defs.get(x).copied().unwrap_or("");

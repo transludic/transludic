@@ -4907,6 +4907,22 @@ impl Fe<'_> {
                     lo,
                     d,
                 };
+                // Unsigned edx:eax / d fits in eax iff edx < d. Prove
+                // this before introducing a handler edge, so a nonfaulting
+                // divide need not break the surrounding x87 stack proof.
+                if self.f.tc && size == 4 && !signed {
+                    let high = match self.ops[hi as usize] {
+                        Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => Some(0),
+                        _ => self.const_of(hi),
+                    };
+                    if matches!((high, self.const_of(d)), (Some(h), Some(d)) if h < d) {
+                        let q = self.emit(div(DivPart::Quot));
+                        let r = self.emit(div(DivPart::Rem));
+                        self.set_reg(Register::EAX, q);
+                        self.set_reg(Register::EDX, r);
+                        return;
+                    }
+                }
                 let ok = self.emit(div(DivPart::Ok));
                 let q = self.emit(div(DivPart::Quot));
                 let r = self.emit(div(DivPart::Rem));

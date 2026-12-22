@@ -852,14 +852,21 @@ impl CodeGen<'_> {
     /// A chunk of a split function passes the whole function's entry to `enter`: only there do
     /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
     /// mode's chunks take from the Context).
-    pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition) {
+    pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+        let body = if leaf && !part.split.contains_key(&f.entry) {
+            format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
+        } else {
+            format!(
+                "if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
+                 let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{:x}); ctx.depth -= 1; r",
+                f.entry
+            )
+        };
         self.line(format!(
             "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
-             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
-             if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-             let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
+             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
             e = f.entry
         ));
     }
@@ -1013,22 +1020,10 @@ pub(crate) fn modules<'a>(
     // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
     // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
     let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let ll = llvm::module_tc_x87(&[r], resolve, exact);
-        // The ordinary .ll stays portable. Only emit an x86-64 variant for
-        // SSE payload repairs or integer stores inside x87 windows.
-        let fist = !exact
-            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                use ir::X87::*;
-                matches!(op, ir::Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
-            });
-        let native = (fist || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
-            .then(|| {
-                (
-                    format!("t_{:x}.ll-x86_64", r.pc),
-                    llvm::module_tc_target(&[r], resolve, exact, true),
-                )
-            });
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact);
+        let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })
 }

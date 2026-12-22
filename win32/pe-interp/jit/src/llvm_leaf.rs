@@ -1,0 +1,174 @@
+//! Make a small, often-called leaf visible in its caller's LLVM module.
+//! Keep the public entry in the leaf's own module for dispatch and other callers.
+
+use super::*;
+
+/// A normal entry to this function has no possible result except EXIT_RET.
+/// In particular, reject guard exits, polls, traps, nested calls, counting
+/// and helpers that could observe the Context. The scalar x87 rounding
+/// helper takes only numeric operands and cannot inspect the call stack.
+pub(super) fn eligible(r: &Region) -> bool {
+    if r.split || r.blocks.len() > 8 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+        return false;
+    }
+    let mut returns = false;
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        match op {
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::Load { .. }
+            | Op::Store { .. } => {}
+            Op::X87(_) if !op.is_helper() => {}
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
+            Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
+                returns = true;
+            }
+            _ => return false,
+        }
+    }
+    returns
+}
+
+/// Inline a repeated direct target and a few small integer leaves in
+/// multi-call functions. Bound the cloned IR, and break ties by guest PC
+/// for stable cache keys. Single-site x87 bodies can be large after lowering.
+pub(super) fn select<'a>(
+    caller: &Region,
+    by_pc: &HashMap<u32, &'a Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+) -> Vec<&'a Region> {
+    if caller.split || caller.blocks.len() > 128 {
+        return Vec::new();
+    }
+    let mut sites = std::collections::BTreeMap::new();
+    let mut calls = 0;
+    for b in &caller.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Count(_) => return Vec::new(),
+                Op::Call(c) => {
+                    calls += 1;
+                    if let Op::Const(pc) = b.ops[c.exit.pc as usize] {
+                        *sites.entry(pc).or_insert(0usize) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if calls < 2 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for (pc, n) in sites {
+        let Some(&r) = by_pc.get(&pc) else { continue };
+        if pc == caller.pc || r.blocks.len() > 8 {
+            continue;
+        }
+        let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        if cost > 512 || !eligible(r) {
+            continue;
+        }
+        let small = r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0;
+        if n > 1 || small {
+            candidates.push((n, cost, small, r));
+        }
+    }
+    candidates.sort_by_key(|&(n, cost, _, _)| (std::cmp::Reverse(n), cost));
+    let mut leaves = Vec::new();
+    let mut budget = 3072;
+    let mut large = false;
+    for (n, cost, small, r) in candidates {
+        // Only the ordinary tcc wrapper for this exact primary entry.
+        if n * cost > budget
+            || (!small && large)
+            || resolve(r.pc) != Some(format!("tcc_{:x}", r.pc))
+        {
+            continue;
+        }
+        budget -= n * cost;
+        large |= !small;
+        leaves.push(r);
+        if leaves.len() == 4 {
+            break;
+        }
+    }
+    leaves
+}
+
+impl Lx<'_> {
+    /// The normal call path has pushed the guest return address and
+    /// committed the GPRs. The trampoline check precedes the flags reset:
+    /// a full stack or pending interrupt returns the target PC unchanged.
+    /// The body cannot observe depth, so the wrapper's balanced increment
+    /// and decrement cancel. Use the actual RET address even on an unwind.
+    pub(super) fn call_leaf(&mut self, me: &str, pc: u32, flags: V) {
+        let blocked = self.fresh("blocked");
+        let (run, join) = (self.fresh("leaf"), self.fresh("back"));
+        // The depth and interrupt bound are disjoint from guest bytes and
+        // CPU registers. A volatile monotonic load keeps one interrupt check
+        // per call, including on shared-memory targets.
+        let _ = writeln!(
+            self.body,
+            "  {me}offset = load i64, ptr @tcir_depth_off
+  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
+  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
+  {me}limitp = load ptr, ptr @tcir_depth_limit
+  {me}limit = load atomic volatile i32, ptr {me}limitp monotonic, align 4, !tbaa !9
+  {me}ok = icmp ult i32 {me}depth, {me}limit
+  br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
+        );
+        self.label(blocked.clone());
+        self.store_state(S_FLAGS, &self.val(flags));
+        let _ = writeln!(self.body, "  br label %{join}");
+        self.label(run.clone());
+        self.store_state(S_FLAGS, "0");
+        let _ = writeln!(
+            self.body,
+            "  {me}res = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 {pc})
+  {me}ret = trunc i64 {me}res to i32
+  br label %{join}"
+        );
+        self.label(join);
+        let _ = writeln!(
+            self.body,
+            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]"
+        );
+    }
+}
+
+/// Match the 32-bit overflow flag expression built by `front::cur_flags`.
+/// A signed ADD overflows when equal-sign operands give a different-sign
+/// result. SUB uses differing signs instead. Require the actual sum or
+/// difference of these operands, excluding ADC/SBB and narrower operations.
+pub(super) fn overflow(ops: &[Op], x: V, zero: V) -> Option<(&'static str, V, V)> {
+    let binary = |v: V, kind| match ops[v as usize] {
+        Op::Bin(k, a, b) if k == kind => Some((a, b)),
+        _ => None,
+    };
+    let (both, sign) = binary(x, Bin::And)?;
+    if !matches!(ops[sign as usize], Op::Const(0x8000_0000))
+        || !matches!(ops[zero as usize], Op::Const(0))
+    {
+        return None;
+    }
+    let (inputs, output) = binary(both, Bin::And)?;
+    let (a, rhs) = binary(inputs, Bin::Xor)?;
+    let (lhs, result) = binary(output, Bin::Xor)?;
+    if lhs != a {
+        return None;
+    }
+    match ops[result as usize] {
+        Op::Bin(Bin::Sub, left, b) if left == a && rhs == b => Some(("ssub", a, b)),
+        Op::Bin(Bin::Add, left, b) if left == a => {
+            let (inverted, mask) = binary(rhs, Bin::Xor)?;
+            (inverted == b && matches!(ops[mask as usize], Op::Const(u32::MAX)))
+                .then_some(("sadd", a, b))
+        }
+        _ => None,
+    }
+}
