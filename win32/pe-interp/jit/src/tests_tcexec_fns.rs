@@ -3548,8 +3548,10 @@ fn tc_inline_mixed_control() {
             let mut again = a.create_label();
             a.mov(edi, 3)?;
             a.set_label(&mut again)?;
-            a.movq(xmm2, qword_ptr(DATA))?;
             a.fld1()?;
+            a.movq(xmm2, qword_ptr(DATA))?;
+            a.addsd(xmm2, xmm2)?;
+            a.fadd(qword_ptr(DATA + 40))?;
             a.call(LEAF as u64)?;
             a.fstp(qword_ptr(DATA + 16))?;
             a.movq(qword_ptr(DATA + 8), xmm2)?;
@@ -3582,6 +3584,11 @@ fn tc_inline_mixed_control() {
     );
     assert!(ll.contains("define internal i64 @t_1200"));
     assert!(ll.contains("@tcir_fcw_note"));
+    assert!(ll.contains("ptr %vst, ptr %xmmb"));
+    assert!(
+        !ll.lines()
+            .any(|s| s.contains("%vin_") && s.contains("ptr %xmmb,"))
+    );
     let Some(m) = load(
         &ll,
         &stubs(&BTreeSet::new()),
@@ -3590,22 +3597,32 @@ fn tc_inline_mixed_control() {
     ) else {
         return;
     };
-    for (cw, limit) in [(0x067f, 1), (0x0e7f, 1), (0x067f, 0)] {
+    for (cw, limit, top) in [
+        (0x067f, 1, 8),
+        (0x0e7f, 1, 8),
+        (0x067f, 0, 8),
+        (0x037f, 0, 0),
+    ] {
         unsafe { *m.limit = limit };
         let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
         ctx.cpu.regs.esp = STACK;
         ctx.cpu.fpu.control = 0x027f;
-        ctx.cpu.fpu.st_top = 8;
+        ctx.cpu.fpu.st_top = top;
         ctx.memory.write::<u32>(STACK, DONE);
         ctx.memory.write::<u64>(DATA, 0x7ff8000000012345);
         ctx.memory.write::<u16>(DATA + 26, cw);
+        ctx.memory.write::<f64>(DATA + 40, 0.5);
         let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
         assert_eq!(pc, if limit == 0 { LEAF } else { DONE });
         assert_eq!(ctx.cpu.fpu.control, if limit == 0 { 0x027f } else { cw });
-        assert_eq!(ctx.cpu.fpu.st_top, if limit == 0 { 7 } else { 8 });
+        assert_eq!(
+            ctx.cpu.fpu.st_top,
+            if limit == 0 { top.saturating_sub(1) } else { 8 }
+        );
+        assert_eq!(ctx.cpu64.xmm[2], 0x7ff8000000012345);
         if limit != 0 {
             assert_eq!(ctx.memory.read::<u64>(DATA + 8), 0x7ff8000000012345);
-            assert_eq!(ctx.memory.read::<f64>(DATA + 16), 1.0);
+            assert_eq!(ctx.memory.read::<f64>(DATA + 16), 1.5);
         }
     }
 }

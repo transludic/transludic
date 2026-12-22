@@ -15,6 +15,7 @@
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
 //! **Vector state** uses locals (%vs) for xmm, mm, x87 TOP, condition codes and control word.
+//! Mixed x87/SSE callers address XMM registers in the CPU instead of spilling every lane.
 //! The x87 register slots (%vst) usually point directly into the CPU. Fixed-depth loops
 //! use a local array instead so LLVM can promote individual slots across blocks. Local
 //! fields are copied in at entry and after each call, out before calls and exits (vec_copy).
@@ -254,6 +255,9 @@ impl Lx<'_> {
         if self.private_regs && off <= S_FLAGS {
             return ("%leaf_regs", off);
         }
+        if self.vmask & TC_DIRECT_XMM != 0 && (S_XMM..S_MM).contains(&off) {
+            return ("%xmmb", off - S_XMM);
+        }
         match self.tc {
             Some(_) => tc_base(off),
             None => ("%st", off),
@@ -487,15 +491,25 @@ impl Lx<'_> {
         }
     }
 
+    fn xmm_alignment(&self) -> u32 {
+        // Match the word alignment of vec_copy on all supported targets.
+        if self.vmask & TC_DIRECT_XMM != 0 {
+            4
+        } else {
+            8
+        }
+    }
+
     /// An Sd op's source double (bits) as `{me}y`.
     /// `lane`: 0, or 2 for an xmm source's high double (Sd::ArithHi).
     fn sd_src(&mut self, src: SdSrc, me: &str, lane: u32) {
         match src {
             SdSrc::Xmm(k) => {
                 let (base, off) = self.sbase(xmm_off(k, lane));
+                let align = self.xmm_alignment();
                 let _ = writeln!(
                     self.body,
-                    "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
+                    "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align {align}"
                 );
             }
             SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi), me),
@@ -515,8 +529,7 @@ impl Lx<'_> {
         }
     }
 
-    /// The scalar double ops (ir::Sd) on the state struct's XMM registers (a tc function's
-    /// locals: `sbase`).
+    /// Scalar double operations on the XMM registers selected by `sbase`.
     fn sd(&mut self, x: &Sd, me: &str) {
         let (abs, inf, qb, dn) = (
             i64::MAX,
@@ -524,11 +537,12 @@ impl Lx<'_> {
             1i64 << 51,
             0xfff8_0000_0000_0000u64 as i64,
         );
+        let align = self.xmm_alignment();
         let load_d = |s: &mut Self, d: u32, lane: u32| {
             let (base, off) = s.sbase(xmm_off(d, lane));
             let _ = writeln!(
                 s.body,
-                "  {me}p = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}x = load i64, ptr {me}p, align 8\n  {me}xf = bitcast i64 {me}x to double"
+                "  {me}p = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}x = load i64, ptr {me}p, align {align}\n  {me}xf = bitcast i64 {me}x to double"
             );
         };
         match *x {
@@ -567,7 +581,7 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  {me}r = or i64 {me}y, 0");
                     }
                 }
-                let _ = writeln!(self.body, "  store i64 {me}r, ptr {me}p, align 8");
+                let _ = writeln!(self.body, "  store i64 {me}r, ptr {me}p, align {align}");
             }
             Sd::Cmp(d, src) => {
                 load_d(self, d, 0);
@@ -2459,6 +2473,8 @@ const TC_DEPTH: u32 = 18;
 const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
 /// Fixed slots in the CPU for calls surrounded by transfers and comparisons.
 const TC_TOP_ONLY: u32 = 1 << 22;
+/// Access the CPU's actual XMM slots in mixed functions with calls.
+const TC_DIRECT_XMM: u32 = 1 << 23;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
@@ -3084,6 +3100,17 @@ fn emit_with<'a>(
             TC_CHECK_CW | (plan.local_depth() << TC_DEPTH)
         };
     }
+    // Outlined x87 windows pass %vs by address. The local XMM slots
+    // then escape too, forcing a spill and reload of every lane around
+    // calls, even on paths where no XMM instruction executes.
+    if vmask & TC_X87 != 0
+        && vmask & 0xff != 0
+        && r.blocks
+            .iter()
+            .any(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+    {
+        vmask = (vmask & !0xff) | TC_DIRECT_XMM;
+    }
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
@@ -3101,7 +3128,7 @@ fn emit_with<'a>(
         } else {
             let _ = writeln!(entry, "  %vst = alloca [64 x i8], align 8");
         }
-        if vmask & 0xff != 0 {
+        if vmask & (0xff | TC_DIRECT_XMM) != 0 {
             let _ = writeln!(
                 entry,
                 "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"

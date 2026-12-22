@@ -1107,6 +1107,9 @@ entry:
         let id = self.fresh("x87");
         let name = format!("x87_slow_{:x}_{id}", self.r.pc);
         let mut args = String::from("ptr %st, ptr %mem, ptr %vs, ptr %vst");
+        if self.vmask & TC_DIRECT_XMM != 0 {
+            args += ", ptr %xmmb";
+        }
         for &v in &w.inputs {
             let _ = write!(args, ", i32 {}", self.val(v));
         }
