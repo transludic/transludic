@@ -323,8 +323,7 @@ impl Lx<'_> {
             "  {me}offset = load i64, ptr @tcir_depth_off
   {me}dp = getelementptr i8, ptr %st, i64 {me}offset
   {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
-  {me}limitp = load ptr, ptr @tcir_depth_limit
-  {me}limit = load atomic volatile i32, ptr {me}limitp monotonic, align 4, !tbaa !9
+  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );

@@ -459,7 +459,7 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_stride
     );
     s += &format!(
-        "@tcir_depth_off = constant i64 {}\n@tcir_depth_limit = constant ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        "@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
         runtime::tcir::tcir_depth_off
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
