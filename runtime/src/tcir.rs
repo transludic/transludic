@@ -105,6 +105,16 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
+/// How many further translated calls can enter without a trampoline exit.
+/// A pending interrupt sets the bound to zero.
+///
+/// # Safety
+/// As for `ctx_of`, the CPU belongs to the currently executing Context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tcir_recursion_room(st: *mut u8) -> u32 {
+    crate::interrupt::max_depth().saturating_sub(unsafe { ctx_of(st) }.depth)
+}
+
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
 /// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
 /// none at the function's own entry (calls end flag liveness), the Context's with DF clear at

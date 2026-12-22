@@ -24,6 +24,8 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
+#[path = "llvm_recurrence.rs"]
+mod recurrence;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -2016,6 +2018,9 @@ pub fn module_tc_target(
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
+    if s.contains("call i32 @tcir_recursion_room(") {
+        s += "declare i32 @tcir_recursion_room(ptr)\n";
+    }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
@@ -2251,6 +2256,11 @@ fn emit_with<'a>(
             );
         }
     }
+    let recurrence = match mode {
+        EntryMode::Primary(entry) => recurrence::plan(r, entry)
+            .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))),
+        _ => None,
+    };
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
         let ops = &r.blocks[bi].ops;
@@ -2286,6 +2296,14 @@ fn emit_with<'a>(
             scratch,
         };
         match mode {
+            EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {
+                let Some(Op::Call(c)) = ops.last() else {
+                    unreachable!()
+                };
+                lx.ops(0..ops.len() - 1, None);
+                recurrence.as_ref().unwrap().emit(&mut lx, c);
+                lx.ops(ops.len() - 1..ops.len(), None);
+            }
             EntryMode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>

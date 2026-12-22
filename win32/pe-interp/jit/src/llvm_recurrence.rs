@@ -1,0 +1,292 @@
+//! Fold two overlapping pure self calls into a bounded loop. Prove the
+//! recurrence on the lowered IR, including the effects on the caller's
+//! registers and stack. Leave the original calls available for side entries,
+//! interrupts, depth limits and frames spanning a page boundary.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Reg(usize),
+    Const(u32),
+    Sp(i32),
+    Ret,
+    Arg(i32),
+    Recurse,
+    First,
+    Second,
+    Combine(&'static str),
+    // A possible set of bits. Used to prove that the epilogue kills all
+    // flags that either callee could have produced.
+    Bits(u32),
+    ReturnedFlags,
+}
+use Value::*;
+
+const FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF
+type State = [Value; NP];
+
+impl Value {
+    fn bits(self) -> u32 {
+        match self {
+            Const(k) | Bits(k) => k,
+            _ => u32::MAX,
+        }
+    }
+
+    fn bin(op: Bin, a: Self, b: Self) -> Option<Self> {
+        use Bin::*;
+        Some(match (op, a, b) {
+            (And, ReturnedFlags, Const(k)) if k & FLAGS == 0 => Const(0),
+            (_, ReturnedFlags, _) | (_, _, ReturnedFlags) => return None,
+            (Add | Sub, Sp(x), Const(k)) => Sp(if op == Add {
+                x.wrapping_add(k as i32)
+            } else {
+                x.wrapping_sub(k as i32)
+            }),
+            (Add | Sub, Arg(x), Const(k)) => Arg(if op == Add {
+                x.wrapping_add(k as i32)
+            } else {
+                x.wrapping_sub(k as i32)
+            }),
+            (GeS | GeU, Arg(0), Const(2)) => Recurse,
+            (op, First, Second) | (op, Second, First) => Combine(match op {
+                Add => "add",
+                Mul => "mul",
+                And => "and",
+                Or => "or",
+                Xor => "xor",
+                _ => return None,
+            }),
+            (And, x, y) => Bits(x.bits() & y.bits()),
+            (Or | Xor, x, y) => Bits(x.bits() | y.bits()),
+            (Shl, x, Const(k)) if k < 32 => Bits(x.bits() << k),
+            (Eq | Ne | LtU | LtS | LeU | LeS | GtU | GtS | GeU | GeS, _, _) => Bits(1),
+            (Add | Sub | Mul | Shl | ShrS | ShrU, _, _) => Bits(u32::MAX),
+            _ => return None,
+        })
+    }
+}
+
+// Simulate a straight-line path. All guest accesses must be dword pushes
+// or reads from this activation. Never assume a value below ESP survives a call.
+#[derive(Clone, Default)]
+struct Frame {
+    pushes: Vec<Value>,
+}
+
+impl Frame {
+    fn eval(&mut self, ops: &[Op], inputs: State) -> Option<Vec<Value>> {
+        let mut v = Vec::with_capacity(ops.len());
+        for op in ops {
+            v.push(match *op {
+                Op::Param(k) => inputs[k as usize],
+                Op::Const(k) => Const(k),
+                Op::Bin(op, a, b) => Value::bin(op, v[a as usize], v[b as usize])?,
+                Op::Eqz(a) if v[a as usize] != ReturnedFlags => Bits(1),
+                Op::Popcnt(a) if v[a as usize] != ReturnedFlags => Bits(63),
+                Op::Store { size: 4, addr, val } => {
+                    if v[addr as usize] != Sp(-4 * (self.pushes.len() as i32 + 1)) {
+                        return None;
+                    }
+                    self.pushes.push(v[val as usize]);
+                    Bits(0)
+                }
+                Op::Load { size: 4, addr, .. } => match v[addr as usize] {
+                    Sp(4) => Arg(0),
+                    Sp(0) => Ret,
+                    Sp(k) if k < 0 && k % 4 == 0 => *self.pushes.get((k / -4 - 1) as usize)?,
+                    _ => return None,
+                },
+                _ => return None,
+            });
+        }
+        Some(v)
+    }
+
+    fn call<'a>(&mut self, block: &'a Block, regs: State, pc: u32) -> Option<(&'a Call, State)> {
+        let (Op::Call(c), ops) = block.ops.split_last()? else {
+            return None;
+        };
+        let v = self.eval(ops, regs)?;
+        let state = c.exit.state.map(|x| v[x as usize]);
+        (v[c.exit.pc as usize] == Const(pc) && state[6] == Sp(-4 * self.pushes.len() as i32))
+            .then_some((c, state))
+    }
+
+    fn result(&mut self, block: &Block, regs: State) -> Option<Value> {
+        let (Op::Br(Target::Out(x)), ops) = block.ops.split_last()? else {
+            return None;
+        };
+        let len = self.pushes.len();
+        let v = self.eval(ops, regs)?;
+        let state = x.state.map(|x| v[x as usize]);
+        let mut restored = std::array::from_fn(Reg);
+        restored[0] = state[0];
+        restored[6] = Sp(4);
+        restored[8] = state[8];
+        (x.kind == EXIT_RET
+            && v[x.pc as usize] == Ret
+            && state == restored
+            && state[8].bits() & !FLAGS == 0
+            && self.pushes.len() == len)
+            .then_some(state[0])
+    }
+}
+
+pub(super) struct Plan {
+    pub(super) first: usize,
+    last: B,
+    index: usize,
+    saved: usize,
+    base: [i32; 2],
+    combine: &'static str,
+    next: i32,
+}
+
+pub(super) fn plan(r: &Region, entry: usize) -> Option<Plan> {
+    if r.blocks.len() != 5 {
+        return None;
+    }
+    let (Op::Br(Target::Block(base)), before) = r.blocks[entry].ops.split_last()? else {
+        return None;
+    };
+    let (Op::BrIf(cond, Target::Block(rec)), ops) = before.split_last()? else {
+        return None;
+    };
+    let mut regs = std::array::from_fn(Reg);
+    regs[6] = Sp(0);
+    // tc resets flags at the function's own entry.
+    regs[8] = Const(0);
+    let mut frame = Frame::default();
+    let v = frame.eval(ops, regs)?;
+    if rec.poll.is_some() || base.poll.is_some() || v[*cond as usize] != Recurse {
+        return None;
+    }
+    let [Reg(index)] = frame.pushes[..] else {
+        return None;
+    };
+    let base = match frame.clone().result(
+        &r.blocks[base.to as usize],
+        base.args.map(|x| v[x as usize]),
+    )? {
+        Arg(0) => [0, 1],
+        Const(k) => [k as i32; 2],
+        _ => return None,
+    };
+    let first = rec.to as usize;
+    let (a, mut state) = frame.call(&r.blocks[first], rec.args.map(|x| v[x as usize]), r.pc)?;
+    let [_, Reg(saved), Arg(-2)] = frame.pushes[..] else {
+        return None;
+    };
+    if state[index] != Arg(0)
+        || index == saved
+        || [0, 6, 8].contains(&index)
+        || [0, 6, 8].contains(&saved)
+    {
+        return None;
+    }
+    // Inductive hypothesis: a subcall restores everything except EAX,
+    // arithmetic flags and the stack below its argument.
+    state[0] = First;
+    state[8] = Bits(FLAGS);
+    let (b, mut state) = frame.call(&r.blocks[a.cont? as usize], state, r.pc)?;
+    let last = b.cont?;
+    let mut expected = regs;
+    expected[0] = state[0];
+    expected[6] = Sp(-16);
+    expected[8] = state[8];
+    expected[index] = Arg(-1);
+    expected[saved] = First;
+    if state != expected || frame.pushes.last() != Some(&Arg(-1)) {
+        return None;
+    }
+    state[0] = Second;
+    state[8] = ReturnedFlags;
+    let Combine(combine) = frame.result(&r.blocks[last as usize], state)? else {
+        return None;
+    };
+    Some(Plan {
+        first,
+        last,
+        index,
+        saved,
+        base,
+        combine,
+        next: b.exit.next as i32,
+    })
+}
+
+impl Plan {
+    pub(super) fn emit(&self, lx: &mut Lx<'_>, c: &Call) {
+        let n = lx.val(c.exit.state[self.index]);
+        let Self {
+            base: [zero, one],
+            next,
+            combine,
+            last,
+            ..
+        } = *self;
+        // First call's frame starts 16 bytes below the parent, second
+        // call's 20 bytes below. The latter descends one level further
+        // and completely overwrites the former, including its return PC.
+        // Recreate that final stack image bottom up alongside the values.
+        // The outer frame already has the first three pushes.
+        let _ = writeln!(
+            lx.body,
+            r#"  %depth = sub i32 {n}, 1
+  %room = call i32 @tcir_recursion_room(ptr %st)
+  %fits = icmp ule i32 %depth, %room
+  %small = icmp ule i32 %depth, 64
+  %bounded = and i1 %fits, %small
+  %bytes = mul i32 %depth, 20
+  %saved = sub i32 %e6, 4
+  %page = and i32 %saved, 4095
+  %same = icmp uge i32 %page, %bytes
+  %fold = and i1 %bounded, %same
+  br i1 %fold, label %bottom, label %calls
+bottom:
+  %low = sub i32 %saved, %bytes
+  %addr = zext i32 %low to i64
+  %leaf = getelementptr i8, ptr %mem, i64 %addr
+  store i32 1, ptr %leaf, align 1, !tbaa !4
+  %start = getelementptr i8, ptr %leaf, i64 4
+  br label %recurrence
+recurrence:
+  %i = phi i32 [ 2, %bottom ], [ %inc, %step ]
+  %a = phi i32 [ {zero}, %bottom ], [ %b, %step ]
+  %b = phi i32 [ {one}, %bottom ], [ %value, %step ]
+  %frame = phi ptr [ %start, %bottom ], [ %up, %step ]
+  store i32 {next}, ptr %frame, align 1, !tbaa !4
+  %arg2 = getelementptr i8, ptr %frame, i64 4
+  %prev = sub i32 %i, 1
+  store i32 %prev, ptr %arg2, align 1, !tbaa !4
+  %done = icmp eq i32 %i, {n}
+  br i1 %done, label %finish, label %step
+step:
+  %arg1 = getelementptr i8, ptr %frame, i64 8
+  %older = sub i32 %i, 2
+  store i32 %older, ptr %arg1, align 1, !tbaa !4
+  %tmp = getelementptr i8, ptr %frame, i64 12
+  store i32 %b, ptr %tmp, align 1, !tbaa !4
+  %idx = getelementptr i8, ptr %frame, i64 16
+  store i32 %i, ptr %idx, align 1, !tbaa !4
+  %value = {combine} i32 %a, %b
+  %inc = add i32 %i, 1
+  %up = getelementptr i8, ptr %frame, i64 20
+  br label %recurrence
+finish:
+  %sp = sub i32 %e6, 16"#
+        );
+        lx.cur = "finish".into();
+        // Let the ordinary epilogue compute the result, flags and RET.
+        let mut args: Vec<_> = (0..NP).map(|k| format!("%e{k}")).collect();
+        args[0] = "%b".into();
+        args[self.index] = "%prev".into();
+        args[self.saved] = "%a".into();
+        args[6] = "%sp".into();
+        args[8] = "0".into();
+        lx.edge(last, args);
+        lx.label("calls".into());
+    }
+}
