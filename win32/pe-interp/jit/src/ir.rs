@@ -170,6 +170,9 @@ pub struct Call {
     pub stack_adj: Option<u32>,
     pub exit: Exit,
     pub cont: Option<B>,
+    /// The normal continuation kills all modeled arithmetic flags before
+    /// any read, fault check or exit. Other return addresses can use them.
+    pub flags_dead: bool,
     /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
     /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
     pub after: u32,

@@ -38,19 +38,20 @@ const _: () = {
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
 // llvm.rs TC_FPU_*): st[0..8] as f64 bits at 56, st_top's low 32 bits at 120, on every target;
-// the control word (u16) where `tcir_fpu_cw_off` says (st_top is a usize: 130 natively, 126 on
-// wasm32; issue 2427), the condition codes (u16) just before it (llvm.rs TC_FPU_CC_FROM_CW).
+// the condition codes and control word (both u16) follow the pointer-sized st_top.
+// The control word is at 130 on 64-bit targets and 126 on wasm32 (issue 2427).
 const _: () = {
     use crate::fpu::FPU;
     use std::mem::offset_of;
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
     assert!(cfg!(target_endian = "little"));
+    assert!(offset_of!(FPU, st_top) + std::mem::size_of::<usize>() == offset_of!(FPU, cc));
     assert!(offset_of!(FPU, cc) + 2 == offset_of!(FPU, control));
 };
 
-/// The offset of the x87 control word in the CPU (`st`), which differs between targets: the
-/// compiled code (target-independent .ll) reads it from here (theseus-jit llvm.rs).
+/// Control word offset for compatibility with previously translated modules.
+/// New modules derive this from the target pointer size.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static tcir_fpu_cw_off: u64 =
@@ -156,6 +157,27 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
     unsafe { callee(st, entry) }
 }
 
+/// A guarded inline body can execute a nested call. Materialize its
+/// skipped frame for the duration of that call. On a redirected return
+/// the inlined wrapper would have processed EXIT_UNWIND in `enter`, even
+/// if the redirect happens to be its caller's continuation.
+///
+/// # Safety
+/// As for `tcir_call_skipped` with one skipped frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call_nested(
+    st: *mut u8,
+    entry: u32,
+    next: u32,
+    callee: unsafe extern "C-unwind" fn(*mut u8, u32) -> u32,
+) -> u32 {
+    let pc = unsafe { tcir_call_skipped(st, entry, 1, callee) };
+    if pc != next {
+        unsafe { ctx_of(st) }.unwinding = true;
+    }
+    pc
+}
+
 /// A tc function whose primary entry has only return exits and cannot
 /// observe Context depth (the translator's `tc_return_leaf` proof). Keep
 /// the trampoline check for every entry. On the primary path the wrapper's
@@ -199,6 +221,22 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
+    finish(ctx, func, r)
+}
+
+/// Complete the non-RET exit of a directly called IR primary entry.
+/// Keep the callee depth active until any dispatch or fault has returned.
+///
+/// # Safety
+/// `st` must be the CPU pointer supplied to the completed function.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_finish(st: *mut u8, func: u32, r: u64) -> u32 {
+    finish(unsafe { ctx_of(st) }, func, r)
+}
+
+#[inline(always)]
+fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
     let (kind, pc) = ((r >> 32) as u32, r as u32);
     match kind {
         EXIT_RET => pc,
@@ -504,6 +542,20 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_rep_stos(st: *mut u8, size: u32) {
     unsafe { ctx_of(st) }.rep_stos32(size);
+}
+
+/// Is this the exact function and primary entry that dispatch would call?
+/// Misses must still go through dispatch for thunk resolution, code hooks,
+/// forced interpretation, dynamic modules and the ordinary cache fill.
+///
+/// # Safety
+/// As for `ctx_of`.
+#[inline(always)]
+pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
+    use crate::machine::{Target, func_slot};
+    let ctx = unsafe { ctx_of(st) };
+    matches!(ctx.func_cache[func_slot(pc)], (a, Some(Target::Func(g, entry)))
+        if a == pc && entry == pc && std::ptr::fn_addr_eq(f,g)) as u32
 }
 
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,

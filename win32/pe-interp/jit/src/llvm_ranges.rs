@@ -52,8 +52,16 @@ fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
     ranges
 }
 
+/// Amortize a single ESP guard over a wrapper that both saves registers
+/// and accesses arguments. Other bases would require additional checks.
+pub(super) fn stack_frame(b: &Block) -> bool {
+    let ranges = ranges(b);
+    ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
+}
+
 /// A counted self loop whose existing wrap checks can share one bound.
-/// Keep single-base checks local. Hoisting those costs more in short loops.
+/// Single-base checks are cheap locally. Hoist those only for loops
+/// with a long, statically known trip count.
 pub(super) struct Loop {
     count: u32,
     root: u32,
@@ -61,6 +69,7 @@ pub(super) struct Loop {
     hi: i32,
     stride: i32,
     forwarded: BTreeMap<usize, V>,
+    pub(super) unroll_bytes: bool,
 }
 
 pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
@@ -125,9 +134,33 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         return None;
     }
     let bases = ranges(b);
-    if bases.len() < 2 {
+    if bases.len() < 2
+        && !matches!(
+            from.ops[edge.args[count as usize] as usize],
+            Op::Const(16..)
+        )
+    {
         return None;
     }
+    // Pure byte loops expose several dependent operations per iteration.
+    // Amortize the pointer update after removing the per-trip range guard.
+    // Bound code growth and leave loops with stores, polls and helpers alone.
+    let unroll_bytes = bases.len() == 1
+        && b.ops.len() <= 384
+        && b.ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Param(_)
+                    | Op::Const(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Select(..)
+                    | Op::Load { size: 1, .. }
+                    | Op::Br(Target::Block(Edge { poll: None, .. }))
+                    | Op::BrIf(_, Target::Block(Edge { poll: None, .. }))
+            )
+        });
     // All initial pointer values are displacements of the same predecessor
     // parameter. Include the bases themselves, since guest_ptr widens them
     // before adding each field offset. Mixed directions need two bounds.
@@ -156,6 +189,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         lo,
         hi,
         stride,
+        unroll_bytes,
         forwarded: forward_loads(&b.ops, &paths),
     })
 }

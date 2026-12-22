@@ -1395,6 +1395,7 @@ impl Fe<'_> {
                     conv: Conv::Unknown,
                     stack_adj: None,
                     exit,
+                    flags_dead: cont.is_some_and(|b| self.live.get(b as usize) == Some(&0)),
                     cont,
                     after,
                 })));

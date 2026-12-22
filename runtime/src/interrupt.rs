@@ -15,6 +15,7 @@ use crate::Context;
 
 /// The current bound on nested translated calls: the configured one (`LIMIT`), or 0 while an
 /// interrupt is requested.
+#[unsafe(export_name = "tcir_max_depth")]
 pub static MAX_DEPTH: AtomicU32 = AtomicU32::new(u32::MAX);
 static LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static HANDLER: OnceLock<fn(&mut Context)> = OnceLock::new();

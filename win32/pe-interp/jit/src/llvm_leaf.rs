@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// Scalar operations with no side exits or Context observers.
+fn scalar(op: &Op) -> bool {
+    match op {
+        Op::Const(_)
+        | Op::Param(_)
+        | Op::Bin(..)
+        | Op::Eqz(_)
+        | Op::Popcnt(_)
+        | Op::Select(..)
+        | Op::Load { .. }
+        | Op::Store { .. } => true,
+        Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => true,
+        Op::X87(_) if !op.is_helper() => true,
+        _ => false,
+    }
+}
+
 /// A normal entry to this function has no possible result except EXIT_RET.
 /// In particular, reject guard exits, polls, traps, nested calls, counting
 /// and helpers that could observe the Context. The scalar x87 rounding
@@ -12,17 +29,25 @@ pub(super) fn eligible(r: &Region) -> bool {
         return false;
     }
     let mut returns = false;
-    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+    let mut terminal_spin = false;
+    for (b, op) in r
+        .blocks
+        .iter()
+        .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+    {
         match op {
-            Op::Const(_)
-            | Op::Param(_)
-            | Op::Bin(..)
-            | Op::Eqz(_)
-            | Op::Popcnt(_)
-            | Op::Select(..)
-            | Op::Load { .. }
-            | Op::Store { .. } => {}
-            Op::X87(_) if !op.is_helper() => {}
+            _ if scalar(op) => {}
+            // A backward jump to a shared RET can insert a loop counter.
+            // A single counter in a terminal block can run at most once
+            // per invocation, so it cannot reach the spin helper.
+            Op::Spin(false)
+                if !terminal_spin
+                    && !b.ops.iter().any(|op| {
+                        matches!(op, Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)))
+                    }) =>
+            {
+                terminal_spin = true;
+            }
             Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
             Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
                 returns = true;
@@ -33,54 +58,210 @@ pub(super) fn eligible(r: &Region) -> bool {
     returns
 }
 
-/// Inline a repeated direct target and a few small integer leaves in
-/// multi-call functions. Bound the cloned IR, and break ties by guest PC
+const GUARDED_BLOCKS: usize = 10;
+
+/// Some small integer helpers call out on only one path, e.g. a
+/// character write that flushes a buffer. Require a direct nonrecursive
+/// call with a continuation, an independent RET path and forward edges.
+/// Only the nested call can observe its inlined caller's depth.
+pub(super) fn guarded(r: &Region) -> bool {
+    if r.split || r.blocks.len() > GUARDED_BLOCKS {
+        return false;
+    }
+    let Some(&(_, entry)) = r.entries.iter().find(|&&(pc, _)| pc == r.pc) else {
+        return false;
+    };
+    let mut bypass = [false; GUARDED_BLOCKS];
+    bypass[entry as usize] = true;
+    let mut returns = false;
+    let mut call = false;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Store { .. } => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.poll.is_none() && e.to as usize > i =>
+                {
+                    bypass[e.to as usize] |= bypass[i];
+                }
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
+                    returns |= bypass[i];
+                }
+                Op::Call(c)
+                    if !call
+                        && c.cont.is_some_and(|to| to as usize > i)
+                        && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t != r.pc) =>
+                {
+                    call = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    call && returns
+}
+
+/// A straight-line wrapper has a single direct call and a continuation
+/// ending in RET. Unlike a guarded helper this frame is always counted
+/// in the Context depth when we inline it.
+fn wrapper_target(r: &Region) -> Option<u32> {
+    let [body, ret] = r.blocks.as_slice() else {
+        return None;
+    };
+    let (Op::Call(c), prefix) = body.ops.split_last()? else {
+        return None;
+    };
+    let (Op::Br(Target::Out(x)), suffix) = ret.ops.split_last()? else {
+        return None;
+    };
+    let Op::Const(pc) = body.ops[c.exit.pc as usize] else {
+        return None;
+    };
+    (!r.split
+        && r.entries.contains(&(r.pc, 0))
+        && c.cont == Some(1)
+        && x.kind == EXIT_RET
+        && prefix.iter().chain(suffix).all(scalar))
+    .then_some(pc)
+}
+
+/// Clone at most two wrappers followed by one small eligible leaf.
+/// Require the whole chain to resolve, excluding cycles and side entries.
+fn wrappers<'a>(
+    caller: &Region,
+    by_pc: &HashMap<u32, &'a Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+) -> Option<Vec<&'a Region>> {
+    let mut pc = wrapper_target(caller)?;
+    let mut chain = Vec::new();
+    for _ in 0..3 {
+        let &r = by_pc.get(&pc)?;
+        let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        if pc == caller.pc || r.pc != pc || cost > 224 || resolve(pc) != Some(format!("tcc_{pc:x}"))
+        {
+            return None;
+        }
+        chain.push(r);
+        if r.blocks.len() == 1 {
+            let limit = if vec_mask(r) == 0 { 192 } else { 96 };
+            return (chain.len() > 1 && cost <= limit && eligible(r)).then_some(chain);
+        }
+        pc = wrapper_target(r)?;
+    }
+    None
+}
+
+/// Inline repeated direct targets and small integer leaves. Include a
+/// guarded helper when a backward edge spans its call, as in a character
+/// output loop. Bound the cloned IR, and break ties by guest PC
 /// for stable cache keys. Single-site x87 bodies can be large after lowering.
 pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
 ) -> Vec<&'a Region> {
-    if caller.split || caller.blocks.len() > 128 {
+    if caller.blocks.len() > 384 {
         return Vec::new();
     }
     let mut sites = std::collections::BTreeMap::new();
     let mut calls = 0;
-    for b in &caller.blocks {
+    let mut back_edges = Vec::new();
+    for (i, b) in caller.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
                 Op::Count(_) => return Vec::new(),
                 Op::Call(c) => {
                     calls += 1;
                     if let Op::Const(pc) = b.ops[c.exit.pc as usize] {
-                        *sites.entry(pc).or_insert(0usize) += 1;
+                        sites.entry(pc).or_insert_with(Vec::new).push(i);
                     }
+                }
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to as usize <= i => {
+                    back_edges.push(e.to as usize..=i);
                 }
                 _ => {}
             }
         }
     }
-    if calls < 2 {
+    // A short wrapper can pass arguments straight on to a leaf and
+    // continue processing them after it returns. Keep the depth check,
+    // but let LLVM see through the intervening CPU state transfers.
+    let chain = calls == 1
+        && caller.blocks.len() == 2
+        && matches!(caller.blocks[0].ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
+        && matches!(caller.blocks[1].ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET);
+    if chain && let Some(wrappers) = wrappers(caller, by_pc, resolve) {
+        return wrappers;
+    }
+    if !chain && calls < 2 && back_edges.is_empty() {
         return Vec::new();
     }
     let mut candidates = Vec::new();
-    for (pc, n) in sites {
+    let mut budget = 3072;
+    let direct_calls = sites.values().map(Vec::len).sum::<usize>();
+    for (pc, blocks) in sites {
+        let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
-        if pc == caller.pc || r.blocks.len() > 8 {
+        if pc == caller.pc || r.pc != pc {
             continue;
         }
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-        if cost > 512 || !eligible(r) {
+        // DivError and register reloads inflate a two-limb divide
+        // helper, but LLVM can remove most of them from a chain of
+        // divisions. Count the full cost and clone at most four sites.
+        if !caller.split
+            && caller.blocks.len() <= 128
+            && (2..=4).contains(&n)
+            && cost <= 896
+            && division::inline_pair(r)
+        {
+            budget = 4 * 896;
+            candidates.push((n, cost, false, r));
             continue;
         }
-        let small = r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0;
-        if n > 1 || small {
+        if r.blocks.len() > GUARDED_BLOCKS || cost > 512 {
+            continue;
+        }
+        if caller.split || caller.blocks.len() > 128 {
+            // Large dispatchers may call one helper from many cases.
+            // Permit just the majority direct target, with a separate
+            // expansion bound. Never clone a split callee or a sibling:
+            // a sibling entry may inherit flags from this chunk.
+            if n >= 8
+                && n * 2 > direct_calls
+                && cost <= 256
+                && n * cost <= 32768
+                && vec_mask(r) == 0
+                && eligible(r)
+                && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+            {
+                return vec![r];
+            }
+            continue;
+        }
+        let conditional = blocks
+            .iter()
+            .any(|i| back_edges.iter().any(|range| range.contains(i)))
+            && guarded(r);
+        let single = chain && r.blocks.len() == 1;
+        if !conditional && ((calls < 2 && !single) || !eligible(r)) {
+            continue;
+        }
+        let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
+        // A lone x87 target also brings its outlined slow path.
+        if n > 1 || small || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
     }
     candidates.sort_by_key(|&(n, cost, _, _)| (std::cmp::Reverse(n), cost));
     let mut leaves = Vec::new();
-    let mut budget = 3072;
     let mut large = false;
     for (n, cost, small, r) in candidates {
         // Only the ordinary tcc wrapper for this exact primary entry.
@@ -100,13 +281,51 @@ pub(super) fn select<'a>(
     leaves
 }
 
+/// A private frame lets SROA forward a pure leaf's outputs to the
+/// continuation. Transfer-loop callbacks also have room for x87 state.
+/// Exclude callers with implicit register observers.
+pub(super) fn forwardable(r: &Region, leaves: &[&Region], callback: bool) -> Vec<u32> {
+    if leaves.is_empty()
+        || leaves.iter().any(|l| l.pc == r.pc)
+        || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+            op.is_helper()
+                || matches!(
+                    op,
+                    Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. }
+                )
+                || matches!(op, Op::LoadState(off) | Op::StoreState(off, _) if *off <= S_FLAGS)
+        })
+    {
+        return Vec::new();
+    }
+    leaves
+        .iter()
+        .filter(|l| (vec_mask(l) == 0 || callback && vec_mask(l) == TC_X87) && eligible(l))
+        .map(|l| l.pc)
+        .collect()
+}
+
 impl Lx<'_> {
+    pub(super) fn flush_regs(&mut self, args: &[String]) {
+        for (k, arg) in args.iter().enumerate() {
+            self.store_state(param_off(k as u32), arg);
+        }
+    }
+
     /// The normal call path has pushed the guest return address and
     /// committed the GPRs. The trampoline check precedes the flags reset:
     /// a full stack or pending interrupt returns the target PC unchanged.
-    /// The body cannot observe depth, so the wrapper's balanced increment
-    /// and decrement cancel. Use the actual RET address even on an unwind.
-    pub(super) fn call_leaf(&mut self, me: &str, pc: u32, flags: V) {
+    /// Inline leaf bodies account for any skipped depth themselves.
+    /// General direct targets execute with a real frame and process
+    /// non-RET results through the same runtime path as the C entry.
+    pub(super) fn call_primary(
+        &mut self,
+        me: &str,
+        pc: u32,
+        flags: V,
+        leaf: bool,
+        expected: Option<u32>,
+    ) {
         let blocked = self.fresh("blocked");
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));
         // The depth and interrupt bound are disjoint from guest bytes and
@@ -117,42 +336,109 @@ impl Lx<'_> {
             "  {me}offset = load i64, ptr @tcir_depth_off
   {me}dp = getelementptr i8, ptr %st, i64 {me}offset
   {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
-  {me}limitp = load ptr, ptr @tcir_depth_limit
-  {me}limit = load atomic volatile i32, ptr {me}limitp monotonic, align 4, !tbaa !9
+  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
         self.label(blocked.clone());
-        self.store_state(S_FLAGS, &self.val(flags));
+        self.restore_call_flags(flags);
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(run.clone());
         self.store_state(S_FLAGS, "0");
+        let regs = if self.private_regs {
+            "%leaf_regs"
+        } else {
+            "%st"
+        };
+        if !leaf {
+            let _ = writeln!(
+                self.body,
+                "  {me}deeper = add i32 {me}depth, 1\n  store i32 {me}deeper, ptr {me}dp, align 4, !tbaa !9"
+            );
+        }
+        let call = match expected {
+            Some(ret) => format!("@t_{pc:x}_ret(ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})"),
+            None => format!("@t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})"),
+        };
+        // Copy all physical slots (including stale ones) only on the
+        // resolved edge. Inlining removes untouched slots when TOP is known.
+        let scratch = self.private_regs
+            && self
+                .indirect
+                .iter()
+                .any(|r| r.pc == pc && vec_mask(r) == TC_X87);
+        let mask = TC_X87 | (8 << TC_DEPTH);
+        if scratch {
+            vec_copy_frame(
+                &mut self.body,
+                mask,
+                false,
+                &format!("{}out", &me[1..]),
+                true,
+            );
+        }
         let _ = writeln!(
             self.body,
-            "  {me}res = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 {pc})
-  {me}ret = trunc i64 {me}res to i32
-  br label %{join}"
+            "  {me}res = call i64 {call}
+  {me}ret = trunc i64 {me}res to i32"
         );
+        if scratch {
+            vec_copy_frame(&mut self.body, mask, true, &format!("{}in", &me[1..]), true);
+        }
+        let mut extra = String::new();
+        if leaf {
+            let _ = writeln!(self.body, "  br label %{join}");
+        } else {
+            self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+            let slow = self.fresh("finish");
+            let _ = writeln!(
+                self.body,
+                "  {me}kind = lshr i64 {me}res, 32
+  {me}normal = icmp eq i64 {me}kind, {EXIT_RET}
+  br i1 {me}normal, label %{join}, label %{slow}, !prof !5"
+            );
+            self.label(slow.clone());
+            let _ = writeln!(
+                self.body,
+                "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)
+  br label %{join}"
+            );
+            extra = format!(", [ {me}other, %{slow} ]");
+        }
         self.label(join);
         let _ = writeln!(
             self.body,
-            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]"
+            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]{extra}"
         );
+        if !leaf {
+            let _ = writeln!(
+                self.body,
+                "  store i32 {me}depth, ptr {me}dp, align 4, !tbaa !9"
+            );
+        }
     }
 }
 
-/// Match the 32-bit overflow flag expression built by `front::cur_flags`.
+/// Match 32-bit overflow tests from the front end.
 /// A signed ADD overflows when equal-sign operands give a different-sign
 /// result. SUB uses differing signs instead. Require the actual sum or
 /// difference of these operands, excluding ADC/SBB and narrower operations.
-pub(super) fn overflow(ops: &[Op], x: V, zero: V) -> Option<(&'static str, V, V)> {
+pub(super) fn overflow(ops: &[Op], x: V, y: V) -> Option<(&'static str, V, V)> {
     let binary = |v: V, kind| match ops[v as usize] {
         Op::Bin(k, a, b) if k == kind => Some((a, b)),
         _ => None,
     };
+    // IMUL sets CF and OF when the high half differs from the sign
+    // extension of the low half of the same signed product.
+    if let Some((a, b)) = binary(x, Bin::MulHS) {
+        let (lo, count) = binary(y, Bin::ShrS)?;
+        return (matches!(ops[count as usize], Op::Const(31))
+            && binary(lo, Bin::Mul) == Some((a, b)))
+        .then_some(("smul", a, b));
+    }
     let (both, sign) = binary(x, Bin::And)?;
     if !matches!(ops[sign as usize], Op::Const(0x8000_0000))
-        || !matches!(ops[zero as usize], Op::Const(0))
+        || !matches!(ops[y as usize], Op::Const(0))
     {
         return None;
     }
@@ -170,5 +456,77 @@ pub(super) fn overflow(ops: &[Op], x: V, zero: V) -> Option<(&'static str, V, V)
                 .then_some(("sadd", a, b))
         }
         _ => None,
+    }
+}
+
+/// The ADD ESP flags after a call normally depend only on parity. Check
+/// the complete expression for CF, OF, ZF and SF. Pass through the other
+/// term as-is, so even a noncanonical parity computation is preserved.
+fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
+    let bin = |v: V, kind| match ops[v as usize] {
+        Op::Bin(k, a, b) if k == kind => Some((a, b)),
+        _ => None,
+    };
+    let shift = |v, n| {
+        let (x, s) = bin(v, Bin::Shl)?;
+        matches!(ops[s as usize], Op::Const(k) if k == n).then_some(x)
+    };
+    let (sum, sp) = bin(carry, Bin::LtU)?;
+    let (a, imm) = bin(sum, Bin::Add)?;
+    if a != sp || !matches!(ops[sp as usize], Op::Param(6)) {
+        return None;
+    }
+    let Op::Const(delta @ 1..=0x7fff_ffff) = ops[imm as usize] else {
+        return None;
+    };
+    let (rest, of) = bin(packed, Bin::Or)?;
+    let (input, zero) = bin(shift(of, 11)?, Bin::Ne)?;
+    if overflow(ops, input, zero)? != ("sadd", sp, imm) {
+        return None;
+    }
+    let (zs, parity) = bin(rest, Bin::Or)?;
+    let (zf, sf) = bin(zs, Bin::Or)?;
+    let (sign, sf_zero) = bin(shift(sf, 7)?, Bin::Ne)?;
+    let (r, mask) = bin(sign, Bin::And)?;
+    if bin(shift(zf, 6)?, Bin::Eq)? != (sum, zero)
+        || sf_zero != zero
+        || r != sum
+        || !matches!(ops[mask as usize], Op::Const(0x8000_0000))
+    {
+        return None;
+    }
+    Some((sp, 0x8000_0000 - delta, parity))
+}
+
+impl Lx<'_> {
+    pub(super) fn stack_add_flags(&mut self, me: &str, x: V, y: V, start: usize) -> Option<()> {
+        let (sp, bound, parity) = stack_add(&self.r.blocks[self.bi].ops, x, y)?;
+        // An outlined window receives only its direct inputs. The
+        // expanded expression also needs the original SP and parity.
+        if (sp as usize) < start || (parity as usize) < start {
+            return None;
+        }
+        let (sp, parity, x, y) = (self.val(sp), self.val(parity), self.val(x), self.val(y));
+        // A positive immediate and a nonnegative SP below the bound make
+        // the sum positive and non-overflowing. Let LLVM sink the rest of
+        // the original flag expressions to the rare high/wrapping case.
+        let (low, high, join) = (
+            self.fresh("lowsp"),
+            self.fresh("highsp"),
+            self.fresh("spflags"),
+        );
+        let _ = writeln!(self.body,
+            "  {me}small = icmp ult i32 {sp}, {bound}\n  br i1 {me}small, label %{low}, label %{high}, !prof !5
+{low}:
+  br label %{join}
+{high}:
+  {me}full = or i32 {x}, {y}
+  br label %{join}");
+        self.label(join);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {parity}, %{low} ], [ {me}full, %{high} ]"
+        );
+        Some(())
     }
 }
