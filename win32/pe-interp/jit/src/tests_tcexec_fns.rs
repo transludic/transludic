@@ -3163,6 +3163,7 @@ fn tc_inline_leaf_vectors() {
         LEAF,
         b(|a| {
             let mut done = a.create_label();
+            a.add(esi, 5)?;
             a.test(ebx, ebx)?;
             a.jz(done)?;
             a.mov(dword_ptr(esp), ebx)?;
@@ -3178,6 +3179,7 @@ fn tc_inline_leaf_vectors() {
         false,
         &Default::default(),
     );
+    assert!(ll.contains("call i64 @t_1200(ptr %leaf_regs,"));
     assert!(ll.contains("resume_r0 ="));
     assert!(!ll.contains("vi_r0 ="));
     let Some(m) = load(
@@ -3194,6 +3196,7 @@ fn tc_inline_leaf_vectors() {
             unsafe { *m.limit = limit };
             ctx.cpu.regs.esp = STACK;
             ctx.cpu.regs.eax = 1234;
+            ctx.cpu.regs.esi = 100;
             ctx.cpu.regs.ebx = redirect;
             ctx.cpu.regs.ecx = 2;
             ctx.cpu.fpu.st_top = 8;
@@ -3203,6 +3206,17 @@ fn tc_inline_leaf_vectors() {
             ctx.memory.write::<f32>(DATA + 4, 0.0);
             let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
             assert_eq!((pc, ctx.unwinding), (target, target != DONE));
+            // On a blocked call the leaf never ran. On redirection only
+            // its first update is visible. The normal path crosses the
+            // fixed-to-windows transition between the two updates.
+            let calls = if limit == 0 {
+                0
+            } else if redirect != 0 {
+                1
+            } else {
+                2
+            };
+            assert_eq!(ctx.cpu.regs.esi, 100 + 5 * calls);
             assert_eq!(ctx.cpu64.xmm[0], 1234);
             assert_eq!(ctx.cpu.fpu.st_top, 7);
             assert_eq!(ctx.cpu.fpu.st[7], 1.0);

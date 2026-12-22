@@ -173,7 +173,37 @@ pub(super) fn select<'a>(
     leaves
 }
 
+/// Inside a call to a pure integer leaf the runtime cannot observe CPU
+/// registers. A private frame lets SROA forward the leaf's outputs to the
+/// continuation. Exclude callers with implicit register observers.
+pub(super) fn forwardable(r: &Region, leaves: &[&Region]) -> Vec<u32> {
+    if leaves.is_empty()
+        || leaves.iter().any(|l| l.pc == r.pc)
+        || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+            op.is_helper()
+                || matches!(
+                    op,
+                    Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. }
+                )
+                || matches!(op, Op::LoadState(off) | Op::StoreState(off, _) if *off <= S_FLAGS)
+        })
+    {
+        return Vec::new();
+    }
+    leaves
+        .iter()
+        .filter(|l| vec_mask(l) == 0 && eligible(l))
+        .map(|l| l.pc)
+        .collect()
+}
+
 impl Lx<'_> {
+    pub(super) fn flush_regs(&mut self, args: &[String]) {
+        for (k, arg) in args.iter().enumerate() {
+            self.store_state(param_off(k as u32), arg);
+        }
+    }
+
     /// The normal call path has pushed the guest return address and
     /// committed the GPRs. The trampoline check precedes the flags reset:
     /// a full stack or pending interrupt returns the target PC unchanged.
@@ -200,9 +230,14 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(run.clone());
         self.store_state(S_FLAGS, "0");
+        let regs = if self.private_regs {
+            "%leaf_regs"
+        } else {
+            "%st"
+        };
         let _ = writeln!(
             self.body,
-            "  {me}res = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 {pc})
+            "  {me}res = call i64 @t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})
   {me}ret = trunc i64 {me}res to i32
   br label %{join}"
         );

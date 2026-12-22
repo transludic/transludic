@@ -156,6 +156,9 @@ struct Lx<'a> {
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
+    /// Use the private register frame during one inlined integer call.
+    private_regs: bool,
+    can_forward: bool,
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
@@ -225,6 +228,9 @@ impl Lx<'_> {
     }
     /// The pointer and offset a state word is at: `%st`, or in tc functions the locals.
     fn sbase(&self, off: u32) -> (&'static str, u32) {
+        if self.private_regs && off <= S_FLAGS {
+            return ("%leaf_regs", off);
+        }
         match self.tc {
             Some(_) => tc_base(off),
             None => ("%st", off),
@@ -1800,10 +1806,18 @@ impl Lx<'_> {
         // x87 state. Keep it local across the call. Any exit before the
         // continuation must still write the caller's pending values.
         // A guarded helper may call out, even when its own mask is zero.
-        let defer = self.vmask != 0
-            && c.cont.is_some()
-            && inline.is_some_and(|r| vec_mask(r) == 0 && leaf::eligible(r));
-        if inline.is_some() || self.copy_flags.is_some() {
+        let integer =
+            c.cont.is_some() && inline.is_some_and(|r| vec_mask(r) == 0 && leaf::eligible(r));
+        let defer = self.vmask != 0 && integer;
+        let forward = self.can_forward && integer;
+        if forward {
+            self.private_regs = true;
+            for (k, &v) in c.exit.state.iter().enumerate() {
+                if k != 6 && k != P_FLAGS as usize {
+                    self.store_state(param_off(k as u32), &self.val(v));
+                }
+            }
+        } else if inline.is_some() || self.copy_flags.is_some() {
             // A primary entry clears flags. Only a rejected call or
             // dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
@@ -1860,6 +1874,13 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
             }
         }
+        let forwarded = forward.then(|| {
+            let args: Vec<_> = (0..NP as u32)
+                .map(|k| self.load_state(param_off(k)))
+                .collect();
+            self.private_regs = false;
+            args
+        });
         let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
         let _ = writeln!(
             self.body,
@@ -1868,6 +1889,9 @@ impl Lx<'_> {
         // On unwind leave the callee's state intact, committing only
         // deferred caller state. EXIT_UNWIND marks the Context (issue 2433).
         self.label(stop);
+        if let Some(args) = &forwarded {
+            self.flush_regs(args);
+        }
         if defer {
             vec_copy(
                 &mut self.body,
@@ -1904,6 +1928,9 @@ impl Lx<'_> {
                         "  br i1 {me}{guard}, label %{ready}, label %{resume}, !prof !5"
                     );
                     self.label(resume);
+                    if let Some(args) = &forwarded {
+                        self.flush_regs(args);
+                    }
                     if defer {
                         vec_copy(
                             &mut self.body,
@@ -1919,9 +1946,11 @@ impl Lx<'_> {
                     );
                     self.label(ready);
                 }
-                let mut args: Vec<_> = (0..NP as u32)
-                    .map(|k| self.load_state(param_off(k)))
-                    .collect();
+                let mut args: Vec<_> = forwarded.unwrap_or_else(|| {
+                    (0..NP as u32)
+                        .map(|k| self.load_state(param_off(k)))
+                        .collect()
+                });
                 if self.tail.is_some() {
                     // Only the normal return reaches here. The outer epilogue
                     // will compute its flags from its own pre-cleanup ESP.
@@ -2593,10 +2622,10 @@ fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
     changed
 }
 
-/// tc loads parameters from the CPU at every external entry and call
-/// continuation. Only ordinary edges can carry uncommitted values.
+/// External entries and ordinary call continuations load from the CPU.
+/// Internal edges and private leaf continuations can carry unsaved values.
 /// Invalidate a whole block if it can modify the CPU behind our back.
-fn dirty_params(r: &Region) -> Vec<u32> {
+fn dirty_params(r: &Region, forwarded: &[u32]) -> Vec<u32> {
     let mut dirty = vec![0; r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
     let mut work = Vec::new();
@@ -2607,6 +2636,14 @@ fn dirty_params(r: &Region) -> Vec<u32> {
                     let to = e.to as usize;
                     edges[i].push(to);
                     dirty[to] |= changed_args(block, &e.args);
+                }
+                Op::Call(c) if !forwarded.is_empty() => {
+                    if let Some(to) = c.cont
+                        && matches!(block.ops[c.exit.pc as usize], Op::Const(pc) if forwarded.contains(&pc))
+                    {
+                        // The call continuation receives values still in SSA.
+                        dirty[to as usize] = u32::MAX;
+                    }
                 }
                 Op::StoreState(off, _) if (0..NP as u32).any(|k| param_off(k) == *off) => {
                     dirty[i] = u32::MAX;
@@ -2645,6 +2682,14 @@ fn emit_with<'a>(
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
     let mut entry = String::new();
+    let forwarded = leaf::forwardable(r, leaves);
+    if !forwarded.is_empty() {
+        let _ = writeln!(
+            entry,
+            "  %leaf_regs = alloca [{} x i8], align 4",
+            S_FLAGS + 4
+        );
+    }
     let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
     let reusable = match sites {
         Some(sites) if !matches!(mode, EntryMode::OtherEntry) => indirect::reusable(r, sites),
@@ -2839,7 +2884,7 @@ fn emit_with<'a>(
         EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
         _ => Vec::new(),
     };
-    let dirty = tc.map(|_| dirty_params(r));
+    let dirty = tc.map(|_| dirty_params(r, &forwarded));
     for bi in 0..r.blocks.len() {
         let ops = &r.blocks[bi].ops;
         // LLVM's cost model treats the opaque SSE instructions as expensive.
@@ -2858,6 +2903,8 @@ fn emit_with<'a>(
             integer_leaf,
             reusable: &reusable,
             copy_flags: None,
+            private_regs: false,
+            can_forward: !forwarded.is_empty(),
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,
