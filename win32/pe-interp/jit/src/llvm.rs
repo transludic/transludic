@@ -1525,7 +1525,7 @@ impl Lx<'_> {
                     let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
                         self.vmask
                     } else {
-                        self.vmask & (TC_X87 | TC_LOCAL_ST)
+                        self.vmask & (TC_X87 | TC_LOCAL_ST | TC_DEPTH_MASK)
                     };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(
@@ -2007,6 +2007,8 @@ const TC_MM: u32 = 0xff00;
 /// st[0..8] for promotion. Dynamic indices and outlined helpers otherwise
 /// force LLVM to materialize full 64-byte copies at call boundaries.
 const TC_LOCAL_ST: u32 = 1 << 17;
+const TC_DEPTH: u32 = 18;
+const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
@@ -2065,7 +2067,8 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
         words.push(("%fcwb".into(), 0, "%vs", S_FCW, "i16"));
     }
     if mask & TC_LOCAL_ST != 0 {
-        for k in 0..8 {
+        let depth = (mask & TC_DEPTH_MASK) >> TC_DEPTH;
+        for k in 8 - depth..8 {
             words.push(("%st".into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
         }
     }
@@ -2443,8 +2446,10 @@ fn emit_with<'a>(
         );
     }
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if matches!(mode, EntryMode::Fixed(plan) | EntryMode::Directed(plan) if !plan.relative()) {
-        vmask |= TC_LOCAL_ST;
+    if let EntryMode::Fixed(plan) | EntryMode::Directed(plan) = mode
+        && !plan.relative()
+    {
+        vmask |= TC_LOCAL_ST | (plan.depth() << TC_DEPTH);
     }
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {

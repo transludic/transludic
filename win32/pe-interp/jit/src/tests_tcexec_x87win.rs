@@ -410,6 +410,9 @@ fn tc_x87_window_after_call() {
             let hot = ll.split("define internal").next().unwrap();
             assert_eq!(windows(hot), 0);
             assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+            // Only physical slot seven is touched on any fixed path.
+            assert!(hot.contains("%vin_l3 = getelementptr inbounds i8, ptr %vst, i64 56"));
+            assert!(!hot.contains("%vin_l4 ="));
         },
     );
 }

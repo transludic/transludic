@@ -353,6 +353,13 @@ impl Fixed {
         self.upper < 8
     }
 
+    /// With TOP = 8 at entry and after each call, lower is the maximum
+    /// number of slots occupied on any path, including popped stale slots.
+    pub(super) fn depth(&self) -> u32 {
+        debug_assert!(!self.relative());
+        self.lower as u32
+    }
+
     pub(super) fn guard(&self) -> String {
         if !self.relative() {
             return "%valid_top = icmp eq i32 %top, 8".into();
