@@ -1529,7 +1529,12 @@ fn tc_divide() {
         .into_iter()
         .map(|(name, body)| fun(&name, body, Vec::new()))
         .collect();
-    check("tc_divide", v, 32);
+    check_ir("tc_divide", v, 32, &Hooks::none(), false, |ll| {
+        assert!(
+            ll.lines()
+                .any(|l| l.contains("call i32 @tcir_divide_error(") && l.ends_with(") cold"))
+        );
+    });
 }
 
 /// No divide error goes back to the interpreter, as Rust mode never does: every div and idiv

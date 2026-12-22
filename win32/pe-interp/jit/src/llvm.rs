@@ -1607,10 +1607,12 @@ impl Lx<'_> {
                     self.fcw_note();
                     let tag = &me[1..];
                     vec_copy(&mut self.body, self.vmask, false, &format!("{tag}do"));
+                    // Mark only the exceptional call site cold. This keeps
+                    // the common declaration and its cache keys unchanged.
                     let (at, next) = (*at as i32, *next as i32);
                     let _ = writeln!(
                         self.body,
-                        "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op})\n  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
+                        "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op}) cold\n  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
                     );
                     // Unwinding: the runtime holds the state at the instruction (issue 2433).
                     self.label(unw);
