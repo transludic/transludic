@@ -868,3 +868,40 @@ fn tc_x87_window_short_difference() {
         |ll| assert!(ll.contains("label %single")),
     );
 }
+
+#[test]
+fn tc_x87_window_f32_roundtrip() {
+    let (name, body) = case("FSTP exact single and rounding corrections", |a| {
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        -0.0f64,
+        1.25,
+        1.0 + f64::EPSILON,
+        -1.0 - f64::EPSILON,
+        f32::from_bits(1) as f64,
+        (f32::from_bits(1) as f64) / 2.0,
+        f32::MAX as f64,
+        -f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0xfff1_2345_6789_abcd),
+    ];
+    let modes = [0x0c7f, 0x087f, 0x007f, 0x047f, 0x027f];
+    check_ir(
+        "tc_x87_window_f32_roundtrip",
+        vec![fun(&name, body, vec![])],
+        values.len() * modes.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                let f = &mut ctx.cpu.fpu;
+                f.st_top = 7;
+                f.control = modes[k / values.len()];
+                f.st[7] = values[k % values.len()];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("exact = fcmp oeq double")),
+    );
+}

@@ -702,10 +702,28 @@ impl Lx<'_> {
                 self.st_ptr(0, &format!("{me}p"));
                 let cw = self.load_state(S_FCW);
                 let (fix, join) = (self.fresh("f32rc"), self.fresh("f32j"));
+                // A PC=24 result normally fits exactly in a single. When
+                // it round-trips, neither RC nor NaN payload repair applies.
+                let exact = self.tc.is_some().then(|| self.fresh("f32done"));
+                let original = self.cur.clone();
+                let _ = writeln!(
+                    self.body,
+                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}d = bitcast i64 {me}w to double\n  {me}f = fptrunc double {me}d to float\n  {me}b0 = bitcast float {me}f to i32"
+                );
+                let mut result = me.to_owned();
+                if let Some(done) = &exact {
+                    result.push_str("adjusted");
+                    let round = self.fresh("f32round");
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}back = fpext float {me}f to double\n  {me}exact = fcmp oeq double {me}back, {me}d\n  br i1 {me}exact, label %{done}, label %{round}"
+                    );
+                    self.label(round);
+                }
                 let from = self.cur.clone();
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}d = bitcast i64 {me}w to double\n  {me}f = fptrunc double {me}d to float\n  {me}b0 = bitcast float {me}f to i32\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}nz = icmp ne i32 {me}rc, 0\n  br i1 {me}nz, label %{fix}, label %{join}"
+                    "  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}nz = icmp ne i32 {me}rc, 0\n  br i1 {me}nz, label %{fix}, label %{join}"
                 );
                 self.label(fix.clone());
                 let _ = writeln!(
@@ -715,8 +733,17 @@ impl Lx<'_> {
                 self.label(join);
                 let _ = writeln!(
                     self.body,
-                    "  {me}b = phi i32 [ {me}b0, %{from} ], [ {me}b2, %{fix} ]\n  {me}m = and i64 {me}w, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}m, 9218868437227405312\n  {me}h = lshr i64 {me}w, 32\n  {me}h2 = trunc i64 {me}h to i32\n  {me}s = and i32 {me}h2, -2147483648\n  {me}pl = lshr i64 {me}w, 29\n  {me}p2 = trunc i64 {me}pl to i32\n  {me}p3 = and i32 {me}p2, 8388607\n  {me}q0 = or i32 {me}s, 2143289344\n  {me}q = or i32 {me}q0, {me}p3\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
+                    "  {me}b = phi i32 [ {me}b0, %{from} ], [ {me}b2, %{fix} ]\n  {me}m = and i64 {me}w, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}m, 9218868437227405312\n  {me}h = lshr i64 {me}w, 32\n  {me}h2 = trunc i64 {me}h to i32\n  {me}s = and i32 {me}h2, -2147483648\n  {me}pl = lshr i64 {me}w, 29\n  {me}p2 = trunc i64 {me}pl to i32\n  {me}p3 = and i32 {me}p2, 8388607\n  {me}q0 = or i32 {me}s, 2143289344\n  {me}q = or i32 {me}q0, {me}p3\n  {result} = select i1 {me}nan, i32 {me}q, i32 {me}b"
                 );
+                if let Some(done) = exact {
+                    let _ = writeln!(self.body, "  br label %{done}");
+                    let rounded = self.cur.clone();
+                    self.label(done);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me} = phi i32 [ {me}b0, %{original} ], [ {result}, %{rounded} ]"
+                    );
+                }
             }
             X87::St0Lo | X87::St0Hi => {
                 self.st_ptr(0, &format!("{me}p"));
