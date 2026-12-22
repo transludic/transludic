@@ -130,21 +130,18 @@ pub fn GetNumberOfConsoleInputEvents(
     true
 }
 
-/// PeekConsoleInputA: *count is 0 (Wine stores the ioctl's size, 0, on failure too).
-// provenance: wine-informed dlls/kernelbase/console.c PeekConsoleInputW
-// Wine: dlls/kernelbase/console.c PeekConsoleInputA
+/// PeekConsoleInputA: the queued records, left queued (console_input.rs).
+// provenance: wine-informed dlls/kernelbase/console.c PeekConsoleInputA
+// Wine: dlls/kernelbase/console.c PeekConsoleInputA (ReadConsoleInputExA, NOREMOVE | NOWAIT)
 #[win32_derive::dllexport]
 pub fn PeekConsoleInputA(
     ctx: &mut Context,
-    _hConsoleInput: u32,
-    _lpBuffer: u32,
-    _nLength: u32,
+    hConsoleInput: u32,
+    lpBuffer: u32,
+    nLength: u32,
     lpNumberOfEventsRead: u32,
 ) -> bool {
-    if lpNumberOfEventsRead != 0 {
-        ctx.memory.write::<u32>(lpNumberOfEventsRead, 0);
-    }
-    fail(ERROR_INVALID_HANDLE)
+    super::console_input::peek_input_a(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
 /// ReadConsoleA: a length past INT_MAX is ERROR_NOT_ENOUGH_MEMORY with *count untouched (Wine,

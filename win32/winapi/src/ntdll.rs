@@ -661,6 +661,43 @@ pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
     STATUS_SUCCESS
 }
 
+/// RtlGetCurrentPeb: the process's PEB, TEB->Peb of the calling thread (kernel32 tests
+/// console.c reads ProcessParameters->ConsoleHandle and ConsoleFlags through it, 4585, 781).
+// provenance: wine-informed dlls/ntdll/process.c RtlGetCurrentPeb
+// Wine: dlls/ntdll/process.c RtlGetCurrentPeb (NtCurrentTeb()->Peb)
+#[win32_derive::dllexport]
+pub fn RtlGetCurrentPeb(ctx: &mut Context) -> u32 {
+    // TEB->Peb (offset 0x30 of the 32-bit TEB fs points at).
+    let fs = ctx.cpu.regs.fs_base;
+    crate::guest::bytes(&ctx.memory, fs.wrapping_add(0x30), 4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// RtlImageNtHeader: the NT headers of the image at `hModule` (its DOS header's e_lfanew), or
+/// NULL when there is no "MZ" there or no "PE\0\0" at e_lfanew, or the memory isn't readable.
+// provenance: wine-informed dlls/ntdll/loader.c RtlImageNtHeader
+// Wine: dlls/ntdll/loader.c RtlImageNtHeader (IMAGE_DOS_SIGNATURE, then IMAGE_NT_SIGNATURE at
+// e_lfanew; a page fault reading either is NULL)
+#[win32_derive::dllexport]
+pub fn RtlImageNtHeader(ctx: &mut Context, hModule: u32) -> u32 {
+    let read = |at: u32, len: usize| crate::guest::bytes(&ctx.memory, at, len);
+    if read(hModule, 2) != Some(b"MZ".as_slice()) {
+        return 0;
+    }
+    let Some(lfanew) = read(hModule.wrapping_add(0x3c), 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return 0;
+    };
+    let nt = hModule.wrapping_add(lfanew);
+    if read(nt, 4) != Some(b"PE\0\0".as_slice()) {
+        return 0;
+    }
+    nt
+}
+
 #[cfg(test)]
 #[path = "ntdll_sysinfo_tests.rs"]
 mod sysinfo_tests;
@@ -668,6 +705,10 @@ mod sysinfo_tests;
 #[cfg(test)]
 #[path = "ntdll_file_tests.rs"]
 mod file_tests;
+
+#[cfg(test)]
+#[path = "ntdll_rtlpeb_tests.rs"]
+mod rtlpeb_tests;
 
 /// The system memory figures as page counts, for NtQuerySystemInformation and
 /// NtQueryInformationProcess: kernel32's memory_status (GlobalMemoryStatusEx's made-up sizes,
