@@ -188,6 +188,8 @@ mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_minimize_focus;
+#[cfg(test)]
 mod tests_monitor_from;
 #[cfg(test)]
 mod tests_mouse_ll;
@@ -202,6 +204,8 @@ mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
 #[cfg(test)]
+mod tests_present_shown;
+#[cfg(test)]
 mod tests_raw_input_buffer;
 #[cfg(test)]
 mod tests_rawinput;
@@ -209,6 +213,8 @@ mod tests_rawinput;
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
+#[cfg(test)]
+mod tests_route_clock;
 #[cfg(test)]
 mod tests_screen_coords;
 #[cfg(test)]

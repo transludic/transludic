@@ -4432,8 +4432,11 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
 /// A frame read back for the window (native), shown with `show` once the device state is
 /// unlocked: showing it may hand the turn to another guest thread (gil.rs).
 pub enum Frame {
-    /// Nothing to show (in the browser, or the first frame natively).
+    /// Nothing to show (the first frame natively).
     None,
+    /// A frame shown in the browser's canvas (WebGL or WebGPU): nothing comes back, but it
+    /// counts as shown (user32 present_shown: the script's frame steps, the idle detector).
+    Shown,
     /// A frame presented but not read back: nothing wanted its pixels (headless; user32
     /// frame_pixels_wanted). It still counts as shown.
     Unread,
@@ -4485,25 +4488,33 @@ fn present_here(
             );
             gl.bind_framebuffer(FRAMEBUFFER, Some(frame_fbo));
         }
-        #[cfg(target_family = "wasm")]
-        {
+        // In the browser the page's canvas shows the frame (with no back buffer to show,
+        // `framebuffer` above returned None: nothing shown, nothing counted).
+        if crate::user32::shown_by_page() {
+            #[cfg(target_family = "wasm")]
             b.r.present();
-            Some(Frame::None)
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            use crate::opengl32::render::Late;
-            let mut frame = std::mem::take(&mut b.frame);
-            Some(match b.r.read_frame_late(&mut frame, wanted) {
-                Late::Read(w, h) => Frame::Pixels(frame, w, h),
-                late => {
-                    b.frame = frame;
-                    match late {
-                        Late::Unread(..) => Frame::Unread,
-                        _ => Frame::None,
+            Some(Frame::Shown)
+        } else {
+            // Never in the browser: there every frame is the page's.
+            #[cfg(target_family = "wasm")]
+            {
+                None
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                use crate::opengl32::render::Late;
+                let mut frame = std::mem::take(&mut b.frame);
+                Some(match b.r.read_frame_late(&mut frame, wanted) {
+                    Late::Read(w, h) => Frame::Pixels(frame, w, h),
+                    late => {
+                        b.frame = frame;
+                        match late {
+                            Late::Unread(..) => Frame::Unread,
+                            _ => Frame::None,
+                        }
                     }
-                }
-            })
+                })
+            }
         }
     })
     .flatten();
@@ -4514,6 +4525,7 @@ fn present_here(
 pub fn show(ctx: &mut Context, frame: Frame) {
     match frame {
         Frame::None => {}
+        Frame::Shown => crate::user32::present_shown(),
         Frame::Unread => crate::user32::present_unread(ctx),
         Frame::Pixels(frame, w, h) => {
             crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);

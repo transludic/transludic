@@ -16,6 +16,7 @@ pub(crate) mod xproc;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
 mod builtin_refs;
+mod byhandle_info;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
@@ -61,6 +62,7 @@ mod profile_wine;
 mod resource;
 mod seh;
 mod share;
+mod shortname;
 mod state;
 mod strings;
 mod sync;
@@ -127,10 +129,19 @@ mod unimpl;
 pub use unimpl::*;
 mod console_rect;
 pub use console_rect::*;
+mod console_cp;
+pub use console_cp::*;
+mod console_echo;
+mod console_inherit;
+pub use console_inherit::seed_inherited_console;
 mod sysinfo2;
 pub use sysinfo2::*;
 mod waitreg;
 pub use waitreg::*;
+mod hardlink;
+pub use hardlink::*;
+mod ntquery_file;
+pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_k32c;
 #[cfg(test)]
@@ -161,7 +172,21 @@ mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
+mod tests_console_child;
+#[cfg(test)]
+mod tests_console_cp;
+#[cfg(test)]
+mod tests_console_cp_nocon;
+#[cfg(test)]
+mod tests_console_cp_windows;
+#[cfg(test)]
+mod tests_console_echo;
+#[cfg(test)]
 mod tests_console_fixes;
+#[cfg(test)]
+mod tests_console_inherit;
+#[cfg(test)]
+mod tests_console_peb;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
@@ -195,6 +220,8 @@ mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
 #[cfg(test)]
+mod tests_find_altname;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
@@ -202,6 +229,10 @@ mod tests_format_sysmsg;
 mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_info;
+#[cfg(test)]
+mod tests_hardlink;
+#[cfg(test)]
+mod tests_hardlink2;
 #[cfg(test)]
 mod tests_heap_grow;
 #[cfg(test)]
@@ -217,6 +248,10 @@ mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_k32byhandle;
+#[cfg(test)]
+mod tests_k32byhandle2;
+#[cfg(test)]
 mod tests_k32con;
 #[cfg(test)]
 mod tests_k32e;
@@ -226,6 +261,10 @@ mod tests_k32e_cov;
 mod tests_k32e_r1;
 #[cfg(test)]
 mod tests_k32e_refused;
+#[cfg(test)]
+mod tests_k32ntquery;
+#[cfg(test)]
+mod tests_k32ntquery2;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]
@@ -265,6 +304,10 @@ mod tests_rsrc_bounds;
 #[cfg(test)]
 mod tests_share;
 #[cfg(test)]
+mod tests_shortname;
+#[cfg(test)]
+mod tests_shortname_overlay;
+#[cfg(test)]
 mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startupinfo;
@@ -280,6 +323,8 @@ mod tests_sweep3;
 mod tests_sync_alias;
 #[cfg(test)]
 mod tests_sync_open;
+#[cfg(test)]
+mod tests_sysproc;
 #[cfg(test)]
 mod tests_teblocale;
 #[cfg(test)]
@@ -300,6 +345,10 @@ mod tests_tlj6;
 mod tests_tlj_review;
 #[cfg(test)]
 mod tests_toolhelp;
+#[cfg(test)]
+mod tests_unc_long;
+#[cfg(test)]
+mod tests_unc_short;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]

@@ -71,7 +71,7 @@ fn update_skip(frames_left: u32, shot: bool) {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| envvar::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
     // A scripted wait for a pixel (until/tapuntil) looks at frames the step doesn't end with.
-    let probing = crate::user32::script::pixel_wanted().is_some();
+    let probing = crate::hooks::script_pixel_wanted().is_some();
     SKIP_DRAWS.store(
         !all && frames_left > 2 && !shot && !probing,
         Ordering::Relaxed,
@@ -148,7 +148,7 @@ impl Scan {
             float,
             cands: Vec::new(),
         };
-        let regions: Vec<(u32, u32)> = crate::kernel32::mappings()
+        let regions: Vec<(u32, u32)> = crate::hooks::mappings()
             .vec()
             .iter()
             .map(|m| (m.addr, m.size))
@@ -334,10 +334,8 @@ fn call_name(p: usize) -> &'static str {
 fn threads_json() -> String {
     // kernel32's thread objects: ended (exit code) and suspend counts.
     let mut known: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
-    for (_, o) in crate::kernel32::lock().objects.iter() {
-        if let crate::kernel32::Object::Thread(t) = o {
-            known.insert(t.id, (t.exit_code, t.suspend.get()));
-        }
+    for t in crate::hooks::thread_objects() {
+        known.insert(t.id, (t.exit_code, t.suspend));
     }
     let mut items = Vec::new();
     for s in CALLS.iter() {
@@ -538,7 +536,7 @@ impl Bot {
                     let max_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or(5000u64);
                     let input = it.next().unwrap_or("").trim();
                     if !input.is_empty() {
-                        crate::user32::script::push(input);
+                        crate::hooks::script_push(input);
                     }
                     self.frames_left = frames.max(1);
                     self.frames_run = 0;
@@ -615,7 +613,7 @@ impl Bot {
                     self.send(&json, &[]);
                 }
                 "audio" => {
-                    let json = crate::dsound::bot_report();
+                    let json = crate::hooks::dsound_bot_report();
                     self.send(&json, &[]);
                 }
                 // `faked`: what winapi faked for the program so far (faked.rs's table).
@@ -683,13 +681,13 @@ pub fn init() {
 /// without the bot. Guest threads take turns in a fixed order (gil.rs `parked`) and hand over
 /// only at points the guest's own work decides: its blocking calls and yields, the
 /// interpreter's and JIT's back-edge spin checks (runtime interp.rs SPIN_EVERY), and coverage
-/// counts builds' instruction quantum. With THESEUS_VCLOCK=1 a run is then a function of its
-/// input (THESEUS_INPUT), so two runs or two builds can be compared frame by frame (deusex-web
-/// issue 2480). Returns whether it is on; logs its state once.
+/// counts builds' instruction quantum. Code translated without TC_COVERAGE=counts has no
+/// quantum: it hands over only at its calls, so a loop of it that makes none never lets
+/// another thread run (deusex-web issue 2614). With THESEUS_VCLOCK=1 a run is then a function
+/// of its input (THESEUS_INPUT), so two runs or two builds can be compared frame by frame
+/// (deusex-web issue 2480). Returns whether it is on; logs its state once.
 fn deterministic_init(bot: bool) -> bool {
-    let asked = envvar::var("THESEUS_DETERMINISTIC")
-        .ok()
-        .is_some_and(|v| !v.is_empty() && v != "0");
+    let asked = crate::gil::deterministic_asked();
     if !bot && !asked {
         log::info!("deterministic turns off (THESEUS_DETERMINISTIC unset or 0)");
         return false;
@@ -702,7 +700,11 @@ fn deterministic_init(bot: bool) -> bool {
     if !host::vclock::on() {
         log::warn!("{why} without THESEUS_VCLOCK=1: time runs at wall-clock speed");
     }
-    log::warn!("deterministic turns on ({why})");
+    log::warn!(
+        "deterministic turns on ({why}): hand-overs at blocking calls, yields, the interpreter's \
+         and JIT's back-edge spin checks and TC_COVERAGE=counts code's quantum; code translated \
+         without counts hands over only at its calls (no time slice)"
+    );
     crate::tfork::enable();
     crate::gil::first_thread();
     // A virtual CPU: every PREEMPT_BLOCKS instructions of guest code (coverage counts builds) the
@@ -1098,16 +1100,21 @@ mod tests {
         });
     }
 
-    /// Without THESEUS_DETERMINISTIC (or a bot) turns stay host-scheduled.
+    /// Without THESEUS_DETERMINISTIC (or a bot) turns stay host-scheduled: `init`, as
+    /// program::run calls it, turns nothing on.
     #[test]
     fn deterministic_turns_off_by_default() {
         in_own_process("bot::tests::deterministic_turns_off_by_default", || {
-            unsafe { envvar::remove_var("THESEUS_DETERMINISTIC") };
-            assert!(!super::deterministic_init(false));
+            unsafe {
+                envvar::remove_var("THESEUS_BOT");
+                envvar::remove_var("THESEUS_DETERMINISTIC");
+            }
+            super::init();
             assert!(!crate::gil::deterministic());
             unsafe { envvar::set_var("THESEUS_DETERMINISTIC", "0") };
-            assert!(!super::deterministic_init(false));
+            super::init();
             assert!(!crate::gil::deterministic());
+            assert!(!super::on());
         });
     }
 
@@ -1118,7 +1125,8 @@ mod tests {
     /// interpreter's back-edge check, runtime interp.rs SPIN_EVERY). A and B were created in
     /// that order, but A's host thread starts late, so B's asks for the turn first: host order
     /// B A (as host-scheduled turns would run them), creation order A B. By the definition the
-    /// log is M A B repeated, in every round and every run. The sleeps only vary the host's
+    /// log is M A B repeated, in every round and every run. The switch is turned on as
+    /// program::run does, through `init` without THESEUS_BOT. The sleeps only vary the host's
     /// timing; nothing is asserted about time. A deadlock ends at in_own_process's watchdog
     /// (THESEUS_OWN_PROCESS_TIMEOUT).
     #[test]
@@ -1127,11 +1135,15 @@ mod tests {
             "bot::tests::deterministic_switch_fixes_the_turn_order",
             || {
                 unsafe {
+                    envvar::remove_var("THESEUS_BOT");
                     envvar::set_var("THESEUS_DETERMINISTIC", "1");
                     envvar::set_var("THESEUS_VCLOCK", "1");
                 }
-                assert!(super::deterministic_init(false));
-                assert!(crate::gil::deterministic());
+                super::init();
+                assert!(
+                    crate::gil::deterministic(),
+                    "init turns the switch on without a bot"
+                );
                 assert!(!super::on(), "no bot without THESEUS_BOT");
                 const N: usize = 12;
                 let jitter = |who: usize, i: usize| {

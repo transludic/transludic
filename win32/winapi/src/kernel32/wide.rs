@@ -570,8 +570,12 @@ pub fn SetFileTime(
     true
 }
 
-/// BY_HANDLE_FILE_INFORMATION for an open file: its size, a normal file's attributes, one
-/// link, and zero times (GetFileTime), volume serial number and file index.
+/// BY_HANDLE_FILE_INFORMATION for an open file: the attributes, times and size the file
+/// information classes report (byhandle_info.rs FileFacts: Wine reads them through
+/// FileAllInformation), one link, and the volume serial number and file index
+/// GetVolumeInformation and GetFileInformationByHandleEx FileIdInfo report.
+// Wine: dlls/kernelbase/file.c GetFileInformationByHandle (FileAllInformation and
+// FileFsVolumeInformation: dwVolumeSerialNumber, nFileIndexHigh/Low from IndexNumber)
 #[win32_derive::dllexport]
 pub fn GetFileInformationByHandle(
     ctx: &mut Context,
@@ -582,41 +586,57 @@ pub fn GetFileInformationByHandle(
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
-    let len = {
-        let mut kernel32 = lock();
-        let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
-            return false;
-        };
-        let pos = file.stream_position().unwrap_or(0);
-        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(pos));
-        len
-    };
     if lpFileInformation.addr < 0x1000 {
         return false;
     }
+    // A regular file is FILE_ATTRIBUTE_ARCHIVE (tools/wineprobe/kernel32_k32cov.c), plus
+    // READONLY once set; a directory (opened with FILE_FLAG_BACKUP_SEMANTICS)
+    // FILE_ATTRIBUTE_DIRECTORY, size 0 (kernel32 tests file.c test_CreateFileA 1436-1442); the
+    // times are GetFileTime's (ntdll tests file.c test_file_stat_information 4553-4558 compares
+    // them with FileStatInformation's).
+    let path = super::file::handle_path(hFile.to_raw());
+    let facts = super::byhandle_info::FileFacts::of(hFile.to_raw(), path.as_deref());
     // Wine: dlls/kernelbase/file.c GetFileInformationByHandle stores the structure (a bad
     // pointer faults: guest::bad_pointer).
     let Some(info) = crate::guest::bytes_mut(&mut ctx.memory, lpFileInformation.addr, 52) else {
         crate::guest::bad_pointer("GetFileInformationByHandle", lpFileInformation.addr);
         return false;
     };
-    info.fill(0);
-    let mut put =
-        |offset: usize, value: u32| info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    // Wine: a regular file is FILE_ATTRIBUTE_ARCHIVE (tools/wineprobe/kernel32_k32cov.c); a
-    // directory (opened with FILE_FLAG_BACKUP_SEMANTICS) FILE_ATTRIBUTE_DIRECTORY, size 0
-    // (kernel32 tests file.c test_CreateFileA 1436-1442).
-    let dir = super::file::handle_path(hFile.to_raw()).is_some_and(|p| host::fs::is_dir(&p));
-    let (attrs, len) = if dir {
-        (FILE_ATTRIBUTE_DIRECTORY, 0)
-    } else {
-        (FILE_ATTRIBUTE_ARCHIVE, len)
-    };
-    put(0, attrs); // dwFileAttributes; then three FILETIMEs
-    put(32, (len >> 32) as u32); // nFileSizeHigh (after dwVolumeSerialNumber)
-    put(36, len as u32);
-    put(40, 1); // nNumberOfLinks
+    if !facts.is_dir {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "NumberOfLinks (GetFileInformationByHandle) is always 1: the host layer reports no link counts"
+        );
+    }
+    let index = path.as_deref().map_or(1, super::byhandle_info::file_id);
+    // BY_HANDLE_FILE_INFORMATION in order: dwFileAttributes; ftCreationTime, ftLastAccessTime,
+    // ftLastWriteTime; dwVolumeSerialNumber (ntdll tests file.c test_file_id_information
+    // 4446-4456, passing on Windows: the serial and index are FileIdInfo's VolumeSerialNumber
+    // and FileId, issue 2536); nFileSizeHigh/Low; nNumberOfLinks; nFileIndexHigh/Low.
+    let mut bytes = Vec::with_capacity(52);
+    bytes.extend_from_slice(&facts.attributes.to_le_bytes());
+    for time in facts.times {
+        bytes.extend_from_slice(&time.to_le_bytes());
+    }
+    for v in [
+        facts.volume_serial,
+        (facts.len >> 32) as u32,
+        facts.len as u32,
+        1,
+        (index >> 32) as u32,
+        index as u32,
+    ] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Err(e) = super::byhandle_info::put(info, 0, &bytes) {
+        log::warn!(
+            "GetFileInformationByHandle: structure of {} bytes didn't fit",
+            bytes.len()
+        );
+        set_last_error(e);
+        return false;
+    }
     true
 }
 
@@ -655,18 +675,46 @@ pub(super) fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
         dwReserved0: 0,
         dwReserved1: 0,
         cFileName,
-        cAlternateFileName: [0; 14],
+        cAlternateFileName: alt_name_w(&entry.alt),
     }
 }
 
+/// WIN32_FIND_DATAW's cAlternateFileName: the short name (at most 12 characters), NUL
+/// terminated. Wine: dlls/kernelbase/file.c FindNextFileW copies the directory entry's ShortName.
+fn alt_name_w(alt: &str) -> [u16; 14] {
+    let mut out = [0u16; 14];
+    for (slot, u) in out.iter_mut().zip(alt.encode_utf16().take(13)) {
+        *slot = u;
+    }
+    out
+}
+
+// Wine: dlls/kernelbase/file.c FindFirstFileW (FindFirstFileExW at FindExInfoStandard)
 #[win32_derive::dllexport]
 pub fn FindFirstFileW(
     ctx: &mut Context,
     lpFileName: Ptr<u16>,
     lpFindFileData: Ptr<WIN32_FIND_DATAW>,
 ) -> crate::HANDLE {
+    find_first_w(ctx, lpFileName, lpFindFileData, false)
+}
+
+/// FindFirstFileW, and FindFirstFileExW at `basic` FindExInfoBasic, whose entries (this one and
+/// FindNextFileW's) have no cAlternateFileName (Wine: dlls/kernelbase/file.c FindNextFileW
+/// clears it for FindExInfoBasic; kernel32 tests file.c 3009 CHECK_LEVEL).
+pub(super) fn find_first_w(
+    ctx: &mut Context,
+    lpFileName: Ptr<u16>,
+    lpFindFileData: Ptr<WIN32_FIND_DATAW>,
+    basic: bool,
+) -> crate::HANDLE {
     let pattern = wstr(ctx, lpFileName);
-    let entries = find_entries(&pattern);
+    let mut entries = find_entries(&pattern);
+    if basic {
+        for e in &mut entries {
+            e.alt.clear();
+        }
+    }
     let Some(first) = entries.first() else {
         return crate::HANDLE::invalid();
     };

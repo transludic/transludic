@@ -598,6 +598,21 @@ pub fn NtCreateFile(
     status
 }
 
+/// NtQueryInformationFile: an open file's information class into `buffer`, Status and
+/// Information in `io` (kernel32/ntquery_file.rs).
+// Wine: dlls/ntdll/unix/file.c NtQueryInformationFile
+#[win32_derive::dllexport]
+pub fn NtQueryInformationFile(
+    ctx: &mut Context,
+    handle: u32,
+    io: u32,
+    buffer: u32,
+    length: u32,
+    class: u32,
+) -> u32 {
+    crate::kernel32::nt_query_information_file(ctx, handle, io, buffer, length, class)
+}
+
 /// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
 /// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
@@ -692,7 +707,8 @@ const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 /// granularity, user addresses 0x10000..=0x7ffeffff (GetSystemInfo's), one processor.
 /// SystemPerformanceInformation (2): at least sizeof (312); zero but AvailablePages,
 /// TotalCommittedPages and TotalCommitLimit (Wine's get_performance_info fills only those and
-/// IdleTime). Other classes: STATUS_INVALID_INFO_CLASS, Wine's default. *ret_len is the
+/// IdleTime). SystemProcessInformation (5): kernel32 toolhelp.rs system_process_info.
+/// Other classes: STATUS_INVALID_INFO_CLASS, Wine's default. *ret_len is the
 /// class's size (0 for an unknown class), whatever the result.
 // Wine: dlls/ntdll/unix/system.c NtQuerySystemInformation, get_performance_info;
 // dlls/ntdll/unix/virtual.c virtual_get_system_info
@@ -742,10 +758,11 @@ pub fn NtQuerySystemInformation(
             };
             (status, len)
         }
+        5 => crate::kernel32::system_process_info(ctx, info, size), // SystemProcessInformation
         _ => {
             crate::faked::faked!(
                 "ntdll",
-                "NtQuerySystemInformation: only the basic and performance classes: STATUS_INVALID_INFO_CLASS"
+                "NtQuerySystemInformation: only the basic, performance and process classes: STATUS_INVALID_INFO_CLASS"
             );
             (STATUS_INVALID_INFO_CLASS, 0)
         }

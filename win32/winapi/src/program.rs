@@ -18,6 +18,8 @@ use crate::kernel32;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::modules::set_modules_for_tests;
 use crate::modules::{InitState, MODULES, Module, base_name, normalize, stem};
+
+pub mod hooks;
 pub use crate::modules::{bases, find_by_base, find_by_name, is_loaded, module_of};
 
 /// GetModuleHandle of a translated module: its handle once it is loaded, after any load another
@@ -469,6 +471,7 @@ pub fn run(
 ) {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
+    hooks::install_all();
     crate::trace::init(&host::trace_spec());
     // THESEUS_LIFT=0: lifted replacements of hooked functions off, the translations run (A/B of
     // one build, natively or on the web).
@@ -613,6 +616,8 @@ pub fn run(
     lock.init_process(&mut ctx);
     drop(lock);
     kernel32::set_startup_dir();
+    // A child's console, copied from its parent's (kernel32/console_inherit.rs).
+    kernel32::seed_inherited_console(&mut ctx);
     #[cfg(feature = "x64")]
     crate::data_imports::bind(&mut ctx);
     {
@@ -1082,11 +1087,16 @@ mod tests {
                 }];
                 static DONE: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
+                let (entered, in_dllmain) = std::sync::mpsc::channel();
                 let loader = std::thread::spawn(move || {
                     let mut ctx = crate::test_util::context();
                     ctx.thread_id = 1;
                     crate::test_util::ON_CALLBACK.with(|cb| {
-                        *cb.borrow_mut() = Some(Box::new(|ctx: &mut Context, _, _| {
+                        *cb.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _, _| {
+                            let _ = entered.send(());
+                            // Time for a GetModuleHandle that doesn't wait to come back before
+                            // DllMain returns (and fail below); one that waits passes however
+                            // long this is.
                             std::thread::sleep(std::time::Duration::from_millis(300));
                             DONE.store(true, std::sync::atomic::Ordering::SeqCst);
                             ctx.cpu.regs.eax = 1;
@@ -1094,7 +1104,13 @@ mod tests {
                     });
                     load(&mut ctx, "a.dll")
                 });
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Thread 1 is in DllMain once it says so, not after a fixed sleep: on a loaded
+                // machine (buildq: nice 10, CPUWeight=1) it may not have started in 100 ms
+                // (issue 2569). The 60 s bound is only a hang guard for a load that never calls
+                // DllMain.
+                in_dllmain
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("thread 1 never reached A's DllMain");
                 let mut ctx = crate::test_util::context();
                 ctx.thread_id = 2;
                 assert_eq!(loaded_handle(&ctx, a), Some(0xa000));

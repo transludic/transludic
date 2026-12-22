@@ -15,7 +15,8 @@
 
 use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
-    ImportSection, Instruction as I, MemArg, MemoryType, Module, TypeSection, ValType,
+    ImportSection, Instruction as I, MemArg, MemoryType, Module, NameMap, NameSection, TypeSection,
+    ValType,
 };
 
 use crate::ir::*;
@@ -33,13 +34,16 @@ pub struct Options {
     pub shared: bool,
     /// Call "log" before each store (the difftest undoes them).
     pub log_stores: bool,
+    /// A name section: each region's function is `r_<head pc>` (for the perf map).
+    pub names: bool,
     /// The guest address of the code-page map (a byte per 4 KiB page, nonzero for a page of
     /// compiled code or the one before it): a store into such a page sets S_CW. Its low 20 bits
     /// must be 0 (a store's page number is ORed into it).
     pub code_map: Option<u32>,
 }
 
-pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
+/// The regions as one module (exports r0, r1, ...), and each one's function body size.
+pub fn emit_module(regions: &[&Region], o: &Options) -> (Vec<u8>, Vec<u32>) {
     let mut m = Module::new();
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32], [ValType::I32]); // regions, fallback
@@ -77,11 +81,23 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
     }
     m.section(&exports);
     let mut code = CodeSection::new();
+    let mut sizes = Vec::new();
     for r in regions {
-        code.function(&function(r, o));
+        let f = function(r, o);
+        sizes.push(f.byte_len() as u32);
+        code.function(&f);
     }
     m.section(&code);
-    m.finish()
+    if o.names {
+        let mut map = NameMap::new();
+        for (i, r) in regions.iter().enumerate() {
+            map.append(i as u32 + nimp, &format!("r_{:x}", r.pc));
+        }
+        let mut names = NameSection::new();
+        names.functions(&map);
+        m.section(&names);
+    }
+    (m.finish(), sizes)
 }
 
 struct Fx<'a> {

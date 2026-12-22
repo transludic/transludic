@@ -54,12 +54,13 @@ fn llc(ll: &str, name: &str) {
 pub(crate) fn both(r: &Region, name: &str) {
     verify(r).unwrap_or_else(|e| panic!("{name}: {e}"));
     for (log_stores, code_map) in [(false, None), (true, None), (false, Some(0xFFE0_0000))] {
-        let bytes = wasm::emit_module(
+        let (bytes, _) = wasm::emit_module(
             &[r],
             &wasm::Options {
                 guest_off: 0,
                 shared: false,
                 log_stores,
+                names: log_stores,
                 code_map,
             },
         );

@@ -379,6 +379,12 @@ pub(crate) fn walk(mut result: std::path::PathBuf, comps: &[String]) -> std::pat
                 }
             }
         }
+        // A short name (LONGDI~1) names the entry it is generated for, numbered over the merged
+        // view (overlay-only entries too), as GetShortPathName and FindFirstFile number them.
+        if let Some(long) = super::shortname::long_in_dir(&result, comp) {
+            result = result.join(long);
+            continue;
+        }
         result = direct; // may not exist, e.g. a file about to be created
     }
     result
@@ -887,6 +893,7 @@ pub(crate) fn nt_create_file(
     // FILE_OVERWRITE truncates whatever the access (open_fd opens the host file with
     // FILE_WRITE_DATA added; CreateFile's TRUNCATE_EXISTING wants GENERIC_WRITE itself). The
     // handle keeps only the access asked for there; here it can write too.
+    let asked = access;
     let access = if matches!(disp, D::TRUNCATE_EXISTING) {
         if access & WRITE_ACCESS == 0 {
             crate::faked::faked!(
@@ -906,6 +913,8 @@ pub(crate) fn nt_create_file(
     if h.is_invalid() {
         return (error_to_status(error), 0, 0);
     }
+    // The handle's access and mode are the NT open's (NtQueryInformationFile).
+    super::ntquery_file::note_nt_open(h.to_raw(), asked, options);
     let info = match (disposition, exists) {
         (0, true) => SUPERSEDED,
         (4 | 5, true) => OVERWRITTEN,
@@ -1283,7 +1292,7 @@ pub(super) fn create_file(
             // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
-            let handle = add_file_handle(file, &path, dwDesiredAccess);
+            let handle = add_file_handle(file, &path, dwDesiredAccess, dwFlagsAndAttributes);
             if dwFlagsAndAttributes & 0x4000_0000 != 0 {
                 // FILE_FLAG_OVERLAPPED: BindIoCompletionCallback takes only these (issue 1571).
                 super::iocb::note_overlapped(handle.to_raw());
@@ -1349,8 +1358,14 @@ pub(super) fn create_file(
     }
 }
 
-/// A handle to host file `file`, opened at `path` with `access` (handle_path, FILE_ACCESS).
-fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) -> crate::HANDLE {
+/// A handle to host file `file`, opened at `path` with `access` and `flags` (handle_path,
+/// FILE_ACCESS; the access and mode NtQueryInformationFile reports: ntquery_file.rs).
+fn add_file_handle(
+    file: host::fs::File,
+    path: &std::path::Path,
+    access: u32,
+    flags: u32,
+) -> crate::HANDLE {
     let handle = lock().objects.add(Object::File(file));
     FILE_PATHS
         .lock()
@@ -1362,6 +1377,7 @@ fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) ->
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
         .insert(handle.to_raw(), access);
+    super::ntquery_file::note_create_file(handle.to_raw(), access, flags);
     handle
 }
 
@@ -1429,7 +1445,7 @@ fn open_directory(
         Some((dir, Ok(file))) => {
             let opened_always = matches!(disposition, CreationDisposition::OPEN_ALWAYS);
             super::set_last_error(if opened_always { 183 } else { 0 });
-            add_file_handle(file, dir, access)
+            add_file_handle(file, dir, access, flags)
         }
         other => {
             if let Some((dir, Err(e))) = other {
@@ -2113,6 +2129,7 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     }
     if lock().objects.get(hObject).is_none() {
         super::share::forget(hObject.to_raw());
+        super::ntquery_file::forget(hObject.to_raw());
         // Outstanding directory change requests complete first: their completion packet or
         // BindIoCompletionCallback call needs the port/callback binding iocb::forget drops.
         super::dirchanges::forget(ctx, hObject.to_raw());
@@ -2232,6 +2249,9 @@ pub struct FindEntry {
     /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
     /// directory.
     pub times: [u64; 3],
+    /// The 8.3 short name (cAlternateFileName, shortname.rs); empty for a name that is a legal
+    /// 8.3 name already, and for "." and "..".
+    pub alt: String,
 }
 
 /// A FILETIME as WIN32_FIND_DATA's two DWORDs (low, high).
@@ -2276,9 +2296,20 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         dwReserved0: 0,
         dwReserved1: 0,
         cFileName,
-        cAlternateFileName: [0; 14],
+        cAlternateFileName: alt_name(&entry.alt),
         _pad: [0; 2],
     }
+}
+
+/// WIN32_FIND_DATAA's cAlternateFileName: the short name (ASCII, at most 12 characters), NUL
+/// terminated. Wine: dlls/kernelbase/file.c FindNextFileW copies the directory entry's ShortName
+/// (FindFirstFileA converts it, FILE_name_WtoA).
+fn alt_name(alt: &str) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    for (slot, b) in out.iter_mut().zip(alt.bytes().take(13)) {
+        *slot = b;
+    }
+    out
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c FindFirstFileExA
@@ -2551,10 +2582,23 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let root = named_root || (on_cd && guest.comps.is_empty());
     let dir = guest.host();
     let mut entries = Vec::new();
-    for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
-        if !dos_match(file_pattern, &entry.name) {
-            continue;
-        }
+    let listing = list_dir(&dir, overlay().map(|ov| (ov, initial_cwd())));
+    // A pattern that is a short name (LONGDI~1) finds the entry it names.
+    let alias = super::shortname::long_for_pattern(file_pattern, &listing);
+    let matched: Vec<&host::fs::DirEntry> = listing
+        .iter()
+        .filter(|e| dos_match(file_pattern, &e.name) || alias.as_deref() == Some(e.name.as_str()))
+        .collect();
+    // The short names (cAlternateFileName), numbered over the whole listing as GetShortPathName
+    // and opens number them (shortname.rs; Wine: dlls/ntdll/unix/file.c get_dir_data_entry's
+    // ShortName for a name that isn't 8.3), when a listed entry needs one.
+    let short = if matched.iter().any(|e| !super::lfile::is_8dot3(&e.name)) {
+        let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
+        super::shortname::short_names(&names)
+    } else {
+        Default::default()
+    };
+    for entry in matched {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
@@ -2565,7 +2609,8 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
             super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
         };
         entries.push(FindEntry {
-            name: entry.name,
+            alt: short.get(&entry.name).cloned().unwrap_or_default(),
+            name: entry.name.clone(),
             size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
             times,
@@ -2587,6 +2632,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         size: 0,
                         is_dir: true,
                         times: [0; 3],
+                        alt: String::new(),
                     },
                 );
             }

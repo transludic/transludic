@@ -18,11 +18,12 @@ pub mod bot {
         false
     }
     /// Deterministic turns (bot.rs `deterministic_init`) need gil.rs's parked turns: Linux
-    /// x86-64 only.
+    /// x86-64 only. Elsewhere the switch has no effect at all (gil::mode doesn't apply it
+    /// either), which this says.
     pub fn init() {
-        if host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0") {
+        if crate::gil::deterministic_asked() {
             log::warn!(
-                "THESEUS_DETERMINISTIC=1 ignored: deterministic turns are Linux x86-64 only"
+                "THESEUS_DETERMINISTIC=1 ignored: deterministic turns are Linux x86-64 only; threads keep THESEUS_THREADS's mode, in host order"
             );
         }
     }
@@ -74,6 +75,7 @@ mod handle;
 pub mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
+pub mod hooks;
 pub mod host_texture;
 pub mod idle;
 pub mod iids;
@@ -497,6 +499,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    program::hooks::install_all();
     crate::trace::init(&host::trace_spec());
 
     // Room for the program's image, its heaps and the flat pool games of this
@@ -538,6 +541,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let _ = long_mode;
     lock.init_process(&mut ctx);
     drop(lock);
+    // A child's console, copied from its parent's, as program::run's (kernel32/console_inherit.rs).
+    kernel32::seed_inherited_console(&mut ctx);
     #[cfg(feature = "x64")]
     data_imports::bind(&mut ctx);
     ctx
@@ -725,6 +730,21 @@ pub mod test_util {
         let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
         ctx.cpu.regs.esp = STACK;
         ctx
+    }
+
+    /// This thread's CPU time (user and system). A test's bound on how long a computation of
+    /// its own takes goes on this, not the wall clock: a loaded machine (buildq: nice 10,
+    /// CPUWeight=1) that deschedules the thread, or quiet.sh freezing the slice, adds wall time
+    /// but no CPU time (issue 2569).
+    #[cfg(unix)]
+    pub fn thread_cpu_time() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid timespec to fill; every unix has CLOCK_THREAD_CPUTIME_ID.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
     }
 
     /// Run `f` in a test process of its own, this test (`test`: its path, as
@@ -1037,6 +1057,8 @@ pub mod test_util {
             return;
         };
         assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+        // A hang guard only (issue 2569): the signal is the proof; loose, as gates run at the
+        // idle weight and quiet.sh may freeze them.
         assert!(start.elapsed() < std::time::Duration::from_secs(120));
     }
 
@@ -1167,6 +1189,8 @@ pub mod test_util {
         .unwrap();
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        // A hang guard only (issue 2569): the signal is the proof; loose, as gates run at the
+        // idle weight and quiet.sh may freeze them.
         assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 

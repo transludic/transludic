@@ -1388,15 +1388,28 @@ pub fn glReadPixels(
 }
 
 /// SwapBuffers with the compatibility front end current.
+// Wine: dlls/opengl32/wgl.c wglSwapBuffers, the export that calls this (opengl32/pixelformat.rs):
+// the current context's back buffer is presented.
+// provenance: wine-informed dlls/opengl32/wgl.c wglSwapBuffers
 pub fn swap_buffers(ctx: &mut Context) {
     crate::idle::progress(crate::idle::Progress::Frame);
     // A frame is a point where other threads get their turn: id Tech 4's map-load wipe
     // presents frames until its async thread (a waitable timer's) has advanced the tic count,
     // and that thread can't run while this one holds the turn.
     crate::gil::yield_now();
-    w(|f| f.swap());
-    #[cfg(not(target_family = "wasm"))]
-    crate::webgpu::native::show(ctx);
+    let presented = with(|f| f.swap()).is_some();
+    if crate::user32::shown_by_page() {
+        // In the browser the page shows the frame: it counts as presented (user32
+        // present_shown), as Direct3D 9's and opengl32's do (issue 2556). With no front end
+        // nothing was presented, and nothing counts.
+        if presented {
+            crate::user32::present_shown();
+        }
+    } else {
+        // Natively the player read the frame back at Present (webgpu/native.rs).
+        #[cfg(not(target_family = "wasm"))]
+        crate::webgpu::native::show(ctx);
+    }
     let _ = ctx;
 }
 
