@@ -58,6 +58,8 @@ mod tests_spin_edges;
 #[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
+mod tests_x87blockend;
+#[cfg(test)]
 mod tests_x87mode;
 #[cfg(test)]
 mod tests_x87nan;

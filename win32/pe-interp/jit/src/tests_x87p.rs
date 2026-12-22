@@ -52,13 +52,13 @@ fn bset(ctx: &mut Context) -> Cont {
 }
 static BLOCKS: &[(u32, ContFn)] = &[(BSET, bset)];
 
-type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+pub(crate) type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
 /// The multiplies `mul` does, 1 or 2.
 static MULS: AtomicUsize = AtomicUsize::new(1);
 
 /// fld [esi]; fmul [esi + 8] (MULS times); fstp [esi + `to`].
-fn mul(a: &mut CodeAssembler, to: i32) -> Result<(), IcedError> {
+pub(crate) fn mul(a: &mut CodeAssembler, to: i32) -> Result<(), IcedError> {
     a.fld(qword_ptr(esi))?;
     for _ in 0..MULS.load(Relaxed) {
         a.fmul(qword_ptr(esi + 8))?;
@@ -234,12 +234,17 @@ fn check(ctx: &Context, what: &str, cw0: u16, cw1: u16, bad: &mut Vec<String>) {
 /// `body` (a change of the control word between two multiplies: to the one at DATA + 24, in
 /// the environment at DATA + 0x40 (status word 0, so top 0; tag word all empty), or NEW_CW's)
 /// run in one region on each engine from each of CHANGES; the region falls back if `fallback`.
-fn changed_inside(name: &str, body: Body, fallback: bool) {
+pub(crate) fn changed_inside(name: &str, body: Body, fallback: bool) {
     let _serial = serial();
     each_muls(|| changed_inside_once(name, body, fallback));
 }
 
 fn changed_inside_once(name: &str, body: Body, fallback: bool) {
+    // The notices given (runtime::note_control), as an earlier test or run may have: a fldcw
+    // then leaves for the mode, not for a notice (front::EXIT_NOTE), whatever ran before.
+    for (_, cw) in CHANGES {
+        runtime::note_control(cw);
+    }
     let mut ctx = setup(body);
     assert_eq!(fallbacks(&ctx, CODE) > 0, fallback, "{name}: fallbacks");
     let mut bad = Vec::new();
