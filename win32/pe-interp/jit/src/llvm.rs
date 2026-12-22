@@ -167,6 +167,8 @@ struct Lx<'a> {
     /// target block -> (predecessor label, argument operands)
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
     late: HashMap<usize, leaf::LateFlags>,
+    cold_flags: Vec<usize>,
+    private_callbacks: &'a [bool],
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
@@ -3126,6 +3128,47 @@ fn emit_with<'a>(
     let callbacks = transfer
         && !forwarded.is_empty()
         && sites.is_some_and(|s| s.values().flatten().all(|l| forwarded.contains(&l.pc)));
+    // A pure integer callback can use the same private frame as a direct
+    // integer leaf. Check each site independently: a destructor elsewhere
+    // in this caller may need to run a nested call on the real Context.
+    let integer_sites = sites.filter(|_| !forwarded.is_empty() && vec_mask(r) == 0);
+    let mut private_callbacks = Vec::new();
+    if let Some(sites) = integer_sites {
+        private_callbacks.resize(r.blocks.len(), false);
+        for (&bi, bodies) in sites {
+            if bodies.iter().all(|l| forwarded.contains(&l.pc))
+                && let Some(Op::Call(c)) = r.blocks[bi].ops.last()
+                && let Some(next) = c.cont
+                && next as usize > bi
+                && matches!(
+                    r.blocks[bi].ops[c.exit.state[P_FLAGS as usize] as usize],
+                    Op::Param(P_FLAGS)
+                )
+            {
+                // A sole use in CALL lets the two kinds of cold exit
+                // each materialize the flags without a dominating copy.
+                let ops = &r.blocks[bi].ops;
+                // An earlier branch can feed another delayed flag PHI
+                // directly from this block's incoming flag word.
+                if ops.iter().any(|op| matches!(op, Op::BrIf(..) | Op::Br(_))) {
+                    continue;
+                }
+                let mut uses = 0;
+                for op in ops {
+                    x87win::inputs(op, |v| {
+                        if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
+                            uses += 1;
+                        }
+                    });
+                }
+                private_callbacks[bi] = uses == 1
+                    && r.blocks[next as usize].ops.iter().any(|op| {
+                        matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                        if e.poll.is_none() && e.to as usize == bi)
+                    });
+            }
+        }
+    }
     if callbacks || arithmetic {
         // Match the runtime layout for the complete x87 state. TOP is
         // pointer-sized on the target, with FCC and FCW immediately after.
@@ -3369,9 +3412,13 @@ fn emit_with<'a>(
         _ => None,
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
-    let dirty = tc
-        .filter(|_| self_loop.is_none())
-        .map(|_| dirty_params(r, &forwarded, callbacks));
+    let dirty = tc.filter(|_| self_loop.is_none()).map(|_| {
+        dirty_params(
+            r,
+            &forwarded,
+            callbacks || private_callbacks.contains(&true),
+        )
+    });
     let copy = match mode {
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
@@ -3413,7 +3460,9 @@ fn emit_with<'a>(
             by_pc: links.by_pc,
             dead_returns: links.dead_returns,
             guarded_return,
-            forward_callbacks: callbacks,
+            forward_callbacks: callbacks || private_callbacks.get(bi).copied().unwrap_or(false),
+            cold_flags: Vec::new(),
+            private_callbacks: &private_callbacks,
             forward_arithmetic: arithmetic,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
@@ -3494,7 +3543,7 @@ fn emit_with<'a>(
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);
         }
-        bodies.push(lx.body);
+        bodies.push((lx.body, lx.cold_flags));
     }
     let head = match (tc.is_some(), r.entries.is_empty()) {
         (true, _) if matches!(mode, EntryMode::Directed(_)) => format!(
@@ -3538,14 +3587,14 @@ fn emit_with<'a>(
         recurrence::SelfLoop::init(out);
     }
     let _ = writeln!(out, "{entry}");
-    for (bi, body) in bodies.iter().enumerate() {
+    for (bi, (body, cold_flags)) in bodies.iter().enumerate() {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
         for k in 0..NP {
             if k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
-                plan.emit(out, bi, inc);
+                plan.emit(out, bi, inc, cold_flags.is_empty());
                 continue;
             }
             if inc.is_empty() {
@@ -3562,7 +3611,20 @@ fn emit_with<'a>(
         if div_merges.contains(&bi) && !late.contains_key(&bi) {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
         }
-        out.push_str(body);
+        let mut start = 0;
+        for (i, &at) in cold_flags.iter().enumerate() {
+            out.push_str(&body[start..at]);
+            start = at;
+            if let Some(plan) = late.get(&bi) {
+                plan.cold_copy(out, r, i);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  %b{bi}_cold{i}_p{P_FLAGS} = add i32 %b{bi}_p{P_FLAGS}, 0"
+                );
+            }
+        }
+        out.push_str(&body[start..]);
     }
     let _ = writeln!(out, "}}\n");
     out.push_str(&slow);

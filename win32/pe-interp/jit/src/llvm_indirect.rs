@@ -397,7 +397,23 @@ impl Lx<'_> {
         if let Some(first) = self.copy_flags {
             self.ops(first as usize..flags as usize + 1, None);
         }
-        self.store_state(S_FLAGS, &self.val(flags));
+        // A loop backedge is emitted after this block. Record each
+        // cold use so it can receive its own flag expression once that
+        // edge is known. Sharing one expression hoists it above the switch.
+        if self.private_regs
+            && !self.indirect.is_empty()
+            && self.vmask == 0
+            && matches!(
+                self.r.blocks[self.bi].ops[flags as usize],
+                Op::Param(P_FLAGS)
+            )
+        {
+            let value = format!("%b{}_cold{}_p{P_FLAGS}", self.bi, self.cold_flags.len());
+            self.cold_flags.push(self.body.len());
+            self.store_state(S_FLAGS, &value);
+        } else {
+            self.store_state(S_FLAGS, &self.val(flags));
+        }
     }
 
     pub(super) fn invalidate_indirect(&mut self) {

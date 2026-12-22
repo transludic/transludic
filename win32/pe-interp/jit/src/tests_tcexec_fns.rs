@@ -4940,6 +4940,71 @@ fn tc_cached_leaf() {
         assert!(present(&mut ctx, LEAF, other));
     }
 
+    // Integer callbacks can keep register values private on a hit. A
+    // fallback must see the updated registers and return its changes.
+    {
+        let mut plain = regions.clone();
+        plain[0] = lower(
+            CODE,
+            b(|a| {
+                let mut again = a.create_label();
+                a.set_label(&mut again)?;
+                a.call(dword_ptr(eax * 4 + TABLE))?;
+                a.lea(eax, ptr(eax + 1))?;
+                a.dec(esi)?;
+                a.jnz(again)?;
+                a.ret()
+            }),
+        );
+        let plan = llvm::Indirect::new(&plain, &image, |_| true);
+        let by_pc = plain.iter().map(|r| (r.pc, r)).collect();
+        let (ll, _) = llvm::module_tc_linked(&plain[0], &by_pc, &resolve, false, &plan);
+        assert!(ll.contains("@t_1200(ptr %leaf_regs,"));
+        assert!(ll.contains("_cold0_old"), "{ll}");
+        assert!(ll.contains("_cold2_old"));
+        let Some(module) = load(&ll, &support, "tc_cached_int", &[CODE]) else {
+            return;
+        };
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            &[],
+            original,
+        );
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.lookup_func(LEAF).unwrap();
+        for (middle, end, count) in [(OTHER, DONE, 12), (REDIRECT, DONE - 4, 1)] {
+            ctx.unwinding = false;
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.eax = 0;
+            // The second case sees the signed overflow from DEC
+            // immediately before an indirect call that redirects.
+            ctx.cpu.regs.esi = if middle == REDIRECT { 0x8000_0000 } else { 3 };
+            ctx.cpu.regs.ecx = 0;
+            for (i, target) in [LEAF, middle, LEAF].into_iter().enumerate() {
+                ctx.memory.write::<u32>(TABLE + i as u32 * 4, target);
+            }
+            assert_eq!(
+                runtime::tcir::enter(&mut ctx, CODE, CODE, module.fns[0]),
+                end
+            );
+            assert_eq!(ctx.unwinding, end != DONE);
+            assert_eq!(ctx.cpu.regs.ecx, count);
+            if end == DONE {
+                assert_eq!(ctx.cpu.regs.esp, STACK + 4);
+                assert_eq!(ctx.cpu.regs.eax, 3);
+                assert_eq!(ctx.cpu.regs.esi, 0);
+            } else {
+                assert_eq!(ctx.cpu.regs.esp, STACK);
+                assert_eq!(ctx.cpu.regs.eax, 1);
+                assert_eq!(ctx.cpu.regs.esi, 0x7fff_ffff);
+                assert_eq!(ctx.cpu.flags & mask, Flags::OF | Flags::PF);
+            }
+        }
+    }
+
     // Fixed x87 transfers flush their stack before the guard. Only the
     // pure arithmetic may move, even if CALL overwrites the CMP input.
     let mut regions = regions;

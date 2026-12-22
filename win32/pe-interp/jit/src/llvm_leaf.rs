@@ -597,11 +597,27 @@ pub(super) struct LateFlags {
     source: usize,
     input: Option<String>,
     masked: Option<String>,
+    back: Edge,
     code: String,
 }
 
 impl LateFlags {
-    pub(super) fn emit(&self, out: &mut String, bi: usize, inc: &[(String, Vec<String>)]) {
+    pub(super) fn cold_copy(&self, out: &mut String, r: &Region, i: usize) {
+        let ops = &r.blocks[self.source].ops;
+        out.push_str(
+            &replay(ops, &self.back, self.masked.is_some(), &format!("_cold{i}"))
+                .unwrap()
+                .0,
+        );
+    }
+
+    pub(super) fn emit(
+        &self,
+        out: &mut String,
+        bi: usize,
+        inc: &[(String, Vec<String>)],
+        shared: bool,
+    ) {
         let mut raw = Vec::new();
         let mut edges = Vec::new();
         for (from, args) in inc {
@@ -648,7 +664,9 @@ impl LateFlags {
                 .collect::<Vec<_>>();
             let _ = writeln!(out, "  %b{bi}_saved = phi i32 {}", args.join(", "));
         }
-        out.push_str(&self.code);
+        if shared {
+            out.push_str(&self.code);
+        }
     }
 }
 
@@ -665,20 +683,18 @@ impl Lx<'_> {
             let Some(Op::Call(c)) = target.last() else {
                 return;
             };
-            let Op::Const(pc) = target[c.exit.pc as usize] else {
-                return;
+            let inline = match target[c.exit.pc as usize] {
+                Op::Const(pc) => self.leaves.iter().any(|l| l.pc == pc && eligible(l)),
+                _ => self.private_callbacks.get(to) == Some(&true) && c.cont == Some(self.bi as B),
             };
-            if !self.can_forward
-                || !self.leaves.iter().any(|l| l.pc == pc && eligible(l))
-                || !passed_flags(c.exit.state[P_FLAGS as usize])
-            {
+            if !self.can_forward || !inline || !passed_flags(c.exit.state[P_FLAGS as usize]) {
                 return;
             }
         }
         if !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned()) {
             return;
         }
-        if let Some((code, input)) = replay(&self.r.blocks[self.bi].ops, e, divide) {
+        if let Some((code, input)) = replay(&self.r.blocks[self.bi].ops, e, divide, "") {
             // Mask before the PHI so InstCombine can remove bits set by
             // the comparison. A handler can change every bit on resume.
             let masked = divide.then(|| {
@@ -698,6 +714,7 @@ impl Lx<'_> {
                     source: self.bi,
                     input: input.map(|v| self.val(v)),
                     masked,
+                    back: e.clone(),
                     code,
                 },
             );
@@ -709,7 +726,7 @@ impl Lx<'_> {
 /// incoming edge. Loads are never repeated: every nonconstant input must
 /// be carried by the edge. A loop testing against a memory operand
 /// may need one additional PHI for the value read before the branch.
-fn replay(ops: &[Op], e: &Edge, divide: bool) -> Option<(String, Option<V>)> {
+fn replay(ops: &[Op], e: &Edge, divide: bool, tag: &str) -> Option<(String, Option<V>)> {
     let mut input = None;
     let flags = e.args[P_FLAGS as usize];
     if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
@@ -717,6 +734,7 @@ fn replay(ops: &[Op], e: &Edge, divide: bool) -> Option<(String, Option<V>)> {
     }
     let prefix = format!("%b{}", e.to);
 
+    let mut code = String::new();
     let mut used = vec![flags];
     let mut copy = std::collections::BTreeSet::new();
     let mut names = HashMap::new();
@@ -733,6 +751,21 @@ fn replay(ops: &[Op], e: &Edge, divide: bool) -> Option<(String, Option<V>)> {
         } else if divide && input.is_none() && matches!(ops[v as usize], Op::Load { .. }) {
             input = Some(v);
             format!("{prefix}_saved")
+        } else if let Op::Param(k) = ops[v as usize] {
+            // A loop decrement carries the new value, while overflow
+            // also uses the original. The inverse wraps modulo 2^32.
+            let Op::Bin(Bin::Sub, a, b) = ops[e.args[k as usize] as usize] else {
+                return None;
+            };
+            let Op::Const(delta) = ops[b as usize] else {
+                return None;
+            };
+            if a != v {
+                return None;
+            }
+            let name = format!("{prefix}{tag}_old{v}");
+            let _ = writeln!(code, "  {name} = add i32 {prefix}_p{k}, {}", delta as i32);
+            name
         } else {
             // A full CMP materializes five flags in about 20 operations.
             // Count the actual slice, ignoring unrelated memory accesses.
@@ -745,11 +778,10 @@ fn replay(ops: &[Op], e: &Edge, divide: bool) -> Option<(String, Option<V>)> {
                 _ => return None,
             }
             copy.insert(v);
-            format!("{prefix}_late{v}")
+            format!("{prefix}{tag}_late{v}")
         };
         names.insert(v, name);
     }
-    let mut code = String::new();
     if copy.len() < 8 {
         return None;
     }
@@ -795,7 +827,7 @@ fn replay(ops: &[Op], e: &Edge, divide: bool) -> Option<(String, Option<V>)> {
     }
     let _ = writeln!(
         code,
-        "  {prefix}_p{P_FLAGS} = select i1 {prefix}_back, i32 {}, i32 {prefix}_raw",
+        "  {prefix}{tag}_p{P_FLAGS} = select i1 {prefix}_back, i32 {}, i32 {prefix}_raw",
         names[&flags]
     );
     Some((code, input))
