@@ -79,6 +79,47 @@ fn tc_x87_window_transfers() {
 }
 
 #[test]
+fn tc_x87_window_comparison_leaf() {
+    let (name, body) = case("ordered less-than from the x87 status", |a| {
+        let mut no = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 5)?;
+        a.jp(no)?;
+        a.mov(al, 1)?;
+        a.ret()?;
+        a.set_label(&mut no)?;
+        a.xor(al, al)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_comparison_leaf",
+        vec![fun(&name, body, vec![])],
+        16,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 4, 1, 0][k / 4];
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x047f, 0x0c7f][k / 4];
+                ctx.memory
+                    .write::<f64>(DATA, [-1.0, -0.0, 1.0, f64::NAN][k % 4]);
+                ctx.memory.write::<f64>(DATA + 8, 0.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (hot, cold) = ll.split_once("define internal").unwrap();
+            assert!(hot.contains("%origin = getelementptr double"));
+            assert!(hot.contains("fcond"));
+            assert!(!hot.contains("%pc_rc"));
+            assert_eq!(windows(hot), 0);
+            assert_eq!(windows(cold), 1);
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_state() {
     let (name, body) = case("callee reads CC and st, side exit and fallthrough", |a| {
         a.fld1()?;

@@ -345,6 +345,8 @@ impl Window {
 pub(super) struct Fixed {
     pub entry: usize,
     pub directed: bool,
+    /// Small comparison leaves use slots relative to the incoming TOP.
+    pub comparison: bool,
     tops: Vec<i32>,
     resume: Vec<Vec<B>>,
     lower: i32,
@@ -353,7 +355,7 @@ pub(super) struct Fixed {
 
 impl Fixed {
     pub(super) fn relative(&self) -> bool {
-        self.upper < 8
+        self.comparison || self.upper < 8
     }
 
     /// With TOP = 8 at entry and after each call, lower is the maximum
@@ -439,6 +441,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let mut recursive = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
+    let mut needs_control = false;
     let mut calls = 0;
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
@@ -475,6 +478,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 }
                 top += w.delta;
                 windows += 1;
+                needs_control |= w.needs_control(ops);
             }
             start = j + 1;
             if matches!(op, Op::Call(_)) {
@@ -519,12 +523,29 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
         && r.blocks.len() <= 16
         && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
         && Window::directed_ops(r.blocks.iter().flat_map(|b| &b.ops), true);
-    if !back_edge && !recursive && !directed && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8)
+    // Comparing and moving values does not use the rounding mode. Keep
+    // the comparison and its status branch together on the primary path
+    // so predicate() can reuse the floating condition instead of rebuilding
+    // it from the status word after an outlined-window join.
+    let comparison = !back_edge
+        && !needs_control
+        && (2..=8).contains(&r.blocks.len())
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 512
+        && r.blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::X87(X87::Com(_) | X87::Comi(_))));
+    if !back_edge
+        && !recursive
+        && !directed
+        && !comparison
+        && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8)
     {
         return None;
     }
     let tops = tops.into_iter().collect::<Option<_>>()?;
     Some(Fixed {
+        comparison,
         directed,
         resume,
         entry,
