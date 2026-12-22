@@ -294,7 +294,7 @@ pub(super) fn select<'a>(
 /// A private frame lets SROA forward a pure leaf's outputs to the
 /// continuation. Transfer-loop callbacks also have room for x87 state.
 /// Exclude callers with implicit register observers.
-pub(super) fn forwardable(r: &Region, leaves: &[&Region], callback: bool) -> Vec<u32> {
+pub(super) fn forwardable(r: &Region, leaves: &[&Region], with_x87: bool) -> Vec<u32> {
     if leaves.is_empty()
         || leaves.iter().any(|l| l.pc == r.pc)
         || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
@@ -310,7 +310,7 @@ pub(super) fn forwardable(r: &Region, leaves: &[&Region], callback: bool) -> Vec
     }
     leaves
         .iter()
-        .filter(|l| (vec_mask(l) == 0 || callback && vec_mask(l) == TC_X87) && eligible(l))
+        .filter(|l| (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && eligible(l))
         .map(|l| l.pc)
         .collect()
 }
@@ -376,8 +376,9 @@ impl Lx<'_> {
             && self
                 .indirect
                 .iter()
+                .chain(self.leaves.iter())
                 .any(|r| r.pc == pc && vec_mask(r) == TC_X87);
-        let mask = TC_X87 | (8 << TC_DEPTH);
+        let mask = TC_X87 | (8 << TC_DEPTH) | (self.vmask & TC_CHECK_CW);
         if scratch {
             vec_copy_frame(
                 &mut self.body,

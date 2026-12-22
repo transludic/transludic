@@ -172,6 +172,7 @@ struct Lx<'a> {
     private_regs: bool,
     can_forward: bool,
     forward_callbacks: bool,
+    forward_arithmetic: bool,
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
@@ -1924,8 +1925,11 @@ impl Lx<'_> {
             && !nested
             && target.is_none()
             && self.tail.is_none();
-        let defer = self.vmask != 0 && (integer || callback);
-        let forward = (self.can_forward && integer) || callback;
+        let arithmetic = self.forward_arithmetic
+            && c.cont.is_some()
+            && inline.is_some_and(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
+        let defer = self.vmask != 0 && (integer || callback || arithmetic);
+        let forward = (self.can_forward && integer) || callback || arithmetic;
         if forward {
             self.private_regs = true;
             for (k, &v) in c.exit.state.iter().enumerate() {
@@ -2457,7 +2461,16 @@ fn vec_copy_frame(out: &mut String, mask: u32, into: bool, tag: &str, private: b
             let _ = writeln!(out, "  store {lty} {wide}, ptr {lp}, align 4, !tbaa !2");
         } else {
             let _ = writeln!(out, "  {wide} = load {lty}, ptr {lp}, align 4, !tbaa !2");
-            if ty == "i16" {
+            // The fixed arithmetic copy checked these bits at entry and
+            // after every call. Propagate that fact to the inlined leaf
+            // so LLVM can discard its duplicate guard and cold call.
+            // PC's low bit and every other bit survive unchanged.
+            if private && lo == S_FCW && mask & TC_CHECK_CW != 0 {
+                let _ = writeln!(
+                    out,
+                    "  {v} = trunc i32 {wide} to i16\n  {v}mask = and i16 {v}, -3585\n  {narrow} = or i16 {v}mask, 512"
+                );
+            } else if ty == "i16" {
                 let _ = writeln!(out, "  {narrow} = trunc i32 {wide} to i16");
             }
             let _ = writeln!(out, "  store {ty} {narrow}, ptr {rp}, align {al}, !tbaa !2");
@@ -2878,11 +2891,20 @@ fn emit_with<'a>(
     let transfer = sites.is_some()
         && matches!(mode, EntryMode::Fixed(plan) if plan.transfer_call)
         && vec_mask(r) == TC_X87;
-    let forwarded = leaf::forwardable(r, leaves, transfer);
+    // Like comparison callbacks, a direct arithmetic leaf can use
+    // private registers. Require a fixed caller with a CW guard.
+    let arithmetic = sites.is_none()
+        && matches!(mode, EntryMode::Fixed(plan) if !plan.relative() && !plan.transfer_call)
+        && leaves
+            .iter()
+            .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l))
+        && vec_mask(r) == TC_X87;
+    let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic);
+    let arithmetic = arithmetic && !forwarded.is_empty();
     let callbacks = transfer
         && !forwarded.is_empty()
         && sites.is_some_and(|s| s.values().flatten().all(|l| forwarded.contains(&l.pc)));
-    if callbacks {
+    if callbacks || arithmetic {
         // Match the runtime layout for the complete x87 state. TOP is
         // pointer-sized on the target, with FCC and FCW immediately after.
         let _ = writeln!(
@@ -2935,6 +2957,10 @@ fn emit_with<'a>(
     {
         vmask |= if plan.transfer_call {
             TC_TOP_ONLY
+        } else if arithmetic {
+            // The leaf can touch slots below the caller's local depth,
+            // including stale popped values. Use the complete CPU stack.
+            TC_CHECK_CW
         } else {
             TC_CHECK_CW | (plan.local_depth() << TC_DEPTH)
         };
@@ -3135,6 +3161,7 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             guarded_return,
             forward_callbacks: callbacks,
+            forward_arithmetic: arithmetic,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,

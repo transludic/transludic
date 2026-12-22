@@ -3323,6 +3323,14 @@ fn tc_inline_leaf() {
         CODE,
         b(|a| {
             let mut again = a.create_label();
+            // Three windows make the caller guard TOP and CW. The leaf
+            // overwrites a stale slot left by the last pop.
+            for _ in 0..3 {
+                a.fld1()?;
+                a.fadd(qword_ptr(DATA))?;
+                a.fstp(st0)?;
+                a.fnstsw(word_ptr(DATA + 24))?;
+            }
             a.mov(ecx, 3)?;
             a.set_label(&mut again)?;
             a.call(LEAF as u64)?;
@@ -3352,23 +3360,42 @@ fn tc_inline_leaf() {
         );
         assert_eq!(ll.contains("define internal i64 @t_1200"), !exact);
         if !exact {
+            assert!(ll.contains("call i64 @t_1200(ptr %leaf_regs"));
             let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_math", &[CODE]) else {
                 return;
             };
-            for cw in [0x027f, 0x0e7f] {
+            for (cw, top, limit) in [
+                (0x027f, 8, 1),
+                (0x037f, 8, 1),
+                (0x0e7f, 8, 1),
+                (0x027f, 7, 1),
+                (0x027f, 8, 0),
+            ] {
+                unsafe { *m.limit = limit };
                 let mut ctx =
                     Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
                 ctx.cpu.regs.esp = STACK;
-                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.st_top = top;
+                ctx.cpu.fpu.st.fill(9.0);
                 ctx.cpu.fpu.control = cw;
                 ctx.memory.write::<u32>(STACK, DONE);
                 ctx.memory.write::<f64>(DATA, 1.0);
                 ctx.memory.write::<f64>(DATA + 8, 1.0);
                 ctx.memory.write::<f64>(DATA + 16, 2.0);
-                assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
-                assert_eq!(ctx.memory.read::<f64>(DATA), 15.0);
-                assert_eq!(ctx.cpu.fpu.st_top, 8);
-                assert_eq!(ctx.cpu.fpu.st[7], 15.0);
+                let blocked = limit == 0;
+                let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                assert_eq!(pc, if blocked { LEAF } else { DONE });
+                assert_eq!(ctx.unwinding, blocked);
+                assert_eq!(ctx.cpu.regs.ecx, if blocked { 3 } else { 0 });
+                assert_eq!(
+                    ctx.memory.read::<f64>(DATA),
+                    if blocked { 1.0 } else { 15.0 }
+                );
+                assert_eq!(ctx.cpu.fpu.st_top, top);
+                assert_eq!(ctx.cpu.fpu.control, cw);
+                let mut st = [9.0; 8];
+                st[top - 1] = if blocked { 2.0 } else { 15.0 };
+                assert_eq!(ctx.cpu.fpu.st, st);
             }
         }
     }
