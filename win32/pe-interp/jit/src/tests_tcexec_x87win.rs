@@ -429,3 +429,50 @@ fn tc_x87_window_native_fist() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_scalar_addresses() {
+    let (name, body) = case(
+        "mixed scalar loads and stores with wrap on a later trip",
+        |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 2)?;
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            for k in 0..4 {
+                a.fadd(dword_ptr(eax + 0x10000 + 4 * k))?;
+            }
+            a.fst(dword_ptr(eax + 0x10010))?;
+            a.mov(eax, edx)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(dword_ptr(edi))?;
+            a.ret()
+        },
+    );
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu.fpu.control = 0x027f;
+            ctx.cpu.regs.eax = DATA - 0x10000;
+            ctx.cpu.regs.edx = if k == 0 { DATA - 0x10000 } else { 0xffff_8000 };
+            for i in 0..4 {
+                ctx.memory.write::<f32>(DATA + i * 4, 0.5);
+                ctx.memory.write::<f32>(0x8000 + i * 4, 1.25);
+            }
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_scalar_addresses",
+        vec![fun(&name, body, vec![])],
+        2,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("base0fits = icmp ule"));
+            assert!(hot.contains("base0, i64 65552"));
+        },
+    );
+}

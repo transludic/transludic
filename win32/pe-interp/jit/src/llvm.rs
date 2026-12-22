@@ -115,8 +115,8 @@ struct Lx<'a> {
     native_sse: bool,
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
-    /// Base registers checked for non-wrapping m64 displacements.
-    m64_bases: u32,
+    /// Base registers checked for non-wrapping guest displacements.
+    linear_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -308,7 +308,7 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
             }
             FSrc::Mem64(a) => {
-                let p = self.m64_ptr(a, me);
+                let p = self.guest_ptr(a, me, true);
                 let _ = writeln!(self.body, "  {me}y = load i64, ptr {p}, align 1, !tbaa !4");
             }
             FSrc::F64(lo, hi) => {
@@ -443,7 +443,7 @@ impl Lx<'_> {
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::LoadF64(addr) | X87::StoreF64(addr) => {
-                let p = self.m64_ptr(addr, me);
+                let p = self.guest_ptr(addr, me, true);
                 let load = matches!(x, X87::LoadF64(_));
                 let from = if load {
                     format!("{p}, align 1, !tbaa !4")
@@ -1237,11 +1237,8 @@ impl Lx<'_> {
                 }
                 Op::Load { size, signed, addr } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    let a = self.val(*addr);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4"
-                    );
+                    let p = self.guest_ptr(*addr, &me, false);
+                    let _ = writeln!(self.body, "  {me}l = load {t}, ptr {p}, align 1, !tbaa !4");
                     if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
@@ -1251,18 +1248,14 @@ impl Lx<'_> {
                 }
                 Op::Store { size, addr, val } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    let (a, x) = (self.val(*addr), self.val(*val));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
-                    );
+                    let x = self.val(*val);
+                    let p = self.guest_ptr(*addr, &me, false);
                     if *size == 4 {
-                        let _ =
-                            writeln!(self.body, "  store i32 {x}, ptr {me}p, align 1, !tbaa !4");
+                        let _ = writeln!(self.body, "  store i32 {x}, ptr {p}, align 1, !tbaa !4");
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {me}p, align 1, !tbaa !4"
+                            "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {p}, align 1, !tbaa !4"
                         );
                     }
                 }
@@ -2335,7 +2328,7 @@ fn emit_with<'a>(
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
             unroll_packed,
-            m64_bases: 0,
+            linear_bases: 0,
             native_sse,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,

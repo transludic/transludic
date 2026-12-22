@@ -545,7 +545,7 @@ fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
 }
 
 impl Lx<'_> {
-    /// Several m64 operands with one base can share an address calculation
+    /// Several memory operands with one base can share an address calculation
     /// if their displacements don't wrap the guest address space. Check at
     /// block entry, before any effects. The normal multi-entry function can
     /// resume at this exact PC on failure, including on later iterations.
@@ -554,14 +554,16 @@ impl Lx<'_> {
         let b = &self.r.blocks[bi];
         let mut ranges = BTreeMap::new();
         for op in &b.ops {
-            let Op::X87(
-                X87::LoadF64(a)
-                | X87::StoreF64(a)
-                | X87::Arith(_, _, FSrc::Mem64(a))
-                | X87::Com(FSrc::Mem64(a)),
-            ) = *op
-            else {
-                continue;
+            let a = match *op {
+                Op::X87(
+                    X87::LoadF64(a)
+                    | X87::StoreF64(a)
+                    | X87::Arith(_, _, FSrc::Mem64(a))
+                    | X87::Com(FSrc::Mem64(a)),
+                )
+                | Op::Load { addr: a, .. }
+                | Op::Store { addr: a, .. } => a,
+                _ => continue,
             };
             if let Some((k, offset)) = displacement(&b.ops, a) {
                 let (lo, hi, count) = ranges.entry(k).or_insert((offset, offset, 0));
@@ -578,7 +580,7 @@ impl Lx<'_> {
         let mut ok = "true".to_string();
         for (&k, &(lo, hi, _)) in &ranges {
             let (lo, hi) = (lo.min(0), hi.max(0));
-            self.m64_bases |= 1 << k;
+            self.linear_bases |= 1 << k;
             let name = format!("%b{bi}_base{k}");
             // lo <= 0 <= hi. In unsigned arithmetic the accepted interval
             // is [-lo, UINT_MAX-hi]. Bias its lower bound down to zero.
@@ -753,33 +755,34 @@ impl Lx<'_> {
         }
     }
 
-    /// A tc m64 operand is a single unaligned access, as in Rust mode. Keep exact-mode
-    /// quieting on fld and fst separate from raw arithmetic operands.
-    pub(super) fn m64_ptr(&mut self, addr: V, me: &str) -> String {
-        if self.m64_bases != 0
+    /// Share the base only for address operands covered by check_displacements.
+    /// Keep the short scalar operand names stable in unchanged modules.
+    pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
+        let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
+        if self.linear_bases != 0
             && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
-            && self.m64_bases & (1 << k) != 0
+            && self.linear_bases & (1 << k) != 0
         {
             let _ = writeln!(
                 self.body,
-                "  {me}mem = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
+                "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
                 self.bi
             );
-            return format!("{me}mem");
+        } else {
+            let a = self.val(addr);
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
+            );
         }
-        let a = self.val(addr);
-        let _ = writeln!(
-            self.body,
-            "  {me}addr = zext i32 {a} to i64\n  {me}mem = getelementptr i8, ptr %mem, i64 {me}addr"
-        );
-        format!("{me}mem")
+        format!("{me}{ptr}")
     }
 
     fn fast_src(&mut self, st: &mut Stack, src: FSrc, me: &str) -> String {
         match src {
             FSrc::St(k) => return st.get(self, k),
             FSrc::Mem64(a) => {
-                let p = self.m64_ptr(a, me);
+                let p = self.guest_ptr(a, me, true);
                 let _ = writeln!(
                     self.body,
                     "  {me}src = load double, ptr {p}, align 1, !tbaa !4"
@@ -838,7 +841,7 @@ impl Lx<'_> {
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let v = st.get(self, 0);
-                let p = self.m64_ptr(a, me);
+                let p = self.guest_ptr(a, me, true);
                 let _ = writeln!(self.body, "  store double {v}, ptr {p}, align 1, !tbaa !4");
             }
             X87::St0F32 => {
