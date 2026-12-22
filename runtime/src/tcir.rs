@@ -108,15 +108,11 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
 
 /// An inlined return-only call checks the same two words as
 /// tcir_recursion_room. The offset can be negative on a 32-bit-only build.
-/// Take the address of the actual interrupt bound so the check observes
-/// changes made by the host between two calls.
+/// The IR loads the bound directly from interrupt.rs's tcir_max_depth.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static tcir_depth_off: i64 =
     std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64;
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-pub static tcir_depth_limit: &std::sync::atomic::AtomicU32 = &crate::interrupt::MAX_DEPTH;
 
 /// How many further translated calls can enter without a trampoline exit.
 /// A pending interrupt sets the bound to zero.
@@ -193,7 +189,10 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     ctx.cpu.flags = crate::Flags::empty();
     let mem = ctx.memory.base_ptr();
     let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
-    debug_assert_eq!((result >> 32) as u32, EXIT_RET);
+    assert!(
+        (result >> 32) as u32 == EXIT_RET,
+        "non-RET exit from tc leaf"
+    );
     result as u32
 }
 

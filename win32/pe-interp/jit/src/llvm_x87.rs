@@ -8,7 +8,7 @@ use std::ops::Range;
 
 /// Operations that can observe/change the stack, call out or leave. Also keep multi-result
 /// operations and their projections together in the caller (their extra results aren't i32).
-fn barrier(op: &Op) -> bool {
+pub(super) fn barrier(op: &Op) -> bool {
     op.is_helper()
         || match op {
             Op::BrIf(..)

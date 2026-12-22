@@ -4435,6 +4435,16 @@ run:
 }
 
 #[test]
+#[should_panic(expected = "non-RET exit from tc leaf")]
+fn tc_leaf_wrapper_rejects_non_return() {
+    unsafe extern "C-unwind" fn wrong_kind(_: *mut u8, _: *mut u8, _: u32) -> u64 {
+        ((ir::EXIT_JUMP as u64) << 32) | u64::from(DONE)
+    }
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    runtime::tcir::call_leaf(&mut ctx, CODE, CODE, wrong_kind);
+}
+
+#[test]
 fn tc_leaf_wrapper() {
     let _serial = crate::tests_exec::serial();
     let body = b(|a| {

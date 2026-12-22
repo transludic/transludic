@@ -226,7 +226,7 @@ pub(super) fn select<'a>(
             && cost <= 896
             && division::inline_pair(r)
         {
-            budget = 4 * 896;
+            budget = budget.max(n * cost);
             candidates.push((n, cost, false, r));
             continue;
         }
@@ -447,6 +447,8 @@ impl Lx<'_> {
         if leaf {
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
+            // tcir_finish can resume guest execution using the real CPU.
+            assert!(!self.private_regs);
             self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
             let slow = self.fresh("finish");
             let _ = writeln!(

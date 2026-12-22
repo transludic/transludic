@@ -220,6 +220,11 @@ fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>, back: &Edge, pla
     let mut crossed_store = false;
     let mut reloads = Vec::new();
     for (i, op) in ops.iter().enumerate() {
+        if x87win::barrier(op) {
+            seen.clear();
+            cached = None;
+            continue;
+        }
         match *op {
             Op::X87(
                 X87::LoadF64(a) | X87::Arith(_, _, FSrc::Mem64(a)) | X87::Com(FSrc::Mem64(a)),
@@ -342,7 +347,16 @@ impl Lx<'_> {
 
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
         let plan = self.loops.get(self.bi)?.as_ref()?;
-        Some(format!("{}src", self.val(*plan.forwarded.get(&i)?)))
+        let source = *plan.forwarded.get(&i)?;
+        // The raw SSA load is available only inside one straight-line
+        // run of a Fixed block. A cloned window has its own value names.
+        assert!(self.fast.is_empty() && (source as usize) < i);
+        assert!(
+            !self.r.blocks[self.bi].ops[source as usize..i]
+                .iter()
+                .any(x87win::barrier)
+        );
+        Some(format!("{}src", self.val(source)))
     }
 
     /// At trip t all addresses are within [root + lo, root + hi] extended

@@ -25,23 +25,24 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-#[path = "llvm_div.rs"]
-mod division;
 #[path = "llvm_indirect.rs"]
 mod indirect;
+pub use indirect::Indirect;
+
+#[path = "llvm_div.rs"]
+mod division;
+#[path = "llvm_leaf.rs"]
+mod leaf;
 #[path = "llvm_predicate.rs"]
 mod predicate;
 #[path = "llvm_ranges.rs"]
 mod ranges;
+#[path = "llvm_recurrence.rs"]
+mod recurrence;
 #[path = "llvm_reduce.rs"]
 mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
-pub use indirect::Indirect;
-#[path = "llvm_leaf.rs"]
-mod leaf;
-#[path = "llvm_recurrence.rs"]
-mod recurrence;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -2262,6 +2263,9 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  %outer_sp = add i32 {}, %bytes", args[6]);
                     args[6] = "%outer_sp".into();
                 }
+                // A continuation can skip the optional scan/reduction
+                // prefixes, but a required loop bound must never be skipped.
+                assert!(self.loops.get(cont as usize).is_none_or(Option::is_none));
                 self.edge(cont, args);
             }
             None => self.ret_tc(c.after, &format!("{next}")),
@@ -3321,6 +3325,9 @@ fn emit_with<'a>(
         };
         let mut directed = String::new();
         if plan.directed {
+            // The control-free comparison and transfer entries do not
+            // define the %cw and %initial operands consumed below.
+            assert!(!plan.comparison && !plan.transfer_call);
             // PC=00 and RC=10 (ceil) or 11 (chop).
             let _ = writeln!(
                 directed,
@@ -3407,6 +3414,9 @@ fn emit_with<'a>(
         EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
         _ => Vec::new(),
     };
+    // Only Fixed has a single guarded entry. General dispatch can enter
+    // a loop without traversing the predecessor that proves its bounds.
+    assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(_)));
     let divided = match mode {
         EntryMode::Windows | EntryMode::Exact if tc.is_some() => division::loop_copy(r),
         _ => None,
