@@ -645,6 +645,47 @@ pub(super) fn spin_shape(
             OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
         )
     };
+    // VC++ can copy the induction variable before a load, e.g.
+    // mov ecx,eax / fadd [ecx] / add eax,8 / cmp eax,esi / jne head.
+    // Only discard the poll when the back edge depends entirely on a
+    // register advancing by a constant and an unchanged register bound.
+    if let [copy, work @ .., step, cmp, branch] = body
+        && copy.mnemonic() == Mnemonic::Mov
+        && copy.op0_kind() == OpKind::Register
+        && copy.op1_kind() == OpKind::Register
+        && copy.op1_register().is_gpr32()
+        && addr.contains(&copy.op0_register())
+        && matches!(step.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+        && step.op0_kind() == OpKind::Register
+        && step.op0_register() == copy.op1_register()
+        && matches!(
+            step.op1_kind(),
+            OpKind::Immediate8to32 | OpKind::Immediate32
+        )
+        && step.immediate(1) != 0
+        && cmp.mnemonic() == Mnemonic::Cmp
+        && cmp.op0_kind() == OpKind::Register
+        && cmp.op0_register() == step.op0_register()
+        && cmp.op1_kind() == OpKind::Register
+        && branch.mnemonic() == Mnemonic::Jne
+        && branch.near_branch32() == copy.ip32()
+        && body
+            .windows(2)
+            .all(|pair| pair[0].next_ip32() == pair[1].ip32())
+    {
+        let (ptr, tmp, end) = (step.op0_register(), copy.op0_register(), cmp.op1_register());
+        let stable = work.iter().all(|i| {
+            i.flow_control() == FlowControl::Next
+                && i.mnemonic() != Mnemonic::Pause
+                && info.info(i).used_registers().iter().all(|u| {
+                    !writes(u.access())
+                        || ![ptr, tmp, end].contains(&u.register().full_register32())
+                })
+        });
+        if stable && end != tmp && end != ptr {
+            return false;
+        }
+    }
     !body.iter().any(|i| {
         let used = info.info(i).used_registers().to_vec();
         used.iter().any(|u| {
@@ -3213,6 +3254,38 @@ mod spin_tests {
         assert!(!stores(&[0x8b, 0x41, 0x04])); // mov eax,[ecx+4]
         assert!(!stores(&[0x83, 0x39, 0x00])); // cmp dword [ecx],0
         assert!(!stores(&[0x8d, 0x41, 0x04])); // lea eax,[ecx+4]
+    }
+
+    #[test]
+    fn spin_shape_copied_pointer() {
+        let spin = |bytes: &[u8]| {
+            let code: Vec<_> =
+                iced_x86::Decoder::with_ip(32, bytes, 0x401000, iced_x86::DecoderOptions::NONE)
+                    .into_iter()
+                    .collect();
+            spin_shape(
+                &mut iced_x86::InstructionInfoFactory::new(),
+                &code.iter().collect::<Vec<_>>(),
+            )
+        };
+        // mov ecx,eax / fadd [ecx] / add eax,8 / cmp eax,esi / jne head
+        assert!(!spin(&[
+            0x8b, 0xc8, 0xdc, 0x01, 0x83, 0xc0, 8, 0x3b, 0xc6, 0x75, 0xf5
+        ]));
+        // A bound reloaded from shared memory can change on every trip.
+        assert!(spin(&[
+            0x8b, 0xc8, 0x8b, 0x31, 0x83, 0xc0, 8, 0x3b, 0xc6, 0x75, 0xf5
+        ]));
+        // Even a partial write to the induction variable is significant.
+        assert!(spin(&[
+            0x8b, 0xc8, 0x8a, 0x01, 0x83, 0xc0, 8, 0x3b, 0xc6, 0x75, 0xf5
+        ]));
+        // A shared flag can also control an early loop exit.
+        assert!(spin(&[
+            0x8b, 0xc8, 0x39, 0x11, 0x74, 0x07, 0x83, 0xc0, 8, 0x3b, 0xc6, 0x75, 0xf3
+        ]));
+        // The branch may instead test a shared flag through the copy.
+        assert!(spin(&[0x8b, 0xc8, 0x83, 0xc0, 8, 0x3b, 0x31, 0x75, 0xf7]));
     }
 
     /// The spin-wait shape: a struct member spin and a double indirection are spins; strlen and
