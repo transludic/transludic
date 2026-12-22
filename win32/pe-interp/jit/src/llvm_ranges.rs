@@ -52,6 +52,13 @@ fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
     ranges
 }
 
+/// Amortize a single ESP guard over a wrapper that both saves registers
+/// and accesses arguments. Other bases would require additional checks.
+pub(super) fn stack_frame(b: &Block) -> bool {
+    let ranges = ranges(b);
+    ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
+}
+
 /// A counted self loop whose existing wrap checks can share one bound.
 /// Single-base checks are cheap locally. Hoist those only for loops
 /// with a long, statically known trip count.

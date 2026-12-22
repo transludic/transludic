@@ -2719,6 +2719,16 @@ fn primary_entry(r: &Region) -> Option<usize> {
     }
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let ops = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    if !r.split
+        && r.blocks.len() == 2
+        && ops <= 384
+        && vec_mask(r) == 0
+        && matches!(r.blocks[entry].ops.last(), Some(Op::Call(c)) if c.cont.is_some()
+             && matches!(r.blocks[entry].ops[c.exit.pc as usize], Op::Const(t) if t != r.pc))
+        && ranges::stack_frame(&r.blocks[entry])
+    {
+        return Some(entry);
+    }
     // Integer division helpers split a wide quotient across two divs.
     // Their fault edges and register reloads inflate the IR. Give these
     // leaves a little more room so the common path need not load every
@@ -3140,6 +3150,15 @@ fn emit_with<'a>(
             slow,
             scratch,
         };
+        if matches!(mode, EntryMode::Primary(i) if i == bi)
+            && r.blocks.len() == 2
+            && lx.vmask == 0
+            && lx.tail.is_none()
+            && recurrence.is_none()
+            && ranges::stack_frame(&r.blocks[bi])
+        {
+            lx.check_displacements();
+        }
         match mode {
             EntryMode::Primary(_) if lx.vmask == 0 && lx.pair_divide(copied_return).is_some() => {}
             EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {

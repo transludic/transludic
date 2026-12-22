@@ -539,3 +539,42 @@ fn counted_byte_loop() {
         |ll| assert!(ll.contains("!llvm.loop !10")),
     );
 }
+
+#[test]
+fn primary_wrapper_stack_offsets() {
+    use crate::tests_tcexec_fns::{CODE, SPAN};
+    let (name, code) = case("stack stores and loads on both sides of esp", |a| {
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.mov(eax, dword_ptr(esp + 16))?;
+        a.mov(ecx, dword_ptr(esp + 20))?;
+        a.mov(edx, dword_ptr(esp + 24))?;
+        a.push(eax)?;
+        a.push(edx)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.add(esp, 8)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    let callee = case("read arguments", |a| {
+        a.add(ecx, dword_ptr(esp + 4))?;
+        a.add(ecx, dword_ptr(esp + 8))?;
+        a.ret()
+    })
+    .1;
+    check_ir(
+        "primary_wrapper_stack_offsets",
+        vec![fun(&name, code, vec![callee])],
+        8,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("_base6fits"));
+            assert!(hot.contains("tail call i64 @t_1000_windows"));
+        },
+    );
+}
