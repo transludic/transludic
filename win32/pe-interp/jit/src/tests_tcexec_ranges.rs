@@ -53,6 +53,54 @@ fn counted_loop_displacements() {
 }
 
 #[test]
+fn counted_x87_streams() {
+    let (name, code) = case("independent x87 streams and a live accumulator", |a| {
+        let mut again = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        for j in 0..4u32 {
+            a.fadd(qword_ptr(esi + 0x10000 + 8 * j))?;
+            a.fadd(qword_ptr(edi + 8 * j))?;
+            a.fst(qword_ptr(edi + 8 * j))?;
+        }
+        a.add(esi, 16)?;
+        a.add(edi, 32)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    check_ir(
+        "counted_x87_streams",
+        vec![fun(&name, code, vec![])],
+        18,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = if k < 12 { 8 } else { 5 };
+                ctx.cpu.fpu.control = if k / 6 == 1 { 0x0e7f } else { 0x027f };
+                ctx.cpu.regs.ecx = [1, 3][k % 2];
+                // Valid and distinct, wrapping, or overlapping by one lane.
+                let src = [DATA, 0xfff0, DATA + 0xf8][k / 2 % 3];
+                ctx.cpu.regs.esi = src.wrapping_sub(0x10000);
+                for j in 0..12 {
+                    ctx.memory.write::<f64>(src + 8 * j, 0.25 + j as f64);
+                    ctx.memory
+                        .write::<f64>(DATA + 0x100 + 8 * j, 1.0 + j as f64);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("stream4fits = icmp ule i64"));
+            assert!(hot.contains("stream5fits = icmp ule i64"));
+            assert!(hot.contains("_base4, i64 65560"));
+            assert!(!hot.contains("_base5fits"));
+        },
+    );
+}
+
+#[test]
 fn counted_loop_unsigned_division() {
     use crate::tests_tcexec_fns::{CODE, SPAN};
     let (name, code) = case("nonfaulting constant division inside an x87 loop", |a| {

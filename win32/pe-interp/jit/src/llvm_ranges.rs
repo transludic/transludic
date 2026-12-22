@@ -68,13 +68,40 @@ pub(super) fn stack_frame(b: &Block) -> bool {
 /// with a long, statically known trip count.
 pub(super) struct Loop {
     count: u32,
-    root: u32,
-    lo: i32,
-    hi: i32,
-    stride: i32,
+    bounds: Bounds,
     forwarded: BTreeMap<usize, V>,
     spill: Option<(u32, i32)>,
     pub(super) unroll_bytes: bool,
+}
+
+enum Bounds {
+    // A single envelope, relative to the predecessor's register.
+    Shared { root: u32, span: Span },
+    // Independent advancing pointers, using the incoming edge's values.
+    Streams(BTreeMap<u32, Span>),
+}
+
+struct Span {
+    lo: i32,
+    hi: i32,
+    stride: i32,
+}
+
+fn advancing(block: &Block, back: &Edge, minimum: usize) -> BTreeMap<u32, Span> {
+    repeated_ranges(block, minimum)
+        .into_iter()
+        .filter_map(|(k, (lo, hi, _))| {
+            let (root, stride) = displacement(&block.ops, back.args[k as usize])?;
+            (root == k && stride > 0).then_some((
+                k,
+                Span {
+                    lo: lo.min(0),
+                    hi: hi.max(0),
+                    stride,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
@@ -138,6 +165,26 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     {
         return None;
     }
+    shared_range(b, from, edge, e, count).or_else(|| {
+        if !b.ops.iter().any(|op| matches!(op, Op::X87(X87::Arith(..)))) {
+            return None;
+        }
+        let streams = advancing(b, e, 3);
+        // One base can be cheaper to check directly on each trip.
+        if streams.len() < 2 {
+            return None;
+        }
+        Some(Loop {
+            count,
+            bounds: Bounds::Streams(streams),
+            forwarded: BTreeMap::new(),
+            unroll_bytes: false,
+            spill: None,
+        })
+    })
+}
+
+fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> Option<Loop> {
     let bases = ranges(b);
     if bases.len() < 2
         && !matches!(
@@ -190,10 +237,10 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     }
     let mut plan = Loop {
         count,
-        root: root?,
-        lo,
-        hi,
-        stride,
+        bounds: Bounds::Shared {
+            root: root?,
+            span: Span { lo, hi, stride },
+        },
         unroll_bytes,
         forwarded: BTreeMap::new(),
         spill: None,
@@ -287,7 +334,11 @@ fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>, back: &Edge, pla
             }
         }
     }
-    if reloads.len() >= 2 && plan.stride >= 0 && plan.hi.abs_diff(plan.lo) <= u32::MAX - 15 {
+    if reloads.len() >= 2
+        && let Bounds::Shared { span, .. } = &plan.bounds
+        && span.stride >= 0
+        && span.hi.abs_diff(span.lo) <= u32::MAX - 15
+    {
         plan.spill = spill;
         plan.forwarded.extend(reloads);
     }
@@ -310,22 +361,45 @@ impl Lx<'_> {
         if !matches!(ops[zero as usize], Op::Const(0)) || back.args[counter as usize] != next {
             return None;
         }
+        let streams = advancing(block, back, 4);
+        if streams.is_empty() {
+            return None;
+        }
+        let count = format!("%b{bi}_p{counter}");
+        let ok = self.stream_check(id, &streams, &count, None);
+        for &k in streams.keys() {
+            self.linear_bases |= 1 << k;
+        }
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ok}, label %{id}body, label %{id}slow, !prof !5"
+        );
+        Some(())
+    }
+
+    /// Include the current base as well as each displacement so widening
+    /// a wrapping induction variable never changes the guest address.
+    /// Independent bounds ensure linear addresses, not disjoint memory.
+    fn stream_check(
+        &mut self,
+        id: &str,
+        streams: &BTreeMap<u32, Span>,
+        count: &str,
+        incoming: Option<&Edge>,
+    ) -> String {
         let mut ok = String::from("true");
-        for (k, (lo, hi, _)) in repeated_ranges(block, 4) {
-            let Some((root, stride)) = displacement(ops, back.args[k as usize]) else {
-                continue;
+        for (&k, &Span { lo, hi, stride }) in streams {
+            let base = match incoming {
+                Some(e) => self.val(e.args[k as usize]),
+                None => format!("%b{}_p{k}", self.bi),
             };
-            if root != k || stride <= 0 {
-                continue;
-            }
-            let (lo, hi) = (lo.min(0), hi.max(0));
             let limit = u32::MAX - hi.abs_diff(lo);
             let tag = format!("%{id}stream{k}");
             let _ = writeln!(
                 self.body,
-                "  {tag}n = sub i32 %b{bi}_p{counter}, 1
+                "  {tag}n = sub i32 {count}, 1
   {tag}last = zext i32 {tag}n to i64
-  {tag}lower = add i32 %b{bi}_p{k}, {lo}
+  {tag}lower = add i32 {base}, {lo}
   {tag}start = zext i32 {tag}lower to i64
   {tag}size = mul i64 {tag}last, {stride}
   {tag}end = add i64 {tag}start, {tag}size
@@ -333,16 +407,8 @@ impl Lx<'_> {
   {tag}ok = and i1 {ok}, {tag}fits"
             );
             ok = format!("{tag}ok");
-            self.linear_bases |= 1 << k;
         }
-        if self.linear_bases == 0 {
-            return None;
-        }
-        let _ = writeln!(
-            self.body,
-            "  br i1 {ok}, label %{id}body, label %{id}slow, !prof !5"
-        );
-        Some(())
+        ok
     }
 
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
@@ -365,31 +431,30 @@ impl Lx<'_> {
     /// Bias wrap itself gives a value above the allowed interval. The
     /// last trip has unsigned index (count - 1) mod 2^32, even for count
     /// zero. The widened product plus the bias always fits in u64.
-    pub(super) fn check_loop_entry(&mut self, e: &Edge) {
-        let to = e.to as usize;
-        if to == self.bi {
-            return;
-        }
-        let Some(Some(plan)) = self.loops.get(to) else {
-            return;
-        };
-        let count = self.val(e.args[plan.count as usize]);
-        let tag = format!("range{to}");
-        let base = format!("%b{}_p{}", self.bi, plan.root);
-        let bias = if plan.stride < 0 {
-            format!("sub i32 {}, {base}", !plan.hi)
+    fn shared_check(
+        &mut self,
+        e: &Edge,
+        tag: &str,
+        count: &str,
+        root: u32,
+        span: &Span,
+        spill: Option<(u32, i32)>,
+    ) -> String {
+        let base = format!("%b{}_p{}", self.bi, root);
+        let bias = if span.stride < 0 {
+            format!("sub i32 {}, {base}", !span.hi)
         } else {
-            format!("add i32 {base}, {}", plan.lo)
+            format!("add i32 {base}, {}", span.lo)
         };
-        let width = plan.hi.abs_diff(plan.lo) + if plan.spill.is_some() { 15 } else { 0 };
+        let width = span.hi.abs_diff(span.lo) + if spill.is_some() { 15 } else { 0 };
         let limit = u32::MAX - width;
-        let step = plan.stride.unsigned_abs();
+        let step = span.stride.unsigned_abs();
         let _ = writeln!(
             self.body,
             "  %{tag}_n = sub i32 {count}, 1\n  %{tag}_last = zext i32 %{tag}_n to i64\n  %{tag}_low = {bias}\n  %{tag}_base = zext i32 %{tag}_low to i64\n  %{tag}_delta = mul i64 %{tag}_last, {step}\n  %{tag}_end = add i64 %{tag}_base, %{tag}_delta\n  %{tag}_fits = icmp ule i64 %{tag}_end, {limit}"
         );
         let mut fits = "fits";
-        if let Some((k, offset)) = plan.spill {
+        if let Some((k, offset)) = spill {
             // A qword can overlap a store of up to eight bytes when its
             // start lies in [low - 7, high + delta + 7]. The biased unsigned
             // distance tests both ends, including wrap. The tighter limit
@@ -402,9 +467,28 @@ impl Lx<'_> {
             );
             fits = "safe";
         }
+        format!("%{tag}_{fits}")
+    }
+
+    pub(super) fn check_loop_entry(&mut self, e: &Edge) {
+        let to = e.to as usize;
+        if to == self.bi {
+            return;
+        }
+        let Some(Some(plan)) = self.loops.get(to) else {
+            return;
+        };
+        let count = self.val(e.args[plan.count as usize]);
+        let tag = format!("range{to}");
+        let fits = match &plan.bounds {
+            Bounds::Streams(streams) => self.stream_check(&tag, streams, &count, Some(e)),
+            Bounds::Shared { root, span } => {
+                self.shared_check(e, &tag, &count, *root, span, plan.spill)
+            }
+        };
         let _ = writeln!(
             self.body,
-            "  br i1 %{tag}_{fits}, label %{tag}_ok, label %{tag}_wrap, !prof !5"
+            "  br i1 {fits}, label %{tag}_ok, label %{tag}_wrap, !prof !5"
         );
         self.label(format!("{tag}_wrap"));
         self.commit_state(&e.args);
@@ -424,6 +508,18 @@ impl Lx<'_> {
     pub(super) fn check_displacements(&mut self) {
         let bi = self.bi;
         let b = &self.r.blocks[bi];
+        // Only widen bases covered by the plan. A third register may
+        // advance irregularly or have no usable bound at all.
+        if let Some(Some(Loop {
+            bounds: Bounds::Streams(streams),
+            ..
+        })) = self.loops.get(bi)
+        {
+            for &k in streams.keys() {
+                self.linear_base(k);
+            }
+            return;
+        }
         let ranges = ranges(b);
         if ranges.is_empty() || !self.r.entries.contains(&(b.pc, bi as B)) {
             return;
@@ -461,12 +557,17 @@ impl Lx<'_> {
             self.label(format!("b{bi}_linear"));
         }
         for &k in ranges.keys() {
-            self.linear_bases |= 1 << k;
-            let _ = writeln!(
-                self.body,
-                "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
-            );
+            self.linear_base(k);
         }
+    }
+
+    fn linear_base(&mut self, k: u32) {
+        let bi = self.bi;
+        self.linear_bases |= 1 << k;
+        let _ = writeln!(
+            self.body,
+            "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+        );
     }
 
     /// Share the base only for address operands covered by check_displacements.
