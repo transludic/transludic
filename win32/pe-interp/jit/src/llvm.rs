@@ -1093,8 +1093,13 @@ impl Lx<'_> {
 
     fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
+        let end = range.end;
+        let mut merged_until = 0;
         for v in range {
             let op = &b.ops[v];
+            if v < merged_until && matches!(op, Op::Select(..)) {
+                continue;
+            }
             let me = self.val(v as V);
             match op {
                 Op::Param(_) | Op::Const(_) => {}
@@ -1601,6 +1606,7 @@ impl Lx<'_> {
                     // and the vector locals to the runtime CPU, Context::divide_error
                     // (`tcir_divide_error`), then on at `next` with the runtime CPU's vector
                     // state (the front end selects its registers and flags), or out unwinding.
+                    let normal = self.cur.clone();
                     let (b, y) = (self.val(*bad), self.val(*y));
                     let (de, unw, back, go) = (
                         self.fresh("de"),
@@ -1633,8 +1639,34 @@ impl Lx<'_> {
                     self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
                     self.label(back);
                     vec_copy(&mut self.body, self.vmask, true, &format!("{tag}di"));
+                    // after_divide_error selects the resumed CPU's registers
+                    // over the normal results. Load those on the resume path
+                    // alone and merge with phis. Require adjacent load/select
+                    // pairs and a normal value that dominates this branch.
+                    // Keep the original loads for any other users (usually
+                    // none, so LLVM drops them).
+                    let mut phis = String::new();
+                    let ops = &self.r.blocks[self.bi].ops[..end];
+                    merged_until = v + 1;
+                    while let [Op::LoadState(off), Op::Select(c, loaded, value), ..] =
+                        &ops[merged_until..]
+                    {
+                        if c != bad || *loaded as usize != merged_until || *value as usize >= v {
+                            break;
+                        }
+                        let old = self.val(*value);
+                        let resumed = self.load_state(*off);
+                        let dst = self.val((merged_until + 1) as V);
+                        let _ = writeln!(
+                            phis,
+                            "  {dst} = phi i32 [ {old}, %{normal} ], [ {resumed}, %{} ]",
+                            self.cur
+                        );
+                        merged_until += 2;
+                    }
                     let _ = writeln!(self.body, "  br label %{go}");
                     self.label(go);
+                    self.body.push_str(&phis);
                 }
                 Op::RepStr {
                     movs,

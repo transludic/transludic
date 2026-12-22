@@ -669,6 +669,11 @@ fn div_run(mode: DivMode, name: &str) -> (u32, bool) {
     assert_eq!(st.fallbacks, 0, "{name}");
     assert_eq!(r.helper_ops().divide, 1, "{name}: the Op::DivError");
     let ll = llvm::module_tc(&[&r], &|_| None);
+    assert!(
+        ll.lines()
+            .any(|line| line.contains(" = phi i32 ") && line.contains("_deb")),
+        "{name}: merge resumed registers at the continue block"
+    );
     let h = load(&ll, name, tcc as *const () as usize);
     let t = sym(h, DIV_AT);
 
