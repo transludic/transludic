@@ -2653,17 +2653,22 @@ fn tc_packed_loop_entry() {
         a.jnz(top)?;
         a.ret()
     });
-    check_ir(
+    check_target(
         "tc_packed_loop_entry",
         vec![fun("primary and alternate loop entry", body, vec![])],
         16,
         &Hooks::none(),
         false,
+        cfg!(target_arch = "x86_64"),
         |ll| {
             let (hot, fallback) = ll.split_once("define internal i64").unwrap();
             assert!(hot.contains("icmp eq i32 %pc_in"));
             assert!(!hot.contains("switch i32 %pc_in"));
             assert!(fallback.contains("switch i32 %pc_in"));
+            if cfg!(target_arch = "x86_64") {
+                assert!(hot.contains("!llvm.loop !6"));
+                assert!(!fallback.contains("!llvm.loop !6"));
+            }
         },
     );
 }

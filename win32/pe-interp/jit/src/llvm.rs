@@ -112,6 +112,8 @@ struct Lx<'a> {
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
     native_sse: bool,
+    /// The primary entry exposes the loop's initial induction variables.
+    unroll_packed: bool,
     /// Base registers checked for non-wrapping m64 displacements.
     m64_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
@@ -840,7 +842,12 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "  ret i32 {pc}");
     }
     fn edge(&mut self, to: B, args: Vec<String>) {
-        let _ = writeln!(self.body, "  br label %b{to}");
+        let hint = if self.unroll_packed && to as usize == self.bi {
+            ", !llvm.loop !6"
+        } else {
+            ""
+        };
+        let _ = writeln!(self.body, "  br label %b{to}{hint}");
         self.incoming
             .entry(to as usize)
             .or_default()
@@ -2000,6 +2007,9 @@ pub fn module_tc_target(
     if s.contains("@tcir_result32(") {
         s += F32_RESULT;
     }
+    if s.contains("!llvm.loop !6") {
+        s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
+    }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
     if s.contains("!prof !5") {
@@ -2231,7 +2241,21 @@ fn emit_with<'a>(
     }
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
+        let ops = &r.blocks[bi].ops;
+        // LLVM's cost model treats the opaque SSE instructions as expensive.
+        // Pair trips of short, single-block packed loops to amortise the
+        // pointer updates and branch. Leave multi-block loops to LLVM.
+        let unroll_packed = native_sse
+            && matches!(mode, EntryMode::Primary(_))
+            && ops.len() <= 192
+            && ops
+                .iter()
+                .any(|op| matches!(op, Op::Packed { wide: true, .. }))
+            && !ops
+                .iter()
+                .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
+            unroll_packed,
             m64_bases: 0,
             native_sse,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
@@ -2249,7 +2273,6 @@ fn emit_with<'a>(
             slow,
             scratch,
         };
-        let ops = &r.blocks[bi].ops;
         match mode {
             EntryMode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
             EntryMode::Windows | EntryMode::OtherEntry
