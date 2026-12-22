@@ -17,8 +17,10 @@
 // timers at all (Safari; Chrome's intensive throttling, its back/forward cache), so the checks before
 // and after it both find the page running; a hide count (hideCounter) breaks that step. A pause no
 // check saw (the program paused and resumed between two checks, the page visible) isn't seen: its step
-// counts, at most STEP_MS. So a running-time wait can end late, and early only by an unseen pause's
-// STEP_MS at most.
+// counts, at most STEP_MS. Nor is a freeze no hide marked (a main thread blocked while visible): its
+// jump counts a whole STEP_MS for next to no time run (a wait of 1000 ms can end after 750 ms of
+// real running time, the jump's STEP_MS counted for the frozen ~0 ms). So a running-time wait can
+// end late, and early by at most STEP_MS for each unseen pause or freeze in it.
 //
 // Not the program's clock (pauseclock.ts): that one stops only once the program has a call held while
 // paused (lifecycle.ts hold), so a page frozen while visible, before the program starts or between
