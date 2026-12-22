@@ -279,12 +279,13 @@ pub extern "C" fn tcir_fprem_cc(a: f64, b: f64, nearest: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
     let cw = cw as u16;
-    // PC=24, RC=chop. This is also common outside the single-input
+    // PC=24, directed rounding. This is also common outside the single-input
     // windows, e.g. after a comparison or when dividing. A normal f64
     // strictly between two 24-bit values cannot have rounded across a
-    // boundary. Clear its low significand bits, keeping the exponent.
+    // boundary. Add one unit to the truncated magnitude for rounding
+    // away from zero.
     // On a boundary, round_cw needs the exact residual to decide.
-    if cw & 0xf00 == 0xc00 {
+    if cw & 0x300 == 0 && cw & 0xc00 != 0 {
         let x = match op {
             0 => a + b,
             1 => a - b,
@@ -294,7 +295,9 @@ pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
         };
         const LOW: u64 = (1 << (53 - 24)) - 1;
         if x.is_normal() && x.to_bits() & LOW != 0 {
-            return f64::from_bits(x.to_bits() & !LOW);
+            let away = if x.is_sign_negative() { 0x400 } else { 0x800 };
+            let bump = if cw & 0xc00 == away { LOW + 1 } else { 0 };
+            return f64::from_bits((x.to_bits() & !LOW) + bump);
         }
     }
     match op {
@@ -566,7 +569,7 @@ pub extern "C" fn tcir_port_in(port: u32) -> u32 {
 }
 
 #[test]
-fn chop_matches_control_word_arithmetic() {
+fn directed_rounding_matches_control_word_arithmetic() {
     let values = [
         0.0,
         -0.0,
@@ -580,19 +583,20 @@ fn chop_matches_control_word_arithmetic() {
         f64::MAX,
         f64::INFINITY,
     ];
-    let cw = 0x0c7f;
-    for a in values {
-        for b in values {
-            let expected = [
-                crate::x87_add(cw, a, b),
-                crate::x87_sub(cw, a, b),
-                crate::x87_mul(cw, a, b),
-                crate::x87_div(cw, a, b),
-                crate::x87_sqrt(cw, a),
-            ];
-            for (op, value) in expected.into_iter().enumerate() {
-                let result = tcir_x87(op as u32, cw as u32, a, b);
-                assert_eq!(result.to_bits(), value.to_bits(), "op {op}, {a} and {b}");
+    for cw in [0x047f, 0x087f, 0x0c7f] {
+        for a in values {
+            for b in values {
+                let expected = [
+                    crate::x87_add(cw, a, b),
+                    crate::x87_sub(cw, a, b),
+                    crate::x87_mul(cw, a, b),
+                    crate::x87_div(cw, a, b),
+                    crate::x87_sqrt(cw, a),
+                ];
+                for (op, value) in expected.into_iter().enumerate() {
+                    let result = tcir_x87(op as u32, cw as u32, a, b);
+                    assert_eq!(result.to_bits(), value.to_bits(), "op {op}, {a} and {b}");
+                }
             }
         }
     }
