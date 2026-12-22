@@ -1484,18 +1484,24 @@ fn create_file_mapping(
     let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
     let _ = file.seek(SeekFrom::Start(pos));
     // Wine: server/mapping.c create_mapping: the size of an empty file is no size
-    // (STATUS_MAPPED_FILE_SIZE_ZERO: ERROR_FILE_INVALID); past the file's end beyond NTFS's
-    // limit (2^54 bytes) is STATUS_SECTION_TOO_BIG (ERROR_NOT_ENOUGH_MEMORY) (kernel32 tests
-    // file.c test_MapFile 3266-3276).
+    // (STATUS_MAPPED_FILE_SIZE_ZERO: ERROR_FILE_INVALID); past the file's end, a mapping that
+    // can't write the file (dlls/ntdll/unix/sync.c NtCreateSection: only PAGE_READWRITE and
+    // PAGE_EXECUTE_READWRITE without SEC_IMAGE ask for FILE_WRITE_DATA) or beyond NTFS's limit
+    // (2^54 bytes) is STATUS_SECTION_TOO_BIG (ERROR_NOT_ENOUGH_MEMORY), and any other grows the
+    // file to the mapping's size (grow_file; Microsoft's CreateFileMapping docs say the same)
+    // (kernel32 tests file.c test_MapFile 3252-3276).
     if max == 0 && len == 0 {
         drop(k);
         set_last_error(1006); // ERROR_FILE_INVALID
         return HANDLE::null();
     }
-    if max > len && max >> 54 != 0 {
-        drop(k);
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return HANDLE::null();
+    if max > len {
+        let writes = matches!(flProtect & 0xff, 0x04 | 0x40) && flProtect & 0x0100_0000 == 0;
+        if !writes || max >> 54 != 0 || file.set_len(max).is_err() {
+            drop(k);
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return HANDLE::null();
+        }
     }
     let size = if max != 0 { max } else { len };
     const SEC_IMAGE: u32 = 0x0100_0000;

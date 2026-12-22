@@ -555,8 +555,19 @@ fn file_mapping_size_refusals() {
                 assert!(m.is_null(), "{high:#x}:{low:#x}");
                 assert_eq!(last_error(), err, "{high:#x}:{low:#x}");
             }
-            // A size the file can grow to still maps.
+            // A read-only mapping can't grow the file (Wine: STATUS_SECTION_TOO_BIG)...
+            const PAGE_READONLY: u32 = 2;
+            set_last_error(0xdead_beef);
+            let m = CreateFileMappingA(&mut ctx, h, 0, PAGE_READONLY, 0, 0x1000, 0);
+            assert!(m.is_null());
+            assert_eq!(last_error(), 8);
+            // ...a writable one grows it to its size (file.c test_MapFile 3252-3260: the file is
+            // no longer empty, so a size-0 mapping of it then works).
             let m = CreateFileMappingA(&mut ctx, h, 0, PAGE_READWRITE, 0, 0x1000, 0);
+            assert!(!m.is_null());
+            assert!(CloseHandle(&mut ctx, m));
+            assert_eq!(size_of(&mut ctx, h), 0x1000);
+            let m = CreateFileMappingA(&mut ctx, h, 0, PAGE_READWRITE, 0, 0, 0);
             assert!(!m.is_null());
             assert!(CloseHandle(&mut ctx, m));
             assert!(CloseHandle(&mut ctx, h));
