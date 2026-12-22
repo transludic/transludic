@@ -560,7 +560,10 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let recursive = recursive && calls <= 6 && windows >= 6 && r.blocks.len() <= 64;
     // A loop with several x87 windows per call benefits from a fixed
     // stack even when there are multiple cold call sites in the function.
-    let dense_loop = calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls;
+    // In a short loop with about one window per call, setup and cleanup
+    // calls can outnumber those in the loop. Bound the extra cold copy.
+    let dense_loop = (calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls)
+        || (calls <= 6 && r.blocks.len() <= 24 && windows >= calls);
     // Transfer loops frequently pass doubles to several callback sites.
     // A fixed stack avoids copying all eight slots around each call and
     // still checks TOP at each continuation, including dispatch misses.

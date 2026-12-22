@@ -492,6 +492,13 @@ fn tc_x87_window_status() {
 fn tc_x87_window_after_call() {
     let (name, body) = case("guard loop state after a call", |a| {
         let mut again = a.create_label();
+        // More than four calls with fewer than two windows per call.
+        // Every return can invalidate TOP or the arithmetic precision.
+        for _ in 0..4 {
+            a.fld1()?;
+            a.fstp(st0)?;
+            a.call((CODE + SPAN) as u64)?;
+        }
         a.call((CODE + SPAN) as u64)?;
         a.fld1()?;
         a.set_label(&mut again)?;
