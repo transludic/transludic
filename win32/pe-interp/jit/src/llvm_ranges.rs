@@ -53,7 +53,8 @@ fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
 }
 
 /// A counted self loop whose existing wrap checks can share one bound.
-/// Keep single-base checks local. Hoisting those costs more in short loops.
+/// Single-base checks are cheap locally. Hoist those only for loops
+/// with a long, statically known trip count.
 pub(super) struct Loop {
     count: u32,
     root: u32,
@@ -125,7 +126,12 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         return None;
     }
     let bases = ranges(b);
-    if bases.len() < 2 {
+    if bases.len() < 2
+        && !matches!(
+            from.ops[edge.args[count as usize] as usize],
+            Op::Const(16..)
+        )
+    {
         return None;
     }
     // All initial pointer values are displacements of the same predecessor

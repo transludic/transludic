@@ -409,20 +409,23 @@ fn scan_with_counter() {
 
 #[test]
 fn zero_byte_copy() {
-    let (name, code) = case("copy through the first NUL with a fixed displacement", |a| {
-        let mut again = a.create_label();
-        a.mov(eax, esi)?;
-        a.mov(edx, edi)?;
-        a.sub(edx, eax)?;
-        a.set_label(&mut again)?;
-        a.mov(cl, byte_ptr(eax))?;
-        a.mov(byte_ptr(edx + eax), cl)?;
-        a.inc(eax)?;
-        a.test(cl, cl)?;
-        a.jnz(again)?;
-        a.sub(eax, esi)?;
-        a.ret()
-    });
+    let (name, code) = case(
+        "copy through the first NUL with a fixed displacement",
+        |a| {
+            let mut again = a.create_label();
+            a.mov(eax, esi)?;
+            a.mov(edx, edi)?;
+            a.sub(edx, eax)?;
+            a.set_label(&mut again)?;
+            a.mov(cl, byte_ptr(eax))?;
+            a.mov(byte_ptr(edx + eax), cl)?;
+            a.inc(eax)?;
+            a.test(cl, cl)?;
+            a.jnz(again)?;
+            a.sub(eax, esi)?;
+            a.ret()
+        },
+    );
     check_ir(
         "zero_byte_copy",
         vec![fun(&name, code, vec![])],
@@ -450,6 +453,51 @@ fn zero_byte_copy() {
         |ll| {
             assert!(ll.contains("store <16 x i8>"));
             assert!(!ll.contains("@llvm.cttz.i32"));
+        },
+    );
+}
+
+#[test]
+fn counted_loop_single_base() {
+    // The last trip can wrap the base but still address valid memory
+    // through its positive displacement. Resume at the first guest trip.
+    let (name, code) = case("single affine base in a long loop", |a| {
+        let mut again = a.create_label();
+        a.fld1()?;
+        a.mov(ecx, 16)?;
+        a.set_label(&mut again)?;
+        for j in 0..6u32 {
+            a.fadd(qword_ptr(eax + 0x2000 + 8 * j))?;
+        }
+        a.sub(eax, 0x100)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    check_ir(
+        "counted_loop_single_base",
+        vec![fun(&name, code, vec![])],
+        2,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                let start = [DATA, 0xe00][k];
+                ctx.cpu.regs.eax = start;
+                for i in 0..16 {
+                    for j in 0..6 {
+                        ctx.memory
+                            .write::<f64>(start + 0x2000 - i * 0x100 + j * 8, (i + j) as f64);
+                    }
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("mul i64 %range"));
+            assert!(!hot.contains("_base0fits"));
         },
     );
 }
