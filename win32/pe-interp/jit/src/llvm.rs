@@ -111,6 +111,8 @@ struct Lx<'a> {
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
+    /// Base registers checked for non-wrapping m64 displacements.
+    m64_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -2097,6 +2099,7 @@ fn emit_with<'a>(
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
         let mut lx = Lx {
+            m64_bases: 0,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,
             bi,
