@@ -41,7 +41,7 @@ use crate::ir::*;
 
 /// Links (a power of two), and an entry's fields: the region's head (0: free), its vector
 /// registers (front::Stats::xmm), the code epoch its code was last found unchanged at, its index
-/// (lib.rs Jit::regions), and, in the tests, the entries from chains.
+/// (lib.rs Jit::regions) plus 1 (0 for a free link, so that it names no region), and, in the tests, the entries from chains.
 const LINKS_LOG: u32 = 16;
 const LINKS: u32 = 1 << LINKS_LOG;
 const ENTRY_LOG: u32 = 5;
@@ -114,7 +114,7 @@ pub(crate) fn emit(code_map: u32) -> Vec<u8> {
             page_size_log2: None,
         }),
     );
-    // `prepare` (region index): 1 if the region may be entered now.
+    // `prepare` (E_INDEX): 1 if the region may be entered now.
     imports.import("env", "prepare", EntityType::Function(0));
     m.section(&imports);
     let mut funcs = FunctionSection::new();
@@ -532,7 +532,7 @@ impl Links {
         self.table
             .set(&mut *store, link as u64, Ref::Func(Some(func)))
             .ok()?;
-        self.put(link, E_INDEX, index as u32);
+        self.put(link, E_INDEX, index as u32 + 1);
         self.put(link, E_MASK, mask);
         #[cfg(test)]
         self.put(link, E_RUNS, 0);
@@ -548,6 +548,12 @@ impl Links {
         unsafe { (self.field(link, E_VALID) as *mut u64).write(epoch) }
     }
 
+    /// What `link` passes to `prepare`.
+    #[cfg(test)]
+    pub fn index(&self, link: u32) -> u32 {
+        self.get(link, E_INDEX)
+    }
+
     /// The entries `link`'s region had from chains.
     #[cfg(test)]
     pub fn runs(&self, link: u32) -> u32 {
@@ -557,6 +563,7 @@ impl Links {
     /// Free `link`: no chain enters its region again.
     pub fn remove<T: 'static>(&self, store: &mut Store<T>, link: u32) {
         self.put(link, E_PC, 0);
+        self.put(link, E_INDEX, 0);
         self.set_valid(link, 0);
         let _ = self.table.set(&mut *store, link as u64, Ref::Func(None));
     }

@@ -24,7 +24,8 @@ use crate::tests_codewrite::{ON, compile, e2e_hook, put};
 use crate::tests_exec::{DATA, DONE, STACK, serial};
 use crate::tests_spin::{ARMED, BASE, SPINS, other_thread};
 use crate::{
-    CHAIN_MAX, CHAINED, CODE_MAP, EXT_RUNS, Ent, JIT, Jit, chain, executions, flow_key, front, ir,
+    CHAIN_MAX, CHAINED, CODE_MAP, EXT_RUNS, Ent, JIT, Jit, MAX_SLOTS, NO_SLOT, SLOTS, chain,
+    executions, flow_key, front, ir,
 };
 
 type AsmFn = dyn Fn(&mut CodeAssembler) -> Result<(), IcedError> + Sync;
@@ -686,7 +687,8 @@ fn chain_keeps_the_depth_bound() {
 }
 
 /// `p` run from at(0) until its thread panics: the message, the registers and the stack it left,
-/// and the entries chains made.
+/// and the entries chains made. The failure is the host's, noted as an unknown address (runtime
+/// machine.rs dispatch_slow), not a region's.
 fn run_to_panic(
     p: &Prog,
     jit: bool,
@@ -709,6 +711,7 @@ fn run_to_panic(
                 instrs: 0,
             };
             let r = catch_unwind(AssertUnwindSafe(|| resume(&mut ctx, x)));
+            assert_eq!(runtime::take_failure(), Some(("unknown-addr", 0)));
             ON.with(|o| o.set(false));
             JIT.with(|j| j.borrow_mut().take());
             let e = r.expect_err("it returned");
@@ -827,6 +830,55 @@ fn chain_return_with_no_call_open() {
         assert_eq!(j.open.n, 0);
     });
     JIT.with(|j| j.borrow_mut().take());
+}
+
+/// A thread with no state slot left is interpreted: the slots grew with the chain's part of them
+/// (ir::S_RETS), so fewer threads have one.
+#[test]
+fn chain_thread_without_a_slot() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![(0, &call_ebx), (1, &|a| a.ret()), (7, &|a| a.ret())],
+        heads: vec![],
+    };
+    set_block_hook(e2e_hook);
+    let slots = || SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let go = |jit: bool| {
+        let mut ctx = context(&p);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                enter(&mut ctx, 3);
+                ON.with(|o| o.set(jit));
+                let x = BlockExit {
+                    at: at(0),
+                    next: at(0),
+                    flow: Flow::Next,
+                    instrs: 0,
+                };
+                let to = resume(&mut ctx, x);
+                let interpreted = JIT.with(|j| j.borrow_mut().take().is_none());
+                ((to, ctx.cpu.regs.esp), interpreted)
+            })
+            .join()
+            .expect("the run's thread")
+        })
+    };
+    let (want, _) = go(false);
+    assert_eq!(want, (DONE, STACK + 4));
+    let refused = NO_SLOT.load(Relaxed);
+    let mut taken = Vec::new();
+    // Again if a slot came back meanwhile: an earlier test's thread gives its own back when it
+    // ends, after that test.
+    let refusals = (0..1000).find_map(|_| {
+        taken.extend(std::iter::from_fn(|| slots().alloc(MAX_SLOTS)));
+        let (got, interpreted) = go(true);
+        assert_eq!(got, want);
+        interpreted.then(|| NO_SLOT.load(Relaxed) - refused)
+    });
+    for &k in &taken {
+        slots().release(k);
+    }
+    assert_eq!(refusals, Some(1));
 }
 
 /// The report's region entries: each from the host and each from a chain once, those before a
@@ -1585,7 +1637,13 @@ fn chain_links() {
             .expect("the place beside it");
         assert_eq!(a ^ 1, b);
         assert_eq!(l.insert(s, pcs[2], 0, 0, func), None);
+        assert_eq!(
+            (l.index(a), l.index(a ^ 2)),
+            (1, 0),
+            "region 0's, and a free link's"
+        );
         l.remove(s, a);
+        assert_eq!(l.index(a), 0, "a removed link names no region");
         assert_eq!(l.insert(s, pcs[1], 0, 0, func), None, "linked already");
         assert_eq!(l.insert(s, pcs[2], 0, 0, func), Some(a));
         assert_eq!(l.insert(s, 0, 0, 0, func), None, "0 marks a free link");

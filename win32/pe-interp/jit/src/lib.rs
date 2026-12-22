@@ -2248,17 +2248,19 @@ fn stop_chain(d: &mut HostData, edges: u32) {
     }
 }
 
-/// The chain helpers' import (chain.rs): region `index` is to be entered from a chain, but its
-/// code wasn't checked at the epoch the chain goes by, or it uses vector registers the state
-/// struct doesn't hold. Does what `hook` does at an entry for both: 1, or 0 (having changed
-/// nothing the chain goes by) if the region is to be entered from the host, which finds the
-/// code changed again and drops the region, or finds the interrupt.
+/// The chain helpers' import (chain.rs): a region (`index`: its link's E_INDEX) is to be entered
+/// from a chain, but its code wasn't checked at the epoch the chain goes by, or it uses vector
+/// registers the state struct doesn't hold. Does what `hook` does at an entry for both: 1, or 0
+/// (having changed nothing the chain goes by) if the region is to be entered from the host, which
+/// finds the code changed again and drops the region, or finds the interrupt.
 fn prepare(mut caller: Caller<'_, HostData>, index: i32) -> i32 {
     bump(&PREPARES);
     let d = caller.data_mut();
     // SAFETY: as in `running`: `exec` is running one of them, on this ctx.
     let (ctx, regions) = unsafe { (&*d.ctx, &*d.regions) };
-    let Some(r) = regions.get(index as u32 as usize).and_then(Option::as_ref) else {
+    // The region's index plus 1: a free link's 0 finds none.
+    let i = (index as u32 as usize).wrapping_sub(1);
+    let Some(r) = regions.get(i).and_then(Option::as_ref) else {
         return 0;
     };
     if runtime::max_depth() == 0 {
