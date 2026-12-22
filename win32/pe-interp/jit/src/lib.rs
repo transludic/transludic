@@ -2679,8 +2679,14 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             let (x, frame) = difftest(j, ctx, i);
             (x, i, frame)
         } else {
-            // An entry hook (winapi's differential tests) is to see each call.
-            let chain = j.chain && !runtime::interrupt::atomic_locked() && !entry_hooked();
+            // An entry hook (winapi's differential tests) is to see each call. Near the bound on
+            // nested host calls, each call is the interpreter's too, which checks it (runtime
+            // interp.rs `run`): `finish` nests one for the calls a chain leaves open.
+            let room = ctx.depth.saturating_add(ir::RETS + chain::PUSH_MAX as u32);
+            let chain = j.chain
+                && room < runtime::max_depth()
+                && !runtime::interrupt::atomic_locked()
+                && !entry_hooked();
             j.exec_chain(ctx, i, if chain { CHAIN_MAX } else { 0 })
         };
         if frame == 0 && STATS.load(Relaxed) != 0 {

@@ -52,6 +52,8 @@ const BXMM: u32 = 0x7200_0040;
 const BUNWIND: u32 = 0x7200_0050;
 /// Calls the guest function at at(5).
 const BCALLS: u32 = 0x7200_0060;
+/// Keeps the most nested host calls seen (Context::depth) at OUT.
+const BDEPTH: u32 = 0x7200_0070;
 
 fn bwrite(ctx: &mut Context) -> Cont {
     ctx.pop32(); // call_builtin's marker return address
@@ -98,6 +100,13 @@ fn bcalls(ctx: &mut Context) -> Cont {
     Cont(Context::return_from_x86, 0)
 }
 
+fn bdepth(ctx: &mut Context) -> Cont {
+    ctx.pop32();
+    let d = ctx.memory.read::<u32>(OUT).max(ctx.depth);
+    ctx.memory.write::<u32>(OUT, d);
+    Cont(Context::return_from_x86, 0)
+}
+
 static BLOCKS: &[(u32, ContFn)] = &[
     (BWRITE, bwrite),
     (BREQUEST, brequest),
@@ -106,6 +115,7 @@ static BLOCKS: &[(u32, ContFn)] = &[
     (BXMM, bxmm),
     (BUNWIND, bunwind),
     (BCALLS, bcalls),
+    (BDEPTH, bdepth),
     (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
@@ -607,6 +617,70 @@ fn chain_recursion() {
         let least = if n > 2 { n as u64 / 2 } else { 1 };
         same("recursion", &p, 0, least, &|ctx| ctx.cpu.regs.ecx = n);
     }
+}
+
+/// The bound on nested host calls (Context::depth) holds for a recursion whose every level leaves
+/// its chain with its call open: a loop in it takes the 64 back edges of the countdown.
+#[test]
+fn chain_keeps_the_depth_bound() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![
+            (0, &|a| {
+                let mut out = a.create_label();
+                let mut spin = a.create_label();
+                a.dec(ecx)?;
+                a.jz(out)?;
+                a.mov(edx, 70)?;
+                a.set_label(&mut spin)?;
+                a.dec(edx)?;
+                a.jnz(spin)?;
+                a.push(ecx)?;
+                a.call(ebp)?;
+                a.pop(ecx)?;
+                a.lea(eax, ptr(eax + eax * 2))?;
+                a.add(eax, ecx)?;
+                a.ret()?;
+                a.set_label(&mut out)?;
+                a.jmp(at(3) as u64)
+            }),
+            (3, &|a| a.jmp(dword_ptr(IAT))),
+        ],
+        heads: vec![at(0)],
+    };
+    const BOUND: u32 = 60;
+    set_block_hook(e2e_hook);
+    let run = |jit: bool| {
+        let mut ctx = context(&p);
+        let chained = CHAINED.load(Relaxed);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                enter(&mut ctx, 500);
+                ctx.memory.write::<u32>(IAT, BDEPTH);
+                if jit {
+                    install(&ctx, &p);
+                    ON.with(|o| o.set(true));
+                }
+                runtime::interrupt::set_max_depth(BOUND);
+                let f = ctx.indirect32(at(0));
+                ctx.call_guest(f, &[]);
+                runtime::interrupt::set_max_depth(u32::MAX);
+                ON.with(|o| o.set(false));
+                JIT.with(|j| j.borrow_mut().take());
+            })
+            .join()
+            .expect("the run's thread")
+        });
+        let r = &ctx.cpu.regs;
+        let deepest = ctx.memory.read::<u32>(OUT);
+        ((r.eax, r.esp), deepest, CHAINED.load(Relaxed) - chained)
+    };
+    let (want, deepest, _) = run(false);
+    assert!(deepest <= BOUND, "interpreted: {deepest}");
+    let (got, deepest, chained) = run(true);
+    assert_eq!(got, want);
+    assert!(deepest <= BOUND, "{deepest} nested host calls");
+    assert!(chained > 0, "no chain");
 }
 
 /// Recursion out of an inline call: each level opens two calls at once, the inline one and the
