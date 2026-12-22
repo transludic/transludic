@@ -1754,7 +1754,15 @@ impl Lx<'_> {
         // their target was selected for another inline site.
         let nested = self.leaves.iter().any(|r| r.pc == self.r.pc);
         let inline = target
-            .filter(|&pc| !nested && self.tail.is_none() && self.leaves.iter().any(|r| r.pc == pc));
+            .filter(|_| !nested && self.tail.is_none())
+            .and_then(|pc| self.leaves.iter().copied().find(|r| r.pc == pc));
+        // A return-only integer leaf cannot observe or change vector or
+        // x87 state. Keep it local across the call. Any exit before the
+        // continuation must still write the caller's pending values.
+        // A guarded helper may call out, even when its own mask is zero.
+        let defer = self.vmask != 0
+            && c.cont.is_some()
+            && inline.is_some_and(|r| vec_mask(r) == 0 && leaf::eligible(r));
         if inline.is_some() {
             // A primary entry clears flags. Only a rejected call needs the
             // guest flags at CALL, so keep their construction off the hot path.
@@ -1770,15 +1778,17 @@ impl Lx<'_> {
         );
         self.store_state(param_off(6), &format!("{me}sp"));
         self.fcw_note();
-        vec_copy(
-            &mut self.body,
-            self.vmask,
-            false,
-            &format!("{}vo", &me[1..]),
-        );
+        if !defer {
+            vec_copy(
+                &mut self.body,
+                self.vmask,
+                false,
+                &format!("{}vo", &me[1..]),
+            );
+        }
         let t = self.val(c.exit.pc);
-        if let Some(pc) = inline {
-            self.call_leaf(me, pc, c.exit.state[P_FLAGS as usize]);
+        if let Some(leaf) = inline {
+            self.call_leaf(me, leaf.pc, c.exit.state[P_FLAGS as usize]);
         } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
             self.call_indirect(me, &t, self.indirect, c.exit.state[P_FLAGS as usize]);
         } else {
@@ -1811,17 +1821,26 @@ impl Lx<'_> {
             self.body,
             "  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
         );
-        // Unwinding: the callee left the runtime's state as it should be; nothing to copy. Out
-        // as EXIT_UNWIND, so that `enter` marks the Context unwinding (issue 2433).
+        // On unwind leave the callee's state intact, committing only
+        // deferred caller state. EXIT_UNWIND marks the Context (issue 2433).
         self.label(stop);
+        if defer {
+            vec_copy(
+                &mut self.body,
+                self.vmask,
+                false,
+                &format!("{}vo", &me[1..]),
+            );
+        }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
-        vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
+        if !defer {
+            vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
+        }
         match c.cont {
             Some(cont) => {
                 // An empty-stack plan rechecks TOP after any guest call.
-                // Only arithmetic also depends on the control word. On a
-                // miss the CPU already holds its complete return state.
+                // Only arithmetic also depends on the control word.
                 if self.vmask & (TC_LOCAL_ST | TC_DIRECT_ST) != 0 {
                     let top = self.load_state(S_FTOP);
                     let cw = (self.vmask & TC_LOCAL_ST != 0).then(|| self.load_state(S_FCW));
@@ -1841,6 +1860,14 @@ impl Lx<'_> {
                         "  br i1 {me}{guard}, label %{ready}, label %{resume}, !prof !5"
                     );
                     self.label(resume);
+                    if defer {
+                        vec_copy(
+                            &mut self.body,
+                            self.vmask,
+                            false,
+                            &format!("{}resume", &me[1..]),
+                        );
+                    }
                     let _ = writeln!(
                         self.body,
                         "  {me}rest = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {next})\n  ret i64 {me}rest",

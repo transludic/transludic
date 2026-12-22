@@ -3099,6 +3099,98 @@ fn tc_inline_leaf() {
 }
 
 #[test]
+fn tc_inline_leaf_vectors() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_inline_leaf_vectors");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    let caller = lower(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.movd(xmm0, eax)?;
+            a.fld1()?;
+            a.call(LEAF as u64)?;
+            // TOP is still 7. A fixed-depth entry must resume in windows
+            // with the first value already committed to the CPU.
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            a.fadd(dword_ptr(DATA))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(dword_ptr(DATA + 4))?;
+            a.call(LEAF as u64)?;
+            a.movd(edx, xmm0)?;
+            a.ret()
+        }),
+    );
+    let leaf = lower(
+        LEAF,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &leaf)].into(),
+        &resolve,
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("resume_r0 ="));
+    assert!(!ll.contains("vi_r0 ="));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_leaf_vectors",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for cw in [0x027f, 0x0c7f] {
+        for (limit, redirect, target) in [(0, 0, LEAF), (4, DATA, DATA), (4, 0, DONE)] {
+            let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+            unsafe { *m.limit = limit };
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.eax = 1234;
+            ctx.cpu.regs.ebx = redirect;
+            ctx.cpu.regs.ecx = 2;
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu.fpu.control = cw;
+            ctx.memory.write::<u32>(STACK, DONE);
+            ctx.memory.write::<f32>(DATA, 1.0);
+            ctx.memory.write::<f32>(DATA + 4, 0.0);
+            let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            assert_eq!((pc, ctx.unwinding), (target, target != DONE));
+            assert_eq!(ctx.cpu64.xmm[0], 1234);
+            assert_eq!(ctx.cpu.fpu.st_top, 7);
+            assert_eq!(ctx.cpu.fpu.st[7], 1.0);
+            assert_eq!(ctx.cpu.fpu.control, cw);
+            if target == DONE {
+                assert_eq!(ctx.cpu.regs.edx, 1234);
+                assert_eq!(ctx.memory.read::<f32>(DATA + 4), 3.0);
+            } else {
+                assert_eq!(ctx.memory.read::<f32>(DATA + 4), 0.0);
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_inline_guarded_call() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
