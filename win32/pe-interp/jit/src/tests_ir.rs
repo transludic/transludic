@@ -99,6 +99,27 @@ pub(crate) fn push(ops: &mut Vec<Op>, op: Op) -> V {
 }
 
 #[test]
+fn tc_window_arguments() {
+    // Distinct SSA values for the same block parameter share one LLVM name.
+    let r = one(
+        |o| {
+            let alias = push(o, Op::Param(0));
+            push(o, Op::X87(X87::PushI32(0)));
+            push(o, Op::X87(X87::PushI32(alias)));
+            push(o, Op::Const(0x1234))
+        },
+        0,
+    );
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let ll = llvm::module_tc(&[&r], &|_| None);
+    assert!(ll.contains("call void @x87_slow_"));
+    assert!(ll.contains("noinline cold"));
+    assert!(!ll.contains("coldcc"));
+    llc(&ll, "tc_window_arguments");
+}
+
+#[test]
 fn op_param_const() {
     both(&one(|o| push(o, Op::Const(0x1234)), 0), "param_const");
 }

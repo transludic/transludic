@@ -6,7 +6,7 @@ use crate::tests_tcexec_fns::{CODE, DATA, Fun, Hooks, SPAN, check_ir, fun};
 use iced_x86::code_asm::*;
 
 fn windows(ll: &str) -> usize {
-    ll.matches("call coldcc void @x87_slow_").count()
+    ll.matches("call void @x87_slow_").count()
 }
 
 #[test]

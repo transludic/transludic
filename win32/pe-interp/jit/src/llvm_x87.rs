@@ -335,6 +335,13 @@ fn windows(ops: &[Op]) -> Vec<Window> {
             vs.sort_unstable();
             vs.dedup();
         }
+        // val() names a parameter by its block argument, even if several
+        // Param ops read it. The call and definition must list it only once.
+        let mut seen = [false; NP];
+        w.inputs.retain(|&v| match ops[v as usize] {
+            Op::Param(k) => !std::mem::replace(&mut seen[k as usize], true),
+            _ => true,
+        });
     }
     list
 }
@@ -443,7 +450,7 @@ impl Lx<'_> {
         self.ops(w.range.clone(), None);
         let _ = writeln!(
             self.slow,
-            "define internal coldcc void @{name}({args}) noinline cold {{\nentry:\n{}",
+            "define internal void @{name}({args}) noinline cold {{\nentry:\n{}",
             self.body
         );
         self.body = body;
@@ -466,7 +473,7 @@ impl Lx<'_> {
             "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}\n  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain\n  br i1 %{id}ok, label %{id}fast, label %{id}slow, !prof !5"
         );
         self.label(format!("{id}slow"));
-        let _ = writeln!(self.body, "  call coldcc void @{name}({args})");
+        let _ = writeln!(self.body, "  call void @{name}({args})");
         for i in 0..w.outputs.len() {
             let _ = writeln!(
                 self.body,
