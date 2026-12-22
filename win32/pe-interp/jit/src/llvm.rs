@@ -2061,6 +2061,16 @@ pub fn module_tc_target(
                 EntryMode::Fixed(&plan),
                 native_sse,
             );
+            if plan.directed {
+                emit_with(
+                    &mut s,
+                    r,
+                    Some(resolve),
+                    &mut decls,
+                    EntryMode::Directed(&plan),
+                    native_sse,
+                );
+            }
             EntryMode::OtherEntry
         } else {
             EntryMode::Windows
@@ -2138,6 +2148,7 @@ enum EntryMode<'a> {
     Exact,
     Windows,
     Fixed(&'a x87win::Fixed),
+    Directed(&'a x87win::Fixed),
     Primary(usize),
     /// General dispatch when the primary entry guard fails.
     OtherEntry,
@@ -2228,7 +2239,7 @@ fn emit_with<'a>(
         );
     }
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if matches!(mode, EntryMode::Fixed(plan) if !plan.relative()) {
+    if matches!(mode, EntryMode::Fixed(plan) | EntryMode::Directed(plan) if !plan.relative()) {
         vmask |= TC_LOCAL_ST;
     }
     let fcwnote = tc.is_some()
@@ -2287,13 +2298,32 @@ fn emit_with<'a>(
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Directed(plan) = mode {
+        let b = plan.entry;
+        // Only the guarded primary entry reaches this copy. A failed math
+        // check discards its locals and restarts the original function.
+        let _ = writeln!(
+            entry,
+            "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %rc = and i32 %cw, 1024\n  %ceil = icmp eq i32 %rc, 0\n  br label %b{b}\ngeneral:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            r.pc
+        );
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if let EntryMode::Fixed(plan) = mode {
         let b = plan.entry;
         let pc = r.pc as i32;
         let guard = plan.guard();
+        let mut directed = String::new();
+        if plan.directed {
+            // PC=00 and RC=10 (ceil) or 11 (chop).
+            let _ = writeln!(
+                directed,
+                "  %mode = and i32 %cw, 2816\n  %directed = icmp eq i32 %mode, 2048\n  %valid = and i1 %initial, %directed\n  br i1 %valid, label %single, label %windows\nsingle:\n  %result = tail call i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %result\nwindows:",
+                r.pc
+            );
+        }
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pc_rc = and i32 %cw, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pc_rc = and i32 %cw, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
             r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
@@ -2403,7 +2433,8 @@ fn emit_with<'a>(
                 recurrence.as_ref().unwrap().emit(&mut lx, c);
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
-            EntryMode::Fixed(plan) => lx.fixed_block(plan),
+            EntryMode::Fixed(plan) => lx.fixed_block(plan, false),
+            EntryMode::Directed(plan) => lx.fixed_block(plan, true),
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
@@ -2420,6 +2451,10 @@ fn emit_with<'a>(
         bodies.push(lx.body);
     }
     let head = match (tc.is_some(), r.entries.is_empty()) {
+        (true, _) if matches!(mode, EntryMode::Directed(_)) => format!(
+            "define internal i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in) {{",
+            r.pc
+        ),
         (true, _) if matches!(mode, EntryMode::OtherEntry) => format!(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc

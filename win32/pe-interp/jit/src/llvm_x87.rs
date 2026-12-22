@@ -223,11 +223,26 @@ impl Window {
     /// intermediate therefore has at most 24 significant bits after directed rounding.
     /// No writes until after the last operation that could restart the window.
     fn directed_candidate(&self, ops: &[Op]) -> bool {
+        Self::directed_ops(ops[self.range.clone()].iter(), false)
+    }
+
+    fn directed_ops<'a>(ops: impl Iterator<Item = &'a Op>, whole: bool) -> bool {
         let mut count = 0;
         let mut stored = false;
-        for op in &ops[self.range.clone()] {
+        for op in ops {
             match *op {
-                Op::Store { .. } => stored = true,
+                Op::Store { .. } if !whole => stored = true,
+                // Across blocks, reads of status and updates to the local
+                // condition codes are safe. Guest writes must be excluded
+                // even at a block's end in case a later block retries.
+                Op::LoadState(S_FCC | S_FTOP)
+                | Op::StoreState(S_FCC, _)
+                | Op::Br(_)
+                | Op::BrIf(..)
+                    if whole =>
+                {
+                    ()
+                }
                 Op::Param(_)
                 | Op::Const(_)
                 | Op::Load { .. }
@@ -310,6 +325,7 @@ impl Window {
 /// constant offsets relative to its incoming TOP.
 pub(super) struct Fixed {
     pub entry: usize,
+    pub directed: bool,
     tops: Vec<i32>,
     resume: Vec<Vec<B>>,
     lower: i32,
@@ -456,13 +472,22 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     if calls > 0 && (upper != 8 || !back_edge || calls > 4 || windows < 3) {
         return None;
     }
-    // Limit extra code for straight-line leaves to small branching functions
-    // with an x87 argument and multiple windows to merge.
-    if !back_edge && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8) {
+    // A small read-only leaf can retry from entry on an exceptional value.
+    // With empty TOP at entry, f32 loads and checked integer inputs, every
+    // subsequent directed result has at most 24 significant bits on all paths.
+    // Bound code growth and leave large dispatchers and loops alone.
+    let directed = !back_edge
+        && upper == 8
+        && windows >= 3
+        && r.blocks.len() <= 16
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
+        && Window::directed_ops(r.blocks.iter().flat_map(|b| &b.ops), true);
+    if !back_edge && !directed && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8) {
         return None;
     }
     let tops = tops.into_iter().collect::<Option<_>>()?;
     Some(Fixed {
+        directed,
         resume,
         entry,
         tops,
@@ -528,6 +553,7 @@ fn windows(ops: &[Op]) -> Vec<Window> {
 /// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
 pub(super) struct Stack {
+    guard_nan: bool,
     directed: bool,
     base: String,
     delta: i32,
@@ -581,7 +607,7 @@ impl Stack {
 impl Lx<'_> {
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
-    pub(super) fn fixed_block(&mut self, plan: &Fixed) {
+    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: bool) {
         let (base, origin, mut top) = if plan.relative() {
             ("%origin", Some("%top"), plan.tops[self.bi])
         } else {
@@ -595,7 +621,8 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
-                directed: false,
+                guard_nan: plan.directed && !directed,
+                directed,
                 base: base.into(),
                 delta: top,
                 slots: BTreeMap::new(),
@@ -666,6 +693,7 @@ impl Lx<'_> {
             "  %idx = zext i32 {top} to i64\n  %base = getelementptr double, ptr %vst, i64 %idx"
         );
         let mut stack = Stack {
+            guard_nan: false,
             directed: true,
             base: "%base".into(),
             delta: 0,
@@ -853,6 +881,7 @@ impl Lx<'_> {
             "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
         );
         let mut stack = Stack {
+            guard_nan: false,
             directed: false,
             base: format!("%{id}base"),
             delta: 0,
@@ -1004,6 +1033,16 @@ impl Lx<'_> {
                 let result = if st.directed {
                     self.directed_result(me, op, &a, &b)
                 } else {
+                    // A larger f64 block can change LLVM's choice of NaN
+                    // payload. Retry in the original windows in that case.
+                    if st.guard_nan {
+                        let ok = self.fresh("ordered");
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}ordered = fcmp ord double {me}r, {me}r\n  br i1 {me}ordered, label %{ok}, label %other, !prof !5"
+                        );
+                        self.label(ok);
+                    }
                     format!("{me}r")
                 };
                 st.set(d, result);

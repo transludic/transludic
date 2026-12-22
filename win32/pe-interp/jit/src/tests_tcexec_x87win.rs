@@ -650,3 +650,59 @@ fn tc_x87_window_directed_integer() {
         |ll| assert_eq!(ll.matches("33554432").count(), 2),
     );
 }
+
+#[test]
+fn tc_x87_window_directed_branch() {
+    for write in [false, true] {
+        let (name, body) = case("branch, live x87 status and late retry", move |a| {
+            let mut join = a.create_label();
+            a.fld(dword_ptr(esi))?;
+            a.fadd(dword_ptr(esi + 4))?;
+            a.fcom(dword_ptr(esi + 4))?;
+            a.fnstsw(ax)?;
+            if write {
+                a.inc(dword_ptr(edi))?;
+            }
+            a.test(ebx, 1)?;
+            a.jnz(join)?;
+            a.fmul(dword_ptr(esi + 8))?;
+            a.set_label(&mut join)?;
+            a.fdiv(dword_ptr(esi + 12))?;
+            a.ret()
+        });
+        let divisors = [3.0f32, 0.0, 1.0, f32::INFINITY, f32::NAN];
+        let modes = [0x0c7f, 0x087f, 0x027f, 0x047f, 0x007f];
+        check_ir(
+            if write {
+                "tc_x87_no_retry"
+            } else {
+                "tc_x87_retry"
+            },
+            vec![fun(&name, body, vec![])],
+            2 * modes.len() * divisors.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = modes[(k / 2) % modes.len()];
+                    ctx.cpu.regs.ebx = k as u32 & 1;
+                    ctx.memory.write::<f32>(DATA, 1.0);
+                    ctx.memory.write::<f32>(DATA + 4, -2f32.powi(-60));
+                    ctx.memory.write::<f32>(DATA + 8, 1.25);
+                    ctx.memory
+                        .write::<f32>(DATA + 12, divisors[k / (2 * modes.len())]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("define internal i64 @t_1000_pc24("), !write);
+                if !write {
+                    let hot = ll.split("define internal").next().unwrap();
+                    assert_eq!(windows(hot), 0);
+                    assert!(hot.contains("fcmp ord double"));
+                    assert!(ll.contains("label %general"));
+                }
+            },
+        );
+    }
+}
