@@ -205,3 +205,47 @@ fn tc_x87_window_loop() {
         },
     );
 }
+
+#[test]
+fn tc_x87_window_displacements() {
+    let (name, body) = case("resume a loop with a live x87 value on address wrap", |a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 3)?;
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        for k in 0..5u32 {
+            a.fadd(qword_ptr(eax + 0x10000 + 8 * k))?;
+        }
+        a.fst(qword_ptr(edi))?;
+        a.mov(eax, edx)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu.fpu.control = 0x027f;
+            ctx.cpu.regs.eax = DATA - 0x10000;
+            // The second trip's base wraps back into low guest memory.
+            ctx.cpu.regs.edx = if k == 0 { DATA - 0x10000 } else { 0xffff_8000 };
+            for j in 0..5 {
+                ctx.memory.write::<f64>(DATA + j * 8, 3.0);
+                ctx.memory.write::<f64>(0x8000 + j * 8, 5.0);
+            }
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_displacements",
+        vec![fun(&name, body, vec![])],
+        2,
+        &hooks,
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("_wrap:"));
+            assert!(hot.contains("_base0, i64 65544"));
+        },
+    );
+}

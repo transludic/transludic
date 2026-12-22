@@ -31,6 +31,65 @@ mod x87win;
 pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\n@tcir_x87_pc_force = external global i16\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
+// LLVM may choose any NaN. Only a NaN result needs the x86 payload
+// rules (quiet the first NaN, else the second, else indefinite). Keep
+// the ordinary result in an FP register until its next use.
+const F32_RESULT: &str = r#"
+define internal i32 @tcir_result32(float %r, i32 %x, i32 %y) alwaysinline {
+  %ok = fcmp ord float %r, %r
+  br i1 %ok, label %normal, label %fix, !prof !5
+normal:
+  %bits = bitcast float %r to i32
+  ret i32 %bits
+fix:
+  %fixed = call i32 @tcir_nan32(i32 %x, i32 %y)
+  ret i32 %fixed
+}
+define internal i32 @tcir_nan32(i32 %x, i32 %y) noinline cold {
+  %ax = and i32 %x, 2147483647
+  %ay = and i32 %y, 2147483647
+  %nx = icmp ugt i32 %ax, 2139095040
+  %ny = icmp ugt i32 %ay, 2139095040
+  %qx = or i32 %x, 4194304
+  %qy = or i32 %y, 4194304
+  %dy = select i1 %ny, i32 %qy, i32 -4194304
+  %dx = select i1 %nx, i32 %qx, i32 %dy
+  ret i32 %dx
+}
+"#;
+
+// One check for all lanes. The cold path selects the corrected payload
+// only in lanes that actually produced NaN.
+const F32X4_RESULT: &str = r#"
+declare i1 @llvm.vector.reduce.or.v4i1(<4 x i1>)
+define internal <4 x i32> @tcir_result4(<4 x float> %r, <4 x i32> %x, <4 x i32> %y) alwaysinline {
+  %bits = bitcast <4 x float> %r to <4 x i32>
+  %nan = fcmp uno <4 x float> %r, %r
+  %any = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %nan)
+  %ok = xor i1 %any, true
+  br i1 %ok, label %normal, label %fix, !prof !5
+normal:
+  ret <4 x i32> %bits
+fix:
+  %fixed = call <4 x i32> @tcir_nan4(<4 x i32> %bits, <4 x i32> %x, <4 x i32> %y)
+  ret <4 x i32> %fixed
+}
+define internal <4 x i32> @tcir_nan4(<4 x i32> %r, <4 x i32> %x, <4 x i32> %y) noinline cold {
+  %ax = and <4 x i32> %x, splat (i32 2147483647)
+  %ay = and <4 x i32> %y, splat (i32 2147483647)
+  %ar = and <4 x i32> %r, splat (i32 2147483647)
+  %nx = icmp ugt <4 x i32> %ax, splat (i32 2139095040)
+  %ny = icmp ugt <4 x i32> %ay, splat (i32 2139095040)
+  %nr = icmp ugt <4 x i32> %ar, splat (i32 2139095040)
+  %qx = or <4 x i32> %x, splat (i32 4194304)
+  %qy = or <4 x i32> %y, splat (i32 4194304)
+  %dy = select <4 x i1> %ny, <4 x i32> %qy, <4 x i32> splat (i32 -4194304)
+  %dx = select <4 x i1> %nx, <4 x i32> %qx, <4 x i32> %dy
+  %out = select <4 x i1> %nr, <4 x i32> %dx, <4 x i32> %r
+  ret <4 x i32> %out
+}
+"#;
+
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
     let mut s = String::from(HEADER);
@@ -50,6 +109,11 @@ struct Lx<'a> {
     /// target block -> (predecessor label, argument operands)
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
     n: u32,
+    /// Block parameters that may differ from their CPU slots.
+    dirty: u32,
+    native_sse: bool,
+    /// Base registers checked for non-wrapping m64 displacements.
+    m64_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -736,11 +800,18 @@ impl Lx<'_> {
             (kind as u64) << 32
         );
     }
-    fn exit(&mut self, x: &Exit) {
-        for (k, &v) in x.state.iter().enumerate() {
-            let s = self.val(v);
-            self.store_state(param_off(k as u32), &s);
+    fn commit_state(&mut self, state: &[V; NP]) {
+        let writes = self.dirty | changed_args(&self.r.blocks[self.bi], state);
+        for (k, &v) in state.iter().enumerate() {
+            if writes & (1 << k) != 0 {
+                let s = self.val(v);
+                self.store_state(param_off(k as u32), &s);
+            }
         }
+    }
+
+    fn exit(&mut self, x: &Exit) {
+        self.commit_state(&x.state);
         if self.tc.is_some() {
             let pc = self.val(x.pc);
             self.fcw_note();
@@ -850,6 +921,28 @@ impl Lx<'_> {
                         Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
+                        if self.native_sse {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float"
+                            );
+                            sse_op(
+                                &mut self.body,
+                                &me,
+                                &f[1..],
+                                false,
+                                &format!("{me}fx"),
+                                &format!("{me}fy"),
+                            );
+                            continue;
+                        }
+                        if self.tc.is_some() {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = call i32 @tcir_result32(float {me}fr, i32 {x}, i32 {y})"
+                            );
+                            continue;
+                        }
                         // ir::Bin::FAdd: x86's NaN when the result is one (LLVM leaves it open).
                         let nan = |v: &str, n: &str| {
                             format!(
@@ -1086,6 +1179,26 @@ impl Lx<'_> {
                     };
                     let _ = writeln!(self.body, "{w}");
                 }
+                Op::Load128(addr) | Op::Store128(addr, _) => {
+                    let a = self.val(*addr);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
+                    );
+                    if let Op::Store128(_, lanes) = op {
+                        let values = lanes.map(|v| self.val(v));
+                        let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                        let _ = writeln!(
+                            self.body,
+                            "  store <4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}v = load <4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                        );
+                    }
+                }
                 Op::Load { size, signed, addr } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let a = self.val(*addr);
@@ -1153,6 +1266,18 @@ impl Lx<'_> {
                 // irsimd: sqrtss, sqrtps: x86's NaN when the result is one (ir::Op::F32Sqrt).
                 Op::F32Sqrt(x) => {
                     let x = self.val(*x);
+                    if self.native_sse {
+                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                        sse_op(&mut self.body, &me, "sqrt", false, "", &format!("{me}f"));
+                        continue;
+                    }
+                    if self.tc.is_some() {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = call i32 @tcir_result32(float {me}q, i32 {x}, i32 0)"
+                        );
+                        continue;
+                    }
                     let _ = writeln!(
                         self.body,
                         "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me}r = bitcast float {me}q to i32\n  {me}ra = and i32 {me}r, 2147483647\n  {me}rn = icmp ugt i32 {me}ra, 2139095040\n  {me}xa = and i32 {x}, 2147483647\n  {me}xn = icmp ugt i32 {me}xa, 2139095040\n  {me}xq = or i32 {x}, 4194304\n  {me}d = select i1 {me}xn, i32 {me}xq, i32 -4194304\n  {me} = select i1 {me}rn, i32 {me}d, i32 {me}r"
@@ -1183,12 +1308,12 @@ impl Lx<'_> {
                 Op::Packed { op, wide, a, b } => {
                     let a = a.map(|x| self.val(x));
                     let b = b.map(|x| self.val(x));
-                    packed(&mut self.body, &me, *op, *wide, &a, &b);
+                    packed(&mut self.body, &me, *op, *wide, &a, &b, self.native_sse);
                 }
                 Op::PackedLane { of, lane } => {
                     // The result vector `packed` named after its op: verify checks it is one.
                     let n = match self.r.blocks[self.bi].ops.get(*of as usize) {
-                        Some(Op::Packed { wide: true, .. }) => 4,
+                        Some(Op::Packed { wide: true, .. } | Op::Load128(_)) => 4,
                         _ => 2,
                     };
                     let _ = writeln!(
@@ -1396,10 +1521,7 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
-        for (j, &x) in c.exit.state.iter().enumerate() {
-            let s = self.val(x);
-            self.store_state(param_off(j as u32), &s);
-        }
+        self.commit_state(&c.exit.state);
         let next = c.exit.next as i32;
         let esp = self.val(c.exit.state[6]);
         let _ = writeln!(
@@ -1452,7 +1574,7 @@ impl Lx<'_> {
 }
 
 pub fn emit(out: &mut String, r: &Region) {
-    emit_with(out, r, None, &mut Vec::new(), X87Mode::Exact);
+    emit_with(out, r, None, &mut Vec::new(), EntryMode::Exact, false);
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
@@ -1480,29 +1602,75 @@ fn tc_offset_ok(off: u32) -> bool {
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 pub const TC_FPU_CC_FROM_CW: i64 = -2;
-// irsimd:
-/// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their bytes or words, its
+
+/// The guest and x86-64 have identical SSE NaN semantics. Tie the first
+/// input to the destination so even commutative ops keep the first NaN's
+/// payload. The asm has no memory effects and touches no integer flags.
+/// A scalar result exposes only the low lane of the physical XMM register.
+fn sse_op(s: &mut String, me: &str, op: &str, packed: bool, a: &str, b: &str) {
+    let (t, suffix) = if packed {
+        ("<4 x float>", "ps")
+    } else {
+        ("float", "ss")
+    };
+    if op == "sqrt" {
+        let _ = writeln!(
+            s,
+            r#"  {me}r = call {t} asm "sqrt{suffix} $1, $0", "=x,x"({t} {b})"#
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            r#"  {me}r = call {t} asm "{op}{suffix} $2, $0", "=x,0,x"({t} {a}, {t} {b})"#
+        );
+    }
+    if packed {
+        let _ = writeln!(
+            s,
+            "  {me}v = bitcast {t} {me}r to <4 x i32>\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+        );
+    } else {
+        let _ = writeln!(s, "  {me} = bitcast float {me}r to i32");
+    }
+}
+
+fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
+    let n = lanes.len();
+    let mut prev = "poison".to_string();
+    for (l, v) in lanes.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "  {name}{l} = insertelement <{n} x i32> {prev}, i32 {v}, i32 {l}"
+        );
+        prev = format!("{name}{l}");
+    }
+    prev
+}
+
+/// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their lanes, its
 /// result as dwords in `{me}v` and dword 0 in `{me}` (`PackedLane` reads the rest). LLVM keeps a
 /// chain of these in vector registers: an insert of every extracted lane folds away.
-fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: &[String; 4]) {
+fn packed(
+    s: &mut String,
+    me: &str,
+    op: Packed,
+    wide: bool,
+    a: &[String; 4],
+    b: &[String; 4],
+    native_sse: bool,
+) {
     use crate::ir::Packed::*;
     let n = if wide { 4usize } else { 2 };
     let dv = format!("<{n} x i32>");
-    // Lanes: bytes or words.
+    // Lanes: bytes, words or singles.
     let (m, e) = match op {
+        AddPs | SubPs | MulPs | DivPs | SqrtPs => (n, "float"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
     };
     let t = format!("<{m} x {e}>");
     for (name, x) in [("a", a), ("b", b)] {
-        let mut prev = "poison".to_string();
-        for (l, v) in x.iter().take(n).enumerate() {
-            let _ = writeln!(
-                s,
-                "  {me}{name}{l} = insertelement {dv} {prev}, i32 {v}, i32 {l}"
-            );
-            prev = format!("{me}{name}{l}");
-        }
+        let prev = pack_lanes(s, &format!("{me}{name}"), &x[..n]);
         let _ = writeln!(s, "  {me}{name}t = bitcast {dv} {prev} to {t}");
     }
     let (p, q) = (format!("{me}at"), format!("{me}bt"));
@@ -1517,6 +1685,31 @@ fn packed(s: &mut String, me: &str, op: Packed, wide: bool, a: &[String; 4], b: 
     // The result, of type `rt`.
     let mut rt = t.clone();
     match op {
+        AddPs | SubPs | MulPs | DivPs | SqrtPs => {
+            let f = match op {
+                AddPs => "add",
+                SubPs => "sub",
+                MulPs => "mul",
+                DivPs => "div",
+                _ => "sqrt",
+            };
+            if native_sse {
+                sse_op(s, me, f, true, &p, &q);
+                return;
+            }
+            let args = if op == SqrtPs {
+                let _ = writeln!(s, "  {me}r = call {t} @llvm.sqrt.v4f32({t} {q})");
+                format!("{dv} {me}b3, {dv} zeroinitializer")
+            } else {
+                let _ = writeln!(s, "  {me}r = f{f} {t} {p}, {q}");
+                format!("{dv} {me}a3, {dv} {me}b3")
+            };
+            let _ = writeln!(
+                s,
+                "  {me}v = call {dv} @tcir_result4({t} {me}r, {args})\n  {me} = extractelement {dv} {me}v, i32 0"
+            );
+            return;
+        }
         AddB | SubB => {
             let o = if op == AddB { "add" } else { "sub" };
             let _ = writeln!(s, "  {me}r = {o} {t} {p}, {q}");
@@ -1748,6 +1941,17 @@ pub fn module_tc_x87(
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
 ) -> String {
+    module_tc_target(regions, resolve, exact, false)
+}
+
+/// A target-specific variant is only needed for single-precision arithmetic.
+/// Use the build target, never the architecture of the host running tc.
+pub fn module_tc_target(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    exact: bool,
+    native_sse: bool,
+) -> String {
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
@@ -1760,18 +1964,44 @@ pub fn module_tc_x87(
         s += "@tcir_fpu_cw_off = external global i64\n";
     }
     for r in regions {
-        let mode = if exact || vec_mask(r) & TC_X87 == 0 {
-            X87Mode::Exact
+        let mode = if let Some(entry) = primary_entry(r) {
+            emit_with(
+                &mut s,
+                r,
+                Some(resolve),
+                &mut decls,
+                EntryMode::Primary(entry),
+                native_sse,
+            );
+            EntryMode::OtherEntry
+        } else if exact || vec_mask(r) & TC_X87 == 0 {
+            EntryMode::Exact
         } else if let Some(plan) = x87win::fixed_loop(r) {
-            emit_with(&mut s, r, Some(resolve), &mut decls, X87Mode::Fixed(&plan));
-            X87Mode::OtherEntry
+            emit_with(
+                &mut s,
+                r,
+                Some(resolve),
+                &mut decls,
+                EntryMode::Fixed(&plan),
+                native_sse,
+            );
+            EntryMode::OtherEntry
         } else {
-            X87Mode::Windows
+            EntryMode::Windows
         };
-        emit_with(&mut s, r, Some(resolve), &mut decls, mode);
+        emit_with(&mut s, r, Some(resolve), &mut decls, mode, native_sse);
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+    }
+    if s.contains("@llvm.sqrt.v4f32(") {
+        s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
+    }
+    if s.contains("@tcir_result4(") {
+        s += F32X4_RESULT;
+    }
+    if s.contains("@tcir_result32(") {
+        s += F32_RESULT;
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
@@ -1782,12 +2012,92 @@ pub fn module_tc_x87(
     s
 }
 
-enum X87Mode<'a> {
+/// The dispatch switch supplies arbitrary input registers to every loop
+/// header, hiding constant trip counts and pointer relationships. Keep a
+/// single-entry version for small packed loops and direct recursion. Bound
+/// cloning to short functions, leaving large dispatchers alone.
+fn primary_entry(r: &Region) -> Option<usize> {
+    if r.entries.len() < 2
+        || r.blocks.len() > 8
+        || vec_mask(r) & TC_X87 != 0
+        || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 512
+    {
+        return None;
+    }
+    let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
+    let (mut packed, mut back) = (false, false);
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+                    back |= e.to as usize <= i
+                }
+                Op::Packed { wide: true, .. } => packed = true,
+                Op::Call(c) if matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) => {
+                    return Some(entry);
+                }
+                _ => {}
+            }
+        }
+    }
+    (packed && back).then_some(entry)
+}
+
+enum EntryMode<'a> {
     Exact,
     Windows,
     Fixed(&'a x87win::Fixed),
-    /// Normal windows when the fixed loop's entry guard fails.
+    Primary(usize),
+    /// General dispatch when the primary entry guard fails.
     OtherEntry,
+}
+
+/// Parameters passed through in the same slot retain their incoming
+/// dirty bit. A new value (including a copy of a different slot) sets it.
+fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
+    let mut changed = 0;
+    for (k, &v) in args.iter().enumerate() {
+        if !matches!(block.ops[v as usize], Op::Param(n) if n as usize == k) {
+            changed |= 1 << k;
+        }
+    }
+    changed
+}
+
+/// tc loads parameters from the CPU at every external entry and call
+/// continuation. Only ordinary edges can carry uncommitted values.
+/// Invalidate a whole block if it can modify the CPU behind our back.
+fn dirty_params(r: &Region) -> Vec<u32> {
+    let mut dirty = vec![0; r.blocks.len()];
+    let mut edges = vec![Vec::new(); r.blocks.len()];
+    let mut work = Vec::new();
+    for (i, block) in r.blocks.iter().enumerate() {
+        for op in &block.ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    let to = e.to as usize;
+                    edges[i].push(to);
+                    dirty[to] |= changed_args(block, &e.args);
+                }
+                Op::StoreState(off, _) if (0..NP as u32).any(|k| param_off(k) == *off) => {
+                    dirty[i] = u32::MAX;
+                }
+                Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => dirty[i] = u32::MAX,
+                _ if op.is_helper() => dirty[i] = u32::MAX,
+                _ => {}
+            }
+        }
+    }
+    work.extend((0..dirty.len()).rev().filter(|&i| dirty[i] != 0));
+    while let Some(i) = work.pop() {
+        for &to in &edges[i] {
+            if dirty[i] & !dirty[to] != 0 {
+                dirty[to] |= dirty[i];
+                work.push(to);
+            }
+        }
+    }
+    dirty
 }
 
 fn emit_with<'a>(
@@ -1795,7 +2105,8 @@ fn emit_with<'a>(
     r: &'a Region,
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     decls: &mut Vec<String>,
-    mode: X87Mode<'_>,
+    mode: EntryMode<'_>,
+    native_sse: bool,
 ) {
     let mut slow = String::new();
     let mut scratch = 0;
@@ -1870,7 +2181,14 @@ fn emit_with<'a>(
             );
         }
     }
-    if let X87Mode::Fixed(plan) = mode {
+    if let EntryMode::Primary(b) = mode {
+        let _ = writeln!(
+            entry,
+            "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            r.pc as i32, r.pc
+        );
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Fixed(plan) = mode {
         // The loop's windows' guard, hoisted: the control word with the runtime's PC force ORed
         // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
@@ -1916,8 +2234,12 @@ fn emit_with<'a>(
             );
         }
     }
+    let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
         let mut lx = Lx {
+            m64_bases: 0,
+            native_sse,
+            dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,
             bi,
             body: String::new(),
@@ -1934,8 +2256,8 @@ fn emit_with<'a>(
         };
         let ops = &r.blocks[bi].ops;
         match mode {
-            X87Mode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
-            X87Mode::Windows | X87Mode::OtherEntry
+            EntryMode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
+            EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
                 lx.windowed_block()
@@ -1951,7 +2273,7 @@ fn emit_with<'a>(
         bodies.push(lx.body);
     }
     let head = match (tc.is_some(), r.entries.is_empty()) {
-        (true, _) if matches!(mode, X87Mode::OtherEntry) => format!(
+        (true, _) if matches!(mode, EntryMode::OtherEntry) => format!(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),

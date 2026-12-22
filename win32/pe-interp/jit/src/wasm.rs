@@ -1393,6 +1393,8 @@ impl Fx<'_> {
             | Op::F32ToI32Near(_)
             // irsimd: sqrtss, sqrtps.
             | Op::F32Sqrt(_)
+            | Op::Load128(_)
+            | Op::Store128(..)
             | Op::Packed { .. }
             | Op::PackedLane { .. }
             | Op::Ldmxcsr(_)

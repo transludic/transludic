@@ -312,7 +312,12 @@ pub enum Op {
     /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
     /// (`tcir_ldmxcsr`).
     Ldmxcsr(V),
-    // irsimd: the packed byte and word forms (tc only).
+    /// One unaligned 16-byte guest access, as in interp_isa::xget/xset.
+    /// The base address wraps at 32 bits once, before accessing any lane.
+    /// Load128 returns dword 0, with the rest read through PackedLane. tc only.
+    Load128(V),
+    Store128(V, [V; 4]),
+    // irsimd: the packed integer and floating-point forms (tc only).
     /// A packed operation on two registers' dwords, `a` the destination's: all four (`wide`:
     /// xmm), or the first two (mm; the others are ignored). The value: the result's dword 0;
     /// `PackedLane` takes the others.
@@ -322,7 +327,7 @@ pub enum Op {
         a: [V; 4],
         b: [V; 4],
     },
-    /// The value: dword `lane` (1-3; 1 for mm) of the result of `Packed` op `of` (earlier in
+    /// The value: dword `lane` (1-3; 1 for mm) of the result of `Packed` or `Load128` op `of` (earlier in
     /// the block).
     PackedLane {
         of: V,
@@ -399,6 +404,13 @@ pub enum Op {
 /// are bytes, `W` words, `D` dwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
+    /// Four singles, with the same per-lane NaN bits as Bin::FAdd
+    /// and F32Sqrt. SqrtPs uses only the source (b).
+    AddPs,
+    SubPs,
+    MulPs,
+    DivPs,
+    SqrtPs,
     /// paddb, psubb: wrapping.
     AddB,
     SubB,
@@ -1011,11 +1023,18 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && v.iter().all(|x| ok_v(*x, i))
                 }
                 // irsimd:
-                Op::Packed { a, b, .. } => a.iter().chain(b).all(|x| ok_v(*x, i)),
+                Op::Load128(addr) => ok_v(*addr, i),
+                Op::Store128(addr, lanes) => ok_v(*addr, i) && lanes.iter().all(|x| ok_v(*x, i)),
+                Op::Packed { op, wide, a, b } => {
+                    use Packed::*;
+                    (*wide || !matches!(op, AddPs | SubPs | MulPs | DivPs | SqrtPs))
+                        && a.iter().chain(b).all(|x| ok_v(*x, i))
+                }
                 Op::MaskMov { addr, val, mask } => ok_v(*addr, i) && ok_v(*val, i) && ok_v(*mask, i),
                 Op::PackedLane { of, lane } => {
                     ok_v(*of, i)
                         && match b.ops.get(*of as usize) {
+                            Some(Op::Load128(_)) => *lane < 4,
                             Some(Op::Packed { wide, .. }) => *lane < if *wide { 4 } else { 2 },
                             _ => false,
                         }

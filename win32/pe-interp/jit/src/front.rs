@@ -563,8 +563,8 @@ fn liveness(f: &Formed) -> Vec<u32> {
             let (ss, exits) = &succs[bi];
             let mut out = if *exits { TRACKED } else { 0 };
             for &(s, polls) in ss {
-                // A back edge may poll: its exit needs the flags.
-                out |= if polls { TRACKED } else { live[s] };
+                // Only JIT back edges can exit through a poll.
+                out |= if polls && !f.tc { TRACKED } else { live[s] };
             }
             let v = used[bi] | (out & !def[bi]);
             if v != live[bi] {
@@ -756,6 +756,10 @@ struct Fe<'a> {
     ops: Vec<Op>,
     regs: [Option<V>; 8],
     flags: Option<V>,
+    /// (packed arithmetic result, word before this chain of arithmetic).
+    /// Both words agree on every untracked bit. A non-arithmetic update
+    /// changes the SSA index and automatically invalidates this shortcut.
+    flag_base: Option<(V, V)>,
     pending: Option<Pending>,
     /// `pending` is already folded into `flags`. Set only by `cur_flags`, cleared by every new
     /// pending computation (`set_pending`). It was the folded computation's result value, which
@@ -997,9 +1001,17 @@ impl Fe<'_> {
         let old = self.old_flags();
         let kept = self.binc(Bin::And, old, !mask);
         let f = self.bin(Bin::Or, kept, bits);
+        self.flag_base = Some((f, self.untracked_source(old)));
         self.flags = Some(f);
         self.applied = true;
         f
+    }
+
+    fn untracked_source(&self, word: V) -> V {
+        match self.flag_base {
+            Some((result, base)) if word == result => base,
+            _ => word,
+        }
     }
 
     /// A new flag computation, not yet in `flags`.
@@ -1008,8 +1020,8 @@ impl Fe<'_> {
         self.applied = false;
     }
 
-    /// The state as block arguments (flags materialised when `flags_live`).
-    fn state(&mut self, flags_live: bool) -> [V; NP] {
+    /// The state as block arguments. Only internal edges may discard tracked flags.
+    fn state(&mut self, live: u32) -> [V; NP] {
         let mut s = [0; NP];
         for (k, r) in [
             Register::EAX,
@@ -1028,22 +1040,45 @@ impl Fe<'_> {
                 *x = self.reg32(r);
             }
         }
-        s[P_FLAGS as usize] = if flags_live {
-            self.cur_flags()
-        } else if self.f.tc {
-            // An intervening inc/dec may have materialised a whole *previous* flags
-            // word for its carry. Don't keep that arithmetic alive across a loop when
-            // no successor can observe it. Preserve DF and all other untracked bits.
-            let f = self.old_flags();
-            self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF))
-        } else {
+        let flags = if live == 0 {
             self.old_flags()
+        } else {
+            self.cur_flags()
+        };
+        s[P_FLAGS as usize] = if self.f.tc && live == 0 {
+            // A masked PHI can still carry the previous trip's entire
+            // arithmetic chain. Forward the original word when possible.
+            let base = self.untracked_source(flags);
+            if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) {
+                base
+            } else {
+                self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
+            }
+        } else if self.f.tc && live != TRACKED {
+            // Map iced's liveness bits to EFLAGS. Mask even a previous word
+            // materialised by inc/dec so LLVM can drop e.g. parity when only
+            // carry crosses an edge. DF and all untracked bits pass through.
+            let mut keep = !(CF | PF | ZF | SF | OF);
+            for (bit, mask) in [
+                (RflagsBits::CF, CF),
+                (RflagsBits::PF, PF),
+                (RflagsBits::ZF, ZF),
+                (RflagsBits::SF, SF),
+                (RflagsBits::OF, OF),
+            ] {
+                if live & bit != 0 {
+                    keep |= mask;
+                }
+            }
+            self.binc(Bin::And, flags, keep)
+        } else {
+            flags
         };
         s
     }
 
     fn exit(&mut self, kind: u32, at: u32, count: u32, pc: V, frame: u32, next: u32) -> Exit {
-        let state = self.state(true);
+        let state = self.state(TRACKED);
         Exit {
             kind,
             at,
@@ -1064,7 +1099,7 @@ impl Fe<'_> {
                     let t = self.c(pc);
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
-                let live = self.live.get(to).copied().unwrap_or(TRACKED) != 0;
+                let live = self.live.get(to).copied().unwrap_or(TRACKED);
                 Target::Block(Edge {
                     to: to as B,
                     args: self.state(live),
@@ -1110,7 +1145,7 @@ impl Fe<'_> {
     }
 
     fn fallback(&mut self, k: u32, count: u32) {
-        let state = self.state(true);
+        let state = self.state(TRACKED);
         self.emit(Op::Fallback {
             k,
             count,
@@ -1146,7 +1181,7 @@ impl Fe<'_> {
             Register::GS => 5,
             _ => 3,
         };
-        let state = self.state(true);
+        let state = self.state(TRACKED);
         self.emit(Op::RepStr {
             movs,
             size: string_size(i),
@@ -1374,7 +1409,7 @@ impl Fe<'_> {
                 // and the call's frame returns where the builtin returned (to the inline
                 // caller when that is the address its call pushed). Declined, the jump leaves.
                 let t = self.ind_target(i);
-                let state = self.state(true);
+                let state = self.state(TRACKED);
                 let done = self.emit(Op::Ext { target: t, state });
                 self.reload();
                 let declined = self.emit(Op::Eqz(done));
@@ -1625,6 +1660,25 @@ impl Fe<'_> {
         a
     }
 
+    fn load128(&mut self, addr: V) -> Vec<V> {
+        let of = self.emit(Op::Load128(addr));
+        let mut values = vec![of];
+        for lane in 1..4 {
+            values.push(self.emit(Op::PackedLane { of, lane }));
+        }
+        values
+    }
+
+    fn store128(&mut self, addr: V, lanes: &[V]) {
+        // Invalidate any scalar forwards overlapping this store.
+        self.mem.clear();
+        self.stores.push((addr, 16));
+        self.emit(Op::Store128(
+            addr,
+            lanes.try_into().expect("four XMM lanes"),
+        ));
+    }
+
     fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
         let f = self.aff(addr);
         if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
@@ -1800,17 +1854,25 @@ impl Fe<'_> {
                 s.binc(Bin::Add, a, l * 4)
             }
         };
-        let src: Vec<V> = (0..lanes)
-            .map(|l| {
-                if i.op1_kind() == OpKind::Memory {
-                    let a = at(self, l);
-                    self.load(4, false, a)
-                } else {
-                    self.xget(xr(i.op1_register()), l)
-                }
-            })
-            .collect();
+        let src = if self.f.tc && lanes == 4 && i.op1_kind() == OpKind::Memory {
+            self.load128(addr.expect("memory operand"))
+        } else {
+            (0..lanes)
+                .map(|l| {
+                    if i.op1_kind() == OpKind::Memory {
+                        let a = at(self, l);
+                        self.load(4, false, a)
+                    } else {
+                        self.xget(xr(i.op1_register()), l)
+                    }
+                })
+                .collect()
+        };
         if i.op0_kind() == OpKind::Memory {
+            if self.f.tc && lanes == 4 {
+                self.store128(addr.expect("memory operand"), &src);
+                return;
+            }
             for (l, &v) in src.iter().enumerate() {
                 let a = at(self, l as u32);
                 self.store(4, a, v);
@@ -2054,6 +2116,10 @@ impl Fe<'_> {
                     _ => (0, 2),
                 };
                 let vals: Vec<V> = (from..from + n).map(|l| self.xget(x, l)).collect();
+                if self.f.tc && n == 4 {
+                    self.store128(addr.expect("memory operand"), &vals);
+                    return;
+                }
                 for (k, &v) in vals.iter().enumerate() {
                     let a = at(self, k as u32 * 4);
                     self.store(4, a, v);
@@ -2074,7 +2140,11 @@ impl Fe<'_> {
             }
             Movapd_xmm_xmmm128 | Movupd_xmm_xmmm128 | Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => {
                 let d = xr(i.op0_register());
-                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                let v = if self.f.tc && i.op1_kind() == OpKind::Memory {
+                    self.load128(addr.expect("memory operand"))
+                } else {
+                    (0..4).map(|l| lane(self, 1, l)).collect()
+                };
                 for (l, &x) in v.iter().enumerate() {
                     self.xset(d, l as u32, x);
                 }
@@ -3354,7 +3424,15 @@ impl Fe<'_> {
                     _ if i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8 => 0,
                     _ => n,
                 };
-                let sl: Vec<V> = (0..sn).map(|l| get(self, 1, l)).collect();
+                let sl = if self.f.tc
+                    && sn == 4
+                    && i.op1_kind() == OpKind::Memory
+                    && i.memory_size().size() == 16
+                {
+                    self.load128(addr.expect("memory operand"))
+                } else {
+                    (0..sn).map(|l| get(self, 1, l)).collect()
+                };
                 let r = self.packed(c, &dl, &sl, i);
                 put(self, &r);
             }
@@ -3797,6 +3875,12 @@ impl Fe<'_> {
                 let m = i.immediate8() as usize;
                 vec![d[m & 3], d[m >> 2 & 3], s[m >> 4 & 3], s[m >> 6 & 3]]
             }
+            // Keep all four lanes together for tc, including the x86 NaN check.
+            Addps_xmm_xmmm128 if self.f.tc => pk(self, Packed::AddPs),
+            Subps_xmm_xmmm128 if self.f.tc => pk(self, Packed::SubPs),
+            Mulps_xmm_xmmm128 if self.f.tc => pk(self, Packed::MulPs),
+            Divps_xmm_xmmm128 if self.f.tc => pk(self, Packed::DivPs),
+            Sqrtps_xmm_xmmm128 if self.f.tc => pk(self, Packed::SqrtPs),
             // Bin::FAdd..: x86's NaN per lane, as the interpreter's (issue 2278).
             Addps_xmm_xmmm128 | Subps_xmm_xmmm128 | Mulps_xmm_xmmm128 | Divps_xmm_xmmm128 => {
                 let op = match c {
@@ -4799,7 +4883,7 @@ impl Fe<'_> {
                 };
                 let bad = self.emit(Op::Eqz(ok));
                 if self.f.tc {
-                    let state = self.state(true);
+                    let state = self.state(TRACKED);
                     self.emit(Op::DivError {
                         bad,
                         y,
@@ -5194,7 +5278,7 @@ impl Fe<'_> {
             // delivered in place as div's (Intel SDM vol. 2A AAM: #DE for an immediate of 0).
             Aam if i.immediate8() == 0 => {
                 let (bad, y) = (self.c(1), self.c(0));
-                let state = self.state(true);
+                let state = self.state(TRACKED);
                 self.emit(Op::DivError {
                     bad,
                     y,
@@ -5435,6 +5519,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             ops: Vec::new(),
             regs: [None; 8],
             flags: None,
+            flag_base: None,
             pending: None,
             applied: false,
             from_state: false,

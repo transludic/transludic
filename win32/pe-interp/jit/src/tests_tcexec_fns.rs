@@ -752,6 +752,19 @@ pub(crate) fn check_ir(
     exact: bool,
     inspect: impl FnOnce(&str),
 ) {
+    check_target(name, cases, runs, hooks, exact, false, inspect);
+}
+
+/// Also exercise the x86-64 module with the host-instruction oracle.
+pub(crate) fn check_target(
+    name: &str,
+    cases: Vec<Fun>,
+    runs: usize,
+    hooks: &Hooks,
+    exact: bool,
+    native_sse: bool,
+    inspect: impl FnOnce(&str),
+) {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let mut slot = 0u32;
@@ -843,7 +856,7 @@ pub(crate) fn check_ir(
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
-    let ll = llvm::module_tc_x87(&refs, &resolve, exact);
+    let ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
     inspect(&ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
@@ -2512,4 +2525,176 @@ fn jit_sahf() {
         }),
     ];
     crate::tests_exec::check(cases, true);
+}
+
+#[test]
+fn tc_partial_flags() {
+    check(
+        "tc_partial_flags",
+        vec![
+            fun(
+                "carry across a loop and direction across arithmetic",
+                b(|a| {
+                    let mut top = a.create_label();
+                    a.std()?;
+                    a.mov(ecx, 3)?;
+                    a.add(eax, edx)?;
+                    a.set_label(&mut top)?;
+                    a.adc(eax, ebx)?;
+                    a.dec(ecx)?;
+                    a.jnz(top)?;
+                    a.setb(dl)?;
+                    a.test(eax, eax)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+            fun(
+                "different live flags on either branch",
+                b(|a| {
+                    let mut taken = a.create_label();
+                    a.add(eax, ebx)?;
+                    a.jb(taken)?;
+                    a.setp(dl)?;
+                    a.test(edx, edx)?;
+                    a.ret()?;
+                    a.set_label(&mut taken)?;
+                    a.setle(dl)?;
+                    a.seto(dh)?;
+                    a.test(edx, edx)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+        ],
+        32,
+    );
+}
+
+#[test]
+fn tc_scalar_nan_path() {
+    let body = b(|a| {
+        a.movss(xmm0, dword_ptr(esi))?;
+        a.mulss(xmm0, dword_ptr(esi + 4))?;
+        a.sqrtss(xmm1, xmm0)?;
+        a.addss(xmm1, xmm0)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_scalar_nan_path",
+        vec![fun("scalar NaN repairs", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(ll.matches("call i32 @tcir_result32(").count(), 3);
+            assert_eq!(ll.matches("define internal i32 @tcir_nan32(").count(), 1);
+        },
+    );
+}
+
+#[test]
+fn tc_packed_nan_path() {
+    let body = b(|a| {
+        a.movups(xmm0, xmmword_ptr(esi + 1))?;
+        a.mulps(xmm0, xmmword_ptr(esi + 16))?;
+        a.sqrtps(xmm1, xmm0)?;
+        a.addps(xmm1, xmm0)?;
+        a.movups(xmmword_ptr(edi + 3), xmm1)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_packed_nan_path",
+        vec![fun("packed NaN repairs", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(ll.matches("call <4 x i32> @tcir_result4(").count(), 3);
+            assert_eq!(ll.matches(" = load <4 x i32>").count(), 2);
+            assert_eq!(ll.matches("  store <4 x i32>").count(), 1);
+            assert!(ll.contains("fmul <4 x float>"));
+            assert!(ll.contains("fadd <4 x float>"));
+            assert!(!ll.contains("@tcir_result32("));
+        },
+    );
+}
+
+#[test]
+fn tc_dirty_registers() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        let mut done = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.test(eax, eax)?;
+        a.jz(done)?;
+        a.add(edx, eax)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_dirty_registers",
+        vec![fun("dirty register through back edge", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            // ecx, edx, esp and flags. eax and the other inputs stay in the CPU.
+            assert_eq!(ll.matches("  store i32 ").count(), 4);
+        },
+    );
+}
+
+#[test]
+fn tc_dead_flags_loop() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.add(eax, 16)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_dead_flags_loop",
+        vec![fun("carry only needed on loop exit", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let flags = ll.lines().find(|l| l.contains("%b1_p8 = phi")).unwrap();
+            assert!(flags.contains("[ %b1_p8,"), "{flags}");
+        },
+    );
+}
+
+#[test]
+fn tc_packed_loop_entry() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.addps(xmm0, xmmword_ptr(esi))?;
+        a.add(esi, 16)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_packed_loop_entry",
+        vec![fun("primary and alternate loop entry", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let (hot, fallback) = ll.split_once("define internal i64").unwrap();
+            assert!(hot.contains("icmp eq i32 %pc_in"));
+            assert!(!hot.contains("switch i32 %pc_in"));
+            assert!(fallback.contains("switch i32 %pc_in"));
+        },
+    );
 }
