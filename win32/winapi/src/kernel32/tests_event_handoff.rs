@@ -18,8 +18,8 @@ static WAKES: AtomicU32 = AtomicU32::new(0);
 
 /// Test-only knob (issue 2133): a waiter thread of this module sleeps this many ms
 /// (THESEUS_TEST_WAITER_DELAY_MS) before it waits, as a loaded machine may make it. The tests
-/// order their threads by `blocked_on`, never by a Sleep, so any delay well under its ~5 s cap
-/// passes (tests_pulse_event doesn't use the knob).
+/// order their threads by `blocked_on`, never by a Sleep, so the delay only postpones
+/// registration (tests_pulse_event does not use the knob).
 fn waiter_delay() {
     let ms = envvar::var("THESEUS_TEST_WAITER_DELAY_MS")
         .ok()
@@ -30,31 +30,20 @@ fn waiter_delay() {
     }
 }
 
-/// Hand the turn over until thread `tid` is registered as a blocked waiter on every one of
-/// `hs` (Event::waiters), up to ~5 s; panics past that. Replaces the Sleeps that assumed a
-/// spawned waiter had blocked by then (issue 2133: under load it hadn't).
-fn blocked_on(ctx: &mut runtime::Context, tid: u32, hs: &[crate::HANDLE]) {
-    for _ in 0..500 {
-        if hs
-            .iter()
-            .all(|&h| super::event::test_event_waiters(h).contains(&tid))
-        {
-            return;
-        }
+/// Wait for the registration or wake itself. The own-process watchdog bounds a stuck
+/// test, so a slow thread needn't get its turn within a fixed number of sleeps.
+fn settle(ctx: &mut runtime::Context, done: impl Fn() -> bool) {
+    while !done() {
         Sleep(ctx, 10);
     }
-    panic!("thread {tid} never blocked on its events");
 }
 
-/// Sleep (handing the turn over) until WAKES reaches `n`, up to ~5 s.
-fn wait_for_wakes(ctx: &mut runtime::Context, n: u32) -> u32 {
-    for _ in 0..500 {
-        if WAKES.load(Ordering::SeqCst) >= n {
-            break;
-        }
-        Sleep(ctx, 10);
-    }
-    WAKES.load(Ordering::SeqCst)
+/// Wait until thread `tid` is registered on every event it waits for.
+fn blocked_on(ctx: &mut runtime::Context, tid: u32, hs: &[crate::HANDLE]) {
+    settle(ctx, || {
+        hs.iter()
+            .all(|&h| super::event::test_event_waiters(h).contains(&tid))
+    });
 }
 
 #[test]
@@ -96,12 +85,15 @@ fn two_quick_sets_release_a_blocked_waiter_twice() {
                 blocked_on(&mut ctx, 9, &[ev]);
                 assert_eq!(WAKES.load(Ordering::SeqCst), 2 * (round - 1));
                 assert!(SetEvent(&mut ctx, ev));
-                assert!(SetEvent(&mut ctx, ev));
-                assert_eq!(
-                    wait_for_wakes(&mut ctx, 2 * round),
-                    2 * round,
-                    "round {round}"
+                // Wine's event_sync_signal satisfies one wait before SetEvent returns.
+                // The waiter hasn't had a turn to poll a shared signal in between.
+                assert!(
+                    super::event::test_event_waiters(ev).is_empty(),
+                    "round {round}: first set did not release the waiter"
                 );
+                assert!(SetEvent(&mut ctx, ev));
+                settle(&mut ctx, || WAKES.load(Ordering::SeqCst) >= 2 * round);
+                assert_eq!(WAKES.load(Ordering::SeqCst), 2 * round, "round {round}");
             }
             // Both signals were taken: the event is unsignaled.
             assert_eq!(WaitForSingleObject(&mut ctx, ev, 0), WAIT_TIMEOUT);
@@ -161,17 +153,6 @@ fn spawn_waiter(tid: u32, handles: Vec<u32>, ms: u32, out: &'static AtomicU32) -
         });
     });
     h
-}
-
-/// Hand the turn over until `done` holds, up to ~5 s (only a ceiling: it returns as soon as
-/// `done` holds).
-fn settle(ctx: &mut runtime::Context, done: impl Fn() -> bool) {
-    for _ in 0..500 {
-        if done() {
-            return;
-        }
-        Sleep(ctx, 10);
-    }
 }
 
 fn auto_event(ctx: &mut runtime::Context) -> crate::HANDLE {
