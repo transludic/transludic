@@ -4199,6 +4199,26 @@ fn tc_linked_return_flags() {
     };
     assert!(dead(0));
     assert!(!dead(2));
+    // A checked return can suppress the whole flag computation.
+    // No separate stack-range branch should precede that check.
+    let mut stack = regions.clone();
+    stack[1] = lower(
+        TARGET,
+        b(|a| {
+            a.add(esp, 12)?;
+            a.ret()
+        }),
+    );
+    let stack_plan = llvm::Indirect::new(&stack, &[], |_| true);
+    let (stack_ll, _) = llvm::module_tc_linked(
+        &stack[1],
+        &stack.iter().map(|r| (r.pc, r)).collect(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &stack_plan,
+    );
+    assert!(stack_ll.contains("%dead_return"));
+    assert!(!stack_ll.contains("lowsp"));
     let mut ll = emit(1);
     assert!(ll.contains("icmp eq i64"));
     ll += r#"define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {

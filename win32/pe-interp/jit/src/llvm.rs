@@ -1196,6 +1196,9 @@ impl Lx<'_> {
                         && self.tc.is_some()
                         && self.fast.is_empty()
                         && self.copy_flags.is_none()
+                        // The checked return already sinks arithmetic flags. Do
+                        // not introduce an earlier branch for the same work.
+                        && !self.guarded_return
                         && self.stack_add_flags(&me, *x, *y).is_some()
                     {
                         continue;
