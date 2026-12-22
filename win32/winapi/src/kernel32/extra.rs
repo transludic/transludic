@@ -132,6 +132,14 @@ pub(crate) fn reset_ctrl_handlers() {
         .clear();
 }
 
+/// The handlers, most recent last (console_ctrl.rs runs them).
+pub(super) fn ctrl_handlers() -> Vec<u32> {
+    CTRL_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 // provenance: wine-informed dlls/kernelbase/console.c SetConsoleCtrlHandler
 /// SetConsoleCtrlHandler (issue 2247):
 /// - NULL: Ctrl+C ignored (`add`) or handled again, bit 0 of the PEB's
@@ -140,8 +148,7 @@ pub(crate) fn reset_ctrl_handlers() {
 ///   removed; removing one that isn't there is FALSE, ERROR_INVALID_PARAMETER (kernel32 tests
 ///   console.c 761-762, 791-792).
 ///
-/// The handlers are never called (faked!): no Ctrl+C, Ctrl+Break or close event reaches a
-/// process here.
+/// GenerateConsoleCtrlEvent (console_ctrl.rs) calls them.
 // Wine: dlls/kernelbase/console.c SetConsoleCtrlHandler (the list is searched from its most
 // recent entry)
 #[win32_derive::dllexport]
@@ -164,11 +171,6 @@ pub fn SetConsoleCtrlHandler(ctx: &mut Context, HandlerRoutine: u32, Add: bool) 
     }
     let mut handlers = CTRL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
     if Add {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "SetConsoleCtrlHandler: the handler is kept but never called (no console control events)"
-        );
         handlers.push(HandlerRoutine);
         return true;
     }
@@ -1580,21 +1582,17 @@ pub fn DebugBreak(_ctx: &mut Context) -> u32 {
     0
 }
 
-/// There is no console input: no events.
-// Wine: dlls/kernelbase/console.c ReadConsoleInputA
+/// ReadConsoleInputA: the queued records, removed (console_input.rs).
+// Wine: dlls/kernelbase/console.c ReadConsoleInputA (ReadConsoleInputExA, flags 0)
 #[win32_derive::dllexport]
 pub fn ReadConsoleInputA(
     ctx: &mut Context,
-    _hConsoleInput: u32,
-    _lpBuffer: u32,
-    _nLength: u32,
+    hConsoleInput: u32,
+    lpBuffer: u32,
+    nLength: u32,
     lpNumberOfEventsRead: u32,
 ) -> bool {
-    if lpNumberOfEventsRead != 0 {
-        ctx.memory.write::<u32>(lpNumberOfEventsRead, 0);
-    }
-    super::set_last_error(6); // ERROR_INVALID_HANDLE (Wine 12, no console)
-    false
+    super::console_input::read_input_a(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
 /// The program ends with a message (logged, as a crash is reported).

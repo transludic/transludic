@@ -61,9 +61,9 @@ pub(super) struct Console {
     pub(super) input_cp: u32,
     pub(super) output_cp: u32,
     /// The input records WriteConsoleInputW queued (INPUT_RECORD, 20 bytes each).
-    input: std::collections::VecDeque<[u8; 20]>,
+    pub(super) input: std::collections::VecDeque<[u8; 20]>,
     /// A manual-reset event, set while input is queued: waits on the input handle wait on it.
-    input_event: u32,
+    pub(super) input_event: u32,
 }
 
 /// conhost's input mode for a new console: processed, line, echo, mouse, insert, quick edit,
@@ -722,26 +722,18 @@ pub fn ReadConsoleW(
     false
 }
 
-/// ReadConsoleInputW: no console input here: *count 0, FALSE with ERROR_INVALID_HANDLE (as
-/// ReadConsoleInputA). Wine's would block until an event arrives.
+/// ReadConsoleInputW: the queued records, removed (console_input.rs).
 // provenance: wine-informed dlls/kernelbase/console.c ReadConsoleInputW
+// Wine: dlls/kernelbase/console.c ReadConsoleInputW (ReadConsoleInputExW, flags 0)
 #[win32_derive::dllexport]
 pub fn ReadConsoleInputW(
     ctx: &mut Context,
-    _hConsoleInput: u32,
-    _lpBuffer: u32,
-    _nLength: u32,
+    hConsoleInput: u32,
+    lpBuffer: u32,
+    nLength: u32,
     lpNumberOfEventsRead: u32,
 ) -> bool {
-    crate::faked::faked!(
-        "kernel32",
-        "ReadConsoleInputW: no console input (ERROR_INVALID_HANDLE)"
-    );
-    if lpNumberOfEventsRead != 0 {
-        crate::guest::write_bytes(&mut ctx.memory, lpNumberOfEventsRead, &0u32.to_le_bytes());
-    }
-    super::set_last_error(ERROR_INVALID_HANDLE);
-    false
+    super::console_input::read_input_w(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
 /// A cell's character as UTF-16: the cells hold code page 437 (GetConsoleOutputCP).
@@ -1095,7 +1087,7 @@ pub fn WriteConsoleInputW(
     };
     let Some(event) = with_console(ctx, hConsoleInput, Kind::Input, |c| {
         let (records, _) = raw.as_chunks::<{ INPUT_RECORD_SIZE as usize }>();
-        c.input.extend(records.iter().copied());
+        super::console_input::queue_input(c, records);
         Ok((!c.input.is_empty()).then_some(c.input_event))
     }) else {
         return false;
