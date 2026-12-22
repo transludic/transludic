@@ -3796,8 +3796,13 @@ fn tc_cached_leaf() {
                 a.fstp(st0)?;
                 a.fnstsw(word_ptr(esp - 12))?;
             }
-            a.cmp(dword_ptr(esp - 4), 1)?;
-            a.call(dword_ptr(eax * 4 + TABLE))?;
+            // More than four calls used to force a per-window TOP check
+            // and a copy of all eight x87 slots around every callback.
+            for _ in 0..5 {
+                a.mov(dword_ptr(esp - 4), 0)?;
+                a.cmp(dword_ptr(esp - 4), 1)?;
+                a.call(dword_ptr(eax * 4 + TABLE))?;
+            }
             a.inc(eax)?;
             a.cmp(eax, ebx)?;
             a.jb(again)?;
@@ -3820,9 +3825,9 @@ fn tc_cached_leaf() {
     ctx.func_cache.fill((0, None));
     ctx.lookup_func(LEAF).unwrap();
     for (target, limit, ret, count) in [
-        (LEAF, 32, DONE, 1),
+        (LEAF, 32, DONE, 5),
         (LEAF, 0, LEAF, 0),
-        (OTHER, 32, DONE, 10),
+        (OTHER, 32, DONE, 50),
     ] {
         unsafe { *m.limit = limit };
         ctx.unwinding = false;

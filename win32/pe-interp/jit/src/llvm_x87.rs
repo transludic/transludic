@@ -459,6 +459,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let mut windows = 0;
     let mut needs_control = false;
     let mut calls = 0;
+    let mut callback = false;
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
         let mut top = tops[i]?;
@@ -474,6 +475,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 // post-call guard must be able to resume at exactly that PC.
                 Op::Call(c) if r.entries.contains(&(c.exit.next, c.cont?)) => {
                     calls += 1;
+                    callback |= !matches!(ops[c.exit.pc as usize], Op::Const(_));
                     recursive |= matches!(ops[c.exit.pc as usize], Op::Const(t) if t == r.pc);
                     c.cont
                 }
@@ -529,10 +531,16 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     // A loop with several x87 windows per call benefits from a fixed
     // stack even when there are multiple cold call sites in the function.
     let dense_loop = calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls;
+    // Transfer loops frequently pass doubles to several callback sites.
+    // A fixed stack avoids copying all eight slots around each call and
+    // still checks TOP at each continuation, including dispatch misses.
+    let callback_loop = callback && !needs_control && calls <= 10 && r.blocks.len() <= 48;
     if calls > 0
         && (upper != 8
             || (!recursive
-                && (!back_edge || (calls > 4 && !dense_loop) || (windows < 3 && !small_loop))))
+                && (!back_edge
+                    || (calls > 4 && !callback_loop && !dense_loop)
+                    || (windows < 3 && !small_loop))))
     {
         return None;
     }
