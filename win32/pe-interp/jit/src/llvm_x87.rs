@@ -558,7 +558,11 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     // the comparison and its status branch together on the primary path
     // so predicate() can reuse the floating condition instead of rebuilding
     // it from the status word after an outlined-window join.
-    let comparison = !back_edge
+    // Only a leaf can keep an origin relative to its entry TOP. Even
+    // a recursive call can leave a value on the stack. Such a caller
+    // needs the absolute-slot plan and its post-call TOP check (#2859).
+    let comparison = calls == 0
+        && !back_edge
         && !needs_control
         && (2..=8).contains(&r.blocks.len())
         && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 512

@@ -1138,3 +1138,57 @@ fn tc_x87_window_call_result() {
         },
     );
 }
+
+/// #2859. A recursive comparison returns 4.0 in ST(0). The next FLD
+/// must push 3.0 into slot 6 and leave the returned value in slot 7.
+#[test]
+fn codexrev4_comparison_recursive_top() {
+    let (name, body) = case("recursive comparison whose base case leaves st0", |a| {
+        let mut entry = a.create_label();
+        let mut base = a.create_label();
+        a.set_label(&mut entry)?;
+        for _ in 0..5 {
+            a.fld(qword_ptr(esi))?;
+            a.fcomp(qword_ptr(esi + 8))?;
+            a.fnstsw(ax)?;
+        }
+        a.test(ecx, ecx)?;
+        a.jz(base)?;
+        a.dec(ecx)?;
+        a.call(entry)?;
+        a.fld(qword_ptr(esi + 16))?;
+        a.fstp(qword_ptr(edi))?;
+        a.fld(qword_ptr(esi + 16))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.ret()?;
+        a.set_label(&mut base)?;
+        a.fld(qword_ptr(esi + 24))?;
+        a.ret()
+    });
+    check_ir(
+        "codexrev4_comparison_recursive_top",
+        vec![fun(&name, body, vec![])],
+        4,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = (k & 1) as u32;
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.st = [0.0; 8];
+                ctx.cpu.fpu.control = [0x027f, 0x0c7f][k / 2];
+                ctx.memory.write::<f64>(DATA, 1.0);
+                ctx.memory.write::<f64>(DATA + 8, 2.0);
+                ctx.memory.write::<f64>(DATA + 16, 3.0);
+                ctx.memory.write::<f64>(DATA + 24, 4.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(!hot.contains("%origin = getelementptr double"));
+            assert!(hot.contains("empty = icmp eq i32"));
+            assert!(hot.contains("tail call i64 @t_1000_windows"));
+        },
+    );
+}
