@@ -228,6 +228,10 @@ impl Lx<'_> {
         let ops = &self.r.blocks[bi].ops;
         match ops.get(v as usize) {
             Some(Op::Const(c)) => format!("{}", *c as i32),
+            // A whole-block fast loop has its own backedge and PHIs.
+            Some(Op::Param(k)) if bi == self.bi && self.fast.len() == ops.len() => {
+                format!("%b{bi}_p{k}fast")
+            }
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
@@ -3464,6 +3468,7 @@ fn emit_with<'a>(
             }
             EntryMode::Fixed(plan) => lx.fixed_block(plan, false),
             EntryMode::Directed(plan) => lx.fixed_block(plan, true),
+            EntryMode::Windows if lx.balanced_loop().is_some() => {}
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {

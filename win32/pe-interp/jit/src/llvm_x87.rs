@@ -828,6 +828,84 @@ impl Lx<'_> {
         }
     }
 
+    /// A fault or helper elsewhere in the function can invalidate a
+    /// fixed-stack plan. A straight, balanced self loop can still check
+    /// TOP and the control word once and run to completion on success.
+    pub(super) fn balanced_loop(&mut self) -> Option<()> {
+        let bi = self.bi;
+        let ops = &self.r.blocks[bi].ops;
+        let [
+            body @ ..,
+            Op::BrIf(cond, Target::Block(back)),
+            Op::Br(Target::Block(exit)),
+        ] = ops.as_slice()
+        else {
+            return None;
+        };
+        if back.to as usize != bi
+            || back.poll.is_some()
+            || exit.to == back.to
+            || exit.poll.is_some()
+            || body.len() > 384
+            || !body.iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Const(_)
+                        | Op::Param(_)
+                        | Op::Bin(..)
+                        | Op::Eqz(_)
+                        | Op::Popcnt(_)
+                        | Op::Select(..)
+                        | Op::Load { .. }
+                        | Op::Store { .. }
+                        | Op::X87(
+                            X87::LoadF64(_)
+                                | X87::StoreF64(_)
+                                | X87::Arith(_, _, FSrc::Mem64(_))
+                                | X87::Pop
+                        )
+                )
+            })
+        {
+            return None;
+        }
+        let w = Window::new(ops, 0..body.len())?;
+        if w.upper != 8 || w.delta != 0 || !w.needs_control(ops) {
+            return None;
+        }
+        let id = self.fresh("x87loop");
+        let top = self.window_guard(&w, &id);
+        self.ops(0..ops.len(), None);
+
+        let mut stack = self.window_stack(&id, &top);
+        self.fast = 0..ops.len();
+        let _ = writeln!(self.body, "  br label %{id}body");
+        self.label(format!("{id}body"));
+        for (k, &v) in back.args.iter().enumerate() {
+            let next = self.val(v);
+            let _ = writeln!(
+                self.body,
+                "  %b{bi}_p{k}fast = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
+            );
+        }
+        self.ops(0..body.len(), Some(&mut stack));
+        let test = self.val(*cond);
+        let _ = writeln!(
+            self.body,
+            "  %{id}again = icmp ne i32 {test}, 0
+  br i1 %{id}again, label %{id}back, label %{id}done
+{id}back:
+  br label %{id}body"
+        );
+        self.label(format!("{id}done"));
+        // No incoming slot is read, every iteration writes the same slots
+        // and no intervening op can observe them. Keep the last stale values.
+        stack.flush(self, Some(&top), 0);
+        self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
+        self.fast = 0..0;
+        Some(())
+    }
+
     pub(super) fn windowed_block(&mut self, floating: Option<&recurrence::FloatPlan>) {
         if floating.is_none() && self.terminal_window().is_some() {
             return;

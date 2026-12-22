@@ -420,6 +420,53 @@ fn tc_x87_window_loop() {
 }
 
 #[test]
+fn tc_x87_window_balanced_loop() {
+    // The divide can fault and resume with a different TOP and control
+    // word. Only the inner loop is eligible for one guard.
+    let (name, body) = case("local guard after a possible divide fault", |a| {
+        let mut again = a.create_label();
+        a.xor(edx, edx)?;
+        a.div(ebx)?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(esi))?;
+        a.fmul(qword_ptr(esi + 8))?;
+        a.fadd(qword_ptr(edi))?;
+        a.fstp(qword_ptr(edi))?;
+        a.add(esi, 8)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.regs.ecx = [1, 5][k % 2];
+            ctx.cpu.regs.ebx = [0, 3][k / 2 % 2];
+            ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 4 % 3];
+            ctx.cpu.fpu.st_top = [8, 3, 0][k / 12];
+            for j in 0..6 {
+                ctx.memory.write::<f64>(DATA + 8 * j, 1.1 + j as f64);
+            }
+            ctx.memory.write::<f64>(ctx.cpu.regs.edi, 2.5);
+        },
+        ..Hooks::none()
+    };
+    check_ir(
+        "tc_x87_window_balanced_loop",
+        vec![fun(&name, body, vec![])],
+        36,
+        &hooks,
+        false,
+        |ll| {
+            assert!(ll.contains("call i32 @tcir_divide_error"));
+            assert!(ll.contains("x87loop"));
+            assert!(ll.contains("_p1fast = phi i32"));
+            assert!(ll.contains("fmul double"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_displacements() {
     let (name, body) = case("resume a loop with a live x87 value on address wrap", |a| {
         let mut again = a.create_label();
