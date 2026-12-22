@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 /// A block parameter and an i32 displacement, with the same wrapping
 /// semantics as the guest. Ignore dynamic indices and non-affine terms.
-fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
+pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
     let mut offset = 0i32;
     loop {
         match ops[v as usize] {

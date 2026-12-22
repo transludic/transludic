@@ -161,3 +161,41 @@ fn x87_status_parity_branch() {
         );
     }
 }
+
+#[test]
+fn counted_reduction_preserves_final_state() {
+    for (name, step) in [("contiguous", 8), ("stride_gap", 12)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.mov(edx, 0x12345678)?;
+            a.set_label(&mut again)?;
+            a.xor(edx, dword_ptr(esi - 4))?;
+            a.xor(edx, ebx)?;
+            a.lea(eax, ptr(ebx + 1))?;
+            a.xor(edx, eax)?;
+            a.mov(eax, dword_ptr(esi))?;
+            a.xor(edx, eax)?;
+            a.add(esi, step)?;
+            a.add(ebx, 2)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.xor(ebp, ebp)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            32,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ecx = k as u32 + 1;
+                    ctx.cpu.regs.esi = DATA + 4 + k as u32 % 4;
+                    ctx.cpu.regs.ebx = u32::MAX - k as u32;
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("_reduce"), step == 8),
+        );
+    }
+}

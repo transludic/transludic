@@ -28,6 +28,8 @@ use crate::ir::*;
 mod predicate;
 #[path = "llvm_ranges.rs"]
 mod ranges;
+#[path = "llvm_reduce.rs"]
+mod reduce;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_recurrence.rs"]
@@ -958,7 +960,8 @@ impl Lx<'_> {
                     self.label(go);
                 }
                 self.check_loop_entry(e);
-                let args = e.args.iter().map(|&a| self.val(a)).collect();
+                let mut args: Vec<_> = e.args.iter().map(|&a| self.val(a)).collect();
+                self.reduce_prefix(e.to, &mut args);
                 self.edge(e.to, args);
             }
         }
