@@ -69,6 +69,7 @@ pub(super) struct Loop {
     hi: i32,
     stride: i32,
     forwarded: BTreeMap<usize, V>,
+    spill: Option<(u32, i32)>,
     pub(super) unroll_bytes: bool,
 }
 
@@ -183,28 +184,37 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             stride = step;
         }
     }
-    Some(Loop {
+    let mut plan = Loop {
         count,
         root: root?,
         lo,
         hi,
         stride,
         unroll_bytes,
-        forwarded: forward_loads(&b.ops, &paths),
-    })
+        forwarded: BTreeMap::new(),
+        spill: None,
+    };
+    forward_loads(&b.ops, &paths, e, &mut plan);
+    Some(plan)
 }
 
 /// The entry check proves every starting address is root + first + t*step
 /// without wrap. Two byte ranges that start disjoint and move apart remain
 /// disjoint in every trip. Reuse within one trip only, never across a back edge.
-fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>) -> BTreeMap<usize, V> {
+fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>, back: &Edge, plan: &mut Loop) {
     let address = |v| {
         let (k, disp) = displacement(ops, v)?;
         let &(start, step) = paths.get(&k)?;
         Some((i64::from(start) + i64::from(disp), step))
     };
     let mut seen = BTreeMap::new();
-    let mut reuse = BTreeMap::new();
+    // One extra invariant qword (typically an x87 spill) can be checked
+    // against the same envelope. Count only reuses across stores, since
+    // LLVM already eliminates adjacent reloads.
+    let mut spill = None;
+    let mut cached = None;
+    let mut crossed_store = false;
+    let mut reloads = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         match *op {
             Op::X87(
@@ -213,8 +223,19 @@ fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>) -> BTreeMap<usiz
                 if let Some(key) = address(a) {
                     let prev = *seen.entry(key).or_insert(i as V);
                     if prev != i as V {
-                        reuse.insert(i, prev);
+                        plan.forwarded.insert(i, prev);
                     }
+                } else if let Some(slot @ (k, _)) = displacement(ops, a)
+                    && displacement(ops, back.args[k as usize]) == Some((k, 0))
+                    && *spill.get_or_insert(slot) == slot
+                {
+                    if let Some(prev) = cached
+                        && crossed_store
+                    {
+                        reloads.push((i, prev));
+                    }
+                    cached.get_or_insert(i as V);
+                    crossed_store = false;
                 }
             }
             Op::X87(X87::StoreF64(a)) | Op::Store { addr: a, .. } => {
@@ -223,11 +244,16 @@ fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>) -> BTreeMap<usiz
                     _ => 8,
                 };
                 if let Some((dst, inc)) = address(a) {
+                    if size > 8 {
+                        cached = None;
+                    }
+                    crossed_store = true;
                     seen.retain(|&(src, step), _| {
                         (src + 8 <= dst && step <= inc) || (dst + size <= src && inc <= step)
                     });
                 } else {
                     seen.clear();
+                    cached = None;
                 }
             }
             Op::Const(_)
@@ -246,10 +272,16 @@ fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>) -> BTreeMap<usiz
                 | X87::Un(_)
                 | X87::Xch(_),
             ) => {}
-            _ => seen.clear(),
+            _ => {
+                seen.clear();
+                cached = None;
+            }
         }
     }
-    reuse
+    if reloads.len() >= 2 && plan.stride >= 0 && plan.hi.abs_diff(plan.lo) <= u32::MAX - 15 {
+        plan.spill = spill;
+        plan.forwarded.extend(reloads);
+    }
 }
 
 impl Lx<'_> {
@@ -280,15 +312,30 @@ impl Lx<'_> {
         } else {
             format!("add i32 {base}, {}", plan.lo)
         };
-        let limit = u32::MAX - plan.hi.wrapping_sub(plan.lo) as u32;
+        let width = plan.hi.abs_diff(plan.lo) + if plan.spill.is_some() { 15 } else { 0 };
+        let limit = u32::MAX - width;
         let step = plan.stride.unsigned_abs();
         let _ = writeln!(
             self.body,
             "  %{tag}_n = sub i32 {count}, 1\n  %{tag}_last = zext i32 %{tag}_n to i64\n  %{tag}_low = {bias}\n  %{tag}_base = zext i32 %{tag}_low to i64\n  %{tag}_delta = mul i64 %{tag}_last, {step}\n  %{tag}_end = add i64 %{tag}_base, %{tag}_delta\n  %{tag}_fits = icmp ule i64 %{tag}_end, {limit}"
         );
+        let mut fits = "fits";
+        if let Some((k, offset)) = plan.spill {
+            // A qword can overlap a store of up to eight bytes when its
+            // start lies in [low - 7, high + delta + 7]. The biased unsigned
+            // distance tests both ends, including wrap. The tighter limit
+            // above guarantees delta + width fits u32 on the fast path.
+            let ptr = self.val(e.args[k as usize]);
+            let last = offset.wrapping_add(7);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_spill = add i32 {ptr}, {last}\n  %{tag}_dist = sub i32 %{tag}_spill, %{tag}_low\n  %{tag}_span = add i64 %{tag}_delta, {width}\n  %{tag}_size = trunc i64 %{tag}_span to i32\n  %{tag}_apart = icmp uge i32 %{tag}_dist, %{tag}_size\n  %{tag}_safe = and i1 %{tag}_fits, %{tag}_apart"
+            );
+            fits = "safe";
+        }
         let _ = writeln!(
             self.body,
-            "  br i1 %{tag}_fits, label %{tag}_ok, label %{tag}_wrap, !prof !5"
+            "  br i1 %{tag}_{fits}, label %{tag}_ok, label %{tag}_wrap, !prof !5"
         );
         self.label(format!("{tag}_wrap"));
         self.commit_state(&e.args);

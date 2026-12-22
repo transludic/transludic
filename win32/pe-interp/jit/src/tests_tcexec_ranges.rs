@@ -578,3 +578,66 @@ fn primary_wrapper_stack_offsets() {
         },
     );
 }
+
+#[test]
+fn counted_loop_invariant_spill() {
+    // Cover both sides of the envelope, including one-byte overlaps at
+    // the first store and at the final store of the last trip.
+    for (name, moving, clobber) in [
+        ("fixed_spill", false, false),
+        ("moving_spill", true, false),
+        ("changed_spill", false, true),
+    ] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 16)?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(edi + 8))?;
+            a.fadd(qword_ptr(eax + 8))?;
+            a.fst(qword_ptr(eax))?;
+            a.fadd(qword_ptr(edi + 8))?;
+            a.fadd(qword_ptr(eax + 8))?;
+            if clobber {
+                a.fst(qword_ptr(edi + 8))?;
+            }
+            a.fstp(qword_ptr(eax + 16))?;
+            a.fld(qword_ptr(edi + 8))?;
+            a.fstp(qword_ptr(eax + 8))?;
+            if moving {
+                a.add(edi, 1)?;
+            }
+            a.add(eax, 24)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let offsets = [-8, -7, 0, 16, 376, 383, 384];
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            offsets.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.eax = DATA + 32;
+                    ctx.cpu.regs.edi = (DATA + 24).wrapping_add_signed(offsets[k]);
+                    for i in 0..60 {
+                        ctx.memory.write::<f64>(DATA + i * 8, (i + 1) as f64);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let guarded = !moving && !clobber;
+                assert_eq!(hot.contains("_apart = icmp uge"), guarded);
+                assert_eq!(
+                    hot.matches("src = load double").count(),
+                    if guarded { 2 } else { 4 }
+                );
+            },
+        );
+    }
+}
