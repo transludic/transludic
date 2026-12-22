@@ -402,3 +402,32 @@ fn inline_tiny_siblings() {
     assert!(mixed.contains("define internal i64 @t_1000("));
     assert!(mixed.contains("call i32 @tcc_3000("));
 }
+
+#[test]
+fn pe_abi_flags_only_at_calls_and_returns() {
+    use ir::{Op, P_FLAGS, Target};
+    for mut r in [c(), b()] {
+        let before = texts(&[r.clone()]);
+        let mut chunk = r.clone();
+        chunk.split = true;
+        let old = texts(&[chunk.clone()]);
+        super::tcir::pe_call_flags(&mut chunk);
+        assert_eq!(old, texts(&[chunk]));
+        super::tcir::pe_call_flags(&mut r);
+        ir::verify(&r).unwrap();
+        for block in &r.blocks {
+            let flags = match block.ops.last().unwrap() {
+                Op::Call(c) => c.exit.state[P_FLAGS as usize],
+                Op::Br(Target::Out(x)) if x.kind == ir::EXIT_RET => x.state[P_FLAGS as usize],
+                _ => continue,
+            };
+            assert!(matches!(block.ops[flags as usize], Op::Const(0)));
+        }
+        assert_ne!(before, texts(&[r]));
+    }
+    // add eax, ebx / jmp 0x5000 can carry live flags across a tail jump.
+    let mut jump = region(0x4000, &[0x01, 0xd8, 0xe9, 0xf9, 0x0f, 0, 0]);
+    let before = texts(&[jump.clone()]);
+    super::tcir::pe_call_flags(&mut jump);
+    assert_eq!(before, texts(&[jump]));
+}

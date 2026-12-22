@@ -9,6 +9,8 @@
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
 //! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
 //! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
+//! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
+//! it for programs that do not pass flags across normal calls and returns.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -103,6 +105,38 @@ pub fn selection() -> Option<&'static Selection> {
         })
     })
     .as_ref()
+}
+
+/// Under the PE call convention arithmetic flags are dead at CALL/RET and
+/// DF must be clear (func::SPILL_DF). Use a known clear word there. Keep
+/// the real flags on jumps, guards, exceptions, and split-function edges.
+/// This is opt-in because assembly helpers can return a result in CF.
+pub(super) fn pe_call_flags(r: &mut ir::Region) {
+    use ir::{EXIT_RET, Op, P_FLAGS, Target, V};
+    if r.split {
+        return;
+    }
+    for b in &mut r.blocks {
+        let Some(mut last) = b.ops.pop() else {
+            continue;
+        };
+        let flags = match &mut last {
+            Op::Call(c) => Some(&mut c.exit.state[P_FLAGS as usize]),
+            Op::Br(Target::Out(x)) if x.kind == EXIT_RET => Some(&mut x.state[P_FLAGS as usize]),
+            _ => None,
+        };
+        if let Some(flags) = flags {
+            *flags = b
+                .ops
+                .iter()
+                .position(|op| matches!(op, Op::Const(0)))
+                .unwrap_or_else(|| {
+                    b.ops.push(Op::Const(0));
+                    b.ops.len() - 1
+                }) as V;
+        }
+        b.ops.push(last);
+    }
 }
 
 /// One module's IR functions and the report.
@@ -787,7 +821,10 @@ impl CodeGen<'_> {
         } else {
             formed.with_cpuid(super::sse())
         };
-        let (r, st) = front::tcfn::lower(&formed);
+        let (mut r, st) = front::tcfn::lower(&formed);
+        if !dos && std::env::var("TC_IR_PE_FLAGS").as_deref() == Ok("abi") {
+            pe_call_flags(&mut r);
+        }
         if st.fallbacks != 0 {
             // The first instruction lowering left to the interpreter, for the report.
             let at = r
