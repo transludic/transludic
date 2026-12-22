@@ -61,6 +61,8 @@ mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
 #[cfg(test)]
+mod tests_storegroups;
+#[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
 mod tests_x87nan;
@@ -296,6 +298,10 @@ static EPOCH_MODE: AtomicU32 = AtomicU32::new(1);
 /// THESEUS_JIT_STATS or THESEUS_JIT_CODE_EPOCH=2, `epoch_skipped`) and made.
 static EPOCH_SKIPS: AtomicU64 = AtomicU64::new(0);
 static EPOCH_CHECKS: AtomicU64 = AtomicU64::new(0);
+/// Entry code checks (`entry_code_ok`, `epoch_skipped`) that found the region's code changed:
+/// the changes a skip could have missed. 0 makes a THESEUS_JIT_CODE_EPOCH=2 run's "0 missed"
+/// say nothing (issue 2721).
+static ENTRY_CHANGES: AtomicU64 = AtomicU64::new(0);
 /// THESEUS_JIT_CODE_EPOCH=2: skipped checks whose code had changed (a write path that doesn't
 /// move the epoch).
 static EPOCH_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -997,6 +1003,7 @@ fn mark_code_pages(base: usize, code: &[(u32, Box<[u8]>)]) {
 fn epoch_skipped(ctx: &Context, r: &Compiled, verify: bool) -> bool {
     bump(&EPOCH_SKIPS);
     if verify && !flat_same(ctx, &r.check) {
+        bump(&ENTRY_CHANGES);
         if EPOCH_MISSES.fetch_add(1, Relaxed) < 8 {
             eprintln!(
                 "jit: region {:#x}'s code changed with the code epoch unmoved (a write path that doesn't move it)",
@@ -1919,6 +1926,8 @@ impl Jit {
         let same = flat_same(ctx, &r.check);
         if same {
             r.valid_at = g;
+        } else {
+            bump(&ENTRY_CHANGES);
         }
         same
     }
@@ -2762,8 +2771,9 @@ extern "C" fn report() {
         .map(|(s, n)| format!("{s} {n}"))
         .collect();
     let counted = STATS.load(Relaxed) != 0 || EPOCH_MODE.load(Relaxed) == 2;
+    let changes = ENTRY_CHANGES.load(Relaxed);
     eprintln!(
-        "jit: code epoch: {} entry code checks skipped{}, {} made, {} changes it missed; moved by {}",
+        "jit: code epoch: {} entry code checks skipped{}, {} made, {} changes it missed of {} code changes seen at entry{}; moved by {}",
         EPOCH_SKIPS.load(Relaxed),
         if counted {
             ""
@@ -2772,7 +2782,19 @@ extern "C" fn report() {
         },
         EPOCH_CHECKS.load(Relaxed),
         EPOCH_MISSES.load(Relaxed),
+        changes,
+        if changes == 0 {
+            " (none: 0 missed proves nothing)"
+        } else {
+            ""
+        },
         by_site.join(", ")
+    );
+    eprintln!(
+        "jit: code-page map checks compiled: {} for one store each, {} for groups of {} stores (wasm.rs store_groups)",
+        wasm::STORE_CHECKS.load(Relaxed),
+        wasm::GROUP_CHECKS.load(Relaxed),
+        wasm::GROUPED_STORES.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
         .filter_map(|m| Some((FALLBACK_BY.get(m as usize)?.load(Relaxed), m)))
