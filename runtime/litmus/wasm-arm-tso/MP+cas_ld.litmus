@@ -1,0 +1,14 @@
+AArch64 MP+cas_ld
+"MP, flag read by InterlockedCompareExchange(p,0,0); mapping wasm-arm-tso: wasm with tso-atomic on ARM: every plain access an i32.atomic (ldar/stlr, assumed)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0           | P1                ;
+ MOV W4,#1    | MOV W20,#0        ;
+ STLR W4,[X1] | MOV W5,#0         ;
+ MOV W4,#1    | CASAL W20,W5,[X1] ;
+ STLR W4,[X2] | CBZ W20,L11       ;
+              | MOV W7,W20        ;
+              | CASAL W7,W20,[X1] ;
+              | SUB W9,W7,W20     ;
+              | L11:              ;
+              | LDAR W21,[X2]     ;
+exists (1:X20=1 /\ 1:X21=0 /\ 1:X9=0)

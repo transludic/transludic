@@ -1,0 +1,8 @@
+AArch64 IRIW+mfences
+"IRIW, readers fenced; mapping a64-tc: tc native on Apple M1 (LSE), default build; also wasm on an LSE engine"
+{ 0:X1=x; 1:X1=y; 2:X1=x; 2:X2=y; 3:X1=y; 3:X2=x; }
+ P0          | P1          | P2           | P3           ;
+ MOV W4,#1   | MOV W4,#1   | LDR W20,[X1] | LDR W20,[X1] ;
+ STR W4,[X1] | STR W4,[X1] | DMB ISH      | DMB ISH      ;
+             |             | LDR W21,[X2] | LDR W21,[X2] ;
+exists (2:X20=1 /\ 2:X21=0 /\ 3:X20=1 /\ 3:X21=0)

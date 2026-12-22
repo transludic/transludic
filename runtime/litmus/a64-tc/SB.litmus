@@ -1,0 +1,8 @@
+AArch64 SB
+"store buffering, no fence: allowed on x86; mapping a64-tc: tc native on Apple M1 (LSE), default build; also wasm on an LSE engine"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0           | P1           ;
+ MOV W4,#1    | MOV W4,#1    ;
+ STR W4,[X1]  | STR W4,[X1]  ;
+ LDR W20,[X2] | LDR W20,[X2] ;
+exists (0:X20=0 /\ 1:X20=0)

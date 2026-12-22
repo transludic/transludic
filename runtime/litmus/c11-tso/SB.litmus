@@ -1,0 +1,12 @@
+C SB
+"store buffering, no fence: allowed on x86; mapping c11-tso: language level with tso-atomic (Rust Acquire/Release; wasm makes them seq_cst)"
+{  }
+P0 (atomic_int* x, atomic_int* y) {
+  atomic_store_explicit(x, 1, memory_order_release);
+  int r0 = atomic_load_explicit(y, memory_order_acquire);
+}
+P1 (atomic_int* x, atomic_int* y) {
+  atomic_store_explicit(y, 1, memory_order_release);
+  int r0 = atomic_load_explicit(x, memory_order_acquire);
+}
+exists (0:r0=0 /\ 1:r0=0)

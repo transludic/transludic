@@ -1,0 +1,8 @@
+X86_64 MP+mfences
+"MP, both sides fenced; mapping x86: the guest: x86-TSO"
+{ }
+ P0          | P1            ;
+ movl $1,(x) | movl (y),%ebx ;
+ mfence      | mfence        ;
+ movl $1,(y) | movl (x),%esi ;
+exists (1:rbx=1 /\ 1:rsi=0)

@@ -1,0 +1,9 @@
+AArch64 SB+xchgs
+"Dekker with the flag stored by xchg (InterlockedExchange); mapping wasm-arm-llsc: wasm (tc/interp/JIT) on an ARM engine lowering RMWs to ldaxr/stlxr (assumed)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0               | P1               ;
+ MOV W5,#1        | MOV W5,#1        ;
+ LDAXR W6,[X1]    | LDAXR W6,[X1]    ;
+ STLXR W8,W5,[X1] | STLXR W8,W5,[X1] ;
+ LDR W20,[X2]     | LDR W20,[X2]     ;
+exists (0:X20=0 /\ 1:X20=0 /\ 0:X8=0 /\ 1:X8=0)

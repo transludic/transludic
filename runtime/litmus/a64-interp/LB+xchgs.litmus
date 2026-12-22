@@ -1,0 +1,11 @@
+AArch64 LB+xchgs
+"LB, stores by xchg; mapping a64-interp: interpreter (and the JIT, which leaves locked ops and mfence to it) on M1"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0               | P1               ;
+ LDR W20,[X1]     | LDR W20,[X1]     ;
+ MOV W5,#1        | MOV W5,#1        ;
+ LDAR W6,[X2]     | LDAR W6,[X2]     ;
+ MOV W7,W6        | MOV W7,W6        ;
+ CASAL W7,W5,[X2] | CASAL W7,W5,[X2] ;
+ SUB W9,W7,W6     | SUB W9,W7,W6     ;
+exists (0:X20=1 /\ 1:X20=1 /\ 0:X9=0 /\ 1:X9=0)

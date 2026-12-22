@@ -1,0 +1,14 @@
+AArch64 MP+cas_ld
+"MP, flag read by InterlockedCompareExchange(p,0,0); mapping a64-interp: interpreter (and the JIT, which leaves locked ops and mfence to it) on M1"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0          | P1               ;
+ MOV W4,#1   | LDAR W20,[X1]    ;
+ STR W4,[X1] | MOV W5,#0        ;
+ MOV W4,#1   | CBZ W20,L11      ;
+ STR W4,[X2] | MOV W5,W20       ;
+             | L11:             ;
+             | MOV W7,W20       ;
+             | CASAL W7,W5,[X1] ;
+             | SUB W9,W7,W20    ;
+             | LDR W21,[X2]     ;
+exists (1:X20=1 /\ 1:X21=0 /\ 1:X9=0)
