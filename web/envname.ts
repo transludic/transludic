@@ -41,10 +41,35 @@ export function runEnv(nav: { webdriver?: boolean } | undefined): [string, strin
 }
 
 /** What `inputFromUrl` needs of a fetch answer (a `Response` has it). */
-export interface TextResponse {
+export interface RouteResponse {
   ok: boolean;
   status: number;
-  text(): Promise<string>;
+  body: ReadableStream<Uint8Array> | null;
+}
+
+/** The longest route THESEUS_INPUT_URL reads, in bytes (a long one is about 30 KB): a URL naming
+ * some other file (a .wasm) isn't read whole as a route. */
+export const ROUTE_MAX_BYTES = 1 << 20;
+/** How long the route's fetch may take, its body included: the program waits for it to start. */
+export const ROUTE_TIMEOUT_MS = 30_000;
+
+/** The answer's text, refused as soon as it is longer than ROUTE_MAX_BYTES. */
+async function routeText(body: ReadableStream<Uint8Array> | null): Promise<string> {
+  if (!body) return "";
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > ROUTE_MAX_BYTES) {
+      reader.cancel().catch(() => {});
+      throw new Error(`longer than ${ROUTE_MAX_BYTES} bytes, not a route`);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
 }
 
 /**
@@ -52,29 +77,43 @@ export interface TextResponse {
  * (user32 script.rs, the scripted input) from a file next to the page, for a route too long for a
  * URL: an inline route runs past 30 KB, and CDNs and HTTPS fronts cap a URL at about 16 KB. `env`
  * is the page's variables so far (the program's defaults and ?env.). Fetched before the program
- * starts, from the page's origin only; an inline THESEUS_INPUT wins (nothing is fetched). A
- * failed fetch, an error status, another origin or an HTML answer (a dev server's fallback page
- * for a missing file) throws with the URL in the message, which main() shows on the page.
+ * starts, from the page's origin only (a redirect is refused: it could lead to another one); an
+ * inline THESEUS_INPUT wins (nothing is fetched, and the console says so). A malformed URL, a
+ * failed fetch, one longer than `timeoutMs`, an error status, another origin, an empty file, one
+ * over ROUTE_MAX_BYTES or an HTML answer (a dev server's fallback page for a missing file) throws
+ * with the variable and the URL in the message, which main() shows on the page.
  * Returns the entry to add: none or [["THESEUS_INPUT", text]].
  */
 export async function inputFromUrl(
   env: [string, string][],
   base: string,
-  fetchText: (url: string) => Promise<TextResponse>,
+  fetchRoute: (url: string, init: RequestInit) => Promise<RouteResponse>,
+  timeoutMs = ROUTE_TIMEOUT_MS,
 ): Promise<[string, string][]> {
   const given = env.filter(([k]) => k === "THESEUS_INPUT_URL").at(-1)?.[1];
-  if (given === undefined || env.some(([k]) => k === "THESEUS_INPUT")) return [];
-  const url = new URL(given, base);
+  if (given === undefined) return [];
+  if (env.some(([k]) => k === "THESEUS_INPUT")) {
+    console.warn(`THESEUS_INPUT_URL ${given}: ignored, THESEUS_INPUT is set`);
+    return [];
+  }
+  let url: URL;
+  try {
+    url = new URL(given, base);
+  } catch {
+    throw new Error(`THESEUS_INPUT_URL ${given}: not a valid URL`);
+  }
   const what = `THESEUS_INPUT_URL ${url.href}`;
   if (url.origin !== new URL(base).origin) throw new Error(`${what}: not the page's origin (${new URL(base).origin})`);
-  let response: TextResponse;
+  let response: RouteResponse;
+  let text = "";
   try {
-    response = await fetchText(url.href);
+    response = await fetchRoute(url.href, { cache: "no-cache", redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+    if (response.ok) text = (await routeText(response.body)).trim();
   } catch (e) {
     throw new Error(`${what}: ${e}`);
   }
   if (!response.ok) throw new Error(`${what}: HTTP ${response.status}`);
-  const text = (await response.text()).trim();
+  if (text === "") throw new Error(`${what}: empty, no route in it`);
   if (text.startsWith("<")) throw new Error(`${what}: an HTML page, not a route (no such file?)`);
   return [["THESEUS_INPUT", text]];
 }

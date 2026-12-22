@@ -4073,7 +4073,9 @@ mod tests {
         let n = put_w(&mut ctx, "HH");
         let dx = OUT + 0x40;
         write_ints(&mut ctx.memory, dx, &[0x7fff_ffff, 0x7fff_ffff]);
-        let started = std::time::Instant::now();
+        // CPU time, not wall time: a walk of the huge extents would be work on this thread, and
+        // a loaded machine stretches the wall clock alone (issue 2569).
+        let cpu = crate::test_util::thread_cpu_time();
         assert!(ExtTextOutW(&mut ctx, hdc, 0, 0, 0, 0, STR, n as u32, dx));
         write_ints(
             &mut ctx.memory,
@@ -4081,7 +4083,8 @@ mod tests {
             &[i32::MAX, i32::MAX, i32::MIN, i32::MIN],
         );
         assert!(ExtTextOutW(&mut ctx, hdc, 0, 0, ETO_OPAQUE, OUT, STR, 0, 0));
-        assert!(started.elapsed().as_secs() < 5);
+        let cpu = crate::test_util::thread_cpu_time() - cpu;
+        assert!(cpu.as_secs() < 5, "{cpu:?} CPU");
         assert!((0..h).all(|y| (0..w).all(|x| px32(&ctx, w, x, y) != [0xff; 3])));
         assert!(!ExtTextOutW(&mut ctx, hdc, 0, 0, 0, 0, 0xffff_0000, 4, 0));
         assert!(!GetTextExtentExPointW(

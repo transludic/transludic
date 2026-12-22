@@ -17,12 +17,20 @@ const ts = async (name) => {
 };
 await ts("runningtime");
 // The page's document and window, there before runningtime.ts loads: its hide count (pageHides)
-// listens to them from then on, as on the page.
-const listeners = new Map();
-const on = (type, f) => (listeners.get(type) ?? listeners.set(type, []).get(type)).push(f);
-const fire = (type) => (listeners.get(type) ?? []).forEach((f) => f());
-const doc = { visibilityState: "visible", addEventListener: on };
-Object.assign(globalThis, { document: doc, window: { addEventListener: on }, addEventListener: on, location: { search: "", href: "http://x/" } });
+// listens to them from then on, as on the page. Each its own listeners (an event fired at one doesn't
+// reach the other's: deusex-web issue 2667, R1/R2).
+function target(props = {}) {
+  const lists = new Map();
+  const t = {
+    ...props,
+    addEventListener: (type, f) => (lists.get(type) ?? lists.set(type, []).get(type)).push(f),
+    fire: (type) => (lists.get(type) ?? []).forEach((f) => f()),
+  };
+  return t;
+}
+const doc = target({ visibilityState: "visible" });
+const win = target(); // the page's window: globalThis (pageHides listens to globalThis)
+Object.assign(globalThis, { document: doc, window: win, addEventListener: win.addEventListener, location: { search: "", href: "http://x/" } });
 const { RunningTime, afterRunning, pageRunning, pageEnv, pageHides, hideCounter, STEP_MS } = await import(join(dir, "runningtime.js"));
 
 // ---- a fake page: time moves by hand, intervals run when it does
@@ -62,15 +70,16 @@ function env({ running = true } = {}) {
 
 assert.equal(STEP_MS, 250);
 {
-  // RunningTime: the page's running time counts, a hidden page's doesn't, a jump counts one step.
+  // RunningTime: the page's running time counts, a hidden page's doesn't, a jump counts one step, at
+  // the next check.
   const e = env(), r = new RunningTime(e);
   e.t = 200;
   assert.equal(r.check(), 200);
   e.t = 300_000;
-  assert.equal(r.check(), 200 + STEP_MS, "a jump counts at most STEP_MS");
+  assert.equal(r.check(), 200, "a jump counts at the next check, not its own");
   e.setRunning(false);
   e.t = 300_100;
-  assert.equal(r.check(), 450, "hidden or paused time doesn't count");
+  assert.equal(r.check(), 200 + STEP_MS, "the jump's STEP_MS at the next check, hidden or not; hidden or paused time doesn't count");
   e.setRunning(true);
   e.t = 300_150;
   assert.equal(r.check(), 450, "the first check after the page shows counts nothing: it didn't run at the last");
@@ -95,8 +104,8 @@ assert.equal(STEP_MS, 250);
   assert.equal(r.check(), 250, "hidden at the last check, visible now: nothing of the throttled second");
   e.t = 2500;
   assert.equal(r.check(), 500, "running at both: the step counts");
-  // Hidden between two checks and back before the second: both checks saw it run, so the step counts
-  // (at most STEP_MS): it ends late at worst, never early.
+  // Paused between two checks and resumed before the second, no hide: both checks saw it run, so the
+  // step counts (at most STEP_MS): an unseen pause (runningtime.ts: early by STEP_MS at most).
   e.setRunning(false);
   e.setRunning(true);
   e.t = 2750;
@@ -139,34 +148,39 @@ assert.equal(STEP_MS, 250);
   assert.equal(fired, true, "one step late");
 }
 {
-  // hideCounter: a visibilitychange to hidden, a freeze, a pagehide each count; a show doesn't.
-  const l = new Map();
-  const add = (type, f) => (l.get(type) ?? l.set(type, []).get(type)).push(f);
-  const fireTo = (type) => (l.get(type) ?? []).forEach((f) => f());
-  const d = { visibilityState: "visible", addEventListener: add };
-  const n = hideCounter(d, { addEventListener: add });
+  // hideCounter: the document's visibilitychange to hidden and its freeze, the window's pagehide,
+  // each count; a show doesn't, nor the same events at the other target (where browsers don't fire them).
+  const d = target({ visibilityState: "visible" }), w = target();
+  const n = hideCounter(d, w);
   assert.equal(n(), 0);
   d.visibilityState = "hidden";
-  fireTo("visibilitychange");
+  w.fire("visibilitychange");
+  w.fire("freeze");
+  d.fire("pagehide");
+  assert.equal(n(), 0, "visibilitychange and freeze are the document's, pagehide the window's");
+  d.fire("visibilitychange");
   assert.equal(n(), 1, "hidden");
   d.visibilityState = "visible";
-  fireTo("visibilitychange");
+  d.fire("visibilitychange");
   assert.equal(n(), 1, "a show isn't a hide");
-  fireTo("freeze");
+  d.fire("freeze");
   assert.equal(n(), 2, "Chrome's freeze");
-  fireTo("pagehide");
+  w.fire("pagehide");
   assert.equal(n(), 3, "pagehide (the back/forward cache)");
   assert.equal(hideCounter(undefined, undefined)(), 0, "no document or window (a worker, node): none");
-  // The page's own (pageHides, pageEnv.hides): listening to the page's document and window.
+  // The page's own (pageHides, pageEnv.hides): listening to the page's document and window (globalThis).
   assert.equal(pageEnv.hides, pageHides);
   const h0 = pageHides();
   doc.visibilityState = "hidden";
-  fire("visibilitychange");
+  win.fire("visibilitychange");
+  doc.fire("pagehide");
+  assert.equal(pageHides(), h0, "not the window's visibilitychange, nor the document's pagehide");
+  doc.fire("visibilitychange");
   doc.visibilityState = "visible";
-  fire("visibilitychange");
+  doc.fire("visibilitychange");
   assert.equal(pageHides(), h0 + 1, "the page's visibilitychange");
-  fire("freeze");
-  fire("pagehide");
+  doc.fire("freeze");
+  win.fire("pagehide");
   assert.equal(pageHides(), h0 + 3, "the page's freeze and pagehide");
 }
 {
@@ -223,6 +237,31 @@ assert.equal(STEP_MS, 250);
   assert.equal(fired, true);
 }
 {
+  // A freeze in a wait's last STEP_MS (deusex-web issue 2667): the jump that reaches the budget
+  // counts at the next check, so the wait ends a check after the wake, not on the wake's own check
+  // (the answer the page waited for may come with the wake, after the due timers).
+  const e = env();
+  let fired = false;
+  afterRunning(e, 1000).done.then(() => (fired = true));
+  await e.advance(750);
+  e.t += 60_000;
+  for (const tm of e.timers.values()) tm.due = Math.max(tm.due, e.t);
+  await e.advance(0);
+  assert.equal(fired, false, "the wake's check: 750 ms counted, the jump's step owed");
+  await e.advance(STEP_MS);
+  assert.equal(fired, true, "the next check: the jump's step and its own");
+  // A step of exactly STEP_MS isn't a jump: it counts at once.
+  const f = env(), r = new RunningTime(f);
+  f.t = STEP_MS;
+  assert.equal(r.check(), STEP_MS);
+  f.t = 2 * STEP_MS + 1;
+  assert.equal(r.check(), STEP_MS, "STEP_MS + 1: a jump, owed");
+  f.t = 2 * STEP_MS + 1;
+  assert.equal(r.check(), 2 * STEP_MS, "counted at the next check, once");
+  f.t = 3 * STEP_MS + 1;
+  assert.equal(r.check(), 3 * STEP_MS);
+}
+{
   // pageRunning: visible, and the program not paused (lifecycle.ts pauseState).
   const saved = { document: globalThis.document, pauseState: globalThis.pauseState };
   try {
@@ -274,11 +313,11 @@ assert.equal(STEP_MS, 250);
   globalThis.pauseGame(false);
   assert.equal(pageRunning(), true);
   doc.visibilityState = "hidden";
-  fire("visibilitychange");
+  doc.fire("visibilitychange");
   assert.equal(pause.paused, true, "lifecycle.ts pauses a hidden page");
   doc.visibilityState = "visible";
   assert.equal(pageRunning(), false, "paused for the hide until lifecycle.ts sees the show");
-  fire("visibilitychange");
+  doc.fire("visibilitychange");
   assert.equal(pageRunning(), true);
 }
 

@@ -535,6 +535,87 @@ const freezeFor = (e, ms) => {
     assert.match(c.verdict.why, /no read-back in 5000 ms of the page's running time \(65250 ms in all\)/);
     assert.equal(e.timers.size, 0);
   }
+  {
+    // A freeze in the budget's last STEP_MS, the read-back answered as the page wakes, after the due
+    // check (deusex-web issue 2667, the review's probe: a freeze at 4750 ms gave "no read-back"). The
+    // wake's check doesn't decide (runningtime.ts: the jump counts at the next check); the answer does.
+    const e = env(), c = check(e);
+    await e.advance(4750);
+    freezeFor(e, 60_000);
+    await e.advance(0);
+    assert.equal(c.verdict, undefined, "the wake's check doesn't decide");
+    c.answer();
+    await c.done;
+    assert.equal(c.verdict.ok, true, c.verdict.why);
+  }
+  {
+    // With no answer, the next check decides.
+    const e = env(), c = check(e);
+    await e.advance(4750);
+    freezeFor(e, 60_000);
+    await e.advance(0);
+    assert.equal(c.verdict, undefined);
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict?.ok, false, "no read-back");
+  }
+  {
+    // Its wait counts the page's hides (issue 2667, R10): a hide no check saw (Safari runs no timers
+    // in a hidden tab) and the step across it counts nothing: it decides a step late.
+    const e = env(), c = check(e);
+    await e.advance(4750);
+    e.hideCount++;
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict, undefined, "the step across the hide counts nothing");
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict?.ok, false, "5000 ms of running time");
+    assert.match(c.verdict.why, /\(5250 ms in all\)/);
+  }
+}
+{
+  // The wait for the program's Reset counts running time as runningtime.ts does (issue 2667, R9):
+  // the step across a hide no check saw, and the step across a show, count nothing.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const done = g.lost("WebGPU device", async () => true);
+  await flush();
+  Atomics.add(w, 0, GpuLoss.RESET_POLLS * 2 * POLL); // polling, no Reset
+  await e.advance(GpuLoss.RESET_MS - 200);
+  e.hideCount++; // hidden and shown again, no check between
+  freezeFor(e, 60_000);
+  await e.advance(0);
+  assert.deepEqual(e.reloaded, [], "the step across an unseen hide counts nothing");
+  e.setRunning(false); // hidden, its checks throttled to one a second
+  freezeFor(e, 1000);
+  await e.advance(0);
+  freezeFor(e, 1000);
+  await e.advance(0);
+  e.setRunning(true);
+  freezeFor(e, 1000);
+  await e.advance(0);
+  assert.deepEqual(e.reloaded, [], "nor the step across the show");
+  await e.advance(100);
+  assert.deepEqual(e.reloaded, [], "RESET_MS - 100 ms counted");
+  await e.advance(100);
+  assert.equal(e.reloaded.length, 1, "RESET_MS of running time, polling, no Reset: reloaded");
+  await done;
+}
+{
+  // The program's Reset as the page wakes from a freeze in the wait's last check: the wake's check
+  // doesn't decide (the jump counts at the next), so the Reset is used in place (issue 2667).
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const done = g.lost("WebGPU device", async () => true);
+  await flush();
+  Atomics.add(w, 0, GpuLoss.RESET_POLLS * 2 * POLL);
+  await e.advance(GpuLoss.RESET_MS - 100);
+  freezeFor(e, 60_000);
+  await e.advance(0);
+  assert.deepEqual(e.reloaded, [], "the wake's check doesn't decide");
+  Atomics.store(w, 0, DEVICE_OK); // the program's Reset, as it wakes
+  await e.advance(100);
+  await done;
+  assert.equal(g.outcome, "in-place");
+  assert.deepEqual(e.reloaded, []);
 }
 {
   // GpuLoss: a new device that comes as the page wakes from a freeze is used; the wall clock's

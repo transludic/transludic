@@ -34,6 +34,9 @@ pub struct Options {
     pub shared: bool,
     /// Call "log" before each store (the difftest undoes them).
     pub log_stores: bool,
+    /// The guest address of the code-page map (a byte per 4 KiB page, nonzero for a page of
+    /// compiled code or the one before it): a store into such a page sets S_CW.
+    pub code_map: Option<u32>,
 }
 
 pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
@@ -1244,6 +1247,19 @@ impl Fx<'_> {
                     2 => I::I32Store16(a),
                     _ => I::I32Store(a),
                 });
+                // Into a page of compiled code (or the page before one, for a store that
+                // runs into it): flag it for the host (S_CW).
+                if let Some(cm) = self.o.code_map {
+                    self.i(I::LocalGet(la));
+                    self.i(I::I32Const(12));
+                    self.i(I::I32ShrU);
+                    self.i(I::I32Load8U(ma(go + cm as u64, 0)));
+                    self.i(I::If(BlockType::Empty));
+                    self.i(I::LocalGet(0));
+                    self.i(I::I32Const(1));
+                    self.i(I::I32Store(ma(S_CW as u64, 2)));
+                    self.i(I::End);
+                }
             }
             Op::LoadSlot(s) => {
                 self.i(I::LocalGet(L_SLOTS + s));

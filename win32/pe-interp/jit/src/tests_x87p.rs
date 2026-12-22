@@ -173,7 +173,7 @@ pub(crate) fn exec_to_done(ctx: &mut Context, j: &mut Jit, i: usize) -> BlockExi
             .get(i)
             .and_then(Option::as_ref)
             .and_then(|r| r.frames.get(frame as usize).cloned())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |f| f.to_vec())
     };
     for k in std::mem::take(&mut j.doomed) {
         j.retire(k);

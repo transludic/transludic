@@ -234,8 +234,9 @@ fn child_allocates_and_frees_for_its_parent() {
                 STATUS_OBJECT_TYPE_MISMATCH
             );
             assert!(TerminateProcess(&mut ctx, hp, 0));
+            // A hang guard only (issue 2569): a loaded machine may be slow to reap the child.
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 60_000),
                 0
             );
             assert_eq!(
@@ -545,8 +546,10 @@ fn gui_child() {
         return;
     }
     use crate::user32::*;
+    // In case the parent is gone; as long as the parent's own watchdog (with_gui_child), so a
+    // child slow to start on a loaded machine still outlives the parent's waits (issue 2569).
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_secs(180));
         std::process::exit(3);
     });
     let mut ctx = gui::context();
@@ -599,7 +602,8 @@ fn gui_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Com
 
 /// Runs `f(ctx, child's window)` in a process of its own with a window of its own (the
 /// parent's, gui::PARENTS) whose procedure is `proc`, and a gui_child, once the child's window
-/// answers; bounded (a deadlock fails the test instead of hanging).
+/// answers; bounded (a deadlock fails the test instead of hanging). The bounds are hang guards
+/// only, each 60 s or more: a loaded machine may be slow to start the child (issue 2569).
 #[cfg(unix)]
 fn with_gui_child(
     test: &str,
@@ -608,8 +612,9 @@ fn with_gui_child(
 ) {
     use crate::user32::*;
     in_own_process(test, || {
+        // Past the two 60 s waits below together, so each fails with its own message first.
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_secs(180));
             eprintln!("deadlocked");
             std::process::exit(3);
         });
@@ -621,7 +626,7 @@ fn with_gui_child(
         let (hp, pid) = gui::create_child(ctx);
         let theirs = super::xproc::hwnd_floor_of(pid) + 4;
         let child = HWND::from_raw(theirs);
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while SendMessageA(ctx, child, 0x401, 2, 3) != 0x406 {
             assert!(
                 std::time::Instant::now() < end,
@@ -632,7 +637,7 @@ fn with_gui_child(
         f(ctx, theirs);
         assert!(TerminateProcess(ctx, hp, 0));
         assert_eq!(
-            WaitForSingleObject(ctx, crate::HANDLE::from_raw(hp), 10_000),
+            WaitForSingleObject(ctx, crate::HANDLE::from_raw(hp), 60_000),
             0
         );
     });

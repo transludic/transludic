@@ -472,6 +472,7 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    super::script::frame_presented();
     // THESEUS_EXIT_AFTER_FRAMES: a normal exit (atexit handlers run) once that many are presented.
     if super::script::exit_after_frames_due(
         super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
