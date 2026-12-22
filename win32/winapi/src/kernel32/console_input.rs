@@ -151,7 +151,9 @@ fn read(
     }
     if flags & CONSOLE_READ_NOREMOVE == 0 && n > 0 {
         let empty = with_console(ctx, handle, Kind::Input, |c| {
-            c.input.drain(..n.min(c.input.len()));
+            for _ in 0..n {
+                c.input.pop_front();
+            }
             Ok(c.input.is_empty())
         });
         if empty == Some(true) {

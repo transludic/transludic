@@ -30,13 +30,16 @@ fn put_mouse(ctx: &mut Context, at: u32) {
 
 /// A KEY_EVENT record at `at`: key down, repeat 1, virtual key and scan code `vk`, char `ch`.
 fn put_key(ctx: &mut Context, at: u32, vk: u16, ch: u16) {
-    let mut r = [0u8; 20];
-    r[0] = 1;
-    r[4] = 1;
-    r[8] = 1;
-    r[10..12].copy_from_slice(&vk.to_le_bytes());
-    r[12..14].copy_from_slice(&vk.to_le_bytes());
-    r[14..16].copy_from_slice(&ch.to_le_bytes());
+    let r = [
+        [1u8, 0, 0, 0].as_slice(),
+        &1u32.to_le_bytes(),
+        &1u16.to_le_bytes(),
+        &vk.to_le_bytes(),
+        &vk.to_le_bytes(),
+        &ch.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
     crate::guest::write_bytes(&mut ctx.memory, at, &r);
 }
 
