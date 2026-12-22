@@ -234,6 +234,10 @@ impl Window {
     // precision. Keep the stack bounds check, including on side entries.
     fn needs_control(&self, ops: &[Op]) -> bool {
         ops[self.range.clone()].iter().any(|op| {
+            // FRNDINT selects its operation using the live rounding bits.
+            if matches!(op, Op::X87(X87::Un(FUn::Round))) {
+                return false;
+            }
             matches!(
                 op,
                 Op::X87(
@@ -1321,7 +1325,13 @@ entry:
                     FUn::Abs => format!("call double @llvm.fabs.f64(double {a})"),
                     FUn::Chs => format!("fneg double {a}"),
                     FUn::Sqrt => format!("call double @llvm.sqrt.f64(double {a})"),
-                    FUn::Round => format!("call double @llvm.roundeven.f64(double {a})"),
+                    FUn::Round => {
+                        let _ = writeln!(self.body, "  {me}x = bitcast double {a} to i64");
+                        self.x87_round(me);
+                        let _ = writeln!(self.body, "  {me}round = bitcast i64 {me}r to double");
+                        st.set(0, format!("{me}round"));
+                        return;
+                    }
                     _ => unreachable!("libm call inside x87 window"),
                 };
                 let _ = writeln!(self.body, "  {me}r = {ins}");

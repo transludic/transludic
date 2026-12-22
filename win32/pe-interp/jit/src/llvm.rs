@@ -599,6 +599,50 @@ impl Lx<'_> {
         }
     }
 
+    /// FRNDINT uses the guest rounding direction even with 24-bit
+    /// precision selected. Branch before rounding: some targets lower
+    /// each intrinsic to a separate library call.
+    fn x87_round(&mut self, me: &str) {
+        let cw = self.load_state(S_FCW);
+        let [nearest, down, up, chop, end] =
+            ["nearest", "down", "up", "chop", "rounded"].map(|label| self.fresh(label));
+        let _ = writeln!(
+            self.body,
+            "  {me}xf = bitcast i64 {me}x to double
+  {me}rc = and i32 {cw}, 3072
+  switch i32 {me}rc, label %{nearest} [ i32 1024, label %{down} i32 2048, label %{up} i32 3072, label %{chop} ]"
+        );
+        let mut values = Vec::new();
+        for (label, op) in [
+            (nearest, "roundeven"),
+            (down, "floor"),
+            (up, "ceil"),
+            (chop, "trunc"),
+        ] {
+            self.label(label.clone());
+            let _ = writeln!(
+                self.body,
+                "  {me}{op} = call double @llvm.{op}.f64(double {me}xf)\n  br label %{end}"
+            );
+            values.push(format!("[ {me}{op}, %{label} ]"));
+        }
+        self.label(end);
+        // Quiet signalling NaNs without losing the guest's sign or payload.
+        let _ = writeln!(
+            self.body,
+            "  {me}rd = phi double {}
+  {me}r0 = bitcast double {me}rd to i64
+  {me}xm = and i64 {me}x, {}
+  {me}xn = icmp ugt i64 {me}xm, {}
+  {me}xq = or i64 {me}x, {}
+  {me}r = select i1 {me}xn, i64 {me}xq, i64 {me}r0",
+            values.join(", "),
+            i64::MAX,
+            0x7ff0_0000_0000_0000i64,
+            1i64 << 51
+        );
+    }
+
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::LoadF64(addr) | X87::StoreF64(addr) => {
@@ -929,14 +973,7 @@ impl Lx<'_> {
                             "  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}s1 = select i1 {me}xn, i64 {me}xq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
                         );
                     }
-                    FUn::Round => {
-                        let cw = self.load_state(S_FCW);
-                        let (abs, inf, qb) = (i64::MAX, 0x7ff0_0000_0000_0000i64, 1i64 << 51);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}rn = call double @llvm.roundeven.f64(double {me}xf)\n  {me}rf = call double @llvm.floor.f64(double {me}xf)\n  {me}rk = call double @llvm.ceil.f64(double {me}xf)\n  {me}rt = call double @llvm.trunc.f64(double {me}xf)\n  {me}c2 = icmp eq i32 {me}rc, 2\n  {me}s2 = select i1 {me}c2, double {me}rk, double {me}rt\n  {me}c1 = icmp eq i32 {me}rc, 1\n  {me}s1 = select i1 {me}c1, double {me}rf, double {me}s2\n  {me}c0 = icmp eq i32 {me}rc, 0\n  {me}rd = select i1 {me}c0, double {me}rn, double {me}s1\n  {me}r0 = bitcast double {me}rd to i64\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}r = select i1 {me}xn, i64 {me}xq, i64 {me}r0"
-                        );
-                    }
+                    FUn::Round => self.x87_round(me),
                     FUn::Sin | FUn::Cos | FUn::Tan => {
                         let f = match op {
                             FUn::Sin => "llvm.sin.f64",

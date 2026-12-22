@@ -45,6 +45,60 @@ fn tc_x87_window_guards() {
 }
 
 #[test]
+fn tc_x87_window_frndint() {
+    let values = [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        12.75,
+        -12.75,
+        16_777_217.25,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0xfff8_0123_4567_89ab),
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    ];
+    for exact in [false, true] {
+        let (name, body) = case("FRNDINT with live precision and rounding direction", |a| {
+            a.fld(qword_ptr(esi))?;
+            a.frndint()?;
+            a.fstp(qword_ptr(edi))?;
+            a.fld(qword_ptr(edi))?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_frndint",
+            vec![fun(&name, body, vec![])],
+            16 * 2 * values.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.control = 0x7f | (((k / values.len()) as u16 & 15) << 8);
+                    ctx.cpu.fpu.st_top = if k < 16 * values.len() { 8 } else { 0 };
+                    ctx.memory.write::<f64>(DATA, values[k % values.len()]);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("switch i32 %b0_"));
+                assert!(hot.contains("call double @llvm.floor.f64"));
+                assert!(!hot.contains("plain = icmp"));
+                assert_eq!(windows(ll), usize::from(!exact));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_return() {
     let (name, body) = case("terminal arithmetic with integer live-outs", |a| {
         a.mov(eax, dword_ptr(esi + 16))?;
