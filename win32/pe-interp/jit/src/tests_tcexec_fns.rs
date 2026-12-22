@@ -392,6 +392,8 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
 pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
+    ("tcir_recursion_room", "i32", &["ptr"]),
+    ("tcir_call_skipped", "i32", &["ptr", "i32", "i32", "ptr"]),
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -427,6 +429,8 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
 fn extern_fns() -> [usize; EXTERNS.len()] {
     use runtime::tcir as t;
     [
+        t::tcir_recursion_room as *const () as usize,
+        t::tcir_call_skipped as *const () as usize,
         t::tcir_rdtsc as *const () as usize,
         t::tcir_rcpss as *const () as usize,
         t::tcir_rsqrtss as *const () as usize,
@@ -854,6 +858,13 @@ pub(crate) fn check_target(
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
         ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
         llvm::tc_check(&r).unwrap_or_else(|e| panic!("{}: tc_check: {e}", f.name));
+        // tc resolves self calls through the function's own C entry.
+        if r.blocks.iter().any(|b| {
+            matches!(b.ops.last(), Some(ir::Op::Call(c))
+                if matches!(b.ops[c.exit.pc as usize], ir::Op::Const(t) if t == at))
+        }) {
+            callees.insert(at);
+        }
         callees.extend(cal_at);
         entries.push(at);
         regions.push(r);
@@ -2700,17 +2711,286 @@ fn tc_packed_loop_entry() {
         a.jnz(top)?;
         a.ret()
     });
-    check_ir(
+    check_target(
         "tc_packed_loop_entry",
         vec![fun("primary and alternate loop entry", body, vec![])],
         16,
         &Hooks::none(),
         false,
+        cfg!(target_arch = "x86_64"),
         |ll| {
             let (hot, fallback) = ll.split_once("define internal i64").unwrap();
             assert!(hot.contains("icmp eq i32 %pc_in"));
             assert!(!hot.contains("switch i32 %pc_in"));
             assert!(fallback.contains("switch i32 %pc_in"));
+            if cfg!(target_arch = "x86_64") {
+                assert!(hot.contains("!llvm.loop !6"));
+                assert!(!fallback.contains("!llvm.loop !6"));
+            }
         },
+    );
+}
+
+#[test]
+fn tc_pure_recurrence() {
+    // Vary the register allocation, signedness, base and epilogue. A third
+    // case has a visible write which must rule out the transformation.
+    let cases = (0..3)
+        .map(|k| {
+            let body = b(move |a| {
+                let (index, saved) = if k == 0 { (esi, edi) } else { (edi, esi) };
+                let mut rec = a.create_label();
+                let mut entry = a.create_label();
+                a.set_label(&mut entry)?;
+                a.push(index)?;
+                a.mov(index, dword_ptr(esp + 8))?;
+                a.cmp(index, 2)?;
+                if k == 0 {
+                    a.jge(rec)?;
+                    a.mov(eax, 1)?;
+                } else {
+                    a.jae(rec)?;
+                    a.mov(eax, index)?;
+                }
+                a.pop(index)?;
+                a.ret()?;
+                a.set_label(&mut rec)?;
+                a.lea(eax, ptr(index - 2))?;
+                a.push(saved)?;
+                a.push(eax)?;
+                a.call(entry)?;
+                a.dec(index)?;
+                a.push(index)?;
+                a.mov(saved, eax)?;
+                if k == 2 {
+                    a.inc(dword_ptr(DATA))?;
+                }
+                a.call(entry)?;
+                if k == 0 {
+                    a.add(esp, 8)?;
+                    a.add(eax, saved)?;
+                } else {
+                    a.add(saved, eax)?;
+                    a.add(esp, 8)?;
+                    a.mov(eax, saved)?;
+                }
+                a.pop(saved)?;
+                a.pop(index)?;
+                a.ret()
+            });
+            fun(&format!("recurrence {k}"), body, vec![])
+        })
+        .collect::<Vec<_>>();
+    let bytes = assemble(&cases[0].body, CODE, "split recursion");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+    let formed = front::tcfn::form(CODE, &refs)
+        .unwrap()
+        .with_siblings(Default::default());
+    let (chunk, _) = front::tcfn::lower(&formed);
+    let resolver = |t| Some(format!("tcc_{t:x}"));
+    assert!(chunk.split);
+    assert!(!llvm::module_tc(&[&chunk], &resolver).contains("@tcir_recursion_room"));
+    check_ir(
+        "tc_pure_recurrence",
+        cases,
+        15,
+        &Hooks {
+            prep: &|k, ctx| {
+                let n = k.min(12) as u32;
+                // Insufficient depth or a page crossing takes the ordinary calls.
+                ctx.depth = if k == 13 { u32::MAX } else { 0 };
+                let stack_at = if k == 14 { STACK + 32 } else { STACK };
+                ctx.cpu.regs.esp = stack_at;
+                ctx.memory.write::<u32>(stack_at, DONE);
+                ctx.memory.write::<u32>(stack_at + 4, n);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("call i32 @tcir_recursion_room(").count(), 2),
+    );
+}
+
+#[test]
+fn tc_tail_countdown() {
+    let cases = (0..5)
+        .map(|case| {
+            let body = b(move |a| {
+                let mut enter = a.create_label();
+                let mut more = a.create_label();
+                let mut recurse = a.create_label();
+                a.set_label(&mut enter)?;
+                a.mov(eax, dword_ptr(esp + 4))?;
+                a.test(eax, eax)?;
+                a.jnz(more)?;
+                a.mov(eax, 17)?;
+                a.ret()?;
+                a.set_label(&mut more)?;
+                if case != 0 {
+                    a.dec(eax)?;
+                    a.test(eax, eax)?;
+                    a.jnz(recurse)?;
+                    a.mov(eax, 31)?;
+                    a.ret()?;
+                    a.set_label(&mut recurse)?;
+                }
+                if case == 4 {
+                    // The replayed block must also see the adjusted argument
+                    // through memory, even when it ignores incoming EAX.
+                    a.mov(eax, dword_ptr(esp + 4))?;
+                    a.sub(eax, 2)?;
+                } else {
+                    a.dec(eax)?;
+                }
+                if case == 2 {
+                    a.inc(dword_ptr(DATA))?;
+                }
+                a.push(eax)?;
+                a.call(enter)?;
+                a.add(esp, 4)?;
+                if case == 3 {
+                    a.inc(eax)?;
+                }
+                a.ret()
+            });
+            fun(&format!("countdown {case}"), body, vec![])
+        })
+        .collect();
+    check_ir(
+        "tc_tail_countdown",
+        cases,
+        18,
+        &Hooks {
+            prep: &|k, ctx| {
+                let n = k.min(15) as u32;
+                // The last two cases take the depth fallback and a partial page.
+                ctx.depth = if k == 16 { u32::MAX - 2 } else { 0 };
+                let esp0 = if k == 17 { STACK + 32 } else { STACK };
+                ctx.cpu.regs.esp = esp0;
+                ctx.memory.write::<u32>(esp0, DONE);
+                ctx.memory.write::<u32>(esp0 + 4, n);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("call i32 @tcir_call_skipped(").count(), 3),
+    );
+}
+
+#[test]
+fn tc_overlapping_jump_tables() {
+    let labels: Labels = Rc::new(RefCell::new(Vec::new()));
+    let cases = labels.clone();
+    let body = b(move |a| {
+        let mut top = a.create_label();
+        let mut other = a.create_label();
+        let mut x = a.create_label();
+        let mut y = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut top)?;
+        a.fadd(dword_ptr(esi))?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.mov(eax, ebx)?;
+        a.and(eax, 1)?;
+        a.test(ebx, 2)?;
+        a.jnz(other)?;
+        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+        a.set_label(&mut x)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()?;
+        a.set_label(&mut other)?;
+        a.fld1()?;
+        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+        a.set_label(&mut y)?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()?;
+        cases.borrow_mut().extend([x, y]);
+        Ok(())
+    });
+    let mut f = fun("both target sets at two x87 depths", body, vec![]);
+    f.table = Some((TABLE, labels));
+    check_ir(
+        "tc_overlapping_jump_tables",
+        vec![f],
+        8,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.fpu.st_top = 8;
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(hot.matches("tail call i64 @t_1000_windows").count(), 3);
+        },
+    );
+}
+
+#[test]
+fn tc_x87_recurrence() {
+    let cases = (0..3)
+        .map(|variant| {
+            let body = b(move |a| {
+                let mut entry = a.create_label();
+                let mut rec = a.create_label();
+                a.set_label(&mut entry)?;
+                a.fld(qword_ptr(esp + 4))?;
+                a.sub(esp, 8)?;
+                a.fcomp(qword_ptr(DATA + 8))?;
+                a.fnstsw(ax)?;
+                a.test(ah, 5)?;
+                if variant == 1 {
+                    a.mov(edx, eax)?;
+                }
+                a.jp(rec)?;
+                a.fld(qword_ptr(DATA))?;
+                a.add(esp, 8)?;
+                a.ret()?;
+                a.set_label(&mut rec)?;
+                a.fld(qword_ptr(esp + 12))?;
+                a.sub(esp, 8)?;
+                a.fsub(qword_ptr(DATA + 8))?;
+                a.fstp(qword_ptr(esp))?;
+                a.call(entry)?;
+                a.fstp(qword_ptr(esp + 8))?;
+                if variant == 2 {
+                    a.inc(dword_ptr(DATA + 16))?;
+                }
+                a.fld(qword_ptr(esp + 20))?;
+                a.fsub(qword_ptr(DATA))?;
+                a.fstp(qword_ptr(esp))?;
+                a.call(entry)?;
+                a.fadd(qword_ptr(esp + 8))?;
+                a.add(esp, 8)?;
+                a.add(esp, 8)?;
+                a.ret()
+            });
+            fun(&format!("x87 recurrence {variant}"), body, vec![])
+        })
+        .collect();
+    check_ir(
+        "tc_x87_recurrence",
+        cases,
+        12,
+        &Hooks {
+            prep: &|k, ctx| {
+                let stack_at = if k == 11 { STACK + 20 } else { STACK - 16 };
+                ctx.cpu.regs.esp = stack_at;
+                ctx.cpu.fpu.st_top = if k == 10 { 7 } else { 8 };
+                ctx.cpu.fpu.control = if k == 9 { 0x087f } else { 0x027f };
+                ctx.memory.write::<u32>(stack_at, DONE);
+                ctx.memory
+                    .write::<f64>(stack_at + 4, if k == 8 { 6.25 } else { k as f64 });
+                ctx.memory.write::<f64>(DATA, if k == 7 { 1.5 } else { 1. });
+                ctx.memory.write::<f64>(DATA + 8, 2.);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("call i32 @tcir_recursion_room(").count(), 1),
     );
 }

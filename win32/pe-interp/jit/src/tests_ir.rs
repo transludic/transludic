@@ -93,6 +93,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         frames: vec![vec![]],
         entries: Vec::new(),
         x87: X87Mode::Generic,
+        split: false,
     }
 }
 
@@ -408,6 +409,7 @@ fn op_brif_br_poll() {
         frames: vec![vec![]],
         entries: Vec::new(),
         x87: X87Mode::Generic,
+        split: false,
     };
     both(&r, "brif_br_poll");
 }
@@ -463,6 +465,7 @@ fn op_call() {
             frames: vec![vec![]],
             entries: Vec::new(),
             x87: X87Mode::Generic,
+            split: false,
         }
     };
     both(&mk(None), "call_out");
@@ -802,9 +805,8 @@ fn tc_function_fs() {
     llc(&ll, "tc_function_fs");
 }
 
-/// A tc function with x87 and one with SSE (llvm.rs vec_copy): their state is in locals
-/// (`%vs`, `%vst`), copied in from the runtime at entry and after the call, out before the call
-/// and the exit; xmm through `@tcir_xmm_off`.
+/// A tc function with x87 and one with SSE. Dynamic x87 slots are in the CPU,
+/// xmm registers copied through `@tcir_xmm_off`.
 ///   x87: 0x1000: fld dword [ebx] / fstp dword [ebx+8] / call 0x1020
 ///        0x100a: fld dword [ebx] / fstp dword [ebx+12] / ret
 ///   SSE: 0x1000: movss xmm0, [ebx] / addss xmm0, xmm1 / movss [ebx+4], xmm0 / ret
@@ -824,7 +826,10 @@ fn tc_function_vec() {
     assert_eq!(st.fallbacks, 0);
     assert_eq!(llvm::vec_mask(&r), llvm::TC_X87);
     let ll = llvm::module_tc(&[&r], &resolve);
-    assert!(ll.contains("%vst = alloca [64 x i8]"), "{ll}");
+    assert!(
+        ll.contains("%vst = getelementptr inbounds i8, ptr %st, i64 56"),
+        "{ll}"
+    );
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
     // The control word's offset is the runtime's (130 natively, 126 on wasm32; issue 2427).
     assert!(
@@ -838,8 +843,10 @@ fn tc_function_vec() {
         ll.contains("%fccb = getelementptr inbounds i8, ptr %fcwb, i64 -2"),
         "{ll}"
     );
-    // st[0..8] copied in at entry, out before the call and the exit, in after the call: 4 x 8.
-    assert!(ll.matches("load i64, ptr %").count() >= 16, "{ll}");
+    // No st[0..8] copies at entry, around the call or on exit.
+    let hot = ll.split("define internal").next().unwrap();
+    assert!(!hot.contains("load i64, ptr %"), "{ll}");
+    assert!(!hot.contains("store i64 "), "{ll}");
     llc(&ll, "tc_function_x87");
 
     let sse = tc_blocks(&[(

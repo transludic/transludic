@@ -1015,14 +1015,20 @@ pub(crate) fn modules<'a>(
     let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
     regions.iter().flat_map(move |r| {
         let ll = llvm::module_tc_x87(&[r], resolve, exact);
-        // Keep the ordinary .ll portable. Only functions with SSE payload
-        // repairs need a second version, selected at cargo build time.
-        let native = (ll.contains("@tcir_result32(") || ll.contains("@tcir_result4(")).then(|| {
-            (
-                format!("t_{:x}.ll-x86_64", r.pc),
-                llvm::module_tc_target(&[r], resolve, exact, true),
-            )
-        });
+        // The ordinary .ll stays portable. Only emit an x86-64 variant for
+        // SSE payload repairs or integer stores inside x87 windows.
+        let fist = !exact
+            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                use ir::X87::*;
+                matches!(op, ir::Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
+            });
+        let native = (fist || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
+            .then(|| {
+                (
+                    format!("t_{:x}.ll-x86_64", r.pc),
+                    llvm::module_tc_target(&[r], resolve, exact, true),
+                )
+            });
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })
 }

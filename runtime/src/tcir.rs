@@ -105,6 +105,45 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
+/// How many further translated calls can enter without a trampoline exit.
+/// A pending interrupt sets the bound to zero.
+///
+/// # Safety
+/// As for `ctx_of`, the CPU belongs to the currently executing Context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tcir_recursion_room(st: *mut u8) -> u32 {
+    crate::interrupt::max_depth().saturating_sub(unsafe { ctx_of(st) }.depth)
+}
+
+/// Call the real entry after materializing `skipped` tail-recursive frames.
+/// Its depth check and any unwind must see the original logical call stack.
+///
+/// # Safety
+/// As for `ctx_of`. The caller checked `skipped` against `tcir_recursion_room`
+/// and `callee` is the translated target's C entry.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call_skipped(
+    st: *mut u8,
+    entry: u32,
+    skipped: u32,
+    callee: unsafe extern "C-unwind" fn(*mut u8, u32) -> u32,
+) -> u32 {
+    if skipped == 0 {
+        return unsafe { callee(st, entry) };
+    }
+    struct Restore(*mut u8, u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the callee has returned or unwound past its Context borrow.
+            unsafe { ctx_of(self.0) }.depth = self.1;
+        }
+    }
+    let ctx = unsafe { ctx_of(st) };
+    let _restore = Restore(st, ctx.depth);
+    ctx.depth += skipped;
+    unsafe { callee(st, entry) }
+}
+
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
 /// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
 /// none at the function's own entry (calls end flag liveness), the Context's with DF clear at
@@ -240,6 +279,27 @@ pub extern "C" fn tcir_fprem_cc(a: f64, b: f64, nearest: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
     let cw = cw as u16;
+    // PC=24, directed rounding. This is also common outside the single-input
+    // windows, e.g. after a comparison or when dividing. A normal f64
+    // strictly between two 24-bit values cannot have rounded across a
+    // boundary. Add one unit to the truncated magnitude for rounding
+    // away from zero.
+    // On a boundary, round_cw needs the exact residual to decide.
+    if cw & 0x300 == 0 && cw & 0xc00 != 0 {
+        let x = match op {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            _ => a.sqrt(),
+        };
+        const LOW: u64 = (1 << (53 - 24)) - 1;
+        if x.is_normal() && x.to_bits() & LOW != 0 {
+            let away = if x.is_sign_negative() { 0x400 } else { 0x800 };
+            let bump = if cw & 0xc00 == away { LOW + 1 } else { 0 };
+            return f64::from_bits((x.to_bits() & !LOW) + bump);
+        }
+    }
     match op {
         0 => crate::x87_add(cw, a, b),
         1 => crate::x87_sub(cw, a, b),
@@ -506,4 +566,38 @@ pub unsafe extern "C-unwind" fn tcir_cmpxchg8b(
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_port_in(port: u32) -> u32 {
     crate::port_in(port as u16)
+}
+
+#[test]
+fn directed_rounding_matches_control_word_arithmetic() {
+    let values = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2f64.powi(-60),
+        0.7,
+        -123.456,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+    for cw in [0x047f, 0x087f, 0x0c7f] {
+        for a in values {
+            for b in values {
+                let expected = [
+                    crate::x87_add(cw, a, b),
+                    crate::x87_sub(cw, a, b),
+                    crate::x87_mul(cw, a, b),
+                    crate::x87_div(cw, a, b),
+                    crate::x87_sqrt(cw, a),
+                ];
+                for (op, value) in expected.into_iter().enumerate() {
+                    let result = tcir_x87(op as u32, cw as u32, a, b);
+                    assert_eq!(result.to_bits(), value.to_bits(), "op {op}, {a} and {b}");
+                }
+            }
+        }
+    }
 }

@@ -14,17 +14,18 @@
 //! `(kind << 32) | pc`. The entry switches to the block `Region::entries` names for it. A call
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
-//! **Their x87 and xmm state** lives in locals (`%vs`: xmm0-7 and the x87 top and control word at
-//! their ir.rs offsets; `%vst`: st[0..8]), so LLVM keeps the fixed-offset ones in registers
-//! across blocks: copied in from the runtime (`TC_FPU_*` from `%st`, the control word from
-//! `%st + @tcir_fpu_cw_off`, xmm from `%st + @tcir_xmm_off`, runtime tcir.rs) at entry and after each call, and back before each
-//! call and exit (`vec_copy`). Only the registers the function uses (`vec_mask`). No mm.
+//! **Vector state** uses locals (%vs) for xmm, mm, x87 TOP, condition codes and control word.
+//! The x87 register slots (%vst) usually point directly into the CPU. Fixed-depth loops
+//! use a local array instead so LLVM can promote individual slots across blocks. Local
+//! fields are copied in at entry and after each call, out before calls and exits (vec_copy).
 
 use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ir::*;
 
+#[path = "llvm_recurrence.rs"]
+mod recurrence;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -112,8 +113,12 @@ struct Lx<'a> {
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
     native_sse: bool,
-    /// Base registers checked for non-wrapping m64 displacements.
-    m64_bases: u32,
+    /// The primary entry exposes the loop's initial induction variables.
+    unroll_packed: bool,
+    /// Only set on a primary path with exactly one proven self call.
+    tail: Option<recurrence::Tail>,
+    /// Base registers checked for non-wrapping guest displacements.
+    linear_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -201,6 +206,37 @@ impl Lx<'_> {
     /// fist[p]: round according to RC (known nearest in a window), then use the
     /// integer indefinite for NaN or an out-of-range result.
     fn x87_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
+        // Same contract as runtime fpu.rs nearest_i32 and nearest_i64.
+        // The guest cannot change host MXCSR, so CVTSD2SI rounds to nearest
+        // even and returns integer indefinite for NaNs and overflow.
+        if self.native_sse
+            && let Some(v) = nearest
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}vec = insertelement <2 x double> zeroinitializer, double {v}, i32 0"
+            );
+            if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
+                let sh = if x == X87::St0I64Hi { 32 } else { 0 };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}k = call i64 @llvm.x86.sse2.cvtsd2si64(<2 x double> {me}vec)\n  {me}h = lshr i64 {me}k, {sh}\n  {me} = trunc i64 {me}h to i32"
+                );
+            } else {
+                let dest = if x == X87::St0I16 { "k" } else { "" };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}{dest} = call i32 @llvm.x86.sse2.cvtsd2si(<2 x double> {me}vec)"
+                );
+                if x == X87::St0I16 {
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}bias = add i32 {me}k, 32768\n  {me}in = icmp ult i32 {me}bias, 65536\n  {me} = select i1 {me}in, i32 {me}k, i32 -32768"
+                    );
+                }
+            }
+            return;
+        }
         let (lo, hi, min) = match x {
             X87::St0I16 => (-32768.0f64, 32768.0f64, i16::MIN as i32),
             X87::St0I32 => (-2147483648.0, 2147483648.0, i32::MIN),
@@ -274,7 +310,7 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
             }
             FSrc::Mem64(a) => {
-                let p = self.m64_ptr(a, me);
+                let p = self.guest_ptr(a, me, true);
                 let _ = writeln!(self.body, "  {me}y = load i64, ptr {p}, align 1, !tbaa !4");
             }
             FSrc::F64(lo, hi) => {
@@ -409,7 +445,7 @@ impl Lx<'_> {
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::LoadF64(addr) | X87::StoreF64(addr) => {
-                let p = self.m64_ptr(addr, me);
+                let p = self.guest_ptr(addr, me, true);
                 let load = matches!(x, X87::LoadF64(_));
                 let from = if load {
                     format!("{p}, align 1, !tbaa !4")
@@ -842,8 +878,16 @@ impl Lx<'_> {
         let pc = self.val(x.pc);
         let _ = writeln!(self.body, "  ret i32 {pc}");
     }
-    fn edge(&mut self, to: B, args: Vec<String>) {
-        let _ = writeln!(self.body, "  br label %b{to}");
+    fn edge(&mut self, to: B, mut args: Vec<String>) {
+        if let Some(plan) = self.tail.filter(|p| p.block == to) {
+            plan.prepare(self, &mut args);
+        }
+        let hint = if self.unroll_packed && to as usize == self.bi {
+            ", !llvm.loop !6"
+        } else {
+            ""
+        };
+        let _ = writeln!(self.body, "  br label %b{to}{hint}");
         self.incoming
             .entry(to as usize)
             .or_default()
@@ -1201,11 +1245,8 @@ impl Lx<'_> {
                 }
                 Op::Load { size, signed, addr } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    let a = self.val(*addr);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4"
-                    );
+                    let p = self.guest_ptr(*addr, &me, false);
+                    let _ = writeln!(self.body, "  {me}l = load {t}, ptr {p}, align 1, !tbaa !4");
                     if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
@@ -1215,18 +1256,14 @@ impl Lx<'_> {
                 }
                 Op::Store { size, addr, val } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    let (a, x) = (self.val(*addr), self.val(*val));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
-                    );
+                    let x = self.val(*val);
+                    let p = self.guest_ptr(*addr, &me, false);
                     if *size == 4 {
-                        let _ =
-                            writeln!(self.body, "  store i32 {x}, ptr {me}p, align 1, !tbaa !4");
+                        let _ = writeln!(self.body, "  store i32 {x}, ptr {p}, align 1, !tbaa !4");
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {me}p, align 1, !tbaa !4"
+                            "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {p}, align 1, !tbaa !4"
                         );
                     }
                 }
@@ -1350,7 +1387,7 @@ impl Lx<'_> {
                     let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
                         self.vmask
                     } else {
-                        self.vmask & TC_X87
+                        self.vmask & (TC_X87 | TC_LOCAL_ST)
                     };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(
@@ -1551,9 +1588,17 @@ impl Lx<'_> {
             None => "tcir_dispatch".to_string(),
         };
         let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
+        if self.tail.is_some() {
+            let _ = writeln!(
+                self.body,
+                "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
+            );
+        } else {
+            let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
+        }
         let _ = writeln!(
             self.body,
-            "  {me}r = call i32 @{callee}(ptr %st, i32 {t})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
+            "  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
         );
         // Unwinding: the callee left the runtime's state as it should be; nothing to copy. Out
         // as EXIT_UNWIND, so that `enter` marks the Context unwinding (issue 2433).
@@ -1563,9 +1608,34 @@ impl Lx<'_> {
         vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
         match c.cont {
             Some(cont) => {
-                let args = (0..NP as u32)
+                // Only the fixed, empty-stack path has local physical slots.
+                // A callee can change both TOP and the control word. On a
+                // miss the CPU already holds its complete return state.
+                if self.vmask & TC_LOCAL_ST != 0 {
+                    let top = self.load_state(S_FTOP);
+                    let cw = self.load_state(S_FCW);
+                    let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}empty = icmp eq i32 {top}, 8\n  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain\n  br i1 {me}fixed, label %{ready}, label %{resume}, !prof !5"
+                    );
+                    self.label(resume);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}rest = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {next})\n  ret i64 {me}rest",
+                        self.r.pc
+                    );
+                    self.label(ready);
+                }
+                let mut args: Vec<_> = (0..NP as u32)
                     .map(|k| self.load_state(param_off(k)))
                     .collect();
+                if self.tail.is_some() {
+                    // Only the normal return reaches here. The outer epilogue
+                    // will compute its flags from its own pre-cleanup ESP.
+                    let _ = writeln!(self.body, "  %outer_sp = add i32 {}, %bytes", args[6]);
+                    args[6] = "%outer_sp".into();
+                }
                 self.edge(cont, args);
             }
             None => self.ret_tc(c.after, &format!("{next}")),
@@ -1579,7 +1649,7 @@ pub fn emit(out: &mut String, r: &Region) {
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
 /// xmm0-7, mm0-7 and the x87 stack, condition codes and control word, and the control word
-/// fldcw recorded for the notice (S_FCWNOTE, `fcw_note`) (in its locals, `tc_base`).
+/// fldcw recorded for the notice (S_FCWNOTE, `fcw_note`).
 /// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`;
 /// and the segment registers' words (TC_SREGS), Regs' own too.
 fn tc_offset_ok(off: u32) -> bool {
@@ -1794,8 +1864,12 @@ pub const TC_X87_SQRT: i32 = 4;
 /// `vec_mask`'s bits for mm0-7.
 const TC_MM: u32 = 0xff00;
 
-/// Where a tc function keeps state word `off`: `%st` (the runtime CPU) for the GPRs and flags,
-/// its locals for the rest (`%vst`: st[0..8], `%vs`: the others at their ir.rs offsets).
+/// Private to emission. Only the fixed-depth specialization needs a local
+/// st[0..8] for promotion. Dynamic indices and outlined helpers otherwise
+/// force LLVM to materialize full 64-byte copies at call boundaries.
+const TC_LOCAL_ST: u32 = 1 << 17;
+
+/// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
     if (S_ST..S_ST + 64).contains(&off) {
         ("%vst", off - S_ST)
@@ -1850,6 +1924,8 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
         words.push(("%st".into(), TC_FPU_TOP, "%vs", S_FTOP, "i32"));
         words.push(("%fccb".into(), 0, "%vs", S_FCC, "i16"));
         words.push(("%fcwb".into(), 0, "%vs", S_FCW, "i16"));
+    }
+    if mask & TC_LOCAL_ST != 0 {
         for k in 0..8 {
             words.push(("%st".into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
         }
@@ -1909,8 +1985,7 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
 }
 
 /// Whether tc's flavour can take the region: no fallbacks, host calls or polls, and no state
-/// words but those `tc_offset_ok` takes (the parameters and fs_base in `%st`, the runtime's
-/// CPU; xmm0-7, the x87 stack, top and control word in locals; not mm0-7).
+/// words beyond those accepted by `tc_offset_ok`.
 pub fn tc_check(r: &Region) -> Result<(), String> {
     for (bi, b) in r.blocks.iter().enumerate() {
         for (i, op) in b.ops.iter().enumerate() {
@@ -1944,7 +2019,7 @@ pub fn module_tc_x87(
     module_tc_target(regions, resolve, exact, false)
 }
 
-/// A target-specific variant is only needed for single-precision arithmetic.
+/// A target-specific variant can use SSE for f32 arithmetic and x87 fist[p].
 /// Use the build target, never the architecture of the host running tc.
 pub fn module_tc_target(
     regions: &[&Region],
@@ -1976,7 +2051,7 @@ pub fn module_tc_target(
             EntryMode::OtherEntry
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
-        } else if let Some(plan) = x87win::fixed_loop(r) {
+        } else if let Some(plan) = x87win::fixed_stack(r) {
             emit_with(
                 &mut s,
                 r,
@@ -1997,14 +2072,29 @@ pub fn module_tc_target(
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
     }
+    if s.contains("@llvm.x86.sse2.cvtsd2si(") {
+        s += "declare i32 @llvm.x86.sse2.cvtsd2si(<2 x double>)\n";
+    }
+    if s.contains("@llvm.x86.sse2.cvtsd2si64(") {
+        s += "declare i64 @llvm.x86.sse2.cvtsd2si64(<2 x double>)\n";
+    }
     if s.contains("@tcir_result4(") {
         s += F32X4_RESULT;
     }
     if s.contains("@tcir_result32(") {
         s += F32_RESULT;
     }
+    if s.contains("!llvm.loop !6") {
+        s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
+    }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
+    if s.contains("call i32 @tcir_call_skipped(") {
+        s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
+    }
+    if s.contains("call i32 @tcir_recursion_room(") {
+        s += "declare i32 @tcir_recursion_room(ptr)\n";
+    }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
@@ -2136,7 +2226,10 @@ fn emit_with<'a>(
             "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
         );
     }
-    let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    if matches!(mode, EntryMode::Fixed(plan) if !plan.relative()) {
+        vmask |= TC_LOCAL_ST;
+    }
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
             b.ops
@@ -2144,10 +2237,15 @@ fn emit_with<'a>(
                 .any(|o| matches!(o, Op::StoreState(S_FCWNOTE, _)))
         });
     if vmask != 0 {
-        let _ = writeln!(
-            entry,
-            "  %vs = alloca [{STATE_SIZE} x i8], align 16\n  %vst = alloca [64 x i8], align 8"
-        );
+        let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
+        if vmask & TC_X87 != 0 && vmask & TC_LOCAL_ST == 0 {
+            let _ = writeln!(
+                entry,
+                "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
+            );
+        } else {
+            let _ = writeln!(entry, "  %vst = alloca [64 x i8], align 8");
+        }
         if vmask & 0xff != 0 {
             let _ = writeln!(
                 entry,
@@ -2193,9 +2291,10 @@ fn emit_with<'a>(
         // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
         let pc = r.pc as i32;
+        let guard = plan.guard();
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  %empty = icmp eq i32 %top, 8\n  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %empty\n  %fixed = and i1 %initial, %plain\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
             r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
@@ -2234,10 +2333,47 @@ fn emit_with<'a>(
             );
         }
     }
+    let (recurrence, tail) = match mode {
+        // Only a whole function's entry is guaranteed to clear flags
+        // on each recursive call (runtime::tcir::enter).
+        EntryMode::Primary(entry) if !r.split => {
+            let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
+            // Asking the resolver about a function can request a C entry for it.
+            if (plans.0.is_some() || plans.1.is_some())
+                && tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))
+            {
+                plans
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    };
+    let floating = if matches!(mode, EntryMode::Windows) {
+        recurrence::floating(r)
+            .filter(|_| tc.and_then(|f| f(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
+    } else {
+        None
+    };
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
+        let ops = &r.blocks[bi].ops;
+        // LLVM's cost model treats the opaque SSE instructions as expensive.
+        // Pair trips of short, single-block packed loops to amortise the
+        // pointer updates and branch. Leave multi-block loops to LLVM.
+        let unroll_packed = native_sse
+            && matches!(mode, EntryMode::Primary(_))
+            && ops.len() <= 192
+            && ops
+                .iter()
+                .any(|op| matches!(op, Op::Packed { wide: true, .. }))
+            && !ops
+                .iter()
+                .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
-            m64_bases: 0,
+            unroll_packed,
+            tail,
+            linear_bases: 0,
             native_sse,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,
@@ -2254,13 +2390,20 @@ fn emit_with<'a>(
             slow,
             scratch,
         };
-        let ops = &r.blocks[bi].ops;
         match mode {
-            EntryMode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
+            EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {
+                let Some(Op::Call(c)) = ops.last() else {
+                    unreachable!()
+                };
+                lx.ops(0..ops.len() - 1, None);
+                recurrence.as_ref().unwrap().emit(&mut lx, c);
+                lx.ops(ops.len() - 1..ops.len(), None);
+            }
+            EntryMode::Fixed(plan) => lx.fixed_block(plan),
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
-                lx.windowed_block()
+                lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
             _ => lx.ops(0..ops.len(), None),
         }

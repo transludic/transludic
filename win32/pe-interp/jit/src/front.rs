@@ -5507,6 +5507,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let mode = x87_mode(f, x);
     let mut r = Region {
         pc: f.pc,
+        split: f.siblings.is_some(),
         blocks: Vec::with_capacity(f.blocks.len()),
         slots: 0,
         frames: f.frames.clone(),

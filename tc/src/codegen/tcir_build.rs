@@ -3,6 +3,8 @@
 // The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
 // rustup's llvm-tools (`opt -O2 | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
+// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
+// also enable SSE4 rounding and integer bit operations in translated functions.
 //
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
@@ -50,6 +52,59 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn for_target(target: &str, features: &str, version: String) -> Self {
+        let wasm = target.starts_with("wasm32");
+        let triple = if wasm {
+            "wasm32-unknown-unknown".to_string()
+        } else {
+            target.to_owned()
+        };
+        let mut llc_args = vec![
+            "-O2".to_string(),
+            "-filetype=obj".to_string(),
+            format!("-mtriple={triple}"),
+        ];
+        if wasm {
+            llc_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
+        } else {
+            llc_args.push("-relocation-model=pic".into());
+        }
+        // Keep the workaround in .cargo/config.toml in sync. Cargo's rustflags
+        // do not reach this separate llc process. X86FixupBWInsts can widen
+        // a load into AL to MOVZX EAX, losing AH (see .cargo/llvm-fixupbw.ll).
+        if matches!(
+            target.split('-').next().unwrap_or_default(),
+            "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
+        ) {
+            llc_args.push("-fixup-byte-word-insts=false".into());
+        }
+        let mut opt_args = vec!["-O2".to_string(), format!("-mtriple={triple}")];
+        if target.starts_with("x86_64-") {
+            // Use the deployment target exposed by Cargo, even for local builds.
+            // Keep a stable order for the cache. Only pass known LLVM spellings
+            // and stay with 128-bit SSE alongside the ordered SSE inline asm.
+            let mut attrs = Vec::new();
+            for name in [
+                "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt",
+            ] {
+                if features.split(',').any(|f| f == name) {
+                    let llvm = if name == "bmi1" { "bmi" } else { name };
+                    attrs.push(format!("+{llvm}"));
+                }
+            }
+            if !attrs.is_empty() {
+                let flag = format!("-mattr={}", attrs.join(","));
+                opt_args.push(flag.clone());
+                llc_args.push(flag);
+            }
+        }
+        Self {
+            opt_args,
+            llc_args,
+            version,
+        }
+    }
+
     /// These modules already have explicit packed operations. SLP can
     /// pack independent scalar loop PHIs, only to extract and reinsert
     /// each lane on every trip because the SSE instructions are opaque.
@@ -288,27 +343,11 @@ fn main() {
         }
     };
     let lls = module_sources(&dir, &target);
-    let wasm = target.starts_with("wasm32");
-    let triple = if wasm {
-        "wasm32-unknown-unknown".to_string()
-    } else {
-        target.clone()
-    };
-    let mut llc_args = vec![
-        "-O2".to_string(),
-        "-filetype=obj".to_string(),
-        format!("-mtriple={triple}"),
-    ];
-    if wasm {
-        llc_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
-    } else {
-        llc_args.push("-relocation-model=pic".into());
-    }
-    let cfg = Config {
-        opt_args: vec!["-O2".to_string(), format!("-mtriple={triple}")],
-        llc_args,
-        version: version(&bin.join("opt")) + &version(&bin.join("llc")),
-    };
+    let cfg = Config::for_target(
+        &target,
+        &std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
+        version(&bin.join("opt")) + &version(&bin.join("llc")),
+    );
     let ckey = cfg.key();
     let sse = cfg.native_sse();
     let sse_key = sse.key();
