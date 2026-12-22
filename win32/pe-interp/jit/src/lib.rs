@@ -73,13 +73,19 @@ mod tests_tcexec_ops;
 #[cfg(test)]
 mod tests_tcexec_ops2;
 #[cfg(test)]
+mod tests_tcexec_ops2_forget;
+#[cfg(test)]
 mod tests_tcexec_patch;
+#[cfg(test)]
+mod tests_tcexec_patch_flags;
 #[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_simd;
 #[cfg(test)]
 mod tests_tcexec_site;
+#[cfg(test)]
+mod tests_tcexec_trapcount;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
