@@ -718,8 +718,8 @@ fn chain_counts_back_edges() {
         });
         assert_eq!(w.spins, (pre + 2 * ITERS - 1) / 4096, "the interpreter's");
         for b in [BCOUNT, BEDGES] {
-            // A builtin moves the code epoch: the chain ends at the next transfer.
-            same("back edges, builtin", &code(true), pre, 1, &|ctx| {
+            // BEDGES ends its chain: one transfer in four.
+            same("back edges, builtin", &code(true), pre, 1000, &|ctx| {
                 ctx.cpu.regs.ecx = ITERS;
                 ctx.memory.write::<u32>(IAT, b);
             });
@@ -772,7 +772,8 @@ fn chain_ends_after_the_builtin_that_needs_the_host() {
         ],
         heads: vec![at(0), K, at(1)],
     };
-    for b in [BREQUEST, BEDGES, BCOUNT] {
+    // K's return follows a builtin that only looked.
+    for (b, k) in [(BREQUEST, 0), (BEDGES, 0), (BCOUNT, 1)] {
         let r = one(&p, CHAIN_MAX, &|ctx| {
             // As after another thread's request was served.
             runtime::interrupt::set_max_depth(u32::MAX);
@@ -780,7 +781,8 @@ fn chain_ends_after_the_builtin_that_needs_the_host() {
         });
         runtime::interrupt::set_max_depth(u32::MAX);
         assert_eq!(r.runs(at(1)), 1);
-        assert_eq!((r.flow, r.runs(K)), ((RET, K), 0), "{b:#x}");
+        let to = if k == 0 { K } else { DONE };
+        assert_eq!((r.flow, r.runs(K)), ((RET, to), k), "{b:#x}");
     }
 }
 
@@ -901,8 +903,8 @@ fn chain_fault_names_the_running_region() {
     assert_eq!(runtime::jit_region::get(), 0);
 }
 
-/// Vector registers: a chain enters no region that uses some the state struct doesn't hold; one
-/// that uses fewer is entered, and the host's calls it makes still see all of them.
+/// Vector registers: those a region uses and the state struct doesn't hold are loaded before a
+/// chain enters it; and the host's calls of one that uses fewer see all of them.
 #[test]
 fn chain_vector_registers() {
     let _serial = serial();
@@ -928,8 +930,14 @@ fn chain_vector_registers() {
         heads: vec![at(0), at(1)],
     };
     let r = one(&p(none), CHAIN_MAX, &init);
-    assert_eq!((r.flow, r.hops()), ((JUMP, at(1)), 0), "xmm0 isn't held");
-    same("none held", &p(none), 0, 0, &init);
+    assert_eq!((r.flow, r.runs(at(1))), ((RET, DONE), 1));
+    assert_eq!(
+        r.ctx.memory.read::<u32>(OUT),
+        0x2222_2222,
+        "xmm1 as entered"
+    );
+    assert_eq!(r.ctx.cpu64.xmm[0], 7);
+    same("none held", &p(none), 0, 1, &init);
     let r = one(&p(two), CHAIN_MAX, &init);
     assert_eq!((r.flow, r.runs(at(1))), ((RET, DONE), 1));
     assert_eq!(
@@ -939,6 +947,113 @@ fn chain_vector_registers() {
     );
     assert_eq!(r.ctx.cpu64.xmm[..2], [7, 0x300]);
     same("both held", &p(two), 0, 1, &init);
+}
+
+/// Vector registers, MMX and the x87 stack across a chain whose regions use different ones, each
+/// changed on the way and used again after the others came in.
+#[test]
+fn chain_loads_registers_on_the_way() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![
+            (0, &|a| {
+                a.add(eax, 1)?;
+                a.call(ebx)?;
+                a.call(edi)?;
+                a.call(ebx)?;
+                a.call(edi)?;
+                a.ret()
+            }),
+            // xmm2 and the x87 stack.
+            (1, &|a| {
+                a.paddd(xmm2, xmm2)?;
+                a.movd(dword_ptr(OUT), xmm2)?;
+                a.fld(dword_ptr(OUT + 4))?;
+                a.fadd(dword_ptr(OUT + 4))?;
+                a.fstp(dword_ptr(OUT + 4))?;
+                a.ret()
+            }),
+            // xmm3, xmm2 of it, and mm1.
+            (2, &|a| {
+                a.paddd(xmm3, xmm2)?;
+                a.paddd(xmm2, xmm3)?;
+                a.movd(dword_ptr(OUT + 8), xmm3)?;
+                a.paddd(mm1, mm1)?;
+                a.movd(dword_ptr(OUT + 12), mm1)?;
+                a.ret()
+            }),
+        ],
+        heads: vec![
+            at(0),
+            at(0) + 7,
+            at(0) + 9,
+            at(0) + 11,
+            at(0) + 13,
+            at(1),
+            at(2),
+        ],
+    };
+    let init = |ctx: &mut Context| {
+        ctx.memory.write::<u32>(OUT + 4, 1.5f32.to_bits());
+        ctx.cpu.fpu.control = 0x27f;
+    };
+    let r = one(&p, CHAIN_MAX, &init);
+    assert_eq!((r.flow, r.hops()), ((RET, DONE), 8));
+    // By hand: xmm2 = 3k, xmm3 = 4k (k = 0x11111111), mod 2^32: 2 * 3k = 6k; 4k + 6k = 10k,
+    // 6k + 10k = 16k; 32k; 10k + 32k = 42k.
+    let k = 0x1111_1111u32;
+    assert_eq!(r.ctx.memory.read::<u32>(OUT), k.wrapping_mul(32));
+    assert_eq!(r.ctx.memory.read::<u32>(OUT + 8), k.wrapping_mul(42));
+    assert_eq!(r.ctx.memory.read::<u32>(OUT + 4), 6f32.to_bits());
+    same("loads", &p, 0, 8, &init);
+}
+
+/// Targets whose code wasn't checked since the code epoch moved: checked on the way, and entered
+/// only if it is as compiled and no interrupt waits.
+#[test]
+fn chain_checks_code_on_the_way() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![
+            (0, &call_ebx),
+            (1, &|a| a.ret()),
+            (2, &|a| {
+                a.add(eax, 0x1000)?;
+                a.ret()
+            }),
+            (7, &|a| a.jmp(edi)),
+        ],
+        heads: vec![at(0), K, at(1), at(2)],
+    };
+    let mut ctx = context(&p);
+    install(&ctx, &p);
+    JIT.with(|j| {
+        let mut j = j.borrow_mut();
+        let j = std::cell::RefCell::new(j.as_mut().unwrap());
+        let go = |ctx: &mut Context| {
+            let mut j = j.borrow_mut();
+            enter(ctx, 3);
+            // Whatever moved it (runtime code_epoch): every region's last check is too old.
+            runtime::code_epoch::bump(runtime::code_epoch::Site::Enter);
+            let i = index(&j, at(0));
+            let before = CHAINED.load(Relaxed);
+            let (x, ..) = j.exec_chain(ctx, i, CHAIN_MAX);
+            (flow_key(x.next, &x.flow), CHAINED.load(Relaxed) - before)
+        };
+        assert_eq!(go(&mut ctx), ((RET, DONE), 3));
+        assert_eq!(ctx.cpu.regs.eax, 0x1100);
+        ctx.memory.write::<u32>(at(2) + 1, 0x2000);
+        assert_eq!(go(&mut ctx), ((JUMP, at(2)), 2), "at(2) changed");
+        ctx.memory.write::<u32>(at(2) + 1, 0x1000);
+        assert_eq!(go(&mut ctx), ((RET, DONE), 3), "and changed back");
+        j.borrow_mut().flush();
+        assert_eq!(go(&mut ctx), ((RET, DONE), 3), "in a new store");
+        runtime::interrupt::request();
+        let r = go(&mut ctx);
+        runtime::interrupt::set_max_depth(u32::MAX);
+        assert_eq!(r, ((CALL, at(1)), 0), "an interrupt waits");
+    });
+    JIT.with(|j| j.borrow_mut().take());
 }
 
 /// A call out of inline calls: they become the chain's open calls, so their continuations' returns
@@ -1096,14 +1211,16 @@ fn chain_links() {
             .take(3)
             .collect();
         let s = &mut j.store;
-        let a = l.insert(s, pcs[0], 0, func).expect("free");
-        let b = l.insert(s, pcs[1], 0, func).expect("the place beside it");
+        let a = l.insert(s, pcs[0], 0, 0, func).expect("free");
+        let b = l
+            .insert(s, pcs[1], 0, 0, func)
+            .expect("the place beside it");
         assert_eq!(a ^ 1, b);
-        assert_eq!(l.insert(s, pcs[2], 0, func), None);
+        assert_eq!(l.insert(s, pcs[2], 0, 0, func), None);
         l.remove(s, a);
-        assert_eq!(l.insert(s, pcs[1], 0, func), None, "linked already");
-        assert_eq!(l.insert(s, pcs[2], 0, func), Some(a));
-        assert_eq!(l.insert(s, 0, 0, func), None, "0 marks a free link");
+        assert_eq!(l.insert(s, pcs[1], 0, 0, func), None, "linked already");
+        assert_eq!(l.insert(s, pcs[2], 0, 0, func), Some(a));
+        assert_eq!(l.insert(s, 0, 0, 0, func), None, "0 marks a free link");
         let (links, guest) = (l.mem() as usize, ctx.memory.as_ptr() as usize);
         assert!(links + chain::LINK_BYTES <= guest || links >= guest + (1 << 32) + 0x1_0000);
     });

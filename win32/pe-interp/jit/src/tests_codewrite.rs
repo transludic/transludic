@@ -358,7 +358,7 @@ fn codewrite_epoch_skips_unwritten() {
                         (0..1000).any(|_| {
                             let g = runtime::code_epoch::get();
                             assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
-                            let at = j.regions[i].as_ref().map(|r| r.valid_at);
+                            let at = j.regions[i].as_ref().map(|r| r.valid_at.get());
                             let checks = EPOCH_CHECKS.load(Relaxed);
                             assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
                             runtime::code_epoch::get() == g
@@ -401,7 +401,7 @@ fn codewrite_epoch_verify_finds_unmoved_change() {
                 (0..1000).any(|_| {
                     let g = runtime::code_epoch::get();
                     assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
-                    let recorded = j.regions[i].as_ref().map(|r| r.valid_at) == Some(g);
+                    let recorded = j.regions[i].as_ref().map(|r| r.valid_at.get()) == Some(g);
                     let missed = EPOCH_MISSES.load(Relaxed);
                     let changes = ENTRY_CHANGES.load(Relaxed);
                     ctx.memory.bytes[at..at + 4].copy_from_slice(&0x2222_2222u32.to_le_bytes());

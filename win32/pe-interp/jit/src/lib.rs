@@ -312,6 +312,8 @@ static CHAIN: AtomicU32 = AtomicU32::new(1);
 const CHAIN_MAX: u32 = 256;
 /// Region entries from chains, and regions without a link (both of its places were taken).
 static CHAINED: AtomicU64 = AtomicU64::new(0);
+/// `prepare` calls: chained entries whose code was to be checked or registers loaded.
+static PREPARES: AtomicU64 = AtomicU64::new(0);
 static UNLINKED: AtomicU64 = AtomicU64::new(0);
 /// Region entries whose code check was skipped (the epoch hadn't moved; counted only under
 /// THESEUS_JIT_STATS or THESEUS_JIT_CODE_EPOCH=2, `epoch_skipped`) and made.
@@ -572,8 +574,8 @@ struct HostData {
     /// `ext`'s targets, direct-mapped by address: what `ext_kind` found (EXT_*).
     ext_cache: [(u32, u8); EXT_CACHE],
     stop: Option<(u32, u32, Flow)>,
-    /// The vector registers (XMM and MMX) of the region `exec` entered (front::Stats::xmm; a chain
-    /// enters none with others), which live in the state struct while it runs: `fallback` and
+    /// The vector registers (XMM and MMX) of the region `exec` entered (front::Stats::xmm), and
+    /// those `prepare` added for others of the chain (ir::S_HAVE is the same), which live in the state struct while it runs: `fallback` and
     /// `ext` copy them out to ctx and back around the host's step.
     /// The x87 stack too (front::X87_USED).
     xmm: u32,
@@ -631,7 +633,7 @@ struct Compiled {
     /// same_code on HBM, 125 cycles per entry).
     check: Box<[u8]>,
     /// The code epoch at its last code check that matched (0: none yet).
-    valid_at: u64,
+    valid_at: Cell<u64>,
     /// Per frame (ir::Region::frames), shared with the exits that leave from it (`hook`).
     frames: Vec<Rc<[u32]>>,
     replayable: bool,
@@ -1416,7 +1418,8 @@ fn log_writes(
 
 /// The link table for `store`; None, logged, if it can't be made (its regions then don't chain).
 fn chain_links(store: &mut Store<HostData>, mem: Memory) -> Option<chain::Links> {
-    chain::Links::new(store, mem, CODE_MAP)
+    let prepare = Func::wrap(&mut *store, prepare);
+    chain::Links::new(store, mem, prepare, CODE_MAP)
         .inspect_err(|e| eprintln!("jit: no chaining on this thread: {e:?}"))
         .ok()
 }
@@ -1792,7 +1795,7 @@ impl Jit {
             let writes = r.instrs.iter().map(|i| may_write(&mut info, i)).collect();
             let link = match &self.links {
                 Some(l) => {
-                    let link = l.insert(&mut self.store, r.pc, r.stats.xmm, *func.func());
+                    let link = l.insert(&mut self.store, r.pc, r.index, r.stats.xmm, *func.func());
                     if link.is_none() {
                         UNLINKED.fetch_add(1, Relaxed);
                     }
@@ -1805,7 +1808,7 @@ impl Jit {
                 link,
                 func,
                 check: flat_code(&r.code),
-                valid_at: 0,
+                valid_at: Cell::new(0),
                 run: Arc::new(Run::new(r.instrs, r.code, writes)),
                 frames: r.frames.into_iter().map(Rc::from).collect(),
                 replayable,
@@ -1896,9 +1899,9 @@ impl Jit {
             match func {
                 Some(f) => {
                     if let Some(l) = &links {
-                        r.link = l.insert(&mut store, r.pc, r.xmm, *f.func());
+                        r.link = l.insert(&mut store, r.pc, i, r.xmm, *f.func());
                         if let Some(k) = r.link {
-                            l.set_valid(k, r.valid_at);
+                            l.set_valid(k, r.valid_at.get());
                         }
                     }
                     r.func = f;
@@ -2027,13 +2030,13 @@ impl Jit {
             return false;
         };
         let g = runtime::code_epoch::get();
-        if r.valid_at == g {
+        if r.valid_at.get() == g {
             return !self.skip_slow || epoch_skipped(ctx, r, self.verify);
         }
         bump(&EPOCH_CHECKS);
         let same = flat_same(ctx, &r.check);
         if same {
-            r.valid_at = g;
+            r.valid_at.set(g);
             if let (Some(l), Some(k)) = (&self.links, r.link) {
                 l.set_valid(k, g);
             }
@@ -2227,23 +2230,57 @@ fn count_chained(d: &mut HostData) {
     }
 }
 
-/// After it (`edges`: edges_to_spin before): the chain goes on under the epoch as it is now; or
-/// not at all if an interrupt is pending, or if guest code the host ran counted back edges (the
-/// countdown no longer ends at the next spin wait), or with threads now in parallel.
+/// After it (`edges`: edges_to_spin before): the chain goes on under the epoch as it is now (a
+/// builtin has moved it, so `prepare` sees an interrupt that one left pending); or not at all if
+/// guest code the host ran counted back edges (the countdown no longer ends at the next spin
+/// wait), or with threads now in parallel.
 #[inline]
 fn stop_chain(d: &mut HostData, edges: u32) {
     unsafe {
         (d.slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(runtime::code_epoch::get());
-        if runtime::max_depth() == 0
-            || edges_to_spin() != edges
-            || runtime::interrupt::atomic_locked()
-        {
+        if edges_to_spin() != edges || runtime::interrupt::atomic_locked() {
             let at = d.slot.add(ir::S_LEFT as usize) as *mut u32;
             d.hops += d.left.saturating_sub(at.read());
             d.left = 0;
             at.write(0);
         }
     }
+}
+
+/// The chain helpers' import (chain.rs): region `index` is to be entered from a chain, but its
+/// code wasn't checked at the epoch the chain goes by, or it uses vector registers the state
+/// struct doesn't hold. Does what `hook` does at an entry for both: 1, or 0 (having changed
+/// nothing the chain goes by) if the region is to be entered from the host, which finds the
+/// code changed again and drops the region, or finds the interrupt.
+fn prepare(mut caller: Caller<'_, HostData>, index: i32) -> i32 {
+    bump(&PREPARES);
+    let d = caller.data_mut();
+    // SAFETY: as in `running`: `exec` is running one of them, on this ctx.
+    let (ctx, regions) = unsafe { (&*d.ctx, &*d.regions) };
+    let Some(r) = regions.get(index as u32 as usize).and_then(Option::as_ref) else {
+        return 0;
+    };
+    if runtime::max_depth() == 0 {
+        return 0;
+    }
+    // The epoch first, as in `entry_code_ok`: a write after the comparison has moved it on.
+    let g = runtime::code_epoch::get();
+    if r.valid_at.get() != g {
+        bump(&EPOCH_CHECKS);
+        if !flat_same(ctx, &r.check) {
+            return 0;
+        }
+        r.valid_at.set(g);
+    }
+    // ctx has the registers the state struct doesn't: no region of the chain used them.
+    let more = r.xmm & !d.xmm;
+    xmm_in(ctx, d.slot, more);
+    d.xmm |= more;
+    unsafe {
+        (d.slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(g);
+        (d.slot.add(ir::S_HAVE as usize) as *mut u32).write(d.xmm);
+    }
+    1
 }
 
 /// What a region's module imports, in order (wasm.rs `emit_module`): the store log only for the
@@ -3061,13 +3098,14 @@ extern "C" fn report() {
         wasm::GROUPED_STORES.load(Relaxed)
     );
     eprintln!(
-        "jit: chaining ({}): {} region entries from another region without the host, {} regions without a link",
+        "jit: chaining ({}): {} region entries from another region without the host, {} checks or register loads for them, {} regions without a link",
         match CHAIN.load(Relaxed) {
             0 => "off",
             1 => "on",
             _ => "compiled, not taken",
         },
         CHAINED.load(Relaxed),
+        PREPARES.load(Relaxed),
         UNLINKED.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()

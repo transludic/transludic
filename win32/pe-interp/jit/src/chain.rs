@@ -18,11 +18,15 @@
 //! or past the first call, the host gets the exit. Leaving a chain with calls open is leaving
 //! from inside inline calls (front.rs frames): lib.rs `finish` completes them, innermost first.
 //!
+//! A target whose code hasn't been checked since the code epoch moved (runtime code_epoch: every
+//! builtin moves it), or that uses vector registers the state struct doesn't hold (S_HAVE), is
+//! first prepared by the host (lib.rs `prepare`): it compares the code and copies the registers
+//! in, as at an entry from outside.
+//!
 //! What stays with the host, and so ends a chain: a target that isn't a region, or whose code
-//! hasn't been checked since the code epoch moved (runtime code_epoch), or that uses vector
-//! registers the state struct doesn't hold (S_HAVE); a store into a page of compiled code
-//! (S_CW), also the push of the return address; the back edge the poll countdown ends on; a
-//! 17th open call; and CHAIN_MAX transfers, or a pending interrupt after a host call (S_LEFT).
+//! changed; a store into a page of compiled code (S_CW), also the push of the return address;
+//! the back edge the poll countdown ends on; a 17th open call; and CHAIN_MAX transfers
+//! (S_LEFT). An interrupt that waits ends it at the next `prepare`.
 
 use std::sync::OnceLock;
 
@@ -36,16 +40,17 @@ use wasmtime::{Engine, Extern, Func, Instance, Memory, Module, Ref, Store, Table
 use crate::ir::*;
 
 /// Links (a power of two), and an entry's fields: the region's head (0: free), its vector
-/// registers (front::Stats::xmm), the code epoch its code was last found unchanged at, and, in
-/// the tests, the entries from chains.
+/// registers (front::Stats::xmm), the code epoch its code was last found unchanged at, its index
+/// (lib.rs Jit::regions), and, in the tests, the entries from chains.
 const LINKS_LOG: u32 = 16;
 const LINKS: u32 = 1 << LINKS_LOG;
 const ENTRY_LOG: u32 = 5;
 const E_PC: u32 = 0;
 const E_MASK: u32 = 4;
 const E_VALID: u32 = 8;
+const E_INDEX: u32 = 16;
 #[cfg(test)]
-const E_RUNS: u32 = 16;
+const E_RUNS: u32 = 20;
 /// The link memory, in bytes.
 pub(crate) const LINK_BYTES: usize = 1 << (LINKS_LOG + ENTRY_LOG);
 const HASH: u32 = 0x9E37_79B1;
@@ -59,6 +64,10 @@ pub(crate) const PUSH: u32 = 4;
 pub(crate) const HELPERS: [&str; 5] = ["next", "jump", "call", "ret", "push"];
 /// An inline frame of at most this many calls goes into the chain's (`PUSH`'s parameters).
 pub(crate) const PUSH_MAX: usize = 3;
+
+/// The module's functions: the import `prepare`, then the helpers.
+const PREPARE: u32 = 0;
+const HELPER: u32 = 1;
 
 /// The helpers' types, after which the module's types go on: `next`, `jump` and `ret` take
 /// (state, target, at), `call` the return address too, and `push` (state, n, r0, r1, r2).
@@ -105,6 +114,8 @@ pub(crate) fn emit(code_map: u32) -> Vec<u8> {
             page_size_log2: None,
         }),
     );
+    // `prepare` (region index): 1 if the region may be entered now.
+    imports.import("env", "prepare", EntityType::Function(0));
     m.section(&imports);
     let mut funcs = FunctionSection::new();
     for k in 0..HELPERS.len() as u32 {
@@ -132,7 +143,7 @@ pub(crate) fn emit(code_map: u32) -> Vec<u8> {
     m.section(&mems);
     let mut exports = ExportSection::new();
     for (k, name) in HELPERS.iter().enumerate() {
-        exports.export(name, ExportKind::Func, k as u32);
+        exports.export(name, ExportKind::Func, HELPER + k as u32);
     }
     exports.export("links", ExportKind::Memory, 1);
     exports.export("table", ExportKind::Table, 0);
@@ -145,7 +156,7 @@ pub(crate) fn emit(code_map: u32) -> Vec<u8> {
     m.section(&code);
     let mut map = NameMap::new();
     for (k, name) in HELPERS.iter().enumerate() {
-        map.append(k as u32, &format!("chain_{name}"));
+        map.append(HELPER + k as u32, &format!("chain_{name}"));
     }
     let mut names = NameSection::new();
     names.functions(&map);
@@ -154,7 +165,8 @@ pub(crate) fn emit(code_map: u32) -> Vec<u8> {
 }
 
 /// `next`, `jump`, `call` or `ret`: go on in the target's region, or leave the exit to the host.
-/// Nothing is changed before the last test has passed, so there is nothing to undo.
+/// Nothing the guest or the host sees is changed before the last test has passed, so there is
+/// nothing to undo.
 fn transfer(kind: u32, code_map: u32) -> Function {
     const ST: u32 = 0;
     const PC: u32 = 1;
@@ -230,14 +242,14 @@ fn transfer(kind: u32, code_map: u32) -> Function {
         I::BrIf(1),
         I::End,
     ]);
-    // Its code checked at this epoch, and its vector registers in the state struct.
+    // Its code checked at this epoch, and its vector registers in the state struct; or the host
+    // sees to both (S_EPOCH is then the epoch it checked at).
     e(&[
         I::LocalGet(link),
         I::I64Load(at_entry(E_VALID, 3)),
         I::LocalGet(ST),
         I::I64Load(ma(S_EPOCH, 3, 0)),
         I::I64Ne,
-        I::BrIf(0),
         I::LocalGet(link),
         I::I32Load(at_entry(E_MASK, 2)),
         I::LocalGet(ST),
@@ -245,7 +257,18 @@ fn transfer(kind: u32, code_map: u32) -> Function {
         I::I32Const(-1),
         I::I32Xor,
         I::I32And,
-        I::BrIf(0),
+        I::I32Or,
+        I::If(BlockType::Empty),
+        I::LocalGet(link),
+        I::I32Load(at_entry(E_INDEX, 2)),
+        I::Call(PREPARE),
+        I::I32Eqz,
+        I::BrIf(1),
+        I::LocalGet(link),
+        I::LocalGet(ST),
+        I::I64Load(ma(S_EPOCH, 3, 0)),
+        I::I64Store(at_entry(E_VALID, 3)),
+        I::End,
     ]);
     match kind {
         JUMP => {
@@ -429,6 +452,7 @@ impl Links {
     pub fn new<T: 'static>(
         store: &mut Store<T>,
         guest: Memory,
+        prepare: Func,
         code_map: u32,
     ) -> wasmtime::Result<Links> {
         let engine = store.engine().clone();
@@ -445,7 +469,11 @@ impl Links {
         } else {
             Module::new(&engine, emit(code_map))?
         };
-        let inst = Instance::new(&mut *store, &module, &[Extern::Memory(guest)])?;
+        let inst = Instance::new(
+            &mut *store,
+            &module,
+            &[Extern::Memory(guest), Extern::Func(prepare)],
+        )?;
         let missing = |n: &str| wasmtime::format_err!("the chain module exports no {n}");
         let mut funcs = Vec::new();
         for n in HELPERS {
@@ -483,12 +511,13 @@ impl Links {
         unsafe { (self.field(link, off) as *mut u32).write(v) }
     }
 
-    /// Link the region `func` at `pc`: its link's place; None if both of its places are taken
+    /// Link the region `func` at `pc`, with its `index` (Jit::regions): its link's place; None if both of its places are taken
     /// (by another region at `pc` too): it is then entered from the host only.
     pub fn insert<T: 'static>(
         &self,
         store: &mut Store<T>,
         pc: u32,
+        index: usize,
         mask: u32,
         func: Func,
     ) -> Option<u32> {
@@ -500,6 +529,7 @@ impl Links {
         self.table
             .set(&mut *store, link as u64, Ref::Func(Some(func)))
             .ok()?;
+        self.put(link, E_INDEX, index as u32);
         self.put(link, E_MASK, mask);
         #[cfg(test)]
         self.put(link, E_RUNS, 0);
