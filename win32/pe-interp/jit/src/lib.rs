@@ -61,6 +61,8 @@ mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
 #[cfg(test)]
+mod tests_storegroups;
+#[cfg(test)]
 mod tests_tcexec;
 #[cfg(test)]
 mod tests_tcexec_dirty;
@@ -97,9 +99,9 @@ mod tests_tcexec_x87pc;
 #[cfg(test)]
 mod tests_tcexec_x87pcdefault;
 #[cfg(test)]
-mod tests_tcexec_x87pcwin;
-#[cfg(test)]
 mod tests_tcexec_x87pcvec;
+#[cfg(test)]
+mod tests_tcexec_x87pcwin;
 #[cfg(test)]
 mod tests_tcexec_x87win;
 #[cfg(test)]
@@ -352,9 +354,14 @@ static EXT_NOWRITE_BAD: AtomicU64 = AtomicU64::new(0);
 /// runtime::code_epoch hasn't moved since its last check (issue 2419); 2 checks anyway and
 /// reports a change the epoch missed (EPOCH_MISSES); 0 checks at every entry.
 static EPOCH_MODE: AtomicU32 = AtomicU32::new(1);
-/// Region entries whose code check was skipped (the epoch hadn't moved) and made.
+/// Region entries whose code check was skipped (the epoch hadn't moved; counted only under
+/// THESEUS_JIT_STATS or THESEUS_JIT_CODE_EPOCH=2, `epoch_skipped`) and made.
 static EPOCH_SKIPS: AtomicU64 = AtomicU64::new(0);
 static EPOCH_CHECKS: AtomicU64 = AtomicU64::new(0);
+/// Entry code checks (`entry_code_ok`, `epoch_skipped`) that found the region's code changed:
+/// the changes a skip could have missed. 0 makes a THESEUS_JIT_CODE_EPOCH=2 run's "0 missed"
+/// say nothing (issue 2721).
+static ENTRY_CHANGES: AtomicU64 = AtomicU64::new(0);
 /// THESEUS_JIT_CODE_EPOCH=2: skipped checks whose code had changed (a write path that doesn't
 /// move the epoch).
 static EPOCH_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -362,7 +369,9 @@ static EPOCH_MISSES: AtomicU64 = AtomicU64::new(0);
 /// page holding a published region's code and the page before it (a store of up to 4 bytes
 /// starting there may run into it). Past GUEST_SIZE (at most 3 GB) and below the state slots,
 /// opened with them; marks are never cleared (a retired region's page only costs a bump).
+/// Its low 20 bits are 0: wasm.rs ORs a store's page number (20 bits) into it.
 const CODE_MAP: u32 = 0xFFE0_0000;
+const _: () = assert!(CODE_MAP & 0xF_FFFF == 0 && CODE_MAP + (1 << 20) <= SLOT_BASE);
 /// Builtins (addresses) that write no guest memory but their return slot and run no guest code
 /// (winapi::NO_GUEST_WRITE, resolved by the host): `set_no_write`.
 static NO_WRITE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -870,6 +879,11 @@ struct Jit {
     elide: bool,
     /// The guest memory's base (CODE_MAP's marks).
     base: usize,
+    /// THESEUS_JIT_CODE_EPOCH=2: a skipped code check is made anyway (`epoch_skipped`).
+    verify: bool,
+    /// A skipped code check goes through `epoch_skipped`: verified, or counted
+    /// (THESEUS_JIT_STATS). Otherwise a skip is only `entry_code_ok`'s compare.
+    skip_slow: bool,
 }
 
 thread_local! {
@@ -1079,6 +1093,26 @@ fn mark_code_pages(base: usize, code: &[(u32, Box<[u8]>)]) {
             unsafe { *((base + CODE_MAP as usize + p as usize) as *mut u8) = 1 };
         }
     }
+}
+
+/// A region entry whose code check the code epoch skipped, under THESEUS_JIT_STATS (counted)
+/// or THESEUS_JIT_CODE_EPOCH=2 (`verify`: checked anyway; a change found is one a write path
+/// made without moving the epoch). Out of line: by default a skip costs only the compare.
+#[cold]
+#[inline(never)]
+fn epoch_skipped(ctx: &Context, r: &Compiled, verify: bool) -> bool {
+    bump(&EPOCH_SKIPS);
+    if verify && !flat_same(ctx, &r.check) {
+        bump(&ENTRY_CHANGES);
+        if EPOCH_MISSES.fetch_add(1, Relaxed) < 8 {
+            eprintln!(
+                "jit: region {:#x}'s code changed with the code epoch unmoved (a write path that doesn't move it)",
+                r.pc
+            );
+        }
+        return false;
+    }
+    true
 }
 
 /// Whether the code-page map marks a page from `lo`'s to `hi`'s (inclusive; wrapped: all).
@@ -1492,6 +1526,8 @@ impl Jit {
                 && ctx.funcs.is_empty()
                 && runtime::FOLD_MASK == u32::MAX,
             base,
+            verify: EPOCH_MODE.load(Relaxed) == 2,
+            skip_slow: EPOCH_MODE.load(Relaxed) == 2 || STATS.load(Relaxed) != 0,
         })
     }
 
@@ -2050,22 +2086,14 @@ impl Jit {
         };
         let g = runtime::code_epoch::get();
         if r.valid_at == g {
-            bump(&EPOCH_SKIPS);
-            if EPOCH_MODE.load(Relaxed) == 2 && !flat_same(ctx, &r.check) {
-                if EPOCH_MISSES.fetch_add(1, Relaxed) < 8 {
-                    eprintln!(
-                        "jit: region {:#x}'s code changed with the code epoch unmoved (a write path that doesn't move it)",
-                        r.pc
-                    );
-                }
-                return false;
-            }
-            return true;
+            return !self.skip_slow || epoch_skipped(ctx, r, self.verify);
         }
         bump(&EPOCH_CHECKS);
         let same = flat_same(ctx, &r.check);
         if same {
             r.valid_at = g;
+        } else {
+            bump(&ENTRY_CHANGES);
         }
         same
     }
@@ -2932,12 +2960,31 @@ extern "C" fn report() {
         .zip(bumps)
         .map(|(s, n)| format!("{s} {n}"))
         .collect();
+    let counted = STATS.load(Relaxed) != 0 || EPOCH_MODE.load(Relaxed) == 2;
+    let changes = ENTRY_CHANGES.load(Relaxed);
     eprintln!(
-        "jit: code epoch: {} entry code checks skipped, {} made, {} changes it missed; moved by {}",
+        "jit: code epoch: {} entry code checks skipped{}, {} made, {} changes it missed of {} code changes seen at entry{}; moved by {}",
         EPOCH_SKIPS.load(Relaxed),
+        if counted {
+            ""
+        } else {
+            " (counted only under THESEUS_JIT_STATS=1)"
+        },
         EPOCH_CHECKS.load(Relaxed),
         EPOCH_MISSES.load(Relaxed),
+        changes,
+        if changes == 0 {
+            " (none: 0 missed proves nothing)"
+        } else {
+            ""
+        },
         by_site.join(", ")
+    );
+    eprintln!(
+        "jit: code-page map checks compiled: {} for one store each, {} for groups of {} stores (wasm.rs store_groups)",
+        wasm::STORE_CHECKS.load(Relaxed),
+        wasm::GROUP_CHECKS.load(Relaxed),
+        wasm::GROUPED_STORES.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
         .filter_map(|m| Some((FALLBACK_BY.get(m as usize)?.load(Relaxed), m)))

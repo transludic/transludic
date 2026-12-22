@@ -20,6 +20,8 @@ use wasm_encoder::{
     ValType,
 };
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
 use crate::ir::*;
 
 fn ma(offset: u64, align: u32) -> MemArg {
@@ -38,8 +40,115 @@ pub struct Options {
     /// A name section: each region's function is `r_<head pc>` (for the perf map).
     pub names: bool,
     /// The guest address of the code-page map (a byte per 4 KiB page, nonzero for a page of
-    /// compiled code or the one before it): a store into such a page sets S_CW.
+    /// compiled code or the one before it): a store into such a page sets S_CW. Its low 20 bits
+    /// must be 0 (a store's page number is ORed into it).
     pub code_map: Option<u32>,
+}
+
+/// Code-page map checks compiled (issue 2590 (c)): one per store not in a group, one per group,
+/// and the stores the groups cover (`store_groups`). Reported by lib.rs `report`.
+pub static STORE_CHECKS: AtomicU64 = AtomicU64::new(0);
+pub static GROUP_CHECKS: AtomicU64 = AtomicU64::new(0);
+pub static GROUPED_STORES: AtomicU64 = AtomicU64::new(0);
+
+/// A group's stores span at most this many bytes (first byte to last), so they touch at most two
+/// pages, the first byte's and the last byte's, and a check of those two pages covers them all.
+pub(crate) const GROUP_SPAN: i64 = 4096;
+
+/// A block's code-page map checks made once for several stores (issue 2590 (c)).
+///
+/// A store's address is an affine form, root + constant (a chain of `Bin(Add|Sub, x, Const)`;
+/// root None: a constant address). Stores with the same root value in one segment of the block
+/// (segments are cut at each op that calls the host, `Fallback` and `Ext`: it may publish regions
+/// and mark the map) form a group if there are at least two of them and they span fewer than
+/// GROUP_SPAN bytes. The group's check comes once, before op `at`: after the root's definition and
+/// the segment's start, so before the group's first store (none of its stores has run when it is
+/// made). It reads the map at root + lo (the lowest first byte) and root + hi (the highest last
+/// byte), each address mod 2^32 as the stores' own are, so a group across 2^32 checks both its
+/// pages. A hit sets S_CW as a store's own check would; that flag only moves the code epoch when
+/// the region returns (lib.rs `exec`), so making it before the store, or for a store a side exit
+/// then skips, changes nothing but a needless epoch move. The region's own code (`code_hit`,
+/// EXIT_SMC) is checked per store by the front end, as before.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StoreGroups {
+    /// Per op: a store whose check its group makes.
+    pub grouped: Vec<bool>,
+    /// The checks: (before op `at`, root, lo, hi).
+    pub checks: Vec<(usize, Option<V>, i32, i32)>,
+}
+
+pub(crate) fn store_groups(ops: &[Op]) -> StoreGroups {
+    let konst = |v: V| match ops.get(v as usize) {
+        Some(Op::Const(c)) => Some(*c),
+        _ => None,
+    };
+    let mut aff: Vec<(Option<V>, u32)> = Vec::with_capacity(ops.len());
+    for (v, op) in ops.iter().enumerate() {
+        let own = (Some(v as V), 0);
+        aff.push(match *op {
+            Op::Const(c) => (None, c),
+            Op::Bin(Bin::Add, x, y) => match (konst(x), konst(y)) {
+                (_, Some(k)) => (aff[x as usize].0, aff[x as usize].1.wrapping_add(k)),
+                (Some(k), None) => (aff[y as usize].0, aff[y as usize].1.wrapping_add(k)),
+                _ => own,
+            },
+            Op::Bin(Bin::Sub, x, y) => match konst(y) {
+                Some(k) => (aff[x as usize].0, aff[x as usize].1.wrapping_sub(k)),
+                None => own,
+            },
+            _ => own,
+        });
+    }
+    struct Group {
+        at: usize,
+        root: Option<V>,
+        lo: i64,
+        hi: i64,
+        members: Vec<usize>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut seg = 0;
+    for (v, op) in ops.iter().enumerate() {
+        match *op {
+            Op::Fallback { .. } | Op::Ext { .. } => seg = v + 1,
+            Op::Store { size, addr, .. } => {
+                let (root, off) = aff[addr as usize];
+                let at = seg.max(root.map_or(0, |r| r as usize + 1));
+                let lo = off as i32 as i64;
+                let hi = lo + size.max(1) as i64 - 1;
+                match groups.iter_mut().find(|g| g.at == at && g.root == root) {
+                    Some(g) if g.hi.max(hi) - g.lo.min(lo) < GROUP_SPAN => {
+                        (g.lo, g.hi) = (g.lo.min(lo), g.hi.max(hi));
+                        g.members.push(v);
+                    }
+                    Some(_) => {}
+                    None => groups.push(Group {
+                        at,
+                        root,
+                        lo,
+                        hi,
+                        members: vec![v],
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = StoreGroups {
+        grouped: vec![false; ops.len()],
+        checks: Vec::new(),
+    };
+    for g in groups {
+        if g.members.len() < 2 {
+            continue;
+        }
+        for m in g.members {
+            out.grouped[m] = true;
+        }
+        out.checks.push((g.at, g.root, g.lo as i32, g.hi as i32));
+    }
+    out.checks.sort_by_key(|c| c.0);
+    out
 }
 
 /// The regions as one module (exports r0, r1, ...), and each one's function body size.
@@ -1147,13 +1256,58 @@ impl Fx<'_> {
         }
     }
 
+    /// A group's code-page map check (`store_groups`): the pages of root + lo and root + hi.
+    fn group_check(&mut self, cm: u32, root: Option<V>, lo: i32, hi: i32) {
+        let go = self.o.guest_off;
+        for (k, off) in [lo, hi].into_iter().enumerate() {
+            match root {
+                Some(r) => {
+                    let lr = self.l(r);
+                    self.i(I::LocalGet(lr));
+                    self.i(I::I32Const(off));
+                    self.i(I::I32Add);
+                    self.i(I::I32Const(12));
+                    self.i(I::I32ShrU);
+                    self.i(I::I32Const(cm as i32));
+                    self.i(I::I32Or);
+                }
+                None => self.i(I::I32Const((off as u32 >> 12 | cm) as i32)),
+            }
+            self.i(I::I32Load8U(ma(go, 0)));
+            if k == 1 {
+                self.i(I::I32Or);
+            }
+        }
+        self.i(I::If(BlockType::Empty));
+        self.i(I::LocalGet(0));
+        self.i(I::I32Const(1));
+        self.i(I::I32Store(ma(S_CW as u64, 2)));
+        self.i(I::End);
+    }
+
     fn block(&mut self, b: &Block, depth: u32) {
+        // The difftest logs each store through the host: no groups there.
+        let groups = match self.o.code_map {
+            Some(_) if !self.o.log_stores => store_groups(&b.ops),
+            _ => StoreGroups::default(),
+        };
+        let mut next_check = 0;
         for (v, op) in b.ops.iter().enumerate() {
-            self.op(v as u32, op, depth);
+            while let Some(&(at, root, lo, hi)) = groups.checks.get(next_check)
+                && at == v
+            {
+                let cm = self.o.code_map.expect("groups only with a code map");
+                self.group_check(cm, root, lo, hi);
+                GROUP_CHECKS.fetch_add(1, Relaxed);
+                next_check += 1;
+            }
+            let grouped = groups.grouped.get(v).copied().unwrap_or(false);
+            self.op(v as u32, op, depth, grouped);
         }
     }
 
-    fn op(&mut self, v: u32, op: &Op, depth: u32) {
+    /// `grouped`: a store whose code-page map check its group made (`store_groups`).
+    fn op(&mut self, v: u32, op: &Op, depth: u32, grouped: bool) {
         let go = self.o.guest_off;
         let lv = self.l(v);
         match op {
@@ -1370,11 +1524,20 @@ impl Fx<'_> {
                 });
                 // Into a page of compiled code (or the page before one, for a store that
                 // runs into it): flag it for the host (S_CW).
-                if let Some(cm) = self.o.code_map {
+                // The map's address goes into the index (`cm | page`), not the load's
+                // offset: an offset past the memory's guard costs Cranelift a bounds check
+                // at every store; a 32-bit index at the store's own offset needs none.
+                if grouped {
+                    GROUPED_STORES.fetch_add(1, Relaxed);
+                } else if let Some(cm) = self.o.code_map {
+                    debug_assert_eq!(cm & 0xF_FFFF, 0, "code map not 1 MiB aligned");
+                    STORE_CHECKS.fetch_add(1, Relaxed);
                     self.i(I::LocalGet(la));
                     self.i(I::I32Const(12));
                     self.i(I::I32ShrU);
-                    self.i(I::I32Load8U(ma(go + cm as u64, 0)));
+                    self.i(I::I32Const(cm as i32));
+                    self.i(I::I32Or);
+                    self.i(I::I32Load8U(ma(go, 0)));
                     self.i(I::If(BlockType::Empty));
                     self.i(I::LocalGet(0));
                     self.i(I::I32Const(1));

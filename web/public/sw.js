@@ -32,6 +32,25 @@ function cacheKey(url, navigation) {
   return u.href;
 }
 
+/** The other key the page of a navigation to `key` may be stored under: without its .html (/play.html:
+ * /play, /index.html: /). Cloudflare Pages redirects the one to the other, so the worker only ever stores the
+ * latter; offline, a browser that didn't keep the redirect asks for the former again (issue 2728).
+ * undefined: none. */
+function prettyKey(key) {
+  const u = new URL(key);
+  if (!u.pathname.endsWith(".html")) return undefined;
+  u.pathname = u.pathname.replace(/(\/index)?\.html$/, (_, index) => (index ? "/" : ""));
+  return u.href;
+}
+
+/** The later of two stored answers by their Date header (one without a Date counts as the oldest; a tie
+ * or no Date on either: `a`). */
+function newer(a, b) {
+  if (!a || !b) return a ?? b;
+  const at = (r) => Date.parse(r.headers.get("Date") ?? "") || 0;
+  return at(b) > at(a) ? b : a;
+}
+
 /** `response` with the isolation headers (an opaque response can't be changed: as it is). The
  * page's own files (the navigation, the workers' scripts) are marked same-origin; another origin's
  * (a CORS answer from the data server) cross-origin, as before. */
@@ -62,7 +81,13 @@ async function answer(request, keep) {
       store = response.clone();
     }
   } catch (e) {
-    const cached = await caches.match(key, { cacheName: CACHE });
+    let cached = await caches.match(key, { cacheName: CACHE });
+    // A page navigation: also its pretty key, and of the two the newer copy. (A page offline.ts precache
+    // kept under /play.html, its URL after an offline answer, is never refreshed on Pages, where only /play
+    // is; on a server without pretty URLs the .html key is the fresh one.) Answered under the URL asked
+    // for, so the page still reads its ?exe= there.
+    const pretty = request.mode === "navigate" ? prettyKey(key) : undefined;
+    if (pretty) cached = newer(cached, await caches.match(pretty, { cacheName: CACHE }));
     if (cached) return isolated(cached);
     throw e;
   }

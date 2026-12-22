@@ -21,7 +21,7 @@ use runtime::{CPU, Cont, ContFn, Context, Memory};
 
 use crate::tests_exec::{DATA, DONE, STACK};
 use crate::tests_spin::{ARMED, BASE, BUMP, SPINS, other_thread};
-use crate::{EPOCH_MISSES, EPOCH_MODE, EPOCH_SKIPS, Ent, JIT, Jit, install_jit};
+use crate::{ENTRY_CHANGES, EPOCH_CHECKS, EPOCH_MISSES, EPOCH_MODE, Ent, JIT, Jit, install_jit};
 
 const A: u32 = 0x2000;
 const B: u32 = 0x2100;
@@ -90,10 +90,15 @@ fn put(ctx: &mut Context, at: u32, f: &AsmFn) {
 }
 
 fn new_ctx() -> Context {
+    new_ctx_sized(1 << 20)
+}
+
+/// A context whose guest memory is `size` bytes (the allocation always covers 4 GiB).
+fn new_ctx_sized(size: usize) -> Context {
     set_enabled(true);
     add_code_range(A, THUNK + 0x100, true);
     add_code_range(BD, BD + 0x10, true);
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[])
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(size), BLOCKS, &[])
 }
 
 /// `mov eax, imm32; ret` at `at`.
@@ -199,17 +204,33 @@ fn case(
     never: &[u32],
     ran: &[u32],
 ) {
+    case_at(name, setup, entry, heads, never, ran, B, 1 << 20);
+}
+
+/// `case` with the target region at `b` (not B) in a guest memory of `size` bytes.
+#[allow(clippy::too_many_arguments)]
+fn case_at(
+    name: &str,
+    setup: fn(&mut Context),
+    entry: u32,
+    heads: &[u32],
+    never: &[u32],
+    ran: &[u32],
+    b: u32,
+    size: usize,
+) {
     let _serial = crate::tests_exec::serial();
     set_block_hook(e2e_hook);
     let name = name.to_string();
     let (heads, never, ran) = (heads.to_vec(), never.to_vec(), ran.to_vec());
-    modes(&|_| {
+    modes(&|mode| {
+        let changes = ENTRY_CHANGES.load(Relaxed);
         std::thread::scope(|s| {
             s.spawn(|| {
                 ON.with(|o| o.set(true));
-                let mut ctx = new_ctx();
+                let mut ctx = new_ctx_sized(size);
                 setup(&mut ctx);
-                put_b(&mut ctx, B, ORIG);
+                put_b(&mut ctx, b, ORIG);
                 for (k, &v) in SEQ.iter().enumerate() {
                     compile(&ctx, &heads);
                     JIT.with(|j| {
@@ -250,7 +271,7 @@ fn case(
                     let got = run(&mut ctx, entry);
                     assert_eq!(got, v, "{name}: round {k}: ran B's old code");
                     assert_eq!(
-                        ctx.memory.read::<u32>(B + 1),
+                        ctx.memory.read::<u32>(b + 1),
                         v,
                         "{name}: round {k}: not written"
                     );
@@ -264,7 +285,15 @@ fn case(
                 JIT.with(|j| j.borrow_mut().take());
                 ON.with(|o| o.set(false));
             });
-        })
+        });
+        // Each case changes B's code, which a check at entry sees (issue 2721; mode 0's
+        // checks are same_code's, not counted).
+        if mode != 0 {
+            assert!(
+                ENTRY_CHANGES.load(Relaxed) > changes,
+                "{name}: mode {mode}: no code change counted at entry"
+            );
+        }
     });
 }
 
@@ -309,8 +338,10 @@ fn codewrite_epoch_skips_unwritten() {
                 assert_eq!(run(&mut ctx, A), 3 * 64 * 20);
                 if mode == 1 {
                     // A check that matched records the epoch (valid_at), and an entry at that
-                    // epoch skips the check. Other tests' threads may move the process-wide
-                    // epoch at any time, so look for two entries that see the same one.
+                    // epoch skips the check: it makes none (EPOCH_CHECKS; skips are counted
+                    // only under THESEUS_JIT_STATS). Other tests' threads may move the
+                    // process-wide epoch at any time, so look for two entries that see the same
+                    // one.
                     let skipped = JIT.with(|j| {
                         let mut j = j.borrow_mut();
                         let j = j.as_mut().unwrap();
@@ -321,11 +352,11 @@ fn codewrite_epoch_skips_unwritten() {
                             let g = runtime::code_epoch::get();
                             assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
                             let at = j.regions[i].as_ref().map(|r| r.valid_at);
-                            let skips = EPOCH_SKIPS.load(Relaxed);
+                            let checks = EPOCH_CHECKS.load(Relaxed);
                             assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
                             runtime::code_epoch::get() == g
                                 && at == Some(g)
-                                && EPOCH_SKIPS.load(Relaxed) > skips
+                                && EPOCH_CHECKS.load(Relaxed) == checks
                         })
                     });
                     assert!(skipped, "no check skipped at an unmoved epoch");
@@ -335,6 +366,61 @@ fn codewrite_epoch_skips_unwritten() {
             });
         })
     });
+}
+
+/// THESEUS_JIT_CODE_EPOCH=2 makes a skipped check anyway: code changed by a write that moved
+/// no epoch (the test's own write into guest memory, standing for a write path the epoch
+/// misses) is refused at an entry the epoch would skip, and counted as a miss.
+#[test]
+fn codewrite_epoch_verify_finds_unmoved_change() {
+    let _serial = crate::tests_exec::serial();
+    set_block_hook(e2e_hook);
+    EPOCH_MODE.store(2, Relaxed);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            ON.with(|o| o.set(true));
+            let mut ctx = new_ctx();
+            put_b(&mut ctx, B, ORIG);
+            compile(&ctx, &[B]);
+            let at = B as usize + 1;
+            let found = JIT.with(|j| {
+                let mut j = j.borrow_mut();
+                let j = j.as_mut().unwrap();
+                let Some(&Ent::Done(i)) = j.map.get(&B) else {
+                    panic!("B not compiled");
+                };
+                // Other tests' threads may move the process-wide epoch at any time: look for
+                // an entry that saw the epoch its region's last check recorded.
+                (0..1000).any(|_| {
+                    let g = runtime::code_epoch::get();
+                    assert!(j.entry_code_ok(&ctx, i), "unwritten code refused");
+                    let recorded = j.regions[i].as_ref().map(|r| r.valid_at) == Some(g);
+                    let missed = EPOCH_MISSES.load(Relaxed);
+                    let changes = ENTRY_CHANGES.load(Relaxed);
+                    ctx.memory.bytes[at..at + 4].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+                    let ok = j.entry_code_ok(&ctx, i);
+                    ctx.memory.bytes[at..at + 4].copy_from_slice(&ORIG.to_le_bytes());
+                    if !recorded || runtime::code_epoch::get() != g {
+                        return false;
+                    }
+                    assert!(!ok, "changed code entered under CODE_EPOCH=2");
+                    assert!(
+                        EPOCH_MISSES.load(Relaxed) > missed,
+                        "the change the epoch missed went uncounted"
+                    );
+                    assert!(
+                        ENTRY_CHANGES.load(Relaxed) > changes,
+                        "the missed change isn't counted as a change seen (issue 2721)"
+                    );
+                    true
+                })
+            });
+            JIT.with(|j| j.borrow_mut().take());
+            ON.with(|o| o.set(false));
+            assert!(found, "no entry at an unmoved epoch");
+        });
+    });
+    EPOCH_MODE.store(1, Relaxed);
 }
 
 /// Threads turned to parallel after regions exist (only tests do: gil.rs `install` sets
@@ -433,6 +519,210 @@ fn codewrite_jit_store_bytes() {
                     a.mov(cl, byte_ptr(SRC + k))?;
                     a.mov(byte_ptr(B + 1 + k), cl)?;
                 }
+                to_b(a)
+            })
+        },
+        A,
+        &[A, B],
+        &[],
+        &[A],
+    );
+}
+
+/// The target region in the top page of guest memory (GUEST_SIZE - 4 KiB), the highest
+/// code-page map index a guest page has (every low bit of it set): a JIT store into its code is
+/// caught as one low down (wasm.rs ORs the page number into the map's address).
+#[test]
+fn codewrite_jit_store_top_page() {
+    const TB: u32 = (runtime::GUEST_SIZE - 0x100) as u32;
+    case_at(
+        "jit store top page",
+        |ctx| {
+            add_code_range(TB, TB + 0x10, true);
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(TB + 1), ecx)?;
+                a.mov(edx, TB)?;
+                a.jmp(edx)
+            })
+        },
+        A,
+        &[A, TB],
+        &[],
+        &[A],
+        TB,
+        runtime::GUEST_SIZE,
+    );
+}
+
+// Stores that share one code-page map check (wasm.rs `store_groups`, issue 2590 (c): several
+// stores with one root value in a block are checked once, at the pages of the group's lowest and
+// highest byte, before the first of them). Each writer below is a group whose store into B's
+// imm32 is not its first; B is on the stack (a trampoline's code) unless said otherwise.
+// run() starts A with esp = STACK (0xF_0000, page-aligned).
+
+/// `case_at` for a B at `sb` on the stack (A's stores reach it from esp).
+fn stack_case(name: &str, setup: fn(&mut Context), sb: u32) {
+    case_at(name, setup, A, &[A, sb], &[], &[A], sb, 1 << 20);
+}
+
+/// A displacement `n` bytes down, as iced's i32.
+fn below(n: u32) -> i32 {
+    -(n as i32)
+}
+
+/// B in the group's upper page (its lowest store is a page below): the check must read the
+/// page of the group's last byte. B's store is the group's third.
+#[test]
+fn codewrite_group_stack_upper_page() {
+    const SB: u32 = STACK - 0x100;
+    stack_case(
+        "group: stack, B in the upper page",
+        |ctx| {
+            add_code_range(SB, SB + 0x10, true);
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(esp + below(0x1004)), ecx)?;
+                a.mov(dword_ptr(esp + below(0x800)), ecx)?;
+                a.mov(dword_ptr(esp + below(STACK - SB - 1)), ecx)?;
+                a.mov(edx, SB)?;
+                a.jmp(edx)
+            })
+        },
+        SB,
+    );
+}
+
+/// B in the group's lower page (its highest store is a page above): the check must read the
+/// page of the group's first byte. B's store is the group's second.
+#[test]
+fn codewrite_group_stack_lower_page() {
+    const SB: u32 = STACK - 0x1010;
+    stack_case(
+        "group: stack, B in the lower page",
+        |ctx| {
+            add_code_range(SB, SB + 0x10, true);
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(esp + below(0x20)), ecx)?;
+                a.mov(dword_ptr(esp + below(STACK - SB - 1)), ecx)?;
+                a.mov(dword_ptr(esp + below(0x40)), ecx)?;
+                a.mov(edx, SB)?;
+                a.jmp(edx)
+            })
+        },
+        SB,
+    );
+}
+
+/// A store two pages from the first (past a group's span) keeps its own check, and B's page
+/// lies between the two: a group of all three, checked at its ends, would miss B.
+#[test]
+fn codewrite_group_stack_middle_page() {
+    const SB: u32 = STACK - 0x1100;
+    stack_case(
+        "group: stack, B between the far stores",
+        |ctx| {
+            add_code_range(SB, SB + 0x10, true);
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(esp + below(0x2004)), ecx)?;
+                a.mov(dword_ptr(esp + below(0x20)), ecx)?;
+                a.mov(dword_ptr(esp + below(STACK - SB - 1)), ecx)?;
+                a.mov(edx, SB)?;
+                a.jmp(edx)
+            })
+        },
+        SB,
+    );
+}
+
+/// Pushes writing B (a trampoline built on the stack): the first push's slot holds B's `ret`
+/// (eax = 0xC3), the second's B's imm32.
+#[test]
+fn codewrite_group_stack_pushes() {
+    const SB: u32 = STACK - 9;
+    stack_case(
+        "group: pushes",
+        |ctx| {
+            add_code_range(SB, SB + 0x10, true);
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(eax, 0xC3)?;
+                a.push(eax)?;
+                a.push(ecx)?;
+                a.add(esp, 8)?;
+                a.mov(edx, SB)?;
+                a.jmp(edx)
+            })
+        },
+        SB,
+    );
+}
+
+/// ebp as the root (a frame pointer the region didn't set: a block parameter of its own).
+#[test]
+fn codewrite_group_stack_ebp() {
+    const SB: u32 = STACK - 0x100;
+    stack_case(
+        "group: ebp",
+        |ctx| {
+            add_code_range(SB, SB + 0x10, true);
+            ctx.cpu.regs.ebp = STACK - 0x10;
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(ebp + below(0x80)), ecx)?;
+                a.mov(dword_ptr(ebp + below(STACK - 0x10 - SB - 1)), ecx)?;
+                a.mov(edx, SB)?;
+                a.jmp(edx)
+            })
+        },
+        SB,
+    );
+}
+
+/// A loop walking esp down a page and more, a group per pass (two stores 8 bytes apart); the
+/// last pass's lower store writes B's imm32, the earlier passes write 256 bytes apart above it.
+#[test]
+fn codewrite_group_stack_loop() {
+    const N: u32 = 20;
+    const SB: u32 = STACK - 0x100 * N + 0x10 - 1;
+    stack_case(
+        "group: loop",
+        |ctx| {
+            add_code_range(SB, SB + 0x10, true);
+            put(ctx, A, &|a| {
+                let mut l = a.create_label();
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(ebx, N)?;
+                a.set_label(&mut l)?;
+                a.sub(esp, 0x100)?;
+                a.mov(dword_ptr(esp + 0x18), ecx)?;
+                a.mov(dword_ptr(esp + 0x10), ecx)?;
+                a.dec(ebx)?;
+                a.jnz(l)?;
+                a.add(esp, (0x100 * N) as i32)?;
+                a.mov(edx, SB)?;
+                a.jmp(edx)
+            })
+        },
+        SB,
+    );
+}
+
+/// A root whose offsets wrap the address space (ebx = 0xFFFF_F000, ebx + B + 0x1001 = B + 1):
+/// the check's addresses wrap as the stores' do. (A group can't straddle 2^32 with both ends
+/// written: the top guest page holds the JIT's state slots.)
+#[test]
+fn codewrite_group_wrapping_root() {
+    case(
+        "group: wrapping root",
+        |ctx| {
+            ctx.cpu.regs.ebx = 0xFFFF_F000;
+            put(ctx, A, &|a| {
+                a.mov(ecx, dword_ptr(SRC))?;
+                a.mov(dword_ptr(ebx + (B + 0x1000 - 0x40) as i32), ecx)?;
+                a.mov(dword_ptr(ebx + (B + 0x1000 + 1) as i32), ecx)?;
                 to_b(a)
             })
         },
