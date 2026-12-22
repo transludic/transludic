@@ -3,6 +3,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "llvm_scalar.rs"]
+mod scalar;
+
 /// A block parameter and an i32 displacement, with the same wrapping
 /// semantics as the guest. Ignore dynamic indices and non-affine terms.
 pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
@@ -69,6 +72,7 @@ pub(super) fn stack_frame(b: &Block) -> bool {
 pub(super) struct Loop {
     count: u32,
     bounds: Bounds,
+    scalar: Option<scalar::Scalar>,
     forwarded: BTreeMap<usize, V>,
     spill: Option<(u32, i32)>,
     pub(super) unroll_bytes: bool,
@@ -174,9 +178,11 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         if streams.len() < 2 {
             return None;
         }
+        let scalar = scalar::Scalar::analyze(&b.ops, e, &streams);
         Some(Loop {
             count,
             bounds: Bounds::Streams(streams),
+            scalar,
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
             spill: None,
@@ -237,6 +243,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
     }
     let mut plan = Loop {
         count,
+        scalar: None,
         bounds: Bounds::Shared {
             root: root?,
             span: Span { lo, hi, stride },
@@ -413,6 +420,13 @@ impl Lx<'_> {
 
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
         let plan = self.loops.get(self.bi)?.as_ref()?;
+        if plan
+            .scalar
+            .as_ref()
+            .is_some_and(|slot| slot.loads.contains(&i))
+        {
+            return Some(format!("%range{}_held", self.bi));
+        }
         let source = *plan.forwarded.get(&i)?;
         // The raw SSA load is available only inside one straight-line
         // run of a Fixed block. A cloned window has its own value names.
@@ -486,6 +500,10 @@ impl Lx<'_> {
                 self.shared_check(e, &tag, &count, *root, span, plan.spill)
             }
         };
+        let fits = match &plan.scalar {
+            Some(scalar) => scalar.check(self, &tag, e, fits),
+            None => fits,
+        };
         let _ = writeln!(
             self.body,
             "  br i1 {fits}, label %{tag}_ok, label %{tag}_wrap, !prof !5"
@@ -499,6 +517,9 @@ impl Lx<'_> {
             self.r.pc, self.r.blocks[to].pc as i32
         );
         self.label(format!("{tag}_ok"));
+        if let Some(slot) = &plan.scalar {
+            slot.load(&mut self.body, &tag);
+        }
     }
 
     /// Several memory operands with one base can share an address calculation

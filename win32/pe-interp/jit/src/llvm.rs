@@ -1675,6 +1675,10 @@ impl Lx<'_> {
                     }
                 }
                 Op::Load { size, signed, addr } => {
+                    if let Some(value) = self.forwarded_load(v) {
+                        let _ = writeln!(self.body, "  {me} = add i32 {value}, 0");
+                        continue;
+                    }
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
                     let _ = writeln!(self.body, "  {me}l = load {t}, ptr {p}, align 1, !tbaa !4");

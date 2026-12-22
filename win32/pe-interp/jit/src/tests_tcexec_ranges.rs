@@ -689,3 +689,73 @@ fn counted_loop_invariant_spill() {
         );
     }
 }
+
+#[test]
+fn counted_x87_scalar_load() {
+    for (name, single, moving, clobber) in [
+        ("scalar_f32", true, false, false),
+        ("scalar_f64", false, false, false),
+        ("moving_scalar", false, true, false),
+        ("changed_scalar", true, false, true),
+    ] {
+        let size = if single { 4 } else { 8 };
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            for j in 0..4i32 {
+                if single {
+                    a.fld(dword_ptr(ebx + 16))?;
+                    a.fmul(dword_ptr(esi + 4 * j))?;
+                    a.fadd(dword_ptr(edi + 4 * j))?;
+                    a.fstp(dword_ptr(edi + 4 * j))?;
+                } else {
+                    a.fld(qword_ptr(ebx + 16))?;
+                    a.fmul(qword_ptr(esi + 8 * j))?;
+                    a.fadd(qword_ptr(edi + 8 * j))?;
+                    a.fstp(qword_ptr(edi + 8 * j))?;
+                }
+                if clobber && j == 1 {
+                    a.mov(dword_ptr(ebx + 16), 0x40000000)?;
+                }
+            }
+            if moving {
+                a.add(ebx, size)?;
+            }
+            a.add(esi, 4 * size)?;
+            a.add(edi, 4 * size)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        // Include a one-byte overlap on either end, an exact alias in
+        // a later iteration and disjoint intervals on both sides.
+        let offsets = [-size, 1 - size, 0, 4 * size, 12 * size - 1, 12 * size];
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            offsets.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.ebx = (DATA + 0xf0).wrapping_add_signed(offsets[k]);
+                    for j in 0..64 {
+                        if single {
+                            ctx.memory.write::<f32>(DATA + 8 * j, 2.0);
+                            ctx.memory.write::<f32>(DATA + 8 * j + 4, 1.0);
+                        } else {
+                            ctx.memory.write::<f64>(DATA + 8 * j, 2.0);
+                        }
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("_held = load"), !moving && !clobber);
+            },
+        );
+    }
+}
