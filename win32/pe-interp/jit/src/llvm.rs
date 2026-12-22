@@ -1610,14 +1610,15 @@ impl Lx<'_> {
             Some(cont) => {
                 // Only the fixed, empty-stack path has local physical slots.
                 // A callee can change both TOP and the control word. On a
-                // miss the CPU already holds its complete return state.
+                // miss the CPU already holds its complete return state. The control word is
+                // tested with the runtime's PC force ORed in, as the entry's hoisted guard.
                 if self.vmask & TC_LOCAL_ST != 0 {
                     let top = self.load_state(S_FTOP);
                     let cw = self.load_state(S_FCW);
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
                     let _ = writeln!(
                         self.body,
-                        "  {me}empty = icmp eq i32 {top}, 8\n  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain\n  br i1 {me}fixed, label %{ready}, label %{resume}, !prof !5"
+                        "  {me}empty = icmp eq i32 {top}, 8\n  {me}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}pg = zext i16 {me}pf to i32\n  {me}cwf = or i32 {cw}, {me}pg\n  {me}pc_rc = and i32 {me}cwf, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain\n  br i1 {me}fixed, label %{ready}, label %{resume}, !prof !5"
                     );
                     self.label(resume);
                     let _ = writeln!(

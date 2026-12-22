@@ -263,6 +263,9 @@ pub(crate) struct Loaded {
     pub(crate) pc_force: *mut u16,
     /// The stubs' count of calls to each of `EXTERNS`, in its order.
     pub(crate) calls: Vec<*mut u32>,
+    /// The function each of `EXTERNS`' stubs calls (`tcx_p_<name>`), in its order: `load` sets
+    /// it to the runtime's own (`extern_fns`); a test may point one elsewhere.
+    pub(crate) ptrs: Vec<*mut usize>,
 }
 
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
@@ -344,11 +347,13 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
     let slot = unsafe { dlsym(h, cb.as_ptr()) } as *mut usize;
     assert!(!slot.is_null(), "{name}: no tcx_cb");
     unsafe { *slot = callee as *const () as usize };
+    let mut ptrs = Vec::new();
     for ((name, ..), f) in EXTERNS.iter().zip(extern_fns()) {
         let n = CString::new(format!("tcx_p_{name}")).unwrap();
         let p = unsafe { dlsym(h, n.as_ptr()) } as *mut usize;
         assert!(!p.is_null(), "{name}: no tcx_p_{name}");
         unsafe { *p = f };
+        ptrs.push(p);
     }
     let fns = entries
         .iter()
@@ -385,6 +390,7 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
         count,
         pc_force,
         calls,
+        ptrs,
     })
 }
 
@@ -873,6 +879,9 @@ pub(crate) fn check_target(
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
+    // Every precision-control test in every module a test compiles reads the runtime's PC force
+    // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
+    crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
     inspect(&ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;

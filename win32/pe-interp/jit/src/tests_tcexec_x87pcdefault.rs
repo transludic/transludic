@@ -31,8 +31,8 @@ const THIRD_53: u64 = 0x3fd5_5555_5555_5555;
 
 /// Every precision-control test in `ll` (`and i32 x, 3840`: llvm.rs x87_pc; `and i32 x, 3584`:
 /// the windows' and the fixed loop's guards) is of the control word ORed with the force, and
-/// how many there are of each.
-fn pc_tests(ll: &str) -> (usize, usize) {
+/// how many there are of each. `check_target` runs it on every module the tcexec tests compile.
+pub(crate) fn pc_tests(ll: &str) -> (usize, usize) {
     let defs: std::collections::HashMap<&str, &str> = ll
         .lines()
         .filter_map(|l| l.trim().split_once(" = "))

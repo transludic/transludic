@@ -744,13 +744,15 @@ impl Lx<'_> {
     }
 
     // A second fast path inside the outlined copy. Keep it out of the
-    // ordinary PC=53 path, including its control-word test.
+    // ordinary PC=53 path, including its control-word test. PC = 24 is read with the runtime's
+    // PC force ORed in (`@tcir_x87_pc_force`, as the window guard and llvm.rs x87_pc): by
+    // default PC = 24 is ignored, so the mode is never 24-bit and the general copy runs.
     fn directed_window(&mut self, w: &Window) {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
             self.body,
-            "  %mode = and i32 {cw}, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
+            "  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %dpg = zext i16 %dpf to i32\n  %dcwf = or i32 {cw}, %dpg\n  %mode = and i32 %dcwf, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
             w.lower,
             w.upper - w.lower
         );

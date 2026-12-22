@@ -285,7 +285,10 @@ pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
     // boundary. Add one unit to the truncated magnitude for rounding
     // away from zero.
     // On a boundary, round_cw needs the exact residual to decide.
-    if cw & 0x300 == 0 && cw & 0xc00 != 0 {
+    // PC is read with the force ORed in (fpu_pc.rs x87_pc_force, as round_cw): by default
+    // PC = 24 is ignored and this path is never taken.
+    let forced = cw | crate::x87_pc_force();
+    if forced & 0x300 == 0 && cw & 0xc00 != 0 {
         let x = match op {
             0 => a + b,
             1 => a - b,
