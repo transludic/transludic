@@ -5826,6 +5826,11 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Rdtsc
                 | Mnemonic::Pushfd
                 | Mnemonic::Popfd
+                // pause: tc only. tc's hand-over is its loop head's spin check (Op::Spin, tc
+                // only) and the lowering of pause itself does nothing; a JIT region falls back
+                // on it, so the interpreter's pause hands the turn over (runtime spin_wait), as
+                // before tc IR lowered it (tests_codewrite codewrite_other_thread_at_hand_over).
+                | Mnemonic::Pause
                 // irops
                 | Mnemonic::Xadd
                 | Mnemonic::Cmpxchg
