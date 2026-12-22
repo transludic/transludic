@@ -38,19 +38,20 @@ const _: () = {
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
 // llvm.rs TC_FPU_*): st[0..8] as f64 bits at 56, st_top's low 32 bits at 120, on every target;
-// the control word (u16) where `tcir_fpu_cw_off` says (st_top is a usize: 130 natively, 126 on
-// wasm32; issue 2427), the condition codes (u16) just before it (llvm.rs TC_FPU_CC_FROM_CW).
+// the condition codes and control word (both u16) follow the pointer-sized st_top.
+// The control word is at 130 on 64-bit targets and 126 on wasm32 (issue 2427).
 const _: () = {
     use crate::fpu::FPU;
     use std::mem::offset_of;
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
     assert!(cfg!(target_endian = "little"));
+    assert!(offset_of!(FPU, st_top) + std::mem::size_of::<usize>() == offset_of!(FPU, cc));
     assert!(offset_of!(FPU, cc) + 2 == offset_of!(FPU, control));
 };
 
-/// The offset of the x87 control word in the CPU (`st`), which differs between targets: the
-/// compiled code (target-independent .ll) reads it from here (theseus-jit llvm.rs).
+/// Control word offset for compatibility with previously translated modules.
+/// New modules derive this from the target pointer size.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static tcir_fpu_cw_off: u64 =

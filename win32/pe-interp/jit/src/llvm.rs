@@ -1921,14 +1921,11 @@ fn tc_offset_ok(off: u32) -> bool {
         || (S_ST..S_ST + 64).contains(&off)
 }
 
-/// The runtime CPU's x87 fields (runtime tcir.rs asserts them on every target): st[0..8] as
-/// f64, st_top (a usize; its low 32 bits). The control word (u16) follows st_top, so it moves
-/// with the pointer width (130 natively, 126 on wasm32): the module reads its offset from the
-/// runtime's `@tcir_fpu_cw_off` (issue 2427). The condition codes (u16: the compares' C0-C3,
-/// fnstsw's) sit just before it (`TC_FPU_CC_FROM_CW`, asserted there too).
+/// The runtime asserts this layout. The condition codes follow the
+/// pointer-sized TOP, then the two-byte control word. A pointer GEP
+/// uses the build target's width even when tc runs on a different host.
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
-pub const TC_FPU_CC_FROM_CW: i64 = -2;
 
 /// The guest and x86-64 have identical SSE NaN semantics. Tie the first
 /// input to the destination so even commutative ops keep the first NaN's
@@ -2350,9 +2347,6 @@ fn module_tc_inner(
     if regions.iter().any(|r| vec_mask(r) & TC_MM != 0) {
         s += "@tcir_mmx_off = external global i64\n@tcir_mmx_stride = external global i64\n";
     }
-    if regions.iter().any(|r| vec_mask(r) & TC_X87 != 0) {
-        s += "@tcir_fpu_cw_off = external global i64\n";
-    }
     if let Some(sites) = sites {
         for pc in sites
             .values()
@@ -2677,7 +2671,7 @@ fn emit_with<'a>(
         if vmask & TC_X87 != 0 {
             let _ = writeln!(
                 entry,
-                "  %fcwo = load i64, ptr @tcir_fpu_cw_off, align 8\n  %fcwb = getelementptr inbounds i8, ptr %st, i64 %fcwo\n  %fccb = getelementptr inbounds i8, ptr %fcwb, i64 {TC_FPU_CC_FROM_CW}"
+                "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1\n  %fcwb = getelementptr inbounds i16, ptr %fccb, i32 1"
             );
         }
         vec_copy(&mut entry, vmask, true, "vin");
