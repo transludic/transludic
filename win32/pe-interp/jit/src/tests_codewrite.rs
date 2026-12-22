@@ -126,9 +126,19 @@ fn compile(ctx: &Context, heads: &[u32]) {
             j.map.remove(h);
             j.fast[crate::fast_slot(*h)] = (0, 0);
         }
+        // One batch (heads reached through a register share a module: `case` checks it), then
+        // alone each head another's region runs (issue 2742): these tests enter each head
+        // through its own region.
         j.pending = want.clone();
         j.compile_batch(ctx);
         j.collect(true);
+        for &h in &want {
+            if !matches!(j.map.get(&h), Some(Ent::Done(_))) {
+                j.pending = vec![h];
+                j.compile_batch(ctx);
+                j.collect(true);
+            }
+        }
         for h in &want {
             assert!(
                 matches!(j.map.get(h), Some(Ent::Done(_))),
@@ -208,6 +218,31 @@ fn case(
                         for h in &never {
                             j.map.insert(*h, Ent::Never);
                             j.fast[crate::fast_slot(*h)] = (0, 0);
+                        }
+                        // Each live module counts its live regions (`retire` drops a module
+                        // with its last one: B retired stale leaves A's module live).
+                        let module = |h: &u32| match j.map.get(h) {
+                            Some(&Ent::Done(i)) => j.regions[i].as_ref().map(|r| r.module),
+                            _ => None,
+                        };
+                        for h in &heads {
+                            let Some(m) = module(h) else { continue };
+                            let live = j.regions.iter().flatten().filter(|r| r.module == m);
+                            assert_eq!(
+                                j.mods.get(&m).map(|m| m.1 as usize),
+                                Some(live.count()),
+                                "{name}: round {k}: {h:#x}'s module isn't counted live"
+                            );
+                        }
+                        // The first round compiles A and B (reached through a register) in one
+                        // module: B retired, A runs on from it.
+                        if k == 0 && heads.len() > 1 {
+                            let (a, b) = (heads.first(), heads.last());
+                            assert!(
+                                module(a.unwrap()).is_some()
+                                    && module(a.unwrap()) == module(b.unwrap()),
+                                "{name}: A and B in different modules"
+                            );
                         }
                     });
                     let before: Vec<u64> = ran.iter().map(|&h| execs(h)).collect();
