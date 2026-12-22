@@ -200,6 +200,41 @@ fn tc_rep_movsd_short() {
     }
 }
 
+/// The same register can be overwritten across a call. Its previous
+/// value is a size hint only. Exercise a hit, a miss and a zero count.
+#[test]
+fn tc_rep_movsd_count_hint() {
+    use crate::tests_tcexec_fns::{CODE, SPAN, check_ir};
+    let (name, body) = case("repeat copy length after a call", |a| {
+        a.mov(ebx, 7)?;
+        a.mov(ecx, ebx)?;
+        a.rep().movsd()?;
+        a.call((CODE + SPAN) as u64)?;
+        a.mov(ecx, ebx)?;
+        a.rep().movsd()?;
+        a.ret()
+    });
+    let (_, callee) = case("change saved count", |a| {
+        a.mov(ebx, edx)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_rep_movsd_count_hint",
+        vec![fun(&name, body, vec![callee])],
+        3,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.edx = [7, 9, 0][k];
+                ctx.cpu.regs.esi = DATA;
+                ctx.cpu.regs.edi = DATA + 128;
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("words = load <").count(), 2),
+    );
+}
+
 /// tc's coverage columns: a rep movs or rep stos is one helper call, whatever it copies, in the
 /// block it is in; a repe cmps stays a loop, with no helper.
 ///   0x1000: rep movsd / rep stosb / ret

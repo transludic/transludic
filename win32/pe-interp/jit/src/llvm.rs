@@ -1205,6 +1205,38 @@ impl Lx<'_> {
         self.label(no);
     }
 
+    /// A register can carry a recurring copy size across a call. Only
+    /// try a size observed in this same register at another MOVSD in
+    /// the function. The runtime guard checks ECX again at every site.
+    fn movsd_count(&self, value: V) -> Option<u32> {
+        let ops = &self.r.blocks[self.bi].ops;
+        let k = match ops[value as usize] {
+            Op::Const(n @ 1..=16) => return Some(n),
+            Op::Param(k @ (3..=5 | 7)) => k as usize,
+            _ => return None,
+        };
+        let mut hint = None;
+        for b in &self.r.blocks {
+            for op in &b.ops {
+                if let Op::RepStr {
+                    movs: true,
+                    size: 4,
+                    seg: 3,
+                    state,
+                } = op
+                    && let Op::Const(n @ 1..=16) = b.ops[state[1] as usize]
+                    && matches!(b.ops[state[k] as usize], Op::Const(x) if x == n)
+                {
+                    if hint.is_some_and(|old| old != n) {
+                        return None;
+                    }
+                    hint = Some(n);
+                }
+            }
+        }
+        hint
+    }
+
     /// Load the entire short vector before storing it so destination-below-
     /// source overlap works. A fixed vector yields wide moves even on
     /// generic targets that lower memmove to scalar copies. Commit state
@@ -1855,7 +1887,7 @@ impl Lx<'_> {
                         && *size == 4
                         && *seg == 3
                         && self.tc.is_some()
-                        && let Op::Const(count @ 1..=16) = b.ops[state[1] as usize]
+                        && let Some(count) = self.movsd_count(state[1])
                     {
                         self.small_movsd(state, count, &me);
                         continue;
