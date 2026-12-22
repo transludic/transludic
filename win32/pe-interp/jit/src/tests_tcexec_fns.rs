@@ -184,6 +184,10 @@ pub(crate) struct Fun {
     /// compare before each of these addresses, and how many of the runs must leave there
     /// (EXIT_GUARD), in the state the interpreter reaches it in; the other runs return.
     pub site: Option<(Vec<(u32, Vec<front::ByteCheck>)>, usize)>,
+    /// Enter at this block start (its index among the function's blocks) instead of the
+    /// function's own address, the compiled function and the interpreter alike: tc's dispatch
+    /// enters a function at any block (front::tcfn::lower's entries).
+    pub enter: usize,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -204,6 +208,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         count: None,
         writable: false,
         site: None,
+        enter: 0,
     }
 }
 
@@ -865,7 +870,17 @@ pub(crate) fn check_target(
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for ((f, starts), (&e, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+    for ((f, starts), (&at, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+        let e = *starts
+            .iter()
+            .nth(f.enter)
+            .unwrap_or_else(|| panic!("{}: no block {}", f.name, f.enter));
+        assert!(
+            f.enter == 0 || e != at,
+            "{}: block {} is the start",
+            f.name,
+            f.enter
+        );
         let mut left = 0;
         for k in 0..runs {
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
@@ -2432,6 +2447,7 @@ fn tc_jump_table() {
         count: None,
         writable: false,
         site: None,
+        enter: 0,
     }];
     check("tc_jump_table", cases, 32);
 }
