@@ -220,9 +220,9 @@ impl Window {
     }
 
     /// Single-precision inputs and checked x87 live-ins. Every
-    /// intermediate therefore has at most 24 significant bits after chopping.
+    /// intermediate therefore has at most 24 significant bits after directed rounding.
     /// No writes until after the last operation that could restart the window.
-    fn chop_candidate(&self, ops: &[Op]) -> bool {
+    fn directed_candidate(&self, ops: &[Op]) -> bool {
         let mut count = 0;
         let mut stored = false;
         for op in &ops[self.range.clone()] {
@@ -527,7 +527,7 @@ fn windows(ops: &[Op]) -> Vec<Window> {
 /// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
 pub(super) struct Stack {
-    chop: bool,
+    directed: bool,
     base: String,
     delta: i32,
     slots: BTreeMap<i32, (String, bool)>,
@@ -688,7 +688,7 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
-                chop: false,
+                directed: false,
                 base: base.into(),
                 delta: top,
                 slots: BTreeMap::new(),
@@ -739,12 +739,12 @@ impl Lx<'_> {
 
     // A second fast path inside the outlined copy. Keep it out of the
     // ordinary PC=53 path, including its control-word test.
-    fn chop_window(&mut self, w: &Window) {
+    fn directed_window(&mut self, w: &Window) {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
             self.body,
-            "  %mode = and i32 {cw}, 3840\n  %chop = icmp eq i32 %mode, 3072\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %chop, %room\n  br i1 %use, label %single, label %general",
+            "  %mode = and i32 {cw}, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
             w.lower,
             w.upper - w.lower
         );
@@ -754,7 +754,7 @@ impl Lx<'_> {
             "  %idx = zext i32 {top} to i64\n  %base = getelementptr double, ptr %vst, i64 %idx"
         );
         let mut stack = Stack {
-            chop: true,
+            directed: true,
             base: "%base".into(),
             delta: 0,
             slots: BTreeMap::new(),
@@ -796,7 +796,7 @@ impl Lx<'_> {
     /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
     /// which case the sign of its residual decides (runtime round_cw).
     /// Restart on exceptional values before any memory or state writes.
-    fn chop_result(&mut self, me: &str, op: FOp, a: &str, b: &str) -> String {
+    fn directed_result(&mut self, me: &str, op: FOp, a: &str, b: &str) -> String {
         let good = self.fresh("finite");
         let mask = -(1i64 << (53 - 24));
         let _ = writeln!(
@@ -811,7 +811,7 @@ impl Lx<'_> {
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
         );
         self.label(good);
-        let bits = if matches!(op, FOp::Div | FOp::DivR) {
+        if matches!(op, FOp::Div | FOp::DivR) {
             // As in tcir_x87, clearing the low bits is exact between
             // boundaries. At a boundary the quotient needs its residual.
             let interior = self.fresh("interior");
@@ -820,14 +820,18 @@ impl Lx<'_> {
                 "  {me}lo = and i64 {me}bits, 536870911\n  {me}inside = icmp ne i64 {me}lo, 0\n  br i1 {me}inside, label %{interior}, label %general, !prof !5"
             );
             self.label(interior);
-            format!("{me}bits")
-        } else if op == FOp::Mul {
-            format!("{me}bits")
-        } else {
+        }
+        // Round upward by adding the low-bit mask to a positive value
+        // before truncating. Negative values still round toward zero.
+        let _ = writeln!(
+            self.body,
+            "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 %ceil, {me}pos"
+        );
+        if matches!(op, FOp::Add | FOp::Sub | FOp::SubR) {
             // TwoSum, as in runtime fpu_pc::add_slow. SubR has already
-            // swapped a and b. An error opposite in sign to the rounded
-            // sum means its magnitude was rounded up. Subtracting one
-            // before masking affects only an exact 24-bit boundary.
+            // swapped a and b. On a boundary, correct toward zero for a
+            // negative magnitude error and away for a positive one. The
+            // one-bit adjustments have no effect between boundaries.
             let rhs = if op == FOp::Add {
                 b.to_owned()
             } else {
@@ -846,14 +850,20 @@ impl Lx<'_> {
   {me}relative = xor i64 {me}sign, {me}ebits
   {me}delta = bitcast i64 {me}relative to double
   {me}above = fcmp olt double {me}delta, 0.0
-  {me}step = zext i1 {me}above to i64
-  {me}adjusted = sub i64 {me}bits, {me}step"#
+  {me}below = fcmp ogt double {me}delta, 0.0
+  {me}down = sext i1 {me}above to i64
+  {me}up = select i1 {me}below, i64 536870912, i64 536870911
+  {me}offset = select i1 {me}away, i64 {me}up, i64 {me}down"#
             );
-            format!("{me}adjusted")
-        };
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}offset = select i1 {me}away, i64 536870911, i64 0"
+            );
+        }
         let _ = writeln!(
             self.body,
-            "  {me}high = and i64 {bits}, {mask}\n  {me}cut = bitcast i64 {me}high to double"
+            "  {me}rounded = add i64 {me}bits, {me}offset\n  {me}high = and i64 {me}rounded, {mask}\n  {me}cut = bitcast i64 {me}high to double"
         );
         format!("{me}cut")
     }
@@ -873,8 +883,8 @@ impl Lx<'_> {
         // so its input arguments and the values it computes have their usual names.
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
-        if w.chop_candidate(&self.r.blocks[self.bi].ops) {
-            self.chop_window(&w);
+        if w.directed_candidate(&self.r.blocks[self.bi].ops) {
+            self.directed_window(&w);
         }
         self.ops(w.range.clone(), None);
         let _ = writeln!(
@@ -931,7 +941,7 @@ impl Lx<'_> {
             "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
         );
         let mut stack = Stack {
-            chop: false,
+            directed: false,
             base: format!("%{id}base"),
             delta: 0,
             slots: BTreeMap::new(),
@@ -1044,18 +1054,24 @@ impl Lx<'_> {
             X87::St0F32 => {
                 let v = st.get(self, 0);
                 let _ = writeln!(self.body, "  {me}f = fptrunc double {v} to float");
-                if st.chop {
+                if st.directed {
                     // Handle overflow and the single subnormal range too.
-                    // Step back one float if nearest rounds away from zero.
+                    // As in fpu_pc::f32_slow, correct an inexact cast by
+                    // one float if it rounded in the wrong direction.
                     let _ = writeln!(
                         self.body,
                         r#"  {me}back = fpext float {me}f to double
   {me}rounded = call double @llvm.fabs.f64(double {me}back)
   {me}abs = call double @llvm.fabs.f64(double {v})
   {me}above = fcmp ogt double {me}rounded, {me}abs
-  {me}step = zext i1 {me}above to i32
+  {me}below = fcmp olt double {me}rounded, {me}abs
+  {me}pos = fcmp ogt double {v}, 0.0
+  {me}away = and i1 %ceil, {me}pos
+  {me}down = sext i1 {me}above to i32
+  {me}up = zext i1 {me}below to i32
+  {me}step = select i1 {me}away, i32 {me}up, i32 {me}down
   {me}bits = bitcast float {me}f to i32
-  {me} = sub i32 {me}bits, {me}step"#
+  {me} = add i32 {me}bits, {me}step"#
                     );
                 } else {
                     let _ = writeln!(self.body, "  {me} = bitcast float {me}f to i32");
@@ -1086,8 +1102,8 @@ impl Lx<'_> {
                     FOp::Div | FOp::DivR => "fdiv",
                 };
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
-                let result = if st.chop {
-                    self.chop_result(me, op, &a, &b)
+                let result = if st.directed {
+                    self.directed_result(me, op, &a, &b)
                 } else {
                     format!("{me}r")
                 };
