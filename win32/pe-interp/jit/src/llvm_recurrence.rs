@@ -8,6 +8,10 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Value {
     Reg(usize),
+    // AX written, EAX high half unchanged. AH after shifting by 8.
+    Ax(u32),
+    Ah(u32),
+    Comparison,
     Const(u32),
     Sp(i32),
     Ret,
@@ -444,5 +448,329 @@ replay:"#
         lx.cur = "replay".into();
         args[0] = "%shift_n".into();
         args[6] = "%shift_sp".into();
+    }
+}
+
+// A stack-passed f64 can implement the same recurrence. Record the complete
+// sequence of x87 and memory effects, normalizing addresses relative to the
+// original ESP. For each possible comparison result, prove the branch, the
+// register transfers and the sole slot used. No private register ABI is
+// assumed. The exact path stays available for every other entry state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    Load(Value),
+    Store(Value),
+    Compare(Value),
+    SetCc,
+    ReadCc,
+    ReadTop,
+    Pop,
+    Arithmetic(FOp, Value),
+    ReturnAddress,
+}
+
+fn effects(ops: &[Op], regs: State, cc: u32) -> Option<(Vec<Value>, Vec<Effect>)> {
+    use Effect::*;
+    let mut trace = Vec::new();
+    let mut values = Vec::with_capacity(ops.len());
+    for op in ops {
+        let v = |i: V| values[i as usize];
+        let value = match *op {
+            Op::Param(k) => regs[k as usize],
+            Op::Const(k) => Const(k),
+            Op::Bin(op, a, b) => match (op, v(a), v(b)) {
+                (Bin::And, Reg(0), Const(0xffff0000)) => Ax(0),
+                (Bin::Or, Ax(x), Const(y)) if y <= 0xffff => Ax(x | y),
+                (Bin::ShrU, Ax(x), Const(8)) => Ah(x >> 8),
+                (Bin::And, Ah(x), Const(y)) if y <= 0xff => Const(x & y),
+                (Bin::And, Const(x), Const(y)) => Const(x & y),
+                (Bin::Or, Const(x), Const(y)) => Const(x | y),
+                (Bin::Shl, Const(x), Const(y)) if y < 32 => Const(x << y),
+                (Bin::ShrU, Const(x), Const(y)) if y < 32 => Const(x >> y),
+                (Bin::Eq, Const(x), Const(y)) => Const((x == y) as u32),
+                (Bin::Ne, Const(x), Const(y)) => Const((x != y) as u32),
+                _ => Value::bin(op, v(a), v(b))?,
+            },
+            Op::Eqz(a) => match v(a) {
+                Const(x) => Const((x == 0) as u32),
+                ReturnedFlags => return None,
+                _ => Bits(1),
+            },
+            Op::Popcnt(a) => match v(a) {
+                Const(x) => Const(x.count_ones()),
+                ReturnedFlags => return None,
+                _ => Bits(63),
+            },
+            Op::Load { size: 4, addr, .. } if v(addr) == Sp(0) => {
+                trace.push(ReturnAddress);
+                Ret
+            }
+            Op::StoreState(S_FCC, a) if v(a) == Comparison => {
+                trace.push(SetCc);
+                Bits(0)
+            }
+            Op::LoadState(S_FCC) => {
+                trace.push(ReadCc);
+                Const(cc)
+            }
+            Op::LoadState(S_FTOP) => {
+                trace.push(ReadTop);
+                Const(8)
+            }
+            Op::X87(x) => {
+                trace.push(match x {
+                    X87::LoadF64(a) => Load(v(a)),
+                    X87::StoreF64(a) => Store(v(a)),
+                    X87::Com(FSrc::Mem64(a)) => Compare(v(a)),
+                    X87::Pop => Pop,
+                    X87::Arith(op, 0, FSrc::Mem64(a)) => Arithmetic(op, v(a)),
+                    _ => return None,
+                });
+                Comparison
+            }
+            _ => return None,
+        };
+        values.push(value);
+    }
+    Some((values, trace))
+}
+
+pub(super) struct FloatPlan {
+    pub(super) first: usize,
+    last: B,
+    next: i32,
+    one: u32,
+    two: u32,
+}
+
+pub(super) fn floating(r: &Region) -> Option<FloatPlan> {
+    use Effect::*;
+    if r.split
+        || r.blocks.len() != 5
+        || r.blocks
+            .iter()
+            .filter(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+            .count()
+            != 2
+    {
+        return None;
+    }
+    let block = |i: B| r.blocks[i as usize].ops.as_slice();
+    let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1;
+    let [
+        ops @ ..,
+        Op::BrIf(cond, Target::Block(rec)),
+        Op::Br(Target::Block(base)),
+    ] = block(entry)
+    else {
+        return None;
+    };
+    if rec.poll.is_some() || base.poll.is_some() {
+        return None;
+    }
+    let mut initial = std::array::from_fn(Reg);
+    initial[6] = Sp(0);
+    initial[8] = Const(0);
+    // Less than the threshold must take the base edge. Greater and equal
+    // must recurse, independent of EAX's high word and all other registers.
+    let path = |cc, edge: &Edge, branch| {
+        let (v, trace) = effects(ops, initial, cc)?;
+        let [
+            Load(Sp(4)),
+            Compare(Const(two)),
+            SetCc,
+            Pop,
+            ReadCc,
+            ReadTop,
+        ] = trace[..]
+        else {
+            return None;
+        };
+        (v[*cond as usize] == Const(branch)).then(|| (two, edge.args.map(|k| v[k as usize])))
+    };
+    let (two, leaf) = path(0x100, base, 0)?;
+    let finish = |i, regs| {
+        let [ops @ .., Op::Br(Target::Out(exit))] = block(i) else {
+            return None;
+        };
+        let (v, trace) = effects(ops, regs, 0)?;
+        let state = exit.state.map(|k| v[k as usize]);
+        let mut restored = initial;
+        restored[0] = Ax(0x100);
+        restored[6] = Sp(4);
+        restored[8] = state[8];
+        (exit.kind == EXIT_RET
+            && v[exit.pc as usize] == Ret
+            && state == restored
+            && state[8].bits() & !FLAGS == 0)
+            .then_some(trace)
+    };
+    let [Load(Const(one)), ReturnAddress] = finish(base.to, leaf)?[..] else {
+        return None;
+    };
+    // Loading the threshold has already proved the page readable.
+    if one >> 12 != two >> 12 || one & 4095 > 4088 || two & 4095 > 4088 {
+        return None;
+    }
+    let call = |i, regs| {
+        let [ops @ .., Op::Call(c)] = block(i) else {
+            return None;
+        };
+        let (v, trace) = effects(ops, regs, 0)?;
+        let state = c.exit.state.map(|k| v[k as usize]);
+        let mut expected = initial;
+        expected[0] = state[0];
+        expected[6] = Sp(-16);
+        expected[8] = state[8];
+        if state != expected
+            || !matches!(state[0], Ax(_))
+            || !matches!(ops[c.exit.pc as usize], Op::Const(t) if t==r.pc)
+        {
+            return None;
+        }
+        Some((c.cont?, c.exit.next, trace))
+    };
+    let mut callee = initial;
+    callee[0] = Ax(0x100);
+    callee[6] = Sp(-16);
+    callee[8] = ReturnedFlags;
+    let (mid, _, first) = call(rec.to, path(0, rec, 1)?.1)?;
+    // The guard reads the argument again after the first child argument
+    // store. Prove the same address even on the unordered path, so it
+    // cannot overwrite a NaN with an otherwise foldable argument.
+    if call(rec.to, path(0x4000, rec, 1)?.1)?.2 != first
+        || call(rec.to, path(0x4500, rec, 1)?.1)?.2 != first
+        || first
+            != [
+                Load(Sp(4)),
+                Arithmetic(FOp::Sub, Const(two)),
+                Store(Sp(-16)),
+                Pop,
+            ]
+    {
+        return None;
+    }
+    let (last, next, second) = call(mid, callee)?;
+    if second
+        != [
+            Store(Sp(-8)),
+            Pop,
+            Load(Sp(4)),
+            Arithmetic(FOp::Sub, Const(one)),
+            Store(Sp(-16)),
+            Pop,
+        ]
+        || finish(last, callee)? != [Arithmetic(FOp::Add, Sp(-8)), ReturnAddress]
+    {
+        return None;
+    }
+    Some(FloatPlan {
+        first: rec.to as usize,
+        last,
+        next: next as i32,
+        one,
+        two,
+    })
+}
+
+impl FloatPlan {
+    // Enter after the real argument push. Both subcalls use the same
+    // addresses. The second completely replaces the first and descends
+    // one level further. Its final leaf sets C0 and AX and every return
+    // preserves them. Run the original outer epilogue to set the flags.
+    pub(super) fn emit(&self, lx: &mut Lx<'_>) {
+        let top = lx.load_state(S_FTOP);
+        let cw = lx.load_state(S_FCW);
+        let Self {
+            one,
+            two,
+            next,
+            last,
+            ..
+        } = *self;
+        let pc = lx.r.pc as i32;
+        let page = two >> 12;
+        let _ = writeln!(
+            lx.body,
+            r#"  %primary = icmp eq i32 %pc_in, {pc}
+  %empty = icmp eq i32 {top}, 8
+  %mode = and i32 {cw}, 3584
+  %nearest = icmp eq i32 %mode, 512
+  %plain = and i1 %empty, %nearest
+  %start = and i1 %primary, %plain
+  %page = lshr i32 %e6, 12
+  %apart = icmp ne i32 %page, {page}
+  %offset = and i32 %e6, 4095
+  %whole = icmp ule i32 %offset, 4084
+  %stack = and i1 %apart, %whole
+  %check = and i1 %stack, %start
+  br i1 %check, label %constants, label %calls
+constants:
+  %onep = getelementptr i8, ptr %mem, i64 {one}
+  %twop = getelementptr i8, ptr %mem, i64 {two}
+  %one = load double, ptr %onep, align 1, !tbaa !4
+  %two = load double, ptr %twop, align 1, !tbaa !4
+  %unit = fcmp oeq double %one, 1.0
+  %pair = fcmp oeq double %two, 2.0
+  %steps = and i1 %unit, %pair
+  %sp64 = zext i32 %e6 to i64
+  %sp = getelementptr i8, ptr %mem, i64 %sp64
+  %argp = getelementptr i8, ptr %sp, i64 4
+  %arg = load double, ptr %argp, align 1, !tbaa !4
+  %lo = fcmp oge double %arg, 2.0
+  %hi = fcmp ole double %arg, 65.0
+  %small = and i1 %lo, %hi
+  %candidate = and i1 %steps, %small
+  br i1 %candidate, label %bounds, label %calls
+bounds:
+  %n = fptoui double %arg to i32
+  %back = uitofp i32 %n to double
+  %integer = fcmp oeq double %back, %arg
+  %depth = sub i32 %n, 1
+  %room = call i32 @tcir_recursion_room(ptr %st)
+  %fits = icmp ule i32 %depth, %room
+  %bytes = mul i32 %depth, 20
+  %same = icmp uge i32 %offset, %bytes
+  %space = and i1 %fits, %same
+  %fold = and i1 %integer, %space
+  br i1 %fold, label %bottom, label %calls
+bottom:
+  %low = sub i32 %e6, %bytes
+  %addr = zext i32 %low to i64
+  %leaf = getelementptr i8, ptr %mem, i64 %addr
+  br label %recurrence
+recurrence:
+  %i = phi i32 [ 1, %bottom ], [ %inc, %recurrence ]
+  %older = phi double [ %one, %bottom ], [ %prev, %recurrence ]
+  %prev = phi double [ %one, %bottom ], [ %value, %recurrence ]
+  %frame = phi ptr [ %leaf, %bottom ], [ %up, %recurrence ]
+  store i32 {next}, ptr %frame, align 1, !tbaa !4
+  %param = getelementptr i8, ptr %frame, i64 4
+  %fi = uitofp i32 %i to double
+  store double %fi, ptr %param, align 1, !tbaa !4
+  %tmp = getelementptr i8, ptr %frame, i64 12
+  store double %older, ptr %tmp, align 1, !tbaa !4
+  %up = getelementptr i8, ptr %frame, i64 20
+  %value = fadd double %prev, %older
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, %n
+  br i1 %done, label %finish, label %recurrence
+finish:
+  %slot = getelementptr double, ptr %vst, i64 7
+  store double %prev, ptr %slot, align 8, !tbaa !2
+  %high = and i32 %e0, -65536
+  %ax = or i32 %high, 256
+  %adjusted = sub i32 %e6, 16"#
+        );
+        lx.cur = "finish".into();
+        lx.store_state(S_FTOP, "7");
+        lx.store_state(S_FCC, "256");
+        lx.store_state(param_off(0), "%ax");
+        let mut args: Vec<_> = (0..NP).map(|k| format!("%e{k}")).collect();
+        args[0] = "%ax".into();
+        args[6] = "%adjusted".into();
+        args[8] = "0".into();
+        lx.edge(last, args);
+        lx.label("calls".into());
     }
 }

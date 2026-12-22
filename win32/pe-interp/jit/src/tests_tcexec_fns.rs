@@ -2882,3 +2882,68 @@ fn tc_overlapping_jump_tables() {
         },
     );
 }
+
+#[test]
+fn tc_x87_recurrence() {
+    let cases = (0..3)
+        .map(|variant| {
+            let body = b(move |a| {
+                let mut entry = a.create_label();
+                let mut rec = a.create_label();
+                a.set_label(&mut entry)?;
+                a.fld(qword_ptr(esp + 4))?;
+                a.sub(esp, 8)?;
+                a.fcomp(qword_ptr(DATA + 8))?;
+                a.fnstsw(ax)?;
+                a.test(ah, 5)?;
+                if variant == 1 {
+                    a.mov(edx, eax)?;
+                }
+                a.jp(rec)?;
+                a.fld(qword_ptr(DATA))?;
+                a.add(esp, 8)?;
+                a.ret()?;
+                a.set_label(&mut rec)?;
+                a.fld(qword_ptr(esp + 12))?;
+                a.sub(esp, 8)?;
+                a.fsub(qword_ptr(DATA + 8))?;
+                a.fstp(qword_ptr(esp))?;
+                a.call(entry)?;
+                a.fstp(qword_ptr(esp + 8))?;
+                if variant == 2 {
+                    a.inc(dword_ptr(DATA + 16))?;
+                }
+                a.fld(qword_ptr(esp + 20))?;
+                a.fsub(qword_ptr(DATA))?;
+                a.fstp(qword_ptr(esp))?;
+                a.call(entry)?;
+                a.fadd(qword_ptr(esp + 8))?;
+                a.add(esp, 8)?;
+                a.add(esp, 8)?;
+                a.ret()
+            });
+            fun(&format!("x87 recurrence {variant}"), body, vec![])
+        })
+        .collect();
+    check_ir(
+        "tc_x87_recurrence",
+        cases,
+        12,
+        &Hooks {
+            prep: &|k, ctx| {
+                let stack_at = if k == 11 { STACK + 20 } else { STACK - 16 };
+                ctx.cpu.regs.esp = stack_at;
+                ctx.cpu.fpu.st_top = if k == 10 { 7 } else { 8 };
+                ctx.cpu.fpu.control = if k == 9 { 0x087f } else { 0x027f };
+                ctx.memory.write::<u32>(stack_at, DONE);
+                ctx.memory
+                    .write::<f64>(stack_at + 4, if k == 8 { 6.25 } else { k as f64 });
+                ctx.memory.write::<f64>(DATA, if k == 7 { 1.5 } else { 1. });
+                ctx.memory.write::<f64>(DATA + 8, 2.);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("call i32 @tcir_recursion_room(").count(), 1),
+    );
+}

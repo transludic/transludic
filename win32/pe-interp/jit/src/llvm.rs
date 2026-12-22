@@ -2344,6 +2344,12 @@ fn emit_with<'a>(
         }
         _ => (None, None),
     };
+    let floating = if matches!(mode, EntryMode::Windows) {
+        recurrence::floating(r)
+            .filter(|_| tc.and_then(|f| f(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
+    } else {
+        None
+    };
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
         let ops = &r.blocks[bi].ops;
@@ -2392,7 +2398,7 @@ fn emit_with<'a>(
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
-                lx.windowed_block()
+                lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
             _ => lx.ops(0..ops.len(), None),
         }

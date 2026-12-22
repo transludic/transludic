@@ -726,13 +726,18 @@ impl Lx<'_> {
         }
     }
 
-    pub(super) fn windowed_block(&mut self) {
+    pub(super) fn windowed_block(&mut self, floating: Option<&recurrence::FloatPlan>) {
         let ops = &self.r.blocks[self.bi].ops;
         let mut start = 0;
         for w in windows(ops) {
             self.ops(start..w.range.start, None);
             start = w.range.end;
             self.window(w);
+        }
+        if let Some(plan) = floating {
+            self.ops(start..ops.len() - 1, None);
+            plan.emit(self);
+            start = ops.len() - 1;
         }
         self.ops(start..ops.len(), None);
     }
