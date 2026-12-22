@@ -1716,6 +1716,11 @@ pub fn ReadFile(
     }
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
+    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToRead, true) {
+        drop(kernel32);
+        super::set_last_error(998); // ERROR_NOACCESS (kernel32 tests file.c 3538-3584)
+        return false;
+    }
     let Some(buf) = crate::guest::bytes_mut(
         &mut ctx.memory,
         lpBuffer.addr,
@@ -1819,6 +1824,11 @@ pub fn WriteFile(
     // Wine: with an OVERLAPPED the write is at its Offset/OffsetHigh, and Internal/InternalHigh
     // receive the status and the count (see ReadFile).
     let offset = overlapped_pos(ctx, lpOverlapped.addr, true);
+    // Wine: dlls/kernelbase/file.c WriteFile: `if (result) *result = 0;` before NtWriteFile, so
+    // a failed write reports 0 bytes (kernel32 tests file.c 3519-3536).
+    if lpNumberOfBytesWritten.addr != 0 {
+        let _ = lpNumberOfBytesWritten.write(&mut ctx.memory, 0);
+    }
     // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
     // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
     // result isn't NULL (a bad one faults: guest::bad_pointer).
@@ -1891,6 +1901,13 @@ pub fn WriteFile(
     };
     if !file_access_allows(hFile, true) {
         return 0; // (its error set)
+    }
+    // Wine: dlls/ntdll/unix/file.c NtWriteFile: virtual_check_buffer_for_read fails,
+    // STATUS_INVALID_USER_BUFFER (kernel32 tests file.c 3512-3536).
+    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+        drop(kernel32);
+        super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
+        return 0;
     }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
@@ -2021,6 +2038,13 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let Ok(pos) = file.stream_position() else {
         return false;
     };
+    let len = file.seek(std::io::SeekFrom::End(0)).unwrap_or(pos);
+    let _ = file.seek(std::io::SeekFrom::Start(pos));
+    if let Some(code) = super::k32file3::shrink_refusal(hFile.to_raw(), len, pos) {
+        drop(kernel32);
+        super::set_last_error(code);
+        return false;
+    }
     let ok = file.set_len(pos).is_ok();
     drop(kernel32);
     if ok {

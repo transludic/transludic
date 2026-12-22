@@ -1,6 +1,7 @@
 //! kernel32/tests/file.c fixes (coverage topic k32file3): FindFirstFile's wildcard table
 //! (test_FindFirstFile_wildcards), MoveFile onto a wildcard name, CreateFile's error codes for
-//! a directory named with a trailing backslash and for a colon inside a path.
+//! a directory named with a trailing backslash and for a colon inside a path, ReadFile and
+//! WriteFile with a protected buffer, SetEndOfFile below a mapped size.
 
 use super::*;
 use crate::Ptr;
@@ -558,6 +559,162 @@ fn file_mapping_size_refusals() {
             let m = CreateFileMappingA(&mut ctx, h, 0, PAGE_READWRITE, 0, 0x1000, 0);
             assert!(!m.is_null());
             assert!(CloseHandle(&mut ctx, m));
+            assert!(CloseHandle(&mut ctx, h));
+        },
+    );
+}
+
+/// The mapping allocator over a test's `size` bytes of memory, the low 64 KB (where these tests
+/// keep their strings) taken as in a program (as tests_retro's).
+fn reserve_low_memory(size: usize) {
+    let mut m = super::mappings();
+    m.set_limit(size);
+    assert!(m.reserve_at("null".into(), 0, 0x10000));
+}
+
+/// A file `name` in a fresh C:\TEMP, opened read/write, CREATE_ALWAYS.
+fn create_rw(ctx: &mut runtime::Context, name: &str) -> crate::HANDLE {
+    put_a(ctx, NAME_AT, name);
+    let h = CreateFileA(
+        ctx,
+        Ptr::new(NAME_AT),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        Ptr::new(0),
+        Ok(CreationDisposition::CREATE_ALWAYS),
+        0x80,
+        0,
+    );
+    assert!(!h.is_invalid());
+    h
+}
+
+const BYTES_AT: u32 = 0x2800;
+
+/// kernel32 tests file.c test_ReadFile... "test passing protected memory as buffer" (3501-3587):
+/// a buffer with a page the process can't read fails WriteFile with ERROR_INVALID_USER_BUFFER,
+/// one it can't write fails ReadFile with ERROR_NOACCESS, both reporting 0 bytes, even when the
+/// file holds fewer bytes than the protected part starts at; the handle is checked first.
+#[test]
+fn read_write_protected_buffers() {
+    in_own_process(
+        concat!(module_path!(), "::read_write_protected_buffers"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x80_0000);
+            let _dir = own_drive(&mut ctx, "protbuf");
+            reserve_low_memory(0x80_0000);
+            let h = create_rw(&mut ctx, "prot.tmp");
+            const PAGE_NOACCESS: u32 = 1;
+            const PAGE_READONLY: u32 = 2;
+            const PAGE_READWRITE: u32 = 4;
+            let mem = VirtualAlloc(&mut ctx, Ptr::new(0), 0x4000, 0x1000, PAGE_READWRITE);
+            assert_ne!(mem, 0);
+            let write = |ctx: &mut runtime::Context, h: u32| {
+                ctx.memory.write::<u32>(BYTES_AT, 0x1234_5678);
+                set_last_error(0xdead_beef);
+                let ok = WriteFile(
+                    ctx,
+                    h,
+                    Ptr::new(mem),
+                    0x4000,
+                    Ptr::new(BYTES_AT),
+                    Ptr::new(0),
+                );
+                (ok, last_error(), ctx.memory.read::<u32>(BYTES_AT))
+            };
+            let read = |ctx: &mut runtime::Context, buf: u32, n: u32| {
+                ctx.memory.write::<u32>(BYTES_AT, 0x1234_5678);
+                set_last_error(0xdead_beef);
+                let ok = ReadFile(ctx, h, Ptr::new(buf), n, Ptr::new(BYTES_AT), Ptr::new(0));
+                (ok, last_error(), ctx.memory.read::<u32>(BYTES_AT))
+            };
+            assert_eq!(write(&mut ctx, h.to_raw()).0, 1);
+            let old = 0x2c00;
+            assert!(VirtualProtect(
+                &mut ctx,
+                mem + 0x2000,
+                0x2000,
+                PAGE_NOACCESS,
+                old
+            ));
+            assert_eq!(write(&mut ctx, h.to_raw()), (0, 1784, 0));
+            assert_eq!(write(&mut ctx, 0xdead), (0, 6, 0));
+            assert!(VirtualProtect(&mut ctx, mem, 0x2000, PAGE_NOACCESS, old));
+            assert_eq!(write(&mut ctx, h.to_raw()), (0, 1784, 0));
+            SetFilePointer(&mut ctx, h, 0, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+            assert_eq!(read(&mut ctx, mem, 0x4000), (false, 998, 0));
+            assert!(VirtualProtect(&mut ctx, mem, 0x2000, PAGE_READONLY, old));
+            assert_eq!(read(&mut ctx, mem, 0x4000), (false, 998, 0));
+            assert!(VirtualProtect(&mut ctx, mem, 0x2000, PAGE_READWRITE, old));
+            assert_eq!(read(&mut ctx, mem, 0x4000), (false, 998, 0));
+            SetFilePointer(&mut ctx, h, 0x1234, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+            assert!(SetEndOfFile(&mut ctx, h));
+            SetFilePointer(&mut ctx, h, 0, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+            assert_eq!(read(&mut ctx, mem, 0x4000), (false, 998, 0));
+            let (ok, _, n) = read(&mut ctx, mem, 0x2000);
+            assert_eq!((ok, n), (true, 0x1234));
+            assert_eq!(read(&mut ctx, 0, 1), (false, 998, 0));
+            assert!(CloseHandle(&mut ctx, h));
+        },
+    );
+}
+
+/// GetFileSizeEx's low 32 bits.
+fn size_of(ctx: &mut runtime::Context, h: crate::HANDLE) -> u32 {
+    const SIZE_AT: u32 = 0x2c10;
+    assert!(GetFileSizeEx(ctx, h, SIZE_AT));
+    ctx.memory.read::<u32>(SIZE_AT)
+}
+
+/// kernel32 tests file.c test_eof (6715-6790): while a mapping of a file, or a view of one whose
+/// mapping handle is closed, exists, SetEndOfFile may grow the file but not shrink it
+/// (ERROR_USER_MAPPED_FILE, the size unchanged); after the view is unmapped it may.
+#[test]
+fn set_end_of_file_under_a_mapping() {
+    in_own_process(
+        concat!(module_path!(), "::set_end_of_file_under_a_mapping"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x80_0000);
+            let _dir = own_drive(&mut ctx, "mapeof");
+            reserve_low_memory(0x80_0000);
+            let h = create_rw(&mut ctx, "eof.tmp");
+            put_a(&mut ctx, OTHER_AT, "data\r\n");
+            assert_eq!(
+                WriteFile(
+                    &mut ctx,
+                    h.to_raw(),
+                    Ptr::new(OTHER_AT),
+                    6,
+                    Ptr::new(0),
+                    Ptr::new(0)
+                ),
+                1
+            );
+            const PAGE_READWRITE: u32 = 4;
+            const FILE_MAP_WRITE: u32 = 2;
+            const ERROR_USER_MAPPED_FILE: u32 = 1224;
+            let m = CreateFileMappingA(&mut ctx, h, 0, PAGE_READWRITE, 0, 4, 0);
+            assert!(!m.is_null());
+            let mut eof = |ctx: &mut runtime::Context, at: i32| {
+                SetFilePointer(ctx, h, at, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+                set_last_error(0xdead_beef);
+                let ok = SetEndOfFile(ctx, h);
+                (ok, last_error(), size_of(ctx, h))
+            };
+            assert_eq!(eof(&mut ctx, 6), (true, 0xdead_beef, 6));
+            assert_eq!(eof(&mut ctx, 8), (true, 0xdead_beef, 8));
+            assert_eq!(eof(&mut ctx, 6), (false, ERROR_USER_MAPPED_FILE, 8));
+            assert_eq!(eof(&mut ctx, 8192), (true, 0xdead_beef, 8192));
+            assert_eq!(eof(&mut ctx, 8191), (false, ERROR_USER_MAPPED_FILE, 8192));
+            let view = MapViewOfFile(&mut ctx, m, FILE_MAP_WRITE, 0, 0, 4);
+            assert_ne!(view, 0);
+            assert!(CloseHandle(&mut ctx, m));
+            assert_eq!(eof(&mut ctx, 16384), (true, 0xdead_beef, 16384));
+            assert_eq!(eof(&mut ctx, 16383), (false, ERROR_USER_MAPPED_FILE, 16384));
+            assert!(UnmapViewOfFile(&mut ctx, view));
+            assert_eq!(eof(&mut ctx, 6), (true, 0xdead_beef, 6));
             assert!(CloseHandle(&mut ctx, h));
         },
     );

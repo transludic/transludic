@@ -298,6 +298,7 @@ pub fn close(handle: HANDLE) -> bool {
             }
             let shared = match k.objects.remove(handle) {
                 Some(Object::FileMapping(m)) => {
+                    super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
                     super::vista::release_mapped_file(&mut k.objects, file);
                     shared

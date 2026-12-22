@@ -139,3 +139,93 @@ pub(super) fn empty_find_error(dir: &std::path::Path) -> u32 {
         3 // ERROR_PATH_NOT_FOUND
     }
 }
+
+/// Files with a live file mapping or view, by share.rs's key: (key, holders). A mapping holds
+/// its file from CreateFileMapping until its last handle closes; a view holds it until
+/// UnmapViewOfFile, after the mapping's handles are closed too.
+static MAPPED: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+/// The holders: a mapping by its handle, a view by its address (whose file's key each holds).
+static HOLDERS: std::sync::Mutex<Vec<(Holder, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(PartialEq, Clone, Copy)]
+enum Holder {
+    Mapping(u32),
+    View(u32),
+}
+
+fn hold(holder: Holder, key: String) {
+    {
+        let mut m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        match m.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n = n.saturating_add(1),
+            None => m.push((key.clone(), 1)),
+        }
+    }
+    HOLDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((holder, key));
+}
+
+fn release(holder: Holder) {
+    let key = {
+        let mut h = HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = h.iter().position(|(x, _)| *x == holder) else {
+            return;
+        };
+        h.swap_remove(i).1
+    };
+    let mut m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = m.iter().position(|(k, _)| *k == key) {
+        let left = m.get(i).map_or(0, |e| e.1.saturating_sub(1));
+        match m.get_mut(i) {
+            Some(e) if left > 0 => e.1 = left,
+            _ => {
+                m.swap_remove(i);
+            }
+        }
+    }
+}
+
+/// CreateFileMapping made mapping `mapping` of file handle `file`.
+pub(super) fn mapping_made(mapping: u32, file: u32) {
+    if let Some(key) = super::share::key_for(file) {
+        hold(Holder::Mapping(mapping), key);
+    }
+}
+
+/// Mapping `mapping`'s last handle closed.
+pub(super) fn mapping_closed(mapping: u32) {
+    release(Holder::Mapping(mapping));
+}
+
+/// MapViewOfFile mapped a view at `addr` of mapping `mapping`.
+pub(super) fn view_mapped(mapping: u32, addr: u32) {
+    let key = HOLDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(h, _)| *h == Holder::Mapping(mapping))
+        .map(|(_, k)| k.clone());
+    if let Some(key) = key {
+        hold(Holder::View(addr), key);
+    }
+}
+
+/// The view at `addr` unmapped.
+pub(super) fn view_unmapped(addr: u32) {
+    release(Holder::View(addr));
+}
+
+/// ERROR_USER_MAPPED_FILE for SetEndOfFile shrinking (`new_len` below `len`) a file that a
+/// mapping or a view still holds; growing it, or setting the size it has, is allowed.
+// Wine: server/fd.c set_fd_eof (`eof < st.st_size` with an fd of the inode holding
+// FILE_MAPPING_ACCESS: STATUS_USER_MAPPED_FILE); kernel32 tests file.c test_eof 6715-6790
+pub(super) fn shrink_refusal(file: u32, len: u64, new_len: u64) -> Option<u32> {
+    if new_len >= len {
+        return None;
+    }
+    let key = super::share::key_for(file)?;
+    let m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    m.iter().any(|(k, _)| *k == key).then_some(1224) // ERROR_USER_MAPPED_FILE
+}

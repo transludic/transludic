@@ -1522,6 +1522,8 @@ fn create_file_mapping(
     if let Some(name) = name {
         k.names.insert(name, h);
     }
+    drop(k);
+    super::k32file3::mapping_made(h.to_raw(), hFile.to_raw());
     h
 }
 
@@ -1600,6 +1602,7 @@ pub fn MapViewOfFile(
     }
     let _ = file.seek(SeekFrom::Start(pos));
     drop(k);
+    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1631,6 +1634,7 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     {
         let (addr, len, desc, _, _) = views.remove(i);
         drop(views);
+        super::k32file3::view_unmapped(addr);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);
         super::state::mappings().remove(addr, &desc);
