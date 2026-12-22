@@ -110,7 +110,7 @@ unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
 /// The function's blocks as tc's partition gives them: starts at the entry, each branch target
 /// inside it and after each jcc/jmp/ret; a block runs on past calls.
 /// `extra`: more leaders (a jump table's targets).
-fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)> {
+pub(crate) fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)> {
     let mut all = Vec::new();
     let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
     while d.can_decode() {
@@ -217,7 +217,7 @@ fn record(_kind: &'static str, area: &'static str, what: &str) {
         .push(format!("{area}: {what}"));
 }
 
-fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
+pub(crate) fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
     assemble_labels(f, at, what, None).0
 }
 
@@ -247,12 +247,17 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 }
 
 /// The compiled module, loaded: each function's t_X.
-struct Loaded {
-    fns: Vec<TFn>,
+pub(crate) struct Loaded {
+    pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     spins: *mut u32,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
+    /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
+    /// reads itself): `check_hooked` sets it to the runtime's before each run.
+    pub(crate) pc_force: *mut u16,
+    /// The stubs' count of calls to each of `EXTERNS`, in its order.
+    pub(crate) calls: Vec<*mut u32>,
 }
 
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
@@ -265,7 +270,7 @@ fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
 }
 
 /// opt + llc each module, cc -shared, dlopen; None when the tools are missing.
-fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
+pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -357,13 +362,31 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     let cname = CString::new("tcir_count").unwrap();
     let count = unsafe { dlsym(h, cname.as_ptr()) } as *mut [u64; 4];
     assert!(!count.is_null(), "{name}: no tcir_count");
-    Some(Loaded { fns, spins, count })
+    let fname = CString::new("tcir_x87_pc_force").unwrap();
+    let pc_force = unsafe { dlsym(h, fname.as_ptr()) } as *mut u16;
+    assert!(!pc_force.is_null(), "{name}: no tcir_x87_pc_force");
+    let calls = EXTERNS
+        .iter()
+        .map(|(x, ..)| {
+            let n = CString::new(format!("tcx_n_{x}")).unwrap();
+            let p = unsafe { dlsym(h, n.as_ptr()) } as *mut u32;
+            assert!(!p.is_null(), "{name}: no tcx_n_{x}");
+            p
+        })
+        .collect();
+    Some(Loaded {
+        fns,
+        spins,
+        count,
+        pc_force,
+        calls,
+    })
 }
 
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: &[(&str, &str, &[&str])] = &[
+pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_rdtsc", "i64", &[]),
     ("tcir_rcpss", "i32", &["i32"]),
     ("tcir_rsqrtss", "i32", &["i32"]),
@@ -428,8 +451,10 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
 }
 
 /// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
-/// test points at `callee`), and the runtime's tcir_xmm_off and tcir_fpu_cw_off.
-fn stubs(callees: &BTreeSet<u32>) -> String {
+/// test points at `callee`), the runtime's tcir_xmm_off and tcir_fpu_cw_off, and
+/// tcir_x87_pc_force (the runtime's at load; `Loaded::pc_force`). Each extern's stub counts its
+/// calls (`tcx_n_<name>`, `Loaded::calls`).
+pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
     let mut s = String::from(
         "@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n@tcir_count = global [5 x i64] zeroinitializer\n",
     );
@@ -440,6 +465,10 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_fpu_cw_off,
         runtime::tcir::tcir_mmx_off,
         runtime::tcir::tcir_mmx_stride
+    );
+    s += &format!(
+        "@tcir_x87_pc_force = global i16 {}\n",
+        runtime::x87_pc_force()
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
         let decl: Vec<String> = params
@@ -453,7 +482,7 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
             _ => ("%r = ", format!("ret {ret} %r")),
         };
         s += &format!(
-            "@tcx_p_{name} = global ptr null\ndefine {ret} @{name}({decl}) {{\n  %p = load ptr, ptr @tcx_p_{name}\n  {call}call {ret} %p({decl})\n  {back}\n}}\n"
+            "@tcx_p_{name} = global ptr null\n@tcx_n_{name} = global i32 0\ndefine {ret} @{name}({decl}) {{\n  %n = load i32, ptr @tcx_n_{name}\n  %n1 = add i32 %n, 1\n  store i32 %n1, ptr @tcx_n_{name}\n  %p = load ptr, ptr @tcx_p_{name}\n  {call}call {ret} %p({decl})\n  {back}\n}}\n"
         );
     }
     let names = callees
@@ -825,6 +854,8 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
             }
             runtime::take_failure();
             unsafe { *m.count = [0; 4] };
+            // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
+            unsafe { *m.pc_force = runtime::x87_pc_force() };
             STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)

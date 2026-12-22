@@ -83,6 +83,8 @@ mod tests_tcexec_site;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
+mod tests_tcexec_x87pcdefault;
+#[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
 mod tests_x87blockend;

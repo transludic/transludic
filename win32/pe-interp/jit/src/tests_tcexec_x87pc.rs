@@ -65,6 +65,8 @@ fn arith(a: &mut CodeAssembler, cw: u16) -> Result<(), IcedError> {
 /// rounding control varies by run).
 #[test]
 fn tc_x87_pc_rc() {
+    // PC = 24 is opt-in (runtime fpu_pc.rs): on, so the 24-bit control words take their path.
+    runtime::set_x87_pc(true);
     let mut cases = Vec::new();
     for pc in [0u16, 1, 2, 3] {
         for rc in [0u16, 1, 2, 3] {
