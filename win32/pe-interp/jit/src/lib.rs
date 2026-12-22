@@ -2148,7 +2148,7 @@ impl Jit {
         }
         hops += left.saturating_sub(rd(ir::S_LEFT));
         if hops != 0 {
-            CHAINED.store(CHAINED.load(Relaxed) + hops as u64, Relaxed);
+            CHAINED.fetch_add(hops as u64, Relaxed);
         }
         // The region it left: the one entered, or the last of the chain.
         let cur = rd(ir::S_CUR) as usize;
@@ -2680,9 +2680,13 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             let (x, frame) = difftest(j, ctx, i);
             (x, i, frame)
         } else {
-            // An entry hook (winapi's differential tests) is to see each call. Near the bound on
-            // nested host calls, each call is the interpreter's too, which checks it (runtime
-            // interp.rs `run`): `finish` nests one for the calls a chain leaves open.
+            // An entry hook (winapi's differential tests) is to see each call.
+            //
+            // The calls a chain leaves open aren't in ctx.depth, and `finish` runs them on in an
+            // interpreter level of its own (one at a time) that isn't checked against the bound
+            // on nested host calls, as `run` checks a call's. So no chain starts unless the most
+            // calls it could leave open would have fitted, had each been a host call; one level
+            // would do, but then a call could be made that the interpreter would have refused.
             let room = ctx.depth.saturating_add(ir::RETS + chain::PUSH_MAX as u32);
             let chain = j.chain
                 && room < runtime::max_depth()
@@ -3000,7 +3004,9 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
 
 // ---- Report.
 
-extern "C" fn report() {
+/// The region entries so far, from the host and from chains, and the guest instructions run in
+/// regions: the live ones' and the retired ones'.
+fn executions() -> (u64, u64) {
     let recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
     let ret = *RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let (mut execs, mut instrs) = (ret.3, ret.4);
@@ -3008,7 +3014,13 @@ extern "C" fn report() {
         execs += r.counts.execs.load(Relaxed);
         instrs += r.counts.instrs.load(Relaxed);
     }
-    execs += CHAINED.load(Relaxed);
+    (execs + CHAINED.load(Relaxed), instrs)
+}
+
+extern "C" fn report() {
+    let (execs, instrs) = executions();
+    let recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
+    let ret = *RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let n = COMPILES.load(Relaxed).max(1);
     let (lo, mo, ins) = (
         NS_LOWER.load(Relaxed),

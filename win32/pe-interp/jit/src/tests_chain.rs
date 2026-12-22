@@ -9,6 +9,7 @@
 //!
 //! The regions are reached through registers (`call ebx`), which the front end doesn't inline.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
@@ -22,7 +23,9 @@ use runtime::{CPU, Cont, ContFn, Context, Flags, Memory};
 use crate::tests_codewrite::{ON, compile, e2e_hook, put};
 use crate::tests_exec::{DATA, DONE, STACK, serial};
 use crate::tests_spin::{ARMED, BASE, SPINS, other_thread};
-use crate::{CHAIN_MAX, CHAINED, CODE_MAP, EXT_RUNS, Ent, JIT, Jit, chain, flow_key, front, ir};
+use crate::{
+    CHAIN_MAX, CHAINED, CODE_MAP, EXT_RUNS, Ent, JIT, Jit, chain, executions, flow_key, front, ir,
+};
 
 type AsmFn = dyn Fn(&mut CodeAssembler) -> Result<(), IcedError> + Sync;
 
@@ -52,8 +55,6 @@ const BXMM: u32 = 0x7200_0040;
 const BUNWIND: u32 = 0x7200_0050;
 /// Calls the guest function at at(5).
 const BCALLS: u32 = 0x7200_0060;
-/// Keeps the most nested host calls seen (Context::depth) at OUT.
-const BDEPTH: u32 = 0x7200_0070;
 
 fn bwrite(ctx: &mut Context) -> Cont {
     ctx.pop32(); // call_builtin's marker return address
@@ -100,13 +101,6 @@ fn bcalls(ctx: &mut Context) -> Cont {
     Cont(Context::return_from_x86, 0)
 }
 
-fn bdepth(ctx: &mut Context) -> Cont {
-    ctx.pop32();
-    let d = ctx.memory.read::<u32>(OUT).max(ctx.depth);
-    ctx.memory.write::<u32>(OUT, d);
-    Cont(Context::return_from_x86, 0)
-}
-
 static BLOCKS: &[(u32, ContFn)] = &[
     (BWRITE, bwrite),
     (BREQUEST, brequest),
@@ -115,7 +109,6 @@ static BLOCKS: &[(u32, ContFn)] = &[
     (BXMM, bxmm),
     (BUNWIND, bunwind),
     (BCALLS, bcalls),
-    (BDEPTH, bdepth),
     (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
@@ -619,44 +612,51 @@ fn chain_recursion() {
     }
 }
 
-/// The bound on nested host calls (Context::depth) holds for a recursion whose every level leaves
-/// its chain with its call open: a loop in it takes the 64 back edges of the countdown.
+thread_local! {
+    /// The most nested host calls at a block head (`depth_hook`).
+    static DEEPEST: Cell<u32> = const { Cell::new(0) };
+}
+
+/// `e2e_hook`, noting the depth at each block head, interpreted or not.
+fn depth_hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
+    DEEPEST.with(|d| d.set(d.get().max(ctx.depth)));
+    e2e_hook(ctx, pc)
+}
+
+/// The bound on nested host calls (Context::depth) holds all through a recursion whose every
+/// level leaves its chain with its call open: a loop in it takes the 64 back edges of the
+/// countdown.
 #[test]
 fn chain_keeps_the_depth_bound() {
     let _serial = serial();
     let p = Prog {
-        code: vec![
-            (0, &|a| {
-                let mut out = a.create_label();
-                let mut spin = a.create_label();
-                a.dec(ecx)?;
-                a.jz(out)?;
-                a.mov(edx, 70)?;
-                a.set_label(&mut spin)?;
-                a.dec(edx)?;
-                a.jnz(spin)?;
-                a.push(ecx)?;
-                a.call(ebp)?;
-                a.pop(ecx)?;
-                a.lea(eax, ptr(eax + eax * 2))?;
-                a.add(eax, ecx)?;
-                a.ret()?;
-                a.set_label(&mut out)?;
-                a.jmp(at(3) as u64)
-            }),
-            (3, &|a| a.jmp(dword_ptr(IAT))),
-        ],
+        code: vec![(0, &|a| {
+            let mut out = a.create_label();
+            let mut spin = a.create_label();
+            a.dec(ecx)?;
+            a.jz(out)?;
+            a.mov(edx, 70)?;
+            a.set_label(&mut spin)?;
+            a.dec(edx)?;
+            a.jnz(spin)?;
+            a.push(ecx)?;
+            a.call(ebp)?;
+            a.pop(ecx)?;
+            a.lea(eax, ptr(eax + eax * 2))?;
+            a.add(eax, ecx)?;
+            a.set_label(&mut out)?;
+            a.ret()
+        })],
         heads: vec![at(0)],
     };
     const BOUND: u32 = 60;
-    set_block_hook(e2e_hook);
+    set_block_hook(depth_hook);
     let run = |jit: bool| {
         let mut ctx = context(&p);
         let chained = CHAINED.load(Relaxed);
-        std::thread::scope(|s| {
+        let deepest = std::thread::scope(|s| {
             s.spawn(|| {
                 enter(&mut ctx, 500);
-                ctx.memory.write::<u32>(IAT, BDEPTH);
                 if jit {
                     install(&ctx, &p);
                     ON.with(|o| o.set(true));
@@ -667,17 +667,19 @@ fn chain_keeps_the_depth_bound() {
                 runtime::interrupt::set_max_depth(u32::MAX);
                 ON.with(|o| o.set(false));
                 JIT.with(|j| j.borrow_mut().take());
+                DEEPEST.with(Cell::get)
             })
             .join()
             .expect("the run's thread")
         });
         let r = &ctx.cpu.regs;
-        let deepest = ctx.memory.read::<u32>(OUT);
         ((r.eax, r.esp), deepest, CHAINED.load(Relaxed) - chained)
     };
     let (want, deepest, _) = run(false);
-    assert!(deepest <= BOUND, "interpreted: {deepest}");
+    // A call is refused at the bound (interp.rs `run`), so the last one made runs at it.
+    assert_eq!(deepest, BOUND, "interpreted");
     let (got, deepest, chained) = run(true);
+    set_block_hook(e2e_hook);
     assert_eq!(got, want);
     assert!(deepest <= BOUND, "{deepest} nested host calls");
     assert!(chained > 0, "no chain");
@@ -825,6 +827,52 @@ fn chain_return_with_no_call_open() {
         assert_eq!(j.open.n, 0);
     });
     JIT.with(|j| j.borrow_mut().take());
+}
+
+/// The report's region entries: each from the host and each from a chain once, those before a
+/// builtin that ends the chain too; the same with the regions live, retired, and their thread
+/// gone.
+#[test]
+fn chain_entries_are_counted_once() {
+    let _serial = serial();
+    let p = Prog {
+        code: vec![
+            (0, &call_ebx),
+            (1, &|a| {
+                a.call(at(3) as u64)?;
+                a.ret()
+            }),
+            (3, &|a| a.jmp(dword_ptr(IAT))),
+            (7, &|a| a.ret()),
+        ],
+        heads: vec![at(0), K, at(1)],
+    };
+    // From the host at at(0); by the chain at at(1), and at K unless the builtin counted back
+    // edges, which ends the chain in at(1).
+    for (b, hops) in [(BEDGES, 1), (BCOUNT, 2)] {
+        let mut ctx = context(&p);
+        enter(&mut ctx, 3);
+        ctx.memory.write::<u32>(IAT, b);
+        install(&ctx, &p);
+        let before = executions();
+        let since = || {
+            let now = executions();
+            (now.0 - before.0, now.1 - before.1)
+        };
+        JIT.with(|j| {
+            let mut j = j.borrow_mut();
+            let j = j.as_mut().unwrap();
+            let i = index(j, at(0));
+            let (x, _, _) = j.exec_chain(&mut ctx, i, CHAIN_MAX);
+            let want = (1 + hops, x.instrs as u64);
+            assert_eq!(since(), want, "{b:#x}: live");
+            j.retire(i);
+            assert_eq!(since(), want, "{b:#x}: one retired");
+        });
+        let live = since();
+        JIT.with(|j| j.borrow_mut().take());
+        assert_eq!(since(), live, "{b:#x}: the thread gone");
+    }
 }
 
 /// Recursion out of an inline call: each level opens two calls at once, the inline one and the
@@ -1570,7 +1618,8 @@ fn chain_modes() {
     assert_eq!(modes(&crate::MODE, 2), (false, false));
 }
 
-/// The helper module is valid, and its call helper reads the code map it is given.
+/// The helper module is valid. (That its call helper reads the code map:
+/// chain_code_written_between_call_and_return.)
 #[test]
 fn chain_module_is_valid() {
     let engine = wasmtime::Engine::default();
