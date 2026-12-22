@@ -2325,6 +2325,9 @@ impl Fe<'_> {
                 MemorySize::Int32 => return FSrc::I32(s.load(4, false, a0)),
                 _ => {}
             }
+            if s.f.tc && i.memory_size() == MemorySize::Float64 {
+                return FSrc::Mem64(a0);
+            }
             let lo = s.load(4, false, a0);
             if i.memory_size() == MemorySize::Float32 {
                 FSrc::F32(lo)
@@ -2451,6 +2454,10 @@ impl Fe<'_> {
                 let b = self.load(4, false, a0);
                 self.emit(Op::X87(X87::PushF32(b)));
             }
+            Fld_m64fp if self.f.tc => {
+                let addr = a(self, 0);
+                self.emit(Op::X87(X87::LoadF64(addr)));
+            }
             Fld_m64fp => {
                 let a0 = a(self, 0);
                 let lo = self.load(4, false, a0);
@@ -2553,6 +2560,12 @@ impl Fe<'_> {
                 let v = self.emit(Op::X87(X87::St0F32));
                 let a0 = a(self, 0);
                 self.store(4, a0, v);
+            }
+            Fst_m64fp | Fstp_m64fp if self.f.tc => {
+                let addr = a(self, 0);
+                self.emit(Op::X87(X87::StoreF64(addr)));
+                self.mem.clear();
+                self.stores.push((addr, 8));
             }
             Fst_m64fp | Fstp_m64fp => {
                 let lo = self.emit(Op::X87(X87::St0Lo));

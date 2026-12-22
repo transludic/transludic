@@ -25,6 +25,9 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
+#[path = "llvm_x87.rs"]
+mod x87win;
+
 pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
@@ -56,6 +59,12 @@ struct Lx<'a> {
     /// tc: an fldcw records its control word (ir::S_FCWNOTE) for the notice at the exit
     /// (`fcw_note`).
     fcwnote: bool,
+    /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
+    /// names at the join with the outlined copy.
+    fast: std::ops::Range<usize>,
+    slow: String,
+    /// Shared return buffer for the outlined copies' integer live-outs, in i32s.
+    scratch: usize,
 }
 
 impl Lx<'_> {
@@ -64,6 +73,7 @@ impl Lx<'_> {
         match ops.get(v as usize) {
             Some(Op::Const(c)) => format!("{}", *c as i32),
             Some(Op::Param(k)) => format!("%b{}_p{k}", self.bi),
+            _ if self.fast.contains(&(v as usize)) => format!("%b{}_v{v}fast", self.bi),
             _ => format!("%b{}_v{v}", self.bi),
         }
     }
@@ -124,17 +134,45 @@ impl Lx<'_> {
         self.store_state(S_FTOP, &t);
     }
 
-    /// st(0) rounded by the control word's RC field (S_FCW bits 10-11: nearest even, floor,
-    /// ceil, trunc; runtime fpu.rs round) as `{me}r`, and whether it is in [lo, hi) (false for
-    /// NaN) as `{me}in`.
-    fn st0_round(&mut self, me: &str, lo: f64, hi: f64) {
-        self.st_ptr(0, &format!("{me}p"));
-        let cw = self.load_state(S_FCW);
+    /// fist[p]: round according to RC (known nearest in a window), then use the
+    /// integer indefinite for NaN or an out-of-range result.
+    fn x87_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
+        let (lo, hi, min) = match x {
+            X87::St0I16 => (-32768.0f64, 32768.0f64, i16::MIN as i32),
+            X87::St0I32 => (-2147483648.0, 2147483648.0, i32::MIN),
+            _ => (-9.223372036854775808e18, 9.223372036854775808e18, 0),
+        };
         let (lo, hi) = (lo.to_bits(), hi.to_bits());
+        if let Some(v) = nearest {
+            let _ = writeln!(
+                self.body,
+                "  {me}r = call double @llvm.roundeven.f64(double {v})"
+            );
+        } else {
+            self.st_ptr(0, &format!("{me}p"));
+            let cw = self.load_state(S_FCW);
+            let _ = writeln!(
+                self.body,
+                "  {me}d = load double, ptr {me}p, align 8\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}rn = call double @llvm.roundeven.f64(double {me}d)\n  {me}rf = call double @llvm.floor.f64(double {me}d)\n  {me}rk = call double @llvm.ceil.f64(double {me}d)\n  {me}rt = call double @llvm.trunc.f64(double {me}d)\n  {me}c2 = icmp eq i32 {me}rc, 2\n  {me}s2 = select i1 {me}c2, double {me}rk, double {me}rt\n  {me}c1 = icmp eq i32 {me}rc, 1\n  {me}s1 = select i1 {me}c1, double {me}rf, double {me}s2\n  {me}c0 = icmp eq i32 {me}rc, 0\n  {me}r = select i1 {me}c0, double {me}rn, double {me}s1"
+            );
+        }
         let _ = writeln!(
             self.body,
-            "  {me}d = load double, ptr {me}p, align 8\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}rn = call double @llvm.roundeven.f64(double {me}d)\n  {me}rf = call double @llvm.floor.f64(double {me}d)\n  {me}rk = call double @llvm.ceil.f64(double {me}d)\n  {me}rt = call double @llvm.trunc.f64(double {me}d)\n  {me}c2 = icmp eq i32 {me}rc, 2\n  {me}s2 = select i1 {me}c2, double {me}rk, double {me}rt\n  {me}c1 = icmp eq i32 {me}rc, 1\n  {me}s1 = select i1 {me}c1, double {me}rf, double {me}s2\n  {me}c0 = icmp eq i32 {me}rc, 0\n  {me}r = select i1 {me}c0, double {me}rn, double {me}s1\n  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt"
+            "  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt"
         );
+        if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
+            let sh = if x == X87::St0I64Hi { 32 } else { 0 };
+            let _ = writeln!(
+                self.body,
+                "  {me}k = call i64 @llvm.fptosi.sat.i64.f64(double {me}r)\n  {me}v = select i1 {me}in, i64 {me}k, i64 {}\n  {me}h = lshr i64 {me}v, {sh}\n  {me} = trunc i64 {me}h to i32",
+                i64::MIN
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {min}"
+            );
+        }
     }
 
     /// The double (bits) the single `v` widens to, as `{me}w`: fpext, or for a NaN quiet(v)
@@ -170,6 +208,10 @@ impl Lx<'_> {
                 let v = self.val(v);
                 self.widen_raw32(&v, &format!("{me}c"));
                 let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+            }
+            FSrc::Mem64(a) => {
+                let p = self.m64_ptr(a, me);
+                let _ = writeln!(self.body, "  {me}y = load i64, ptr {p}, align 1, !tbaa !4");
             }
             FSrc::F64(lo, hi) => {
                 let (lo, hi) = (self.val(lo), self.val(hi));
@@ -302,6 +344,26 @@ impl Lx<'_> {
 
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
+            X87::LoadF64(addr) | X87::StoreF64(addr) => {
+                let p = self.m64_ptr(addr, me);
+                let load = matches!(x, X87::LoadF64(_));
+                let from = if load {
+                    format!("{p}, align 1, !tbaa !4")
+                } else {
+                    self.st_ptr(0, &format!("{me}st"));
+                    format!("{me}st, align 8")
+                };
+                // fld and fst m64 quiet signaling NaNs (front.rs quiet_hi).
+                let _ = writeln!(
+                    self.body,
+                    "  {me}v = load i64, ptr {from}\n  {me}abs = and i64 {me}v, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}abs, 9218868437227405312\n  {me}q = or i64 {me}v, 2251799813685248\n  {me}w = select i1 {me}nan, i64 {me}q, i64 {me}v"
+                );
+                if load {
+                    self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                } else {
+                    let _ = writeln!(self.body, "  store i64 {me}w, ptr {p}, align 1, !tbaa !4");
+                }
+            }
             X87::PushF32(v) => {
                 let v = self.val(v);
                 self.widen32(&v, me);
@@ -483,17 +545,8 @@ impl Lx<'_> {
                     "  {me}x = load i64, ptr {me}a, align 8\n  {me}y = load i64, ptr {me}b, align 8\n  store i64 {me}x, ptr {me}b, align 8\n  store i64 {me}y, ptr {me}a, align 8"
                 );
             }
-            X87::St0I16 | X87::St0I32 => {
-                let (lo, hi, min) = if *x == X87::St0I16 {
-                    (-32768.0, 32768.0, i16::MIN as i32)
-                } else {
-                    (-2147483648.0, 2147483648.0, i32::MIN)
-                };
-                self.st0_round(me, lo, hi);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {min}"
-                );
+            X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
+                self.x87_int(*x, me, None);
             }
             X87::Arith(op, d, src) => {
                 // x = st(d), y = the source, (a, b) the interpreter's operands (reversed for
@@ -607,15 +660,6 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}af = bitcast i64 {me}x to double\n  {me}bf = bitcast i64 {me}y to double\n  {me}lt = fcmp olt double {me}af, {me}bf\n  {me}eq = fcmp oeq double {me}af, {me}bf\n  {me}gt = fcmp ogt double {me}af, {me}bf\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
-                );
-            }
-            X87::St0I64Lo | X87::St0I64Hi => {
-                self.st0_round(me, -9.223372036854775808e18, 9.223372036854775808e18);
-                let sh = if *x == X87::St0I64Hi { 32 } else { 0 };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}k = call i64 @llvm.fptosi.sat.i64.f64(double {me}r)\n  {me}v = select i1 {me}in, i64 {me}k, i64 {}\n  {me}h = lshr i64 {me}v, {sh}\n  {me} = trunc i64 {me}h to i32",
-                    i64::MIN
                 );
             }
         }
@@ -753,11 +797,11 @@ impl Lx<'_> {
         }
     }
 
-    fn block(&mut self) {
+    fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
-        for (v, op) in b.ops.iter().enumerate() {
-            let v = v as u32;
-            let me = format!("%b{}_v{v}", self.bi);
+        for v in range {
+            let op = &b.ops[v];
+            let me = self.val(v as V);
             match op {
                 Op::Param(_) | Op::Const(_) => {}
                 Op::LoadState(off) => {
@@ -985,7 +1029,10 @@ impl Lx<'_> {
                     let x = self.val(*x);
                     let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
                 }
-                Op::X87(x) => self.x87(x, &me),
+                Op::X87(x) => match stack.as_deref_mut() {
+                    Some(st) => self.fast_x87(st, *x, &me),
+                    None => self.x87(x, &me),
+                },
                 Op::Sd(x) => self.sd(x, &me),
                 Op::Select(c, a, bb) => {
                     let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
@@ -1402,7 +1449,7 @@ impl Lx<'_> {
 }
 
 pub fn emit(out: &mut String, r: &Region) {
-    emit_with(out, r, None, &mut Vec::new());
+    emit_with(out, r, None, &mut Vec::new(), true);
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
@@ -1689,6 +1736,15 @@ pub fn tc_check(r: &Region) -> Result<(), String> {
 /// A module of tc functions (each region with `entries`); `resolve(target)` names the C entry
 /// (`i32 (ptr st, i32 entry)`) a direct call to `target` calls, None for `tcir_dispatch`.
 pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -> String {
+    module_tc_x87(regions, resolve, false)
+}
+
+/// As module_tc, optionally retaining the per-operation x86 NaN rules for conformance tests.
+pub fn module_tc_x87(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    exact: bool,
+) -> String {
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
@@ -1701,10 +1757,13 @@ pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -
         s += "@tcir_fpu_cw_off = external global i64\n";
     }
     for r in regions {
-        emit_with(&mut s, r, Some(resolve), &mut decls);
+        emit_with(&mut s, r, Some(resolve), &mut decls, exact);
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+    }
+    if !exact {
+        s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
     s += FOOTER;
     s
@@ -1715,7 +1774,10 @@ fn emit_with<'a>(
     r: &'a Region,
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     decls: &mut Vec<String>,
+    exact: bool,
 ) {
+    let mut slow = String::new();
+    let mut scratch = 0;
     let mut bodies = Vec::new();
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
@@ -1834,8 +1896,18 @@ fn emit_with<'a>(
             decls: std::mem::take(decls),
             vmask,
             fcwnote,
+            fast: 0..0,
+            slow,
+            scratch,
         };
-        lx.block();
+        let ops = &r.blocks[bi].ops;
+        if !exact && ops.iter().any(|op| matches!(op, Op::X87(_))) {
+            lx.windowed_block();
+        } else {
+            lx.ops(0..ops.len(), None);
+        }
+        slow = lx.slow;
+        scratch = lx.scratch;
         *decls = lx.decls;
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);
@@ -1853,7 +1925,11 @@ fn emit_with<'a>(
             r.pc
         ),
     };
-    let _ = writeln!(out, "{head}\nentry:\n{entry}");
+    let _ = writeln!(out, "{head}\nentry:");
+    if scratch != 0 {
+        let _ = writeln!(out, "  %x87out = alloca [{scratch} x i32], align 4");
+    }
+    let _ = writeln!(out, "{entry}");
     for (bi, body) in bodies.iter().enumerate() {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
@@ -1872,4 +1948,5 @@ fn emit_with<'a>(
         out.push_str(body);
     }
     let _ = writeln!(out, "}}\n");
+    out.push_str(&slow);
 }
