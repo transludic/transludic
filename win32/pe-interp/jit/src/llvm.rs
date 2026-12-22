@@ -1770,7 +1770,9 @@ pub fn module_tc_x87(
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
     }
-    if !exact {
+    // The object cache keys the entire module text. Unused branch weights
+    // would invalidate unrelated functions when switching x87 modes.
+    if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
     s += FOOTER;
