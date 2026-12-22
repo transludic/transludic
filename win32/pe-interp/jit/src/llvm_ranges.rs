@@ -1,0 +1,277 @@
+//! Guest addresses are computed modulo 2^32. Share the host pointer only
+//! where the guest additions are proved not to cross zero.
+use super::*;
+use std::collections::BTreeMap;
+
+/// A block parameter and an i32 displacement, with the same wrapping
+/// semantics as the guest. Ignore dynamic indices and non-affine terms.
+fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
+    let mut offset = 0i32;
+    loop {
+        match ops[v as usize] {
+            Op::Param(k) => return Some((k, offset)),
+            Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) => {
+                let Op::Const(c) = ops[c as usize] else {
+                    return None;
+                };
+                offset = if op == Bin::Add {
+                    offset.wrapping_add(c as i32)
+                } else {
+                    offset.wrapping_sub(c as i32)
+                };
+                v = base;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
+    let mut ranges = BTreeMap::new();
+    for op in &b.ops {
+        let a = match *op {
+            Op::X87(
+                X87::LoadF64(a)
+                | X87::StoreF64(a)
+                | X87::Arith(_, _, FSrc::Mem64(a))
+                | X87::Com(FSrc::Mem64(a)),
+            )
+            | Op::Load { addr: a, .. }
+            | Op::Store { addr: a, .. } => a,
+            _ => continue,
+        };
+        if let Some((k, offset)) = displacement(&b.ops, a) {
+            let (lo, hi, count) = ranges.entry(k).or_insert((offset, offset, 0));
+            *lo = offset.min(*lo);
+            *hi = offset.max(*hi);
+            *count += 1;
+        }
+    }
+    // Amortise the check over several distinct accesses.
+    ranges.retain(|_, (lo, hi, count)| *count >= 5 && *lo < *hi);
+    ranges
+}
+
+/// A counted self loop whose existing wrap checks can share one bound.
+/// Keep single-base checks local. Hoisting those costs more in short loops.
+pub(super) struct Loop {
+    count: u32,
+    root: u32,
+    lo: i32,
+    hi: i32,
+    stride: i32,
+}
+
+pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
+    let mut incoming = vec![None; r.blocks.len()];
+    let mut exclude = vec![false; r.blocks.len()];
+    exclude[entry] = true;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize != i => {
+                    let to = e.to as usize;
+                    exclude[to] |= incoming[to].replace((b, e)).is_some();
+                }
+                // Continuations reload arbitrary state and bypass ordinary edges.
+                Op::Call(c) => {
+                    if let Some(to) = c.cont {
+                        exclude[to as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    incoming
+        .into_iter()
+        .enumerate()
+        .map(|(i, pred)| {
+            if exclude[i] {
+                return None;
+            }
+            let (from, edge) = pred?;
+            loop_range(r, i, from, edge)
+        })
+        .collect()
+}
+
+fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
+    let b = &r.blocks[i];
+    let mut back = None;
+    for op in &b.ops {
+        match op {
+            Op::BrIf(c, Target::Block(e)) if e.to as usize == i && back.is_none() => {
+                back = Some((*c, e))
+            }
+            Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize == i => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let (c, e) = back?;
+    let Op::Bin(Bin::Ne, next, zero) = b.ops[c as usize] else {
+        return None;
+    };
+    let (count, -1) = displacement(&b.ops, next)? else {
+        return None;
+    };
+    if !matches!(b.ops[zero as usize], Op::Const(0))
+        || e.args[count as usize] != next
+        || !r.entries.contains(&(b.pc, i as B))
+    {
+        return None;
+    }
+    let bases = ranges(b);
+    if bases.len() < 2 {
+        return None;
+    }
+    // All initial pointer values are displacements of the same predecessor
+    // parameter. Include the bases themselves, since guest_ptr widens them
+    // before adding each field offset. Mixed directions need two bounds.
+    let mut root = None;
+    let (mut lo, mut hi, mut stride) = (0, 0, 0i32);
+    for (k, (first, last, _)) in bases {
+        let (reg, step) = displacement(&b.ops, e.args[k as usize])?;
+        let (base, offset) = displacement(&from.ops, edge.args[k as usize])?;
+        if reg != k
+            || *root.get_or_insert(base) != base
+            || (step != 0 && stride != 0 && step.signum() != stride.signum())
+        {
+            return None;
+        }
+        lo = lo.min(offset.checked_add(first.min(0))?);
+        hi = hi.max(offset.checked_add(last.max(0))?);
+        if step.unsigned_abs() > stride.unsigned_abs() {
+            stride = step;
+        }
+    }
+    Some(Loop {
+        count,
+        root: root?,
+        lo,
+        hi,
+        stride,
+    })
+}
+
+impl Lx<'_> {
+    /// At trip t all addresses are within [root + lo, root + hi] extended
+    /// by t * |stride| in the stride direction. Bias the first endpoint
+    /// into [0, MAX - width], measuring from MAX for descending loops.
+    /// Bias wrap itself gives a value above the allowed interval. The
+    /// last trip has unsigned index (count - 1) mod 2^32, even for count
+    /// zero. The widened product plus the bias always fits in u64.
+    pub(super) fn check_loop_entry(&mut self, e: &Edge) {
+        let to = e.to as usize;
+        if to == self.bi {
+            return;
+        }
+        let Some(Some(plan)) = self.loops.get(to) else {
+            return;
+        };
+        let count = self.val(e.args[plan.count as usize]);
+        let tag = format!("range{to}");
+        let base = format!("%b{}_p{}", self.bi, plan.root);
+        let bias = if plan.stride < 0 {
+            format!("sub i32 {}, {base}", !plan.hi)
+        } else {
+            format!("add i32 {base}, {}", plan.lo)
+        };
+        let limit = u32::MAX - plan.hi.wrapping_sub(plan.lo) as u32;
+        let step = plan.stride.unsigned_abs();
+        let _ = writeln!(
+            self.body,
+            "  %{tag}_n = sub i32 {count}, 1\n  %{tag}_last = zext i32 %{tag}_n to i64\n  %{tag}_low = {bias}\n  %{tag}_base = zext i32 %{tag}_low to i64\n  %{tag}_delta = mul i64 %{tag}_last, {step}\n  %{tag}_end = add i64 %{tag}_base, %{tag}_delta\n  %{tag}_fits = icmp ule i64 %{tag}_end, {limit}"
+        );
+        let _ = writeln!(
+            self.body,
+            "  br i1 %{tag}_fits, label %{tag}_ok, label %{tag}_wrap, !prof !5"
+        );
+        self.label(format!("{tag}_wrap"));
+        self.commit_state(&e.args);
+        vec_copy(&mut self.body, self.vmask, false, &tag);
+        let _ = writeln!(
+            self.body,
+            "  %{tag}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{tag}_resume",
+            self.r.pc, self.r.blocks[to].pc as i32
+        );
+        self.label(format!("{tag}_ok"));
+    }
+
+    /// Several memory operands with one base can share an address calculation
+    /// if their displacements don't wrap the guest address space. Check at
+    /// block entry, before any effects. The normal multi-entry function can
+    /// resume at this exact PC on failure, including on later iterations.
+    pub(super) fn check_displacements(&mut self) {
+        let bi = self.bi;
+        let b = &self.r.blocks[bi];
+        let ranges = ranges(b);
+        if ranges.is_empty() || !self.r.entries.contains(&(b.pc, bi as B)) {
+            return;
+        }
+        if !matches!(self.loops.get(bi), Some(Some(_))) {
+            let mut ok = "true".to_string();
+            for (&k, &(lo, hi, _)) in &ranges {
+                let (lo, hi) = (lo.min(0), hi.max(0));
+                let name = format!("%b{bi}_base{k}");
+                // lo <= 0 <= hi. In unsigned arithmetic the accepted interval
+                // is [-lo, UINT_MAX-hi]. Bias its lower bound down to zero.
+                let limit = u32::MAX - hi.wrapping_sub(lo) as u32;
+                let _ = writeln!(
+                    self.body,
+                    "  {name}low = add i32 %b{bi}_p{k}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
+                );
+                ok = format!("{name}ok");
+            }
+            let _ = writeln!(
+                self.body,
+                "  br i1 {ok}, label %b{bi}_linear, label %b{bi}_wrap, !prof !5"
+            );
+            self.label(format!("b{bi}_wrap"));
+            for k in 0..NP as u32 {
+                if self.dirty & (1 << k) != 0 {
+                    self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
+                }
+            }
+            vec_copy(&mut self.body, self.vmask, false, &format!("wrap{bi}"));
+            let _ = writeln!(
+                self.body,
+                "  %b{bi}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %b{bi}_resume",
+                self.r.pc, b.pc
+            );
+            self.label(format!("b{bi}_linear"));
+        }
+        for &k in ranges.keys() {
+            self.linear_bases |= 1 << k;
+            let _ = writeln!(
+                self.body,
+                "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+            );
+        }
+    }
+
+    /// Share the base only for address operands covered by check_displacements.
+    /// Keep the short scalar operand names stable in unchanged modules.
+    pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
+        let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
+        if self.linear_bases != 0
+            && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
+            && self.linear_bases & (1 << k) != 0
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
+                self.bi
+            );
+        } else {
+            let a = self.val(addr);
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
+            );
+        }
+        format!("{me}{ptr}")
+    }
+}

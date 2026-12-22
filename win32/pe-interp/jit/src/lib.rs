@@ -70,6 +70,8 @@ mod tests_tcexec_ops2;
 #[cfg(test)]
 mod tests_tcexec_patch;
 #[cfg(test)]
+mod tests_tcexec_ranges;
+#[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_simd;

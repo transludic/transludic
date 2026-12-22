@@ -578,101 +578,7 @@ impl Stack {
     }
 }
 
-/// A block parameter and an i32 displacement, with the same wrapping
-/// semantics as the guest. Ignore dynamic indices and non-affine terms.
-fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
-    let mut offset = 0i32;
-    loop {
-        match ops[v as usize] {
-            Op::Param(k) => return Some((k, offset)),
-            Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) => {
-                let Op::Const(c) = ops[c as usize] else {
-                    return None;
-                };
-                offset = if op == Bin::Add {
-                    offset.wrapping_add(c as i32)
-                } else {
-                    offset.wrapping_sub(c as i32)
-                };
-                v = base;
-            }
-            _ => return None,
-        }
-    }
-}
-
 impl Lx<'_> {
-    /// Several memory operands with one base can share an address calculation
-    /// if their displacements don't wrap the guest address space. Check at
-    /// block entry, before any effects. The normal multi-entry function can
-    /// resume at this exact PC on failure, including on later iterations.
-    fn check_displacements(&mut self) {
-        let bi = self.bi;
-        let b = &self.r.blocks[bi];
-        let mut ranges = BTreeMap::new();
-        for op in &b.ops {
-            let a = match *op {
-                Op::X87(
-                    X87::LoadF64(a)
-                    | X87::StoreF64(a)
-                    | X87::Arith(_, _, FSrc::Mem64(a))
-                    | X87::Com(FSrc::Mem64(a)),
-                )
-                | Op::Load { addr: a, .. }
-                | Op::Store { addr: a, .. } => a,
-                _ => continue,
-            };
-            if let Some((k, offset)) = displacement(&b.ops, a) {
-                let (lo, hi, count) = ranges.entry(k).or_insert((offset, offset, 0));
-                *lo = offset.min(*lo);
-                *hi = offset.max(*hi);
-                *count += 1;
-            }
-        }
-        // Amortise the check over several distinct accesses.
-        ranges.retain(|_, (lo, hi, count)| *count >= 5 && *lo < *hi);
-        if ranges.is_empty() || !self.r.entries.contains(&(b.pc, bi as B)) {
-            return;
-        }
-        let mut ok = "true".to_string();
-        for (&k, &(lo, hi, _)) in &ranges {
-            let (lo, hi) = (lo.min(0), hi.max(0));
-            self.linear_bases |= 1 << k;
-            let name = format!("%b{bi}_base{k}");
-            // lo <= 0 <= hi. In unsigned arithmetic the accepted interval
-            // is [-lo, UINT_MAX-hi]. Bias its lower bound down to zero.
-            let limit = u32::MAX - hi.wrapping_sub(lo) as u32;
-            let _ = writeln!(
-                self.body,
-                "  {name}low = add i32 %b{bi}_p{k}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
-            );
-            ok = format!("{name}ok");
-        }
-        let _ = writeln!(
-            self.body,
-            "  br i1 {ok}, label %b{bi}_linear, label %b{bi}_wrap, !prof !5"
-        );
-        self.label(format!("b{bi}_wrap"));
-        for k in 0..NP as u32 {
-            if self.dirty & (1 << k) != 0 {
-                self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
-            }
-        }
-        vec_copy(&mut self.body, self.vmask, false, &format!("wrap{bi}"));
-        let _ = writeln!(
-            self.body,
-            "  %b{bi}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %b{bi}_resume",
-            self.r.pc, b.pc
-        );
-        self.label(format!("b{bi}_linear"));
-        for k in ranges.keys() {
-            let _ = writeln!(
-                self.body,
-                "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
-            );
-        }
-    }
-
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
     pub(super) fn fixed_block(&mut self, plan: &Fixed) {
@@ -966,29 +872,6 @@ impl Lx<'_> {
                 "  {val} = phi i32 [ {val}fast, %{fast} ], [ %{id}out{i}, %{id}slow ]"
             );
         }
-    }
-
-    /// Share the base only for address operands covered by check_displacements.
-    /// Keep the short scalar operand names stable in unchanged modules.
-    pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
-        let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
-        if self.linear_bases != 0
-            && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
-            && self.linear_bases & (1 << k) != 0
-        {
-            let _ = writeln!(
-                self.body,
-                "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
-                self.bi
-            );
-        } else {
-            let a = self.val(addr);
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
-            );
-        }
-        format!("{me}{ptr}")
     }
 
     fn fast_src(&mut self, st: &mut Stack, src: FSrc, me: &str) -> String {

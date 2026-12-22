@@ -24,6 +24,8 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
+#[path = "llvm_ranges.rs"]
+mod ranges;
 #[path = "llvm_recurrence.rs"]
 mod recurrence;
 #[path = "llvm_x87.rs"]
@@ -119,6 +121,7 @@ struct Lx<'a> {
     tail: Option<recurrence::Tail>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
+    loops: &'a [Option<ranges::Loop>],
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -906,6 +909,7 @@ impl Lx<'_> {
                     self.exit(p);
                     self.label(go);
                 }
+                self.check_loop_entry(e);
                 let args = e.args.iter().map(|&a| self.val(a)).collect();
                 self.edge(e.to, args);
             }
@@ -2350,6 +2354,10 @@ fn emit_with<'a>(
     } else {
         None
     };
+    let loops = match mode {
+        EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
+        _ => Vec::new(),
+    };
     let dirty = tc.map(|_| dirty_params(r));
     for bi in 0..r.blocks.len() {
         let ops = &r.blocks[bi].ops;
@@ -2369,6 +2377,7 @@ fn emit_with<'a>(
             unroll_packed,
             tail,
             linear_bases: 0,
+            loops: &loops,
             native_sse,
             dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
             r,
