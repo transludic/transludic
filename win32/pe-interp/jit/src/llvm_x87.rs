@@ -347,8 +347,10 @@ pub(super) struct Fixed {
     pub directed: bool,
     /// Small comparison leaves use slots relative to the incoming TOP.
     pub comparison: bool,
-    /// Transfer-only caller using CPU slots and a post-call TOP check.
-    pub direct_slots: bool,
+    /// Skip the control-word guard for calls surrounded by transfers.
+    pub transfer_call: bool,
+    /// Local slots are costly across repeated recursive calls.
+    recursive: bool,
     tops: Vec<i32>,
     resume: Vec<Vec<B>>,
     lower: i32,
@@ -362,9 +364,12 @@ impl Fixed {
 
     /// With TOP = 8 at entry and after each call, lower is the maximum
     /// number of slots occupied on any path, including popped stale slots.
-    pub(super) fn depth(&self) -> u32 {
+    /// Recursive callers use CPU slots directly. A branch that returns
+    /// early then leaves any untouched slots alone, while a recursive
+    /// call already has all changed slots visible to it.
+    pub(super) fn local_depth(&self) -> u32 {
         debug_assert!(!self.relative());
-        self.lower as u32
+        if self.recursive { 0 } else { self.lower as u32 }
     }
 
     pub(super) fn guard(&self) -> String {
@@ -548,9 +553,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let tops = tops.into_iter().collect::<Option<_>>()?;
     Some(Fixed {
         // A call with a static stack plan always expects TOP=8 on return.
-        // Transfers and comparisons only need that check. Keep arithmetic
-        // loops on promoted slots and their existing control-word guard.
-        direct_slots: calls > 0 && !needs_control,
+        // Only arithmetic additionally needs the control-word check.
+        transfer_call: calls > 0 && !needs_control,
+        recursive,
         comparison,
         directed,
         resume,

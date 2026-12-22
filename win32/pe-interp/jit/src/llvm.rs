@@ -1586,7 +1586,7 @@ impl Lx<'_> {
                     let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
                         self.vmask
                     } else {
-                        self.vmask & (TC_X87 | TC_LOCAL_ST | TC_DEPTH_MASK)
+                        self.vmask & (TC_X87 | TC_DEPTH_MASK)
                     };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(
@@ -1880,9 +1880,9 @@ impl Lx<'_> {
             Some(cont) => {
                 // An empty-stack plan rechecks TOP after any guest call.
                 // Only arithmetic also depends on the control word.
-                if self.vmask & (TC_LOCAL_ST | TC_DIRECT_ST) != 0 {
+                if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0 {
                     let top = self.load_state(S_FTOP);
-                    let cw = (self.vmask & TC_LOCAL_ST != 0).then(|| self.load_state(S_FCW));
+                    let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
                     let _ = writeln!(self.body, "  {me}empty = icmp eq i32 {top}, 8");
                     let guard = if let Some(cw) = cw {
@@ -2157,14 +2157,14 @@ pub const TC_X87_SQRT: i32 = 4;
 /// `vec_mask`'s bits for mm0-7.
 const TC_MM: u32 = 0xff00;
 
-/// Private to emission. Only the fixed-depth specialization needs a local
-/// st[0..8] for promotion. Dynamic indices and outlined helpers otherwise
-/// force LLVM to materialize full 64-byte copies at call boundaries.
-const TC_LOCAL_ST: u32 = 1 << 17;
+/// Fixed arithmetic requires TOP and control-word checks after calls.
+const TC_CHECK_CW: u32 = 1 << 17;
+/// Only fixed-depth plans with a nonzero local depth use a local st[0..8]
+/// for promotion. Other plans point at the CPU slots directly.
 const TC_DEPTH: u32 = 18;
 const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
 /// Fixed slots in the CPU for calls surrounded by transfers and comparisons.
-const TC_DIRECT_ST: u32 = 1 << 22;
+const TC_TOP_ONLY: u32 = 1 << 22;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
@@ -2222,7 +2222,7 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
         words.push(("%fccb".into(), 0, "%vs", S_FCC, "i16"));
         words.push(("%fcwb".into(), 0, "%vs", S_FCW, "i16"));
     }
-    if mask & TC_LOCAL_ST != 0 {
+    if mask & TC_DEPTH_MASK != 0 {
         let depth = (mask & TC_DEPTH_MASK) >> TC_DEPTH;
         for k in 8 - depth..8 {
             words.push(("%st".into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
@@ -2674,10 +2674,10 @@ fn emit_with<'a>(
     if let EntryMode::Fixed(plan) | EntryMode::Directed(plan) = mode
         && !plan.relative()
     {
-        vmask |= if plan.direct_slots {
-            TC_DIRECT_ST
+        vmask |= if plan.transfer_call {
+            TC_TOP_ONLY
         } else {
-            TC_LOCAL_ST | (plan.depth() << TC_DEPTH)
+            TC_CHECK_CW | (plan.local_depth() << TC_DEPTH)
         };
     }
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
@@ -2689,7 +2689,7 @@ fn emit_with<'a>(
         });
     if vmask != 0 {
         let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
-        if vmask & TC_X87 != 0 && vmask & TC_LOCAL_ST == 0 {
+        if vmask & TC_X87 != 0 && vmask & TC_DEPTH_MASK == 0 {
             let _ = writeln!(
                 entry,
                 "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
@@ -2751,7 +2751,7 @@ fn emit_with<'a>(
         let b = plan.entry;
         let pc = r.pc as i32;
         let guard = plan.guard();
-        let control = if plan.comparison || plan.direct_slots {
+        let control = if plan.comparison || plan.transfer_call {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
             format!(

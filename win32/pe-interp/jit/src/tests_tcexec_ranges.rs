@@ -262,6 +262,7 @@ fn recursive_x87_paths() {
         for i in 0..6u32 {
             a.fld1()?;
             a.fld(dword_ptr(esi + 4 * i))?;
+            a.fadd(dword_ptr(esi + 24))?;
             a.fcomp_2(st0, st1)?;
             a.fstp(qword_ptr(edi))?;
             a.fnstsw(ax)?;
@@ -282,7 +283,8 @@ fn recursive_x87_paths() {
             prep: &|k, ctx| {
                 ctx.cpu.regs.ecx = 3;
                 ctx.cpu.fpu.st_top = if k < 8 { 8 } else { 5 };
-                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.fpu.control = if k == 7 { 0x007f } else { 0x027f };
+                ctx.memory.write::<f32>(DATA + 24, 0.25);
                 for i in 0..6u32 {
                     let value = if i == k as u32 % 8 { 0.5 } else { 1.5 };
                     ctx.memory.write::<f32>(DATA + 4 * i, value);
@@ -293,6 +295,9 @@ fn recursive_x87_paths() {
         false,
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("%vst = getelementptr inbounds i8, ptr %st"));
+            assert_eq!(hot.matches("pc_rc = and i32").count(), 2);
+            assert!(hot.contains("empty = icmp eq i32"));
             assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
             assert!(!hot.contains("call void @x87_slow_"));
         },
