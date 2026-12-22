@@ -82,19 +82,26 @@ fn modules_one_per_function_by_entry() {
         m.keys().cloned().collect::<Vec<_>>(),
         ["t_1000.ll", "t_2000.ll", "t_3000.ll"]
     );
-    assert!(
-        m["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"),
-        "{}",
-        m["t_2000.ll"]
-    );
-    assert!(!m["t_3000.ll"].contains("tcc_1000"));
+    // A one-call wrapper embeds its leaf privately. The leaf still has
+    // exactly one public entry and can be compiled independently.
+    let wrapper = &m["t_2000.ll"];
+    assert!(wrapper.contains("define internal i64 @t_1000("));
+    assert!(wrapper.contains("call i64 @t_1000("));
+    assert!(!wrapper.contains("tcc_1000"));
+    assert!(!m["t_3000.ll"].contains("t_1000"));
     for (n, t) in &m {
-        assert_eq!(
-            t.matches("\ndefine ").count(),
-            1,
-            "{n}: one function per module"
-        );
+        let public = t
+            .lines()
+            .filter(|l| l.starts_with("define i64 @"))
+            .collect::<Vec<_>>();
+        assert_eq!(public.len(), 1, "{n}: one public function per module");
+        assert!(public[0].starts_with(&format!("define i64 @{}(", n.trim_end_matches(".ll"))));
     }
+    let separate = texts(&[b()]);
+    assert!(separate["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"));
+    let modified = texts(&[region(0x1000, &[0xb8, 2, 0, 0, 0, 0xc3]), b(), c()]);
+    assert_ne!(modified["t_2000.ll"], *wrapper);
+    assert_eq!(modified["t_3000.ll"], m["t_3000.ll"]);
 }
 
 /// Reordering the functions or adding one changes no other function's module, so no other key.
