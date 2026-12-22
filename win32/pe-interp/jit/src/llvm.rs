@@ -165,6 +165,7 @@ struct Lx<'a> {
     cur: String,
     /// target block -> (predecessor label, argument operands)
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
+    late: HashMap<usize, leaf::LateFlags>,
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
@@ -1153,6 +1154,7 @@ impl Lx<'_> {
                 let mut args: Vec<_> = e.args.iter().map(|&a| self.val(a)).collect();
                 self.scan_prefix(e.to, &mut args);
                 self.reduce_prefix(e.to, &mut args);
+                self.delay_flags(e, &args);
                 self.edge(e.to, args);
             }
         }
@@ -3129,6 +3131,7 @@ fn emit_with<'a>(
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
     };
+    let mut late = HashMap::new();
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
     for bi in 0..r.blocks.len() {
@@ -3181,6 +3184,7 @@ fn emit_with<'a>(
             body: String::new(),
             cur: format!("b{bi}"),
             incoming: HashMap::new(),
+            late,
             n: 0,
             tc,
             decls: std::mem::take(decls),
@@ -3232,6 +3236,7 @@ fn emit_with<'a>(
         slow = lx.slow;
         scratch = lx.scratch;
         *decls = lx.decls;
+        late = lx.late;
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);
         }
@@ -3280,6 +3285,12 @@ fn emit_with<'a>(
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
         for k in 0..NP {
+            if k == P_FLAGS as usize
+                && let Some(plan) = late.get(&bi)
+            {
+                plan.emit(out, bi, inc);
+                continue;
+            }
             if inc.is_empty() {
                 // Unreachable block: its parameters are undefined.
                 let _ = writeln!(out, "  %b{bi}_p{k} = add i32 0, 0");

@@ -568,3 +568,167 @@ impl Lx<'_> {
         Some(())
     }
 }
+
+/// One backedge passes a flag expression to a block that calls a leaf.
+/// Carry the original flag word instead, then reconstruct the expression
+/// after the PHIs. LLVM can now sink it to a failed depth/interrupt check.
+pub(super) struct LateFlags {
+    edge: String,
+    source: usize,
+    code: String,
+}
+
+impl LateFlags {
+    pub(super) fn emit(&self, out: &mut String, bi: usize, inc: &[(String, Vec<String>)]) {
+        let mut raw = Vec::new();
+        let mut edges = Vec::new();
+        for (from, args) in inc {
+            let replay = from == &self.edge;
+            let value = if replay {
+                format!("%b{}_p{P_FLAGS}", self.source)
+            } else {
+                args[P_FLAGS as usize].clone()
+            };
+            raw.push(format!("[ {value}, %{from} ]"));
+            edges.push(format!("[ {replay}, %{from} ]"));
+        }
+        let _ = writeln!(
+            out,
+            "  %b{bi}_raw = phi i32 {}\n  %b{bi}_back = phi i1 {}",
+            raw.join(", "),
+            edges.join(", ")
+        );
+        out.push_str(&self.code);
+    }
+}
+
+impl Lx<'_> {
+    pub(super) fn delay_flags(&mut self, e: &Edge, args: &[String]) {
+        let to = e.to as usize;
+        if !self.can_forward
+            || to >= self.bi
+            || self.tail.is_some()
+            || self.late.contains_key(&to)
+            || e.poll.is_some()
+        {
+            return;
+        }
+        let target = &self.r.blocks[to].ops;
+        let Some(Op::Call(c)) = target.last() else {
+            return;
+        };
+        let Op::Const(pc) = target[c.exit.pc as usize] else {
+            return;
+        };
+        if !self.leaves.iter().any(|l| l.pc == pc && eligible(l))
+            || !matches!(
+                target[c.exit.state[P_FLAGS as usize] as usize],
+                Op::Param(P_FLAGS)
+            )
+            || !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned())
+        {
+            return;
+        }
+        if let Some(code) = replay(&self.r.blocks[self.bi].ops, e) {
+            self.late.insert(
+                to,
+                LateFlags {
+                    edge: self.cur.clone(),
+                    source: self.bi,
+                    code,
+                },
+            );
+        }
+    }
+}
+
+/// Clone only pure integer operations with defined results on every
+/// incoming edge. Loads are never repeated: every nonconstant input must
+/// already be carried by the edge, or be its incoming flags parameter.
+fn replay(ops: &[Op], e: &Edge) -> Option<String> {
+    let flags = e.args[P_FLAGS as usize];
+    if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
+        return None;
+    }
+    let prefix = format!("%b{}", e.to);
+
+    let mut used = vec![flags];
+    let mut copy = std::collections::BTreeSet::new();
+    let mut names = HashMap::new();
+    while let Some(v) = used.pop() {
+        if names.contains_key(&v) {
+            continue;
+        }
+        let name = if let Op::Const(x) = ops[v as usize] {
+            (x as i32).to_string()
+        } else if let Some(k) = e.args[..P_FLAGS as usize].iter().position(|&x| x == v) {
+            format!("{prefix}_p{k}")
+        } else if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
+            format!("{prefix}_raw")
+        } else {
+            // A full CMP materializes five flags in about 20 operations.
+            // Count the actual slice, ignoring unrelated memory accesses.
+            if copy.len() >= 32 {
+                return None;
+            }
+            match ops[v as usize] {
+                Op::Bin(_, a, b) => used.extend([a, b]),
+                Op::Popcnt(x) | Op::Eqz(x) => used.push(x),
+                _ => return None,
+            }
+            copy.insert(v);
+            format!("{prefix}_late{v}")
+        };
+        names.insert(v, name);
+    }
+    let mut code = String::new();
+    if copy.len() < 8 {
+        return None;
+    }
+    for v in copy {
+        let me = &names[&v];
+        let x = |v| &names[&v];
+        use Bin::*;
+        match ops[v as usize] {
+            Op::Bin(k, a, b) => {
+                let op = match k {
+                    Eq => "eq",
+                    Ne => "ne",
+                    LtU => "ult",
+                    Sub => "sub",
+                    Xor => "xor",
+                    Or => "or",
+                    And => "and",
+                    Shl if matches!(ops[b as usize], Op::Const(0..=31)) => "shl",
+                    _ => return None,
+                };
+                let (a, b) = (x(a), x(b));
+                if matches!(k, Eq | Ne | LtU) {
+                    let _ = writeln!(
+                        code,
+                        "  {me}c = icmp {op} i32 {a}, {b}\n  {me} = zext i1 {me}c to i32"
+                    );
+                } else {
+                    let _ = writeln!(code, "  {me} = {op} i32 {a}, {b}");
+                }
+            }
+            Op::Eqz(a) => {
+                let _ = writeln!(
+                    code,
+                    "  {me}c = icmp eq i32 {}, 0\n  {me} = zext i1 {me}c to i32",
+                    x(a)
+                );
+            }
+            Op::Popcnt(a) => {
+                let _ = writeln!(code, "  {me} = call i32 @llvm.ctpop.i32(i32 {})", x(a));
+            }
+            _ => return None,
+        }
+    }
+    let _ = writeln!(
+        code,
+        "  {prefix}_p{P_FLAGS} = select i1 {prefix}_back, i32 {}, i32 {prefix}_raw",
+        names[&flags]
+    );
+    Some(code)
+}

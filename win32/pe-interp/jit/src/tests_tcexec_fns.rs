@@ -3251,19 +3251,21 @@ fn tc_x87_recurrence() {
     );
 }
 
+fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
+    let code = assemble(&body, pc, "tc_inline_leaf");
+    let blocks = blocks_of(&code, pc, &[]);
+    let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+    let f = front::tcfn::form(pc, &refs).unwrap();
+    let r = front::tcfn::lower(&f).0;
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    r
+}
+
 #[test]
 fn tc_inline_leaf() {
     let _serial = crate::tests_exec::serial();
-    let lower = |pc, body| {
-        let code = assemble(&body, pc, "tc_inline_leaf");
-        let blocks = blocks_of(&code, pc, &[]);
-        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
-        let f = front::tcfn::form(pc, &refs).unwrap();
-        let r = front::tcfn::lower(&f).0;
-        ir::verify(&r).unwrap();
-        llvm::tc_check(&r).unwrap();
-        r
-    };
+    let lower = lower_leaf;
     const LEAF: u32 = CODE + SPAN;
     let caller = lower(
         CODE,
@@ -3489,6 +3491,102 @@ fn tc_inline_leaf() {
                 (target, expected_ax, expected_sp)
             );
             assert_eq!(ctx.memory.read::<u32>(STACK - 4), saved);
+        }
+    }
+}
+
+#[test]
+fn tc_inline_leaf_late_flags() {
+    let _serial = crate::tests_exec::serial();
+    let lower = lower_leaf;
+    const LEAF: u32 = CODE + SPAN;
+    const INTERRUPT: u32 = LEAF + SPAN;
+    let leaf = lower(
+        LEAF,
+        b(|a| {
+            a.inc(eax)?;
+            a.ret()
+        }),
+    );
+    for load_operand in [false, true] {
+        let caller = lower(
+            CODE,
+            b(move |a| {
+                let mut again = a.create_label();
+                a.stc()?;
+                a.set_label(&mut again)?;
+                a.call(LEAF as u64)?;
+                a.call(INTERRUPT as u64)?;
+                if load_operand {
+                    a.cmp(dword_ptr(DATA), ebx)?;
+                    a.mov(dword_ptr(DATA), ebx)?;
+                } else {
+                    a.cmp(ecx, ebx)?;
+                }
+                a.jne(again)?;
+                a.ret()
+            }),
+        );
+        let next = caller
+            .blocks
+            .iter()
+            .find_map(|b| match b.ops.last()? {
+                ir::Op::Call(c)
+                    if matches!(b.ops[c.exit.pc as usize], ir::Op::Const(INTERRUPT)) =>
+                {
+                    Some(c.exit.next)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let (ll, _) = llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        );
+        assert_eq!(ll.contains("_raw = phi i32"), !load_operand);
+        // An interrupt between iterations rejects the next leaf call.
+        // The flags include the callback's DF and the original comparison,
+        // even if the incoming memory operand has since been overwritten.
+        let mut support = stubs(&BTreeSet::new());
+        support += &format!(
+            "define i32 @tcc_{INTERRUPT:x}(ptr %st, i32 %pc) {{
+  store atomic i32 0, ptr @tcx_limit monotonic, align 4
+  %fp = getelementptr i8, ptr %st, i64 52
+  store i32 1024, ptr %fp
+  %sp = getelementptr i8, ptr %st, i64 24
+  %esp = load i32, ptr %sp
+  %out = add i32 %esp, 4
+  store i32 %out, ptr %sp
+  ret i32 {next}
+}}
+"
+        );
+        let Some(m) = load(&ll, &support, "tc_inline_leaf_late_flags", &[CODE]) else {
+            return;
+        };
+        use runtime::Flags as F;
+        for (a, b, expected) in [
+            (0, 1, F::CF | F::PF | F::SF),
+            (1, 0, F::empty()),
+            (0x8000_0000, 1, F::OF | F::PF),
+            (0x7fff_ffff, u32::MAX, F::OF | F::PF | F::SF | F::CF),
+            (0, 0, F::ZF | F::PF),
+        ] {
+            unsafe { *m.limit = u32::MAX };
+            let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.ecx = a;
+            ctx.cpu.regs.ebx = b;
+            ctx.memory.write::<u32>(DATA, a);
+            ctx.memory.write::<u32>(STACK, DONE);
+            let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            assert_eq!(pc, if a == b { DONE } else { LEAF });
+            assert_eq!(ctx.cpu.regs.eax, 1);
+            assert_eq!(ctx.unwinding, a != b);
+            assert_eq!(ctx.cpu.flags, expected | F::DF);
         }
     }
 }
