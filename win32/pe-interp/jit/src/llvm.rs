@@ -1205,6 +1205,42 @@ impl Lx<'_> {
         self.label(no);
     }
 
+    /// Load the entire short vector before storing it so destination-below-
+    /// source overlap works. A fixed vector yields wide moves even on
+    /// generic targets that lower memmove to scalar copies. Commit state
+    /// first so a fault handler sees the pre-instruction CPU.
+    fn small_movsd(&mut self, state: &[V; NP], count: u32, me: &str) {
+        let src = self.val(state[4]);
+        let dst = self.val(state[5]);
+        let fast = self.fresh("copy");
+        let slow = self.fresh("movs");
+        let done = self.fresh("copied");
+        let _ = writeln!(
+            self.body,
+            "  {me}bulk = call i32 @tcir_movsd_bulk(ptr %st, i32 {count})
+  {me}ok = icmp ne i32 {me}bulk, 0
+  br i1 {me}ok, label %{fast}, label %{slow}, !prof !5"
+        );
+        self.label(fast);
+        let _ = writeln!(
+            self.body,
+            "  {me}si = zext i32 {src} to i64
+  {me}di = zext i32 {dst} to i64
+  {me}src = getelementptr i8, ptr %mem, i64 {me}si
+  {me}dst = getelementptr i8, ptr %mem, i64 {me}di
+  {me}words = load <{count} x i32>, ptr {me}src, align 1, !tbaa !4
+  store <{count} x i32> {me}words, ptr {me}dst, align 1, !tbaa !4
+  call void @tcir_movsd_done(ptr %st)
+  br label %{done}"
+        );
+        self.label(slow);
+        let _ = writeln!(
+            self.body,
+            "  call void @tcir_rep_movs(ptr %st, i32 4, i32 3)\n  br label %{done}"
+        );
+        self.label(done);
+    }
+
     fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
         let start = range.start;
@@ -1814,6 +1850,15 @@ impl Lx<'_> {
                     for (j, &x) in state.iter().enumerate() {
                         let s = self.val(x);
                         self.store_state(param_off(j as u32), &s);
+                    }
+                    if *movs
+                        && *size == 4
+                        && *seg == 3
+                        && self.tc.is_some()
+                        && let Op::Const(count @ 1..=16) = b.ops[state[1] as usize]
+                    {
+                        self.small_movsd(state, count, &me);
+                        continue;
                     }
                     let _ = if *movs {
                         writeln!(
@@ -2709,6 +2754,9 @@ fn module_tc_inner(
         if s.contains(&name) {
             let _ = writeln!(s, "declare {{i32, i1}} {name}(i32, i32)");
         }
+    }
+    if s.contains("@tcir_movsd_bulk(") {
+        s += "declare i32 @tcir_movsd_bulk(ptr, i32)\ndeclare void @tcir_movsd_done(ptr)\n";
     }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";

@@ -532,6 +532,57 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
     ctx.rep_movs32(size, seg);
 }
 
+/// Can a short DS:ESI -> ES:EDI REP MOVSD use a fixed-size memmove?
+/// Keep segmented or special memory, the null page, address wrap and
+/// forward smearing on the ordinary rep_movs32 path. Even for a bulk
+/// copy, leave a crossing of host pages to the original implementation
+/// so a fault cannot expose a different partially copied prefix.
+///
+/// # Safety
+/// As for `tcir_rep_movs`. The caller committed the pre-copy CPU state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tcir_movsd_bulk(st: *mut u8, count: u32) -> u32 {
+    let ctx = unsafe { ctx_of(st) };
+    let r = &ctx.cpu.regs;
+    if cfg!(any(
+        feature = "seg-bases",
+        feature = "vga_planar",
+        feature = "guest-fold"
+    )) || ctx.cpu.real_mode
+        || ctx.cpu.flags.contains(crate::Flags::DF)
+        || r.ecx != count
+        || !(1..=16).contains(&count)
+    {
+        return 0;
+    }
+    let bytes = 4 * count;
+    let base = ctx.memory.bytes.as_ptr() as usize;
+    let valid = |addr: u32| {
+        addr >= 0x1000
+            && u64::from(addr) + u64::from(bytes) <= (ctx.memory.bytes.len() as u64).min(1 << 32)
+            && (base.wrapping_add(addr as usize) & 4095) + bytes as usize <= 4096
+    };
+    (valid(r.esi) && valid(r.edi) && (r.edi <= r.esi || r.edi - r.esi >= bytes)) as u32
+}
+
+/// Record a completed flat copy before advancing the CPU, just like
+/// rep_movs32. This also invalidates a stale copied-code check (issue 905).
+///
+/// # Safety
+/// As for `tcir_movsd_bulk`, after a successful check and a copy of
+/// exactly ECX dwords, with the pre-copy registers still in the CPU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
+    let ctx = unsafe { ctx_of(st) };
+    let r = &ctx.cpu.regs;
+    let bytes = 4 * r.ecx;
+    ctx.note_copy(r.edi, bytes, r.esi);
+    let r = &mut ctx.cpu.regs;
+    r.esi = r.esi.wrapping_add(bytes);
+    r.edi = r.edi.wrapping_add(bytes);
+    r.ecx = 0;
+}
+
 /// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.
 ///
 /// # Safety
