@@ -202,6 +202,8 @@ fn tc_x87_window_loop() {
             assert!(hot.contains("fadd double"));
             assert_eq!(windows(hot), 0);
             assert_eq!(windows(ll), 3);
+            assert!(hot.contains("%vst = alloca [64 x i8]"));
+            assert!(ll.contains("%vst = getelementptr inbounds i8, ptr %st, i64 56"));
         },
     );
 }

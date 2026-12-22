@@ -14,11 +14,10 @@
 //! `(kind << 32) | pc`. The entry switches to the block `Region::entries` names for it. A call
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
-//! **Their x87 and xmm state** lives in locals (`%vs`: xmm0-7 and the x87 top and control word at
-//! their ir.rs offsets; `%vst`: st[0..8]), so LLVM keeps the fixed-offset ones in registers
-//! across blocks: copied in from the runtime (`TC_FPU_*` from `%st`, the control word from
-//! `%st + @tcir_fpu_cw_off`, xmm from `%st + @tcir_xmm_off`, runtime tcir.rs) at entry and after each call, and back before each
-//! call and exit (`vec_copy`). Only the registers the function uses (`vec_mask`). No mm.
+//! **Vector state** uses locals (%vs) for xmm, mm, x87 TOP, condition codes and control word.
+//! The x87 register slots (%vst) usually point directly into the CPU. Fixed-depth loops
+//! use a local array instead so LLVM can promote individual slots across blocks. Local
+//! fields are copied in at entry and after each call, out before calls and exits (vec_copy).
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -1354,7 +1353,7 @@ impl Lx<'_> {
                     let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
                         self.vmask
                     } else {
-                        self.vmask & TC_X87
+                        self.vmask & (TC_X87 | TC_LOCAL_ST)
                     };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(
@@ -1583,7 +1582,7 @@ pub fn emit(out: &mut String, r: &Region) {
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
 /// xmm0-7, mm0-7 and the x87 stack, condition codes and control word, and the control word
-/// fldcw recorded for the notice (S_FCWNOTE, `fcw_note`) (in its locals, `tc_base`).
+/// fldcw recorded for the notice (S_FCWNOTE, `fcw_note`).
 /// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`;
 /// and the segment registers' words (TC_SREGS), Regs' own too.
 fn tc_offset_ok(off: u32) -> bool {
@@ -1798,8 +1797,12 @@ pub const TC_X87_SQRT: i32 = 4;
 /// `vec_mask`'s bits for mm0-7.
 const TC_MM: u32 = 0xff00;
 
-/// Where a tc function keeps state word `off`: `%st` (the runtime CPU) for the GPRs and flags,
-/// its locals for the rest (`%vst`: st[0..8], `%vs`: the others at their ir.rs offsets).
+/// Private to emission. Only the fixed-depth specialization needs a local
+/// st[0..8] for promotion. Dynamic indices and outlined helpers otherwise
+/// force LLVM to materialize full 64-byte copies at call boundaries.
+const TC_LOCAL_ST: u32 = 1 << 17;
+
+/// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
     if (S_ST..S_ST + 64).contains(&off) {
         ("%vst", off - S_ST)
@@ -1854,6 +1857,8 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
         words.push(("%st".into(), TC_FPU_TOP, "%vs", S_FTOP, "i32"));
         words.push(("%fccb".into(), 0, "%vs", S_FCC, "i16"));
         words.push(("%fcwb".into(), 0, "%vs", S_FCW, "i16"));
+    }
+    if mask & TC_LOCAL_ST != 0 {
         for k in 0..8 {
             words.push(("%st".into(), TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
         }
@@ -1913,8 +1918,7 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
 }
 
 /// Whether tc's flavour can take the region: no fallbacks, host calls or polls, and no state
-/// words but those `tc_offset_ok` takes (the parameters and fs_base in `%st`, the runtime's
-/// CPU; xmm0-7, the x87 stack, top and control word in locals; not mm0-7).
+/// words beyond those accepted by `tc_offset_ok`.
 pub fn tc_check(r: &Region) -> Result<(), String> {
     for (bi, b) in r.blocks.iter().enumerate() {
         for (i, op) in b.ops.iter().enumerate() {
@@ -2143,7 +2147,10 @@ fn emit_with<'a>(
             "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
         );
     }
-    let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    if matches!(mode, EntryMode::Fixed(_)) {
+        vmask |= TC_LOCAL_ST;
+    }
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
             b.ops
@@ -2151,10 +2158,15 @@ fn emit_with<'a>(
                 .any(|o| matches!(o, Op::StoreState(S_FCWNOTE, _)))
         });
     if vmask != 0 {
-        let _ = writeln!(
-            entry,
-            "  %vs = alloca [{STATE_SIZE} x i8], align 16\n  %vst = alloca [64 x i8], align 8"
-        );
+        let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
+        if vmask & TC_X87 != 0 && vmask & TC_LOCAL_ST == 0 {
+            let _ = writeln!(
+                entry,
+                "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
+            );
+        } else {
+            let _ = writeln!(entry, "  %vst = alloca [64 x i8], align 8");
+        }
         if vmask & 0xff != 0 {
             let _ = writeln!(
                 entry,

@@ -367,7 +367,7 @@ impl Stack {
         self.slots.entry(i).or_insert_with(|| {
             let n = lx.fresh("st");
             let base = &self.base;
-            let _ = writeln!(lx.body, "  %{n}p = getelementptr double, ptr {base}, i64 {i}\n  %{n} = load double, ptr %{n}p, align 8");
+            let _ = writeln!(lx.body, "  %{n}p = getelementptr double, ptr {base}, i64 {i}\n  %{n} = load double, ptr %{n}p, align 8, !tbaa !2");
             (format!("%{n}"), false)
         }).0.clone()
     }
@@ -387,7 +387,7 @@ impl Stack {
                 let n = lx.fresh("st");
                 let _ = writeln!(
                     lx.body,
-                    "  %{n} = getelementptr double, ptr {}, i64 {i}\n  store double {value}, ptr %{n}, align 8",
+                    "  %{n} = getelementptr double, ptr {}, i64 {i}\n  store double {value}, ptr %{n}, align 8, !tbaa !2",
                     self.base
                 );
             }
