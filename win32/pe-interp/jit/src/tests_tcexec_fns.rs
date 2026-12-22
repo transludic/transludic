@@ -3405,9 +3405,15 @@ fn tc_single_site_recursion() {
 #[test]
 fn tc_multiple_site_recursion() {
     let _serial = crate::tests_exec::serial();
+    for dead in [false, true] {
+        check_recursive_returns(dead);
+    }
+}
+
+fn check_recursive_returns(dead: bool) {
     let mut r = lower_leaf(
         CODE,
-        b(|a| {
+        b(move |a| {
             let mut entry = a.create_label();
             let mut even = a.create_label();
             let mut base = a.create_label();
@@ -3420,12 +3426,20 @@ fn tc_multiple_site_recursion() {
             a.jz(even)?;
             a.stc()?;
             a.call(entry)?;
-            a.adc(eax, 17)?;
+            if dead {
+                a.add(eax, 17)?;
+            } else {
+                a.adc(eax, 17)?;
+            }
             a.ret()?;
             a.set_label(&mut even)?;
             a.clc()?;
             a.call(entry)?;
-            a.adc(eax, 3)?;
+            if dead {
+                a.add(eax, 3)?;
+            } else {
+                a.adc(eax, 3)?;
+            }
             a.ret()?;
             a.set_label(&mut base)?;
             a.test(edx, edx)?;
@@ -3447,10 +3461,12 @@ fn tc_multiple_site_recursion() {
     assert_eq!(sites.len(), 2);
     let emit = |r: &ir::Region| {
         let resolve = |pc| Some(format!("tcc_{pc:x}"));
-        llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &Default::default()).0
+        let links = llvm::Indirect::new(std::slice::from_ref(r), &[], |_| true);
+        llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &links).0
     };
     let fast = emit(&r);
     assert!(fast.contains("%continuations = alloca"));
+    assert_eq!(fast.contains("quick = and i1"), dead);
     // The return PC must uniquely identify the pending continuation.
     let mut duplicate = r.clone();
     for b in &mut duplicate.blocks {

@@ -307,6 +307,7 @@ pub(super) struct SelfLoop {
     cont: B,
     next: i32,
     multiple: bool,
+    dead_flags: bool,
 }
 
 // A full chunk takes a real call, never a synthetic trampoline exit.
@@ -316,6 +317,7 @@ const FRAMES: usize = 64;
 pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
     let mut plan = None;
     let mut sites = Vec::new();
+    let mut dead_flags = true;
     for b in &r.blocks {
         for op in &b.ops {
             match op {
@@ -336,11 +338,13 @@ pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
                         && sites.len() < 4 =>
                 {
                     sites.push(c.exit.next);
+                    dead_flags &= c.flags_dead;
                     plan = Some(SelfLoop {
                         entry: entry as B,
                         cont: c.cont?,
                         next: c.exit.next as i32,
                         multiple: sites.len() > 1,
+                        dead_flags,
                     });
                 }
                 // No operation may inspect the Context or exit to a helper
@@ -360,7 +364,15 @@ impl SelfLoop {
   %outer = load i32, ptr %depth_ptr, align 4, !tbaa !9
   store i32 %outer, ptr %active, align 4\n";
         if self.multiple {
-            let _ = writeln!(out, "  %continuations = alloca [{FRAMES} x i32], align 4");
+            // Slot zero permits checking a return before testing depth.
+            // A matching guest PC alone never identifies an inner frame.
+            let _ = writeln!(
+                out,
+                "  %continuations = alloca [{} x i32], align 4
+  store i32 0, ptr %continuations, align 4
+  %parents = getelementptr i32, ptr %continuations, i32 1",
+                FRAMES + 1
+            );
         }
     }
 
@@ -395,7 +407,7 @@ impl SelfLoop {
             let _ = writeln!(
                 lx.body,
                 "  {me}index = sub nuw i32 {me}depth, %outer
-  {me}slot = getelementptr i32, ptr %continuations, i32 {me}index
+  {me}slot = getelementptr i32, ptr %parents, i32 {me}index
   store i32 {next}, ptr {me}slot, align 4
   {me}room = icmp ult i32 {me}index, {}
   br i1 {me}room, label %{looped}, label %{spill}, !prof !5",
@@ -416,8 +428,46 @@ impl SelfLoop {
         let _ = writeln!(
             lx.body,
             "  {me} = load i32, ptr %active, align 4
-  {me}pending = icmp ne i32 {me}, %outer
-  br i1 {me}pending, label %{inner}, label %{outer}"
+  {me}pending = icmp ne i32 {me}, %outer"
+        );
+        let flags = x.state[P_FLAGS as usize];
+        if self.multiple
+            && self.dead_flags
+            && lx.guarded_return
+            && !matches!(
+                lx.r.blocks[lx.bi].ops[flags as usize],
+                Op::Const(_) | Op::Param(_)
+            )
+        {
+            // All continuations kill arithmetic flags. A redirected RET
+            // and an outer return still need the complete expression.
+            // Check before merging their inputs so LLVM can sink the work.
+            let (quick, full) = (lx.fresh("quick"), lx.fresh("full"));
+            let _ = writeln!(
+                lx.body,
+                "  {me}idx = sub nuw i32 {me}, %outer
+  {me}addr = getelementptr i32, ptr %continuations, i32 {me}idx
+  {me}expected = load i32, ptr {me}addr, align 4
+  {me}same = icmp eq i32 {me}expected, {pc}
+  {me}quick = and i1 {me}same, {me}pending
+  br i1 {me}quick, label %{quick}, label %{full}, !prof !5"
+            );
+            lx.label(quick);
+            let mut args = x.state.map(|v| lx.val(v)).to_vec();
+            let _ = writeln!(
+                lx.body,
+                "  {me}kept = and i32 {}, {}",
+                lx.val(flags),
+                !FLAGS as i32
+            );
+            args[P_FLAGS as usize] = format!("{me}kept");
+            args.push(pc.clone());
+            lx.edge(lx.r.blocks.len() as B, args);
+            lx.label(full);
+        }
+        let _ = writeln!(
+            lx.body,
+            "  br i1 {me}pending, label %{inner}, label %{outer}"
         );
         lx.label(inner);
         if self.multiple {
@@ -498,7 +548,7 @@ impl SelfLoop {
   {me} = sub nuw i32 {me}depth, 1
   store i32 {me}, ptr %active, align 4
   {me}index = sub nuw i32 {me}, %outer
-  {me}slot = getelementptr i32, ptr %continuations, i32 {me}index
+  {me}slot = getelementptr i32, ptr %parents, i32 {me}index
   {me}next = load i32, ptr {me}slot, align 4
   {me}match = icmp eq i32 {me}next, {pc}
   br i1 {me}match, label %{found}, label %{redirect}, !prof !5
