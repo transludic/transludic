@@ -377,3 +377,55 @@ fn tc_x87_window_after_call() {
         },
     );
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_window_native_fist() {
+    let (name, body) = case("native fist and fistp, including indefinite results", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fist(word_ptr(edi))?;
+        a.fist(dword_ptr(edi + 4))?;
+        a.fistp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    let values = [
+        1.5,
+        2.5,
+        -1.5,
+        -2.5,
+        -0.0,
+        32_767.5,
+        -32_769.0,
+        2_147_483_647.5,
+        -2_147_483_649.0,
+        (1_u64 << 63) as f64 - 1024.0,
+        (1_u64 << 63) as f64,
+        i64::MIN as f64,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let hooks = Hooks {
+        prep: &|k, ctx| {
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu.fpu.control = 0x027f | ((k / values.len()) as u16) << 10;
+            ctx.memory.write::<f64>(DATA, values[k % values.len()]);
+        },
+        ..Hooks::none()
+    };
+    crate::tests_tcexec_fns::check_target(
+        "tc_x87_window_native_fist",
+        vec![fun(&name, body, vec![])],
+        4 * values.len(),
+        &hooks,
+        false,
+        true,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("call i32 @llvm.x86.sse2.cvtsd2si("));
+            assert!(hot.contains("call i64 @llvm.x86.sse2.cvtsd2si64("));
+            assert!(!hot.contains("call double @llvm.roundeven.f64"));
+            assert!(ll.contains("call double @llvm.roundeven.f64"));
+        },
+    );
+}

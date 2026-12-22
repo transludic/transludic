@@ -204,6 +204,37 @@ impl Lx<'_> {
     /// fist[p]: round according to RC (known nearest in a window), then use the
     /// integer indefinite for NaN or an out-of-range result.
     fn x87_int(&mut self, x: X87, me: &str, nearest: Option<&str>) {
+        // Same contract as runtime fpu.rs nearest_i32 and nearest_i64.
+        // The guest cannot change host MXCSR, so CVTSD2SI rounds to nearest
+        // even and returns integer indefinite for NaNs and overflow.
+        if self.native_sse
+            && let Some(v) = nearest
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}vec = insertelement <2 x double> zeroinitializer, double {v}, i32 0"
+            );
+            if matches!(x, X87::St0I64Lo | X87::St0I64Hi) {
+                let sh = if x == X87::St0I64Hi { 32 } else { 0 };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}k = call i64 @llvm.x86.sse2.cvtsd2si64(<2 x double> {me}vec)\n  {me}h = lshr i64 {me}k, {sh}\n  {me} = trunc i64 {me}h to i32"
+                );
+            } else {
+                let dest = if x == X87::St0I16 { "k" } else { "" };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}{dest} = call i32 @llvm.x86.sse2.cvtsd2si(<2 x double> {me}vec)"
+                );
+                if x == X87::St0I16 {
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}bias = add i32 {me}k, 32768\n  {me}in = icmp ult i32 {me}bias, 65536\n  {me} = select i1 {me}in, i32 {me}k, i32 -32768"
+                    );
+                }
+            }
+            return;
+        }
         let (lo, hi, min) = match x {
             X87::St0I16 => (-32768.0f64, 32768.0f64, i16::MIN as i32),
             X87::St0I32 => (-2147483648.0, 2147483648.0, i32::MIN),
@@ -1973,7 +2004,7 @@ pub fn module_tc_x87(
     module_tc_target(regions, resolve, exact, false)
 }
 
-/// A target-specific variant is only needed for single-precision arithmetic.
+/// A target-specific variant can use SSE for f32 arithmetic and x87 fist[p].
 /// Use the build target, never the architecture of the host running tc.
 pub fn module_tc_target(
     regions: &[&Region],
@@ -2025,6 +2056,12 @@ pub fn module_tc_target(
     }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
+    }
+    if s.contains("@llvm.x86.sse2.cvtsd2si(") {
+        s += "declare i32 @llvm.x86.sse2.cvtsd2si(<2 x double>)\n";
+    }
+    if s.contains("@llvm.x86.sse2.cvtsd2si64(") {
+        s += "declare i64 @llvm.x86.sse2.cvtsd2si64(<2 x double>)\n";
     }
     if s.contains("@tcir_result4(") {
         s += F32X4_RESULT;
