@@ -2947,3 +2947,90 @@ fn tc_x87_recurrence() {
         |ll| assert_eq!(ll.matches("call i32 @tcir_recursion_room(").count(), 1),
     );
 }
+
+#[test]
+fn tc_inline_leaf() {
+    let _serial = crate::tests_exec::serial();
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_inline_leaf");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    const LEAF: u32 = CODE + SPAN;
+    let caller = lower(
+        CODE,
+        b(|a| {
+            a.stc()?;
+            a.call(LEAF as u64)?;
+            a.stc()?;
+            a.call(LEAF as u64)?;
+            a.ret()
+        }),
+    );
+    let leaf = lower(
+        LEAF,
+        b(|a| {
+            let mut back = a.create_label();
+            // A primary entry starts with empty flags even after STC.
+            a.adc(eax, 1)?;
+            a.fild(dword_ptr(DATA))?;
+            a.fistp(dword_ptr(DATA + 4))?;
+            a.test(ebx, ebx)?;
+            a.jz(back)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut back)?;
+            a.ret()
+        }),
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let (ll, native) = llvm::module_tc_linked(&caller, &[(LEAF, &leaf)].into(), &resolve, false);
+    assert_eq!(ll.matches("call i64 @t_1200(").count(), 2);
+    assert!(!ll.contains("@tcc_1200"));
+    assert!(
+        native.is_some(),
+        "FIST in the leaf also needs the x86 variant"
+    );
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for text in std::iter::once(ll).chain(native.filter(|_| cfg!(target_arch = "x86_64"))) {
+        let Some(m) = load(&text, &stubs(&BTreeSet::new()), "tc_inline_leaf", &[CODE]) else {
+            return;
+        };
+        // Ordinary return, an altered return address, and a trampoline exit.
+        for (depth, other) in [(3, 0), (3, DONE - 4), (u32::MAX, 0)] {
+            ctx.depth = depth;
+            ctx.unwinding = false;
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.eax = 0;
+            ctx.cpu.regs.ebx = other;
+            ctx.memory.write::<u32>(STACK, DONE);
+            ctx.memory.write::<u32>(DATA, 123);
+            ctx.memory.write::<u32>(DATA + 4, 0);
+            let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            assert_eq!(ctx.depth, depth);
+            let blocked = depth == u32::MAX;
+            assert_eq!(ctx.unwinding, blocked || other != 0);
+            assert_eq!(
+                ctx.memory.read::<u32>(DATA + 4),
+                if blocked { 0 } else { 123 }
+            );
+            let (target, expected_ax, expected_sp, saved) = if blocked {
+                assert_ne!(ctx.cpu.flags.bits() & 1, 0);
+                (LEAF, 0, STACK - 4, CODE + 6)
+            } else if other != 0 {
+                (other, 1, STACK, other)
+            } else {
+                (DONE, 2, STACK + 4, CODE + 12)
+            };
+            assert_eq!(
+                (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+                (target, expected_ax, expected_sp)
+            );
+            assert_eq!(ctx.memory.read::<u32>(STACK - 4), saved);
+        }
+    }
+}

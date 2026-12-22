@@ -1013,22 +1013,10 @@ pub(crate) fn modules<'a>(
     // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
     // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
     let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let ll = llvm::module_tc_x87(&[r], resolve, exact);
-        // The ordinary .ll stays portable. Only emit an x86-64 variant for
-        // SSE payload repairs or integer stores inside x87 windows.
-        let fist = !exact
-            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                use ir::X87::*;
-                matches!(op, ir::Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
-            });
-        let native = (fist || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
-            .then(|| {
-                (
-                    format!("t_{:x}.ll-x86_64", r.pc),
-                    llvm::module_tc_target(&[r], resolve, exact, true),
-                )
-            });
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact);
+        let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })
 }
