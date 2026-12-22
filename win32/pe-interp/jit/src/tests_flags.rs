@@ -195,6 +195,8 @@ fn self_loop_flags() {
     for name in [
         "plain",
         "early store",
+        "partial then store",
+        "zero shift then store",
         "carry",
         "shift",
         "std",
@@ -206,6 +208,16 @@ fn self_loop_flags() {
             a.set_label(&mut l)?;
             match name {
                 "early store" => a.mov(dword_ptr(edi + ecx * 4), ebx)?,
+                // Liveness calls every incoming flag dead (ADD writes them all),
+                // but the store can leave with the ones INC or SHL 0 kept.
+                "partial then store" => {
+                    a.inc(ebx)?;
+                    a.mov(dword_ptr(edi + ecx * 4), ebx)?;
+                }
+                "zero shift then store" => {
+                    a.shl(ebx, 0)?;
+                    a.mov(dword_ptr(edi + ecx * 4), ebx)?;
+                }
                 "carry" => {
                     a.inc(ebx)?;
                     a.adc(eax, 0)?;
