@@ -68,10 +68,10 @@ static BLOCKS: &[(u32, ContFn)] = &[(BWRITE, bwrite), (BWAIT, bwait)];
 
 thread_local! {
     /// This thread's runs go through the JIT (the block hook is process-wide).
-    static ON: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
 }
 
-fn e2e_hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
+pub(crate) fn e2e_hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
     if ON.with(Cell::get) {
         crate::hook(ctx, pc)
     } else {
@@ -81,7 +81,11 @@ fn e2e_hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
 
 type AsmFn = dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
-fn put(ctx: &mut Context, at: u32, f: &AsmFn) {
+pub(crate) fn put(
+    ctx: &mut Context,
+    at: u32,
+    f: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>,
+) {
     let mut a = CodeAssembler::new(32).unwrap();
     f(&mut a).unwrap();
     for (o, b) in a.assemble(at as u64).unwrap().iter().enumerate() {
@@ -110,7 +114,7 @@ fn put_b(ctx: &mut Context, at: u32, imm: u32) {
 }
 
 /// Compile every head in `heads` that isn't compiled (a fresh Jit for this thread first).
-fn compile(ctx: &Context, heads: &[u32]) {
+pub(crate) fn compile(ctx: &Context, heads: &[u32]) {
     JIT.with(|j| {
         let mut j = j.borrow_mut();
         if j.is_none() {
@@ -153,15 +157,20 @@ fn compile(ctx: &Context, heads: &[u32]) {
     });
 }
 
-/// Executions of the region at `pc` so far (0 if none is compiled there).
+/// Executions of the region at `pc` so far (0 if none is compiled there), those entered from a
+/// chain too.
 fn execs(pc: u32) -> u64 {
     JIT.with(|j| {
         let j = j.borrow();
         let j = j.as_ref().unwrap();
         match j.map.get(&pc) {
-            Some(&Ent::Done(i)) => j.regions[i]
-                .as_ref()
-                .map_or(0, |r| r.counts.execs.load(Relaxed)),
+            Some(&Ent::Done(i)) => j.regions[i].as_ref().map_or(0, |r| {
+                let chained = match (&j.links, r.link) {
+                    (Some(l), Some(k)) => l.runs(k),
+                    _ => 0,
+                };
+                r.counts.execs.load(Relaxed) + chained as u64
+            }),
             _ => 0,
         }
     })
