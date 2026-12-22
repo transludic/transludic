@@ -188,3 +188,35 @@ fn storegroups_negative_and_positive_offsets() {
     let g = store_groups(&stores_at(&[(-8, 4), (4, 4)]));
     assert_eq!(g.checks, vec![(1, Some(0), -8, 7)]);
 }
+
+/// Two roots live across a host call share the segment's start (`at`) but never a group: each
+/// root's stores get their own range. One check over both (the first root with every offset)
+/// would read pages near esp for stores made through ebx.
+#[test]
+fn storegroups_roots_apart_in_one_segment() {
+    let mut ops = vec![
+        Op::Param(ESP), // 0
+        Op::Param(3),   // 1: ebx
+        Op::Const(7),   // 2
+        Op::Ext {
+            target: 1,
+            state: [0; NP],
+        }, // 3
+    ];
+    for (root, off) in [(0, -4i32), (1, 0x5000), (0, -8), (1, 0x5004)] {
+        let c = ops.len() as V;
+        ops.push(Op::Const(off as u32));
+        ops.push(Op::Bin(Bin::Add, root, c));
+        ops.push(Op::Store {
+            size: 4,
+            addr: c + 1,
+            val: 2,
+        });
+    }
+    let g = store_groups(&ops);
+    assert_eq!(
+        g.checks,
+        vec![(4, Some(0), -8, -1), (4, Some(1), 0x5000, 0x5007)]
+    );
+    assert_eq!(grouped(&g), vec![6, 9, 12, 15]);
+}
