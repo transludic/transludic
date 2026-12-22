@@ -76,7 +76,7 @@ pub(super) fn dos_device(name: &str) -> Option<(usize, usize)> {
         .enumerate()
         .skip(skip)
         .filter(|&(_, &c)| sep(c))
-        .map(|(i, _)| i + 1)
+        .map(|(i, _)| i.saturating_add(1))
         .last()
         .unwrap_or(skip);
     let tail = name.get(start..)?;

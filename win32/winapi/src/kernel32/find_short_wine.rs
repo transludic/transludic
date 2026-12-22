@@ -80,7 +80,7 @@ fn is_legal_8dot3_name(name: &[u16]) -> bool {
     }
     match dot {
         None => len <= 8,
-        Some(d) => d <= 8 && len - d > 1 && len - d < 5,
+        Some(d) => d <= 8 && matches!(len.checked_sub(d), Some(2..=4)),
     }
 }
 
@@ -124,7 +124,7 @@ fn hash_short_file_name(name: &[u16]) -> Vec<u16> {
             continue;
         }
         out.push(dos(c));
-        left -= 1;
+        left = left.saturating_sub(1);
     }
     // "while (i-- >= 0)": one '~' more than the characters left.
     for _ in 0..=left {
