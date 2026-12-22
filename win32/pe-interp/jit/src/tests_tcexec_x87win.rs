@@ -714,3 +714,53 @@ fn tc_x87_window_directed_branch() {
         );
     }
 }
+
+#[test]
+fn tc_x87_window_directed_suffix() {
+    let (name, body) = case("PC=24 restart after a guest store", |a| {
+        a.fild(dword_ptr(esi))?;
+        a.inc(dword_ptr(edi))?;
+        a.mov(ebx, dword_ptr(edi))?;
+        a.fild(dword_ptr(esi + 4))?;
+        a.fmul(dword_ptr(esi + 8))?;
+        a.faddp(st1, st0)?;
+        a.fdiv(dword_ptr(esi + 12))?;
+        a.fcomp(qword_ptr(esi + 16))?;
+        a.fnstsw(ax)?;
+        a.ret()
+    });
+    let modes = [0x087f, 0x0c7f, 0x027f, 0x047f];
+    let inputs = [
+        (2, -3, 3.0, 1.0),
+        ((1 << 24) + 1, -3, 3.0, -0.1),
+        (2, i32::MAX, 3.0, 1.0),
+        (2, -3, 1.0, f64::NAN),
+        (2, -3, 0.0, -1.0),
+        (2, -3, f32::NAN, -1.0),
+    ];
+    check_ir(
+        "tc_x87_window_directed_suffix",
+        vec![fun(&name, body, vec![])],
+        inputs.len() * modes.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                let (a, b, d, c) = inputs[k % inputs.len()];
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = modes[k / inputs.len()];
+                ctx.memory.write::<i32>(DATA, a);
+                ctx.memory.write::<i32>(DATA + 4, b);
+                ctx.memory.write::<f32>(DATA + 8, 0.327);
+                ctx.memory.write::<f32>(DATA + 12, d);
+                ctx.memory.write::<f64>(DATA + 16, c);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (before, after) = ll.split_once("label %single").unwrap();
+            assert!(before.contains("!tbaa !4"));
+            assert!(after.contains("%narrow = icmp eq"));
+            assert!(after.contains("inside = icmp ne"));
+        },
+    );
+}

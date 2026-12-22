@@ -222,8 +222,20 @@ impl Window {
     /// Single-precision inputs and checked x87 live-ins. Every
     /// intermediate therefore has at most 24 significant bits after directed rounding.
     /// No writes until after the last operation that could restart the window.
-    fn directed_candidate(&self, ops: &[Op]) -> bool {
-        Self::directed_ops(ops[self.range.clone()].iter(), false)
+    fn directed_suffix(&self, ops: &[Op]) -> Option<Self> {
+        // FCW and TOP are live across stores, e.g. when several FILDs
+        // reuse a temporary on the guest stack. Run those stores once,
+        // then check the resulting stack before the retryable arithmetic.
+        let block = &ops[self.range.clone()];
+        let last = block
+            .iter()
+            .rposition(|op| matches!(op, Op::X87(X87::Arith(..))))?;
+        let offset = block[..last]
+            .iter()
+            .rposition(|op| matches!(op, Op::Store { .. } | Op::StoreState(..)))
+            .map_or(0, |i| i + 1);
+        let tail = Self::new(ops, self.range.start + offset..self.range.end)?;
+        Self::directed_ops(ops[tail.range.clone()].iter(), false).then_some(tail)
     }
 
     fn directed_ops<'a>(ops: impl Iterator<Item = &'a Op>, whole: bool) -> bool {
@@ -231,7 +243,7 @@ impl Window {
         let mut stored = false;
         for op in ops {
             match *op {
-                Op::Store { .. } if !whole => stored = true,
+                Op::Store { .. } | Op::StoreState(S_FCC, _) if !whole => stored = true,
                 // Across blocks, reads of status and updates to the local
                 // condition codes are safe. Guest writes must be excluded
                 // even at a block's end in case a later block retries.
@@ -257,7 +269,7 @@ impl Window {
                     | X87::SetSt(_)
                     | X87::Pop
                     | X87::St0F32
-                    | X87::Com(FSrc::St(_) | FSrc::F32(_)),
+                    | X87::Com(FSrc::St(_) | FSrc::F32(_) | FSrc::Mem64(_)),
                 ) => (),
                 Op::X87(X87::PushI32(_)) if !stored => (),
                 Op::X87(X87::Arith(
@@ -686,7 +698,7 @@ impl Lx<'_> {
 
     // A second fast path inside the outlined copy. Keep it out of the
     // ordinary PC=53 path, including its control-word test.
-    fn directed_window(&mut self, w: &Window) {
+    fn directed_window(&mut self, w: &Window, outputs: &[V]) {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
@@ -728,7 +740,7 @@ impl Lx<'_> {
         self.fast = w.range.clone();
         self.ops(w.range.clone(), Some(&mut stack));
         stack.flush(self, Some(&top), 0);
-        for (i, &v) in w.outputs.iter().enumerate() {
+        for (i, &v) in outputs.iter().enumerate() {
             let val = self.val(v);
             let _ = writeln!(
                 self.body,
@@ -831,10 +843,13 @@ impl Lx<'_> {
         // so its input arguments and the values it computes have their usual names.
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
-        if w.directed_candidate(&self.r.blocks[self.bi].ops) {
-            self.directed_window(&w);
+        let mut exact = w.range.clone();
+        if let Some(tail) = w.directed_suffix(&self.r.blocks[self.bi].ops) {
+            self.ops(exact.start..tail.range.start, None);
+            self.directed_window(&tail, &w.outputs);
+            exact.start = tail.range.start;
         }
-        self.ops(w.range.clone(), None);
+        self.ops(exact, None);
         let _ = writeln!(
             self.slow,
             "define internal void @{name}({args}) noinline cold {{\nentry:\n{}",
