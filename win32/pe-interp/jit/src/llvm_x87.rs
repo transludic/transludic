@@ -347,6 +347,8 @@ pub(super) struct Fixed {
     pub directed: bool,
     /// Small comparison leaves use slots relative to the incoming TOP.
     pub comparison: bool,
+    /// Transfer-only caller using CPU slots and a post-call TOP check.
+    pub direct_slots: bool,
     tops: Vec<i32>,
     resume: Vec<Vec<B>>,
     lower: i32,
@@ -545,6 +547,10 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     }
     let tops = tops.into_iter().collect::<Option<_>>()?;
     Some(Fixed {
+        // A call with a static stack plan always expects TOP=8 on return.
+        // Transfers and comparisons only need that check. Keep arithmetic
+        // loops on promoted slots and their existing control-word guard.
+        direct_slots: calls > 0 && !needs_control,
         comparison,
         directed,
         resume,

@@ -460,6 +460,60 @@ fn tc_x87_window_after_call() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_window_transfer_call() {
+    let (name, body) = case("transfer-only loop with a callback", |a| {
+        let mut again = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fstp(qword_ptr(edi))?;
+        a.mov(ecx, 2)?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.fld(qword_ptr(esi + 16))?;
+        a.fstp(qword_ptr(edi + 16))?;
+        a.ret()
+    });
+    let (_, callee) = case("change rounding mode and optionally push a value", |a| {
+        let mut done = a.create_label();
+        a.fldcw(word_ptr(esi + 24))?;
+        a.test(edx, edx)?;
+        a.jz(done)?;
+        a.fld1()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_transfer_call",
+        vec![fun(&name, body, vec![callee])],
+        4,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = [0x027f, 0x007f][k / 2];
+                ctx.cpu.regs.edx = (k & 1) as u32;
+                ctx.memory.write::<u16>(DATA + 24, 0x0c7f);
+                ctx.memory.write::<f64>(DATA, -1.0);
+                ctx.memory.write::<f64>(DATA + 8, 2.0);
+                ctx.memory.write::<f64>(DATA + 16, 1.0 + f64::EPSILON);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("%vst = getelementptr inbounds i8, ptr %st"));
+            assert!(hot.contains("empty = icmp eq i32"));
+            assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+            assert!(!hot.contains("pc_rc"));
+            assert_eq!(windows(hot), 0);
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_native_fist() {
     let (name, body) = case("native fist and fistp, including indefinite results", |a| {
         a.fld(qword_ptr(esi))?;

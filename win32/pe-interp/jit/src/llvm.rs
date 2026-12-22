@@ -1799,16 +1799,26 @@ impl Lx<'_> {
         vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
         match c.cont {
             Some(cont) => {
-                // Only the fixed, empty-stack path has local physical slots.
-                // A callee can change both TOP and the control word. On a
+                // An empty-stack plan rechecks TOP after any guest call.
+                // Only arithmetic also depends on the control word. On a
                 // miss the CPU already holds its complete return state.
-                if self.vmask & TC_LOCAL_ST != 0 {
+                if self.vmask & (TC_LOCAL_ST | TC_DIRECT_ST) != 0 {
                     let top = self.load_state(S_FTOP);
-                    let cw = self.load_state(S_FCW);
+                    let cw = (self.vmask & TC_LOCAL_ST != 0).then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
+                    let _ = writeln!(self.body, "  {me}empty = icmp eq i32 {top}, 8");
+                    let guard = if let Some(cw) = cw {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain"
+                        );
+                        "fixed"
+                    } else {
+                        "empty"
+                    };
                     let _ = writeln!(
                         self.body,
-                        "  {me}empty = icmp eq i32 {top}, 8\n  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}empty, {me}plain\n  br i1 {me}fixed, label %{ready}, label %{resume}, !prof !5"
+                        "  br i1 {me}{guard}, label %{ready}, label %{resume}, !prof !5"
                     );
                     self.label(resume);
                     let _ = writeln!(
@@ -2061,6 +2071,8 @@ const TC_MM: u32 = 0xff00;
 const TC_LOCAL_ST: u32 = 1 << 17;
 const TC_DEPTH: u32 = 18;
 const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
+/// Fixed slots in the CPU for calls surrounded by transfers and comparisons.
+const TC_DIRECT_ST: u32 = 1 << 22;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
@@ -2530,7 +2542,11 @@ fn emit_with<'a>(
     if let EntryMode::Fixed(plan) | EntryMode::Directed(plan) = mode
         && !plan.relative()
     {
-        vmask |= TC_LOCAL_ST | (plan.depth() << TC_DEPTH);
+        vmask |= if plan.direct_slots {
+            TC_DIRECT_ST
+        } else {
+            TC_LOCAL_ST | (plan.depth() << TC_DEPTH)
+        };
     }
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
@@ -2603,7 +2619,7 @@ fn emit_with<'a>(
         let b = plan.entry;
         let pc = r.pc as i32;
         let guard = plan.guard();
-        let control = if plan.comparison {
+        let control = if plan.comparison || plan.direct_slots {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
             format!(
