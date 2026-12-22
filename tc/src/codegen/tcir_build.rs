@@ -3,6 +3,8 @@
 // The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
 // rustup's llvm-tools (`opt -O2 | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
+// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
+// also enable SSE4 rounding and integer bit operations in translated functions.
 //
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
@@ -50,7 +52,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn for_target(target: &str, version: String) -> Self {
+    pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
         let triple = if wasm {
             "wasm32-unknown-unknown".to_string()
@@ -76,8 +78,28 @@ impl Config {
         ) {
             llc_args.push("-fixup-byte-word-insts=false".into());
         }
+        let mut opt_args = vec!["-O2".to_string(), format!("-mtriple={triple}")];
+        if target.starts_with("x86_64-") {
+            // Use the deployment target exposed by Cargo, even for local builds.
+            // Keep a stable order for the cache. Only pass known LLVM spellings
+            // and stay with 128-bit SSE alongside the ordered SSE inline asm.
+            let mut attrs = Vec::new();
+            for name in [
+                "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt",
+            ] {
+                if features.split(',').any(|f| f == name) {
+                    let llvm = if name == "bmi1" { "bmi" } else { name };
+                    attrs.push(format!("+{llvm}"));
+                }
+            }
+            if !attrs.is_empty() {
+                let flag = format!("-mattr={}", attrs.join(","));
+                opt_args.push(flag.clone());
+                llc_args.push(flag);
+            }
+        }
         Self {
-            opt_args: vec!["-O2".to_string(), format!("-mtriple={triple}")],
+            opt_args,
             llc_args,
             version,
         }
@@ -323,6 +345,7 @@ fn main() {
     let lls = module_sources(&dir, &target);
     let cfg = Config::for_target(
         &target,
+        &std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
         version(&bin.join("opt")) + &version(&bin.join("llc")),
     );
     let ckey = cfg.key();

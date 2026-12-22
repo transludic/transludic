@@ -112,6 +112,7 @@ fn modules_stable_under_reorder_and_add() {
 fn cfg() -> Config {
     Config::for_target(
         "x86_64-unknown-linux-gnu",
+        "",
         "LLVM version 21.1.8-rust-1.94.1-stable\n".into(),
     )
 }
@@ -125,10 +126,34 @@ fn x86_byte_load_workaround_is_target_specific() {
         ("aarch64-apple-darwin", false),
         ("wasm32-unknown-unknown", false),
     ] {
-        let cfg = Config::for_target(target, String::new());
+        let cfg = Config::for_target(target, "", String::new());
         assert!(cfg.opt_args.iter().all(|s| s != flag));
         assert_eq!(cfg.llc_args.iter().any(|s| s == flag), x86, "{target}");
         assert_eq!(cfg.native_sse().llc_args, cfg.llc_args);
+    }
+}
+
+#[test]
+fn cargo_features_select_and_key_x86_64_objects() {
+    let target = "x86_64-unknown-linux-gnu";
+    let build = |features| Config::for_target(target, features, cfg().version);
+    let baseline = build("fxsr,sse,sse2");
+    assert_eq!(baseline.key(), cfg().key());
+    assert!(!baseline.llc_args.iter().any(|s| s.starts_with("-mattr=")));
+
+    let features = "sse,sse2,ssse3,sse3,bmi1,bmi2,lzcnt,popcnt,sse4.2,sse4.1,avx2,fma";
+    let tuned = build(features);
+    let flag = "-mattr=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt";
+    assert!(tuned.opt_args.iter().any(|s| s == flag));
+    assert!(tuned.llc_args.iter().any(|s| s == flag));
+    assert_ne!(baseline.key(), tuned.key());
+    assert_ne!(baseline.native_sse().key(), tuned.native_sse().key());
+    let reordered = build("sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt");
+    assert_eq!(tuned.key(), reordered.key());
+
+    for target in ["wasm32-unknown-unknown", "aarch64-apple-darwin"] {
+        let other = |features| Config::for_target(target, features, String::new()).key();
+        assert_eq!(other(features), other(""));
     }
 }
 
