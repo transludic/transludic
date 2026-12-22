@@ -879,7 +879,9 @@ impl Lx<'_> {
 
         let mut stack = self.window_stack(&id, &top);
         self.fast = 0..ops.len();
-        let _ = writeln!(self.body, "  br label %{id}body");
+        if self.local_ranges(&id, *cond, back).is_none() {
+            let _ = writeln!(self.body, "  br label %{id}body");
+        }
         self.label(format!("{id}body"));
         for (k, &v) in back.args.iter().enumerate() {
             let next = self.val(v);
@@ -887,6 +889,15 @@ impl Lx<'_> {
                 self.body,
                 "  %b{bi}_p{k}fast = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
             );
+        }
+        for k in 0..NP {
+            if self.linear_bases & (1 << k) != 0 {
+                let _ = writeln!(
+                    self.body,
+                    "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k}fast to i64
+  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+                );
+            }
         }
         self.ops(0..body.len(), Some(&mut stack));
         let test = self.val(*cond);

@@ -428,8 +428,10 @@ fn tc_x87_window_balanced_loop() {
         a.xor(edx, edx)?;
         a.div(ebx)?;
         a.set_label(&mut again)?;
-        a.fld(qword_ptr(esi))?;
-        a.fmul(qword_ptr(esi + 8))?;
+        a.fld(qword_ptr(esi + 0x10000))?;
+        a.fmul(qword_ptr(esi + 0x10008))?;
+        a.fadd(qword_ptr(esi + 0x10010))?;
+        a.fsub(qword_ptr(esi + 0x10018))?;
         a.fadd(qword_ptr(edi))?;
         a.fstp(qword_ptr(edi))?;
         a.add(esi, 8)?;
@@ -443,9 +445,13 @@ fn tc_x87_window_balanced_loop() {
             ctx.cpu.regs.ecx = [1, 5][k % 2];
             ctx.cpu.regs.ebx = [0, 3][k / 2 % 2];
             ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 4 % 3];
-            ctx.cpu.fpu.st_top = [8, 3, 0][k / 12];
-            for j in 0..6 {
-                ctx.memory.write::<f64>(DATA + 8 * j, 1.1 + j as f64);
+            ctx.cpu.fpu.st_top = [8, 3, 0][k / 12 % 3];
+            // Two more runs start across zero. With five trips, ESI
+            // itself wraps and the later trips may rejoin the fast path.
+            let base = if k < 36 { DATA } else { 0xfff0 };
+            ctx.cpu.regs.esi = base.wrapping_sub(0x10000);
+            for j in 0..8 {
+                ctx.memory.write::<f64>(base + 8 * j, 1.1 + j as f64);
             }
             ctx.memory.write::<f64>(ctx.cpu.regs.edi, 2.5);
         },
@@ -454,12 +460,14 @@ fn tc_x87_window_balanced_loop() {
     check_ir(
         "tc_x87_window_balanced_loop",
         vec![fun(&name, body, vec![])],
-        36,
+        38,
         &hooks,
         false,
         |ll| {
             assert!(ll.contains("call i32 @tcir_divide_error"));
             assert!(ll.contains("x87loop"));
+            assert!(ll.contains("stream4fits = icmp ule i64"));
+            assert!(ll.contains("_base4, i64 65560"));
             assert!(ll.contains("_p1fast = phi i32"));
             assert!(ll.contains("fmul double"));
         },

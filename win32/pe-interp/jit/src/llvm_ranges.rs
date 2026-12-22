@@ -27,6 +27,10 @@ pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
 }
 
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
+    repeated_ranges(b, 5)
+}
+
+fn repeated_ranges(b: &Block, minimum: usize) -> BTreeMap<u32, (i32, i32, usize)> {
     let mut ranges = BTreeMap::new();
     for op in &b.ops {
         let a = match *op {
@@ -48,7 +52,7 @@ fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
         }
     }
     // Amortise the check over several distinct accesses.
-    ranges.retain(|_, (lo, hi, count)| *count >= 5 && *lo < *hi);
+    ranges.retain(|_, (lo, hi, count)| *count >= minimum && *lo < *hi);
     ranges
 }
 
@@ -285,6 +289,57 @@ fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>, back: &Edge, pla
 }
 
 impl Lx<'_> {
+    /// On a balanced x87 fast loop there is a preheader and an exact
+    /// fallback in the same function. For a countdown, guard each
+    /// advancing stream once, with the same biased span as check_loop_entry.
+    pub(super) fn local_ranges(&mut self, id: &str, cond: V, back: &Edge) -> Option<()> {
+        let bi = self.bi;
+        let block = &self.r.blocks[bi];
+        let ops = &block.ops;
+        let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
+            return None;
+        };
+        let (counter, -1) = displacement(ops, next)? else {
+            return None;
+        };
+        if !matches!(ops[zero as usize], Op::Const(0)) || back.args[counter as usize] != next {
+            return None;
+        }
+        let mut ok = String::from("true");
+        for (k, (lo, hi, _)) in repeated_ranges(block, 4) {
+            let Some((root, stride)) = displacement(ops, back.args[k as usize]) else {
+                continue;
+            };
+            if root != k || stride <= 0 {
+                continue;
+            }
+            let (lo, hi) = (lo.min(0), hi.max(0));
+            let limit = u32::MAX - hi.abs_diff(lo);
+            let tag = format!("%{id}stream{k}");
+            let _ = writeln!(
+                self.body,
+                "  {tag}n = sub i32 %b{bi}_p{counter}, 1
+  {tag}last = zext i32 {tag}n to i64
+  {tag}lower = add i32 %b{bi}_p{k}, {lo}
+  {tag}start = zext i32 {tag}lower to i64
+  {tag}size = mul i64 {tag}last, {stride}
+  {tag}end = add i64 {tag}start, {tag}size
+  {tag}fits = icmp ule i64 {tag}end, {limit}
+  {tag}ok = and i1 {ok}, {tag}fits"
+            );
+            ok = format!("{tag}ok");
+            self.linear_bases |= 1 << k;
+        }
+        if self.linear_bases == 0 {
+            return None;
+        }
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ok}, label %{id}body, label %{id}slow, !prof !5"
+        );
+        Some(())
+    }
+
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
         let plan = self.loops.get(self.bi)?.as_ref()?;
         Some(format!("{}src", self.val(*plan.forwarded.get(&i)?)))
