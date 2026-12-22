@@ -1558,6 +1558,8 @@ fn tc_divide() {
 fn tc_divide_wide_quotient() {
     let body = b(|a| {
         let mut finish = a.create_label();
+        a.push(edi)?;
+        a.mov(edi, ecx)?;
         a.test(ecx, ecx)?;
         a.jz(finish)?;
         a.xor(edx, edx)?;
@@ -1567,6 +1569,8 @@ fn tc_divide_wide_quotient() {
         a.div(ecx)?;
         a.mov(edx, ebx)?;
         a.set_label(&mut finish)?;
+        a.pop(edi)?;
+        a.mov(ebp, 19088743)?;
         a.ret()
     });
     check_ir(
@@ -1579,6 +1583,10 @@ fn tc_divide_wide_quotient() {
             let (hot, cold) = ll.split_once("define internal").unwrap();
             assert_eq!(hot.matches("call i32 @tcir_divide_error").count(), 2);
             assert!(hot.contains("wide") && hot.contains("q = udiv i64 %b"));
+            // Both the direct result and the handler continuation restore
+            // EDI from the stack and commit the new frame register.
+            assert_eq!(hot.matches("store i32 19088743,").count(), 2);
+            assert_eq!(cold.matches("store i32 19088743,").count(), 1);
             assert!(!hot.contains("switch i32 %pc_in"));
             assert!(cold.contains("switch i32 %pc_in"));
         },

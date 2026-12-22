@@ -2941,7 +2941,16 @@ fn emit_with<'a>(
         _ => Vec::new(),
     };
     let dirty = tc.map(|_| dirty_params(r, &forwarded));
+    let copy = match mode {
+        EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
+        _ => None,
+    };
+    let original_count = r.blocks.len();
+    let r = copy.as_ref().map_or(r, |(_, copy)| copy);
     for bi in 0..r.blocks.len() {
+        let copied_return = copy
+            .as_ref()
+            .and_then(|(source, _)| (*source == bi).then_some(original_count as B));
         let ops = &r.blocks[bi].ops;
         // LLVM's cost model treats the opaque SSE instructions as expensive.
         // Pair trips of short, single-block packed loops to amortise the
@@ -2969,7 +2978,13 @@ fn emit_with<'a>(
             linear_bases: 0,
             loops: &loops,
             native_sse,
-            dirty: dirty.as_ref().map_or(u32::MAX, |d| d[bi]),
+            // Extra return blocks have a synthetic predecessor. Commit
+            // every register there and let LLVM remove redundant stores.
+            dirty: dirty
+                .as_ref()
+                .and_then(|d| d.get(bi))
+                .copied()
+                .unwrap_or(u32::MAX),
             r,
             bi,
             body: String::new(),
@@ -2985,7 +3000,7 @@ fn emit_with<'a>(
             scratch,
         };
         match mode {
-            EntryMode::Primary(_) if lx.vmask == 0 && lx.pair_divide().is_some() => {}
+            EntryMode::Primary(_) if lx.vmask == 0 && lx.pair_divide(copied_return).is_some() => {}
             EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {
                 let Some(Op::Call(c)) = ops.last() else {
                     unreachable!()

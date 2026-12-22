@@ -59,48 +59,91 @@ fn limb(ops: &[Op], fault: usize) -> Option<Limb> {
     })
 }
 
-impl Lx<'_> {
-    pub(super) fn pair_divide(&mut self) -> Option<()> {
-        let ops = &self.r.blocks[self.bi].ops;
-        let Op::Br(Target::Block(e)) = ops.last()? else {
-            return None;
-        };
-        if e.poll.is_some() {
-            return None;
-        }
-        let mut faults = ops
-            .iter()
-            .enumerate()
-            .filter_map(|(i, op)| matches!(op, Op::DivError { .. }).then_some(i));
-        let a = limb(ops, faults.next()?)?;
-        let b = limb(ops, faults.next()?)?;
-        let zero = matches!(ops[a.high as usize], Op::Const(0))
-            || matches!(ops[a.high as usize], Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y);
-        if !zero
-            || faults.next().is_some()
-            || normal(ops, b.high, &[a.bad]) != a.rem
-            || normal(ops, b.divisor, &[a.bad]) != a.divisor
-            || b.q as usize <= a.fault + 1
-        {
-            return None;
-        }
-        if ops[a.fault + 1..ops.len() - 1].iter().any(|op| {
-            !matches!(
-                op,
+fn pair(ops: &[Op]) -> Option<(&Edge, Limb, Limb)> {
+    let Op::Br(Target::Block(e)) = ops.last()? else {
+        return None;
+    };
+    if e.poll.is_some() {
+        return None;
+    }
+    let mut faults = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| matches!(op, Op::DivError { .. }).then_some(i));
+    let a = limb(ops, faults.next()?)?;
+    let b = limb(ops, faults.next()?)?;
+    let zero = matches!(ops[a.high as usize], Op::Const(0))
+        || matches!(ops[a.high as usize], Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y);
+    if !zero
+        || faults.next().is_some()
+        || normal(ops, b.high, &[a.bad]) != a.rem
+        || normal(ops, b.divisor, &[a.bad]) != a.divisor
+        || b.q as usize <= a.fault + 1
+    {
+        return None;
+    }
+    if ops[a.fault + 1..ops.len() - 1].iter().any(|op| {
+        !matches!(
+            op,
+            Op::Const(_)
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Load { .. }
+                | Op::LoadState(_)
+                | Op::Select(..)
+                | Op::Div { .. }
+                | Op::DivError { .. }
+        )
+    }) {
+        return None;
+    }
+    Some((e, a, b))
+}
+
+/// Keep a short, straight or sign-correcting return sequence separate
+/// from exceptional continuations. Their possibly replaced ESP and GPRs
+/// prevent LLVM from forwarding saved registers through the stack pops.
+pub(super) fn return_copy(r: &Region) -> Option<(usize, Region)> {
+    let (source, first) = r.blocks.iter().enumerate().find_map(|(i, b)| {
+        let (e, _, _) = pair(&b.ops)?;
+        let first = e.to as usize;
+        (first > i && r.blocks.len() - first <= 3).then_some((i, first))
+    })?;
+    let tail = &r.blocks[first..];
+    if tail.iter().map(|b| b.ops.len()).sum::<usize>() > 192 {
+        return None;
+    }
+    let mut copy = r.clone();
+    for (i, mut b) in tail.iter().cloned().enumerate() {
+        for op in &mut b.ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.poll.is_none() && e.to as usize > first + i =>
+                {
+                    e.to += tail.len() as B;
+                }
+                Op::Br(Target::Out(x)) if x.kind == EXIT_RET => {}
                 Op::Const(_)
-                    | Op::Param(_)
-                    | Op::Bin(..)
-                    | Op::Eqz(_)
-                    | Op::Popcnt(_)
-                    | Op::Load { .. }
-                    | Op::LoadState(_)
-                    | Op::Select(..)
-                    | Op::Div { .. }
-                    | Op::DivError { .. }
-            )
-        }) {
-            return None;
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Load { .. }
+                | Op::Select(..) => {}
+                _ => return None,
+            }
         }
+        copy.blocks.push(b);
+    }
+    Some((source, copy))
+}
+
+impl Lx<'_> {
+    pub(super) fn pair_divide(&mut self, copied_return: Option<B>) -> Option<()> {
+        let ops = &self.r.blocks[self.bi].ops;
+        let (e, a, b) = pair(ops)?;
         // The first fault predicate is true exactly for d == 0. Stay
         // in the original sequence then: a handler can change registers
         // or memory, even the second divisor. Never replay a guest load.
@@ -146,7 +189,7 @@ impl Lx<'_> {
                 x => self.val(x),
             })
             .collect();
-        self.edge(e.to, args);
+        self.edge(copied_return.unwrap_or(e.to), args);
         self.fast = 0..0;
         self.label(format!("{name}fault"));
         self.ops(a.fault..ops.len(), None);
