@@ -90,7 +90,8 @@ fn tc_x87_window_comparison_leaf() {
         a.mov(al, 1)?;
         a.ret()?;
         a.set_label(&mut no)?;
-        a.xor(al, al)?;
+        // Preserve the TEST flags on both edges, including unordered.
+        a.mov(al, 0)?;
         a.ret()
     });
     check_ir(
@@ -112,6 +113,7 @@ fn tc_x87_window_comparison_leaf() {
             let (hot, cold) = ll.split_once("define internal").unwrap();
             assert!(hot.contains("%origin = getelementptr double"));
             assert!(hot.contains("fcond"));
+            assert!(hot.contains("fflags"));
             assert!(!hot.contains("%pc_rc"));
             assert_eq!(windows(hot), 0);
             assert_eq!(windows(cold), 1);

@@ -1118,7 +1118,12 @@ impl Lx<'_> {
                         );
                         continue;
                     }
-                    let (x, y) = (self.val(*x), self.val(*y));
+                    let y = if *bo == Bin::Or && stack.is_some() && self.fast.is_empty() {
+                        self.flag_update(v, *x, *y).unwrap_or_else(|| self.val(*y))
+                    } else {
+                        self.val(*y)
+                    };
+                    let x = self.val(*x);
                     let cmp = match bo {
                         Bin::Eq => Some("eq"),
                         Bin::Ne => Some("ne"),
