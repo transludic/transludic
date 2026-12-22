@@ -200,6 +200,25 @@ struct Window {
 }
 
 impl Window {
+    // Transfers and comparisons do not consult the guest rounding mode or
+    // precision. Keep the stack bounds check, including on side entries.
+    fn needs_control(&self, ops: &[Op]) -> bool {
+        ops[self.range.clone()].iter().any(|op| {
+            matches!(
+                op,
+                Op::X87(
+                    X87::Arith(..)
+                        | X87::Un(_)
+                        | X87::St0F32
+                        | X87::St0I16
+                        | X87::St0I32
+                        | X87::St0I64Lo
+                        | X87::St0I64Hi
+                )
+            )
+        })
+    }
+
     /// No live-in x87 operands and only single-precision inputs. Every
     /// intermediate therefore has at most 24 significant bits after chopping.
     /// No writes until after the last operation that could restart the window.
@@ -850,12 +869,27 @@ impl Lx<'_> {
         self.slow.push_str("  ret void\n}\n\n");
 
         let top = self.load_state(S_FTOP);
-        let cw = self.load_state(S_FCW);
+        let control = w
+            .needs_control(&self.r.blocks[self.bi].ops)
+            .then(|| self.load_state(S_FCW));
         let (lo, span) = (w.lower, w.upper - w.lower);
-        // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
         let _ = writeln!(
             self.body,
-            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}\n  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain\n  br i1 %{id}ok, label %{id}fast, label %{id}slow, !prof !5"
+            "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}"
+        );
+        let guard = if let Some(cw) = control {
+            // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
+            let _ = writeln!(
+                self.body,
+                "  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain"
+            );
+            "ok"
+        } else {
+            "range"
+        };
+        let _ = writeln!(
+            self.body,
+            "  br i1 %{id}{guard}, label %{id}fast, label %{id}slow, !prof !5"
         );
         self.label(format!("{id}slow"));
         let _ = writeln!(self.body, "  call void @{name}({args})");

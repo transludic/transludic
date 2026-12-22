@@ -45,6 +45,40 @@ fn tc_x87_window_guards() {
 }
 
 #[test]
+fn tc_x87_window_transfers() {
+    let (name, body) = case(
+        "transfers and comparisons ignore precision and rounding",
+        |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fcom(dword_ptr(esi + 8))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        },
+    );
+    check_ir(
+        "tc_x87_window_transfers",
+        vec![fun(&name, body, vec![])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 0 };
+                ctx.cpu.fpu.control = [0x0c7f, 0x007f, 0x047f, 0x027f][k % 4];
+                ctx.memory.write::<f64>(DATA, 1.0 + f64::EPSILON);
+                ctx.memory.write::<f32>(DATA + 8, 1.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 1);
+            assert!(ll.contains("range = icmp ule"));
+            assert!(!ll.contains("plain = icmp eq"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_state() {
     let (name, body) = case("callee reads CC and st, side exit and fallthrough", |a| {
         a.fld1()?;
