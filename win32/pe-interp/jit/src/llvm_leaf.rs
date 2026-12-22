@@ -33,22 +33,25 @@ fn eligible(r: &Region) -> bool {
     returns
 }
 
-/// Limit module growth to one repeated direct target and bound the cost
-/// of cloning its body. Break ties by guest PC for stable cache keys.
+/// Inline a repeated direct target and a few small integer leaves in
+/// multi-call functions. Bound the cloned IR, and break ties by guest PC
+/// for stable cache keys. Single-site x87 bodies can be large after lowering.
 pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
-) -> Option<&'a Region> {
+) -> Vec<&'a Region> {
     if caller.split || caller.blocks.len() > 128 {
-        return None;
+        return Vec::new();
     }
     let mut sites = std::collections::BTreeMap::new();
+    let mut calls = 0;
     for b in &caller.blocks {
         for op in &b.ops {
             match op {
-                Op::Count(_) => return None,
+                Op::Count(_) => return Vec::new(),
                 Op::Call(c) => {
+                    calls += 1;
                     if let Op::Const(pc) = b.ops[c.exit.pc as usize] {
                         *sites.entry(pc).or_insert(0usize) += 1;
                     }
@@ -57,19 +60,44 @@ pub(super) fn select<'a>(
             }
         }
     }
-    let (_, leaf) = sites
-        .into_iter()
-        .filter_map(|(pc, n)| {
-            if n < 2 || pc == caller.pc {
-                return None;
-            }
-            let &r = by_pc.get(&pc)?;
-            let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-            (cost <= 512 && n * cost <= 3072 && eligible(r)).then_some((n, r))
-        })
-        .max_by_key(|&(n, _)| n)?;
-    // Only the ordinary tcc wrapper for this exact primary entry.
-    (resolve(leaf.pc)? == format!("tcc_{:x}", leaf.pc)).then_some(leaf)
+    if calls < 2 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for (pc, n) in sites {
+        let Some(&r) = by_pc.get(&pc) else { continue };
+        if pc == caller.pc || r.blocks.len() > 8 {
+            continue;
+        }
+        let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        if cost > 512 || !eligible(r) {
+            continue;
+        }
+        let small = r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0;
+        if n > 1 || small {
+            candidates.push((n, cost, small, r));
+        }
+    }
+    candidates.sort_by_key(|&(n, cost, _, _)| (std::cmp::Reverse(n), cost));
+    let mut leaves = Vec::new();
+    let mut budget = 3072;
+    let mut large = false;
+    for (n, cost, small, r) in candidates {
+        // Only the ordinary tcc wrapper for this exact primary entry.
+        if n * cost > budget
+            || (!small && large)
+            || resolve(r.pc) != Some(format!("tcc_{:x}", r.pc))
+        {
+            continue;
+        }
+        budget -= n * cost;
+        large |= !small;
+        leaves.push(r);
+        if leaves.len() == 4 {
+            break;
+        }
+    }
+    leaves
 }
 
 impl Lx<'_> {

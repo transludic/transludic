@@ -117,8 +117,8 @@ struct Lx<'a> {
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
     native_sse: bool,
-    /// An internal copy of a proven direct leaf, if present.
-    leaf: Option<u32>,
+    /// Internal copies of proven direct leaves.
+    leaves: &'a [&'a Region],
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
     /// Only set on a primary path with exactly one proven self call.
@@ -1583,7 +1583,9 @@ impl Lx<'_> {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
         };
-        if let Some(pc) = target.filter(|&pc| self.leaf == Some(pc) && self.tail.is_none()) {
+        if let Some(pc) =
+            target.filter(|&pc| self.tail.is_none() && self.leaves.iter().any(|r| r.pc == pc))
+        {
             self.call_leaf(me, pc);
         } else {
             let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
@@ -1654,7 +1656,7 @@ impl Lx<'_> {
 }
 
 pub fn emit(out: &mut String, r: &Region) {
-    emit_with(out, r, None, &mut Vec::new(), EntryMode::Exact, false, None);
+    emit_with(out, r, None, &mut Vec::new(), EntryMode::Exact, false, &[]);
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
@@ -2037,10 +2039,10 @@ pub fn module_tc_target(
     exact: bool,
     native_sse: bool,
 ) -> String {
-    module_tc_inner(regions, resolve, exact, native_sse, None)
+    module_tc_inner(regions, resolve, exact, native_sse, &[])
 }
 
-/// A tc module with one public function and an optional internal leaf.
+/// A tc module with one public function and optional internal leaves.
 /// Both variants include the same dependencies for the object cache.
 pub fn module_tc_linked(
     r: &Region,
@@ -2048,15 +2050,9 @@ pub fn module_tc_linked(
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
 ) -> (String, Option<String>) {
-    let leaf = leaf::select(r, by_pc, resolve);
-    let pair;
-    let regions = if let Some(l) = leaf {
-        pair = [r, l];
-        &pair[..]
-    } else {
-        std::slice::from_ref(&r)
-    };
-    let emit = |native| module_tc_inner(regions, resolve, exact, native, leaf.map(|l| l.pc));
+    let mut regions = leaf::select(r, by_pc, resolve);
+    regions.insert(0, r);
+    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..]);
     let ll = emit(false);
     // An inlined body can introduce FIST even if the caller has none.
     let fist = !exact
@@ -2078,7 +2074,7 @@ fn module_tc_inner(
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
     native_sse: bool,
-    leaf: Option<u32>,
+    leaves: &[&Region],
 ) -> String {
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
@@ -2100,7 +2096,7 @@ fn module_tc_inner(
                 &mut decls,
                 EntryMode::Primary(entry),
                 native_sse,
-                leaf,
+                leaves,
             );
             EntryMode::OtherEntry
         } else if exact || vec_mask(r) & TC_X87 == 0 {
@@ -2113,7 +2109,7 @@ fn module_tc_inner(
                 &mut decls,
                 EntryMode::Fixed(&plan),
                 native_sse,
-                leaf,
+                leaves,
             );
             if plan.directed {
                 emit_with(
@@ -2130,7 +2126,15 @@ fn module_tc_inner(
         } else {
             EntryMode::Windows
         };
-        emit_with(&mut s, r, Some(resolve), &mut decls, mode, native_sse, leaf);
+        emit_with(
+            &mut s,
+            r,
+            Some(resolve),
+            &mut decls,
+            mode,
+            native_sse,
+            leaves,
+        );
     }
     for d in decls {
         let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
@@ -2264,7 +2268,7 @@ fn emit_with<'a>(
     decls: &mut Vec<String>,
     mode: EntryMode<'_>,
     native_sse: bool,
-    leaf: Option<u32>,
+    leaves: &[&Region],
 ) {
     let mut slow = String::new();
     let mut scratch = 0;
@@ -2460,7 +2464,7 @@ fn emit_with<'a>(
                 .iter()
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
         let mut lx = Lx {
-            leaf,
+            leaves,
             unroll_packed,
             tail,
             linear_bases: 0,
@@ -2516,7 +2520,7 @@ fn emit_with<'a>(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
-        (true, _) if leaf == Some(r.pc) => format!(
+        (true, _) if leaves.iter().any(|l| l.pc == r.pc) => format!(
             "define internal i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) alwaysinline {{",
             r.pc
         ),

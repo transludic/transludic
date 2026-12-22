@@ -375,3 +375,30 @@ fn inline_leaf_cache_dependencies() {
         );
     }
 }
+
+#[test]
+fn inline_tiny_siblings() {
+    // One call each to the two integer leaves. The resolver knows both.
+    let caller = region(
+        0x2000,
+        &[0xe8, 0xfb, 0xef, 0xff, 0xff, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3],
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let linked = |entries: &[ir::Region]| {
+        modules(entries, &resolve)
+            .find(|(name, _)| name == "t_2000.ll")
+            .unwrap()
+            .1
+    };
+    let body = linked(&[caller.clone(), a(), c()]);
+    assert_eq!(body, linked(&[c(), a(), caller.clone()]));
+    assert!(body.contains("define internal i64 @t_1000("));
+    assert!(body.contains("define internal i64 @t_3000("));
+    assert_eq!(body.matches("call i32 @tcir_recursion_room(").count(), 2);
+    assert!(!body.contains("@tcc_"));
+    // Keep the small site eligible if the other target needs a wrapper.
+    let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret
+    let mixed = linked(&[caller, a(), other]);
+    assert!(mixed.contains("define internal i64 @t_1000("));
+    assert!(mixed.contains("call i32 @tcc_3000("));
+}
