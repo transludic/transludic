@@ -459,6 +459,24 @@ pub fn max_call_depth() -> u32 {
     }
 }
 
+/// tc emits unique block addresses in sorted order. A single module already
+/// has the table Context needs, including the static lifetime. Keep the stable
+/// merge for DLLs and hand-written tables, where the first definition wins.
+fn function_table(tables: &[&'static ModuleData]) -> &'static [(u32, FuncFn)] {
+    if let [m] = tables {
+        if m.funcs.is_sorted_by(|a, b| a.0 < b.0) {
+            return m.funcs;
+        }
+    }
+    let mut funcs = Vec::with_capacity(tables.iter().map(|m| m.funcs.len()).sum());
+    for m in tables {
+        funcs.extend_from_slice(m.funcs);
+    }
+    funcs.sort_by_key(|&(addr, _)| addr);
+    funcs.dedup_by_key(|(addr, _)| *addr);
+    Box::leak(funcs.into_boxed_slice())
+}
+
 /// Run a program: map every module, merge their code tables, initialize the exe's imports,
 /// then run the exe's entry point.
 /// `builtins`: the program's system imports by address, and `register` registers winapi's
@@ -559,11 +577,8 @@ pub fn run(
     // The builtins at reserved addresses (return_from_x86, SEH and C++ EH handlers...):
     // reserved.rs, shared with lib.rs load_bits.
     let blocks = crate::reserved::with_reserved(blocks);
-    let mut funcs: Vec<(u32, FuncFn)> = all.iter().flat_map(|m| m.funcs.iter().copied()).collect();
-    funcs.sort_by_key(|(a, _)| *a);
-    funcs.dedup_by_key(|(a, _)| *a);
+    let funcs = function_table(&all);
     let blocks: &'static [(u32, ContFn)] = Box::leak(blocks.into_boxed_slice());
-    let funcs: &'static [(u32, FuncFn)] = Box::leak(funcs.into_boxed_slice());
 
     *MODULES.lock().unwrap() = all
         .iter()
@@ -674,6 +689,47 @@ pub fn set_x64() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_table_borrows_sorted_code_and_keeps_first_definition() {
+        fn first(_: &mut Context, pc: u32) -> u32 {
+            pc
+        }
+        fn second(_: &mut Context, _: u32) -> u32 {
+            0
+        }
+        const BASE: ModuleData = ModuleData {
+            name: "app.exe",
+            path: "app.exe",
+            base: 0,
+            size: 0,
+            entry: 0,
+            is_dll: false,
+            exports: &[],
+            ordinals: &[],
+            imports: &[],
+            resources: 0..0,
+            blocks: &[],
+            funcs: &[],
+            init: |_, _, _| {},
+        };
+        static SORTED: ModuleData = ModuleData {
+            funcs: &[(1, first), (3, first)],
+            ..BASE
+        };
+        static OTHER: ModuleData = ModuleData {
+            funcs: &[(3, second), (2, first), (2, second)],
+            ..BASE
+        };
+        assert!(std::ptr::eq(function_table(&[&SORTED]), SORTED.funcs));
+        let single = function_table(&[&OTHER]);
+        assert_eq!(single.len(), 2);
+        assert_eq!(single[0].0, 2);
+        assert!(std::ptr::fn_addr_eq(single[0].1, first as FuncFn));
+        let merged = function_table(&[&SORTED, &OTHER]);
+        assert_eq!(merged.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(std::ptr::fn_addr_eq(merged[2].1, first as FuncFn));
+    }
 
     /// Only DLLs have split code: an exe whose stem is a split DLL's (DeusEx.exe beside
     /// DeusEx.dll) isn't registered as that DLL.
