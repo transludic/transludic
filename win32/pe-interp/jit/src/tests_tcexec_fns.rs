@@ -754,13 +754,14 @@ pub(crate) fn check_ir(
 /// Also exercise the x86-64 module with the host-instruction oracle.
 pub(crate) fn check_target(
     name: &str,
-    cases: Vec<Fun>,
+    cases: impl AsRef<[Fun]>,
     runs: usize,
     hooks: &Hooks,
     exact: bool,
     native_sse: bool,
     inspect: impl FnOnce(&str),
 ) {
+    let cases = cases.as_ref();
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let mut slot = 0u32;
@@ -770,7 +771,7 @@ pub(crate) fn check_target(
     // Each case's block starts: its dispatch entries in the runtime (tc's FUNCS), where an
     // exit to the interpreter (EXIT_NEXT) would come straight back into the function.
     let mut starts = Vec::new();
-    for f in &cases {
+    for f in cases {
         let at = CODE + slot * SPAN;
         slot += 1;
         let mut cal_at = Vec::new();

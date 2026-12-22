@@ -1301,15 +1301,26 @@ entry:
         format!("{me}src")
     }
 
+    /// FLD and FST m64 quiet a signaling NaN even when no arithmetic touches
+    /// it. Keep the raw load separate: arithmetic can use the same memory
+    /// operand directly and needs the original bits.
+    fn quiet64(&mut self, me: &str, value: &str) -> String {
+        self.declare("declare double @llvm.canonicalize.f64(double)".into());
+        let _ = writeln!(
+            self.body,
+            "  {me}quiet = call double @llvm.canonicalize.f64(double {value})"
+        );
+        format!("{me}quiet")
+    }
+
     pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str, i: usize) {
         match x {
-            X87::LoadF64(a)
-            | X87::PushF32(a)
-            | X87::PushI32(a)
-            | X87::PushF64(a, _)
-            | X87::PushSt(a) => {
+            X87::LoadF64(a) => {
+                let v = self.fast_src(st, FSrc::Mem64(a), me, i);
+                st.push(self.quiet64(me, &v));
+            }
+            X87::PushF32(a) | X87::PushI32(a) | X87::PushF64(a, _) | X87::PushSt(a) => {
                 let src = match x {
-                    X87::LoadF64(_) => FSrc::Mem64(a),
                     X87::PushF32(_) => FSrc::F32(a),
                     X87::PushI32(_) => FSrc::I32(a),
                     X87::PushF64(_, hi) => FSrc::F64(a, hi),
@@ -1335,6 +1346,7 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let v = st.get(self, 0);
+                let v = self.quiet64(me, &v);
                 let p = self.guest_ptr(a, me, true);
                 let _ = writeln!(self.body, "  store double {v}, ptr {p}, align 1, !tbaa !4");
             }
