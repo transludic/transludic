@@ -1469,7 +1469,8 @@ impl Jit {
             for r in &batch.regions {
                 self.map.insert(r.pc, Ent::Count(0));
             }
-            self.uncover(&batch.covered);
+            // Refused: every head counts from 0 again; the waiting ones wait again below.
+            self.uncover(&batch.covered, 0);
             for &(h, n) in &batch.waiting {
                 self.map.insert(h, Ent::Pending(n));
                 self.pending.push(h);
@@ -1501,7 +1502,8 @@ impl Jit {
 
     /// Drop the formed regions whose heads the others hold (`contained`), and the heads still
     /// waiting for a later batch that the kept ones hold. They are `Covered` until the batch is
-    /// published, and count again from then: returns them. The batch isn't filled up again.
+    /// published, and keep their count from then (`uncover`): returns them. The batch isn't
+    /// filled up again.
     fn drop_contained(&mut self, formed: &mut Vec<FormedHead>) -> (Vec<u32>, Vec<(u32, u32)>) {
         let heads: Vec<u32> = formed.iter().map(|r| r.0).collect();
         // A block that decoded to nothing (its first instruction is no region's) runs nothing.
@@ -1631,11 +1633,19 @@ impl Jit {
         Some((batch, bytes))
     }
 
-    /// The heads a batch covered count again (from 0): a region of their own may still pay.
-    fn uncover(&mut self, covered: &[u32]) {
-        for h in covered {
+    /// The heads a batch covered count again: a region of their own may still pay. The first
+    /// `dropped` (`drop_contained`'s) were hot already: they keep their count, so the first entry
+    /// from outside the region that holds them asks for a region of their own; a head only ever
+    /// reached inside that region never asks (issue 2765). The other covered heads count from 0.
+    fn uncover(&mut self, covered: &[u32], dropped: usize) {
+        let hot = HOT.load(Relaxed);
+        for (k, h) in covered.iter().enumerate() {
             if let Some(e @ Ent::Covered(_)) = self.map.get_mut(h) {
-                *e = Ent::Count(0);
+                *e = Ent::Count(if k < dropped {
+                    hot.saturating_sub(1)
+                } else {
+                    0
+                });
             }
         }
     }
@@ -1644,7 +1654,7 @@ impl Jit {
     /// the heads' entries. A module that failed to build or instantiate makes its heads Never.
     fn publish(&mut self, batch: Batch, module: wasmtime::Result<Module>) {
         let t = Instant::now();
-        self.uncover(&batch.covered);
+        self.uncover(&batch.covered, batch.dropped);
         let module = match module {
             Ok(m) => m,
             Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "Module::new", &e),

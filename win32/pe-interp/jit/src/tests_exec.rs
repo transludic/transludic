@@ -1210,8 +1210,8 @@ fn wait_for_batch(j: &mut Jit, heads: &[u32]) {
 }
 
 /// Of two heads that get hot together, the one the other's region runs is not compiled: it is
-/// Covered until the publish and counts from 0 then; entered HOT times more it gets a region of
-/// its own.
+/// Covered until the publish and keeps its count then (issue 2765): its first entry from outside
+/// the region asks for a region of its own.
 #[test]
 fn queue_drops_a_contained_sibling() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1236,18 +1236,25 @@ fn queue_drops_a_contained_sibling() {
         }
         assert!(matches!(j.map.get(&CODE), Some(Ent::Done(_))));
         assert!(
-            matches!(j.map.get(&inner), Some(Ent::Count(0))),
-            "sync {sync}: the dropped head doesn't count again"
+            matches!(j.map.get(&inner), Some(&Ent::Count(n)) if n + 1 == hot.max(1)),
+            "sync {sync}: the dropped head keeps its count",
         );
         assert_eq!(j.regions.iter().flatten().count(), 1);
-        let mut n = 0;
+        let _ = j.lookup(&ctx, inner);
+        assert!(
+            matches!(
+                j.map.get(&inner),
+                Some(Ent::Pending(_) | Ent::InFlight(_) | Ent::Done(_))
+            ),
+            "sync {sync}: one entry from outside asks for its region",
+        );
+        let mut n = 1;
         while !matches!(j.map.get(&inner), Some(Ent::Done(_))) {
             let _ = j.lookup(&ctx, inner);
             j.collect(true);
             n += 1;
             assert!(n <= 3 * hot, "sync {sync}: no region of its own");
         }
-        assert!(n >= hot, "sync {sync}: compiled after {n} entries");
     }
 }
 
@@ -1297,7 +1304,11 @@ fn queue_drops_a_contained_waiting_head() {
     ));
     assert!(matches!(j.map.get(&other), Some(Ent::Pending(_))));
     j.collect(true);
-    assert!(matches!(j.map.get(&heads[n as usize]), Some(Ent::Count(0))));
+    let hot = crate::HOT.load(Relaxed);
+    assert!(
+        matches!(j.map.get(&heads[n as usize]), Some(&Ent::Count(c)) if c + 1 == hot.max(1)),
+        "the dropped waiting head keeps its count (issue 2765)"
+    );
 }
 
 /// The queue refuses the batch: a head dropped while it waited for a later batch waits again,
@@ -1325,7 +1336,8 @@ fn queue_full_waiting_head_waits_again() {
 }
 
 /// The queue refuses the batch, or its module fails: the dropped head counts again, not
-/// Covered for good.
+/// Covered for good: from 0 after a refusal, with its count kept after a failed module (the
+/// region holding it is Never: its next entry asks for its own; issue 2765).
 #[test]
 fn queue_full_or_failed_uncovers() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1346,7 +1358,8 @@ fn queue_full_or_failed_uncovers() {
     let (batch, _) = j.form_batch(&ctx).expect("formed");
     j.publish(batch, wasmtime::Module::new(crate::engine(), b"junk"));
     assert!(matches!(j.map.get(&CODE), Some(Ent::Never)));
-    assert!(matches!(j.map.get(&inner), Some(Ent::Count(0))));
+    let hot = crate::HOT.load(Relaxed);
+    assert!(matches!(j.map.get(&inner), Some(&Ent::Count(c)) if c + 1 == hot.max(1)));
 }
 
 /// Code bytes are captured when the region is formed: a write after the request (before the
