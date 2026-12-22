@@ -273,13 +273,18 @@ function context(): AudioContext {
     if (session) session.type = "playback";
     ctx = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
     ctx.onstatechange = () => {
-      report(`audio: ${ctx!.state}`);
+      reportState(ctx!.state);
       // Every state but "running" (suspended, iOS's "interrupted", closed) stops the ring; the
       // program's queue then drains by the clock (audiostate.ts).
       for (const { counters } of rings.values()) publishAudioState(ctx!.state, counters);
-      // Stopped while the page plays (not our suspend: the browser's, an interruption): start it again.
+      // Stopped while the page plays (not our suspend: the browser's, an interruption): start it
+      // again, after the retry delay (a context that stops again at once doesn't spin: issue 2786).
       if (ctx!.state === "running") ranAgain(ctx!);
-      else keepRunning();
+      else {
+        clearTimeout(stableTimer); // it didn't stay running: the backoff goes on
+        stableTimer = undefined;
+        if (ran) armRetry();
+      }
     };
   }
   return ctx;
@@ -310,9 +315,30 @@ let ran = false;
  * settle (WebKit keeps it waiting while it won't start the audio), and the browser may stop the
  * context itself (iOS's "interrupted", a lost audio device). Each retry asks again, the delay
  * doubling from first to max; any running state, or a pause, ends them. (Tests set the delays.) */
-export const audioRetry = { firstMs: 500, maxMs: 8000 };
+export const audioRetry = { firstMs: 500, maxMs: 8000, stableMs: 10000 };
 let retryMs = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
+/** Running stableMs again ends a stop: the next stop's retries start from firstMs again (a context
+ * that keeps stopping right after it runs is asked ever more slowly, up to maxMs: issue 2786). */
+let stableTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** The context's state lines: at most STATE_LINES in STATE_WINDOW_MS, the rest counted (a context
+ * that keeps stopping and starting doesn't flood the log: issue 2786). */
+const STATE_LINES = 6;
+const STATE_WINDOW_MS = 10000;
+let stateWindow = -Infinity;
+let stateLines = 0;
+let stateQuiet = 0;
+function reportState(state: string) {
+  const now = performance.now();
+  if (now - stateWindow > STATE_WINDOW_MS) {
+    if (stateQuiet) report(`audio: ${stateQuiet} more state changes not shown`);
+    stateWindow = now;
+    stateLines = stateQuiet = 0;
+  }
+  if (stateLines++ < STATE_LINES) report(`audio: ${state}`);
+  else stateQuiet++;
+}
 
 let refusalReported = false;
 
@@ -334,16 +360,23 @@ function tryResume(c: AudioContext) {
 }
 
 /** The context runs (a resume, ours or the browser's). Paused, it's a resume() still pending from
- * before the pause that WebKit carried out late: silence it again. Else the retries are done, and
- * the next stop's first retry comes soon again. */
+ * before the pause that WebKit carried out late: silence it again. Else no retry is due; once it
+ * has stayed running stableMs, the next stop's first retry comes soon again. */
 function ranAgain(c: AudioContext) {
   ran = true;
   if (paused) {
     c.suspend().catch(() => {});
     return;
   }
-  resetRetry();
-  refusalReported = false;
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  if (stableTimer !== undefined) return;
+  stableTimer = setTimeout(() => {
+    stableTimer = undefined;
+    if (c.state !== "running") return;
+    retryMs = 0;
+    refusalReported = false;
+  }, audioRetry.stableMs);
 }
 
 /** Retries start over (a gesture, a show) or stop (a pause). */
@@ -354,7 +387,8 @@ function resetRetry() {
 }
 
 function armRetry() {
-  if (retryTimer !== undefined) return;
+  // (Paused: no retry. keepRunning checks too; the audio tests fail only without both.)
+  if (paused || retryTimer !== undefined) return;
   retryMs = retryMs ? Math.min(retryMs * 2, audioRetry.maxMs) : audioRetry.firstMs;
   retryTimer = setTimeout(() => {
     retryTimer = undefined;
@@ -365,10 +399,7 @@ function armRetry() {
 /** The page plays (not paused) and the audio has run: if the context isn't running, resume it. */
 function keepRunning() {
   if (paused || !ctx || ctx.state === "closed") return;
-  if (ctx.state === "running") {
-    retryMs = 0;
-    return;
-  }
+  if (ctx.state === "running") return;
   // Before the first gesture's start a resume() can't work (and Chrome warns at each).
   if (!ran) return;
   tryResume(ctx);

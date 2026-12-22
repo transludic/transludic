@@ -39,7 +39,8 @@ globalThis.AudioContext = class {
   set(s) {
     if (this.state === s) return;
     this.state = s;
-    if (this.fire) queueMicrotask(() => this.onstatechange?.());
+    // A task, as a browser's event (not a microtask: a resume loop then starves the watchdog).
+    if (this.fire) setTimeout(() => this.onstatechange?.(), 0);
   }
   suspend() { this.set("suspended"); return suspendGate ?? Promise.resolve(); }
   resume() { this.set("running"); return Promise.resolve(); }
@@ -77,6 +78,11 @@ function tone(p, from, n) {
 }
 
 let failed = 0;
+// A check that loops or never settles fails rather than hangs.
+setTimeout(() => {
+  console.log("FAIL the checks didn't finish in 30 s");
+  process.exit(1);
+}, 30000).unref();
 function test(name, fn) {
   try {
     fn();
@@ -234,11 +240,11 @@ await (async () => {
 
 await (async () => {
   // Issue 2729: the context stopped or stuck while the page plays, and no gesture follows.
-  audioRetry.firstMs = 5;
-  audioRetry.maxMs = 20;
+  Object.assign(audioRetry, { firstMs: 5, maxMs: 20, stableMs: 30 });
   const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
   const addr = 0x6100;
-  await openAudio(wasmMemory, addr, addr + 16, 4096, 22050, 2, () => {});
+  const lines = [];
+  await openAudio(wasmMemory, addr, addr + 16, 4096, 22050, 2, (t) => lines.push(t));
   const c = globalThis.audioContext;
   c.fire = true;
   setAudioPaused(false);
@@ -299,7 +305,59 @@ await (async () => {
   test("a resume carried out while the page is paused is silenced again", () => assert(c.state === "suspended", c.state));
   delete c.resume;
   setAudioPaused(false);
-  await sleep(30);
+  await sleep(60);
+
+  // Issue 2786: a context that stops again right after each resume isn't asked in a loop, nor
+  // logged line by line.
+  assert(c.state === "running", `flapping setup: ${c.state}`);
+  calls = 0;
+  c.resume = function () {
+    calls++;
+    this.set("running");
+    setTimeout(() => this.set("interrupted"), 1);
+    return Promise.resolve();
+  };
+  c.set("interrupted");
+  await sleep(300);
+  const stateLines = lines.filter((l) => /^audio: (running|interrupted|suspended)$/.test(l)).length;
+  // 300 ms at retries of 5, 10, 20, 20, ... ms: about 16 asks. State lines: at most 6 in the
+  // 10 s window this whole block runs in.
+  test("a context that keeps stopping is asked at the retry delay", () => assert(calls >= 3 && calls <= 25, `${calls} calls`));
+  test("...and its state lines are capped", () => assert(stateLines <= 6, `${stateLines} lines: ${lines.slice(0, 12).join(" | ")}`));
+  delete c.resume;
+
+  // A pause and a show start the retries over: the first retry after a show comes at firstMs, not
+  // at the delay a long stop had reached.
+  setAudioPaused(true);
+  setAudioPaused(false);
+  await sleep(60);
+  Object.assign(audioRetry, { firstMs: 4, maxMs: 500 });
+  calls = 0;
+  let stuck = true;
+  c.resume = function () {
+    calls++;
+    if (stuck) return new Promise(() => {});
+    this.set("running");
+    return Promise.resolve();
+  };
+  c.set("interrupted");
+  // Retries at 4, 12, 28, 60, 124, 252, 508 ms; the 7th arms the 500 ms delay.
+  for (let t = 0; calls < 7 && t < 2000; t += 2) await sleep(2);
+  setAudioPaused(true);
+  await sleep(5);
+  stuck = false;
+  calls = 0;
+  c.resume = function () {
+    // The show's own resume() never settles (WebKit); the retry's runs.
+    if (calls++ === 0) return new Promise(() => {});
+    this.set("running");
+    return Promise.resolve();
+  };
+  setAudioPaused(false);
+  await sleep(100);
+  test("after a show the first retry comes soon, not at the long stop's delay", () => assert(c.state === "running", `${c.state}, ${calls} calls`));
+  delete c.resume;
+  Object.assign(audioRetry, { firstMs: 5, maxMs: 20 });
   closeAudio(addr);
 })();
 
@@ -308,8 +366,7 @@ await (async () => {
   // statechange tells, and is then resumed by itself after a stop like any other.
   startState = "suspended";
   const audio = await import(pathToFileURL(join(dir, "audio.mjs")).href + "?fresh");
-  audio.audioRetry.firstMs = 5;
-  audio.audioRetry.maxMs = 20;
+  Object.assign(audio.audioRetry, { firstMs: 5, maxMs: 20, stableMs: 30 });
   const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
   const addr = 0x7100;
   const before = globalThis.audioContext;
