@@ -193,6 +193,8 @@ struct Lx<'a> {
     copy_flags: Option<V>,
     /// The primary entry exposes the loop's initial induction variables.
     unroll_packed: bool,
+    /// Header and latch of an if-convertible primary loop.
+    move_loop: Option<(B, B)>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
     self_loop: Option<recurrence::SelfLoop>,
@@ -1173,6 +1175,8 @@ impl Lx<'_> {
         }
         let hint = if self.unroll_packed && to as usize == self.bi {
             ", !llvm.loop !6"
+        } else if self.move_loop == Some((to, self.bi as B)) {
+            ", !llvm.loop !12"
         } else if to as usize == self.bi
             && self
                 .loops
@@ -2840,6 +2844,12 @@ fn module_tc_inner(
     if s.contains("!llvm.loop !10") {
         s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
     }
+    if s.contains("!llvm.loop !12") {
+        // The scalar epilogue also handles the entire range when input
+        // and output alias. Hint only that path, so unrolling does not
+        // preempt LLVM's vectorizer on independent ranges.
+        s += "!12 = distinct !{!12, !13}\n!13 = !{!\"llvm.loop.vectorize.followup_epilogue\", !14}\n!14 = !{!\"llvm.loop.unroll.count\", i32 4}\n";
+    }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
     if s.contains("call i32 @tcir_call_nested(") {
@@ -2873,10 +2883,10 @@ fn module_tc_inner(
 /// With arbitrary entries into the move and latch LLVM cannot fold the
 /// branch to a select. This only guides cloning. LLVM still has to prove
 /// the select and check memory dependencies before vectorizing the loop.
-fn conditional_move_loop(r: &Region) -> bool {
-    r.blocks.iter().enumerate().any(|(i, block)| {
+fn conditional_move_loop(r: &Region) -> Option<(B, B)> {
+    r.blocks.iter().enumerate().find_map(|(i, block)| {
         let [.., Op::BrIf(_, Target::Block(a)), Op::Br(Target::Block(b))] = &block.ops[..] else {
-            return false;
+            return None;
         };
         for (via, join) in [(a, b), (b, a)] {
             let [moves @ .., Op::Br(Target::Block(next))] = &r.blocks[via.to as usize].ops[..]
@@ -2895,10 +2905,10 @@ fn conditional_move_loop(r: &Region) -> bool {
                 .iter()
                 .any(|op| matches!(op, Op::BrIf(_, Target::Block(edge)) if edge.to as usize == i))
             {
-                return true;
+                return Some((i as B, join.to));
             }
         }
-        false
+        None
     })
 }
 
@@ -2921,7 +2931,7 @@ fn primary_entry(r: &Region) -> Option<usize> {
     if mask == 0
         && !r.split
         && ops <= 1024
-        && conditional_move_loop(r)
+        && conditional_move_loop(r).is_some()
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -3348,6 +3358,10 @@ fn emit_with<'a>(
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
     };
+    let move_loop = match mode {
+        EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
+        _ => None,
+    };
     let mut late = HashMap::new();
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
@@ -3385,6 +3399,7 @@ fn emit_with<'a>(
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,
+            move_loop,
             tail,
             self_loop,
             linear_bases: 0,

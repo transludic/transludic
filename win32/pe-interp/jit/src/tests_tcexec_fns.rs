@@ -3085,6 +3085,9 @@ fn tc_conditional_move_loop_entry() {
             assert!(hot.contains("icmp eq i32 %pc_in"));
             assert!(!hot.contains("switch i32 %pc_in"));
             assert!(fallback.contains("switch i32 %pc_in"));
+            assert_eq!(hot.matches("!llvm.loop !12").count(), 1);
+            assert!(!fallback.contains("!llvm.loop !12"));
+            assert!(ll.contains("llvm.loop.vectorize.followup_epilogue"));
         },
     );
 }
@@ -3114,6 +3117,7 @@ fn tc_packed_loop_entry() {
             assert!(!hot.contains("switch i32 %pc_in"));
             assert!(fallback.contains("switch i32 %pc_in"));
             if cfg!(target_arch = "x86_64") {
+                assert!(!ll.contains("llvm.loop.vectorize.followup_epilogue"));
                 assert!(hot.contains("!llvm.loop !6"));
                 assert!(!fallback.contains("!llvm.loop !6"));
             }
