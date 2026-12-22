@@ -770,6 +770,25 @@ pub mod test_util {
         result.unwrap_or_default()
     }
 
+    /// As in_own_process, with settings in place before the child's first clock or
+    /// configuration read. Leave the parent's environment and other tests alone.
+    #[cfg(test)]
+    pub(crate) fn in_own_process_with_env(test: &str, vars: &[(&str, &str)], f: impl FnOnce()) {
+        if own_process_child(test, f) {
+            return;
+        }
+        let mut cmd = own_process_command(test, None);
+        for &(key, value) in vars {
+            for other in envvar::other_names(key) {
+                cmd.env_remove(other);
+            }
+            cmd.env(key, value);
+        }
+        let start = std::time::Instant::now();
+        let out = cmd.output().unwrap();
+        own_process_result(test, &out, start.elapsed()).unwrap_or_else(|e| panic!("{e}"));
+    }
+
     /// own_process, with how long the child took (None in the child).
     pub(crate) fn own_process_timed(
         test: &str,
