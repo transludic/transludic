@@ -26,6 +26,8 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
+#[path = "llvm_div.rs"]
+mod division;
 #[path = "llvm_predicate.rs"]
 mod predicate;
 #[path = "llvm_ranges.rs"]
@@ -2931,6 +2933,7 @@ fn emit_with<'a>(
             scratch,
         };
         match mode {
+            EntryMode::Primary(_) if lx.vmask == 0 && lx.pair_divide().is_some() => {}
             EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {
                 let Some(Op::Call(c)) = ops.last() else {
                     unreachable!()

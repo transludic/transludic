@@ -1,0 +1,155 @@
+//! Combine a two-limb unsigned division when the first division cannot
+//! overflow and the second consumes its remainder and the same divisor.
+use super::*;
+
+/// Follow register reload selects on the success path. No other values
+/// are assumed to be known at the continuation.
+fn normal(ops: &[Op], mut v: V, flags: &[V]) -> V {
+    while let Op::Select(c, _, x) = ops[v as usize] {
+        if !flags.contains(&c) {
+            break;
+        }
+        v = x;
+    }
+    v
+}
+
+struct Limb {
+    fault: usize,
+    bad: V,
+    high: V,
+    low: V,
+    divisor: V,
+    q: V,
+    rem: V,
+}
+
+fn limb(ops: &[Op], fault: usize) -> Option<Limb> {
+    let Op::DivError { bad, op: 4, .. } = ops[fault] else {
+        return None;
+    };
+    let Op::Eqz(ok) = ops[bad as usize] else {
+        return None;
+    };
+    let Op::Div {
+        signed: false,
+        part: DivPart::Ok,
+        hi,
+        lo,
+        d,
+    } = ops[ok as usize]
+    else {
+        return None;
+    };
+    for (i, part) in [(ok + 1, DivPart::Quot), (ok + 2, DivPart::Rem)] {
+        if i as usize >= fault
+            || !matches!(ops[i as usize], Op::Div { signed: false, part: p, hi: h, lo: l, d: a } if (p, h, l, a) == (part, hi, lo, d))
+        {
+            return None;
+        }
+    }
+    Some(Limb {
+        fault,
+        bad,
+        high: hi,
+        low: lo,
+        divisor: d,
+        q: ok + 1,
+        rem: ok + 2,
+    })
+}
+
+impl Lx<'_> {
+    pub(super) fn pair_divide(&mut self) -> Option<()> {
+        let ops = &self.r.blocks[self.bi].ops;
+        let Op::Br(Target::Block(e)) = ops.last()? else {
+            return None;
+        };
+        if e.poll.is_some() {
+            return None;
+        }
+        let mut faults = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, Op::DivError { .. }).then_some(i));
+        let a = limb(ops, faults.next()?)?;
+        let b = limb(ops, faults.next()?)?;
+        let zero = matches!(ops[a.high as usize], Op::Const(0))
+            || matches!(ops[a.high as usize], Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y);
+        if !zero
+            || faults.next().is_some()
+            || normal(ops, b.high, &[a.bad]) != a.rem
+            || normal(ops, b.divisor, &[a.bad]) != a.divisor
+            || b.q as usize <= a.fault + 1
+        {
+            return None;
+        }
+        if ops[a.fault + 1..ops.len() - 1].iter().any(|op| {
+            !matches!(
+                op,
+                Op::Const(_)
+                    | Op::Param(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Load { .. }
+                    | Op::LoadState(_)
+                    | Op::Select(..)
+                    | Op::Div { .. }
+                    | Op::DivError { .. }
+            )
+        }) {
+            return None;
+        }
+        // The first fault predicate is true exactly for d == 0. Stay
+        // in the original sequence then: a handler can change registers
+        // or memory, even the second divisor. Never replay a guest load.
+        self.ops(0..a.fault, None);
+        let bad = self.val(a.bad);
+        let name = self.fresh("wide");
+        let _ = writeln!(
+            self.body,
+            "  %{name}ok = icmp eq i32 {bad}, 0\n  br i1 %{name}ok, label %{name}, label %{name}fault, !prof !5"
+        );
+        self.label(name.clone());
+        self.fast = a.fault + 1..ops.len() - 1;
+        self.ops(a.fault + 1..b.q as usize - 1, None);
+        // (high % d) < d, so the second div cannot overflow. The first
+        // quotient supplies the upper 32 bits of the combined quotient.
+        // Use the second div's names for the low half and remainder.
+        let ok = self.val(b.q - 1);
+        let low = self.val(b.q);
+        let rem = self.val(b.rem);
+        let (hi, lo, d) = (self.val(a.low), self.val(b.low), self.val(a.divisor));
+        let _ = writeln!(
+            self.body,
+            "  %{name}h = zext i32 {hi} to i64
+  %{name}s = shl i64 %{name}h, 32
+  %{name}l = zext i32 {lo} to i64
+  %{name}x = or i64 %{name}s, %{name}l
+  %{name}d = zext i32 {d} to i64
+  %{name}q = udiv i64 %{name}x, %{name}d
+  %{name}r = urem i64 %{name}x, %{name}d
+  %{name}up = lshr i64 %{name}q, 32
+  %{name}high = trunc i64 %{name}up to i32
+  {ok} = add i32 0, 1
+  {low} = trunc i64 %{name}q to i32
+  {rem} = trunc i64 %{name}r to i32"
+        );
+        self.ops(b.rem as usize + 1..b.fault, None);
+        self.ops(b.fault + 1..ops.len() - 1, None);
+        let args = e
+            .args
+            .iter()
+            .map(|&v| match normal(ops, v, &[a.bad, b.bad]) {
+                x if x == a.q => format!("%{name}high"),
+                x => self.val(x),
+            })
+            .collect();
+        self.edge(e.to, args);
+        self.fast = 0..0;
+        self.label(format!("{name}fault"));
+        self.ops(a.fault..ops.len(), None);
+        Some(())
+    }
+}

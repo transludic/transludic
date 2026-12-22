@@ -1576,10 +1576,58 @@ fn tc_divide_wide_quotient() {
         |ll| {
             let (hot, cold) = ll.split_once("define internal").unwrap();
             assert_eq!(hot.matches("call i32 @tcir_divide_error").count(), 2);
+            assert!(hot.contains("wide") && hot.contains("q = udiv i64 %b"));
             assert!(!hot.contains("switch i32 %pc_in"));
             assert!(cold.contains("switch i32 %pc_in"));
         },
     );
+}
+
+#[test]
+fn tc_divide_pair_resume() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    // Force the zero-divisor case as well as large operands. Both divides
+    // must still see the changes made by a resuming handler.
+    let make = |changed: bool| {
+        b(move |a| {
+            let mut done = a.create_label();
+            a.test(esi, esi)?;
+            a.jz(done)?;
+            a.xor(edx, edx)?;
+            a.div(ecx)?;
+            a.mov(ebx, eax)?;
+            a.mov(eax, dword_ptr(esi + 0x34))?;
+            if changed {
+                a.inc(ecx)?;
+            }
+            a.div(ecx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        })
+    };
+    for changed in [false, true] {
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                if changed {
+                    "tc_divide_changed"
+                } else {
+                    "tc_divide_pair_resume"
+                },
+                vec![fun("unsigned divide pair", make(changed), vec![])],
+                16,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.eax = [0, 1, u32::MAX, 0x8123_4567][k / 4];
+                        ctx.cpu.regs.ecx = [0, 1, 0x1234, u32::MAX - 1][k % 4];
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| assert_eq!(ll.contains("wide"), !changed),
+            );
+        });
+        assert!(calls > 0, "zero divisor did not reach the handler");
+    }
 }
 
 /// No divide error goes back to the interpreter, as Rust mode never does: every div and idiv
