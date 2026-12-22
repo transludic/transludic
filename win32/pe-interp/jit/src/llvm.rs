@@ -3016,10 +3016,10 @@ fn primary_entry(r: &Region) -> Option<usize> {
             }
         }
     }
-    // A single recursive call can carry the registers around a backedge
-    // even in a larger decision tree. Only buy a second copy outside the
-    // usual short-function budget when the entire body qualifies.
-    if calls == 1 && !short && !r.split && mask == 0 && recurrence::self_loop(r, entry).is_some() {
+    // Recursion can carry registers around a backedge even in a larger
+    // decision tree. Outside the usual short-function budget, clone only
+    // when the entire body qualifies.
+    if calls != 0 && !short && !r.split && mask == 0 && recurrence::self_loop(r, entry).is_some() {
         return Some(entry);
     }
     // Keep entry dispatch out of loops with several calls. A normal
@@ -3552,6 +3552,14 @@ fn emit_with<'a>(
                 }
             }
         }
+        if bi + 1 == r.blocks.len()
+            && let Some(plan) = self_loop
+        {
+            plan.finish(
+                &mut lx,
+                incoming.remove(&r.blocks.len()).unwrap_or_default(),
+            );
+        }
         slow = lx.slow;
         scratch = lx.scratch;
         *decls = lx.decls;
@@ -3599,8 +3607,8 @@ fn emit_with<'a>(
     if scratch != 0 {
         let _ = writeln!(out, "  %x87out = alloca [{scratch} x i32], align 4");
     }
-    if self_loop.is_some() {
-        recurrence::SelfLoop::init(out);
+    if let Some(plan) = self_loop {
+        plan.init(out);
     }
     let _ = writeln!(out, "{entry}");
     for (bi, (body, cold_flags)) in bodies.iter().enumerate() {

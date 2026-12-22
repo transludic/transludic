@@ -3403,6 +3403,108 @@ fn tc_single_site_recursion() {
 }
 
 #[test]
+fn tc_multiple_site_recursion() {
+    let _serial = crate::tests_exec::serial();
+    let mut r = lower_leaf(
+        CODE,
+        b(|a| {
+            let mut entry = a.create_label();
+            let mut even = a.create_label();
+            let mut base = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut entry)?;
+            a.test(ecx, ecx)?;
+            a.jz(base)?;
+            a.dec(ecx)?;
+            a.test(ecx, 1)?;
+            a.jz(even)?;
+            a.stc()?;
+            a.call(entry)?;
+            a.adc(eax, 17)?;
+            a.ret()?;
+            a.set_label(&mut even)?;
+            a.clc()?;
+            a.call(entry)?;
+            a.adc(eax, 3)?;
+            a.ret()?;
+            a.set_label(&mut base)?;
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), edx)?;
+            a.set_label(&mut done)?;
+            a.stc()?;
+            a.ret()
+        }),
+    );
+    let sites: Vec<_> = r
+        .blocks
+        .iter()
+        .filter_map(|b| match b.ops.last()? {
+            ir::Op::Call(c) => Some(c.exit.next),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sites.len(), 2);
+    let emit = |r: &ir::Region| {
+        let resolve = |pc| Some(format!("tcc_{pc:x}"));
+        llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &Default::default()).0
+    };
+    let fast = emit(&r);
+    assert!(fast.contains("%continuations = alloca"));
+    // The return PC must uniquely identify the pending continuation.
+    let mut duplicate = r.clone();
+    for b in &mut duplicate.blocks {
+        if let Some(ir::Op::Call(c)) = b.ops.last_mut() {
+            c.exit.next = sites[0];
+        }
+    }
+    assert!(!emit(&duplicate).contains("%continuations = alloca"));
+    // Without resume entries, no primary clone is made and every self
+    // call takes a real frame. Compare both paths on identical input.
+    r.entries.retain(|&(pc, _)| pc == CODE);
+    let normal = emit(&r);
+    assert!(!normal.contains("%active = alloca"));
+    let glue = stubs(&BTreeSet::new());
+    let Some(a) = load(&fast, &glue, "tc_multiple_site_recursion", &[CODE]) else {
+        return;
+    };
+    let Some(b) = load(&normal, &glue, "tc_real_frames", &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    // A redirected RET can target a continuation still pending in an
+    // older frame, including one in the preceding native chunk.
+    for n in [0, 1, 2, 3, 63, 64, 65, 66, 127] {
+        for redirect in [0, DATA, sites[0], sites[1]] {
+            for (depth, limit) in [
+                (2, 0),
+                (2, 65),
+                (2, 66),
+                (2, u32::MAX),
+                (u32::MAX - 65, u32::MAX),
+            ] {
+                let mut run = |m: &Loaded| {
+                    init(&mut ctx, 0);
+                    unsafe { *m.limit = limit };
+                    ctx.depth = depth;
+                    ctx.unwinding = false;
+                    ctx.cpu.regs.eax = u32::MAX - 3;
+                    ctx.cpu.regs.ecx = n;
+                    ctx.cpu.regs.edx = redirect;
+                    let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                    (ctx.depth, ctx.unwinding, out(&ctx, pc))
+                };
+                assert_eq!(
+                    run(&a),
+                    run(&b),
+                    "{n} frames, RET {redirect:x}, depth {depth}, limit {limit}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_tail_countdown() {
     let cases = (0..5)
         .map(|case| {

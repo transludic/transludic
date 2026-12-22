@@ -298,19 +298,24 @@ finish:
     }
 }
 
-// With just one self-call site every pending frame expects the same
-// return PC. The guest stack already contains the data for each frame.
-// A depth counter is enough to distinguish an internal RET from the final
-// one. A redirected RET cannot match any of the pending continuations.
+// Keep a running depth instead of recursive host frames. One call site
+// needs no additional state. With multiple sites, compare each guest RET
+// with its caller's expected PC, even when the guest rewrote the stack.
 #[derive(Clone, Copy)]
 pub(super) struct SelfLoop {
     entry: B,
     cont: B,
     next: i32,
+    multiple: bool,
 }
+
+// A full chunk takes a real call, never a synthetic trampoline exit.
+// Keep the native stack cost per guest frame small even for deep recursion.
+const FRAMES: usize = 64;
 
 pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
     let mut plan = None;
+    let mut sites = Vec::new();
     for b in &r.blocks {
         for op in &b.ops {
             match op {
@@ -325,14 +330,17 @@ pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
                 Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
                 Op::Call(c)
-                    if plan.is_none()
-                        && matches!(b.ops[c.exit.pc as usize], Op::Const(pc) if pc == r.pc)
-                        && c.exit.next != r.pc =>
+                    if matches!(b.ops[c.exit.pc as usize], Op::Const(pc) if pc == r.pc)
+                        && c.exit.next != r.pc
+                        && !sites.contains(&c.exit.next)
+                        && sites.len() < 4 =>
                 {
+                    sites.push(c.exit.next);
                     plan = Some(SelfLoop {
                         entry: entry as B,
                         cont: c.cont?,
                         next: c.exit.next as i32,
+                        multiple: sites.len() > 1,
                     });
                 }
                 // No operation may inspect the Context or exit to a helper
@@ -345,28 +353,32 @@ pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
 }
 
 impl SelfLoop {
-    pub(super) fn init(out: &mut String) {
+    pub(super) fn init(self, out: &mut String) {
         *out += "  %active = alloca i32, align 4
   %depth_off = load i64, ptr @tcir_depth_off
   %depth_ptr = getelementptr i8, ptr %st, i64 %depth_off
   %outer = load i32, ptr %depth_ptr, align 4, !tbaa !9
   store i32 %outer, ptr %active, align 4\n";
+        if self.multiple {
+            let _ = writeln!(out, "  %continuations = alloca [{FRAMES} x i32], align 4");
+        }
     }
 
     pub(super) fn descend(self, lx: &mut Lx<'_>, c: &Call, me: &str) {
         let (go, blocked) = (lx.fresh("descend"), lx.fresh("blocked"));
         let mut args = c.exit.state.map(|v| lx.val(v));
+        let next = c.exit.next as i32;
         let _ = writeln!(
             lx.body,
             "  {me}sp = sub i32 {}, 4
   {me}addr = zext i32 {me}sp to i64
   {me}ptr = getelementptr i8, ptr %mem, i64 {me}addr
-  store i32 {}, ptr {me}ptr, align 1, !tbaa !4
+  store i32 {next}, ptr {me}ptr, align 1, !tbaa !4
   {me}depth = load i32, ptr %active, align 4
   {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{go}, label %{blocked}, !prof !5",
-            args[6], self.next
+            args[6]
         );
         args[6] = format!("{me}sp");
         lx.label(blocked);
@@ -378,34 +390,154 @@ impl SelfLoop {
             "  {me}child = add nuw i32 {me}depth, 1\n  store i32 {me}child, ptr %active, align 4"
         );
         args[P_FLAGS as usize] = "0".into();
+        if self.multiple {
+            let (looped, spill) = (lx.fresh("looped"), lx.fresh("spill"));
+            let _ = writeln!(
+                lx.body,
+                "  {me}index = sub nuw i32 {me}depth, %outer
+  {me}slot = getelementptr i32, ptr %continuations, i32 {me}index
+  store i32 {next}, ptr {me}slot, align 4
+  {me}room = icmp ult i32 {me}index, {}
+  br i1 {me}room, label %{looped}, label %{spill}, !prof !5",
+                FRAMES - 1
+            );
+            lx.label(spill);
+            lx.flush_regs(&args);
+            lx.body += "  br label %next_chunk\n";
+            lx.label(looped);
+        }
         lx.edge(self.entry, args.into());
     }
 
     pub(super) fn resume(self, lx: &mut Lx<'_>, x: &Exit) {
         let (outer, inner) = (lx.fresh("outer"), lx.fresh("inner"));
-        let (go, redirect) = (lx.fresh("resume"), lx.fresh("redirect"));
         let me = format!("%{}", lx.fresh("level"));
         let pc = lx.val(x.pc);
         let _ = writeln!(
             lx.body,
             "  {me} = load i32, ptr %active, align 4
   {me}pending = icmp ne i32 {me}, %outer
-  br i1 {me}pending, label %{inner}, label %{outer}
-{inner}:
-  {me}match = icmp eq i32 {pc}, {}
-  br i1 {me}match, label %{go}, label %{redirect}, !prof !5",
-            self.next
+  br i1 {me}pending, label %{inner}, label %{outer}"
         );
-        lx.label(redirect);
-        lx.commit_state(&x.state);
-        lx.ret_tc(EXIT_UNWIND, &pc);
-        lx.label(go);
+        lx.label(inner);
+        if self.multiple {
+            let mut args = x.state.map(|v| lx.val(v)).to_vec();
+            args.push(pc);
+            lx.edge(lx.r.blocks.len() as B, args);
+        } else {
+            let (go, redirect) = (lx.fresh("resume"), lx.fresh("redirect"));
+            let _ = writeln!(
+                lx.body,
+                "  {me}match = icmp eq i32 {pc}, {}
+  br i1 {me}match, label %{go}, label %{redirect}, !prof !5",
+                self.next
+            );
+            lx.label(redirect);
+            lx.commit_state(&x.state);
+            lx.ret_tc(EXIT_UNWIND, &pc);
+            lx.label(go);
+            let _ = writeln!(
+                lx.body,
+                "  {me}parent = sub nuw i32 {me}, 1\n  store i32 {me}parent, ptr %active, align 4"
+            );
+            lx.edge(self.cont, x.state.map(|v| lx.val(v)).into());
+        }
+        lx.label(outer);
+    }
+
+    /// Share the chunk boundary and return dispatcher among all the call
+    /// sites. The extra block after the guest blocks takes the RET PC and
+    /// registers from every local RET and from the nested chunk.
+    pub(super) fn finish(self, lx: &mut Lx<'_>, mut edges: Vec<(String, Vec<String>)>) {
+        if !self.multiple {
+            return;
+        }
+        // The guard and the guest push have already run. Materialize
+        // logical depth for the whole child, including an unwind.
+        let pc = lx.r.pc;
+        lx.label("next_chunk".into());
+        lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
         let _ = writeln!(
             lx.body,
-            "  {me}parent = sub nuw i32 {me}, 1\n  store i32 {me}parent, ptr %active, align 4"
+            "  %chunk_depth = load i32, ptr %active, align 4
+  store i32 %chunk_depth, ptr %depth_ptr, align 4, !tbaa !9
+  %chunk_res = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 {pc})
+  %chunk_ret = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %chunk_res)
+  store i32 %outer, ptr %depth_ptr, align 4, !tbaa !9"
         );
-        lx.edge(self.cont, x.state.map(|v| lx.val(v)).into());
-        lx.label(outer);
+        let mut child: Vec<_> = (0..NP)
+            .map(|k| lx.load_state(param_off(k as u32)))
+            .collect();
+        child.push("%chunk_ret".into());
+        let join = lx.r.blocks.len();
+        lx.edge(join as B, child);
+        edges.extend(lx.incoming.remove(&join).unwrap());
+        lx.label(format!("b{join}"));
+        let mut values = Vec::new();
+        for k in 0..=NP {
+            let args = edges
+                .iter()
+                .map(|(from, args)| format!("[ {}, %{from} ]", args[k]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(lx.body, "  %returned{k} = phi i32 {args}");
+            values.push(format!("%returned{k}"));
+        }
+        let pc = values.pop().unwrap();
+        let regs = &values[..];
+        // A redirected RET can resume an older continuation. Discard intervening
+        // frames in order, applying the same EXIT_UNWIND effect as a real call.
+        let (pop, found) = (lx.fresh("pop"), lx.fresh("found"));
+        let (redirect, leave, retry) = (lx.fresh("redirect"), lx.fresh("leave"), lx.fresh("retry"));
+        let me = format!("%{}", lx.fresh("parent"));
+        let _ = writeln!(
+            lx.body,
+            "  br label %{pop}
+{pop}:
+  {me}depth = load i32, ptr %active, align 4
+  {me} = sub nuw i32 {me}depth, 1
+  store i32 {me}, ptr %active, align 4
+  {me}index = sub nuw i32 {me}, %outer
+  {me}slot = getelementptr i32, ptr %continuations, i32 {me}index
+  {me}next = load i32, ptr {me}slot, align 4
+  {me}match = icmp eq i32 {me}next, {pc}
+  br i1 {me}match, label %{found}, label %{redirect}, !prof !5
+{redirect}:
+  {me}more = icmp ne i32 {me}, %outer
+  br i1 {me}more, label %{retry}, label %{leave}"
+        );
+        lx.label(leave);
+        lx.flush_regs(regs);
+        lx.ret_tc(EXIT_UNWIND, &pc);
+        lx.label(retry);
+        lx.flush_regs(regs);
+        let _ = writeln!(
+            lx.body,
+            "  store i32 {me}, ptr %depth_ptr, align 4, !tbaa !9
+  {me}lo = zext i32 {pc} to i64
+  {me}result = or i64 {me}lo, {}
+  {me}marked = call i32 @tcir_finish(ptr %st, i32 {}, i64 {me}result)
+  store i32 %outer, ptr %depth_ptr, align 4, !tbaa !9
+  br label %{pop}",
+            (EXIT_UNWIND as u64) << 32,
+            lx.r.pc
+        );
+        lx.label(found);
+        let mut targets = Vec::new();
+        for b in &lx.r.blocks {
+            if let Some(Op::Call(c)) = b.ops.last() {
+                targets.push((c.exit.next as i32, c.cont.unwrap(), lx.fresh("resume")));
+            }
+        }
+        let _ = writeln!(lx.body, "  switch i32 {pc}, label %{} [", targets[0].2);
+        for (next, _, label) in &targets[1..] {
+            let _ = writeln!(lx.body, "    i32 {next}, label %{label}");
+        }
+        lx.body += "  ]\n";
+        for (_, cont, label) in targets {
+            lx.label(label);
+            lx.edge(cont, regs.to_vec());
+        }
     }
 }
 
