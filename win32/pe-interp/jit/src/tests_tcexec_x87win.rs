@@ -489,6 +489,60 @@ fn tc_x87_window_status() {
 }
 
 #[test]
+fn tc_x87_window_unrolled_comparisons() {
+    let (name, body) = case("unrolled comparisons after calls", |a| {
+        let mut again = a.create_label();
+        a.set_label(&mut again)?;
+        for _ in 0..9 {
+            let mut skip = a.create_label();
+            a.call((CODE + SPAN) as u64)?;
+            a.fld1()?;
+            a.fmul(qword_ptr(esi))?;
+            a.fcomp(qword_ptr(esi + 8))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            a.jp(skip)?;
+            a.inc(ebx)?;
+            a.set_label(&mut skip)?;
+        }
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let (_, callee) = case("optionally change precision on return", |a| {
+        a.fldcw(word_ptr(esi + 16))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_unrolled_comparisons",
+        vec![fun(&name, body, vec![callee])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = 2;
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.memory
+                    .write::<f64>(DATA, [-1.0, 0.0, 1.0, f64::NAN][k % 4]);
+                ctx.memory.write::<f64>(DATA + 8, 0.0);
+                ctx.memory.write::<u16>(DATA + 16, [0x027f, 0x007f][k / 4]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(windows(hot), 0);
+            assert_eq!(hot.matches("fcmp olt double").count(), 9);
+            assert_eq!(
+                hot.matches("rest = tail call i64 @t_1000_windows").count(),
+                9
+            );
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_after_call() {
     let (name, body) = case("guard loop state after a call", |a| {
         let mut again = a.create_label();

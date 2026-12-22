@@ -487,6 +487,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let mut recursive = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
+    let mut comparisons = 0;
     let mut needs_control = false;
     let mut calls = 0;
     let mut callback = false;
@@ -528,6 +529,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 }
                 top += w.delta;
                 windows += 1;
+                if ops[start..j]
+                    .iter()
+                    .any(|op| matches!(op, Op::X87(X87::Com(_) | X87::Comi(_))))
+                {
+                    comparisons += 1;
+                }
                 needs_control |= w.needs_control(ops);
             }
             start = j + 1;
@@ -564,6 +571,15 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     // calls can outnumber those in the loop. Bound the extra cold copy.
     let dense_loop = (calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls)
         || (calls <= 6 && r.blocks.len() <= 24 && windows >= calls);
+    // An unrolled loop can call a helper before every comparison. A
+    // fixed stack lets predicate() use the floating comparison directly
+    // instead of testing a packed x87 status after each window join.
+    // Bound the cold copy and keep the usual post-call guards.
+    let comparison_loop = !callback
+        && calls <= 24
+        && r.blocks.len() <= 128
+        && comparisons >= 8
+        && comparisons * 2 >= calls;
     // Transfer loops frequently pass doubles to several callback sites.
     // A fixed stack avoids copying all eight slots around each call and
     // still checks TOP at each continuation, including dispatch misses.
@@ -572,7 +588,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
         && (upper != 8
             || (!recursive
                 && (!back_edge
-                    || (calls > 4 && !callback_loop && !dense_loop)
+                    || (calls > 4 && !callback_loop && !dense_loop && !comparison_loop)
                     || (windows < 3 && !small_loop))))
     {
         return None;
