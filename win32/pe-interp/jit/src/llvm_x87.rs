@@ -409,6 +409,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let mut todo = vec![entry];
     tops[entry] = Some(0);
     let mut back_edge = false;
+    let mut x87_loop = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
     let mut calls = 0;
@@ -457,6 +458,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 }
                 let to = to as usize;
                 back_edge |= to <= i;
+                x87_loop |= to == i && ops[..j].iter().any(|op| matches!(op, Op::X87(_)));
                 if tops[to].is_none() {
                     tops[to] = Some(top);
                     todo.push(to);
@@ -469,7 +471,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     // A call can move TOP. Only specialize loops using absolute slots,
     // where call_tc can recheck for an empty stack. Avoid cloning large
     // call-heavy dispatchers for small stretches of arithmetic.
-    if calls > 0 && (upper != 8 || !back_edge || calls > 4 || windows < 3) {
+    // A single window in a self loop pays the guard on every trip.
+    let small_loop = x87_loop && calls == 1 && r.blocks.len() <= 16;
+    if calls > 0 && (upper != 8 || !back_edge || calls > 4 || (windows < 3 && !small_loop)) {
         return None;
     }
     // A small read-only leaf can retry from entry on an exceptional value.
