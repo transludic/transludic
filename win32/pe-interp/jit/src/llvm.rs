@@ -1844,6 +1844,11 @@ impl Lx<'_> {
         }
     }
 
+    fn dead_return(&self, c: &Call, pc: u32) -> Option<u32> {
+        (c.flags_dead && c.cont.is_some() && self.dead_returns.is_some_and(|s| s.contains(&pc)))
+            .then_some(c.exit.next)
+    }
+
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
@@ -1922,13 +1927,11 @@ impl Lx<'_> {
             if !self.reusable.is_empty() && !leaf::eligible(leaf) {
                 self.invalidate_indirect();
             }
-            self.call_primary(me, leaf.pc, c.exit.state[P_FLAGS as usize], true, None);
+            let expected = self.dead_return(c, leaf.pc);
+            self.call_primary(me, leaf.pc, c.exit.state[P_FLAGS as usize], true, expected);
         } else if let Some(r) = primary {
             self.invalidate_indirect();
-            let expected = (c.flags_dead
-                && c.cont.is_some()
-                && self.dead_returns.is_some_and(|s| s.contains(&r.pc)))
-            .then_some(c.exit.next);
+            let expected = self.dead_return(c, r.pc);
             if r.pc != self.r.pc {
                 self.declare(if expected.is_some() {
                     format!("declare i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
@@ -1944,7 +1947,7 @@ impl Lx<'_> {
                 expected,
             );
         } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
-            self.call_indirect(me, &t, self.indirect, c.exit.state[P_FLAGS as usize]);
+            self.call_indirect(me, &t, self.indirect, c);
         } else {
             self.invalidate_indirect();
             let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
@@ -2815,7 +2818,6 @@ fn emit_with<'a>(
     let guarded_return = links
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
-        && !leaves.iter().any(|l| l.pc == r.pc)
         && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
     let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
     let transfer = sites.is_some()
@@ -3145,12 +3147,19 @@ fn emit_with<'a>(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
+        (true, _) if guarded_return => {
+            let (link, attr) = if leaves.iter().any(|l| l.pc == r.pc) {
+                ("internal ", " alwaysinline")
+            } else {
+                ("", "")
+            };
+            format!(
+                "define {link}i64 @t_{0:x}(ptr %st, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
+                r.pc
+            )
+        }
         (true, _) if leaves.iter().any(|l| l.pc == r.pc) => format!(
             "define internal i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) alwaysinline {{",
-            r.pc
-        ),
-        (true, _) if guarded_return => format!(
-            "define i64 @t_{0:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n  %r = tail call i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) {{",
             r.pc
         ),
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),

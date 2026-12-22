@@ -3840,7 +3840,7 @@ fn tc_cached_leaf() {
     let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
     let main = ll.split("define internal").next().unwrap();
     assert!(main.contains("%fixed = "));
-    assert!(main.contains("call i64 @t_1200(ptr %leaf_regs,"));
+    assert!(main.contains("call i64 @t_1200_ret(ptr %leaf_regs,"));
     assert!(main.contains("call i32 @tcir_dispatch(ptr %st,"));
     assert!(
         main.lines()

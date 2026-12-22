@@ -209,6 +209,9 @@ impl<'a> Indirect<'a> {
                     continue;
                 }
                 budget -= cost;
+                if c.flags_dead && c.cont.is_some() {
+                    plan.dead_returns.extend(&candidates);
+                }
                 let bodies = candidates.into_iter().map(|pc| leaves[&pc].1).collect();
                 plan.sites.entry(r.pc).or_default().insert(bi, bodies);
             }
@@ -346,7 +349,8 @@ impl Lx<'_> {
         vec_copy(&mut self.body, self.vmask, into, tag);
     }
 
-    pub(super) fn call_indirect(&mut self, me: &str, target: &str, bodies: &[&Region], flags: V) {
+    pub(super) fn call_indirect(&mut self, me: &str, target: &str, bodies: &[&Region], c: &Call) {
+        let flags = c.exit.state[P_FLAGS as usize];
         let slow = self.fresh("dispatch");
         let join = self.fresh("returned");
         let _ = writeln!(self.body, "  switch i32 {target}, label %{slow} [");
@@ -396,7 +400,8 @@ impl Lx<'_> {
                 );
             }
             self.label(hit);
-            self.call_primary(&name, pc, flags, true, None);
+            let expected = self.dead_return(c, pc);
+            self.call_primary(&name, pc, flags, true, expected);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let _ = writeln!(self.body, "  br label %{join}");
         }
