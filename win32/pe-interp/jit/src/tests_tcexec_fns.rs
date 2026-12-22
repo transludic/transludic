@@ -2640,3 +2640,30 @@ fn tc_dead_flags_loop() {
         },
     );
 }
+
+#[test]
+fn tc_packed_loop_entry() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.addps(xmm0, xmmword_ptr(esi))?;
+        a.add(esi, 16)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_packed_loop_entry",
+        vec![fun("primary and alternate loop entry", body, vec![])],
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let (hot, fallback) = ll.split_once("define internal i64").unwrap();
+            assert!(hot.contains("icmp eq i32 %pc_in"));
+            assert!(!hot.contains("switch i32 %pc_in"));
+            assert!(fallback.contains("switch i32 %pc_in"));
+        },
+    );
+}

@@ -1571,7 +1571,7 @@ impl Lx<'_> {
 }
 
 pub fn emit(out: &mut String, r: &Region) {
-    emit_with(out, r, None, &mut Vec::new(), X87Mode::Exact, false);
+    emit_with(out, r, None, &mut Vec::new(), EntryMode::Exact, false);
 }
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
@@ -1961,20 +1961,30 @@ pub fn module_tc_target(
         s += "@tcir_fpu_cw_off = external global i64\n";
     }
     for r in regions {
-        let mode = if exact || vec_mask(r) & TC_X87 == 0 {
-            X87Mode::Exact
+        let mode = if let Some(entry) = primary_entry(r) {
+            emit_with(
+                &mut s,
+                r,
+                Some(resolve),
+                &mut decls,
+                EntryMode::Primary(entry),
+                native_sse,
+            );
+            EntryMode::OtherEntry
+        } else if exact || vec_mask(r) & TC_X87 == 0 {
+            EntryMode::Exact
         } else if let Some(plan) = x87win::fixed_loop(r) {
             emit_with(
                 &mut s,
                 r,
                 Some(resolve),
                 &mut decls,
-                X87Mode::Fixed(&plan),
+                EntryMode::Fixed(&plan),
                 native_sse,
             );
-            X87Mode::OtherEntry
+            EntryMode::OtherEntry
         } else {
-            X87Mode::Windows
+            EntryMode::Windows
         };
         emit_with(&mut s, r, Some(resolve), &mut decls, mode, native_sse);
     }
@@ -1999,11 +2009,43 @@ pub fn module_tc_target(
     s
 }
 
-enum X87Mode<'a> {
+/// The dispatch switch supplies arbitrary input registers to every loop
+/// header, hiding constant trip counts and pointer relationships. Keep a
+/// single-entry version for small packed loops and direct recursion. Bound
+/// cloning to short functions, leaving large dispatchers alone.
+fn primary_entry(r: &Region) -> Option<usize> {
+    if r.entries.len() < 2
+        || r.blocks.len() > 8
+        || vec_mask(r) & TC_X87 != 0
+        || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 512
+    {
+        return None;
+    }
+    let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
+    let (mut packed, mut back) = (false, false);
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+                    back |= e.to as usize <= i
+                }
+                Op::Packed { wide: true, .. } => packed = true,
+                Op::Call(c) if matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) => {
+                    return Some(entry);
+                }
+                _ => {}
+            }
+        }
+    }
+    (packed && back).then_some(entry)
+}
+
+enum EntryMode<'a> {
     Exact,
     Windows,
     Fixed(&'a x87win::Fixed),
-    /// Normal windows when the fixed loop's entry guard fails.
+    Primary(usize),
+    /// General dispatch when the primary entry guard fails.
     OtherEntry,
 }
 
@@ -2060,7 +2102,7 @@ fn emit_with<'a>(
     r: &'a Region,
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     decls: &mut Vec<String>,
-    mode: X87Mode<'_>,
+    mode: EntryMode<'_>,
     native_sse: bool,
 ) {
     let mut slow = String::new();
@@ -2136,7 +2178,14 @@ fn emit_with<'a>(
             );
         }
     }
-    if let X87Mode::Fixed(plan) = mode {
+    if let EntryMode::Primary(b) = mode {
+        let _ = writeln!(
+            entry,
+            "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            r.pc as i32, r.pc
+        );
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Fixed(plan) = mode {
         let b = plan.entry;
         let pc = r.pc as i32;
         let _ = writeln!(
@@ -2202,8 +2251,8 @@ fn emit_with<'a>(
         };
         let ops = &r.blocks[bi].ops;
         match mode {
-            X87Mode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
-            X87Mode::Windows | X87Mode::OtherEntry
+            EntryMode::Fixed(plan) => lx.fixed_block(plan.tops[bi]),
+            EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
                 lx.windowed_block()
@@ -2219,7 +2268,7 @@ fn emit_with<'a>(
         bodies.push(lx.body);
     }
     let head = match (tc.is_some(), r.entries.is_empty()) {
-        (true, _) if matches!(mode, X87Mode::OtherEntry) => format!(
+        (true, _) if matches!(mode, EntryMode::OtherEntry) => format!(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
