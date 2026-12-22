@@ -1594,6 +1594,49 @@ fn tc_divide_wide_quotient() {
 }
 
 #[test]
+fn tc_divide_sign_extension() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    // Changing the low half after CDQ can change the sign and requires
+    // the full-width divide. Exercise both signs and both fault cases.
+    for changed in [false, true] {
+        let body = b(move |a| {
+            a.cdq()?;
+            if changed {
+                a.inc(eax)?;
+            }
+            a.idiv(ecx)?;
+            a.ret()
+        });
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                if changed {
+                    "tc_divide_modified_low"
+                } else {
+                    "tc_divide_sign_extended"
+                },
+                vec![fun("signed divide after CDQ", body, vec![])],
+                36,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.eax = [0, 1, -1, i32::MIN, i32::MAX, -23][k / 6] as u32;
+                        ctx.cpu.regs.ecx = [0, -1, 1, -3, 7, i32::MIN][k % 6] as u32;
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| {
+                    assert_eq!(ll.contains("sdiv i32"), !changed);
+                    assert_eq!(ll.contains("srem i32"), !changed);
+                    assert_eq!(ll.contains("sdiv i64"), changed);
+                    assert!(ll.contains("call i32 @tcir_divide_error"));
+                },
+            );
+        });
+        assert!(calls > 0, "zero divisor did not reach the handler");
+    }
+}
+
+#[test]
 fn tc_divide_pair_resume() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Force the zero-divisor case as well as large operands. Both divides

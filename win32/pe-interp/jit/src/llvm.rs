@@ -1462,6 +1462,15 @@ impl Lx<'_> {
                     lo,
                     d,
                 } => {
+                    if self.tc.is_some()
+                        && *signed
+                        && let Op::Bin(Bin::ShrS, x, shift) = b.ops[*hi as usize]
+                        && x == *lo
+                        && matches!(b.ops[shift as usize], Op::Const(31))
+                    {
+                        self.signed_div32(&me, *part, *lo, *d);
+                        continue;
+                    }
                     // A divisor that can't trap (0, and -1 when signed: x / -1 is -x, which
                     // wraps where the quotient doesn't fit, as `Ok` says); LLVM folds the parts'
                     // common code.

@@ -1,6 +1,46 @@
-//! Combine a two-limb unsigned division when the first division cannot
-//! overflow and the second consumes its remainder and the same divisor.
+//! Recover native-width divides from x86 high:low operand pairs.
 use super::*;
+
+impl Lx<'_> {
+    /// CDQ sign-extends the low half. The only quotient overflow is
+    /// INT_MIN / -1. Never feed that pair or zero to sdiv or srem:
+    /// on the exceptional path keep the old wrapped quotient and zero
+    /// remainder. LLVM can share the guard with the DivError branch.
+    pub(super) fn signed_div32(&mut self, me: &str, part: DivPart, lo: V, d: V) {
+        let (x, d) = (self.val(lo), self.val(d));
+        let _ = writeln!(
+            self.body,
+            "  {me}min = icmp eq i32 {x}, -2147483648
+  {me}minus = icmp eq i32 {d}, -1
+  {me}overflow = and i1 {me}min, {me}minus
+  {me}zero = icmp eq i32 {d}, 0
+  {me}bad = or i1 {me}zero, {me}overflow"
+        );
+        if part == DivPart::Ok {
+            let _ = writeln!(
+                self.body,
+                "  {me}ok = xor i1 {me}bad, true
+  {me} = zext i1 {me}ok to i32"
+            );
+        } else {
+            let (op, fallback) = if part == DivPart::Quot {
+                ("sdiv", x.as_str())
+            } else {
+                ("srem", "0")
+            };
+            let before = self.cur.clone();
+            let (run, join) = (self.fresh("divide"), self.fresh("divided"));
+            let _ = writeln!(self.body, "  br i1 {me}bad, label %{join}, label %{run}");
+            self.label(run.clone());
+            let _ = writeln!(self.body, "  {me}q = {op} i32 {x}, {d}\n  br label %{join}");
+            self.label(join);
+            let _ = writeln!(
+                self.body,
+                "  {me} = phi i32 [ {fallback}, %{before} ], [ {me}q, %{run} ]"
+            );
+        }
+    }
+}
 
 /// Follow register reload selects on the success path. No other values
 /// are assumed to be known at the continuation.
