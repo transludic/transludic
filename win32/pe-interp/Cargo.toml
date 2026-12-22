@@ -40,3 +40,11 @@ jit-perfmap = ["jit", "theseus-jit/perfmap"]
 # HBM -2% instructions, and a one-line-edit release rebuild of pe-interp faster, not slower.
 lto = "thin"
 debug = true
+
+# One codegen unit for the JIT crate (issue 2742): wasmtime's catch_traps, call_raw and
+# invoke_wasm_and_catch_traps are generics instantiated here. With the default 16 units, an unrelated
+# change to theseus-jit's size split catch_traps from its one caller, and ThinLTO left it out of line:
+# +0.9% HBM main-thread instructions. In one unit it is always inlined. Guard: deusex-web
+# tools/jit_inline_check.sh. This workspace is pe-interp's own root, so the setting applies here.
+[profile.release.package.theseus-jit]
+codegen-units = 1
