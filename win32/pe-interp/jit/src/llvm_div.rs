@@ -390,3 +390,27 @@ pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     copy.blocks.push(body);
     Some((i, copy))
 }
+
+pub(super) const ARITHMETIC_FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF
+
+/// The exception handler receives the original flag word. After it
+/// resumes, the selected word can use the masked incoming flags on
+/// the nonfaulting edge only if every consumer masks out those bits.
+pub(super) fn masked_flags(ops: &[Op], selected: V) -> bool {
+    let mut seen = false;
+    for op in &ops[selected as usize + 1..] {
+        if let Op::Bin(Bin::And, a, b) = *op
+            && a == selected
+            && matches!(ops[b as usize], Op::Const(k) if k & ARITHMETIC_FLAGS == 0)
+        {
+            seen = true;
+            continue;
+        }
+        let mut used = false;
+        x87win::inputs(op, |v| used |= v == selected);
+        if used {
+            return false;
+        }
+    }
+    seen
+}

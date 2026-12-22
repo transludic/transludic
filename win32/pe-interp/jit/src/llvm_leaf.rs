@@ -589,12 +589,14 @@ impl Lx<'_> {
     }
 }
 
-/// One backedge passes a flag expression to a block that calls a leaf.
+/// A backedge passes a flag expression to a call or division block.
 /// Carry the original flag word instead, then reconstruct the expression
-/// after the PHIs. LLVM can now sink it to a failed depth/interrupt check.
+/// after the PHIs. LLVM can now sink it to a failed call or divide guard.
 pub(super) struct LateFlags {
     edge: String,
     source: usize,
+    input: Option<String>,
+    masked: Option<String>,
     code: String,
 }
 
@@ -618,6 +620,34 @@ impl LateFlags {
             raw.join(", "),
             edges.join(", ")
         );
+        if let Some(masked) = &self.masked {
+            let args = inc
+                .iter()
+                .map(|(from, args)| {
+                    let v = if from == &self.edge {
+                        masked
+                    } else {
+                        &args[P_FLAGS as usize]
+                    };
+                    format!("[ {v}, %{from} ]")
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  %b{bi}_preserved = phi i32 {}", args.join(", "));
+        }
+        if let Some(input) = &self.input {
+            let args = inc
+                .iter()
+                .map(|(from, _)| {
+                    let v = if from == &self.edge {
+                        input.as_str()
+                    } else {
+                        "0"
+                    };
+                    format!("[ {v}, %{from} ]")
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  %b{bi}_saved = phi i32 {}", args.join(", "));
+        }
         out.push_str(&self.code);
     }
 }
@@ -625,36 +655,49 @@ impl LateFlags {
 impl Lx<'_> {
     pub(super) fn delay_flags(&mut self, e: &Edge, args: &[String]) {
         let to = e.to as usize;
-        if !self.can_forward
-            || to >= self.bi
-            || self.tail.is_some()
-            || self.late.contains_key(&to)
-            || e.poll.is_some()
-        {
+        if to >= self.bi || self.tail.is_some() || self.late.contains_key(&to) || e.poll.is_some() {
             return;
         }
         let target = &self.r.blocks[to].ops;
-        let Some(Op::Call(c)) = target.last() else {
-            return;
-        };
-        let Op::Const(pc) = target[c.exit.pc as usize] else {
-            return;
-        };
-        if !self.leaves.iter().any(|l| l.pc == pc && eligible(l))
-            || !matches!(
-                target[c.exit.state[P_FLAGS as usize] as usize],
-                Op::Param(P_FLAGS)
-            )
-            || !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned())
-        {
+        let passed_flags = |v: V| matches!(target[v as usize], Op::Param(P_FLAGS));
+        let divide = self.div_merges.contains(&to);
+        if !divide {
+            let Some(Op::Call(c)) = target.last() else {
+                return;
+            };
+            let Op::Const(pc) = target[c.exit.pc as usize] else {
+                return;
+            };
+            if !self.can_forward
+                || !self.leaves.iter().any(|l| l.pc == pc && eligible(l))
+                || !passed_flags(c.exit.state[P_FLAGS as usize])
+            {
+                return;
+            }
+        }
+        if !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned()) {
             return;
         }
-        if let Some(code) = replay(&self.r.blocks[self.bi].ops, e) {
+        if let Some((code, input)) = replay(&self.r.blocks[self.bi].ops, e, divide) {
+            // Mask before the PHI so InstCombine can remove bits set by
+            // the comparison. A handler can change every bit on resume.
+            let masked = divide.then(|| {
+                let value = format!("%{}", self.fresh("preserved"));
+                let _ = writeln!(
+                    self.body,
+                    "  {value} = and i32 {}, {}",
+                    args[P_FLAGS as usize],
+                    !division::ARITHMETIC_FLAGS as i32
+                );
+                value
+            });
             self.late.insert(
                 to,
                 LateFlags {
                     edge: self.cur.clone(),
                     source: self.bi,
+                    input: input.map(|v| self.val(v)),
+                    masked,
                     code,
                 },
             );
@@ -664,8 +707,10 @@ impl Lx<'_> {
 
 /// Clone only pure integer operations with defined results on every
 /// incoming edge. Loads are never repeated: every nonconstant input must
-/// already be carried by the edge, or be its incoming flags parameter.
-fn replay(ops: &[Op], e: &Edge) -> Option<String> {
+/// be carried by the edge. A loop testing against a memory operand
+/// may need one additional PHI for the value read before the branch.
+fn replay(ops: &[Op], e: &Edge, divide: bool) -> Option<(String, Option<V>)> {
+    let mut input = None;
     let flags = e.args[P_FLAGS as usize];
     if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
         return None;
@@ -685,6 +730,9 @@ fn replay(ops: &[Op], e: &Edge) -> Option<String> {
             format!("{prefix}_p{k}")
         } else if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
             format!("{prefix}_raw")
+        } else if divide && input.is_none() && matches!(ops[v as usize], Op::Load { .. }) {
+            input = Some(v);
+            format!("{prefix}_saved")
         } else {
             // A full CMP materializes five flags in about 20 operations.
             // Count the actual slice, ignoring unrelated memory accesses.
@@ -750,5 +798,5 @@ fn replay(ops: &[Op], e: &Edge) -> Option<String> {
         "  {prefix}_p{P_FLAGS} = select i1 {prefix}_back, i32 {}, i32 {prefix}_raw",
         names[&flags]
     );
-    Some(code)
+    Some((code, input))
 }

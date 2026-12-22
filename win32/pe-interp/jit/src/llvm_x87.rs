@@ -40,7 +40,7 @@ fn barrier(op: &Op) -> bool {
 
 /// Collect the SSA operands, including those consumed by exits. The only values shared
 /// across windows are i32s. Constants are always inlined, parameters are always live-ins.
-fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
+pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
     let exit = |x: &Exit, f: &mut dyn FnMut(V)| {
         f(x.pc);
         x.state.iter().copied().for_each(f);

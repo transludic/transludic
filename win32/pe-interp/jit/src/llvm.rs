@@ -198,6 +198,8 @@ struct Lx<'a> {
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
     self_loop: Option<recurrence::SelfLoop>,
+    /// Earlier divide blocks whose normal flag input can omit arithmetic bits.
+    div_merges: &'a mut std::collections::BTreeSet<usize>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     loops: &'a [Option<ranges::Loop>],
@@ -1880,7 +1882,19 @@ impl Lx<'_> {
                         if c != bad || *loaded as usize != merged_until || *value as usize >= v {
                             break;
                         }
-                        let old = self.val(*value);
+                        let old = if *off == S_FLAGS
+                            && self.vmask == 0
+                            && self.tc.is_some()
+                            && matches!(ops[*value as usize], Op::Param(P_FLAGS))
+                            && division::masked_flags(
+                                &self.r.blocks[self.bi].ops,
+                                (merged_until + 1) as V,
+                            ) {
+                            self.div_merges.insert(self.bi);
+                            format!("%b{}_preserved", self.bi)
+                        } else {
+                            self.val(*value)
+                        };
                         let resumed = self.load_state(*off);
                         let dst = self.val((merged_until + 1) as V);
                         let _ = writeln!(
@@ -3363,6 +3377,7 @@ fn emit_with<'a>(
         _ => None,
     };
     let mut late = HashMap::new();
+    let mut div_merges = std::collections::BTreeSet::new();
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
     for bi in 0..r.blocks.len() {
@@ -3402,6 +3417,7 @@ fn emit_with<'a>(
             move_loop,
             tail,
             self_loop,
+            div_merges: &mut div_merges,
             linear_bases: 0,
             loops: &loops,
             native_sse,
@@ -3537,6 +3553,9 @@ fn emit_with<'a>(
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
             let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+        }
+        if div_merges.contains(&bi) && !late.contains_key(&bi) {
+            let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
         }
         out.push_str(body);
     }

@@ -1750,6 +1750,55 @@ fn tc_divide_loop() {
 }
 
 #[test]
+fn tc_divide_guard_flags() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    for carry in [false, true] {
+        let body = b(move |a| {
+            let mut again = a.create_label();
+            let mut next = a.create_label();
+            a.xor(edi, edi)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi + edi * 4))?;
+            a.cdq()?;
+            a.idiv(ebx)?;
+            if carry {
+                // The normal continuation must still consume CF here.
+                a.adc(ecx, 0)?;
+            }
+            a.test(edx, edx)?;
+            a.jnz(next)?;
+            a.inc(ecx)?;
+            a.set_label(&mut next)?;
+            a.inc(edi)?;
+            a.cmp(edi, dword_ptr(esi + 0x30))?;
+            a.jne(again)?;
+            a.ret()
+        });
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                "tc_divide_guard_flags",
+                vec![fun("flag replay at IDIV", body, vec![])],
+                4,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.ebx = [0, 1, u32::MAX, 3][k];
+                        let data = ctx.cpu.regs.esi;
+                        ctx.memory.write::<u32>(data + 0x30, 4);
+                        for (i, x) in [8, -32, i32::MIN, 11].into_iter().enumerate() {
+                            ctx.memory.write::<i32>(data + 4 * i as u32, x);
+                        }
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| assert_eq!(ll.contains("_saved = phi i32"), !carry),
+            );
+        });
+        assert!(calls > 0);
+    }
+}
+
+#[test]
 fn tc_divide_sign_extension() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Changing the low half after CDQ can change the sign and requires
