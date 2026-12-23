@@ -2530,13 +2530,19 @@ const TC_DEPTH: u32 = 18;
 const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
 /// Fixed slots in the CPU for calls surrounded by transfers and comparisons.
 const TC_TOP_ONLY: u32 = 1 << 22;
-/// Access the CPU's actual XMM slots in mixed functions with calls.
+/// Set while emitting an outlined x87 window that uses XMM registers: it
+/// addresses the CPU's slots (`%xmmb`), which its caller fills before the
+/// call and reads back after it.
 const TC_DIRECT_XMM: u32 = 1 << 23;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
     if (S_ST..S_ST + 64).contains(&off) {
         ("%vst", off - S_ST)
+    } else if (S_XMM..S_MM).contains(&off) {
+        // Their own allocation: `%vs` escapes to the outlined x87 windows,
+        // and LLVM only keeps in registers what never does.
+        ("%vx", off - S_XMM)
     } else if off >= S_XMM {
         ("%vs", off)
     } else {
@@ -2547,8 +2553,13 @@ fn tc_base(off: u32) -> (&'static str, u32) {
 /// The vector and x87 state a tc function uses: bit r for xmm r, 8 + r for mm r, TC_X87 for
 /// the x87 stack.
 pub fn vec_mask(r: &Region) -> u32 {
+    ops_mask(r.blocks.iter().flat_map(|b| &b.ops))
+}
+
+/// `vec_mask` of these operations alone.
+pub(crate) fn ops_mask<'a>(ops: impl Iterator<Item = &'a Op>) -> u32 {
     let mut m = 0;
-    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+    for op in ops {
         match op {
             Op::LoadState(o) | Op::StoreState(o, _) if (S_XMM..S_MM).contains(o) => {
                 m |= 1 << ((o - S_XMM) / 16)
@@ -2607,7 +2618,7 @@ fn vec_copy_frame(out: &mut String, mask: u32, into: bool, tag: &str, private: b
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         for l in 0..4 {
             let o = 16 * r + 4 * l;
-            words.push(("%xmmb".into(), o, "%vs", S_XMM + o, "i32"));
+            words.push(("%xmmb".into(), o, "%vx", o, "i32"));
         }
     }
     // mm r: the low 8 bytes of its M64 (`%mmb<r>`, the prologue's).
@@ -3265,17 +3276,6 @@ fn emit_with<'a>(
             TC_CHECK_CW | (plan.local_depth() << TC_DEPTH)
         };
     }
-    // Outlined x87 windows pass %vs by address. The local XMM slots
-    // then escape too, forcing a spill and reload of every lane around
-    // calls, even on paths where no XMM instruction executes.
-    if vmask & TC_X87 != 0
-        && vmask & 0xff != 0
-        && r.blocks
-            .iter()
-            .any(|b| matches!(b.ops.last(), Some(Op::Call(_))))
-    {
-        vmask = (vmask & !0xff) | TC_DIRECT_XMM;
-    }
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
@@ -3293,10 +3293,10 @@ fn emit_with<'a>(
         } else {
             let _ = writeln!(entry, "  %vst = alloca [64 x i8], align 8");
         }
-        if vmask & (0xff | TC_DIRECT_XMM) != 0 {
+        if vmask & 0xff != 0 {
             let _ = writeln!(
                 entry,
-                "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                "  %vx = alloca [128 x i8], align 16\n  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
             );
         }
         if vmask & TC_MM != 0 {

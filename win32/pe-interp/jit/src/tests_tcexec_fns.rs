@@ -4001,10 +4001,13 @@ fn tc_inline_mixed_control() {
     );
     assert!(ll.contains("define internal i64 @t_1200"));
     assert!(ll.contains("@tcir_fcw_note"));
+    // The outlined window works on the CPU's XMM slots; the caller's own
+    // copy of the registers never leaves it.
     assert!(ll.contains("ptr %vst, ptr %xmmb"));
+    assert!(ll.contains("%vx = alloca [128 x i8]"));
     assert!(
         !ll.lines()
-            .any(|s| s.contains("%vin_") && s.contains("ptr %xmmb,"))
+            .any(|s| s.contains("call ") && s.contains("ptr %vx"))
     );
     let Some(m) = load(
         &ll,

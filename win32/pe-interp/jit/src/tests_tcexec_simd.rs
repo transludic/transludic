@@ -10,7 +10,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{check, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_target, fun};
 
 /// Singles the harness's data lacks: SNaNs (positive, negative), a negative QNaN, -1, -0, the
 /// smallest denormal, +inf, -inf.
@@ -658,4 +658,149 @@ fn fx_cases() -> Vec<(String, Asm)> {
 #[test]
 fn tc_simd_fxsave() {
     run("tc_simd_fxsave", fx_cases(), 16);
+}
+
+/// Functions with both x87 and XMM code keep the XMM registers in locals of their own (llvm.rs
+/// `tc_base`): values live across a call whose callee reads and writes the registers, across
+/// a loop's back edge, in x87 windows whose outlined copies use them (the sixteen states'
+/// control words and stack depths take both copies), and NaN payloads and signed zeros through
+/// all of them.
+fn mixed_cases() -> Vec<Fun> {
+    let callee = CODE as u64 + SPAN as u64;
+    let specials = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        for (k, v) in SPECIAL32.iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    };
+    vec![
+        fun(
+            "xmm live across a call that changes them",
+            Box::new(move |a| {
+                a.movups(xmm0, xmmword_ptr(esi))?;
+                a.addps(xmm0, xmmword_ptr(esi + 16))?;
+                a.movaps(xmm4, xmm0)?;
+                a.fld(dword_ptr(esi))?;
+                a.call(callee)?;
+                a.fstp(dword_ptr(edi + 0x20))?;
+                a.addps(xmm1, xmm0)?;
+                a.mulps(xmm4, xmm6)?;
+                a.movups(xmmword_ptr(edi), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0x10), xmm4)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.mulps(xmm0, xmm0)?;
+                a.shufps(xmm1, xmm0, 0x1b)?;
+                a.xorps(xmm6, xmm6)?;
+                a.subps(xmm6, xmm1)?;
+                a.fadd_2(st0, st0)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "a loop of scalar and packed sums with x87 and a call",
+            Box::new(move |a| {
+                let mut top = a.create_label();
+                a.mov(ecx, 5)?;
+                a.fldz()?;
+                a.set_label(&mut top)?;
+                a.movss(xmm2, dword_ptr(esi + ecx * 4))?;
+                a.mulss(xmm2, xmm0)?;
+                a.addss(xmm1, xmm2)?;
+                a.addps(xmm3, xmm2)?;
+                a.fadd(dword_ptr(esi + ecx * 4 + 4))?;
+                a.call(callee + 2 * SPAN as u64)?;
+                a.unpcklps(xmm5, xmm1)?;
+                a.dec(ecx)?;
+                a.jnz(top)?;
+                a.fstp(qword_ptr(edi + 0x30))?;
+                a.movups(xmmword_ptr(edi), xmm5)?;
+                a.movups(xmmword_ptr(edi + 0x10), xmm3)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.movaps(xmm7, xmm1)?;
+                a.addss(xmm5, xmm7)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "x87 windows that use xmm registers, then a call",
+            Box::new(move |a| {
+                a.fld(dword_ptr(esi + 4))?;
+                a.movss(xmm0, dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.addss(xmm0, xmm1)?;
+                a.cvtss2sd(xmm2, xmm0)?;
+                a.fadd(qword_ptr(esi + 0x80))?;
+                a.addsd(xmm2, xmm3)?;
+                a.fstp(qword_ptr(edi))?;
+                a.movsd_2(qword_ptr(edi + 8), xmm2)?;
+                a.call(callee + 4 * SPAN as u64)?;
+                a.fld(qword_ptr(edi))?;
+                a.mulsd(xmm2, xmm4)?;
+                a.fsqrt()?;
+                a.sqrtss(xmm0, xmm0)?;
+                a.fstp(dword_ptr(edi + 0x10))?;
+                a.movups(xmmword_ptr(edi + 0x20), xmm0)?;
+                a.movups(xmmword_ptr(edi + 0x30), xmm2)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.addps(xmm4, xmm0)?;
+                a.movaps(xmm0, xmm2)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "NaN payloads and signed zeros across x87 code and a call",
+            Box::new(move |a| {
+                specials(a)?;
+                a.movups(xmm0, xmmword_ptr(edi + 0x40))?;
+                a.movups(xmm1, xmmword_ptr(edi + 0x50))?;
+                a.fld(dword_ptr(esi + 4))?;
+                a.addps(xmm0, xmm1)?;
+                a.movaps(xmm2, xmm1)?;
+                a.mulps(xmm2, xmm0)?;
+                a.fadd(dword_ptr(esi + 8))?;
+                a.call(callee + 6 * SPAN as u64)?;
+                a.subps(xmm1, xmm0)?;
+                a.minps(xmm3, xmm2)?;
+                a.maxss(xmm2, xmm1)?;
+                a.fstp(dword_ptr(edi + 0x30))?;
+                a.movups(xmmword_ptr(edi), xmm0)?;
+                a.movups(xmmword_ptr(edi + 0x10), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0x20), xmm2)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.xorps(xmm3, xmm3)?;
+                a.subps(xmm3, xmm0)?;
+                a.addps(xmm0, xmm2)?;
+                a.ret()
+            })],
+        ),
+    ]
+}
+
+#[test]
+fn tc_mixed_xmm_locals() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        check_target(
+            "tc_mixed_xmm_locals",
+            mixed_cases(),
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                // The registers' own allocation, never passed to a call; an outlined window
+                // that uses them gets the CPU's.
+                assert!(ll.contains("%vx = alloca [128 x i8]"));
+                assert!(!ll.lines().any(|s| s.contains("call ") && s.contains("ptr %vx")));
+                assert!(ll.contains("ptr %vst, ptr %xmmb"));
+            },
+        );
+    }
 }
