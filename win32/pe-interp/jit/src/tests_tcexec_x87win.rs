@@ -1580,3 +1580,53 @@ fn tc_balanced_x87_trig() {
         },
     );
 }
+
+#[test]
+fn tc_x87_deferred_fld() {
+    let (name, body) = case("quiet an FLD at a store or stack flush", |a| {
+        // LLVM can simplify the identity multiply back to the raw input.
+        a.fld(qword_ptr(esi))?;
+        a.fld1()?;
+        a.fmulp(st1, st0)?;
+        a.fstp(qword_ptr(edi))?;
+        // The last result is visible only through x87 state.
+        a.fld(qword_ptr(esi + 8))?;
+        a.fmul_2(st0, st0)?;
+        a.ret()
+    });
+    let inputs = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff0_1111_2222_3333,
+        0x7ff8_5555_6666_7777,
+        0x8000_0000_0000_0000,
+        f64::INFINITY.to_bits(),
+        1,
+        2.25f64.to_bits(),
+    ];
+    check_ir(
+        "tc_x87_deferred_fld",
+        vec![fun(&name, body, vec![])],
+        inputs.len() * 4,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 1][k % 2];
+                ctx.cpu.fpu.control = [0x027f, 0x007f][k / 2 % 2];
+                let p = ctx.cpu.regs.esi;
+                ctx.memory.write::<u64>(p, inputs[k / 4]);
+                ctx.memory.write::<u64>(p + 8, inputs[k / 4]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            let (_, after) = hot.split_once("fast:\n").unwrap();
+            let (before, after) = after.split_once("fmul double").unwrap();
+            assert!(!before.contains("@llvm.canonicalize.f64"));
+            assert_eq!(
+                after.matches("call double @llvm.canonicalize.f64").count(),
+                2
+            );
+        },
+    );
+}

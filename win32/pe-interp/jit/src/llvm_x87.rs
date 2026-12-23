@@ -812,22 +812,44 @@ pub(super) struct Stack {
     directed: bool,
     base: String,
     delta: i32,
-    slots: BTreeMap<i32, (String, bool)>,
+    slots: BTreeMap<i32, (String, Slot)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Clean,
+    Dirty,
+    // An FLD m64, or arithmetic replacing it, whose bits have yet to be
+    // observed. Ordinary LLVM arithmetic may propagate a signaling NaN
+    // unchanged (e.g. x * 1). Keep this obligation through the whole chain.
+    QuietOnRead,
 }
 
 impl Stack {
-    fn get(&mut self, lx: &mut Lx, k: u32) -> String {
+    fn operand(&mut self, lx: &mut Lx, k: u32) -> (String, Slot) {
         let i = self.delta + k as i32;
         self.slots.entry(i).or_insert_with(|| {
             let n = lx.fresh("st");
             let base = &self.base;
             let _ = writeln!(lx.body, "  %{n}p = getelementptr double, ptr {base}, i64 {i}\n  %{n} = load double, ptr %{n}p, align 8, !tbaa !2");
-            (format!("%{n}"), false)
-        }).0.clone()
+            (format!("%{n}"), Slot::Clean)
+        }).clone()
+    }
+
+    fn get(&mut self, lx: &mut Lx, k: u32) -> String {
+        let (value, state) = self.operand(lx, k);
+        if state != Slot::QuietOnRead {
+            return value;
+        }
+        let name = lx.fresh("fld");
+        let v = lx.quiet64(&format!("%{name}"), &value);
+        self.set(k, v.clone());
+        v
     }
 
     fn set(&mut self, k: u32, value: String) {
-        self.slots.insert(self.delta + k as i32, (value, true));
+        self.slots
+            .insert(self.delta + k as i32, (value, Slot::Dirty));
     }
 
     fn push(&mut self, value: String) {
@@ -836,9 +858,12 @@ impl Stack {
     }
 
     fn flush(self, lx: &mut Lx, top: Option<&str>, initial: i32) {
-        for (i, (value, dirty)) in self.slots {
-            if dirty {
+        for (i, (mut value, state)) in self.slots {
+            if state != Slot::Clean {
                 let n = lx.fresh("st");
+                if state == Slot::QuietOnRead {
+                    value = lx.quiet64(&format!("%{n}"), &value);
+                }
                 let _ = writeln!(
                     lx.body,
                     "  %{n} = getelementptr double, ptr {}, i64 {i}\n  store double {value}, ptr %{n}, align 8, !tbaa !2",
@@ -1032,7 +1057,9 @@ impl Lx<'_> {
         let mut initial = Vec::new();
         for k in 0..8 - w.upper {
             initial.push(stack.get(self, k as u32));
-            stack.slots.insert(k, (format!("%{id}live{k}"), false));
+            stack
+                .slots
+                .insert(k, (format!("%{id}live{k}"), Slot::Clean));
         }
         self.fast = 0..ops.len();
         if self.local_ranges(&id, *cond, back).is_none() {
@@ -1059,7 +1086,7 @@ impl Lx<'_> {
         self.ops(0..body.len(), Some(&mut stack));
         let mut phis = String::new();
         for (k, first) in initial.iter().enumerate() {
-            let next = &stack.slots[&(k as i32)].0;
+            let next = stack.get(self, k as u32);
             let _ = writeln!(
                 phis,
                 "  %{id}live{k} = phi double [ {first}, %{id}fast ], [ {next}, %{id}back ]"
@@ -1497,7 +1524,8 @@ entry:
         match x {
             X87::LoadF64(a) => {
                 let v = self.fast_src(st, FSrc::Mem64(a), me, i);
-                st.push(self.quiet64(me, &v));
+                st.delta -= 1;
+                st.slots.insert(st.delta, (v, Slot::QuietOnRead));
             }
             X87::PushF32(a) | X87::PushI32(a) | X87::PushF64(a, _) | X87::PushSt(a) => {
                 let src = match x {
@@ -1525,8 +1553,11 @@ entry:
             }
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
-                let v = st.get(self, 0);
+                let (v, state) = st.operand(self, 0);
                 let v = self.quiet64(me, &v);
+                if state == Slot::QuietOnRead {
+                    st.set(0, v.clone());
+                }
                 let p = self.guest_ptr(a, me, true);
                 let vol = self.guest_volatile();
                 let _ = writeln!(
@@ -1578,8 +1609,14 @@ entry:
                 self.x87_int(x, me, input);
             }
             X87::Arith(op, d, src) => {
-                let mut a = st.get(self, d);
-                let mut b = self.fast_src(st, src, me, i);
+                // In default f64 mode the payload of a NaN result is
+                // chosen by the host. Quiet it when it becomes visible,
+                // keeping the extra operation off the FLD dependency chain.
+                let (mut a, state) = st.operand(self, d);
+                let mut b = match src {
+                    FSrc::St(k) if k == d => a.clone(),
+                    _ => self.fast_src(st, src, me, i),
+                };
                 if matches!(op, FOp::SubR | FOp::DivR) {
                     std::mem::swap(&mut a, &mut b);
                 }
@@ -1605,7 +1642,11 @@ entry:
                     }
                     format!("{me}r")
                 };
-                st.set(d, result);
+                if state == Slot::QuietOnRead {
+                    st.slots.insert(st.delta + d as i32, (result, state));
+                } else {
+                    st.set(d, result);
+                }
             }
             X87::Un(op) => {
                 let a = st.get(self, 0);
