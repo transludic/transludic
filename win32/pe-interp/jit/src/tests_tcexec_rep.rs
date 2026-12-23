@@ -180,13 +180,19 @@ fn tc_rep_movs_tail() {
         assert_eq!(c.regs[ECX], 0);
         Vec::new()
     };
-    check_hooked(
+    crate::tests_tcexec_fns::check_ir(
         "tc_rep_movs_tail",
         vec![fun(&name, body, vec![])],
         7 * 16,
         &Hooks {
             prep: &prep,
             oracle: &oracle,
+        },
+        false,
+        |ll| {
+            let between = ll.split("call void @tcir_rep_movs(").nth(1).unwrap();
+            // ECX, ESI, EDI and the flags produced by AND.
+            assert_eq!(between.matches("store i32 ").count(), 4);
         },
     );
 }
@@ -553,7 +559,7 @@ extern "C" fn on_segv(_: c_int) {
 fn tc_rep_movs_fault() {
     const NAME: &str = "tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        for (way, done) in [("up", 0), ("within", 0), ("down", 3)] {
+        for (way, done) in [("up", 0), ("within", 0), ("down", 3), ("tail", 0)] {
             let at = |who: &str| {
                 let (_, text) = child(NAME, &format!("{who} {way}"));
                 let line = text.lines().find(|l| l.starts_with("FAULT"));
@@ -574,6 +580,7 @@ fn tc_rep_movs_fault() {
         return;
     };
     let down = mode.ends_with("down");
+    let tail = mode.ends_with("tail");
     let prep = |_: usize, ctx: &mut Context| {
         const PAGE: usize = 4096;
         let base = ctx.memory.base_ptr() as usize;
@@ -614,12 +621,25 @@ fn tc_rep_movs_fault() {
             r.ebx = 0x5eed;
             ctx.cpu.flags.set(Flags::DF, down);
             let ds_sel = ctx.cpu.regs.ds;
+            if tail {
+                // Finish a first copy in the writable prefix, then
+                // change one register before the faulting instruction.
+                ctx.cpu.regs.ecx = 1;
+                ctx.rep_movs32(4, ds_sel);
+                ctx.cpu.regs.ebx = 0xf00d;
+                ctx.cpu.regs.ecx = 8;
+            }
             ctx.rep_movs32(4, ds_sel);
         }
     };
     let (name, body) = case(mode.clone(), move |a| {
         a.lea(eax, dword_ptr(edx + 0x77))?;
         a.mov(ebx, 0x5eed)?;
+        if tail {
+            a.mov(ecx, 1)?;
+            a.rep().movsd()?;
+            a.mov(ebx, 0xf00d)?;
+        }
         a.mov(ecx, 8)?;
         if down {
             a.std()?;

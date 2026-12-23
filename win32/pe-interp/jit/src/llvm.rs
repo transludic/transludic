@@ -2320,8 +2320,27 @@ impl Lx<'_> {
                     seg,
                     state,
                 } => {
-                    // The vector locals stay: the helpers touch the GPRs and guest memory.
+                    // Back-to-back string operations often set up a byte tail.
+                    // REP leaves all slots except ECX, ESI and EDI committed.
+                    // Reuse only identical SSA values, with no intervening
+                    // effects or control flow. Faults still see the whole CPU.
+                    let previous = b.ops[start..v].iter().rev().find(|op| {
+                        !matches!(
+                            op,
+                            Op::Param(_)
+                                | Op::Const(_)
+                                | Op::LoadState(_)
+                                | Op::Bin(..)
+                                | Op::Eqz(_)
+                                | Op::Popcnt(_)
+                        )
+                    });
                     for (j, &x) in state.iter().enumerate() {
+                        if !matches!(j, 1 | 4 | 5)
+                            && matches!(previous, Some(Op::RepStr { state: prev, .. }) if prev[j] == x)
+                        {
+                            continue;
+                        }
                         let s = self.val(x);
                         self.store_state(param_off(j as u32), &s);
                     }
