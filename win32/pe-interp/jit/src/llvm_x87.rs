@@ -6,6 +6,18 @@ use super::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+/// Runtime calls with only floating-point operands and no access to the
+/// CPU or guest memory. Return the symbol and the slot receiving its result.
+/// FYL2X and FYL2XP1 have a separate Pop in the IR.
+pub(super) fn numeric_helper(f: X87Rt) -> (&'static str, u32) {
+    match f {
+        X87Rt::F2xm1 => ("tcir_f2xm1", 0),
+        X87Rt::Scale => ("tcir_fscale", 0),
+        X87Rt::Yl2x => ("tcir_fyl2x", 1),
+        X87Rt::Yl2xp1 => ("tcir_fyl2xp1", 1),
+    }
+}
+
 /// Operations that can observe/change the stack, call out or leave. Also keep multi-result
 /// operations and their projections together in the caller (their extra results aren't i32).
 pub(super) fn barrier(op: &Op) -> bool {
@@ -343,6 +355,8 @@ impl Window {
                 X87::SetSt(k) | X87::Xch(k) | X87::Comi(k) | X87::Cmov(_, k) => k + 1,
                 X87::Arith(_, d, s) => d.max(src(s)) + 1,
                 X87::Com(s) => src(s) + 1,
+                X87::Rt(X87Rt::F2xm1) => 1,
+                X87::Rt(_) => 2,
                 _ => 1,
             };
             upper = upper.min(8 - delta - depth as i32);
@@ -864,9 +878,12 @@ impl Lx<'_> {
                                 | X87::StoreF64(_)
                                 | X87::PushF32(_)
                                 | X87::St0F32
+                                | X87::PushF64(..)
                                 | X87::PushSt(_)
                                 | X87::SetSt(_)
                                 | X87::Xch(_)
+                                | X87::Rt(_)
+                                | X87::Un(FUn::Abs | FUn::Chs | FUn::Round | FUn::Sqrt)
                                 | X87::Arith(_, _, FSrc::Mem64(_) | FSrc::F32(_) | FSrc::St(_))
                                 | X87::Pop
                         )
@@ -1506,7 +1523,18 @@ entry:
                     "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}ult, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
                 );
             }
-            X87::Xam | X87::PushF80(..) | X87::Patan | X87::Rt(_) | X87::Prem(_) => {
+            X87::Rt(f) => {
+                let (name, dst) = numeric_helper(f);
+                let x = st.get(self, 0);
+                let y = if f == X87Rt::F2xm1 {
+                    String::new()
+                } else {
+                    format!(", double {}", st.get(self, 1))
+                };
+                let _ = writeln!(self.body, "  {me}r = call double @{name}(double {x}{y})");
+                st.set(dst, format!("{me}r"));
+            }
+            X87::Xam | X87::PushF80(..) | X87::Patan | X87::Prem(_) => {
                 unreachable!("barrier inside x87 window")
             }
         }

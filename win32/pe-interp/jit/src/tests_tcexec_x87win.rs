@@ -1467,3 +1467,69 @@ fn tc_balanced_x87_live_slots() {
         },
     );
 }
+
+#[test]
+fn tc_balanced_x87_numeric_helpers() {
+    let (name, body) = case("numeric helpers with loop-carried slots", |a| {
+        let mut again = a.create_label();
+        // Keep this on the local loop path, including after a DIV resume.
+        a.xor(edx, edx)?;
+        a.div(ebx)?;
+        a.set_label(&mut again)?;
+        a.fscale()?;
+        a.fabs()?;
+        a.fld1()?;
+        a.fxch(st0, st1)?;
+        a.fyl2xp1()?;
+        a.fld(st0)?;
+        a.frndint()?;
+        a.fsub_2(st1, st0)?;
+        a.fxch(st0, st1)?;
+        a.f2xm1()?;
+        a.fld1()?;
+        a.faddp(st1, st0)?;
+        a.fscale()?;
+        a.fstp(st1)?;
+        a.fsqrt()?;
+        a.fld1()?;
+        a.fxch(st0, st1)?;
+        a.fyl2x()?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_numeric_helpers",
+        vec![fun(&name, body, vec![])],
+        48,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 4][k % 2];
+                ctx.cpu.regs.ebx = 3;
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 2 % 3];
+                // Scale alone needs the second incoming slot. TOP 7
+                // underflows, TOP 1 cannot accommodate both pushes.
+                ctx.cpu.fpu.st_top = [6, 7, 1, 2][k / 6 % 4];
+                for i in 0..8 {
+                    ctx.cpu.fpu.st[i] = if i % 2 == 0 {
+                        if k < 24 { -0.625 } else { -0.0 }
+                    } else {
+                        1.0
+                    };
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("live1 = phi double"));
+            for helper in ["fscale", "fyl2x", "f2xm1", "fyl2xp1"] {
+                assert!(
+                    ll.lines().any(|l| l.contains("fast")
+                        && l.contains(&format!("call double @tcir_{helper}(")))
+                );
+            }
+        },
+    );
+}

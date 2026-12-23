@@ -767,12 +767,8 @@ impl Lx<'_> {
                 let (p0, p1) = (format!("{me}p0"), format!("{me}p1"));
                 self.st_ptr(0, &p0);
                 let _ = writeln!(self.body, "  {me}x = load double, ptr {p0}, align 8");
-                let (name, out) = match f {
-                    X87Rt::F2xm1 => ("tcir_f2xm1", &p0),
-                    X87Rt::Scale => ("tcir_fscale", &p0),
-                    X87Rt::Yl2x => ("tcir_fyl2x", &p1),
-                    X87Rt::Yl2xp1 => ("tcir_fyl2xp1", &p1),
-                };
+                let (name, dst) = x87win::numeric_helper(f);
+                let out = if dst == 0 { &p0 } else { &p1 };
                 if f == X87Rt::F2xm1 {
                     let _ = writeln!(self.body, "  {me}r = call double @{name}(double {me}x)");
                 } else {
