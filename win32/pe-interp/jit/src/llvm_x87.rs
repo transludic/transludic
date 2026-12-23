@@ -2954,6 +2954,7 @@ precision:
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         let single = precision == Precision::Single;
         let ceil = precision.ceil();
+        let chop_div = precision == Precision::DoubleChop && matches!(op, FOp::Div | FOp::DivR);
         if matches!(bounds, Some((_, true))) {
             self.check_bounded_result(me);
         } else {
@@ -3077,6 +3078,17 @@ precision:
                     self.body,
                     "  {me}error = call double @tcir_residual_mul(double {a}, double {b}, double {me}r)"
                 );
+            } else if chop_div {
+                // For q = a / b, chop steps toward zero when the
+                // remainder a - q*b has the opposite sign to a. The
+                // divisor's sign cancels against the quotient's sign.
+                // If q underflows to zero the remainder is a itself.
+                // Zero remainders and 0 * infinity (NaN) both fail
+                // the ordered negative test below.
+                let _ = writeln!(
+                    self.body,
+                    "  {me}error = call double @tcir_residual_div(double {me}r, double {b}, double {a})"
+                );
             } else {
                 // The signed remainder has the opposite sign to the
                 // quotient error for a negative divisor. round_cw keeps
@@ -3098,6 +3110,15 @@ precision:
             // modes decrement the encoding, except ceil on a positive value.
             // Neither signed zero has a correction, so the step for -0 is
             // unused. Ordered comparison rejects either zero residual and NaNs.
+            let sign = if chop_div {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}numvec = insertelement <2 x double> poison, double {a}, i64 0\n  {me}numbits = bitcast <2 x double> {me}numvec to <2 x i64>"
+                );
+                "numbits"
+            } else {
+                "vbits"
+            };
             let _ = writeln!(
                 self.body,
                 r#"  {me}vv = insertelement <2 x double> poison, double {me}r, i64 0
@@ -3105,7 +3126,7 @@ precision:
   {me}vbits = bitcast <2 x double> {me}vv to <2 x i64>
   {me}ebits = bitcast <2 x double> {me}ve to <2 x i64>
   {me}xorrc = select i1 {ceil}, <2 x i64> <i64 -9223372036854775808, i64 poison>, <2 x i64> zeroinitializer
-  {me}sign = and <2 x i64> {me}vbits, <i64 -9223372036854775808, i64 poison>
+  {me}sign = and <2 x i64> {me}{sign}, <i64 -9223372036854775808, i64 poison>
   {me}negate = or <2 x i64> {me}xorrc, {me}sign
   {me}adjbits = xor <2 x i64> {me}ebits, {me}negate
   {me}delta = bitcast <2 x i64> {me}adjbits to <2 x double>

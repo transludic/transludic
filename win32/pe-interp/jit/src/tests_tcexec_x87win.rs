@@ -3140,6 +3140,60 @@ fn tc_x87_window_single_bounds() {
 }
 
 #[test]
+fn tc_x87_window_chop_division_sign() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let tiny = f64::from_bits(1);
+    let cases = [
+        (1., 3.),  // nearest below
+        (1., 10.), // nearest above
+        (1., 4.),  // exact
+        (0., 2.),
+        (tiny, 4.), // rounded to zero, nonzero remainder
+        (tiny, 2.), // tie with zero
+        (f64::MIN_POSITIVE, 2.),
+        (1., f64::INFINITY),
+        (1., 0.),
+        (f64::MAX, 0.5),
+        (1., f64::from_bits(0x7ff0_0000_0000_0012)),
+    ];
+    let modes = [0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f];
+    for reverse in [false, true] {
+        let (name, body) = case("both signs of a directed x87 quotient", move |a| {
+            if reverse {
+                a.fdivr_2(st0, st1)?;
+            } else {
+                a.fdiv_2(st0, st1)?;
+            }
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_chop_division_sign",
+            vec![fun(&name, body, vec![])],
+            4 * cases.len() * modes.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (a, b) = cases[k / 4 % cases.len()];
+                    let f = &mut ctx.cpu.fpu;
+                    f.st_top = 6;
+                    f.control = modes[k / 4 / cases.len()];
+                    f.st[6 + reverse as usize] = if k & 1 == 0 { a } else { -a };
+                    f.st[7 - reverse as usize] = if k & 2 == 0 { b } else { -b };
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, wide) = ll.split_once("chop53:\n").unwrap();
+                let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
+                assert!(chop.contains("widechopnumbits"));
+                assert!(!chop.contains("widechopminus"));
+                assert!(ceil.contains("wideupminus"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_chop_live() {
     // Exercise the full direction and precision matrix with and without
     // enough stack operands. Other tests cover the default PC force.
