@@ -838,6 +838,9 @@ pub(super) struct Stack {
 enum Slot {
     Clean,
     Dirty,
+    // A converted integer is finite. FST can use its f64 bits without
+    // a signaling-NaN check until another operation replaces the slot.
+    Integer,
     // An FLD m64, or arithmetic replacing it, whose bits have yet to be
     // observed. Ordinary LLVM arithmetic may propagate a signaling NaN
     // unchanged (e.g. x * 1). Keep this obligation through the whole chain.
@@ -871,9 +874,9 @@ impl Stack {
             .insert(self.delta + k as i32, (value, Slot::Dirty));
     }
 
-    fn push(&mut self, value: String) {
+    fn push(&mut self, value: String, state: Slot) {
         self.delta -= 1;
-        self.set(0, value);
+        self.slots.insert(self.delta, (value, state));
     }
 
     fn flush(self, lx: &mut Lx, top: Option<&str>, initial: i32) {
@@ -1598,8 +1601,7 @@ entry:
         match x {
             X87::LoadF64(a) => {
                 let v = self.fast_src(st, FSrc::Mem64(a), me, i);
-                st.delta -= 1;
-                st.slots.insert(st.delta, (v, Slot::QuietOnRead));
+                st.push(v, Slot::QuietOnRead);
             }
             X87::PushF32(a) | X87::PushI32(a) | X87::PushF64(a, _) | X87::PushSt(a) => {
                 let src = match x {
@@ -1609,12 +1611,17 @@ entry:
                     _ => FSrc::St(a),
                 };
                 let v = self.fast_src(st, src, me, i);
-                st.push(v);
+                let state = if matches!(src, FSrc::I32(_)) {
+                    Slot::Integer
+                } else {
+                    Slot::Dirty
+                };
+                st.push(v, state);
             }
             X87::PushI64(lo, hi) => {
                 self.x87_src(FSrc::F64(lo, hi), me);
                 let _ = writeln!(self.body, "  {me}d = sitofp i64 {me}y to double");
-                st.push(format!("{me}d"));
+                st.push(format!("{me}d"), Slot::Integer);
             }
             X87::SetSt(k) => {
                 let v = st.get(self, 0);
@@ -1628,7 +1635,11 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let (v, state) = st.operand(self, 0);
-                let v = self.quiet64(me, &v);
+                let v = if state == Slot::Integer {
+                    v
+                } else {
+                    self.quiet64(me, &v)
+                };
                 if state == Slot::QuietOnRead {
                     st.set(0, v.clone());
                 }

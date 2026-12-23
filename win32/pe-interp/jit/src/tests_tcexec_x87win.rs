@@ -1567,6 +1567,7 @@ fn tc_balanced_x87_integer_transfers() {
             |ll| {
                 assert!(ll.contains("x87loop"));
                 assert!(ll.contains("fastsrc = sitofp i32"));
+                assert!(!ll.contains("fastquiet = call double @llvm.canonicalize.f64"));
                 assert_eq!(ll.matches("store volatile double").count(), 2);
                 // The fall-through masks execute after the last trip.
                 let (_, exit) = ll.split_once("done:\n").unwrap();
@@ -1575,6 +1576,41 @@ fn tc_balanced_x87_integer_transfers() {
             },
         );
     }
+}
+
+#[test]
+fn tc_x87_integer_store() {
+    let (name, body) = case("FILD integer stays finite until arithmetic", |a| {
+        a.fild(qword_ptr(esi))?;
+        a.fst(qword_ptr(edi))?;
+        a.fmul(qword_ptr(esi + 8))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_integer_store",
+        vec![fun(&name, body, vec![])],
+        12,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = [0x027f, 0x007f][k % 2];
+                ctx.memory
+                    .write::<i64>(DATA, [i64::MIN, 17, i64::MAX][k / 2 % 3]);
+                ctx.memory
+                    .write::<u64>(DATA + 8, [0x7ff0_0000_0000_0001, 0.5f64.to_bits()][k / 6]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            let (before, after) = hot.split_once("fmul double").unwrap();
+            assert!(before.contains("sitofp i64"));
+            assert!(!before.contains("call double @llvm.canonicalize.f64"));
+            assert!(after.contains("call double @llvm.canonicalize.f64"));
+        },
+    );
 }
 
 #[test]
