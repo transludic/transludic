@@ -7580,6 +7580,114 @@ fn tc_inline_repeated_child() {
 }
 
 #[test]
+fn tc_inline_retry_child() {
+    let _serial = crate::tests_exec::serial();
+    const WRAP: u32 = CODE + SPAN;
+    const CHILD: u32 = WRAP + SPAN;
+    const FIRST: u32 = CHILD + SPAN;
+    const SECOND: u32 = FIRST + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 2)?;
+            a.set_label(&mut again)?;
+            a.push(ebx)?;
+            a.call(WRAP as u64)?;
+            a.add(esp, 4)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let wrapper = install_leaf(
+        &mut ctx,
+        WRAP,
+        b(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.push(eax)?;
+            a.stc()?;
+            a.call(CHILD as u64)?;
+            a.add(esp, 4)?;
+            a.ret()
+        }),
+    );
+    let inner = |pc: u32| {
+        b(move |a| {
+            let mut again = a.create_label();
+            a.mov(ebp, 2)?;
+            a.set_label(&mut again)?;
+            a.call(FIRST as u64)?;
+            a.dec(ebp)?;
+            a.jnz(again)?;
+            a.call(pc as u64)?;
+            a.ret()
+        })
+    };
+    let child = install_leaf(&mut ctx, CHILD, inner(SECOND));
+    install_leaf(
+        &mut ctx,
+        FIRST,
+        b(|a| {
+            a.mov(dword_ptr(edi), esi)?;
+            a.add(ebx, eax)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        SECOND,
+        b(|a| {
+            a.add(ebx, dword_ptr(esp + 8))?;
+            a.ret()
+        }),
+    );
+    let emit = |r: &ir::Region| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(WRAP, &wrapper), (CHILD, r)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    for pc in [WRAP, CHILD, CODE] {
+        assert!(!emit(&lower_leaf(CHILD, inner(pc))).contains("define internal i64 @t_1400("));
+    }
+    let ll = emit(&child);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1400("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&[FIRST, SECOND].into()),
+        "tc_inline_retry_child",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // Redirect each of the three nested returns by aliasing its stack slot.
+    for (limit, dest, target) in [
+        (2, DATA, WRAP),
+        (3, DATA, CHILD),
+        (4, DATA, DONE),
+        (4, STACK - 8, DATA),
+        (4, STACK - 16, DATA),
+        (4, STACK - 20, DATA),
+    ] {
+        unsafe { *m.limit = limit };
+        let calls = check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.edi = dest;
+            ctx.cpu.regs.esi = DATA;
+            ctx.cpu.regs.ebx = 0x7fff_ffff;
+        });
+        assert_eq!(calls, limit == 4);
+    }
+}
+
+#[test]
 fn tc_inline_thread_base() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;

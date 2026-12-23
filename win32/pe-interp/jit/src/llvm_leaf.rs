@@ -295,6 +295,40 @@ fn thread_leaf(r: &Region) -> bool {
             .all(|op| integer_op(op) || matches!(op, Op::LoadState(S_FS)))
 }
 
+/// A retry loop can pass its argument through a wrapper to a second
+/// small helper. Keep both real depth frames. All calls from the child
+/// must go to other functions so the private copies cannot form a cycle.
+fn retry_child(r: &Region, parent: u32, caller: u32) -> bool {
+    if r.split
+        || r.blocks.len() > GUARDED_BLOCKS
+        || !r.entries.contains(&(r.pc, 0))
+        || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 384
+    {
+        return false;
+    }
+    let mut calls = 0;
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
+                Op::Call(c) if c.cont.is_some() => {
+                    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                        return false;
+                    };
+                    if [parent, caller, r.pc].contains(&pc) {
+                        return false;
+                    }
+                    calls += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    calls == 2
+}
+
 /// A short integer helper that calls only a single direct target. Keep the
 /// helper's own depth frame and redirect handling. Only its child may
 /// run with a private register file. Forward edges bound the call count
@@ -412,7 +446,7 @@ pub(super) fn select<'a>(
             }
         }
     }
-    for (pc, blocks) in sites {
+    for (&pc, blocks) in &sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
         if pc == caller.pc || r.pc != pc {
@@ -529,7 +563,7 @@ pub(super) fn select<'a>(
                 .iter()
                 .any(|&i| stack_arguments(r, &caller.blocks[i], minimum))
         {
-            forwarding = Some(r);
+            forwarding = Some((r, minimum == 1));
         }
         // Tiny FLDCW helpers in math libraries often reload the word
         // immediately after the caller stored it. Keep the ordinary
@@ -693,13 +727,23 @@ pub(super) fn select<'a>(
     {
         leaves.push(r);
     }
-    // Keep one such wrapper alone. This also rules out cycles of
-    // alwaysinline wrappers even with mutually recursive guest calls.
+    // Add a single retry child only when the wrapper is its sole
+    // direct caller in this module. At most 96 + 384 ops, one copy.
     if leaves.is_empty()
-        && let Some(r) = forwarding
+        && let Some((r, retry)) = forwarding
         && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
     {
         leaves.push(r);
+        if retry
+            && let Some(pc) = wrapper_target(r)
+            && !sites.contains_key(&pc)
+            && let Some(&child) = by_pc.get(&pc)
+            && child.pc == pc
+            && retry_child(child, r.pc, caller.pc)
+            && resolve(pc) == Some(format!("tcc_{pc:x}"))
+        {
+            leaves.push(child);
+        }
     }
     leaves
 }
