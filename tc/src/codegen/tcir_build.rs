@@ -6,6 +6,10 @@
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
 // also enable SSE4 rounding and integer bit operations in translated functions.
 //
+// TCIR_THINLTO=1 on x86_64-unknown-linux-gnu caches per-module bitcode and runs
+// a native ThinLTO partial link over this PE before archiving. Rust's own LTO
+// setting is independent. Only opt produces cached files in this mode.
+//
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
 // the exact bytes opt reads (the function and its callee declarations), the opt and llc arguments
@@ -19,6 +23,7 @@
 
 use std::collections::HashSet;
 use std::hash::{Hasher, SipHasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +31,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Bumped whenever what goes into an object changes outside the key's inputs.
 const FORMAT: &[u8] = b"tcir-obj 1";
+
+const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 
 /// A 128-bit hash: two SipHash-2-4 (a fixed, specified function) under distinct fixed keys, over
 /// the length-prefixed parts. Hex, 32 characters.
@@ -47,7 +54,7 @@ pub fn hash128(parts: &[&[u8]]) -> String {
 pub struct Config {
     pub opt_args: Vec<String>,
     pub llc_args: Vec<String>,
-    /// `opt --version` and `llc --version` output.
+    /// Versions of the tools that produce the cached artifact.
     pub version: String,
 }
 
@@ -76,7 +83,7 @@ impl Config {
             target.split('-').next().unwrap_or_default(),
             "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
         ) {
-            llc_args.push("-fixup-byte-word-insts=false".into());
+            llc_args.push(X86_FIXUP.into());
         }
         // A compare can feed both a branch and the packed flags of a
         // later call. After O2 the latter use often lives in a PHI at a
@@ -122,6 +129,14 @@ impl Config {
         let mut cfg = self.clone();
         cfg.opt_args.push("-slp-min-tree-size=8".to_owned());
         cfg
+    }
+
+    pub fn enable_thinlto(&mut self) {
+        self.opt_args.push("-module-summary".into());
+        self.opt_args.push("-module-hash".into());
+        // opt records -mattr on each function. LLD reads these attributes
+        // from the bitcode and generates the native code after importing.
+        self.llc_args.clear();
     }
 
     /// The configuration's own hash, computed once per build.
@@ -264,12 +279,39 @@ impl Cache {
     }
 }
 
-/// `opt <opt_args> <ll> | llc <llc_args> -o <obj>`.
-fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path) {
+/// LLD -r otherwise defaults to static relocations, even with opt's
+/// -relocation-model=pic. Give the piped IR a stable, distinct module name.
+/// tc emits no source_filename or module flags and uses metadata IDs 0..14.
+fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
+    let name = ll.file_name().unwrap().to_str().unwrap();
+    text.splice(..0, format!("source_filename = \"{name}\"\n").bytes());
+    text.extend_from_slice(
+        b"\n!llvm.module.flags = !{!100}\n!100 = !{i32 8, !\"PIC Level\", i32 2}\n",
+    );
+    text
+}
+
+/// Compile to a native object, or keep opt's bitcode for ThinLTO.
+fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: Option<&[u8]>) {
     let _ = std::fs::remove_file(obj);
-    let mut opt = Command::new(bin.join("opt"))
-        .args(&cfg.opt_args)
-        .arg("-o")
+    let mut opt = Command::new(bin.join("opt"));
+    opt.args(&cfg.opt_args).arg("-o");
+    if let Some(input) = thin {
+        let mut child = opt
+            .arg(obj)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("opt");
+        let sent = child.stdin.take().unwrap().write_all(input);
+        assert!(
+            child.wait().expect("opt").success() && sent.is_ok(),
+            "opt {}",
+            ll.display()
+        );
+        return;
+    }
+    let mut opt = opt
         .arg("-")
         .arg(ll)
         .stdout(Stdio::piped())
@@ -286,6 +328,31 @@ fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path) {
     let ost = opt.wait().expect("opt");
     assert!(ost.success(), "opt {}", ll.display());
     assert!(st.success(), "llc {}", ll.display());
+}
+
+fn partial_link(bin: &Path, out: &Path, threads: usize) {
+    // llvm-tools ships a GNU-flavor wrapper in gcc-ld. Standalone LLVM
+    // normally puts ld.lld alongside opt.
+    let mut lld = if let Some(path) = [bin.join("ld.lld"), bin.join("gcc-ld/ld.lld")]
+        .into_iter()
+        .find(|p| p.is_file())
+    {
+        Command::new(path)
+    } else {
+        let mut cmd = Command::new(bin.join("rust-lld"));
+        cmd.args(["-flavor", "gnu"]);
+        cmd
+    };
+    let st = lld
+        .current_dir(out)
+        .args(["-r", "--lto-O2", "--lto-CGO2"])
+        .arg(format!("--threads={threads}"))
+        .arg(format!("--thinlto-jobs={threads}"))
+        .arg(format!("--mllvm={X86_FIXUP}"))
+        .args(["@tcir-objs.rsp", "-o", "tcir-thin.o"])
+        .status()
+        .expect("TCIR_THINLTO requires ld.lld or rust-lld in the LLVM toolchain");
+    assert!(st.success(), "TCIR ThinLTO partial link failed");
 }
 
 fn version(tool: &Path) -> String {
@@ -334,6 +401,7 @@ fn main() {
         "CARGO_ENCODED_RUSTFLAGS",
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
+        "TCIR_THINLTO",
         "TCIR_CACHE",
         "TCIR_CACHE_DIR",
         "TCIR_CACHE_MAX_MB",
@@ -341,8 +409,13 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={v}");
     }
+    let thin = std::env::var("TCIR_THINLTO").is_ok_and(|v| v == "1");
+    assert!(
+        !thin || target == "x86_64-unknown-linux-gnu",
+        "TCIR_THINLTO=1 requires x86_64-unknown-linux-gnu, got {target}"
+    );
     let bin = match std::env::var("TCIR_LLVM_BIN") {
-        Ok(b) => PathBuf::from(b),
+        Ok(b) => std::env::current_dir().expect("build directory").join(b),
         Err(_) => {
             let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
             let o = Command::new(rustc)
@@ -357,11 +430,16 @@ fn main() {
         }
     };
     let lls = module_sources(&dir, &target);
-    let cfg = Config::for_target(
+    let mut cfg = Config::for_target(
         &target,
         &std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
-        version(&bin.join("opt")) + &version(&bin.join("llc")),
+        version(&bin.join("opt")),
     );
+    if thin {
+        cfg.enable_thinlto();
+    } else {
+        cfg.version += &version(&bin.join("llc"));
+    }
     let ckey = cfg.key();
     let sse = cfg.native_sse();
     let sse_key = sse.key();
@@ -374,9 +452,10 @@ fn main() {
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let ext = if thin { "bc" } else { "o" };
     let objs: Vec<PathBuf> = lls
         .iter()
-        .map(|l| out.join(l.file_name().unwrap()).with_extension("o"))
+        .map(|l| out.join(l.file_name().unwrap()).with_extension(ext))
         .collect();
     let next = AtomicUsize::new(0);
     let hits = AtomicUsize::new(0);
@@ -392,18 +471,22 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let key = cache.as_ref().map(|_| {
+                    let input = (thin || cache.is_some()).then(|| {
                         let text =
                             std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
-                        object_key(ckey, &text)
+                        if thin { thin_module(ll, text) } else { text }
                     });
+                    let key = input
+                        .as_ref()
+                        .filter(|_| cache.is_some())
+                        .map(|text| object_key(ckey, text));
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.get(key, &objs[k]) {
                             hits.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                     }
-                    compile(&bin, cfg, ll, &objs[k]);
+                    compile(&bin, cfg, ll, &objs[k], input.as_deref().filter(|_| thin));
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);
@@ -413,7 +496,7 @@ fn main() {
             });
         }
     });
-    // Objects (and the per-part era's .bc) of functions no longer in ir/.
+    // Remove stale inputs and any previous partial link when switching modes.
     let keep: HashSet<&PathBuf> = objs.iter().collect();
     if let Ok(rd) = std::fs::read_dir(&out) {
         for e in rd.flatten() {
@@ -428,23 +511,22 @@ fn main() {
     let _ = std::fs::remove_file(&lib);
     // A response file: tens of thousands of objects overflow the command line.
     let rsp = out.join("tcir-objs.rsp");
-    let list: String = lls
+    let list: String = objs
         .iter()
-        .map(|l| {
-            format!(
-                "{}\n",
-                Path::new(l.file_name().unwrap())
-                    .with_extension("o")
-                    .display()
-            )
-        })
+        .map(|p| format!("{}\n", p.file_name().unwrap().to_str().unwrap()))
         .collect();
     std::fs::write(&rsp, list).expect("tcir-objs.rsp");
+    let members = if thin && !objs.is_empty() {
+        partial_link(&bin, &out, threads);
+        "tcir-thin.o"
+    } else {
+        "@tcir-objs.rsp"
+    };
     let st = Command::new(bin.join("llvm-ar"))
         .current_dir(&out)
         .arg("crs")
         .arg(&lib)
-        .arg("@tcir-objs.rsp")
+        .arg(members)
         .status()
         .expect("llvm-ar");
     assert!(st.success(), "llvm-ar");
