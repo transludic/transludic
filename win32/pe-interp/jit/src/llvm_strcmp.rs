@@ -1,4 +1,4 @@
-//! Compare a prefix of two byte strings on the way into a paired scalar loop.
+//! Compare a prefix of two byte strings after a successful scalar pair.
 //! Only skip complete, nonzero, equal pairs. The scalar path handles all exits.
 use super::*;
 
@@ -47,16 +47,24 @@ fn discards_low(ops: &[Op], k: u32) -> bool {
     })
 }
 
-fn pointers(r: &Region, head: usize) -> Option<(usize, usize)> {
+fn pointers(r: &Region, head: usize, latch: usize) -> Option<(usize, usize)> {
     use Part::*;
-    let blocks = r.blocks.get(head..head + 4)?;
-    if !matches!(blocks[3].ops.as_slice(), [.., Op::BrIf(_, Target::Block(e)), Op::Br(_)] if e.to as usize == head)
+    // A comparison may have several incoming edges. Only its own
+    // nonzero test can branch back after both bytes have matched.
+    if !matches!(r.blocks[latch].ops.as_slice(), [.., Op::BrIf(_, Target::Block(e)), Op::Br(_)] if e.to as usize == head)
     {
         return None;
     }
     let mut args: [Part; NP] = std::array::from_fn(|k| Reg(k as u32, 0));
     let mut pointers = None;
-    for (i, block) in blocks.iter().enumerate() {
+    // Follow the two mismatch and two NUL tests along their success
+    // edges, irrespective of how the region numbers the blocks.
+    let mut current = head;
+    for i in 0..4 {
+        if (i == 3) != (current == latch) {
+            return None;
+        }
+        let block = &r.blocks[current];
         let [
             ops @ ..,
             Op::BrIf(cond, Target::Block(yes)),
@@ -74,7 +82,7 @@ fn pointers(r: &Region, head: usize) -> Option<(usize, usize)> {
         {
             return None;
         }
-        if next.to as usize != head + (i + 1) % 4 || next.poll.is_some() || ops.len() > 96 {
+        if next.poll.is_some() || ops.len() > 96 {
             return None;
         }
         let mut values = Vec::with_capacity(ops.len());
@@ -122,6 +130,7 @@ fn pointers(r: &Region, head: usize) -> Option<(usize, usize)> {
                 if pointers.is_some_and(|(a, b)| k == a || k == b) => {}
             _ => return None,
         }
+        current = next.to as usize;
         args = next.args.map(|v| values[v as usize]);
     }
     let (a, b) = pointers?;
@@ -135,7 +144,7 @@ fn pointers(r: &Region, head: usize) -> Option<(usize, usize)> {
                 return None;
             }
         } else if arg != Reg(k, 0)
-            && !(matches!(arg, Low(j, ..) if j == k) && discards_low(&blocks[0].ops, k))
+            && !(matches!(arg, Low(j, ..) if j == k) && discards_low(&r.blocks[head].ops, k))
         {
             return None;
         }
@@ -144,10 +153,11 @@ fn pointers(r: &Region, head: usize) -> Option<(usize, usize)> {
 }
 
 pub(super) fn prefix(lx: &mut Lx<'_>, to: B, args: &mut [String]) -> bool {
-    if to as usize != lx.bi + 1 {
-        return false;
-    }
-    let Some((a, b)) = pointers(lx.r, to as usize) else {
+    // The first two bytes often settle the result. Delay page checks
+    // until the loop takes the proven pair's backedge. The scalar path
+    // then rechecks the stopping pair as usual, and a long match can
+    // take this fast path again with fresh addresses and scheduler mode.
+    let Some((a, b)) = pointers(lx.r, to as usize, lx.bi) else {
         return false;
     };
     let tag = lx.fresh("bytecmp");

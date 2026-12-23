@@ -3808,6 +3808,12 @@ pub(crate) fn byte_pair_compare(change: u32) -> Fun {
         let mut miss = a.create_label();
         let mut equal = a.create_label();
         a.mov(eax, edi)?;
+        if change == 8 {
+            // A second incoming conditional edge must not get a probe.
+            a.test(edi, edi)?;
+            a.jnz(head)?;
+            a.nop()?;
+        }
         a.set_label(&mut head)?;
         if change == 1 {
             a.inc(ebp)?;
@@ -3817,6 +3823,10 @@ pub(crate) fn byte_pair_compare(change: u32) -> Fun {
         }
         a.mov(dl, byte_ptr(eax))?;
         a.mov(bl, byte_ptr(esi))?;
+        if change == 6 {
+            // Even a store of the same value cannot be skipped.
+            a.mov(byte_ptr(eax), dl)?;
+        }
         a.mov(cl, dl)?;
         a.cmp(dl, bl)?;
         a.jne(miss)?;
@@ -3829,7 +3839,9 @@ pub(crate) fn byte_pair_compare(change: u32) -> Fun {
         a.jne(miss)?;
         a.add(eax, 2)?;
         a.add(esi, if change == 3 { 3 } else { 2 })?;
-        a.test(cl, cl)?;
+        // A different scratch register still tests the same equal byte.
+        let byte = if change == 5 { bl } else { cl };
+        a.test(byte, byte)?;
         a.jne(head)?;
         a.set_label(&mut equal)?;
         a.xor(eax, eax)?;
@@ -3847,11 +3859,12 @@ pub(crate) fn byte_pair_compare(change: u32) -> Fun {
 
 #[test]
 fn paired_byte_compare() {
-    for change in 0..=4 {
-        check_ir(
+    for change in 0..=8 {
+        let eligible = matches!(change, 0 | 5 | 7 | 8);
+        check_target(
             &format!("paired_byte_compare_{change}"),
             vec![byte_pair_compare(change)],
-            if change == 0 { 280 } else { 8 },
+            if eligible { 280 } else { 8 },
             &Hooks {
                 prep: &|k, ctx| {
                     // Each input runs in both scheduler modes.
@@ -3861,7 +3874,7 @@ fn paired_byte_compare() {
                     let mut n = test % 32;
                     let kind = test / 32;
                     if kind == 4 {
-                        n = 29;
+                        n = 45;
                         match test % 4 {
                             0 => x = u32::MAX - 9,
                             1 => y = u32::MAX - 7,
@@ -3887,11 +3900,36 @@ fn paired_byte_compare() {
                 ..Hooks::none()
             },
             false,
+            false,
             |ll| {
+                if change == 7 {
+                    // Reverse the layout after entry, retaining all guest edges.
+                    use crate::ir::{self, Op, Target};
+                    use crate::tests_tcexec_fns::{CODE, lower_leaf};
+                    let mut r = lower_leaf(CODE, byte_pair_compare(change).body);
+                    let n = r.blocks.len() as ir::B;
+                    let flip = |b: ir::B| if b == 0 { 0 } else { n - b };
+                    r.blocks[1..].reverse();
+                    for (_, b) in &mut r.entries {
+                        *b = flip(*b);
+                    }
+                    for op in r.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+                        if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+                            e.to = flip(e.to);
+                        }
+                    }
+                    ir::verify(&r).unwrap();
+                    crate::llvm::tc_check(&r).unwrap();
+                    *ll = crate::llvm::module_tc(&[&r], &|_| None);
+                }
                 let active = sites(ll).iter().any(|s| s.kind == "strcmp");
-                assert_eq!(active, change == 0);
+                assert_eq!(active, eligible);
                 if active {
                     assert_eq!(ll.matches("load <16 x i8>").count(), 2);
+                    if change != 7 {
+                        let first = ll.find("load i8, ptr").unwrap();
+                        assert!(first < ll.find("load <16 x i8>").unwrap());
+                    }
                 }
             },
         );
