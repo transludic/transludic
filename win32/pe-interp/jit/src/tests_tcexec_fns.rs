@@ -10081,10 +10081,33 @@ fn tc_spilled_count() {
 
 #[test]
 fn tc_inline_stack_arguments() {
+    check_inline_stack_arguments(false);
+}
+
+#[test]
+fn tc_inline_retry_argument() {
+    check_inline_stack_arguments(true);
+}
+
+fn check_inline_stack_arguments(retry: bool) {
     let _serial = crate::tests_exec::serial();
     const WRAP: u32 = CODE + SPAN;
     const INNER: u32 = WRAP + SPAN;
-    let caller = b(|a| {
+    let argc: i32 = if retry { 1 } else { 4 };
+    let caller = b(move |a| {
+        if retry {
+            let mut again = a.create_label();
+            a.mov(ecx, 2)?;
+            a.set_label(&mut again)?;
+            a.push(esi)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.stc()?;
+            a.call(WRAP as u64)?;
+            a.add(esp, 4)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            return a.ret();
+        }
         for _ in 0..2 {
             a.push(ebx)?;
             a.push(ecx)?;
@@ -10098,20 +10121,20 @@ fn tc_inline_stack_arguments() {
         }
         a.ret()
     });
-    let wrapper = b(|a| {
-        for _ in 0..4 {
-            a.mov(eax, dword_ptr(esp + 16))?;
+    let wrapper = b(move |a| {
+        for _ in 0..argc {
+            a.mov(eax, dword_ptr(esp + 4 * argc))?;
             a.push(eax)?;
         }
         a.stc()?;
         a.call(INNER as u64)?;
-        a.add(esp, 16)?;
+        a.add(esp, 4 * argc)?;
         a.ret()
     });
-    let inner = b(|a| {
+    let inner = b(move |a| {
         let mut done = a.create_label();
         a.mov(eax, dword_ptr(esp + 4))?;
-        for off in [8, 12, 16] {
+        for off in (8..=4 * argc).step_by(4) {
             a.add(eax, dword_ptr(esp + off))?;
         }
         a.mov(dword_ptr(DATA), eax)?;
@@ -10167,7 +10190,7 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
         (4, 0, 0, INNER),
         (3, 0, 0, WRAP),
         (5, DATA, 0, DATA),
-        (5, DATA, 20, DATA),
+        (5, DATA, (argc as u32 + 1) * 4, DATA),
     ] {
         unsafe { *m.limit = limit };
         for k in 0..16 {

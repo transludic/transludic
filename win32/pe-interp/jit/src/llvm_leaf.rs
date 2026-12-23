@@ -500,6 +500,9 @@ pub(super) fn select<'a>(
         if restricted {
             continue;
         }
+        // One newly pushed argument can justify inlining a tiny
+        // forwarding stub when every retry calls it again.
+        let minimum = if looped && n == 1 && cost <= 96 { 1 } else { 4 };
         if forwarding.is_none()
             && n <= 2
             && cost <= 192
@@ -507,7 +510,7 @@ pub(super) fn select<'a>(
             && wrapper_target(r).is_some_and(|child| child != pc && child != caller.pc)
             && blocks
                 .iter()
-                .any(|&i| stack_arguments(r, &caller.blocks[i], 4))
+                .any(|&i| stack_arguments(r, &caller.blocks[i], minimum))
         {
             forwarding = Some(r);
         }
