@@ -1600,9 +1600,18 @@ impl Lx<'_> {
         // Other entries and alternate predecessors supply a full word.
         let returning = to > self.bi
             && self.guarded_return
-            && self.integer_leaf
             && self.r.blocks.len() >= 3
-            && returns_flags(target);
+            && returns_flags(target)
+            // A guarded integer helper often branches straight to RET
+            // after a test. Rebuild its flags on a redirect. Avoid
+            // selecting an unconditional join after the nested call,
+            // which would only move work off the slow path.
+            && (self.integer_leaf
+                || guarded(self.r)
+                    && self.r.blocks[self.bi]
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::BrIf(..))));
         // A forward call can need incoming flags only on a depth
         // failure or a miss in the dispatch cache.
         let forward = to > self.bi && self.late_call_flags.get(to) == Some(&true);

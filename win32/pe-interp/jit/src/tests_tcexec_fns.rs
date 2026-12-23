@@ -9869,6 +9869,89 @@ fn tc_x87_shared_arithmetic_return() {
 }
 
 #[test]
+fn tc_guarded_conditional_return_flags() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = HELPER + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 2)?;
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            a.add(ecx, -1)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        CHILD,
+        b(|a| {
+            a.add(eax, 3)?;
+            a.ret()
+        }),
+    );
+    for observe in [false, true] {
+        let helper = install_leaf(
+            &mut ctx,
+            HELPER,
+            b(move |a| {
+                let mut slow = a.create_label();
+                a.cmp(dword_ptr(edi), 7)?;
+                a.jl(slow)?;
+                if observe {
+                    a.setp(bl)?;
+                }
+                // Overwrite the compared value, then possibly the RET.
+                // A redirected return must still use the original flags.
+                a.mov(dword_ptr(edi), 0)?;
+                a.mov(dword_ptr(esi), edx)?;
+                a.ret()?;
+                a.set_label(&mut slow)?;
+                a.call(CHILD as u64)?;
+                a.ret()
+            }),
+        );
+        let regions = [caller.clone(), helper.clone()];
+        let links = llvm::Indirect::new(&regions, &[], |_| true);
+        let ll = llvm::module_tc_linked(
+            &caller,
+            &[(HELPER, &helper)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &links,
+        )
+        .0;
+        assert!(ll.contains("@tcir_call_nested"));
+        assert_eq!(ll.contains("_cold0_late"), !observe);
+        let Some(m) = load(
+            &ll,
+            &stubs(&[CHILD].into()),
+            "tc_guarded_conditional_return_flags",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for input in [0, 7, 8, i32::MAX] {
+            for dest in [STACK - 4, DATA + 4] {
+                let redirect = dest == STACK - 4 && input >= 7;
+                let target = if redirect { DATA } else { DONE };
+                check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+                    ctx.cpu.regs.edi = DATA;
+                    ctx.cpu.regs.esi = dest;
+                    ctx.cpu.regs.edx = DATA;
+                    ctx.memory.write::<u32>(DATA, input as u32);
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_merged_return_flags() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
