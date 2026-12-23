@@ -2373,6 +2373,31 @@ entry:
         })
     }
 
+    /// Three-way comparisons often test a < b, then b < a. The second
+    /// comparison typically overwrites the status on fall-through. Use
+    /// matching displacements only to choose the select order. Keep all
+    /// memory operations and produce the full status on both paths.
+    fn reverse_comparison(&self, i: usize, rhs: V) -> bool {
+        let ops = &self.r.blocks[self.bi].ops;
+        let [.., Op::BrIf(..), Op::Br(Target::Block(no))] = ops.as_slice() else {
+            return false;
+        };
+        let prev = ops[..i].iter().rev().find(|op| matches!(op, Op::X87(_)));
+        let Some(Op::X87(X87::LoadF64(lhs))) = prev else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (
+            ranges::displacement(ops, *lhs),
+            ranges::displacement(ops, rhs),
+        ) else {
+            return false;
+        };
+        let next = &self.r.blocks[no.to as usize].ops;
+        let mut x87 = next.iter().filter(|op| matches!(op, Op::X87(_)));
+        matches!(x87.next(), Some(Op::X87(X87::LoadF64(x))) if ranges::displacement(next, *x) == Some(b))
+            && matches!(x87.next(), Some(Op::X87(X87::Com(FSrc::Mem64(y)))) if ranges::displacement(next, *y) == Some(a))
+    }
+
     /// FSCALE multiplies ST(0) by 2^trunc(ST(1)). For a normal
     /// factor its bits are exactly the biased exponent. Keep both
     /// NaN inputs and exceptional factors in the shared runtime helper.
@@ -2751,11 +2776,24 @@ entry:
                     b
                 };
                 // Keep lt/eq ordered for predicate and flag_update. The
-                // final unordered select overrides both packed results,
-                // so use the hardware carry and zero tests for those.
+                // unordered result overrides the hardware zero test.
                 let _ = writeln!(
                     self.body,
-                    "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}ult, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
+                    "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0"
+                );
+                let (inner, first, outer, last) = if let FSrc::Mem64(addr) = src
+                    && !self.fixed_tops.is_empty()
+                    && self.reverse_comparison(i, addr)
+                {
+                    // Match the ordered branch so LLVM folds the taken
+                    // edge to C0 without rebuilding the packed status.
+                    ("un", un, "lt", lt)
+                } else {
+                    ("ult", lt, "un", un)
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}c1 = select i1 {me}{inner}, i32 {first}, i32 {me}c0\n  {me} = select i1 {me}{outer}, i32 {last}, i32 {me}c1"
                 );
             }
             X87::Rt(X87Rt::Scale) => {

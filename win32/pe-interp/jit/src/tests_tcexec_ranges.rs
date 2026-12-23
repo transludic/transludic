@@ -1932,3 +1932,73 @@ fn counted_unrolled_dot_tail() {
         );
     }
 }
+
+#[test]
+fn x87_reversed_comparison_status() {
+    for offset in [0, 8] {
+        let (name, body) = case("two-way floating comparison", move |a| {
+            let mut again = a.create_label();
+            let mut done = a.create_label();
+            a.fld1()?;
+            a.fstp(qword_ptr(edi + 64))?;
+            a.mov(ecx, 2)?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(esi))?;
+            a.fcomp(qword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            a.jnp(done)?;
+            a.fld(qword_ptr(edi))?;
+            a.fcomp(qword_ptr(esi + offset))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            a.jnp(done)?;
+            a.add(esi, 8)?;
+            a.add(edi, 8)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let snan = f64::from_bits(0x7ff0_0000_0000_0012);
+        let pairs = [
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (-0.0, 0.0),
+            (snan, 2.0),
+            (3.0, f64::NAN),
+            (f64::INFINITY, f64::INFINITY),
+        ];
+        check_ir(
+            "x87_reversed_comparison_status",
+            vec![fun(&name, body, vec![])],
+            pairs.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = if k % 2 == 0 { 8 } else { 5 };
+                    ctx.cpu.fpu.control = 0x027f;
+                    let (a, b) = pairs[k / 4];
+                    for i in 0..3 {
+                        let (x, y) = if i == 0 && k % 4 < 2 {
+                            (1.0, 1.0)
+                        } else {
+                            (a, b)
+                        };
+                        ctx.memory.write::<f64>(ctx.cpu.regs.esi + i * 8, x);
+                        ctx.memory.write::<f64>(ctx.cpu.regs.edi + i * 8, y);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(
+                    hot.lines()
+                        .any(|l| l.contains("lt, i32 256, i32 %") && l.ends_with("c1")),
+                    offset == 0
+                );
+            },
+        );
+    }
+}
