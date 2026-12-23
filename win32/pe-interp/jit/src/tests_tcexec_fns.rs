@@ -325,7 +325,8 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
         .and_then(|_| {
             run_cmd(
                 std::process::Command::new(&llc)
-                    .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                    .args(crate::tests_tcexec_opt::llc_args(text))
+                    .args(["-filetype=obj", "-relocation-model=pic", "-o"])
                     .arg(&obj)
                     .arg(&bc),
                 "llc",
@@ -3370,6 +3371,39 @@ fn tc_jump_table_large_call() {
             ctx.cpu.regs.edx = 3;
             ctx.cpu.regs.ebp = redirect;
         }));
+    }
+}
+
+#[test]
+fn tc_load_branch_chain() {
+    for count in [3, 4] {
+        let body = b(move |a| {
+            for i in 0..count {
+                let mut skip = a.create_label();
+                a.mov(eax, dword_ptr(esi + 4 * i))?;
+                a.cmp(eax, -1)?;
+                a.je(skip)?;
+                a.xor(ebx, eax)?;
+                a.set_label(&mut skip)?;
+            }
+            a.ret()
+        });
+        check_ir(
+            "tc_load_branch_chain",
+            vec![fun("chained conditional loads", body, vec![])],
+            16,
+            &Hooks {
+                prep: &|k, ctx| {
+                    for i in 0..4 {
+                        let word = if k & (1 << i) != 0 { u32::MAX } else { i + 1 };
+                        ctx.memory.write::<u32>(DATA + 4 * i, word);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("!tc.load.branch.chain "), count == 4),
+        );
     }
 }
 

@@ -221,6 +221,30 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
 }
 
 #[test]
+fn chain_placement_only_changes_native_x86_llc() {
+    let mark = b"!tc.load.branch.chain = !{}";
+    for mut base in [cfg(), cfg().native_sse()] {
+        assert!(base.for_module(b"br label %next", false).is_none());
+        let tuned = base.for_module(mark, false).unwrap();
+        assert_eq!(tuned.opt_args, base.opt_args);
+        assert_eq!(
+            tuned.llc_args.last().unwrap(),
+            "-tail-dup-placement-threshold=4"
+        );
+        assert_ne!(
+            object_key(&base.key(), mark),
+            object_key(&tuned.key(), mark)
+        );
+        base.enable_thinlto();
+        assert!(base.for_module(mark, false).is_none());
+    }
+    for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(mark, false).is_none());
+    }
+}
+
+#[test]
 fn unswitch_only_scoped_frames_and_key_the_pass() {
     let ir = b"br i1 %b4_separate, label %b6_scoped, label %b6_ordered, !prof !5";
     let pass = "-enable-nontrivial-unswitch";

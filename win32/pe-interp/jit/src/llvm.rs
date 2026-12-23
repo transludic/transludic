@@ -3642,8 +3642,56 @@ fn module_tc_inner(
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
+    if regions.iter().any(|r| load_branch_chain(r)) {
+        s += "!tc.load.branch.chain = !{}\n";
+    }
     s += FOOTER;
     s
+}
+
+/// Consecutive tests of memory in an unrolled integer loop. Both arms
+/// rejoin at the next test, sometimes with a store sunk into the join.
+/// Mark these for llc's block placement without duplicating guest IR.
+fn load_branch_chain(r: &Region) -> bool {
+    if r.blocks.len() < 9 || vec_mask(r) != 0 {
+        return false;
+    }
+    let next = |i: usize| {
+        let [
+            body @ ..,
+            Op::BrIf(_, Target::Block(a)),
+            Op::Br(Target::Block(b)),
+        ] = &r.blocks[i].ops[..]
+        else {
+            return None;
+        };
+        let mut loads = body.iter().filter(|op| matches!(op, Op::Load { .. }));
+        if !matches!(loads.next(), Some(Op::Load { size: 4, .. }))
+            || loads.next().is_some()
+            || !body
+                .iter()
+                .any(|op| matches!(op, Op::Bin(Bin::Eq | Bin::Ne, ..)))
+        {
+            return None;
+        }
+        if a.to as usize <= i || b.to as usize <= i || a.to == b.to {
+            return None;
+        }
+        let arm = |to: B| match &r.blocks[to as usize].ops[..] {
+            [.., Op::BrIf(..), Op::Br(_)] => None,
+            [.., Op::Br(Target::Block(e))] => Some(e.to),
+            _ => None,
+        };
+        let join = if arm(a.to) == Some(b.to) {
+            b.to
+        } else if arm(b.to) == Some(a.to) {
+            a.to
+        } else {
+            arm(a.to).filter(|j| Some(*j) == arm(b.to))?
+        };
+        (join as usize > i).then_some(join as usize)
+    };
+    (0..r.blocks.len()).any(|i| (0..4).try_fold(i, |b, _| next(b)).is_some())
 }
 
 /// A dynamic array append often branches twice to the grow-and-insert

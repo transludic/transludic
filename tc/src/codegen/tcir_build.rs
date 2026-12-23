@@ -78,6 +78,14 @@ pub fn dot_pass(ir: &str) -> Option<&'static str> {
         .then_some("-rotation-max-header-size=0")
 }
 
+/// A join containing a store, load, comparison and branch fits LLVM's
+/// aggressive placement limit. Duplicating that short tail removes a
+/// jump per test, at the cost of a little more code on the other arm.
+pub fn placement_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.load.branch.chain ")
+        .then_some("-tail-dup-placement-threshold=4")
+}
+
 impl Config {
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
@@ -159,14 +167,18 @@ impl Config {
         }
         let text = std::str::from_utf8(ir).ok()?;
         let passes = [frame_pass(text), dot_pass(text)];
+        let placement = placement_pass(text).filter(|_| !self.llc_args.is_empty());
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if passes.iter().all(Option::is_none) && !residuals {
+        if passes.iter().all(Option::is_none) && placement.is_none() && !residuals {
             return None;
         }
         let mut cfg = self.clone();
         for flag in passes.into_iter().flatten() {
             cfg.opt_args.push(flag.into());
+        }
+        if let Some(flag) = placement {
+            cfg.llc_args.push(flag.into());
         }
         if !residuals {
             return Some(cfg);
