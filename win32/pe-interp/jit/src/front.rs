@@ -1837,6 +1837,27 @@ impl Fe<'_> {
             // Each lane all ones or 0 by the predicate (runtime sse.rs cmpps, cmp_pred): eq, lt,
             // le, unord, and their negations from 4.
             // cmpss: lane 0 alone, the others kept (runtime interp_isa.rs Cmpss).
+            // tc: the four lanes at once (ir::Op::Packed), as the bitwise forms are.
+            Cmpps | Minps | Maxps | Cvtdq2ps if self.f.tc => {
+                let op = match m {
+                    Cmpps => Packed::CmpPs(i.immediate8() & 7),
+                    Minps => Packed::MinPs,
+                    Maxps => Packed::MaxPs,
+                    _ => Packed::CvtDq2Ps,
+                };
+                let a: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
+                let of = self.emit(Op::Packed {
+                    op,
+                    wide: true,
+                    a: [a[0], a[1], a[2], a[3]],
+                    b: [src[0], src[1], src[2], src[3]],
+                });
+                self.xset(d, 0, of);
+                for lane in 1..4u8 {
+                    let v = self.emit(Op::PackedLane { of, lane });
+                    self.xset(d, lane as u32, v);
+                }
+            }
             Cmpps | Cmpss => {
                 let p = i.immediate8() & 7;
                 let base = [Bin::FEq, Bin::FLt, Bin::FLe, Bin::FUno][(p & 3) as usize];

@@ -1035,3 +1035,111 @@ fn tc_simd_packed_bits() {
         );
     }
 }
+
+/// cmpps (all eight predicates), minps, maxps and cvtdq2ps as whole registers
+/// (ir::Packed::CmpPs ..), over SPECIAL32 (NaNs of both kinds and signs, -0 against +0,
+/// infinities, a denormal) and the harness's own registers: register and memory sources, a
+/// register with itself, the scalar forms beside them.
+fn cmp_min_cases() -> Vec<(String, Asm)> {
+    fn put(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        for (k, v) in SPECIAL32.iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        // +0 and -0 lane against lane, both ways; a NaN against a number, both ways.
+        for (k, v) in [0u32, 0x8000_0000, 0x7fc0_0001, 0x3f80_0000].iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x60 + 4 * k as u32), *v)?;
+        }
+        for (k, v) in [0x8000_0000u32, 0, 0x4000_0000, 0xffc0_0003].iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x70 + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    }
+    let mut v = Vec::new();
+    for p in 0..8i32 {
+        v.push(case(&format!("cmpps {p}"), move |a| {
+            put(a)?;
+            a.movups(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.movups(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.movups(xmm4, xmmword_ptr(edi + 0x60))?;
+            a.cmpps(xmm0, xmm1, p)?;
+            a.cmpps(xmm1, xmmword_ptr(edi + 0x40), p)?;
+            a.cmpps(xmm4, xmmword_ptr(edi + 0x70), p)?;
+            a.cmpps(xmm2, xmm3, p)?;
+            a.cmpps(xmm5, xmm5, p)?;
+            a.cmpss(xmm6, xmm7, p)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x10), xmm4)?;
+            a.ret()
+        }));
+    }
+    for min in [true, false] {
+        v.push(case(if min { "minps" } else { "maxps" }, move |a| {
+            put(a)?;
+            let op = |a: &mut CodeAssembler, x, y| if min { a.minps(x, y) } else { a.maxps(x, y) };
+            a.movups(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.movups(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.movups(xmm4, xmmword_ptr(edi + 0x60))?;
+            a.movups(xmm5, xmmword_ptr(edi + 0x70))?;
+            a.movaps(xmm6, xmm5)?;
+            op(a, xmm0, xmm1)?;
+            op(a, xmm1, xmm0)?;
+            op(a, xmm5, xmm4)?;
+            op(a, xmm4, xmm6)?;
+            op(a, xmm2, xmm3)?;
+            op(a, xmm7, xmm7)?;
+            if min {
+                a.minps(xmm3, xmmword_ptr(edi + 0x40))?;
+                a.minss(xmm2, xmm6)?;
+            } else {
+                a.maxps(xmm3, xmmword_ptr(edi + 0x40))?;
+                a.maxss(xmm2, xmm6)?;
+            }
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x10), xmm4)?;
+            a.movups(xmmword_ptr(edi + 0x20), xmm5)?;
+            a.ret()
+        }));
+    }
+    v.push(case("cvtdq2ps", |a| {
+        for (k, v) in [0x7fff_ffffu32, 0x8000_0000, 0x0100_0001, 0xfeff_ffff].iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        // Ties at 2^24 + 1 and 2^25 + 3, a negative one, 2^31 - 65.
+        for (k, v) in [0x0100_0001u32, 0x0200_0003, 0xfeff_ffff, 0x7fff_ffbf].iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x50 + 4 * k as u32), *v)?;
+        }
+        a.cvtdq2ps(xmm0, xmmword_ptr(edi + 0x40))?;
+        a.cvtdq2ps(xmm1, xmmword_ptr(edi + 0x50))?;
+        a.cvtdq2ps(xmm2, xmm3)?;
+        a.cvtdq2ps(xmm4, xmm4)?;
+        a.movups(xmmword_ptr(edi), xmm0)?;
+        a.movups(xmmword_ptr(edi + 0x10), xmm1)?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_packed_cmp_min() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = cmp_min_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_cmp_min",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for c in ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"] {
+                    assert!(ll.contains(&format!(" = fcmp {c} <4 x float> ")), "{c}");
+                }
+                assert!(ll.contains(" = select <4 x i1> "));
+                assert!(ll.contains(" = sitofp <4 x i32> "));
+            },
+        );
+    }
+}

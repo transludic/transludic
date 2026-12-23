@@ -2444,7 +2444,7 @@ fn packed(
     let dv = format!("<{n} x i32>");
     // Lanes: bytes, words or singles.
     let (m, e) = match op {
-        AddPs | SubPs | MulPs | DivPs | SqrtPs => (n, "float"),
+        AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps => (n, "float"),
         And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
@@ -2490,6 +2490,24 @@ fn packed(
                 "  {me}v = call {dv} @tcir_result4({t} {me}r, {args})\n  {me} = extractelement {dv} {me}v, i32 0"
             );
             return;
+        }
+        CmpPs(pred) => {
+            let c = ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"][pred as usize & 7];
+            let _ = writeln!(
+                s,
+                "  {me}c = fcmp {c} {t} {p}, {q}\n  {me}r = sext <{m} x i1> {me}c to {dv}"
+            );
+            rt = dv.clone();
+        }
+        MinPs | MaxPs => {
+            let (x, y) = if op == MinPs { (&p, &q) } else { (&q, &p) };
+            let _ = writeln!(
+                s,
+                "  {me}c = fcmp olt {t} {x}, {y}\n  {me}r = select <{m} x i1> {me}c, {t} {p}, {t} {q}"
+            );
+        }
+        CvtDq2Ps => {
+            let _ = writeln!(s, "  {me}r = sitofp {dv} {me}b3 to {t}");
         }
         And | Or | Xor | AddD | SubD => {
             let o = match op {

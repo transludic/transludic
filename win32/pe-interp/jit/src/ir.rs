@@ -413,6 +413,15 @@ pub enum Packed {
     MulPs,
     DivPs,
     SqrtPs,
+    /// cmpps by its predicate (0-7: eq, lt, le, unord and their negations): each lane all ones
+    /// or 0, as Bin::FEq .. FUno on the lanes (and Eqz for the negations).
+    CmpPs(u8),
+    /// minps, maxps: a < b ? a : b and b < a ? a : b on each lane, so `b` when either is a NaN
+    /// or both are zeros (Intel SDM vol. 2B MINPS).
+    MinPs,
+    MaxPs,
+    /// cvtdq2ps: `b`'s dwords as singles, to nearest even (as Op::I32ToF32 on the lanes).
+    CvtDq2Ps,
     /// pand, por, pxor, pandn (!a & b) and the ps and pd forms, which are the same on the bits;
     /// paddd, psubd: wrapping dwords.
     And,
@@ -981,7 +990,12 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Store128(addr, lanes) => ok_v(*addr, i) && lanes.iter().all(|x| ok_v(*x, i)),
                 Op::Packed { op, wide, a, b } => {
                     use Packed::*;
-                    (*wide || !matches!(op, AddPs | SubPs | MulPs | DivPs | SqrtPs))
+                    (*wide
+                        || !matches!(
+                            op,
+                            AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
+                        ))
+                        && !matches!(op, CmpPs(8..))
                         && a.iter().chain(b).all(|x| ok_v(*x, i))
                 }
                 Op::MaskMov { addr, val, mask } => ok_v(*addr, i) && ok_v(*val, i) && ok_v(*mask, i),
