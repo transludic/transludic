@@ -3548,6 +3548,106 @@ fn tc_single_site_recursion() {
 }
 
 #[test]
+fn tc_recursive_continuations_vs_interpreter() {
+    let _serial = crate::tests_exec::serial();
+    for (sites, live) in [(5, false), (3, true), (3, false), (4, true), (4, false)] {
+        let body = b(move |a| {
+            let mut entry = a.create_label();
+            let mut base = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut entry)?;
+            a.test(ecx, ecx)?;
+            a.jz(base)?;
+            a.dec(ecx)?;
+            a.mov(esi, ecx)?;
+            a.and(esi, if sites > 4 { 7 } else { 3 })?;
+            for site in 0..sites {
+                let mut next = a.create_label();
+                if site + 1 < sites {
+                    a.cmp(esi, site)?;
+                    a.jne(next)?;
+                }
+                a.call(entry)?;
+                if live {
+                    a.adc(eax, 1 << site)?;
+                } else {
+                    a.add(eax, 1 << site)?;
+                }
+                a.ret()?;
+                if site + 1 < sites {
+                    a.set_label(&mut next)?;
+                }
+            }
+            a.set_label(&mut base)?;
+            // Pop directly to an older continuation, or replace the
+            // immediate return PC with an address outside the function.
+            a.add(esp, edx)?;
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.stc()?;
+            a.ret()
+        });
+        let code = assemble(&body, CODE, "tc_recursive_continuations");
+        let r = lower_leaf(CODE, body);
+        let count = r
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.ops.last(), Some(ir::Op::Call(_))))
+            .count();
+        assert_eq!(count, sites as usize);
+        let resolve = |pc| Some(format!("tcc_{pc:x}"));
+        let links = llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);
+        let ll = llvm::module_tc_linked(&r, &[(CODE, &r)].into(), &resolve, false, &links).0;
+        if sites > 4 {
+            assert!(!ll.contains("%continuations = alloca"));
+            continue;
+        }
+        assert!(ll.contains("%continuations = alloca"));
+        assert_eq!(ll.contains("quick = and i1"), !live);
+        let name = format!("tc_recursive_continuations_{sites}_{live}");
+        let Some(m) = load(&ll, &stubs(&BTreeSet::new()), &name, &[CODE]) else {
+            return;
+        };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for (k, &byte) in code.iter().enumerate() {
+            ctx.memory.write::<u8>(CODE + k as u32, byte);
+        }
+        // At 65 calls even a one-frame redirect crosses a chunk boundary.
+        for depth in [0u32, 1, 2, 3, 4, 63, 64, 65, 66, 127, 128] {
+            let skips = 0..=(sites as u32 - 1).min(depth.saturating_sub(1));
+            for (skip, target) in skips.map(|n| (n, DONE)).chain([(0, DATA)]) {
+                let reset = |ctx: &mut Context| {
+                    init(ctx, 0);
+                    ctx.unwinding = false;
+                    ctx.depth = 2;
+                    ctx.cpu.regs.eax = u32::MAX - 3;
+                    ctx.cpu.regs.ecx = depth;
+                    ctx.cpu.regs.edx = skip * 4;
+                    ctx.cpu.regs.ebx = if target == DONE { 0 } else { target };
+                };
+                reset(&mut ctx);
+                let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                let got = out(&ctx, pc);
+                let unwind = depth > 0 && (skip != 0 || target != DONE);
+                assert_eq!((ctx.depth, ctx.unwinding), (2, unwind));
+                reset(&mut ctx);
+                // A stack adjustment can bypass nested RETs. Stop at
+                // the target even if the interpreter still counts them.
+                let ret = interp_until(&mut ctx, CODE, 10_000, Some(target)).unwrap();
+                assert_eq!(ret, target);
+                let bad = diff(&got, &out(&ctx, ret), !0);
+                assert!(
+                    bad.is_empty(),
+                    "{name}: depth {depth}, skip {skip}, target {target:x}, {bad:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_multiple_site_recursion() {
     let _serial = crate::tests_exec::serial();
     for dead in [false, true] {
