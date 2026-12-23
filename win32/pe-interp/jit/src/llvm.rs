@@ -199,6 +199,7 @@ struct Lx<'a> {
     native_sse: bool,
     native_stores: bool,
     native_updates: bool,
+    native_pairs: bool,
     native_sqrt: usize,
     native_dot: Option<usize>,
     native_branch_sqrt: bool,
@@ -3355,12 +3356,14 @@ pub fn module_tc_linked(
     // stores, square roots or a carried dot product. Keep nested
     // reductions in ordinary IR for vectorization across columns.
     let nested = ll.contains("!tc.nested.dot ");
+    let balanced = ll.contains("_x87loop");
     let chain = !exact
         && regions.iter().any(|r| {
             x87win::branch_sqrt(r)
                 || r.blocks.iter().enumerate().any(|(i, b)| {
                     x87win::store_chain(&b.ops)
                         || x87win::scaled_updates(&b.ops, i)
+                        || balanced && x87win::paired_outputs(&b.ops, i)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
                         || !nested && reduce::dot_tail(&b.ops, i).is_some()
@@ -4737,6 +4740,7 @@ windows:"#,
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             native_stores: native_sse && x87win::store_chain(ops),
+            native_pairs: false,
             native_updates: native_sse
                 && matches!(mode, EntryMode::Fixed(..))
                 && x87win::scaled_updates(ops, bi),

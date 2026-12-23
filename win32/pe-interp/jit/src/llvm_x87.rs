@@ -276,6 +276,33 @@ pub(super) fn scaled_updates(ops: &[Op], bi: usize) -> bool {
             .is_some()
 }
 
+// Butterfly updates store both differences and sums. A separate
+// quieting multiply for each store doubles the number of multiplies.
+// Select only the lowering, preserving every intervening memory access.
+pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
+    if !ops
+        .iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+    {
+        return false;
+    }
+    let (mut sums, mut differences) = (0, 0);
+    for (i, op) in ops.iter().enumerate() {
+        let count = match op {
+            Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(_))) => &mut sums,
+            Op::X87(X87::Arith(FOp::Sub, 0, FSrc::St(1..))) => &mut differences,
+            _ => continue,
+        };
+        let mut uses = following(ops, i);
+        if matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
+            && matches!(uses.next(), Some(Op::X87(X87::Pop)))
+        {
+            *count += 1;
+        }
+    }
+    sums >= 2 && differences >= 2
+}
+
 pub(super) fn store_chain(ops: &[Op]) -> bool {
     ops.iter()
         .enumerate()
@@ -1941,7 +1968,9 @@ impl Lx<'_> {
             }
         }
         self.preserve_accesses = preserve;
+        self.native_pairs = self.native_sse && paired_outputs(ops, bi);
         self.ops(0..branch, Some(&mut stack));
+        self.native_pairs = false;
         self.preserve_accesses = false;
         let mut phis = String::new();
         for (k, first) in initial.iter().enumerate() {
@@ -2849,13 +2878,28 @@ entry:
                     && state == Slot::QuietOnRead
                     && st.inputs.is_none()
                     && scaled_update(&self.r.blocks[self.bi].ops, i);
-                if (sqrt_input || update)
+                // A balanced window without a range plan can consume the
+                // original memory operand directly. Keep its wrapping
+                // address and alignment. No volatile access, saved pair,
+                // forwarded SSA value or preloaded input can be skipped.
+                let paired = self.native_pairs
+                    && op == FOp::Add
+                    && matches!(src, FSrc::Mem64(_))
+                    && st.inputs.is_none()
+                    && self.loops.get(self.bi).is_none_or(Option::is_none)
+                    && self.paired_words.is_empty()
+                    && self.guest_volatile().is_empty()
+                    && matches!(
+                        following(&self.r.blocks[self.bi].ops, i).next(),
+                        Some(Op::X87(X87::StoreF64(_)))
+                    );
+                if (sqrt_input || update || paired)
                     && st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
                     && !matches!(op, FOp::SubR | FOp::DivR)
                     && let FSrc::Mem64(addr) = src
-                    && self.fold_x87_read(i, addr, update)
+                    && (paired || self.fold_x87_read(i, addr, update))
                 {
                     // A register-only asm operand forces a separate load.
                     // Let the SSE2 instruction read the unaligned double.
@@ -2947,7 +2991,10 @@ entry:
                             && matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
                     } else {
                         d == 0
-                            && (self.native_branch_sqrt || self.native_stores || reduction)
+                            && (self.native_branch_sqrt
+                                || self.native_stores
+                                || self.native_pairs
+                                || reduction)
                             && matches!(
                                 following(&self.r.blocks[self.bi].ops, i).next(),
                                 Some(Op::X87(X87::StoreF64(_)))

@@ -1417,6 +1417,83 @@ fn tc_x87_native_sqrt_inputs() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_paired_outputs() {
+    for native in [false, true] {
+        let (name, body) = case("store differences before updating both sums", |a| {
+            let mut again = a.create_label();
+            a.fldcw(word_ptr(esi + 48))?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fld(qword_ptr(esi + 16))?;
+            a.fsub_2(st0, st2)?;
+            a.fstp(qword_ptr(edi))?;
+            a.fld(qword_ptr(esi + 24))?;
+            a.fsub_2(st0, st1)?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.fxch(st0, st1)?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fstp(qword_ptr(esi + 16))?;
+            a.fadd(qword_ptr(esi + 24))?;
+            a.fstp(qword_ptr(esi + 24))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let values = [
+            0.25,
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::from_bits(1),
+            f64::from_bits(0x7ff0_0000_0000_0042),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_paired_outputs",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let variant = k / values.len();
+                    let base = DATA + (k % 2) as u32;
+                    ctx.cpu.regs.esi = base;
+                    // One or both differences may overwrite a later input.
+                    ctx.cpu.regs.edi = base + [64, 16, 24][variant % 3];
+                    ctx.cpu.regs.ecx = 2;
+                    ctx.cpu.fpu.st_top = [8, 3, 8, 8][variant / 3];
+                    let cw = [0x027f, 0x027f, 0x007f, 0x0e7f][variant / 3];
+                    ctx.memory.write::<u16>(base + 48, cw);
+                    for (i, x) in [0.0, 1.5, values[k % values.len()], 4.0]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctx.memory.write::<f64>(base + i as u32 * 8, x);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("x87loop"));
+                for op in ["subsd", "addsd"] {
+                    assert_eq!(
+                        hot.matches(&format!("asm \"{op} ")).count(),
+                        if native { 2 } else { 0 }
+                    );
+                }
+                assert_eq!(
+                    hot.matches("ptr elementtype(double) align 1").count(),
+                    if native { 2 } else { 0 }
+                );
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_mixed_updates() {
     use crate::tests_tcexec_fns::check_target;
 
