@@ -1433,7 +1433,7 @@ impl Lx<'_> {
             .or_default()
             .push((self.cur.clone(), args));
     }
-    fn target(&mut self, t: &Target, taken_fcc: Option<u32>) {
+    fn target(&mut self, t: &Target, taken_fcc: Option<predicate::Status>) {
         match t {
             Target::Out(x) => self.exit(x),
             Target::Block(e) => {
@@ -1462,7 +1462,7 @@ impl Lx<'_> {
         }
     }
 
-    fn branch_if(&mut self, cond: &str, t: &Target, taken_fcc: Option<u32>) {
+    fn branch_if(&mut self, cond: &str, t: &Target, taken_fcc: Option<predicate::Status>) {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
         let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
             ", !prof !18"

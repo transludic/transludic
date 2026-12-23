@@ -1904,6 +1904,7 @@ impl Lx<'_> {
             self.ops(body.len()..ops.len(), None);
             return;
         }
+        let mut on_fallthrough = None;
         for (i, op) in ops.iter().enumerate().skip(start) {
             if !fixed_barrier(op, &plan.divide_prefix, source) {
                 continue;
@@ -1951,9 +1952,14 @@ impl Lx<'_> {
                 self.resume_windows(edge, &yes);
                 self.label(no);
             } else if let Op::BrIf(cond, target) = op
-                && let Some((bit, fcc)) = self.predicate(i, *cond, target)
+                && let Some((bit, fcc, other)) = self.predicate(i, *cond, target)
             {
                 self.branch_if(&bit, target, fcc);
+                on_fallthrough = other;
+            } else if let Op::Br(target) = op
+                && let Some(status) = on_fallthrough.take()
+            {
+                self.target(target, Some(status));
             } else {
                 self.ops(i..i + 1, None);
             }

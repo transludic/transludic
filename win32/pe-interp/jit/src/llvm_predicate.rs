@@ -96,6 +96,15 @@ fn comparison(ops: &[Op]) -> Option<(usize, [u32; 4])> {
 
 const FCC_MASK: u32 = 0x4500;
 
+pub(super) enum Status {
+    Known(u32),
+    /// FLD / FCOMP followed by an ordered <= or its complement.
+    Pair {
+        cmp: V,
+        ordered: bool,
+    },
+}
+
 /// FCC and the status bits copied to AX are often the only observations
 /// of an FCOM on a taken edge. Prove both values independently. Retain
 /// TOP, the high word, and any other potentially unknown bits of EAX.
@@ -118,8 +127,27 @@ fn taken_status(ops: &[Op], cmp: usize, target: &Target, code: u32) -> Option<u3
 }
 
 impl Lx<'_> {
-    pub(super) fn apply_status(&mut self, eax: &mut String, fcc: u32) {
-        self.store_state(S_FCC, &fcc.to_string());
+    pub(super) fn apply_status(&mut self, eax: &mut String, status: Status) {
+        let fcc = match status {
+            Status::Known(code) => code.to_string(),
+            Status::Pair { cmp, ordered } => {
+                let bit = self.val(cmp);
+                // The ordered path excludes NaN so unordered-or-equal
+                // tests equality alone. The other path needs just UNO.
+                let (test, yes, no) = if ordered {
+                    ("ueq", 0x4000, 0x100)
+                } else {
+                    ("un", FCC_MASK, 0)
+                };
+                let name = self.fresh("pair_fcc");
+                let _ = writeln!(
+                    self.body,
+                    "  %{name} = select i1 {bit}{test}, i32 {yes}, i32 {no}"
+                );
+                format!("%{name}")
+            }
+        };
+        self.store_state(S_FCC, &fcc);
         let name = self.fresh("known_fcc");
         let _ = writeln!(
             self.body,
@@ -167,14 +195,15 @@ impl Lx<'_> {
         Some(value)
     }
 
-    /// Only called in a fixed block, where the comparison dominates the branch
+    /// Return the predicate and any known statuses on the taken and
+    /// fallthrough edges. Called only in a fixed block, where the comparison dominates the branch
     /// and its i1 results don't have to cross a slow-window join.
     pub(super) fn predicate(
         &mut self,
         end: usize,
         cond: V,
         target: &Target,
-    ) -> Option<(String, Option<u32>)> {
+    ) -> Option<(String, Option<Status>, Option<Status>)> {
         let ops = &self.r.blocks[self.bi].ops[..end];
         let (cmp, codes) = comparison(ops)?;
         // Greater has no set condition bits. If it succeeds, construct
@@ -199,16 +228,39 @@ impl Lx<'_> {
         }
         let value = result?;
         let mut matching = codes.into_iter().zip(taken).filter(|&(_, yes)| yes);
-        let status = match (matching.next(), matching.next()) {
-            (Some((code, _)), None) => taken_status(ops, cmp, target, code),
-            _ => None,
+        // An ordered <= branch splits the four outcomes into two
+        // pairs. Each path needs one select. Require adjacent branches
+        // and prove both the stored condition code and AX on both edges.
+        let next = self.r.blocks[self.bi].ops.get(end + 1);
+        let (status, other) = match (matching.next(), matching.next(), next) {
+            (Some((code, _)), None, _) => (
+                taken_status(ops, cmp, target, code).map(Status::Known),
+                None,
+            ),
+            (Some(_), Some(_), Some(Op::Br(other)))
+                if matches!(
+                    taken,
+                    [true, true, false, false] | [false, false, true, true]
+                ) && codes.into_iter().zip(taken).all(|(code, yes)| {
+                    taken_status(ops, cmp, if yes { target } else { other }, code).is_some()
+                }) =>
+            {
+                let pair = |ordered| {
+                    Some(Status::Pair {
+                        cmp: cmp as V,
+                        ordered,
+                    })
+                };
+                (pair(taken[0]), pair(!taken[0]))
+            }
+            _ => (None, None),
         };
         if !invert {
-            return Some((value, status));
+            return Some((value, status, other));
         }
         let inv = self.fresh("fcond");
         let _ = writeln!(self.body, "  %{inv} = xor i1 {value}, true");
-        Some((format!("%{inv}"), status))
+        Some((format!("%{inv}"), status, other))
     }
 }
 

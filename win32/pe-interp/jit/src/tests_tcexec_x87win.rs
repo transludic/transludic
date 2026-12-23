@@ -923,6 +923,64 @@ fn tc_x87_window_compare_reload() {
 }
 
 #[test]
+fn tc_x87_window_pair_fcc() {
+    for overwrite in [false, true] {
+        let (name, body) = case("ordered <= and the complementary branch", move |a| {
+            let mut done = a.create_label();
+            a.fld(dword_ptr(esi))?;
+            a.fcomp(dword_ptr(esi + 8))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 0x41)?;
+            if overwrite {
+                // TEST still controls the branch, but EAX no longer holds FCC.
+                a.mov(eax, edx)?;
+            }
+            a.jnp(done)?;
+            a.fld(dword_ptr(esi + 4))?;
+            a.fcomp(dword_ptr(esi + 8))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 0x41)?;
+            if overwrite {
+                // TEST still controls the branch, but EAX no longer holds FCC.
+                a.mov(eax, edx)?;
+            }
+            a.jp(done)?;
+            a.add(ebx, 1)?;
+            a.set_label(&mut done)?;
+            a.add(ebp, 1)?;
+            a.ret()
+        });
+        let values = [0.0, -0.0, -1.0, 1.0, f32::NAN, f32::INFINITY];
+        check_ir(
+            "tc_x87_window_pair_fcc",
+            vec![fun(&name, body, vec![])],
+            2 * values.len() * values.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.eax = 0x89ab_ffff;
+                    ctx.cpu.regs.edx = 0x1357_ffff;
+                    ctx.cpu.fpu.st_top = if k & 1 == 0 { 8 } else { 3 };
+                    let a = values[k / 2 % values.len()];
+                    let b = values[k / 2 / values.len()];
+                    ctx.memory.write::<f32>(DATA, a);
+                    ctx.memory.write::<f32>(DATA + 4, b);
+                    ctx.memory.write::<f32>(DATA + 8, 0.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let pairs = hot
+                    .lines()
+                    .filter(|s| s.contains("pair_fcc") && s.contains(" = select i1"));
+                assert_eq!(pairs.count(), if overwrite { 0 } else { 4 });
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_taken_fcc() {
     let (name, body) = case("comparison edges share a return", |a| {
         let mut done = a.create_label();
