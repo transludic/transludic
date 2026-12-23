@@ -600,6 +600,86 @@ pub(super) fn forwardable(
         .collect()
 }
 
+/// Repeated private leaf calls can pass their results straight to the
+/// next call. The previous flags are often needed only if the next depth
+/// check fails, but a PHI with the external resume entry makes LLVM form
+/// them on every call. Keep a short copy of the chain for those entries.
+/// The ordinary blocks keep all checks and outgoing edges, including
+/// redirects. Limit cloning to small helpers with a carry comparison
+/// since trivial getters and stubs have no expensive flag word to sink.
+pub(super) fn split_call_entries(
+    r: &Region,
+    leaves: &[&Region],
+    forwarded: &[u32],
+) -> Option<Region> {
+    if forwarded.is_empty() || r.split || r.entries.len() < 3 {
+        return None;
+    }
+    let call = |i: usize| {
+        let b = r.blocks.get(i)?;
+        let Op::Call(c) = b.ops.last()? else {
+            return None;
+        };
+        let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+            return None;
+        };
+        if c.cont != Some(i as B + 1) || !forwarded.contains(&pc) {
+            return None;
+        }
+        let [leaf] = leaves.iter().find(|l| l.pc == pc)?.blocks.as_slice() else {
+            return None;
+        };
+        (leaf.ops.len() <= 128
+            && leaf
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Bin(Bin::LtU, ..))))
+        .then_some(c)
+    };
+    for first in 1..r.blocks.len() {
+        if call(first - 1).is_none() {
+            continue;
+        }
+        let mut end = first;
+        while end - first < 4
+            && let Some(c) = call(end)
+            && r.entries
+                .iter()
+                .any(|&(pc, i)| pc != r.pc && i as usize == end)
+        {
+            let ops = &r.blocks[end].ops;
+            if ops.len() > 24
+                || !call_flag_only(ops, c)
+                || !ops[..ops.len() - 1].iter().all(integer_op)
+            {
+                break;
+            }
+            end += 1;
+        }
+        if end - first < 2 {
+            continue;
+        }
+        let mut copy = r.clone();
+        let offset = (r.blocks.len() - first) as B;
+        for (pc, i) in &mut copy.entries {
+            if *pc != r.pc && (first..end).contains(&(*i as usize)) {
+                *i += offset;
+            }
+        }
+        for i in first..end {
+            let mut b = r.blocks[i].clone();
+            if i + 1 < end
+                && let Some(Op::Call(c)) = b.ops.last_mut()
+            {
+                c.cont = Some((i + 1) as B + offset);
+            }
+            copy.blocks.push(b);
+        }
+        return Some(copy);
+    }
+    None
+}
+
 impl Lx<'_> {
     pub(super) fn flush_regs(&mut self, args: &[String]) {
         for (k, arg) in args.iter().enumerate() {

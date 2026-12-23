@@ -4130,6 +4130,16 @@ fn emit_with<'a>(
                 .iter()
                 .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
     let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic, popping);
+    let resumed = if tc.is_some()
+        && sites.is_none()
+        && matches!(mode, EntryMode::Windows | EntryMode::Exact)
+        && vec_mask(r) & !TC_X87 == 0
+    {
+        leaf::split_call_entries(r, leaves, &forwarded)
+    } else {
+        None
+    };
+    let r = resumed.as_ref().unwrap_or(r);
     let arithmetic = arithmetic && !forwarded.is_empty();
     let callbacks = transfer
         && !forwarded.is_empty()

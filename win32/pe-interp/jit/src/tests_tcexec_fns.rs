@@ -5624,6 +5624,93 @@ fn tc_inline_x87_numeric_leaf() {
 }
 
 #[test]
+fn tc_inline_leaf_resume_chain() {
+    let _serial = crate::tests_exec::serial();
+    const FIRST: u32 = CODE + SPAN;
+    const LAST: u32 = FIRST + SPAN;
+    let code = |pc, body| assemble(&body, pc, "tc_inline_leaf_resume_chain");
+    let body = code(
+        CODE,
+        b(|a| {
+            a.call(FIRST as u64)?;
+            a.call(FIRST as u64)?;
+            a.call(LAST as u64)?;
+            a.ret()
+        }),
+    );
+    let first = code(
+        FIRST,
+        b(|a| {
+            a.imul_3(eax, eax, 13)?;
+            a.sub(eax, 29)?;
+            a.ret()
+        }),
+    );
+    let last = code(
+        LAST,
+        b(|a| {
+            a.add(eax, 9)?;
+            a.ret()
+        }),
+    );
+    let caller = lower_leaf_code(CODE, &body);
+    let a = lower_leaf_code(FIRST, &first);
+    let b = lower_leaf_code(LAST, &last);
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(FIRST, &a), (LAST, &b)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    // Three ordinary calls, plus cold copies of the two resume blocks.
+    assert_eq!(ll.matches("ptr @tcir_max_depth monotonic").count(), 5);
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, bytes) in [(CODE, body), (FIRST, first), (LAST, last)] {
+        ctx.memory.bytes[pc as usize..][..bytes.len()].copy_from_slice(&bytes);
+    }
+    for interrupt in [false, true] {
+        // Simulate an interrupt arriving just before the final call.
+        let mut ir = ll.clone();
+        if interrupt {
+            let push = format!("  store i32 {}, ptr ", CODE + 15);
+            assert_eq!(ir.matches(&push).count(), 2);
+            ir = ir.replace(
+                &push,
+                &format!("  store atomic i32 0, ptr @tcir_max_depth monotonic, align 4\n{push}"),
+            );
+        }
+        let Some(m) = load(
+            &ir,
+            &stubs(&BTreeSet::new()),
+            "tc_inline_leaf_resume_chain",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for pc in [CODE, CODE + 5, CODE + 10] {
+            for k in 0..16 {
+                let prepare = |ctx: &mut Context| {
+                    init(ctx, k);
+                    ctx.unwinding = false;
+                    if pc != CODE {
+                        ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::OF;
+                    }
+                };
+                prepare(&mut ctx);
+                let expected = interp_until(&mut ctx, pc, 64, interrupt.then_some(LAST)).unwrap();
+                let oracle = out(&ctx, expected);
+                prepare(&mut ctx);
+                unsafe { *m.limit = u32::MAX };
+                let actual = runtime::tcir::enter(&mut ctx, pc, CODE, m.fns[0]);
+                assert_eq!(ctx.unwinding, interrupt);
+                assert_eq!(out(&ctx, actual), oracle, "start {pc:#x}, input {k}");
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_inline_leaf_late_flags() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;
