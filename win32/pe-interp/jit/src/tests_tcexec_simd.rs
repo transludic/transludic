@@ -1203,3 +1203,79 @@ fn tc_simd_packed_unpack() {
         );
     }
 }
+
+/// pmullw, pmulhw, pmulhuw as whole registers (ir::Packed::MulLW ..): xmm and mm, register
+/// and memory sources, a register with itself, and words whose signed and unsigned products
+/// differ (0x8000, 0xffff, 0x7fff against each other).
+fn mulw_cases() -> Vec<(String, Asm)> {
+    fn put(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        for (k, v) in [0x8000_7fffu32, 0xffff_8000, 0x7fff_ffff, 0x0001_8001].iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        for (k, v) in [0xffff_8000u32, 0x8000_8000, 0x7fff_0002, 0xfffe_ffff].iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x50 + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    }
+    vec![
+        case("pmullw pmulhw pmulhuw xmm", |a| {
+            put(a)?;
+            a.movdqu(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.movdqa(xmm1, xmm0)?;
+            a.movdqa(xmm2, xmm0)?;
+            a.pmullw(xmm0, xmmword_ptr(edi + 0x50))?;
+            a.pmulhw(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.pmulhuw(xmm2, xmmword_ptr(edi + 0x50))?;
+            a.pmullw(xmm3, xmm4)?;
+            a.pmulhw(xmm4, xmm5)?;
+            a.pmulhuw(xmm5, xmm6)?;
+            a.pmullw(xmm6, xmm6)?;
+            a.pmulhw(xmm7, xmm7)?;
+            a.movdqu(xmmword_ptr(edi), xmm0)?;
+            a.movdqu(xmmword_ptr(edi + 0x10), xmm1)?;
+            a.movdqu(xmmword_ptr(edi + 0x20), xmm2)?;
+            a.ret()
+        }),
+        case("pmullw pmulhw pmulhuw mm", |a| {
+            put(a)?;
+            a.movq(mm0, qword_ptr(edi + 0x40))?;
+            a.movq(mm1, mm0)?;
+            a.movq(mm2, qword_ptr(edi + 0x48))?;
+            a.pmullw(mm0, qword_ptr(edi + 0x50))?;
+            a.pmulhw(mm1, qword_ptr(edi + 0x58))?;
+            a.pmulhuw(mm2, qword_ptr(edi + 0x50))?;
+            a.pmullw(mm3, mm4)?;
+            a.pmulhw(mm4, mm5)?;
+            a.pmulhuw(mm5, mm5)?;
+            a.movq(qword_ptr(edi), mm0)?;
+            a.movq(qword_ptr(edi + 8), mm1)?;
+            a.movq(qword_ptr(edi + 0x10), mm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_packed_mulw() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = mulw_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_mulw",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for t in ["<8 x i16>", "<4 x i16>"] {
+                    assert!(ll.contains(&format!(" = mul {t} ")), "{t}");
+                    assert!(ll.contains(&format!(" = sext {t} ")), "{t}");
+                    assert!(ll.contains(&format!(" = zext {t} ")), "{t}");
+                }
+            },
+        );
+    }
+}

@@ -420,6 +420,11 @@ pub enum Packed {
     /// or both are zeros (Intel SDM vol. 2B MINPS).
     MinPs,
     MaxPs,
+    /// pmullw, pmulhw, pmulhuw: the low 16 bits of each word pair's product, or the high 16 of
+    /// the signed or unsigned one.
+    MulLW,
+    MulHW,
+    MulHUW,
     /// punpcklbw, punpcklwd (false) and punpckhbw, punpckhwd (true): the bytes or words of
     /// the low or high half of each operand interleaved, a's first.
     UnpackB(bool),

@@ -2498,7 +2498,8 @@ fn packed(
     let (m, e) = match op {
         AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps | CvtPs2Dq(_) => (n, "float"),
         And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
-        AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) => (2 * n, "i16"),
+        AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
+        | MulHUW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
     };
     let t = format!("<{m} x {e}>");
@@ -2586,6 +2587,18 @@ fn packed(
         }
         CvtDq2Ps => {
             let _ = writeln!(s, "  {me}r = sitofp {dv} {me}b3 to {t}");
+        }
+        MulLW => {
+            let _ = writeln!(s, "  {me}r = mul {t} {p}, {q}");
+        }
+        MulHW | MulHUW => {
+            let x = if op == MulHW { "sext" } else { "zext" };
+            let w = format!("<{m} x i32>");
+            let _ = writeln!(
+                s,
+                "  {me}i = {x} {t} {p} to {w}\n  {me}j = {x} {t} {q} to {w}\n  {me}k = mul {w} {me}i, {me}j\n  {me}h = lshr {w} {me}k, {}\n  {me}r = trunc {w} {me}h to {t}",
+                splat(m, "i32", 16)
+            );
         }
         UnpackB(hi) | UnpackW(hi) => {
             let base = if hi { m / 2 } else { 0 };
