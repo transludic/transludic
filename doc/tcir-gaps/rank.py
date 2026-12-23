@@ -1,12 +1,14 @@
 """Rank user-cycle gaps in the recorded tc runs. Python 3, standard library."""
 
+import argparse
 import csv
 import math
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent
+HERE = ROOT
 MAIN = "68974e5c7"
 METRICS = ("cycles", "instructions")
 REFS = ("rust", "vc71", "clang")
@@ -111,12 +113,13 @@ def table(ref, view, rows):
             largest=max(members, key=lambda t: t["am_gap"])["id"],
         ))
     for x in rows:
-        x.update(AM_share_pct=100 * x["am_gap"] / a, log_share_pct=100 * x["log_gap"] / g)
+        x.update(AM_share_pct=100 * x["am_gap"] / a if a else 0,
+                 log_share_pct=100 * x["log_gap"] / g if g else 0)
     return summary, sorted(families, key=lambda t: -t["AM_share_pct"])
 
 
 def main():
-    workloads = list(read("workloads.tsv"))
+    workloads = list(read(ROOT / "workloads.tsv"))
     summaries, families, details, counters = [], [], [], []
     med = samples()
     for ref in REFS:
@@ -162,4 +165,8 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", nargs="?", default=".",
+                        help="directory of samples relative to rank.py")
+    HERE = ROOT / parser.parse_args().snapshot
     main()

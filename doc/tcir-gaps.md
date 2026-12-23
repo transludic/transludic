@@ -2,9 +2,39 @@
 
 Three engines beat main Rust over the measured runs. Quake assembly has the largest weighted difference, and its image hashes differ across implementations. The most useful comparisons for this engine are controlled changes that preserve its translated output. The scores below show the effect of excluding it.
 
-All 132 SingleSource programs and four engines use IR at `833c4bad1`. Rust is pinned to main at `68974e5c7`. A separate table reports changes measured after that snapshot. The primary rankings do not substitute isolated speedups for whole-program measurements.
+Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
-## Scores and coverage
+## Full sweep at 024b26c4c
+
+After the first run, each suite program ran five more times on X1 core 4. Each ratio divides the startup-adjusted median user cycles of tc by the corresponding reference. Each engine counts ten times as much as one suite program. Both views require matching output. The first also requires at least a million cycles on each side after subtraction.
+
+| Reference | At least 1M cycles | Slower | AM / GM | All positive pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 112 | 33 | 0.8386 / 0.8031 | 131 | 36 | 0.8165 / 0.6835 |
+| VC 7.1 | 111 | 68 | 1.2237 / 1.1198 | 131 | 83 | 1.2560 / 1.0121 |
+| Clang 21 | 87 | 69 | 2.5039 / 1.6976 | 105 | 77 | 2.3113 / 1.2637 |
+
+Quake III, Quake C and Doom 3 SIMD took 0.956×, 0.662× and 0.371× main Rust cycles. Their VC ratios were 1.699×, 1.444× and 1.421×. Together these three contribute 0.113 to the VC arithmetic mean above parity in the longer sample. The engine comparisons use core 3 for IR and Rust and earlier measurements on core 2 for VC. There are no Clang engine rows. [Quake assembly has a precision mismatch](tcir-gaps/asm-precision.md) and appears only in the unfiltered results.
+
+The [individual samples](tcir-gaps/024b26c4c/samples.tsv), [weighted scores](tcir-gaps/024b26c4c/scores.tsv) and [program rankings](tcir-gaps/024b26c4c/programs.tsv) describe this revision alone. Run `python3 doc/tcir-gaps/rank.py 024b26c4c` to regenerate the scores and rankings.
+
+## Follow-up sweep at bd54f5901
+
+These are weighted cycle ratios on the X1. Each engine gets weight 10 and each suite program gets 1. The first run is discarded. Each ratio uses the medians of warm user cycles after subtracting the corresponding startup median. The first view requires at least one million cycles left on both sides. The second includes every positive pair. Both require comparable output, so Quake assembly is excluded. There is no Clang control for the engines.
+
+| Reference | At least 1M cycles | Slower | AM / GM | All positive pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 112 | 42 | 0.8708 / 0.8285 | 132 | 47 | 0.8545 / 0.7063 |
+| VC 7.1 | 111 | 73 | 1.2579 / 1.1508 | 130 | 88 | 1.5300 / 1.0750 |
+| Clang 21 | 86 | 70 | 2.5817 / 1.7488 | 106 | 80 | 2.3760 / 1.2867 |
+
+The VC comparison remains above the 1.0 target in both views. For example, `Misc__revertBits` has 46,262 IR cycles and only 1,542 VC cycles left after startup subtraction. Its 30.0× ratio alone adds about 0.185 to the all-positive AM above parity. Among the longer programs, the three matched engines account for about 0.116 of the AM above parity. The comparable-output filters below also apply here.
+
+The translator was frozen at `bd54f5901`. Runtime builds overlapped changes to copy handling in `cf22882a4` and `5c6ee9ca5`, so the revision in this sweep identifies the translator. The engine rows use the O2 controls from the optimization-level experiment below and the original VC replays. See the [warm and cold samples](tcir-gaps/bd54f5901/samples.tsv), [individual ratios](tcir-gaps/bd54f5901/programs.tsv), [summary](tcir-gaps/bd54f5901/scores.tsv) and [family rankings](tcir-gaps/bd54f5901/families.tsv). Run `python3 doc/tcir-gaps/rank.py bd54f5901` to regenerate the tables. In the summary the two views above are `matched` and `matched_positive`.
+
+## Original sweep at 833c4bad1
+
+### Scores and coverage
 
 Each pair is cycle **AM / GM**, the weighted arithmetic and geometric means of IR divided by the reference. Lower is faster. Each engine weighs 10 and each suite program weighs 1. The ranked view subtracts startup and requires at least one million remaining cycles on both sides. The all-positive view shows the effect of keeping short cases. Both exclude the two objinst programs and the self-calibrating flops driver. The numbered flops kernels stay in the data.
 
@@ -163,6 +193,8 @@ python3 doc/tcir-gaps/compare_loops.py Misc__flops-5 \
 ```
 
 ### Does O3 explain the Rust gap?
+
+The [follow-up on 20 programs](tcir-gaps/optimization-levels.md) measured 0.99504 AM and 0.99498 GM for level 3 relative to level 2. It traces the Reed–Solomon improvement to machine block placement. The [precision controls](tcir-gaps/asm-precision.md) explain the Quake assembly image differences in the engine table.
 
 These [X1 comparisons](tcir-gaps/opt-pairs.tsv) change only the listed modules at `bd54f5901`. They use tc's release linker inputs, with both the optimizer and code generator varied on identical input IR. The flops experiments replace 401000. Each matrix experiment replaces the caller and the dot product. Rust runtime and linker inputs are held fixed within each pair. The flops test links omit Rust LTO for faster iteration. The Rust reference always uses its normal release configuration. The first three columns divide by the same tc code at O2 for both stages. The final columns compare with Rust on main. Each cell gives cycle AM / GM over nine warm pairs with matching output. The two digits in the log identify opt and llc levels in that order.
 

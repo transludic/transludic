@@ -1578,11 +1578,28 @@ regs.esp = {stack_pointer:#x};
             bail!("--extern blocks are not supported with --functions");
         }
         let blocks = self.blocks;
-        let part = func::partition(
+        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
+        // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
+        let ir_sel = tcir::selection().filter(|_| {
+            tcir::ir_allowed(tcir::IrBlockers {
+                long: long_mode(),
+                flat_dos: self.module.is_flat_dos(),
+                coverage: coverage::on(),
+                call_profile: func::call_profile_on(),
+                trace: self.trace,
+                fold_low: self.fold_low,
+            })
+        });
+        let part = func::partition_selected(
             blocks,
             self.jump_targets,
             self.module.entry_point().to_addr(),
             self.entries,
+            |pc| ir_sel.is_some_and(|s| s.wants(pc)),
+            // An explicit limit also applies to large switch tables.
+            std::env::var("TC_MAX_FUNC_BLOCKS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
         );
         log::info!(
             "functions: {} functions, {} blocks ({} emitted incl. shared)",
@@ -1657,18 +1674,6 @@ regs.esp = {stack_pointer:#x};
         let mut cold_text = String::new();
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
-        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
-        // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
-        let ir_sel = tcir::selection().filter(|_| {
-            tcir::ir_allowed(tcir::IrBlockers {
-                long: long_mode(),
-                flat_dos: self.module.is_flat_dos(),
-                coverage: coverage::on(),
-                call_profile: func::call_profile_on(),
-                trace: self.trace,
-                fold_low: self.fold_low,
-            })
-        });
         let mut ir = tcir::Ir::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.

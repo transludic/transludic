@@ -190,3 +190,61 @@ fn heap_validate_lfh_big_large_and_grown_segment_blocks() {
         },
     );
 }
+
+#[cfg(feature = "interp")]
+#[test]
+fn heap_stdcall_from_interpreted_code() {
+    in_own_process(
+        concat!(module_path!(), "::heap_stdcall_from_interpreted_code"),
+        || {
+            let mut ctx = setup();
+            const ALLOC: u32 = 0x500100;
+            const FREE: u32 = 0x500110;
+            const CODE: u32 = 0x500000;
+            const DONE: u32 = runtime::RETURN_FROM_X86_ADDR32;
+            ctx.blocks = &[
+                (ALLOC, HeapAlloc_stdcall),
+                (FREE, HeapFree_stdcall),
+                (DONE, runtime::Context::return_from_x86),
+            ];
+            runtime::interp_api::set_enabled(true);
+            runtime::interp_api::add_code_range(CODE, CODE + 16, true);
+            let ops = [
+                // push 13; push HEAP_ZERO_MEMORY; push ecx; call esi; ret
+                0x6a, 13, 0x6a, 8, 0x51, 0xff, 0xd6, 0xc3,
+                // push eax; push 0; push ecx; call edi; ret
+                0x50, 0x6a, 0, 0x51, 0xff, 0xd7, 0xc3,
+            ];
+            ctx.memory.bytes[CODE as usize..CODE as usize + ops.len()].copy_from_slice(&ops);
+            let call = |ctx: &mut runtime::Context, handle, entry, arg| {
+                let sp = ctx.cpu.regs.esp;
+                ctx.cpu.regs.eax = arg;
+                ctx.cpu.regs.ecx = handle;
+                ctx.cpu.regs.esi = ALLOC;
+                ctx.cpu.regs.edi = FREE;
+                ctx.push32(DONE);
+                assert_eq!(ctx.dispatch(entry), DONE);
+                assert_eq!(ctx.cpu.regs.esp, sp);
+                assert!(!ctx.unwinding);
+                ctx.cpu.regs.eax
+            };
+            for heap in [
+                GetProcessHeap(&mut ctx),
+                HeapCreate(&mut ctx, 0, 0x10000, 0),
+            ] {
+                set_last_error(0x1234);
+                let p = call(&mut ctx, heap, CODE, 0);
+                assert_ne!(p, 0);
+                assert!(HeapValidate(&mut ctx, heap, 0, p));
+                assert_eq!(ctx.memory.read::<u32>(p + 12), 0);
+                assert_eq!(call(&mut ctx, heap, CODE + 8, p), 1);
+                assert_eq!(last_error(), 0x1234);
+                assert!(!HeapValidate(&mut ctx, heap, 0, p));
+                assert_eq!(call(&mut ctx, heap, CODE + 8, p), 0);
+                assert_eq!(last_error(), 87);
+            }
+            assert_eq!(call(&mut ctx, 0, CODE, 0), 0);
+            assert_eq!(last_error(), 6);
+        },
+    );
+}

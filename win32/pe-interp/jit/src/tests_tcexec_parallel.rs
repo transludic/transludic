@@ -86,19 +86,32 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
-                    if matches!(mode, "%ext_parallel" | "%dot_parallel") {
+                    if matches!(
+                        mode,
+                        "%ext_parallel" | "%dot_parallel" | "%aligned_parallel"
+                    ) {
                         assert!(
                             serial
                                 .strip_prefix('b')
                                 .is_some_and(|s| s.parse::<usize>().is_ok())
                         );
                         assert_eq!(parallel, "other");
-                        let kind = if mode == "%ext_parallel" {
+                        let kind = if mode == "%aligned_parallel" {
+                            "aligned"
+                        } else if mode == "%ext_parallel" {
                             "extrema"
                         } else {
                             "dot"
                         };
                         break (kind, serial.to_string(), parallel.to_string());
+                    }
+                    if let Some(id) = v
+                        .strip_prefix('%')
+                        .and_then(|v| v.strip_suffix("fastbytes"))
+                    {
+                        assert_eq!(serial, format!("{id}fast"));
+                        assert_eq!(parallel, format!("{id}slow"));
+                        break ("bytes", serial.to_string(), parallel.to_string());
                     }
                     // The names the emitters give the two copies.
                     let kind = [
@@ -106,6 +119,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
                         ("copy", "read", "done"),
+                        ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
                         ("product", "linear", "ordered"),
@@ -203,8 +217,8 @@ mod page {
     use iced_x86::code_asm::*;
     use runtime::{CPU, Context, Memory};
 
-    use crate::tests_exec::case;
-    use crate::tests_tcexec_fns::{CODE, DATA, DONE, STACK, load, lower_leaf, stubs};
+    use crate::tests_exec::{Asm, case};
+    use crate::tests_tcexec_fns::{CODE, DATA, DONE, STACK, diff, load, lower_leaf, out, stubs};
     use crate::{ir, llvm};
 
     unsafe extern "C" {
@@ -220,18 +234,116 @@ mod page {
         fn munmap(a: *mut c_void, len: usize) -> c_int;
     }
 
-    /// The words scan (llvm_scan.rs pair_prefix) reads ahead only within the first input's guest
-    /// page: the page after the match may be unreadable, where the guest's own loop never gets.
-    /// The guest's memory here is a mapping of its own, so that each of its pages is a host page
-    /// wherever it lands: `Memory`'s starts where the allocator puts it (deusex-web issue 2936).
-    #[test]
-    fn a_words_scan_stays_in_its_page() {
-        /// The end of the readable guest pages.
-        const END: u32 = 0x10_0000;
+    /// A guest page boundary.
+    const END: u32 = 0x10_0000;
+
+    /// Runs `code`, whose loop reads ahead (`kind`, see `sites`), in both modes of the scheduler's
+    /// test. The guest starts `skew` bytes into a host page, and can't read from END - `skew` on:
+    /// a host page starts there. `words`: addresses and their dwords, the rest 0. `start`:
+    /// EAX, EBX and ESI; EDI is DATA. `want`: the registers after it, in `Out`'s order; its last
+    /// instruction is xor ebx, ebx. Nothing else may change.
+    ///
+    /// The guest's memory is a mapping of its own: `Memory`'s starts where the allocator puts it
+    /// (deusex-web issue 2936).
+    fn scan_to_the_end(
+        (name, code): (String, Asm),
+        kind: &str,
+        skew: u32,
+        words: impl Iterator<Item = (u32, u32)>,
+        start: [u32; 3],
+        want: [u32; 8],
+    ) {
         const PAGE: usize = 4096;
         const READ_WRITE: c_int = 1 | 2;
         const PRIVATE_ANONYMOUS: c_int = 2 | 0x20;
-        let (name, code) = case("a match just before an unreadable page", |a| {
+        let region = lower_leaf(CODE, code);
+        let ll = llvm::module_tc(&[&region], &|_| None);
+        assert!(super::sites(&ll).iter().any(|s| s.kind == kind), "{ll}");
+        let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "scan_page", &[region.pc]) else {
+            return;
+        };
+        let len = END as usize + PAGE;
+        let map = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                READ_WRITE,
+                PRIVATE_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map as isize, -1, "mmap");
+        let bad = unsafe { map.byte_add(END as usize) };
+        assert_eq!(unsafe { mprotect(bad, PAGE, 0) }, 0, "mprotect");
+        let base = unsafe { map.byte_add(skew as usize) };
+        let readable = (END - skew) as usize;
+        for (at, v) in words.chain([(STACK, DONE)]) {
+            assert!(at as usize + 4 <= readable);
+            let p = unsafe { base.byte_add(at as usize) };
+            unsafe { p.cast::<u32>().write_unaligned(v.to_le()) };
+        }
+        let memory = || unsafe { std::slice::from_raw_parts(base.cast::<u8>(), readable) };
+        let before = memory().to_vec();
+        // Only its registers are used.
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for parallel in [0, 1] {
+            unsafe { *m.parallel = parallel };
+            ctx.cpu = CPU::default();
+            let r = &mut ctx.cpu.regs;
+            [r.eax, r.ebx, r.esi] = start;
+            (r.edi, r.esp) = (DATA, STACK);
+            let mut after = out(&ctx, DONE);
+            after.regs = want;
+            // xor ebx, ebx: ZF and PF set, CF, SF and OF clear.
+            after.flags = 0x44;
+            let st = unsafe {
+                (&raw mut ctx)
+                    .cast::<u8>()
+                    .add(std::mem::offset_of!(Context, cpu))
+            };
+            let x = unsafe { (m.fns[0])(st, base.cast(), CODE) };
+            assert_eq!(((x >> 32) as u32, x as u32), (ir::EXIT_RET, DONE), "{name}");
+            let bad = diff(&out(&ctx, x as u32), &after, 0x8c5);
+            assert!(bad.is_empty(), "{name}, parallel {parallel}: {bad:?}");
+            assert!(memory() == before, "{name}, parallel {parallel}: memory");
+        }
+        assert_eq!(unsafe { munmap(map, len) }, 0, "munmap");
+    }
+
+    /// The word scan (llvm_scan.rs word_prefix) leaves the last 32 bytes of a guest page to the
+    /// scalar loop: the guest may start 16 bytes into a host page, as malloc's large blocks do.
+    #[test]
+    fn word_scan_stops_before_guard_page() {
+        let scan = case("word scan near a page boundary", |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, esi)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(ecx))?;
+            a.add(ecx, 4)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.xor(ebx, ebx)?;
+            a.ret()
+        });
+        // One scalar word, a complete vector, then four scalar words. A second vector would touch
+        // the unreadable page.
+        let first = END - 68;
+        scan_to_the_end(
+            scan,
+            "wordscan",
+            16,
+            [(first + 4 * 12, 1)].into_iter(),
+            [0, 1000, first],
+            [1, first + 4 * 13, 0, 0, first, DATA, STACK + 4, 0],
+        );
+    }
+
+    /// The words scan (llvm_scan.rs pair_prefix) reads ahead only within the first input's guest
+    /// page: the page after the match may be unreadable, where the guest's own loop never gets.
+    #[test]
+    fn a_words_scan_stays_in_its_page() {
+        let scan = case("a match just before an unreadable page", |a| {
             let mut head = a.create_label();
             let mut latch = a.create_label();
             let mut hit = a.create_label();
@@ -253,65 +365,17 @@ mod page {
             a.xor(ebx, ebx)?;
             a.ret()
         });
-        let region = lower_leaf(CODE, code);
-        let ll = llvm::module_tc(&[&region], &|_| None);
-        assert!(super::sites(&ll).iter().any(|s| s.kind == "words"), "{ll}");
-        let Some(m) = load(
-            &ll,
-            &stubs(&BTreeSet::new()),
-            "words_scan_page",
-            &[region.pc],
-        ) else {
-            return;
-        };
-        let len = END as usize + PAGE;
-        let base = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                len,
-                READ_WRITE,
-                PRIVATE_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(base as isize, -1, "mmap");
-        let end = unsafe { base.byte_add(END as usize) };
-        assert_eq!(end as usize & (PAGE - 1), 0);
-        assert_eq!(unsafe { mprotect(end, PAGE, 0) }, 0, "mprotect");
-        let write = |at: u32, v: u32| {
-            assert!(at <= END - 4);
-            unsafe {
-                base.byte_add(at as usize)
-                    .cast::<u32>()
-                    .write_unaligned(v.to_le())
-            };
-        };
         // 24 words to the page's end: one vector, then the scalar loop, which stops at the match
         // in word 19. A second vector would read the unreadable page.
         let first = END - 24 * 4;
-        for i in 0..20 {
-            write(first + 4 * i, u32::from(i == 19));
-            write(DATA + 4 * i, u32::from(i == 19));
-        }
-        write(STACK, DONE);
-        // Only its registers are used: the guest's memory is the mapping.
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-        for parallel in [0, 1] {
-            unsafe { *m.parallel = parallel };
-            ctx.cpu = CPU::default();
-            let r = &mut ctx.cpu.regs;
-            (r.eax, r.ebx, r.esi, r.edi, r.esp) = (0, 1000, first, DATA, STACK);
-            let st = unsafe {
-                (&raw mut ctx)
-                    .cast::<u8>()
-                    .add(std::mem::offset_of!(Context, cpu))
-            };
-            let x = unsafe { (m.fns[0])(st, base.cast(), CODE) };
-            assert_eq!(((x >> 32) as u32, x as u32), (ir::EXIT_RET, DONE), "{name}");
-            let r = &ctx.cpu.regs;
-            assert_eq!((r.eax, r.ebx), (19, 0), "{name}, parallel {parallel}");
-        }
-        assert_eq!(unsafe { munmap(base, len) }, 0, "munmap");
+        let at = 19 * 4;
+        scan_to_the_end(
+            scan,
+            "words",
+            0,
+            [(first + at, 1), (DATA + at, 1)].into_iter(),
+            [0, 1000, first],
+            [19, first + at, DATA + at, 0, first, DATA, STACK + 4, 0],
+        );
     }
 }

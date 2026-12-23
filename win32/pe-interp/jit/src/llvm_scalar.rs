@@ -168,14 +168,18 @@ impl Scalar {
             self.offset,
             self.size - 1
         );
+        // The scalar overlaps the checked stream interval iff its last
+        // byte is in [stream.start, stream.last + size - 1]. Test
+        // both ends via unsigned distance. An underflow exceeds 2^64 -
+        // 2^32, well above the span of a stream that passed stream_check.
         for (k, last) in &self.conflicts {
             let ptr = format!("%{tag}stream{k}");
+            let tail = last + u64::from(self.size - 1);
             let _ = writeln!(
                 lx.body,
-                "  {ptr}lastbyte = add i64 {ptr}end, {last}
-  {ptr}below = icmp ult i64 {ptr}lastbyte, %{tag}_begin
-  {ptr}above = icmp ugt i64 {ptr}start, %{tag}_lastbyte
-  {ptr}apart = or i1 {ptr}below, {ptr}above
+                "  {ptr}delta = sub i64 %{tag}_lastbyte, {ptr}start
+  {ptr}width = add i64 {ptr}size, {tail}
+  {ptr}apart = icmp ugt i64 {ptr}delta, {ptr}width
   {ptr}safe = and i1 {fits}, {ptr}apart"
             );
             fits = format!("{ptr}safe");

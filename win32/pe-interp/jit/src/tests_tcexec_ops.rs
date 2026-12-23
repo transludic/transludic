@@ -271,13 +271,15 @@ fn tc_qword_shift_imm() {
 /// psllq/psrlq by an xmm or m128 count: under 32, 32, past 32, 63, 64, a high half set, all ones.
 #[test]
 fn tc_qword_shift_count() {
-    let counts: [(u32, u32); 8] = [
+    let counts: [(u32, u32); 10] = [
         (0, 0),
         (5, 0),
+        (31, 0),
         (32, 0),
         (37, 0),
         (63, 0),
         (64, 0),
+        (0, 1),
         (1, 1),
         (0xffff_ffff, 0),
     ];
@@ -294,7 +296,10 @@ fn tc_qword_shift_count() {
                 a.psrlq(xmm2, xmm7)?;
                 a.psllq(xmm4, xmmword_ptr(edi + 0x180))?;
                 a.psrlq(xmm5, xmmword_ptr(edi + 0x180))?;
-                for (k, r) in [xmm1, xmm2, xmm4, xmm5].into_iter().enumerate() {
+                a.movaps(xmm6, xmm7)?;
+                a.psllq(xmm6, xmm6)?;
+                a.psrlq(xmm7, xmm7)?;
+                for (k, r) in [xmm1, xmm2, xmm4, xmm5, xmm6, xmm7].into_iter().enumerate() {
                     a.movups(xmmword_ptr(edi + 0x10 * k as u32), r)?;
                 }
                 a.ret()

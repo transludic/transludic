@@ -103,6 +103,34 @@ impl Default for BlockCache {
 }
 
 #[test]
+fn dispatch_cache_key_and_target() {
+    const PC: u32 = 0x1110;
+    let mut ctx = crate::test_context();
+    ctx.funcs = &[(PC, |_, pc| pc + 1)];
+    let slot = func_slot(PC);
+    // A matching key is insufficient when the slot has no entry yet.
+    ctx.func_cache[slot] = (PC, None);
+    assert_eq!(ctx.dispatch(PC), PC + 1);
+    // A stale target in a colliding slot must miss before dispatch.
+    ctx.func_cache[slot] = (PC + 1, Some(Target::Func(|_, _| 0, PC + 1)));
+    assert_eq!(ctx.dispatch(PC), PC + 1);
+    // A cached jump thunk enters the resolved PC.
+    ctx.func_cache[slot] = (PC, Some(Target::Func(|_, entry| entry, PC + 0x20)));
+    assert_eq!(ctx.dispatch(PC), PC + 0x20);
+    fn builtin(ctx: &mut Context) -> Cont {
+        ctx.pop32();
+        ctx.cpu.regs.eax = 42;
+        Cont(Context::return_from_x86, 0)
+    }
+    ctx.func_cache[slot] = (PC, Some(Target::Builtin(builtin)));
+    ctx.cpu.regs.esp = 0x8000;
+    ctx.push32(PC + 0x40);
+    assert_eq!(ctx.dispatch(PC), PC + 0x40);
+    assert_eq!(ctx.cpu.regs.eax, 42);
+    assert_eq!(ctx.cpu.regs.esp, 0x8000);
+}
+
+#[test]
 fn indirect_cache_keeps_block_and_function_continuations_distinct() {
     const FUNC: u32 = 0x1110;
     const BLOCK: u32 = 0x1210;
@@ -408,11 +436,14 @@ impl Context {
     #[inline(always)]
     pub fn dispatch(&mut self, pc: u32) -> u32 {
         // Fast path, inlined at every call site: a hit in the direct-mapped cache.
-        let slot = func_slot(pc);
-        match self.func_cache[slot] {
-            (cached, Some(Target::Func(f, entry))) if cached == pc => f(self, entry),
-            (cached, Some(Target::Builtin(b))) if cached == pc => self.run_builtin(pc, b),
-            _ => self.dispatch_slow(pc),
+        let (cached, target) = self.func_cache[func_slot(pc)];
+        if cached != pc {
+            return self.dispatch_slow(pc);
+        }
+        match target {
+            Some(Target::Func(f, entry)) => f(self, entry),
+            Some(Target::Builtin(b)) => self.run_builtin(pc, b),
+            None => self.dispatch_slow(pc),
         }
     }
 
