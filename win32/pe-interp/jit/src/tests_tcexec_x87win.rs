@@ -1581,6 +1581,7 @@ fn tc_balanced_x87_slot_rotation() {
             assert!(ll.contains("seriallive0 = phi double"));
             assert_eq!(ll.matches("load volatile double").count(), 3);
             assert_eq!(ll.matches("store volatile double").count(), 4);
+            assert_eq!(crate::tests_tcexec_parallel::copies(ll, "x87"), 1);
         },
     );
 }

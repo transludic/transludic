@@ -903,6 +903,8 @@ pub(crate) fn check_target(
     // Every precision-control test in every module a test compiles reads the runtime's PC force
     // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
     crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
+    // Every test of the scheduler's mode sends parallel guests to the copy that keeps each access.
+    crate::tests_tcexec_parallel::sites(&ll);
     inspect(&mut ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
@@ -7427,6 +7429,7 @@ fn tc_spilled_count() {
                 1
             );
             assert!(ll.contains("store volatile i8"));
+            assert_eq!(crate::tests_tcexec_parallel::copies(ll, "spill"), 1);
         },
     );
 }

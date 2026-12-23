@@ -101,6 +101,8 @@ mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
 #[cfg(test)]
+mod tests_tcexec_parallel;
+#[cfg(test)]
 mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_patch_flags;
