@@ -29,6 +29,42 @@ pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
     }
 }
 
+/// A short scalar loop carrying a product across successive byte reads.
+/// This is a cost hint only. Keep every guest load, test and wrapping
+/// pointer update in the loop and leave copies and polled loops alone.
+pub(super) fn byte_product(b: &Block, id: B) -> bool {
+    if b.ops.len() > 128 {
+        return false;
+    }
+    let (mut byte, mut back) = (None, None);
+    for op in &b.ops {
+        match op {
+            Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..) => {}
+            Op::Load { size: 1, addr, .. } if byte.is_none() => byte = Some(*addr),
+            Op::BrIf(_, Target::Block(e)) if back.is_none() && e.poll.is_none() && e.to == id => {
+                back = Some(e)
+            }
+            Op::Br(Target::Block(e)) if e.poll.is_none() && e.to != id => {}
+            _ => return false,
+        }
+    }
+    let (Some(addr), Some(back)) = (byte, back) else {
+        return false;
+    };
+    let Some((ptr, _)) = displacement(&b.ops, addr) else {
+        return false;
+    };
+    displacement(&b.ops, back.args[ptr as usize]) == Some((ptr, 1))
+        && back.args[..P_FLAGS as usize]
+            .iter()
+            .any(|&v| matches!(b.ops[v as usize], Op::Bin(Bin::Mul, ..)))
+}
+
 const MIN_ACCESSES: usize = 5;
 
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {

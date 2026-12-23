@@ -4680,6 +4680,91 @@ fn tc_inline_branchy_limits() {
 }
 
 #[test]
+fn tc_inline_byte_product() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.call(LEAF as u64)?;
+            a.set_label(&mut again)?;
+            a.add(eax, ebx)?;
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let body = |store| {
+        b(move |a| {
+            let mut again = a.create_label();
+            let mut done = a.create_label();
+            let mut exit = a.create_label();
+            a.movzx(eax, byte_ptr(esi))?;
+            a.test(eax, eax)?;
+            a.jz(done)?;
+            a.set_label(&mut again)?;
+            a.xor(ebx, eax)?;
+            a.imul_3(ebx, ebx, 33)?;
+            if store {
+                a.mov(dword_ptr(edi), ebx)?;
+            }
+            a.inc(esi)?;
+            a.movzx(eax, byte_ptr(esi))?;
+            a.test(eax, eax)?;
+            a.jnz(again)?;
+            a.set_label(&mut done)?;
+            a.test(ebp, ebp)?;
+            a.jz(exit)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut exit)?;
+            a.ret()
+        })
+    };
+    let emit = |leaf| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let plain = lower_leaf(LEAF, body(true));
+    let leaf = install_leaf(&mut ctx, LEAF, body(false));
+    let (ll, other) = (emit(&leaf), emit(&plain));
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1000_windows("));
+    assert!(!other.contains("define internal i64 @t_1000_windows("));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_byte_product", &[CODE]) else {
+        return;
+    };
+    for (entry, len, redirect, limit, target) in [
+        (CODE, 0, 0, 3, DONE),
+        (CODE, 1, 0, 3, DONE),
+        (CODE, 8, 0, 3, DONE),
+        (CODE, 9, 0, 3, DONE),
+        (CODE, 7, DONE - 4, 3, DONE - 4),
+        (CODE, 9, 0, 2, LEAF),
+        (CODE + 5, 0, 0, 3, DONE),
+    ] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.ebx = u32::MAX - 7;
+            ctx.cpu.regs.edx = 2;
+            ctx.cpu.regs.ebp = redirect;
+            for i in 0..len {
+                ctx.memory.write::<u8>(DATA + i, 0xff - i as u8);
+            }
+            ctx.memory.write::<u8>(DATA + len, 0);
+        }));
+    }
+}
+
+#[test]
 fn tc_inline_leaf_feeds_loop() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
