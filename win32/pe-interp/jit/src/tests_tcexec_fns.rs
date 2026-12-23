@@ -7429,6 +7429,93 @@ fn check_linked_call(
 }
 
 #[test]
+fn tc_inline_repeated_child() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = HELPER + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebx, 3)?;
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            a.add(eax, 1)?;
+            a.call(CHILD as u64)?;
+            a.add(eax, edx)?;
+            a.call(CHILD as u64)?;
+            a.ret()
+        }),
+    );
+    let child = install_leaf(
+        &mut ctx,
+        CHILD,
+        b(|a| {
+            a.mov(dword_ptr(edi), esi)?;
+            a.add(edx, eax)?;
+            a.ret()
+        }),
+    );
+    let emit = |inner: &ir::Region, resolve_child| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(HELPER, &helper), (CHILD, inner)].into(),
+            &|pc| (pc != CHILD || resolve_child).then(|| format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let mut split = child.clone();
+    split.split = true;
+    for ll in [emit(&split, true), emit(&child, false), emit(&caller, true)] {
+        assert!(!ll.contains("define internal i64 @t_1200("));
+    }
+    let ll = emit(&child, true);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1400("));
+    assert_eq!(ll.matches("call i64 @t_1400(ptr %leaf_regs").count(), 2);
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_repeated_child",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // Check depth rejection at either level and an aliased store
+    // redirecting either return. The normal path executes six calls.
+    for (limit, dest, target) in [
+        (2, DATA, HELPER),
+        (3, DATA, CHILD),
+        (4, DATA, DONE),
+        (5, STACK - 4, DATA),
+        (5, STACK - 8, DATA),
+    ] {
+        unsafe { *m.limit = limit };
+        for seed in [0, 0x7fff_ffff, u32::MAX] {
+            assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+                ctx.cpu.regs.edi = dest;
+                ctx.cpu.regs.esi = DATA;
+                ctx.cpu.regs.eax = seed;
+                ctx.cpu.regs.edx = 1;
+            }));
+        }
+    }
+}
+
+#[test]
 fn tc_inline_thread_base() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;

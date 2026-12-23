@@ -295,6 +295,39 @@ fn thread_leaf(r: &Region) -> bool {
             .all(|op| integer_op(op) || matches!(op, Op::LoadState(S_FS)))
 }
 
+/// A short integer helper that repeatedly calls the same leaf. Keep the
+/// helper's own depth frame and redirect handling. Only its child may
+/// run with a private register file. Forward edges bound the call count
+/// and exclude a loop inside the loop we are specializing.
+fn repeated_child(r: &Region) -> Option<(u32, usize)> {
+    if r.split || r.blocks.len() > 16 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+        return None;
+    }
+    let mut target = None;
+    let mut sites = 0;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.poll.is_none() && e.to as usize > i => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
+                Op::Call(c) if c.cont.is_some_and(|to| to as usize > i) => {
+                    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                        return None;
+                    };
+                    if pc == r.pc || target.replace(pc).is_some_and(|t| t != pc) {
+                        return None;
+                    }
+                    sites += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+    (2..=6).contains(&sites).then_some((target?, sites))
+}
+
 /// Inline repeated direct targets and small integer leaves. Include a
 /// guarded helper when a backward edge spans its call, as in a character
 /// output loop. Bound the cloned IR, and break ties by guest PC
@@ -351,6 +384,33 @@ pub(super) fn select<'a>(
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
+    let mut nested = None;
+    if !caller.split && caller.blocks.len() <= 128 {
+        for (&pc, blocks) in &sites {
+            let [site] = blocks.as_slice() else { continue };
+            if pc != caller.pc
+                && back_edges.iter().any(|range| range.contains(site))
+                && matches!(caller.blocks[*site].ops.last(), Some(Op::Call(c)) if c.cont.is_some())
+                && let Some(&parent) = by_pc.get(&pc)
+                && parent.pc == pc
+                && let Some((to, count)) = repeated_child(parent)
+                && to != caller.pc
+                && !sites.contains_key(&to)
+                && let Some(&child) = by_pc.get(&to)
+                && child.pc == to
+                && integer_leaf(child)
+                && resolve(pc) == Some(format!("tcc_{pc:x}"))
+                && resolve(to) == Some(format!("tcc_{to:x}"))
+            {
+                let cost = |r: &Region| r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+                let size = cost(parent) + count * cost(child);
+                if size <= 1024 {
+                    nested = Some((parent, child, size));
+                    break;
+                }
+            }
+        }
+    }
     for (pc, blocks) in sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
@@ -587,6 +647,15 @@ pub(super) fn select<'a>(
             break;
         }
     }
+    // Charge all copies to the extra budget. Neither endpoint may
+    // introduce an alwaysinline cycle or displace existing candidates.
+    if let Some((parent, child, size)) = nested
+        && size <= remaining
+        && leaves.len() + 2 <= limit
+        && !leaves.iter().any(|r| r.pc == parent.pc || r.pc == child.pc)
+    {
+        leaves.extend([parent, child]);
+    }
     // Keep one such wrapper alone. This also rules out cycles of
     // alwaysinline wrappers even with mutually recursive guest calls.
     if leaves.is_empty()
@@ -668,10 +737,15 @@ pub(super) fn forwardable(
     with_x87: bool,
     allow_divide: bool,
 ) -> Vec<u32> {
-    if leaves.is_empty()
-        || leaves.iter().any(|l| l.pc == r.pc)
-        || !independent_with(r, false, allow_divide)
-    {
+    if leaves.is_empty() || !independent_with(r, false, allow_divide) {
+        return Vec::new();
+    }
+    if leaves.iter().any(|l| l.pc == r.pc) {
+        if let Some((pc, _)) = repeated_child(r)
+            && leaves.iter().any(|l| l.pc == pc && integer_leaf(l))
+        {
+            return vec![pc];
+        }
         return Vec::new();
     }
     leaves
