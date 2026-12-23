@@ -651,9 +651,11 @@ fn recursive_x87_paths() {
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
             assert!(hot.contains("%vst = getelementptr inbounds i8, ptr %st"));
-            assert_eq!(hot.matches("pc_rc = and i32").count(), 2);
-            assert!(hot.contains("empty = icmp eq i32"));
-            assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+            // Only RET remains after recursion. The returned TOP and
+            // control word are never used for another fixed operation.
+            assert_eq!(hot.matches("pc_rc = and i32").count(), 1);
+            assert!(!hot.contains("empty = icmp eq i32"));
+            assert!(!hot.contains("rest = tail call i64 @t_1000_windows"));
             assert!(!hot.contains("call void @x87_slow_"));
         },
     );

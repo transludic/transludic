@@ -986,6 +986,63 @@ fn tc_x87_window_loop_with_setup_calls() {
 }
 
 #[test]
+fn tc_x87_integer_epilogue() {
+    for arithmetic in [false, true] {
+        let (name, body) = case("callee leaves a different x87 stack", move |a| {
+            let mut again = a.create_label();
+            a.push(ebx)?;
+            a.mov(ecx, 3)?;
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            a.fadd(dword_ptr(esi))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(qword_ptr(edi))?;
+            a.call((CODE + SPAN) as u64)?;
+            if arithmetic {
+                a.fld1()?;
+                a.fadd(dword_ptr(esi))?;
+                a.fstp(qword_ptr(edi + 8))?;
+            }
+            a.pop(ebx)?;
+            a.add(eax, 7)?;
+            a.ret()
+        });
+        let (_, callee) = case("change both control and TOP", |a| {
+            a.fldcw(word_ptr(esi + 4))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fld(qword_ptr(esi + 16))?;
+            a.fcom_2(st0, st1)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_integer_epilogue",
+            vec![fun(&name, body, vec![callee])],
+            16,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = if k < 8 { 8 } else { 3 };
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.memory.write::<f32>(DATA, 0.1);
+                    ctx.memory.write::<u16>(DATA + 4, [0x027f, 0x0a7f][k % 2]);
+                    ctx.memory.write::<f64>(DATA + 8, 0.0);
+                    ctx.memory.write::<f64>(DATA + 16, [-1.0, 0.0, 1.0, f64::NAN][k / 2 % 4]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(windows(hot), 0);
+                assert!(hot.contains("%valid_top = icmp"));
+                assert_eq!(hot.contains("empty = icmp eq i32"), arithmetic);
+                assert_eq!(hot.contains("rest = tail call i64 @t_1000_windows"), arithmetic);
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_after_call() {
     // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
     let _pc = crate::tests_exec::pc_scope(false);

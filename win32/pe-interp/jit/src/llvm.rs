@@ -2573,10 +2573,12 @@ impl Lx<'_> {
         }
         match c.cont {
             Some(cont) => {
-                // A fixed plan rechecks TOP after every guest call.
-                // Only arithmetic also depends on the control word, tested with the
-                // runtime's PC force ORed in, as the entry's hoisted guard.
-                if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0 {
+                // Recheck TOP and, for arithmetic, the control word before
+                // continuing a fixed plan. An integer epilogue preserves
+                // the callee's actual vector state on its way out.
+                if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0
+                    && !leaf::integer_epilogue(self.r, cont as usize)
+                {
                     let top = self.load_state(S_FTOP);
                     let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));

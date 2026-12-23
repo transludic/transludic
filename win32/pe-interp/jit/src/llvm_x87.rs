@@ -1427,6 +1427,12 @@ impl Lx<'_> {
     }
 
     fn fixed_ops(&mut self, plan: &Fixed, directed: Option<Precision>) {
+        // No fixed slots are used. In particular, do not overwrite a
+        // returning callee's real TOP with the plan's prediction.
+        if leaf::integer_epilogue(self.r, self.bi) {
+            self.ops(0..self.r.blocks[self.bi].ops.len(), None);
+            return;
+        }
         let source = self.ordinary_source().unwrap_or(self.bi);
         let (base, origin, mut top) = if plan.relative() {
             ("%origin", Some("%top"), plan.tops[source])
