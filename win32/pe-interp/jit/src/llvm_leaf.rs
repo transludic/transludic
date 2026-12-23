@@ -744,10 +744,25 @@ impl Lx<'_> {
         } else {
             "%st"
         };
+        // An inlined guarded helper may reach the dispatcher. A nested
+        // call enters its skipped frame itself. A direct tail jump uses
+        // a real child frame, as on the non-recursive path.
+        let recursive = self.self_loop.is_some();
+        let publish = recursive && self.leaves.iter().any(|l| l.pc == pc && guarded(l));
+        let (dp, restore) = if recursive {
+            ("%depth_ptr".to_string(), "%outer".to_string())
+        } else {
+            (format!("{me}dp"), format!("{me}depth"))
+        };
         if !leaf {
             let _ = writeln!(
                 self.body,
-                "  {me}deeper = add i32 {me}depth, 1\n  store i32 {me}deeper, ptr {me}dp, align 4, !tbaa !9"
+                "  {me}deeper = add i32 {me}depth, 1\n  store i32 {me}deeper, ptr {dp}, align 4, !tbaa !9"
+            );
+        } else if publish {
+            let _ = writeln!(
+                self.body,
+                "  store i32 {me}depth, ptr {dp}, align 4, !tbaa !9"
             );
         }
         let args = if self
@@ -820,10 +835,10 @@ impl Lx<'_> {
             self.body,
             "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]{extra}"
         );
-        if !leaf {
+        if !leaf || publish {
             let _ = writeln!(
                 self.body,
-                "  store i32 {me}depth, ptr {me}dp, align 4, !tbaa !9"
+                "  store i32 {restore}, ptr {dp}, align 4, !tbaa !9"
             );
         }
     }

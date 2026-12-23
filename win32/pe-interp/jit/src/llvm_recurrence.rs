@@ -351,14 +351,15 @@ pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<
                         dead_flags,
                     });
                 }
-                // An inlined integer leaf with only RET exits cannot
-                // observe private depth. Its call still checks the logical
-                // depth and can return to an older recursive frame.
+                // A return-only integer leaf cannot observe private depth.
+                // A guarded integer helper can observe it on a nested call
+                // or tail exit, so call_primary publishes the real depth.
                 Op::Call(c)
                     if c.cont.is_some()
                         && matches!(b.ops[c.exit.pc as usize], Op::Const(pc)
                             if pc != r.pc && pc != c.exit.next && leaves.iter().any(|l|
-                                l.pc == pc && vec_mask(l) == 0 && leaf::inline_return(l))) =>
+                                l.pc == pc && vec_mask(l) == 0
+                                && (leaf::inline_return(l) || leaf::guarded_body(l, true)))) =>
                 {
                     helper = true;
                 }

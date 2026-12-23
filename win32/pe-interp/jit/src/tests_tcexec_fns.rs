@@ -9618,3 +9618,157 @@ fn tc_recursive_compare_merges() {
         }
     }
 }
+
+#[test]
+fn tc_recursive_guarded_helpers() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = CODE + 2 * SPAN;
+    fn child(ctx: &mut Context, _: u32) -> u32 {
+        // Record the sequence of real depths visible to this callback.
+        ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_mul(17).wrapping_add(ctx.depth);
+        let pc = ctx.pop32();
+        let target = std::mem::take(&mut ctx.cpu.regs.edx);
+        if target == 0 {
+            return pc;
+        }
+        if target != DATA {
+            // A redirect to the recursive caller skips the current
+            // activation, plus the helper's return PC for a nested CALL.
+            ctx.cpu.regs.esp += if ctx.cpu.regs.esi == 1 { 4 } else { 8 };
+        }
+        target
+    }
+    for tail in [false, true] {
+        let mut caller = lower_leaf(
+            CODE,
+            b(|a| {
+                let mut entry = a.create_label();
+                let mut done = a.create_label();
+                let mut again = a.create_label();
+                a.set_label(&mut entry)?;
+                a.test(ecx, ecx)?;
+                a.jz(done)?;
+                a.dec(ecx)?;
+                a.call(entry)?;
+                a.mov(ebx, 2)?;
+                a.set_label(&mut again)?;
+                a.call(HELPER as u64)?;
+                a.dec(ebx)?;
+                a.jnz(again)?;
+                a.call(HELPER as u64)?;
+                a.set_label(&mut done)?;
+                a.ret()
+            }),
+        );
+        let helper = lower_leaf(
+            HELPER,
+            b(move |a| {
+                let mut done = a.create_label();
+                let mut jump = a.create_label();
+                a.test(esi, esi)?;
+                a.jz(done)?;
+                if tail {
+                    a.cmp(esi, 1)?;
+                    a.je(jump)?;
+                }
+                a.call(CHILD as u64)?;
+                a.ret()?;
+                if tail {
+                    a.set_label(&mut jump)?;
+                    a.jmp(CHILD as u64)?;
+                }
+                a.set_label(&mut done)?;
+                a.inc(eax)?;
+                a.ret()
+            }),
+        );
+        let next = caller
+            .blocks
+            .iter()
+            .find_map(|b| match b.ops.last()? {
+                ir::Op::Call(c) if matches!(b.ops[c.exit.pc as usize], ir::Op::Const(CODE)) => {
+                    Some(c.exit.next)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let emit = |r: &ir::Region| {
+            let resolve = |pc| Some(format!("tcc_{pc:x}"));
+            let by_pc = [(CODE, r), (HELPER, &helper)].into();
+            llvm::module_tc_linked(r, &by_pc, &resolve, false, &Default::default()).0
+        };
+        let fast = emit(&caller);
+        assert!(fast.contains("%active = alloca"));
+        assert_eq!(fast.contains("call i32 @tcir_call_nested("), !tail);
+        let glue = stubs(&[CHILD].into());
+        let Some(a) = load(&fast, &glue, "tc_recursive_guarded", &[CODE]) else {
+            return;
+        };
+        caller.entries.retain(|&(pc, _)| pc == CODE);
+        let plain = emit(&caller);
+        assert!(!plain.contains("%active = alloca"));
+        let Some(real) = load(&plain, &glue, "tc_guarded_frames", &[CODE]) else {
+            return;
+        };
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            &[],
+            &[(CHILD, child)],
+        );
+        for (mode, target) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (1, DATA),
+            (2, DATA),
+            (1, next),
+            (2, next),
+        ] {
+            if !tail && mode == 1 {
+                continue;
+            }
+            for n in [0, 1, 2, 4] {
+                if target == next && n < 2 {
+                    continue;
+                }
+                for limit in [2, 3, 4, 5, 6, u32::MAX] {
+                    let mut run = |m: &Loaded| {
+                        init(&mut ctx, 0);
+                        ctx.depth = 2;
+                        ctx.unwinding = false;
+                        ctx.cpu.regs.ecx = n;
+                        ctx.cpu.regs.eax = 0;
+                        ctx.cpu.regs.esi = mode;
+                        ctx.cpu.regs.edx = target;
+                        unsafe { *m.limit = limit };
+                        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                        (ctx.depth, ctx.unwinding, out(&ctx, pc))
+                    };
+                    let got = run(&a);
+                    assert_eq!(
+                        got,
+                        run(&real),
+                        "tail {tail}, mode {mode}, target {target:x}, n {n}, limit {limit}"
+                    );
+                    if limit == u32::MAX && target == 0 {
+                        let mut expected = 0u32;
+                        for depth in (3..3 + n).rev() {
+                            for _ in 0..3 {
+                                expected = if mode == 0 {
+                                    expected + 1
+                                } else {
+                                    expected.wrapping_mul(17).wrapping_add(depth)
+                                };
+                            }
+                        }
+                        assert_eq!(got.2.regs[0], expected);
+                    }
+                }
+            }
+        }
+    }
+}
