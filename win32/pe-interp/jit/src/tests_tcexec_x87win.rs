@@ -4158,3 +4158,79 @@ fn tc_x87_independent_sums() {
         );
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_memory_products() {
+    for (native, shift, flags) in [
+        (false, 0, false),
+        (true, 0, false),
+        (true, 8, false),
+        (true, 0, true),
+    ] {
+        let (name, body) = case("add products to a row", move |a| {
+            let mut again = a.create_label();
+            a.fldcw(word_ptr(DATA + 432))?;
+            a.set_label(&mut again)?;
+            for i in 0..4 {
+                a.fld(qword_ptr(esi + i * 16))?;
+                a.fmul(qword_ptr(edx))?;
+                a.fadd(qword_ptr(edi + i * 8))?;
+                a.fstp(qword_ptr(edi + i * 8 + shift))?;
+            }
+            a.add(esi, 64)?;
+            a.add(edi, 32)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            if !flags {
+                a.xor(eax, eax)?;
+            }
+            a.ret()
+        });
+        let values = [
+            0.25,
+            -0.0,
+            f64::INFINITY,
+            f64::from_bits(1),
+            f64::from_bits(0x7ff0_0000_0000_0042),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_memory_products",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let variant = k / values.len();
+                    let base = DATA + (k % 2) as u32;
+                    ctx.cpu.regs.esi = base;
+                    // A store can change either factor of the next product.
+                    ctx.cpu.regs.edi = base + [256, 16, 17][variant % 3];
+                    ctx.cpu.regs.edx = base + [200, 16, 17][variant % 3];
+                    ctx.cpu.regs.ecx = 3;
+                    ctx.cpu.fpu.st_top = [8, 3, 8, 8][variant / 3];
+                    let cw = [0x027f, 0x027f, 0x007f, 0x0e7f][variant / 3];
+                    ctx.memory.write::<u16>(DATA + 432, cw);
+                    for i in 0..46 {
+                        ctx.memory.write::<f64>(base + i * 8, 1.0 + i as f64);
+                    }
+                    ctx.memory.write::<f64>(base, values[k % values.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("x87loop"));
+                assert_eq!(
+                    hot.matches("asm \"addsd ").count(),
+                    if native && shift == 0 { 4 } else { 0 }
+                );
+                assert_eq!(
+                    hot.matches("ptr elementtype(double) align 1").count(),
+                    if native && shift == 0 && !flags { 4 } else { 0 }
+                );
+            },
+        );
+    }
+}

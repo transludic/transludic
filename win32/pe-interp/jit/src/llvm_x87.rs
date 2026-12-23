@@ -310,7 +310,34 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
             *count += 1;
         }
     }
-    sums >= 2 && differences >= 2
+    if differences != 0 || sums < 3 {
+        return sums >= 2 && differences >= 2;
+    }
+    // A second common shape is a row of destination += x * y.
+    // The final ADDSD already quiets the result. Keep both loads of
+    // every product, as either may alias a preceding destination.
+    let mut fp = ops.iter().filter_map(|op| match op {
+        Op::X87(x) => Some(*x),
+        _ => None,
+    });
+    while let Some(load) = fp.next() {
+        let (
+            X87::LoadF64(_),
+            Some(X87::Arith(FOp::Mul, 0, FSrc::Mem64(_))),
+            Some(X87::Arith(FOp::Add, 0, FSrc::Mem64(add))),
+            Some(X87::StoreF64(store)),
+            Some(X87::Pop),
+        ) = (load, fp.next(), fp.next(), fp.next(), fp.next())
+        else {
+            return false;
+        };
+        if !ranges::displacement(ops, add)
+            .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // FST m64 followed by FSTP ST(i) saves the same result to memory
