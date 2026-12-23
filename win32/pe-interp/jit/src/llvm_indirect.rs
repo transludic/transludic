@@ -485,7 +485,7 @@ impl Lx<'_> {
     }
 
     pub(super) fn delayed_indirect(&self) -> bool {
-        self.flag_callbacks.get(self.bi) == Some(&true)
+        self.late_call_flags.get(self.bi) == Some(&true)
             && !self.indirect.is_empty()
             && self.late.contains_key(&self.bi)
     }
@@ -497,9 +497,14 @@ impl Lx<'_> {
         // A loop backedge is emitted after this block. Record each
         // cold use so it can receive its own flag expression once that
         // edge is known. Sharing one expression hoists it above the switch.
-        if (self.private_regs || self.delayed_indirect())
+        let direct = self.private_regs
+            && self.forward_arithmetic
+            && self.late_call_flags.get(self.bi) == Some(&true)
+            && self.late.contains_key(&self.bi);
+        let indirect = (self.private_regs || self.delayed_indirect())
             && !self.indirect.is_empty()
-            && self.vmask == 0
+            && self.vmask == 0;
+        if (direct || indirect)
             && matches!(
                 self.r.blocks[self.bi].ops[flags as usize],
                 Op::Param(P_FLAGS)

@@ -7978,11 +7978,20 @@ fn check_x87_leaf_top(arithmetic: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let caller = b(|a| {
+    let caller = b(move |a| {
         let mut again = a.create_label();
         let mut next = a.create_label();
         a.fld1()?;
         a.set_label(&mut again)?;
+        if arithmetic {
+            // The return address push overwrites this operand. A
+            // blocked call must still compare the original value.
+            let mut safe = a.create_label();
+            a.cmp(ebx, dword_ptr(esp - 4))?;
+            a.jb(safe)?;
+            a.mov(ebx, edi)?;
+            a.set_label(&mut safe)?;
+        }
         a.fld1()?;
         a.call(HELPER as u64)?;
         // Between the first call and the next x87 operation, both
@@ -8062,6 +8071,7 @@ fn check_x87_leaf_top(arithmetic: bool) {
     assert!(!emit(&missing).contains("div_resume"));
     if arithmetic {
         assert!(ll.contains("!range !{i16 0, i16 1, i16 512, i16 513}"));
+        assert!(ll.contains("_cold0_late") && ll.contains("_saved = phi i32"));
         // A raw saved register can be stale after a private call.
         // A second use outside the guarded select rejects forwarding.
         let mut observer = regions[0].clone();
@@ -8109,6 +8119,11 @@ fn check_x87_leaf_top(arithmetic: bool) {
                 }
                 ctx.depth = 3;
                 ctx.unwinding = false;
+                if arithmetic {
+                    // The common input lies between the return PC and
+                    // the old stack word. Exercise the other edge too.
+                    ctx.cpu.regs.ebx = if cw == 0x037f { u32::MAX } else { 0x0100_0000 };
+                }
                 ctx.cpu.regs.edi = u32::from(!redirect);
                 ctx.cpu.regs.ebp = d;
                 ctx.cpu.regs.ecx = 2;

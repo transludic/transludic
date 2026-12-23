@@ -182,7 +182,7 @@ struct Lx<'a> {
     cold_flags: Vec<usize>,
     /// Loop latch for each call in a chain of private integer callbacks.
     private_callbacks: &'a [Option<B>],
-    flag_callbacks: &'a [bool],
+    late_call_flags: &'a [bool],
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
@@ -3853,6 +3853,31 @@ fn xmm_paths(r: &Region) -> XmmPaths {
     }
 }
 
+/// Only a call that receives the flag parameter unchanged can
+/// reconstruct it exclusively on the depth or dispatch failure.
+fn call_flag_only(ops: &[Op], c: &Call) -> bool {
+    if !matches!(
+        ops[c.exit.state[P_FLAGS as usize] as usize],
+        Op::Param(P_FLAGS)
+    ) {
+        return false;
+    }
+    // An earlier branch can feed another delayed flag PHI directly
+    // from this block's incoming flag word.
+    let mut uses = 0;
+    for op in ops {
+        if matches!(op, Op::BrIf(..) | Op::Br(_)) {
+            return false;
+        }
+        x87win::inputs(op, |v| {
+            if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
+                uses += 1;
+            }
+        });
+    }
+    uses == 1
+}
+
 fn emit_with<'a>(
     out: &mut String,
     r: &'a Region,
@@ -3914,38 +3939,18 @@ fn emit_with<'a>(
     // in this caller may need to run a nested call on the real Context.
     let integer_sites = sites.filter(|_| vec_mask(r) == 0);
     let mut private_callbacks = Vec::new();
-    let mut flag_callbacks = Vec::new();
+    let mut late_call_flags = Vec::new();
     if let Some(sites) = integer_sites {
         private_callbacks.resize(r.blocks.len(), None);
-        flag_callbacks.resize(r.blocks.len(), false);
+        late_call_flags.resize(r.blocks.len(), false);
         let mut next_call = vec![None; r.blocks.len()];
         for (&bi, bodies) in sites {
             if let Some(Op::Call(c)) = r.blocks[bi].ops.last()
                 && let Some(next) = c.cont
                 && next as usize > bi
-                && matches!(
-                    r.blocks[bi].ops[c.exit.state[P_FLAGS as usize] as usize],
-                    Op::Param(P_FLAGS)
-                )
             {
-                // A sole use in CALL lets the two kinds of cold exit
-                // each materialize the flags without a dominating copy.
-                let ops = &r.blocks[bi].ops;
-                // An earlier branch can feed another delayed flag PHI
-                // directly from this block's incoming flag word.
-                if ops.iter().any(|op| matches!(op, Op::BrIf(..) | Op::Br(_))) {
-                    continue;
-                }
-                let mut uses = 0;
-                for op in ops {
-                    x87win::inputs(op, |v| {
-                        if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
-                            uses += 1;
-                        }
-                    });
-                }
-                flag_callbacks[bi] = uses == 1;
-                if uses == 1 && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
+                late_call_flags[bi] = call_flag_only(&r.blocks[bi].ops, c);
+                if late_call_flags[bi] && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
                     next_call[bi] = Some(next as usize);
                 }
             }
@@ -3971,6 +3976,21 @@ fn emit_with<'a>(
                 }
             }
         }
+    } else if arithmetic {
+        // A fixed x87 loop also has cold flag consumers. A direct
+        // call to a private leaf needs the flags only on rejection.
+        late_call_flags = r
+            .blocks
+            .iter()
+            .map(|b| {
+                let Some(Op::Call(c)) = b.ops.last() else {
+                    return false;
+                };
+                c.cont.is_some()
+                    && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if forwarded.contains(&t))
+                    && call_flag_only(&b.ops, c)
+            })
+            .collect();
     }
     if callbacks || arithmetic {
         // Match the runtime layout for the complete x87 state. TOP is
@@ -4414,7 +4434,7 @@ windows:"#,
             forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
-            flag_callbacks: &flag_callbacks,
+            late_call_flags: &late_call_flags,
             forward_arithmetic: arithmetic,
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),

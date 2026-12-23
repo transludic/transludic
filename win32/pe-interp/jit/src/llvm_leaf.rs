@@ -1018,9 +1018,9 @@ impl Lx<'_> {
             && self.integer_leaf
             && self.r.blocks.len() >= 3
             && returns_flags(target);
-        // Forward callbacks need incoming flags only on a depth failure
-        // or a miss in the dispatch cache.
-        let forward = to > self.bi && self.flag_callbacks.get(to) == Some(&true);
+        // A forward call can need incoming flags only on a depth
+        // failure or a miss in the dispatch cache.
+        let forward = to > self.bi && self.late_call_flags.get(to) == Some(&true);
         if to >= self.bi && !returning && !forward {
             return;
         }
