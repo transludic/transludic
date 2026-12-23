@@ -39,6 +39,22 @@ fn scalar(op: &Op) -> bool {
     }
 }
 
+// Repeated single-precision accumulator spills can also be reduced
+// to the last store in a checked copy of a loop.
+fn float_sum(ops: &[Op], bi: usize) -> bool {
+    let mut spills = ops.iter().filter(|op| {
+        matches!(op, Op::Store { size: 4, val, .. }
+            if matches!(ops[*val as usize], Op::X87(X87::St0F32)))
+    });
+    spills.nth(2).is_some()
+        && ops
+            .iter()
+            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+        && ops
+            .iter()
+            .any(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 0, _))))
+}
+
 /// A normal entry to this function has no possible result except EXIT_RET.
 /// In particular, reject guard exits, polls, traps, nested calls, counting
 /// and helpers that could observe the Context. The scalar x87 rounding
@@ -677,7 +693,7 @@ pub(super) fn select<'a>(
             && r.blocks
                 .iter()
                 .enumerate()
-                .any(|(i, b)| x87win::sum_loop(&b.ops, i))
+                .any(|(i, b)| x87win::sum_loop(&b.ops, i) || float_sum(&b.ops, i))
             && eligible(r)
         {
             candidates.push((n, cost, true, r));

@@ -6168,11 +6168,12 @@ fn tc_inline_round_leaf() {
 
 #[test]
 fn tc_inline_loop_accumulator() {
-    check_loop_accumulator(false);
-    check_loop_accumulator(true);
+    check_loop_accumulator(false, false);
+    check_loop_accumulator(false, true);
+    check_loop_accumulator(true, false);
 }
 
-fn check_loop_accumulator(stack: bool) {
+fn check_loop_accumulator(stack: bool, single: bool) {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -6193,7 +6194,7 @@ fn check_loop_accumulator(stack: bool) {
             if stack {
                 a.add(esp, 20)?;
             } else {
-                a.add(edi, 8)?;
+                a.add(edi, if single { 4 } else { 8 })?;
             }
             a.dec(edx)?;
             a.jnz(again)?;
@@ -6221,15 +6222,23 @@ fn check_loop_accumulator(stack: bool) {
                 a.mov(eax, dword_ptr(esp + 20))?;
             }
             a.set_label(&mut inner)?;
-            for d in [0, 8, 16] {
-                a.fld(qword_ptr(esi + d))?;
-                a.fmul(qword_ptr(ebx + d))?;
-                a.fadd_2(st0, st1)?;
-                a.fst(qword_ptr(edi))?;
+            let stride = if single { 4 } else { 8 };
+            for d in [0, stride, 2 * stride] {
+                if single {
+                    a.fld(dword_ptr(esi + d))?;
+                    a.fmul(dword_ptr(ebx + d))?;
+                    a.fadd_2(st0, st1)?;
+                    a.fst(dword_ptr(edi))?;
+                } else {
+                    a.fld(qword_ptr(esi + d))?;
+                    a.fmul(qword_ptr(ebx + d))?;
+                    a.fadd_2(st0, st1)?;
+                    a.fst(qword_ptr(edi))?;
+                }
                 a.fstp(st1)?;
             }
-            a.add(esi, 24)?;
-            a.add(ebx, 24)?;
+            a.add(esi, stride * 3)?;
+            a.add(ebx, stride * 3)?;
             a.dec(ecx)?;
             a.jnz(inner)?;
             a.fstp(st0)?;
@@ -6251,8 +6260,10 @@ fn check_loop_accumulator(stack: bool) {
     assert!(!emit(true).0.contains(&entry));
     assert!(!plain.contains("!llvm.loop !16"));
     assert_eq!(
-        native.as_ref().unwrap().matches("!llvm.loop !16").count(),
-        usize::from(!stack)
+        native
+            .as_ref()
+            .map_or(0, |ir| ir.matches("!llvm.loop !16").count()),
+        usize::from(!stack && !single)
     );
     if stack {
         let callee = |s: &str| s.split_once(&entry).unwrap().1.contains("b0_base6fits");
@@ -6286,7 +6297,12 @@ fn check_loop_accumulator(stack: bool) {
                         ctx.cpu.regs.edi = dst;
                         ctx.cpu.regs.eax = 0xfeed_ace0;
                         for i in 0..24 {
-                            ctx.memory.write::<f64>(DATA + i * 8, i as f64 - 7.25);
+                            if single {
+                                ctx.memory.write::<f32>(DATA + i * 4, i as f32 - 7.25);
+                                ctx.memory.write::<f32>(DATA + 96 + i * 4, i as f32 + 1.5);
+                            } else {
+                                ctx.memory.write::<f64>(DATA + i * 8, i as f64 - 7.25);
+                            }
                         }
                     }));
                 }
