@@ -2,7 +2,7 @@
 //! divide's own function just passes through (deusex-web issue 2444, codexrev11): the handler and
 //! the code after it must see the leaf's value. ESI is that register, and the handler
 //! (`DivMode::Resume`) writes 9 at ESI + 0x34, then goes on after the divide. Compared with the
-//! interpreter and with where that write must land.
+//! interpreter and with where that write must land. At the end: a divide helper that restarts.
 
 use std::collections::BTreeSet;
 
@@ -13,7 +13,8 @@ use crate::llvm;
 use crate::tests_exec::Asm;
 use crate::tests_tcexec::{DivMode, with_div_mode};
 use crate::tests_tcexec_fns::{
-    CODE, DATA, DONE, SPAN, b, diff, init, install_leaf, interp_until, load, out, stubs,
+    CODE, DATA, DONE, SPAN, STACK, b, check_linked_call, diff, init, install_leaf, interp_until,
+    load, out, stubs,
 };
 
 const LEAF: u32 = CODE + SPAN;
@@ -265,5 +266,94 @@ fn divide_error_before_the_return_after_an_x87_leaf() {
         }
         let leaf = x87_leaf((!always).then_some(edx));
         check(NAME, caller, leaf, 0, &runs);
+    }
+}
+
+/// A helper with frame registers of its own divides EDX:EAX in two steps and stores through a
+/// pointer. Its first block checks ESP once for the seven stack accesses before its divide, and starts over in the
+/// helper's cold copy where they pass address 0: that call must pass the frame on (deusex-web
+/// issue 2944; the loader compares the arguments). 5 * 2^32 + 8 by 3 is 1 * 2^32 + AAAAAAADh, and
+/// 1 remains (Intel SDM vol. 2A DIV).
+#[test]
+fn a_private_divide_helper_whose_stack_wraps() {
+    const OUT: u32 = DATA + 0x80;
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = b(|a| {
+        for i in 0..2 {
+            // Without pushes: the interpreter's debug build has overflow checks on those.
+            a.sub(esp, 24)?;
+            for (k, argument) in [5, 8, 3, OUT + 12 * i].into_iter().enumerate() {
+                a.mov(dword_ptr(esp + 4 * k as i32), argument)?;
+            }
+            a.call(LEAF as u64)?;
+            a.add(esp, 24)?;
+        }
+        a.ret()
+    });
+    let helper = b(|a| {
+        let mut store = a.create_label();
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.push(ebp)?;
+        a.mov(eax, dword_ptr(esp + 20))?;
+        a.mov(ecx, dword_ptr(esp + 28))?;
+        a.mov(ebx, dword_ptr(esp + 32))?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.mov(esi, eax)?;
+        a.mov(eax, dword_ptr(esp + 24))?;
+        a.div(ecx)?;
+        a.jmp(store)?;
+        a.set_label(&mut store)?;
+        a.mov(dword_ptr(ebx), eax)?;
+        a.mov(dword_ptr(ebx + 4), esi)?;
+        a.mov(dword_ptr(ebx + 8), edx)?;
+        a.pop(ebp)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    let regions = [
+        install_leaf(&mut ctx, CODE, caller),
+        install_leaf(&mut ctx, LEAF, helper),
+    ];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let plan = Default::default();
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
+    // The cold copy takes the frame, and the check of ESP calls that copy.
+    for shape in [
+        format!("@t_{LEAF:x}_windows(ptr %st, ptr %leaf_regs, ptr %mem, i32 %pc_in)"),
+        format!("b0_resume = tail call i64 @t_{LEAF:x}_windows("),
+    ] {
+        assert!(ll.contains(&shape), "{shape}\n{ll}");
+    }
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "divide_wraps", &[CODE]) else {
+        return;
+    };
+    // The second time the helper runs at FFFFFFF4h, and its last two arguments are at 0 and 4.
+    for start in [STACK, 0x10] {
+        let interpreted = check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+            let r = &mut ctx.cpu.regs;
+            (r.ebx, r.esi, r.edi, r.ebp) = (0x1111, 0x2222, 0x3333, 0x4444);
+            r.esp = start;
+            ctx.memory.write::<u32>(start, DONE);
+            for i in 0..6 {
+                ctx.memory.write::<u32>(OUT + 4 * i, 0);
+            }
+        });
+        assert!(!interpreted, "ESP {start:#x}");
+        let got = [0, 4, 8, 12, 16, 20].map(|o| ctx.memory.read::<u32>(OUT + o));
+        assert_eq!(
+            got,
+            [0xaaaa_aaad, 1, 1, 0xaaaa_aaad, 1, 1],
+            "ESP {start:#x}"
+        );
+        let r = &ctx.cpu.regs;
+        let saved = (r.ebx, r.esi, r.edi, r.ebp, r.esp);
+        assert_eq!(saved, (0x1111, 0x2222, 0x3333, 0x4444, start + 4));
     }
 }
