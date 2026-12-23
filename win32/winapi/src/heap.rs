@@ -7,7 +7,10 @@ use std::cell::RefCell;
 use runtime::Memory;
 
 mod lfh;
+mod nodes;
 mod walk;
+
+use nodes::{FreeNode, Nodes};
 
 /// A heap: blocks carved from segments of guest memory. It starts with one segment and, when
 /// a block doesn't fit, maps another (at least `grow` bytes) wherever the guest memory has
@@ -404,12 +407,7 @@ impl Heap {
         if header & BINNED != 0 {
             return None;
         }
-        let f = self.freelist.borrow();
-        let i = f.nodes.partition_point(|n| n.addr <= at);
-        if i.checked_sub(1)
-            .and_then(|j| f.nodes.get(j))
-            .is_some_and(|n| n.range().contains(&at))
-        {
+        if self.freelist.borrow().nodes.containing(at).is_some() {
             return None;
         }
         Some(LiveBlock::Regular { header, segment })
@@ -710,7 +708,7 @@ impl Heap {
         if k == 0 {
             return;
         }
-        let Some(i) = segments
+        let Some(node) = segments
             .get(k)
             .and_then(|r| Self::empty_segment_node(&f, r))
         else {
@@ -718,18 +716,17 @@ impl Heap {
         };
         drop(segments);
         drop(f);
-        self.release_empty_segment(k, i, large);
+        self.release_empty_segment(k, node, large);
     }
 
-    /// The index of the free list node that is all of grown segment `r` (it is empty).
-    fn empty_segment_node(f: &FreeList, r: &std::ops::Range<u32>) -> Option<usize> {
+    /// The free list node that is all of grown segment `r` (it is empty).
+    fn empty_segment_node(f: &FreeList, r: &std::ops::Range<u32>) -> Option<FreeNode> {
         let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
         let size = r.end.saturating_sub(first) & !SLACK;
-        let i = f.nodes.partition_point(|n| n.addr < first);
         f.nodes
-            .get(i)
-            .is_some_and(|n| n.addr == first && n.size == size)
-            .then_some(i)
+            .starting_at(first)
+            .map(|(_, n)| n)
+            .filter(|n| n.size == size)
     }
 
     /// A grown segment of a HeapCreate heap with nothing left in it but one free block is given
@@ -744,7 +741,7 @@ impl Heap {
     // block's is released at once: Windows' large blocks are regions of their own, heap.c 737),
     // and a release takes back the doubling of the next segment's size.
     #[inline(never)]
-    fn release_empty_segment(&self, k: usize, i: usize, large: bool) {
+    fn release_empty_segment(&self, k: usize, node: FreeNode, large: bool) {
         let mut segments = self.segments.borrow_mut();
         let Some(r) = segments.get(k).cloned() else {
             return;
@@ -765,9 +762,10 @@ impl Heap {
             );
             return;
         }
-        let size = f.nodes.get(i).map_or(0, |n| n.size);
-        f.nodes.remove(i);
-        f.size = f.size.saturating_sub(size);
+        if let Some((pos, _)) = f.nodes.starting_at(node.addr) {
+            f.nodes.remove(pos);
+        }
+        f.size = f.size.saturating_sub(node.size);
         segments.remove(k);
         drop(f);
         drop(segments);
@@ -794,7 +792,7 @@ impl Heap {
 /// blocks go back into the list when an allocation would otherwise fail.
 #[derive(Default)]
 struct FreeList {
-    nodes: Vec<FreeNode>,
+    nodes: Nodes,
     /// Exact block size divided by ALIGN. At most BIN_MAX / ALIGN + 1
     /// entries, allocated only through the largest size freed so far.
     bins: Vec<Vec<u32>>,
@@ -845,8 +843,10 @@ impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
         let start = addr + (4u32.wrapping_sub(addr) & SLACK);
         let size = (size - (start - addr)) & !SLACK;
+        let mut nodes = Nodes::default();
+        nodes.insert(nodes.lower_bound(start), FreeNode { addr: start, size });
         FreeList {
-            nodes: vec![FreeNode { addr: start, size }],
+            nodes,
             bins: Default::default(),
             large: Default::default(),
             base: addr,
@@ -895,12 +895,11 @@ impl FreeList {
                 0
             }
         };
-        let i = match self
+        let (pos, free) = match self
             .nodes
-            .iter()
-            .position(|f| f.size >= size.saturating_add(pad(f.addr)))
+            .first_fit(size, |f| f.size >= size.saturating_add(pad(f.addr)))
         {
-            Some(i) => i,
+            Some(found) => found,
             None if !self.bins.is_empty() => {
                 for addrs in std::mem::take(&mut self.bins) {
                     for a in addrs {
@@ -913,31 +912,30 @@ impl FreeList {
             }
             None => return None,
         };
-        let free = self.nodes.get_mut(i)?;
         let gap = pad(free.addr);
         // (The fit check above: gap + size <= free.size.)
         let addr = free.addr.wrapping_add(gap);
-        let rest = free.size.saturating_sub(gap).saturating_sub(size);
+        let rest = FreeNode {
+            addr: addr.wrapping_add(size),
+            size: free.size.saturating_sub(gap).saturating_sub(size),
+        };
         if gap > 0 {
             // The pad stays a free block (a multiple of 8, as blocks are) before this one, and
             // what follows the block, if anything, is one after it.
-            free.size = gap;
-            if rest > 0 {
-                self.nodes.insert(
-                    i.saturating_add(1),
-                    FreeNode {
-                        addr: addr.wrapping_add(size),
-                        size: rest,
-                    },
-                );
+            self.nodes.set(
+                pos,
+                FreeNode {
+                    addr: free.addr,
+                    size: gap,
+                },
+            );
+            if rest.size > 0 {
+                self.nodes.insert(self.nodes.next(pos), rest);
             }
+        } else if rest.size > 0 {
+            self.nodes.set(pos, rest);
         } else {
-            free.size = rest;
-            // (size <= free.size: the fit check.)
-            free.addr = free.addr.wrapping_add(size);
-            if free.size == 0 {
-                self.nodes.remove(i);
-            }
+            self.nodes.remove(pos);
         }
         let end = addr.wrapping_add(size);
         if end > self.top {
@@ -973,15 +971,20 @@ impl FreeList {
             return false;
         };
         loop {
-            let i = self.nodes.partition_point(|n| n.addr < end);
             let mut cur = end;
-            if let Some(n) = self.nodes.get_mut(i).filter(|n| n.addr == end) {
+            if let Some((pos, n)) = self.nodes.starting_at(end) {
                 if n.size >= need {
                     // (n.size >= need, and the node lies in guest memory.)
-                    n.addr = n.addr.wrapping_add(need);
-                    n.size = n.size.wrapping_sub(need);
-                    if n.size == 0 {
-                        self.nodes.remove(i);
+                    if n.size == need {
+                        self.nodes.remove(pos);
+                    } else {
+                        self.nodes.set(
+                            pos,
+                            FreeNode {
+                                addr: n.addr.wrapping_add(need),
+                                size: n.size.wrapping_sub(need),
+                            },
+                        );
                     }
                     let top = at.wrapping_add(new_block);
                     if top > self.top {
@@ -1058,58 +1061,43 @@ impl FreeList {
     /// Return the block with its header at `addr` to the sorted list, coalescing.
     fn release(&mut self, mem: &mut Memory, addr: u32) {
         let size = mem.read::<u32>(addr) & !SLACK;
-        let insert_index = self.nodes.partition_point(|n| n.addr <= addr);
-        if insert_index > 0 && self.nodes[insert_index - 1].range().contains(&addr) {
+        let at = self.nodes.upper_bound(addr);
+        let before = self.nodes.prev(at);
+        let prev = before.and_then(|pos| self.nodes.get(pos));
+        if prev.is_some_and(|prev| prev.range().contains(&addr)) {
             // address is within already free block
             log::warn!("ignoring double free");
             return;
         }
-
-        let mut joined = false;
-        if insert_index > 0 {
-            // Check if merging with earlier block.
-            let prev_i = insert_index - 1;
-            let prev = &mut self.nodes[prev_i];
-            if prev.addr + prev.size == addr {
-                prev.size += size;
-                joined = true;
-            }
+        // The block joins the free node that ends where it starts, the one that starts where it
+        // ends, or both; else it is a node of its own.
+        let mut free = FreeNode { addr, size };
+        let mut joined = None;
+        if let (Some(pos), Some(prev)) = (before, prev)
+            && prev.addr + prev.size == addr
+        {
+            free = FreeNode {
+                addr: prev.addr,
+                size: prev.size + size,
+            };
+            joined = Some(pos);
         }
-
-        if insert_index < self.nodes.len() {
-            // Check if merging with later block.
-            let next = &mut self.nodes[insert_index];
-            if addr + size == next.addr {
-                if joined {
-                    let next_size = next.size;
-                    let prev = &mut self.nodes[insert_index - 1];
-                    prev.size += next_size;
-                    self.nodes.remove(insert_index);
-                } else {
-                    next.addr -= size;
-                    next.size += size;
-                    joined = true;
+        match self.nodes.get(at) {
+            Some(next) if addr + size == next.addr => {
+                free.size += next.size;
+                match joined {
+                    Some(pos) => {
+                        self.nodes.set(pos, free);
+                        self.nodes.remove(at);
+                    }
+                    None => self.nodes.set(at, free),
                 }
             }
+            _ => match joined {
+                Some(pos) => self.nodes.set(pos, free),
+                None => self.nodes.insert(at, free),
+            },
         }
-
-        if !joined {
-            let free = FreeNode { addr, size };
-            self.nodes.insert(insert_index, free);
-        }
-    }
-}
-
-/// Entry in the FreeList.
-#[derive(Debug)]
-struct FreeNode {
-    addr: u32,
-    size: u32,
-}
-
-impl FreeNode {
-    fn range(&self) -> std::ops::Range<u32> {
-        self.addr..self.addr + self.size
     }
 }
 
@@ -1294,7 +1282,7 @@ mod tests {
     /// - the sum of region sizes equals the total size of blocks freed so far
     ///   (including their headers).
     fn check_invariants(free: &FreeList, freed_bytes: u32) {
-        for n in &free.nodes {
+        for n in free.nodes.iter() {
             assert!(n.size > 0, "zero-size free region {n:?}");
             assert!(n.addr >= BASE, "region {n:?} below heap");
             assert!(
@@ -1303,7 +1291,7 @@ mod tests {
             );
         }
         let mut prev: Option<&FreeNode> = None;
-        for n in &free.nodes {
+        for n in free.nodes.iter() {
             if let Some(p) = prev {
                 assert!(
                     p.addr + p.size < n.addr,
