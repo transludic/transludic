@@ -428,8 +428,12 @@ impl Lx<'_> {
 
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
         let plan = self.loops.get(self.bi)?.as_ref()?;
-        if plan.scalar.as_ref().is_some_and(|slot| slot.forwards(i)) {
-            return Some(format!("%range{}_held", self.bi));
+        if let Some(value) = plan
+            .scalar
+            .as_ref()
+            .and_then(|slot| slot.forwarded(i, self.bi))
+        {
+            return Some(value);
         }
         let source = *plan.forwarded.get(&i)?;
         // The raw SSA load is available only inside one straight-line
@@ -537,11 +541,15 @@ impl Lx<'_> {
         // advance irregularly or have no usable bound at all.
         if let Some(Some(Loop {
             bounds: Bounds::Streams(streams),
+            scalar,
             ..
         })) = self.loops.get(bi)
         {
             for &k in streams.keys() {
                 self.linear_base(k);
+            }
+            if let Some(slot) = scalar {
+                slot.preload(&mut self.body, bi);
             }
             return;
         }

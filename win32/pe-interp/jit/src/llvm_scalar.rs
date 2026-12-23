@@ -12,24 +12,12 @@ pub(super) struct Scalar {
     conflicts: BTreeMap<u32, u64>,
     loads: Vec<usize>,
     stores: Vec<usize>,
+    group: Option<Group>,
 }
 
 impl Scalar {
     pub(super) fn analyze(ops: &[Op], back: &Edge, streams: &BTreeMap<u32, Span>) -> Option<Self> {
-        Self::select(ops, back, streams, false).or_else(|| Self::select(ops, back, streams, true))
-    }
-
-    fn select(
-        ops: &[Op],
-        back: &Edge,
-        streams: &BTreeMap<u32, Span>,
-        stores: bool,
-    ) -> Option<Self> {
-        let mut slot = None;
-        let mut selected = Vec::new();
-        let mut conflicts = BTreeMap::new();
-        let mut crossed = false;
-        let mut reloads = 0;
+        let mut accesses = Vec::new();
         // Every iteration executes the whole prefix. No helper, early
         // exit, extra store or barrier may precede the unique back edge.
         for (i, op) in ops.iter().enumerate() {
@@ -56,6 +44,27 @@ impl Scalar {
                 Op::BrIf(_, Target::Block(ref e)) if e.to == back.to => break,
                 _ => return None,
             };
+            accesses.push((i, addr, size, write));
+        }
+        let mut slot = Self::select(ops, back, streams, &accesses, false)
+            .or_else(|| Self::select(ops, back, streams, &accesses, true))?;
+        slot.group = Group::analyze(ops, back, streams, &accesses, &slot);
+        Some(slot)
+    }
+
+    fn select(
+        ops: &[Op],
+        back: &Edge,
+        streams: &BTreeMap<u32, Span>,
+        accesses: &[(usize, V, u8, bool)],
+        stores: bool,
+    ) -> Option<Self> {
+        let mut slot = None;
+        let mut selected = Vec::new();
+        let mut conflicts = BTreeMap::new();
+        let mut crossed = false;
+        let mut reloads = 0;
+        for &(i, addr, size, write) in accesses {
             if write != stores {
                 // Before the first scalar store any read is harmless.
                 if stores && selected.is_empty() {
@@ -100,11 +109,31 @@ impl Scalar {
             offset,
             size,
             conflicts,
+            group: None,
         })
     }
 
-    pub(super) fn forwards(&self, i: usize) -> bool {
-        self.loads.contains(&i)
+    pub(super) fn forwarded(&self, i: usize, bi: usize) -> Option<String> {
+        if self.loads.contains(&i) {
+            return Some(format!("%range{bi}_held"));
+        }
+        self.group.as_ref()?.loads.get(&i)?;
+        Some(format!("%b{bi}_group{i}"))
+    }
+
+    pub(super) fn preload(&self, out: &mut String, bi: usize) {
+        let Some(group) = &self.group else {
+            return;
+        };
+        let ty = if self.size == 4 { "i32" } else { "double" };
+        for (&i, &(k, offset)) in &group.loads {
+            let name = format!("%b{bi}_group{i}");
+            let _ = writeln!(
+                out,
+                "  {name}ptr = getelementptr i8, ptr %b{bi}_base{k}, i64 {offset}
+  {name} = load {ty}, ptr {name}ptr, align 1, !tbaa !4"
+            );
+        }
     }
 
     pub(super) fn redundant_store(&self, i: usize) -> bool {
@@ -157,6 +186,128 @@ impl Scalar {
             );
             fits = format!("{ptr}safe");
         }
+        if let Some(group) = &self.group {
+            fits = group.check(lx, tag, e, fits);
+        }
         fits
+    }
+}
+
+/// Gather an unrolled map's lane inputs before its stores. Each lane
+/// writes only its own output and does not read any preceding output.
+/// This lets SLP pack the original operations, with no reassociation.
+struct Group {
+    from: u32,
+    to: u32,
+    stride: i32,
+    loads: BTreeMap<usize, (u32, i32)>,
+    // A compiler may substitute dst + (src - dst) for a source address.
+    relation: Option<(u32, i32)>,
+}
+
+impl Group {
+    fn analyze(
+        ops: &[Op],
+        back: &Edge,
+        streams: &BTreeMap<u32, Span>,
+        accesses: &[(usize, V, u8, bool)],
+        slot: &Scalar,
+    ) -> Option<Self> {
+        if slot.loads.len() < 4 || streams.len() != 2 || slot.conflicts.len() != 1 {
+            return None;
+        }
+        let &to = slot.conflicts.keys().next()?;
+        let &from = streams.keys().find(|&&k| k != to)?;
+        let stride = streams[&to].stride;
+        let step = i32::from(slot.size);
+        if streams.values().any(|span| {
+            span.stride != stride
+                || span
+                    .hi
+                    .checked_sub(span.lo)
+                    .and_then(|n| n.checked_add(step))
+                    != Some(stride)
+        }) {
+            return None;
+        }
+        let mut loads = BTreeMap::new();
+        let mut relation = None;
+        let mut lane = 0;
+        for &(i, addr, size, write) in accesses {
+            if slot.loads.contains(&i) {
+                continue;
+            }
+            if size != slot.size || lane > stride - step {
+                return None;
+            }
+            let dst = (to, streams[&to].lo + lane);
+            let src = (from, streams[&from].lo + lane);
+            let place = displacement(ops, addr);
+            if write {
+                if place != Some(dst) {
+                    return None;
+                }
+                lane += step;
+            } else if place == Some(dst) || place == Some(src) {
+                loads.insert(i, place?);
+            } else {
+                // Both bases advance equally. A checked identity on the
+                // first trip holds modulo 2^32 on all following trips.
+                let Op::Bin(Bin::Add, a, b) = ops[addr as usize] else {
+                    return None;
+                };
+                let ((k, x), (l, y)) = (displacement(ops, a)?, displacement(ops, b)?);
+                let delta = if k == to {
+                    l
+                } else if l == to {
+                    k
+                } else {
+                    return None;
+                };
+                if displacement(ops, back.args[delta as usize]) != Some((delta, 0)) {
+                    return None;
+                }
+                let test = (delta, x.wrapping_add(y).wrapping_sub(src.1));
+                if *relation.get_or_insert(test) != test {
+                    return None;
+                }
+                loads.insert(i, src);
+            }
+        }
+        (lane == stride).then_some(Self {
+            from,
+            to,
+            stride,
+            loads,
+            relation,
+        })
+    }
+
+    fn check(&self, lx: &mut Lx, tag: &str, e: &Edge, mut fits: String) -> String {
+        let (from, to, stride) = (self.from, self.to, self.stride);
+        if let Some((k, bias)) = self.relation {
+            let arg = |k: u32| lx.val(e.args[k as usize]);
+            let (a, b, c) = (arg(k), arg(to), arg(from));
+            let _ = writeln!(
+                lx.body,
+                "  %{tag}_index = add i32 {a}, {b}
+  %{tag}_address = add i32 %{tag}_index, {bias}
+  %{tag}_same = icmp eq i32 %{tag}_address, {c}
+  %{tag}_related = and i1 {fits}, %{tag}_same"
+            );
+            fits = format!("%{tag}_related");
+        }
+        // The two checked streams have the same stride. Only the
+        // ordering within one trip changes, so test one pair of chunks.
+        let _ = writeln!(
+            lx.body,
+            "  %{tag}_src_end = add i64 %{tag}stream{from}start, {stride}
+  %{tag}_dst_end = add i64 %{tag}stream{to}start, {stride}
+  %{tag}_before = icmp ule i64 %{tag}_src_end, %{tag}stream{to}start
+  %{tag}_after = icmp ule i64 %{tag}_dst_end, %{tag}stream{from}start
+  %{tag}_apart = or i1 %{tag}_before, %{tag}_after
+  %{tag}_group = and i1 {fits}, %{tag}_apart"
+        );
+        format!("%{tag}_group")
     }
 }

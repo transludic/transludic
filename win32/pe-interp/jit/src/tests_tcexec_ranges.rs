@@ -841,3 +841,76 @@ fn counted_x87_scalar_store() {
         );
     }
 }
+
+#[test]
+fn counted_x87_unrolled_inputs() {
+    for (name, derived, observed) in [
+        ("packed_f64", false, false),
+        ("derived_f32", true, false),
+        ("prior_output", false, true),
+    ] {
+        let size = if derived { 4 } else { 8 };
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            for j in 0..4i32 {
+                if derived {
+                    a.fld(dword_ptr(ebx))?;
+                    if j == 1 {
+                        a.fmul(dword_ptr(edi + edx + 4))?;
+                    } else {
+                        a.fmul(dword_ptr(esi + 4 * j))?;
+                    }
+                    a.fadd(dword_ptr(edi + 4 * j))?;
+                    a.fstp(dword_ptr(edi + 4 * j))?;
+                } else {
+                    a.fld(qword_ptr(ebx))?;
+                    a.fmul(qword_ptr(esi + 8 * j))?;
+                    let k = if observed && j == 1 { 0 } else { j };
+                    a.fadd(qword_ptr(edi + 8 * k))?;
+                    a.fstp(qword_ptr(edi + 8 * j))?;
+                }
+            }
+            a.add(esi, 4 * size)?;
+            a.add(edi, 4 * size)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        // Disjoint, one byte of overlap at either end, a cascading
+        // overlap within a trip and between trips, and a wrong index.
+        let delta = [128, 1 - 4 * size, 4 * size - 1, size, 4 * size, 128];
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            2 * delta.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.esi = DATA + 0x60;
+                    ctx.cpu.regs.edi = ctx.cpu.regs.esi.wrapping_add_signed(delta[k / 2]);
+                    ctx.cpu.regs.edx = ctx.cpu.regs.esi.wrapping_sub(ctx.cpu.regs.edi)
+                        + if k / 2 + 1 == delta.len() { 4 } else { 0 };
+                    ctx.cpu.regs.ebx = DATA + 0x18;
+                    for j in 0..64 {
+                        if derived {
+                            ctx.memory.write::<f32>(DATA + 8 * j, 1.25);
+                            ctx.memory.write::<f32>(DATA + 8 * j + 4, 2.0);
+                        } else {
+                            ctx.memory.write::<f64>(DATA + 8 * j, 1.25 + j as f64);
+                        }
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("_group = and i1"), !observed);
+                assert_eq!(hot.contains("_related = and i1"), derived);
+            },
+        );
+    }
+}
