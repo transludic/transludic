@@ -3924,3 +3924,56 @@ fn descending_byte_lookup_bases() {
         );
     }
 }
+
+#[test]
+fn unrolled_byte_lookup_displacements() {
+    for bias in [0, 1i32 << 20] {
+        let (name, code) = case("byte lookup displacements", move |a| {
+            let mut top = a.create_label();
+            a.mov(ebp, 2)?;
+            a.set_label(&mut top)?;
+            for j in (0..8).rev() {
+                a.movzx(eax, byte_ptr(esi + bias + j))?;
+                a.mov(ah, dh)?;
+                a.mov(al, byte_ptr(ebx + eax))?;
+                a.mov(byte_ptr(edi + bias + j), al)?;
+                a.add(edx, ecx)?;
+            }
+            a.add(esi, 8)?;
+            a.add(edi, 8)?;
+            a.dec(ebp)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        check_ir(
+            "unrolled_byte_lookup_displacements",
+            vec![fun(&name, code, vec![])],
+            16,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // In the second case both additions wrap to low
+                    // memory. Both copies must observe aliased stores.
+                    ctx.cpu.regs.esi = (DATA + 32).wrapping_sub(bias as u32);
+                    ctx.cpu.regs.edi =
+                        (DATA + [0, 31, 32, 33][k / 2 % 4]).wrapping_sub(bias as u32);
+                    ctx.cpu.regs.ebx = DATA;
+                    ctx.cpu.regs.edx = 0;
+                    ctx.cpu.regs.ecx = 1;
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<u8>(DATA + i, ((i ^ k as u32) & 15) as u8);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, ordinary) = ll.split_once("define internal i64").unwrap();
+                assert!(hot.contains("_base4fits"));
+                assert!(hot.contains("_base5fits"));
+                assert!(hot.contains("label %b1_wrap"));
+                assert!(!ordinary.contains("_base4fits"));
+            },
+        );
+    }
+}

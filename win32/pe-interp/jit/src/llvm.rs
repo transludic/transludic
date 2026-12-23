@@ -4326,7 +4326,7 @@ fn conditional_move_loop(r: &Region) -> Option<MoveLoop> {
 /// supply arbitrary upper bits. In the primary copy LLVM sees the
 /// original index initialization and can remove the masks and merges
 /// on each successive lookup. This is a cost hint only.
-fn byte_index_loop(r: &Region) -> bool {
+fn byte_index_loop(r: &Region) -> Option<usize> {
     for (i, b) in r.blocks.iter().enumerate() {
         let partial = |index: V| {
             matches!(b.ops[index as usize], Op::Bin(Bin::Or, keep, _)
@@ -4344,13 +4344,13 @@ fn byte_index_loop(r: &Region) -> bool {
                     }
                 }
                 Op::BrIf(_, Target::Block(ref edge)) if edge.to as usize <= i && lookups >= 4 => {
-                    return true;
+                    return Some(i);
                 }
                 _ => {}
             }
         }
     }
-    false
+    None
 }
 
 /// The dispatch switch supplies arbitrary input registers to every loop
@@ -4375,7 +4375,7 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && (conditional_move_loop(r).is_some()
             || ranges::lookup_loop(r, entry).is_some()
             || reduce::Exchange::find(r, entry).is_some()
-            || byte_index_loop(r))
+            || byte_index_loop(r).is_some())
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -5443,6 +5443,22 @@ windows:"#,
         EntryMode::Primary(entry) if vmask == 0 => ranges::lookup_loop(r, entry),
         _ => None,
     };
+    // A primary integer lookup can contain several already-unrolled
+    // accesses per pointer. Check the displacements once at the header.
+    let byte_latch = match mode {
+        EntryMode::Primary(_)
+            if vmask == 0
+                && !guarded_regs
+                && !borrowed_check
+                && !r.split
+                && r.blocks
+                    .iter()
+                    .all(|b| !matches!(b.ops.last(), Some(Op::Call(_)))) =>
+        {
+            byte_index_loop(r)
+        }
+        _ => None,
+    };
     let byte_bases = lookup_loop
         .filter(|_| !guarded_regs && !borrowed_check)
         .and_then(|edge| ranges::ByteBases::find(r, edge));
@@ -5672,15 +5688,16 @@ windows:"#,
                 vec_copy(&mut lx.body, lx.vmask, true, &format!("b{bi}_vin"));
             }
         }
-        if matches!(mode, EntryMode::Primary(i) if i == bi)
-            && r.blocks.len() == 2
-            && lx.vmask == 0
-            && lx.tail.is_none()
-            && recurrence.is_none()
-            // A wrap can resume the multi-entry copy only at native
-            // depth. It cannot abandon pending local continuations.
-            && self_loop.is_none()
-            && ranges::stack_frame(&r.blocks[bi])
+        if byte_latch == Some(bi)
+            || (matches!(mode, EntryMode::Primary(i) if i == bi)
+                && r.blocks.len() == 2
+                && lx.vmask == 0
+                && lx.tail.is_none()
+                && recurrence.is_none()
+                // A wrap can resume the multi-entry copy only at native
+                // depth. It cannot abandon pending local continuations.
+                && self_loop.is_none()
+                && ranges::stack_frame(&r.blocks[bi]))
         {
             lx.check_displacements();
         }
