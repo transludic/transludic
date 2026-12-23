@@ -221,8 +221,27 @@ pub(super) fn store_chain(ops: &[Op]) -> bool {
                 return false;
             }
             let mut uses = following(ops, *i);
-            matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
-                && matches!(uses.next(), Some(Op::X87(X87::Arith(_, 0, _))))
+            if !matches!(uses.next(), Some(Op::X87(X87::StoreF64(_)))) {
+                return false;
+            }
+            match uses.next() {
+                Some(Op::X87(X87::Arith(_, 0, _))) => true,
+                // A non-popping FST can keep a scaled result in ST(1)
+                // while ST(0) collects the next terms. FADDP consumes
+                // the saved result, so quiet it in the multiply.
+                Some(Op::X87(X87::LoadF64(_)))
+                    if matches!(op, Op::X87(X87::Arith(FOp::Mul, 0, _))) =>
+                {
+                    matches!(
+                        uses.find(|op| !matches!(
+                            op,
+                            Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(_)))
+                        )),
+                        Some(Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0))))
+                    ) && matches!(uses.next(), Some(Op::X87(X87::Pop)))
+                }
+                _ => false,
+            }
         })
         .nth(1)
         .is_some()

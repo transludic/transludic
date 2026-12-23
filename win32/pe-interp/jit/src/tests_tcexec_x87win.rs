@@ -1256,6 +1256,60 @@ fn tc_x87_native_mixed_updates() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_scaled_stores() {
+    for native in [false, true] {
+        let (name, body) = case("store a scaled sum and add the next group", |a| {
+            a.fld(qword_ptr(esi))?;
+            for i in 0..3 {
+                a.fmul(qword_ptr(esi + 8))?;
+                a.fst(qword_ptr(edi + 8 * i))?;
+                a.fld(qword_ptr(esi + 16))?;
+                a.fadd(qword_ptr(esi + 24))?;
+                a.faddp(st1, st0)?;
+            }
+            a.fmul(qword_ptr(esi + 8))?;
+            a.fstp(qword_ptr(edi + 24))?;
+            a.ret()
+        });
+        let values = [
+            1.25,
+            -0.0,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0012),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_scaled_stores",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    for (i, value) in [values[k / 12], 0.25, 0.75, -0.5].into_iter().enumerate() {
+                        ctx.memory.write::<f64>(DATA + 8 * i as u32, value);
+                    }
+                    if k / 6 % 2 == 1 {
+                        ctx.cpu.regs.edi = DATA + 16;
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(
+                    hot.matches(r#"call double asm "mulsd "#).count(),
+                    if native { 4 } else { 0 }
+                );
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_intermediates() {
     let values = [
         1.25,
