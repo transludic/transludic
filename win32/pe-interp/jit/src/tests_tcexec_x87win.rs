@@ -2557,7 +2557,7 @@ fn tc_x87_directed_exact_sums() {
         (1.0, 1.0, f32::from_bits(0x7fc0_0012), 1.0),
     ];
     let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
-    for shape in 0..7 {
+    for shape in 0..8 {
         let (name, body) = case(
             "check dependent directed sums before observing them",
             move |a| {
@@ -2572,21 +2572,31 @@ fn tc_x87_directed_exact_sums() {
                 a.fmul(dword_ptr(esi + 12))?;
                 a.faddp(st1, st0)?;
                 a.fld(st0)?;
-                a.fsub(dword_ptr(esi + 16))?;
+                if shape == 7 {
+                    a.fadd(dword_ptr(esi + 16))?;
+                } else {
+                    a.fsub(dword_ptr(esi + 16))?;
+                }
                 if shape == 5 {
                     a.fst(dword_ptr(edi + 12))?;
                 }
                 a.fxch(st0, st1)?;
                 a.fsubr(dword_ptr(esi + 20))?;
                 a.fld(st1)?;
-                a.fadd_2(st0, st1)?;
+                if shape == 7 {
+                    a.fsub_2(st0, st1)?;
+                } else {
+                    a.fadd_2(st0, st1)?;
+                }
                 match shape {
                     1 => a.fmul(dword_ptr(esi + 4))?, // requires a corrected input
                     2 => a.fcom(dword_ptr(esi))?,
                     3 => a.fst(dword_ptr(edi + 12))?,
                     _ => (),
                 }
-                a.fsub(dword_ptr(esi + 24))?;
+                if shape != 7 {
+                    a.fsub(dword_ptr(esi + 24))?;
+                }
                 a.fstp(dword_ptr(edi))?;
                 a.fstp(dword_ptr(edi + 4))?;
                 a.fnstsw(ax)?;
@@ -2618,10 +2628,14 @@ fn tc_x87_directed_exact_sums() {
             |ll| {
                 // In shape 3 the first four adds precede the split at
                 // FST. Splitting after just two in shape 5 is too short.
-                let eligible = matches!(shape, 0 | 1 | 3 | 6);
+                let eligible = matches!(shape, 0 | 1 | 3 | 6 | 7);
                 assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
                 if eligible {
-                    assert!(ll.contains("widechopsamea = fcmp oeq double"));
+                    assert_eq!(
+                        ll.contains("widechopsamea = fcmp oeq <2 x double>"),
+                        shape == 7
+                    );
+                    assert_eq!(ll.contains("widechopsamea = fcmp oeq double"), shape != 7);
                     assert!(!ll.contains("wideupsamea"));
                     let fast = ll
                         .split_once("chop53:")

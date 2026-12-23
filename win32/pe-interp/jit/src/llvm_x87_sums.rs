@@ -79,30 +79,7 @@ impl Stack {
             return;
         }
         let from = lx.cur.clone();
-        let mut exact = "true".to_owned();
-        // For a bounded sum, one of the two FastTwoSum subtractions
-        // recovers an operand minus the exact rounding error. If both
-        // inverses match, the error is zero. Ordered equality rejects
-        // NaNs and infinities (at least one inverse would be inf-inf).
-        // Equality treats +/-0 alike, but the result is the actual
-        // nearest sum with its sign preserved, as in directed_result.
-        for Sum { me, a, b, op, .. } in &sums {
-            let (inv, pair) = if *op == FOp::Add {
-                ("fsub", format!("{me}r, {a}"))
-            } else {
-                ("fadd", format!("{a}, {me}r"))
-            };
-            let _ = writeln!(
-                lx.body,
-                "  {me}left = {inv} double {me}r, {b}
-  {me}right = fsub double {pair}
-  {me}samea = fcmp oeq double {a}, {me}left
-  {me}sameb = fcmp oeq double {b}, {me}right
-  {me}both = and i1 {me}samea, {me}sameb
-  {me}same = and i1 {exact}, {me}both"
-            );
-            exact = format!("{me}same");
-        }
+        let exact = Sum::exact(lx, &sums);
         let slow = lx.fresh("correct_sums");
         let end = lx.fresh("join_sums");
         let _ = writeln!(
@@ -155,5 +132,72 @@ impl Stack {
                 *value = format!("%{name}");
             }
         }
+    }
+}
+
+impl Sum {
+    // For a bounded sum, one of the two FastTwoSum subtractions
+    // recovers an operand minus the exact rounding error. If both
+    // inverses match, the error is zero. Ordered equality rejects
+    // NaNs and infinities (at least one inverse would be inf-inf).
+    // Equality treats +/-0 alike, but the result is the actual
+    // nearest sum with its sign preserved, as in directed_result.
+    fn exact(lx: &mut Lx, sums: &[Self]) -> String {
+        // Group adjacent checks by operation. The sums themselves stay
+        // in guest order. Reducing two independent lanes as we go avoids
+        // transposes and packing individual i1 flags into a wider mask.
+        let add = |sum: &Self| sum.op == FOp::Add;
+        let paired = sums.len() >= 4
+            && sums.len().is_multiple_of(2)
+            && sums.chunks_exact(2).all(|p| add(&p[0]) == add(&p[1]));
+        let (width, ty, mask, initial) = if paired {
+            (2, "<2 x double>", "<2 x i1>", "<i1 true, i1 true>")
+        } else {
+            (1, "double", "i1", "true")
+        };
+        let mut exact = initial.to_owned();
+        for chunk in sums.chunks(width) {
+            let me = &chunk[0].me;
+            let mut lanes = |name: &str, value: fn(&Self) -> String| {
+                let first = value(&chunk[0]);
+                if !paired {
+                    return first;
+                }
+                let second = value(&chunk[1]);
+                let _ = writeln!(
+                    lx.body,
+                    "  {me}{name}0 = insertelement {ty} poison, double {first}, i32 0
+  {me}{name} = insertelement {ty} {me}{name}0, double {second}, i32 1"
+                );
+                format!("{me}{name}")
+            };
+            let a = lanes("va", |s| s.a.clone());
+            let b = lanes("vb", |s| s.b.clone());
+            let r = lanes("vr", |s| format!("{}r", s.me));
+            let (inv, pair) = if add(&chunk[0]) {
+                ("fsub", format!("{r}, {a}"))
+            } else {
+                ("fadd", format!("{a}, {r}"))
+            };
+            let _ = writeln!(
+                lx.body,
+                "  {me}left = {inv} {ty} {r}, {b}
+  {me}right = fsub {ty} {pair}
+  {me}samea = fcmp oeq {ty} {a}, {me}left
+  {me}sameb = fcmp oeq {ty} {b}, {me}right
+  {me}both = and {mask} {me}samea, {me}sameb
+  {me}same = and {mask} {exact}, {me}both"
+            );
+            exact = format!("{me}same");
+        }
+        if paired {
+            let name = lx.fresh("sum_mask");
+            let _ = writeln!(
+                lx.body,
+                "  %{name} = bitcast {mask} {exact} to i2\n  %{name}_all = icmp eq i2 %{name}, -1"
+            );
+            return format!("%{name}_all");
+        }
+        exact
     }
 }
