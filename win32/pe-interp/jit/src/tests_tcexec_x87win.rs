@@ -1517,13 +1517,96 @@ fn tc_x87_native_sqrt_inputs() {
     }
 }
 
+#[test]
+fn tc_x87_forward_divide() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+
+    // Either IDIV can fault. Its handler can replace registers or push
+    // onto the x87 stack and change rounding. Exercise both resumed
+    // branches and make any replay of the pre-fault stores observable.
+    for (mode, exact) in [
+        (DivMode::Resume, false),
+        (DivMode::Push, false),
+        (DivMode::Push, true),
+    ] {
+        let (name, body) = case("division before conditional floating point work", |a| {
+            let mut init = a.create_label();
+            let mut divide = a.create_label();
+            let mut again = a.create_label();
+            a.not(dword_ptr(esi))?;
+            a.cdq()?;
+            a.idiv(ebx)?;
+            a.test(ebp, 1)?;
+            a.jz(init)?;
+            a.not(dword_ptr(esi + 4))?;
+            a.set_label(&mut init)?;
+            a.fld1()?;
+            a.jmp(divide)?;
+            a.set_label(&mut divide)?;
+            a.not(dword_ptr(esi + 8))?;
+            a.cdq()?;
+            a.idiv(edi)?;
+            a.fsin()?;
+            a.fld(st0)?;
+            a.fstp(st0)?;
+            a.test(ebp, 2)?;
+            a.jz(again)?;
+            a.not(dword_ptr(esi + 12))?;
+            a.set_label(&mut again)?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(qword_ptr(esi + 24))?;
+            a.ret()
+        });
+        with_div_mode(mode, || {
+            check_ir(
+                "tc_x87_forward_divide",
+                vec![fun(&name, body, vec![])],
+                48,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.fpu.st_top = 8;
+                        ctx.cpu.fpu.control = if k < 24 { 0x027f } else { 0x0f7f };
+                        ctx.cpu.regs.eax = 27;
+                        ctx.cpu.regs.ecx = 3;
+                        ctx.cpu.regs.esi = DATA;
+                        ctx.cpu.regs.ebp = (k / 2 % 4) as u32;
+                        ctx.cpu.regs.ebx = if k / 8 % 3 == 1 { 0 } else { 3 };
+                        ctx.cpu.regs.edi = if k / 8 % 3 == 2 { 0 } else { 2 };
+                        ctx.memory.write::<f64>(DATA + 16, 0.125);
+                    },
+                    ..Hooks::none()
+                },
+                exact,
+                |ll| {
+                    let hot = ll.split("define internal").next().unwrap();
+                    assert_eq!(hot.contains("div_fast"), !exact);
+                    if !exact {
+                        assert_eq!(hot.matches("call i32 @tcir_divide_error").count(), 2);
+                        assert_eq!(hot.matches("call double @llvm.sin.f64").count(), 2);
+                    }
+                },
+            );
+        });
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn tc_x87_native_paired_outputs() {
-    for native in [false, true] {
-        let (name, body) = case("store differences before updating both sums", |a| {
+    for (native, fixed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (name, body) = case("store differences before updating both sums", move |a| {
             let mut again = a.create_label();
-            a.fldcw(word_ptr(esi + 48))?;
+            if fixed {
+                a.cdq()?;
+                a.idiv(ebx)?;
+                a.test(ebp, 1)?;
+                a.jz(again)?;
+                a.not(edx)?;
+            } else {
+                a.fldcw(word_ptr(esi + 48))?;
+            }
             a.set_label(&mut again)?;
             a.fld(qword_ptr(esi))?;
             a.fld(qword_ptr(esi + 8))?;
@@ -1564,6 +1647,10 @@ fn tc_x87_native_paired_outputs() {
                     ctx.cpu.regs.ecx = 2;
                     ctx.cpu.fpu.st_top = [8, 3, 8, 8][variant / 3];
                     let cw = [0x027f, 0x027f, 0x007f, 0x0e7f][variant / 3];
+                    if fixed {
+                        ctx.cpu.regs.ebx = 3;
+                        ctx.cpu.fpu.control = cw;
+                    }
                     ctx.memory.write::<u16>(base + 48, cw);
                     for (i, x) in [0.0, 1.5, values[k % values.len()], 4.0]
                         .into_iter()
@@ -1578,7 +1665,8 @@ fn tc_x87_native_paired_outputs() {
             native,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
-                assert!(hot.contains("x87loop"));
+                assert_eq!(hot.contains("x87loop"), !fixed);
+                assert_eq!(hot.contains("%valid_top"), fixed);
                 for op in ["subsd", "addsd"] {
                     assert_eq!(
                         hot.matches(&format!("asm \"{op} ")).count(),

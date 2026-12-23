@@ -1054,12 +1054,14 @@ fn divide_resume(r: &Region, ops: &[Op]) -> bool {
         })
 }
 
-// One in-place IDIV error before the x87 work. The handler may change
-// the depth or control word, so any resumed execution finishes the
-// current iteration with the ordinary emitter and then leaves Fixed.
+// One IDIV error before any x87 work. The handler may change the
+// depth or control word. On a resumed fault the ordinary emitter
+// finishes the block, then either successor leaves the fixed plan.
+// Both destinations must be directly dispatchable, even for a forward
+// branch in an integer setup block preceding the floating-point loop.
 struct DividePrefix {
     fault: usize,
-    latch: usize,
+    branch: usize,
 }
 
 fn divide_prefix(r: &Region, bi: usize) -> Option<DividePrefix> {
@@ -1074,21 +1076,25 @@ fn divide_prefix(r: &Region, bi: usize) -> Option<DividePrefix> {
     if r.split || r.slots != 0 || body.len() > 192 || !entry(exit) {
         return None;
     }
-    let (mut fault, mut latch, mut arithmetic) = (None, None, false);
+    let (mut fault, mut branch) = (None, None);
     for (i, op) in body.iter().enumerate() {
         match op {
-            Op::DivError { op: 0x104, y, .. }
-                if fault.is_none() && matches!(body[*y as usize], Op::Load { size: 4, .. }) =>
-            {
-                fault = Some(i)
-            }
+            Op::DivError { op: 0x104, .. } if fault.is_none() => fault = Some(i),
             Op::X87(
-                X87::PushI32(_) | X87::Arith(_, 0, FSrc::St(_)) | X87::Pop | X87::StoreF64(_),
-            ) if fault.is_some() && latch.is_none() => arithmetic = true,
-            Op::BrIf(_, Target::Block(back))
-                if arithmetic && latch.is_none() && back.to as usize == bi && entry(back) =>
+                X87::PushI32(_)
+                | X87::LoadF64(_)
+                | X87::StoreF64(_)
+                | X87::PushSt(_)
+                | X87::SetSt(_)
+                | X87::Xch(_)
+                | X87::Arith(..)
+                | X87::Un(_)
+                | X87::Pop,
+            ) if fault.is_some() && branch.is_none() => {}
+            Op::BrIf(_, Target::Block(taken))
+                if fault.is_some() && branch.is_none() && entry(taken) =>
             {
-                latch = Some(i)
+                branch = Some(i)
             }
             Op::Param(_)
             | Op::Const(_)
@@ -1105,8 +1111,18 @@ fn divide_prefix(r: &Region, bi: usize) -> Option<DividePrefix> {
     }
     Some(DividePrefix {
         fault: fault?,
-        latch: latch?,
+        branch: branch?,
     })
+}
+
+// Keep scalar trig in the verified post-IDIV suffix. These calls only
+// transform ST(0) and cannot access the CPU or change TOP. Restrict
+// the extra fixed-stack copy to those checked blocks so a single trig
+// operation elsewhere does not trigger cloning a large dispatcher.
+fn fixed_barrier(op: &Op, prefixes: &BTreeMap<usize, DividePrefix>, bi: usize) -> bool {
+    barrier(op)
+        && !(matches!(op, Op::X87(X87::Un(FUn::Sin | FUn::Cos | FUn::Tan)))
+            && prefixes.contains_key(&bi))
 }
 
 fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixed> {
@@ -1136,7 +1152,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         let mut start = 0;
         let mut division = None;
         for (j, op) in ops.iter().enumerate() {
-            if !barrier(op) {
+            if !fixed_barrier(op, &prefixes, i) {
                 continue;
             }
             let target = match op {
@@ -1766,16 +1782,22 @@ impl Lx<'_> {
             self.label(format!("b{bi}_scoped"));
             self.stack_scope = Some(scope);
         }
+        // Retain the same paired SSE2 stores a balanced loop used
+        // before its containing function gained a fixed stack.
+        self.native_pairs = self.native_sse
+            && !plan.divide_prefix.is_empty()
+            && paired_outputs(&self.r.blocks[bi].ops, bi);
         self.fixed_ops(plan, directed, 0);
+        self.native_pairs = false;
     }
 
     fn divide_start(&mut self, prefix: &DividePrefix) {
         let ops = &self.r.blocks[self.bi].ops;
-        let DividePrefix { fault, latch } = *prefix;
+        let DividePrefix { fault, branch } = *prefix;
         let Op::DivError { bad, .. } = ops[fault] else {
             unreachable!()
         };
-        let Op::BrIf(cond, Target::Block(back)) = &ops[latch] else {
+        let Op::BrIf(cond, Target::Block(taken)) = &ops[branch] else {
             unreachable!()
         };
         let Some(Op::Br(Target::Block(exit))) = ops.last() else {
@@ -1796,18 +1818,18 @@ impl Lx<'_> {
         let scope = self.stack_scope.take();
         self.fast = fault + 1..ops.len();
         self.fast_suffix = Some("resumed");
-        self.ops(fault + 1..latch, None);
-        let (again, done) = (self.fresh("div_again"), self.fresh("div_done"));
+        self.ops(fault + 1..branch, None);
+        let (taken_path, done) = (self.fresh("div_again"), self.fresh("div_done"));
         let cond = self.val(*cond);
         let _ = writeln!(
             self.body,
-            "  %{again}_test = icmp ne i32 {cond}, 0
-  br i1 %{again}_test, label %{again}, label %{done}"
+            "  %{taken_path}_test = icmp ne i32 {cond}, 0
+  br i1 %{taken_path}_test, label %{taken_path}, label %{done}"
         );
-        self.label(again.clone());
-        self.resume_windows(back, &again);
+        self.label(taken_path.clone());
+        self.resume_windows(taken, &taken_path);
         self.label(done.clone());
-        self.ops(latch + 1..ops.len() - 1, None);
+        self.ops(branch + 1..ops.len() - 1, None);
         self.resume_windows(exit, &done);
         self.fast = 0..0;
         self.fast_suffix = None;
@@ -1865,7 +1887,7 @@ impl Lx<'_> {
             return;
         }
         for (i, op) in ops.iter().enumerate().skip(start) {
-            if !barrier(op) {
+            if !fixed_barrier(op, &plan.divide_prefix, source) {
                 continue;
             }
             let mut stack = Stack {

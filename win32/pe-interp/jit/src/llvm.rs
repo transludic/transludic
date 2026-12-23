@@ -3363,7 +3363,7 @@ pub fn module_tc_linked(
     // stores, square roots or a carried dot product. Keep nested
     // reductions in ordinary IR for vectorization across columns.
     let nested = ll.contains("!tc.nested.dot ");
-    let balanced = ll.contains("_x87loop");
+    let balanced = ll.contains("_x87loop") || ll.contains("_div_fast");
     let chain = !exact
         && regions.iter().any(|r| {
             x87win::branch_sqrt(r)
