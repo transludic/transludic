@@ -186,7 +186,15 @@ fn cargo_features_select_and_key_x86_64_objects() {
 fn residual_module() -> String {
     // FMUL dword [esi], FDIV dword [esi], RET. Both need a PC53 residual.
     let r = region(0x3000, &[0xd8, 0x0e, 0xd8, 0x36, 0xc3]);
-    crate::llvm::module_tc_x87(&[&r], &resolve, false)
+    // FLD ST(0), FMUL ST(4), FXCH, FMUL ST(3), FXCH, two FISTPs.
+    let pair = region(
+        0x4000,
+        &[
+            0xd9, 0xc0, 0xd8, 0xcc, 0xd9, 0xc9, 0xd8, 0xcb, 0xd9, 0xc9, 0xdb, 0x1f, 0xdb, 0x5f, 4,
+            0xc3,
+        ],
+    );
+    crate::llvm::module_tc_target(&[&r, &pair], &resolve, false, true)
 }
 
 #[test]
@@ -199,9 +207,10 @@ fn generic_x86_fma_is_guarded_and_changes_the_cache_key() {
     assert!(dynamic_fma(&mut new));
     assert_ne!(object_key("cfg", old.as_bytes()), object_key("cfg", &new));
     let ir = std::str::from_utf8(&new).unwrap();
-    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 2);
+    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 3);
+    assert_eq!(ir.matches("call <2 x double> @llvm.fma.v2f64").count(), 1);
     assert_eq!(ir.matches("call double @llvm.fma.f64").count(), 2);
-    for instruction in ["vfmsub213sd", "vfnmadd213sd"] {
+    for instruction in ["vfmsub213sd", "vfnmadd213sd", "vfmsub213pd"] {
         assert_eq!(ir.matches(instruction).count(), 1);
     }
     assert!(!dynamic_fma(&mut new));
@@ -225,6 +234,10 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
     ] {
         assert!(base.for_module(b"fmul double %a, %b", true).is_none());
         let tuned = base.for_module(call, true).unwrap();
+        let pair = base
+            .for_module(b"call <2 x double> @llvm.fma.v2f64(", true)
+            .unwrap();
+        assert_eq!(pair.key(), tuned.key());
         assert_ne!(base.key(), tuned.key());
         for args in [&tuned.opt_args, &tuned.llc_args] {
             let attrs = args
@@ -415,15 +428,20 @@ define i64 @invoke(ptr %st, ptr %mem) {
         "{}declare double @llvm.fma.f64(double, double, double)\n",
         crate::llvm::FOOTER
     );
-    for kind in ["mul", "div"] {
-        let sig = format!("define internal double @tcir_residual_{kind}");
+    helpers += "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)\n";
+    for (kind, ty) in [
+        ("mul", "double"),
+        ("div", "double"),
+        ("pair", "<2 x double>"),
+    ] {
+        let sig = format!("define internal {ty} @tcir_residual_{kind}");
         let (_, text) = module.split_once(&sig).unwrap();
         let (body, _) = text.split_once("\n}").unwrap();
         helpers += &format!("{sig}{body}\n}}\n");
         helpers += &format!(
-            "define double @probe_{kind}(double %a, double %b, double %r) {{
-  %v = call double @tcir_residual_{kind}(double %a, double %b, double %r)
-  ret double %v
+            "define {ty} @probe_{kind}({ty} %a, {ty} %b, {ty} %r) {{
+  %v = call {ty} @tcir_residual_{kind}({ty} %a, {ty} %b, {ty} %r)
+  ret {ty} %v
 }}\n"
         );
     }
@@ -438,6 +456,8 @@ define i64 @invoke(ptr %st, ptr %mem) {
 _Atomic unsigned char tcir_has_fma;
 extern double probe_mul(double, double, double);
 extern double probe_div(double, double, double);
+typedef double pair __attribute__((vector_size(16)));
+extern pair probe_pair(pair, pair, pair);
 static int check(double got, double want) {
     return isnan(want) ? !isnan(got) : memcmp(&got, &want, sizeof(double));
 }
@@ -454,6 +474,8 @@ int main(void) {
                 double a = vals[i], b = vals[j], p = a*b, q = a/b;
                 if (check(probe_mul(a,b,p), fma(a,b,-p))) return 2;
                 if (check(probe_div(q,b,a), fma(-q,b,a))) return 3;
+                pair e = probe_pair((pair){a,a}, (pair){b,-b}, (pair){p,-p});
+                if (check(e[0], fma(a,b,-p)) || check(e[1], fma(a,-b,p))) return 4;
             }
         }
     }
@@ -862,6 +884,44 @@ fn method_initializer_hints() {
 }
 
 #[test]
+fn profiled_ir_dispatch() {
+    let entries = [
+        a(),
+        b(),
+        c(),
+        region(0x4000, &[0x90, 0xff, 0x51, 4, 0xc3]), // nop / call [ecx+4] / ret
+        region(0x5000, &[0xff, 0xd0, 0xc3]),          // call eax / ret
+        region(0x6000, &[0xff, 0xd3, 0xc3]),          // call ebx / ret
+    ];
+    let mut plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    let hints = [
+        (0x2000, vec![0x3000]), // direct
+        (0x4001, vec![0x3000, 0x1000]),
+        (0x5000, vec![0x3000, 0x1000]),
+        (0x6000, vec![0x1001]), // unavailable
+    ]
+    .into();
+    let shims = plan.bind_profile(&entries, &hints, |a| matches!(a, 0x1000 | 0x3000));
+    assert_eq!(shims.len(), 1);
+    assert_eq!(shims[&vec![0x3000, 0x1000]], "tcig_3000_1000");
+    let ordinary: std::collections::HashMap<_, _> = modules(
+        &entries,
+        &resolve,
+        crate::llvm::Indirect::new(&entries, &[], |_| true),
+    )
+    .collect();
+    for (name, ll) in modules(&entries, &resolve, plan) {
+        if name == "t_4000.ll" || name == "t_5000.ll" {
+            assert!(ll.contains("call i32 @tcig_3000_1000(ptr %st, i32"));
+            assert!(!ll.contains("call i32 @tcir_dispatch("));
+            assert!(ordinary[&name].contains("call i32 @tcir_dispatch("));
+        } else {
+            assert_eq!(ordinary[&name], ll);
+        }
+    }
+}
+
+#[test]
 fn stack_callback_hints() {
     // Pass a function pointer through two wrappers. The first gets it
     // from ESP, the second from EBP. The last call reads a frame slot.
@@ -878,6 +938,11 @@ fn stack_callback_hints() {
     };
     let mut entries = [a(), push, first, second, callback];
     let expected = body(&entries);
+    let mut plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    assert!(
+        plan.bind_profile(&entries, &[(0x5000, vec![0x1000])].into(), |_| true)
+            .is_empty()
+    );
     assert!(expected.contains("call i32 @tcic_1000("));
     assert!(expected.contains("call i32 @tcir_dispatch("));
     entries.reverse();
@@ -1064,4 +1129,119 @@ fn late_strength_reduction_is_scoped_and_keyed() {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(dense.as_bytes(), false).is_none());
     }
+}
+
+#[test]
+fn foreign_profile_guards_filter_stale_and_mixed_predictions() {
+    let module = |stem: &str, base, smc| crate::layout::LayoutModule {
+        file: format!("{stem}.dll"),
+        win_path: format!("C:\\{stem}.dll"),
+        stem: stem.into(),
+        base,
+        size: 0x1000,
+        exports: Default::default(),
+        ordinals: Default::default(),
+        imports: Vec::new(),
+        smc,
+    };
+    let layout = crate::layout::Layout {
+        modules: vec![
+            module("app", 0x1000, false),
+            module("plugin", 0x4000, false),
+            module("mutable", 0x6000, true),
+        ],
+        bits: 32,
+        builtins: Default::default(),
+        layer: Default::default(),
+    };
+    let hints: std::collections::HashMap<_, _> = [
+        (0x4001, vec![0x1000]),
+        (0x4100, vec![0x1000]),
+        (0x4200, vec![0x1001]),         // interior
+        (0x4300, vec![0x1200]),         // cold
+        (0x4400, vec![0x1800]),         // stale
+        (0x4500, vec![0x5000]),         // no module
+        (0x4600, vec![0x6000]),         // mutable code
+        (0x4700, vec![0x1000, 0x1200]), // mixed predictions
+        (0x4800, vec![0x1000]),         // direct CALL
+        (0x6000, vec![0x1400]),         // mutable caller
+        (0x9200, vec![0x1400]),         // no caller
+    ]
+    .into();
+    let part = super::func::Partition {
+        jump_targets: Default::default(),
+        funcs: vec![super::func::Func {
+            entry: 0x1000,
+            blocks: [0x1000, 0x1002].into(),
+        }],
+        owner: [
+            (0x1000, 0x1000),
+            (0x1001, 0x1000),
+            (0x1200, 0x1200),
+            (0x1400, 0x1400),
+        ]
+        .into(),
+        emitted_blocks: 0,
+        split: Default::default(),
+    };
+    let d = std::env::temp_dir().join(format!("tc-ir-foreign-profile-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (mut state, _) = super::tests_tcdos::instrs32(&[]);
+    state.layout = Some((layout, 0));
+    {
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        cg.call_guards = hints.clone();
+        cg.cold.insert(0x1200);
+        cg.finish_ir(d.to_str().unwrap(), &Default::default(), &part)
+            .unwrap();
+        assert!(!cg.buf.contains("tcipa_"));
+        let mut ir = super::tcir::Ir::default();
+        ir.regions
+            .push(region(0x1000, &[0xff, 0xd0, 0x83, 0xc0, 1, 0xc3]));
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+        assert_eq!(cg.buf.matches("fn tcipa_").count(), 1);
+        assert!(cg.buf.contains("fn tcipa_1000("));
+        assert!(
+            cg.buf.contains(
+                "target == 0x1000 && runtime::tcir::cached_leaf(st, 0x1000, f_1000) != 0"
+            )
+        );
+        assert!(
+            cg.buf.contains(
+                "runtime::tcir::enter_profiled_dispatch(st, mem, target, next, tgp_1000)"
+            )
+        );
+        assert!(cg.buf.contains("runtime::tcir::tcir_dispatch(st, target)"));
+    }
+    state.layout.as_mut().unwrap().1 = 1;
+    let part = super::func::Partition {
+        owner: Default::default(),
+        ..part
+    };
+    let mut cg = super::CodeGen::new(&state, false, false, false);
+    cg.call_guards = hints;
+    let mut ir = super::tcir::Ir::default();
+    ir.regions.push(region(0x4000, &[0x90, 0xff, 0xd0, 0xc3]));
+    for i in 1..8 {
+        ir.regions
+            .push(region(0x4000 + 0x100 * i, &[0xff, 0xd0, 0xc3]));
+    }
+    ir.regions
+        .push(region(0x4800, &[0xe8, 0xfb, 0xf7, 0xff, 0xff, 0xc3]));
+    cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+    for (i, pc) in [0x1000, 0x1000, 0x1001, 0x1200, 0x1800, 0, 0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let caller = 0x4000 + 0x100 * i;
+        let text = std::fs::read_to_string(d.join(format!("ir/t_{caller:x}.ll"))).unwrap();
+        if pc == 0 {
+            assert!(!text.contains("tcipa_"), "{caller:x}");
+        } else {
+            assert!(text.contains(&format!("call i32 @tcipa_{pc:x}(ptr %st, ptr %mem, i32 ")));
+            assert!(text.contains(&format!("define weak i32 @tcipa_{pc:x}(")));
+            assert!(text.contains("tail call i32 @tcir_dispatch(ptr %st, i32 %pc)"));
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
 }

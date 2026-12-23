@@ -2505,6 +2505,153 @@ fn spilled_matrix_rows() {
     }
 }
 
+fn memory_countdown(
+    a: &mut CodeAssembler,
+    saved: i32,
+    other_delta: bool,
+    overwrite: bool,
+    bias: i32,
+) -> Result<(), iced_x86::IcedError> {
+    let mut reload = a.create_label();
+    let mut again = a.create_label();
+    a.mov(edi, dword_ptr(ebp + bias - 44))?;
+    a.mov(ebx, edx)?;
+    a.sub(ebx, esi)?;
+    a.mov(dword_ptr(ebp + bias - 36), edi)?;
+    a.lea(ecx, ptr(edx + 36))?;
+    a.lea(eax, ptr(esi + 32))?;
+    a.mov(
+        dword_ptr(ebp + bias + saved),
+        if other_delta { edi } else { ebx },
+    )?;
+    a.jmp(again)?;
+    a.set_label(&mut reload)?;
+    a.mov(ebx, dword_ptr(ebp + bias + saved))?;
+    a.set_label(&mut again)?;
+    a.fld(dword_ptr(eax - 16))?;
+    a.add(eax, 32)?;
+    a.fmul(dword_ptr(ecx - 20))?;
+    a.add(ecx, 32)?;
+    a.faddp(st4, st0)?;
+    if saved == -32 {
+        a.fld(dword_ptr(ebx + eax - 32))?;
+    } else {
+        a.fld(dword_ptr(eax + ebx - 32))?;
+    }
+    a.mov(ebx, dword_ptr(ebp + bias - 36))?;
+    a.fmul(dword_ptr(eax - 32))?;
+    a.dec(ebx)?;
+    a.mov(dword_ptr(ebp + bias - 36), ebx)?;
+    if overwrite {
+        a.mov(dword_ptr(ebp + bias + saved), ebx)?;
+    }
+    a.faddp(st4, st0)?;
+    for (offset, reg) in [(4, st3), (8, st2), (12, st1)] {
+        for pos in [offset, offset + 16] {
+            a.fld(dword_ptr(eax + (pos - 48)))?;
+            a.fmul(dword_ptr(ecx + (pos - 52)))?;
+            a.faddp(reg, st0)?;
+        }
+    }
+    a.jnz(reload)
+}
+
+#[test]
+fn counted_dot_inherited_base() {
+    use crate::tests_tcexec_fns::{CODE, SPAN};
+    // An extra EBP displacement in the setup block can share the earlier
+    // bound unless the join also receives a different EBP. A high starting
+    // EBP wraps every access back into the valid guest data window.
+    for (bias, change, call, enter) in [
+        (0, false, false, 0),
+        (0, true, false, 0),
+        (0, false, true, 0),
+        (0x10_0000, false, false, 0),
+        (0x10_0000, false, false, 1),
+    ] {
+        let (name, code) = case("guarded EBP in dot product setup", move |a| {
+            let mut setup = a.create_label();
+            for i in 0..5 {
+                a.xor(edi, dword_ptr(ebp + bias + i * 4))?;
+            }
+            a.mov(dword_ptr(DATA + 348), edi)?;
+            if call {
+                a.call((CODE + SPAN) as u64)?;
+            }
+            for _ in 0..4 {
+                a.fld1()?;
+            }
+            if change {
+                a.test(eax, eax)?;
+                a.jz(setup)?;
+                a.lea(ebp, ptr(ebp + 4))?;
+            }
+            a.jmp(setup)?;
+            a.set_label(&mut setup)?;
+            memory_countdown(a, -32, false, false, bias)?;
+            for j in 0..4 {
+                a.fstp(qword_ptr(DATA + 384 + j * 8))?;
+            }
+            a.ret()
+        });
+        let callees = if call {
+            vec![
+                case("callee changes EBP", |a| {
+                    a.lea(ebp, ptr(ebp + 4))?;
+                    a.ret()
+                })
+                .1,
+            ]
+        } else {
+            vec![]
+        };
+        let mut f = fun(&name, code, callees);
+        f.enter = enter; // Entering at setup bypasses the first block's guard.
+        check_ir(
+            "counted_dot_inherited_base",
+            vec![f],
+            72,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let shifted = call || change && k % 2 == 1;
+                    ctx.cpu.fpu.st_top = if enter == 0 { 8 } else { 4 };
+                    ctx.cpu.fpu.st[4..].fill(1.0);
+                    ctx.cpu.fpu.control = if k < 36 { 0x027f } else { 0x0e7f };
+                    ctx.cpu.regs.eax = (k % 2) as u32;
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edx = DATA + 160;
+                    // Also exercise an overlap of just one byte and
+                    // equality at the exclusive end of the later stream.
+                    let trips = [1, 2, 4][k / 2 % 3];
+                    let end = 160 + 16 + 32 * trips;
+                    let cell = DATA + [8, 16, 181, 328, end - 1, end][k / 6 % 6];
+                    ctx.cpu.regs.ebp =
+                        (cell + 36 - 4 * u32::from(shifted)).wrapping_sub(bias as u32);
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<f32>(DATA + i * 4, i as f32 * 0.0625 - 1.25);
+                    }
+                    ctx.memory.write::<u32>(cell - 8, trips);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("streamapart"));
+                let disp = bias - 44;
+                let shared = format!("getelementptr i8, ptr %b0_base7, i64 {disp}\n");
+                assert_eq!(hot.contains(&shared), !change && !call);
+                assert_eq!(hot.contains("streambelow = icmp ule i64"), !change && !call);
+                assert_eq!(hot.contains("streamproved = phi i1"), !change && !call);
+                if !change && !call && bias == 0 {
+                    assert!(hot.contains("%b0_base7low = add i32 %b0_p7, -44"));
+                }
+            },
+        );
+    }
+}
+
 #[test]
 fn counted_dot_with_spilled_trip_count() {
     use crate::tests_tcexec_fns::Labels;
@@ -2527,8 +2674,6 @@ fn counted_dot_with_spilled_trip_count() {
         let cases = labels.clone();
         let (name, body) = case("two input streams and a memory countdown", move |a| {
             let mut setup = a.create_label();
-            let mut reload = a.create_label();
-            let mut again = a.create_label();
             if tables {
                 // Both switches list both arms, at different x87 depths.
                 // A non-owner edge must resume, outside the counted loop.
@@ -2558,43 +2703,7 @@ fn counted_dot_with_spilled_trip_count() {
             }
             a.jmp(setup)?;
             a.set_label(&mut setup)?;
-            a.mov(edi, dword_ptr(ebp - 44))?;
-            a.mov(ebx, edx)?;
-            a.sub(ebx, esi)?;
-            a.mov(dword_ptr(ebp - 36), edi)?;
-            a.lea(ecx, ptr(edx + 36))?;
-            a.lea(eax, ptr(esi + 32))?;
-            a.mov(dword_ptr(ebp + saved), if other_delta { edi } else { ebx })?;
-            a.jmp(again)?;
-            a.set_label(&mut reload)?;
-            a.mov(ebx, dword_ptr(ebp + saved))?;
-            a.set_label(&mut again)?;
-            a.fld(dword_ptr(eax - 16))?;
-            a.add(eax, 32)?;
-            a.fmul(dword_ptr(ecx - 20))?;
-            a.add(ecx, 32)?;
-            a.faddp(st4, st0)?;
-            if saved == -32 {
-                a.fld(dword_ptr(ebx + eax - 32))?;
-            } else {
-                a.fld(dword_ptr(eax + ebx - 32))?;
-            }
-            a.mov(ebx, dword_ptr(ebp - 36))?;
-            a.fmul(dword_ptr(eax - 32))?;
-            a.dec(ebx)?;
-            a.mov(dword_ptr(ebp - 36), ebx)?;
-            if overwrite {
-                a.mov(dword_ptr(ebp + saved), ebx)?;
-            }
-            a.faddp(st4, st0)?;
-            for (offset, reg) in [(4, st3), (8, st2), (12, st1)] {
-                for pos in [offset, offset + 16] {
-                    a.fld(dword_ptr(eax + (pos - 48)))?;
-                    a.fmul(dword_ptr(ecx + (pos - 52)))?;
-                    a.faddp(reg, st0)?;
-                }
-            }
-            a.jnz(reload)?;
+            memory_countdown(a, saved, other_delta, overwrite, 0)?;
             if suffix {
                 let mut dispatch = a.create_label();
                 a.mov(edi, dword_ptr(DATA + 456))?;
@@ -2719,6 +2828,109 @@ fn counted_dot_with_spilled_trip_count() {
                     assert!(hot.contains("!noalias"));
                     assert!(hot.contains("load volatile i32"));
                 }
+            },
+        );
+    }
+}
+
+#[test]
+fn counted_dot_remainder_dispatch() {
+    use crate::tests_tcexec_fns::{CODE, Labels, SPAN};
+    const TABLE: u32 = DATA + 0x400;
+    for different in [false, true] {
+        let labels = Labels::default();
+        let cases = labels.clone();
+        let (name, code) = case(
+            "dot suffix sharing a table with a shallower entry",
+            move |a| {
+                let mut main = a.create_label();
+                let mut foreign = a.create_label();
+                let mut setup = a.create_label();
+                let mut dispatch = a.create_label();
+                a.test(eax, eax)?;
+                a.jz(main)?;
+                a.fld1()?;
+                a.jmp(dword_ptr(ecx * 4 + TABLE as i32))?;
+                a.set_label(&mut foreign)?;
+                cases.borrow_mut().push(foreign);
+                a.lahf()?;
+                a.seto(bl)?;
+                a.ret()?;
+                a.set_label(&mut main)?;
+                for _ in 0..4 {
+                    a.fld1()?;
+                }
+                a.jmp(setup)?;
+                a.set_label(&mut setup)?;
+                memory_countdown(a, -40, false, false, 0)?;
+                a.mov(edi, dword_ptr(DATA + 456))?;
+                a.mov(ebx, edi)?;
+                a.jmp(dispatch)?;
+                a.set_label(&mut dispatch)?;
+                a.mov(ecx, dword_ptr(DATA + 460))?;
+                a.sub(ecx, if different { ebx } else { edi })?;
+                a.jmp(dword_ptr(ecx * 4 + TABLE as i32))?;
+                for off in [12, 8, 4, 0] {
+                    let mut arm = a.create_label();
+                    a.set_label(&mut arm)?;
+                    cases.borrow_mut().push(arm);
+                    a.fld(dword_ptr(esi + edi * 4 + off))?;
+                    a.fmul(dword_ptr(edx + edi * 4 + off))?;
+                    a.faddp(st2, st0)?;
+                }
+                let mut end = a.create_label();
+                a.set_label(&mut end)?;
+                cases.borrow_mut().push(end);
+                for i in 0..4 {
+                    a.fstp(qword_ptr(DATA + 384 + i * 8))?;
+                }
+                a.ret()
+            },
+        );
+        let (_, other) = case("unlisted target", |a| a.ret());
+        let mut f = fun(&name, code, vec![other]);
+        f.table = Some((TABLE, labels));
+        f.leaves = true;
+        check_ir(
+            "counted_dot_remainder_dispatch",
+            vec![f],
+            64,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = if k >= 48 { 0x0e7f } else { 0x027f };
+                    ctx.cpu.regs.eax = u32::from(k % 8 == 7);
+                    ctx.cpu.regs.ecx = 0;
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edx = DATA + 160;
+                    ctx.cpu.regs.ebp = DATA + 376;
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<f32>(DATA + i * 4, i as f32 * 0.125 - 3.5);
+                    }
+                    ctx.memory.write::<u32>(DATA + 332, 1 + k as u32 % 3);
+                    let index = [0u32, 0x7fff_ffff, 0x4000_0001, u32::MAX][k / 8 % 4];
+                    let left = if k % 8 == 6 { 2 } else { (k % 8 % 6) as u32 };
+                    ctx.memory.write::<u32>(DATA + 456, index);
+                    ctx.memory
+                        .write::<u32>(DATA + 460, index.wrapping_add(left));
+                    if k % 8 == 6 {
+                        // Guest rewrote the table. The index and SUB flags
+                        // must survive an unknown-PC exit, even when n wrapped.
+                        ctx.memory.write::<u32>(TABLE + 4 * left, CODE + SPAN);
+                    } else if k % 8 == 0 && k >= 32 {
+                        // The first slot now points at a local target.
+                        let dst = ctx.memory.read::<u32>(TABLE + 8);
+                        ctx.memory.write::<u32>(TABLE, dst);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("rem_fits"));
+                assert_eq!(hot.contains("_rem_index = sub i32"), !different);
             },
         );
     }
@@ -3742,6 +3954,132 @@ fn paired_float_reloads() {
             },
             false,
             |ll| assert_eq!(sites(ll).iter().any(|s| s.kind == "pairs"), stride == 8),
+        );
+    }
+}
+
+#[test]
+fn descending_byte_lookup_bases() {
+    for (moving, enter) in [(false, 0), (false, 1), (true, 0)] {
+        let (name, code) = case("descending byte lookup", move |a| {
+            let mut top = a.create_label();
+            a.inc(dword_ptr(DATA + 400))?;
+            a.mov(ecx, edi)?;
+            a.sub(esi, edi)?;
+            a.mov(ebp, 8)?;
+            a.set_label(&mut top)?;
+            a.movzx(eax, byte_ptr(esi + ecx))?;
+            a.mov(al, byte_ptr(ebx + eax))?;
+            a.mov(byte_ptr(ecx), al)?;
+            if moving {
+                a.lea(esi, ptr(esi + 1))?;
+            }
+            a.dec(ecx)?;
+            a.dec(ebp)?;
+            a.jnz(top)?;
+            a.movzx(edx, byte_ptr(edi - 7))?;
+            a.ret()
+        });
+        let mut lookup = fun(&name, code, vec![]);
+        lookup.enter = enter;
+        check_ir(
+            "descending_byte_lookup_bases",
+            vec![lookup],
+            24,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Both scheduler modes, either stream ending at zero
+                    // (base subtraction wraps), overlaps with both input
+                    // and table, and a side entrance with another count.
+                    let (src, dst) = [
+                        (7, DATA + 64),
+                        (DATA + 64, 7),
+                        (DATA + 64, DATA + 63),
+                        (DATA + 64, DATA + 65),
+                        (DATA + 64, DATA + 64),
+                        (DATA + 64, DATA + 15),
+                    ][k / 2 % 6];
+                    ctx.cpu.regs.esi = if enter == 0 {
+                        src
+                    } else {
+                        src.wrapping_sub(dst)
+                    };
+                    ctx.cpu.regs.edi = dst;
+                    ctx.cpu.regs.ecx = dst;
+                    ctx.cpu.regs.ebp = (k % 7 + 1) as u32;
+                    ctx.cpu.regs.ebx = DATA;
+                    for i in 0..96 {
+                        ctx.memory.write::<u8>(i, ((i + k as u32) & 15) as u8);
+                        ctx.memory
+                            .write::<u8>(DATA + i, ((i ^ k as u32) & 15) as u8);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, ordinary) = ll.split_once("define internal i64").unwrap();
+                assert_eq!(hot.contains("%lookup_wrap"), !moving);
+                assert!(!ordinary.contains("%lookup_wrap"));
+                if !moving {
+                    assert!(hot.contains("icmp uge i32 %lookup0top, 8"));
+                    assert!(hot.contains("icmp uge i32 %lookup1top, 8"));
+                    assert!(hot.contains("getelementptr i8, ptr %lookup1, i64"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn unrolled_byte_lookup_displacements() {
+    for bias in [0, 1i32 << 20] {
+        let (name, code) = case("byte lookup displacements", move |a| {
+            let mut top = a.create_label();
+            a.mov(ebp, 2)?;
+            a.set_label(&mut top)?;
+            for j in (0..8).rev() {
+                a.movzx(eax, byte_ptr(esi + bias + j))?;
+                a.mov(ah, dh)?;
+                a.mov(al, byte_ptr(ebx + eax))?;
+                a.mov(byte_ptr(edi + bias + j), al)?;
+                a.add(edx, ecx)?;
+            }
+            a.add(esi, 8)?;
+            a.add(edi, 8)?;
+            a.dec(ebp)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        check_ir(
+            "unrolled_byte_lookup_displacements",
+            vec![fun(&name, code, vec![])],
+            16,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // In the second case both additions wrap to low
+                    // memory. Both copies must observe aliased stores.
+                    ctx.cpu.regs.esi = (DATA + 32).wrapping_sub(bias as u32);
+                    ctx.cpu.regs.edi =
+                        (DATA + [0, 31, 32, 33][k / 2 % 4]).wrapping_sub(bias as u32);
+                    ctx.cpu.regs.ebx = DATA;
+                    ctx.cpu.regs.edx = 0;
+                    ctx.cpu.regs.ecx = 1;
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<u8>(DATA + i, ((i ^ k as u32) & 15) as u8);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, ordinary) = ll.split_once("define internal i64").unwrap();
+                assert!(hot.contains("_base4fits"));
+                assert!(hot.contains("_base5fits"));
+                assert!(hot.contains("label %b1_wrap"));
+                assert!(!ordinary.contains("_base4fits"));
+            },
         );
     }
 }

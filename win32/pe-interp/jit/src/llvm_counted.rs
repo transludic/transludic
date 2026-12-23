@@ -262,7 +262,14 @@ impl Counted {
         // Use named predecessors for the shared byte offset PHI, even if
         // guard lowering has already split the incoming guest block.
         let tag = format!("b{}_stream", e.to);
-        let label = if l.bi == self.pred { "entry" } else { "step" };
+        let shortcut = l.ebp_frame.is_some();
+        let label = if l.bi != self.pred {
+            "step"
+        } else if shortcut {
+            "bounds"
+        } else {
+            "entry"
+        };
         let _ = writeln!(l.body, "  br label %{tag}{label}");
         l.label(format!("{tag}{label}"));
         if l.bi != self.pred {
@@ -295,21 +302,52 @@ impl Counted {
   %{tag}a = add i32 {a}, {lx}
   %{tag}b = add i32 {b}, {ly}
   %{tag}last = add i32 {slot}, {}
-  %{tag}x = sub i32 %{tag}last, %{tag}a
+  %{tag}hi = call i32 @llvm.umax.i32(i32 %{tag}a, i32 %{tag}b)
+  %{tag}start = zext i32 %{tag}hi to i64
+  %{tag}end = add i64 %{tag}start, %{tag}bytes",
+            self.stride,
+            self.counter.1.wrapping_add(3),
+        );
+        if shortcut {
+            // With a shared frame, the two streams often end below the
+            // stack counter. One comparison then proves both disjointness
+            // and no wrap. Include the counter's three trailing bytes on
+            // both sides so a wrapped last byte cannot pass the check.
+            let _ = writeln!(
+                l.body,
+                "  %{tag}limit = zext i32 %{tag}last to i64
+  %{tag}full = add i64 %{tag}end, 3
+  %{tag}below = icmp ule i64 %{tag}full, %{tag}limit
+  br i1 %{tag}below, label %{tag}entry, label %{tag}check, !prof !5"
+            );
+            l.label(format!("{tag}check"));
+        }
+        let _ = writeln!(
+            l.body,
+            "  %{tag}x = sub i32 %{tag}last, %{tag}a
   %{tag}y = sub i32 %{tag}last, %{tag}b
   %{tag}near = call i32 @llvm.umin.i32(i32 %{tag}x, i32 %{tag}y)
   %{tag}dist = zext i32 %{tag}near to i64
   %{tag}apart = icmp uge i64 %{tag}dist, %{tag}span
-  %{tag}hi = call i32 @llvm.umax.i32(i32 %{tag}a, i32 %{tag}b)
-  %{tag}start = zext i32 %{tag}hi to i64
-  %{tag}end = add i64 %{tag}start, %{tag}bytes
   %{tag}fits = icmp ule i64 %{tag}end, 4294967296
-  %{tag}safe = and i1 %{tag}apart, %{tag}fits
-  %b{}_separate = and i1 %{tag}safe, %{tag}ok
+  %{tag}safe = and i1 %{tag}apart, %{tag}fits"
+        );
+        let proof = if shortcut {
+            let _ = writeln!(l.body, "  br label %{tag}entry");
+            l.label(format!("{tag}entry"));
+            let _ = writeln!(
+                l.body,
+                "  %{tag}proved = phi i1 [ true, %{tag}bounds ], [ %{tag}safe, %{tag}check ]"
+            );
+            "proved"
+        } else {
+            "safe"
+        };
+        let _ = writeln!(
+            l.body,
+            "  %b{}_separate = and i1 %{tag}{proof}, %{tag}ok
   %{tag}first{x} = zext i32 {a} to i64
   %{tag}first{y} = zext i32 {b} to i64",
-            self.stride,
-            self.counter.1.wrapping_add(3),
             e.to
         );
         self.scope.declare(&mut l.body);

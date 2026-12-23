@@ -2,8 +2,9 @@
 //! takes (deusex-web issue 2942). LLVM accepts a call through an opaque pointer whose arguments
 //! don't match, so opt and llc don't report one, and running it is undefined: `check` compares
 //! the text before a test's module is compiled or run (the loaders of tests_tcexec_fns.rs and
-//! tests_tcexec.rs call it). It also names a function that is called but not in the module, and a
-//! value defined twice (issues 2949, 2946), which opt reports without saying what is missing.
+//! tests_tcexec.rs call it). It also names a function that is called but not in the module, a
+//! value defined twice (issues 2949, 2946) and a function that a module has twice (issue 2965),
+//! which opt reports without saying what is missing.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -40,8 +41,16 @@ fn arguments(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Each `@t_X(...)` and `@tcip_X(...)` of the module: the word before it that says what it is (define, declare or
-/// call), the name and the arguments' types.
+/// What the names of compiled functions and of their helpers start with: a function and its other
+/// bodies, a loop's copy of a helper, the helpers of a profiled call in the same module and in
+/// another one, and a function's entries for the dispatcher and for a profiled call.
+const PREFIXES: [&str; 7] = [
+    "@t_", "@tcip_", "@tcig_", "@tcipa_", "@tg_", "@tgp_", "@tgd_",
+];
+
+/// Each use of a name that starts with one of `PREFIXES`: the word before it that says what it is
+/// (define, declare or call), the name and the arguments' types. A line that defines or declares
+/// a function has that one name.
 fn uses(module: &str) -> Vec<(&str, &str, Vec<&str>)> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -56,10 +65,16 @@ fn uses(module: &str) -> Vec<(&str, &str, Vec<&str>)> {
             "define" | "declare" => word,
             _ => "call",
         };
-        let names = line
-            .match_indices("@t_")
-            .chain(line.match_indices("@tcip_"));
-        for (i, _) in names {
+        let mut names: Vec<usize> = PREFIXES
+            .iter()
+            .flat_map(|prefix| line.match_indices(prefix))
+            .map(|(i, _)| i)
+            .collect();
+        names.sort();
+        if kind != "call" {
+            names.truncate(1);
+        }
+        for i in names {
             let name = &module[start + i + 1..];
             let len = name
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -89,7 +104,8 @@ pub(crate) fn defined_twice(ll: &str) -> Vec<&str> {
 
 /// The calls whose arguments aren't the ones their function takes, in count or in type, or whose
 /// function the module doesn't have, the declarations that differ from another module's
-/// definition, and the values defined twice; and how many calls were compared.
+/// definition, the functions a module defines or declares more than once (its calls aren't
+/// compared then), and the values defined twice; and how many calls were compared.
 fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     let (mut bad, mut calls) = (Vec::new(), 0);
     let mut own = Vec::new();
@@ -99,20 +115,32 @@ fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
         let twice = defined_twice(text).into_iter();
         bad.extend(twice.map(|name| format!("a function defines {name} twice")));
         let uses = uses(text);
-        let signatures: HashMap<_, _> = uses
-            .iter()
-            .filter(|(kind, ..)| *kind != "call")
-            .map(|(_, name, args)| (*name, args.clone()))
-            .collect();
+        let mut signatures = HashMap::new();
+        let mut again = BTreeSet::new();
+        for (_, name, args) in uses.iter().filter(|(kind, ..)| *kind != "call") {
+            if signatures.insert(*name, args.clone()).is_some() {
+                again.insert(*name);
+            }
+        }
+        let internal = |name: &str| {
+            let it = format!(" @{name}(");
+            (text.lines()).any(|line| line.starts_with("define internal ") && line.contains(&it))
+        };
         for (kind, name, args) in &uses {
-            if *kind == "define" && !text.contains(&format!("define internal i64 @{name}(")) {
+            if *kind == "define" && !internal(name) {
                 public.insert(*name, args.clone());
             }
         }
-        own.push((uses, signatures));
+        // opt: "invalid redefinition of function".
+        let twice = again.iter();
+        bad.extend(twice.map(|name| format!("a module defines or declares @{name} twice")));
+        own.push((uses, signatures, again));
     }
-    for (uses, signatures) in &own {
+    for (uses, signatures, again) in &own {
         for (kind, name, args) in uses {
+            if again.contains(name) {
+                continue;
+            }
             let want = match *kind {
                 "call" => signatures.get(name),
                 "declare" => public.get(name),
@@ -146,7 +174,8 @@ pub(crate) fn check(name: &str, modules: &[&str]) {
 
 /// The comparison itself, on a call without the third of five arguments (issue 2942's), one with
 /// another type, a declaration that differs from the other module's definition, a call of a
-/// function that isn't there (issue 2949's), and a value and a label defined twice.
+/// function that isn't there (issue 2949's), a value and a label defined twice, and the same for
+/// the names of profiled calls, with a function that a module has twice (issue 2965's).
 #[test]
 fn argument_mismatches_are_found() {
     let caller = "\
@@ -194,6 +223,96 @@ declare { i32, i32 } @t_1300_fast({ i32, i32 }, <4 x float>)
     ] {
         assert_eq!(caller.matches(from).count(), 1, "{from}");
         let (bad, _) = mismatches(&[&caller.replace(from, to), own]);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].starts_with(what), "{bad:?}");
+    }
+    // A profiled call's helpers and a function's entries (codex 6b48c018b, dc09548f6).
+    let caller = "\
+define weak i32 @tcipa_1200(ptr %st, ptr %mem, i32 %pc, i64 %next) {
+  ret i32 0
+}
+declare i32 @tcig_1200(ptr, i32)
+define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
+  %a = call i32 @tcipa_1200(ptr %st, ptr %mem, i32 4608, i64 -1)
+  %b = call i32 @tcig_1200(ptr %st, i32 4608)
+  ret i64 0
+}
+";
+    let provider = "\
+declare i64 @t_1200_ret(ptr, ptr, i32, i64)
+define i32 @tg_1200(ptr %st, ptr %mem, i32 %pc) {
+  %r = tail call i32 @tgd_1200(ptr %st, ptr %mem, i32 %pc, i64 -1)
+  ret i32 %r
+}
+define hidden i32 @tgp_1200(ptr %st, ptr %mem, i64 %cont) {
+  %r = tail call i32 @tgd_1200(ptr %st, ptr %mem, i32 4608, i64 %cont)
+  ret i32 %r
+}
+define internal i32 @tgd_1200(ptr %st, ptr %mem, i32 %pc, i64 %cont) alwaysinline {
+  %x = call i64 @t_1200_ret(ptr %st, ptr %mem, i32 %pc, i64 %cont)
+  ret i32 0
+}
+";
+    let support = "\
+declare hidden i32 @tgp_1200(ptr,ptr,i64)
+define i32 @tcipa_1200(ptr %s, ptr %m,i32 %t,i64 %n) {
+  %r = call i32 inttoptr (i64 4096 to ptr)(ptr %s,ptr %m,i32 %t,i64 %n,ptr @tgp_1200)
+  ret i32 %r
+}
+define i32 @tcig_1200(ptr %st, i32 %target) {
+  ret i32 0
+}
+";
+    assert_eq!(mismatches(&[caller, provider, support]), (vec![], 5));
+    for (module, from, to, what) in [
+        (
+            0,
+            "ptr %mem, i32 4608, i64 -1)",
+            "ptr %mem, i32 4608)",
+            "a call of @tcipa_1200 has 3 arguments",
+        ),
+        (
+            0,
+            "@tcig_1200(ptr %st, i32 4608)",
+            "@tcig_1200(ptr %st, ptr %mem, i32 4608)",
+            "a call of @tcig_1200 has 3 arguments",
+        ),
+        (
+            1,
+            "i32 %pc, i64 -1)",
+            "i32 %pc)",
+            "a call of @tgd_1200 has 3 arguments",
+        ),
+        (
+            2,
+            "@tgp_1200(ptr,ptr,i64)",
+            "@tgp_1200(ptr,i64)",
+            "a declare of @tgp_1200 has 2 arguments",
+        ),
+        (
+            1,
+            "@t_1200_ret(ptr, ptr, i32, i64)",
+            "@t_1200_ret(ptr, ptr, i32)",
+            "a call of @t_1200_ret has 4 arguments",
+        ),
+        // Issue 2965: the loop's copy of a helper and a profiled call's helper had one name.
+        (
+            0,
+            "declare i32 @tcig_1200(ptr, i32)",
+            "declare i32 @tcig_1200(ptr, i32)\ndeclare i32 @tcipa_1200(ptr, i32)",
+            "a module defines or declares @tcipa_1200 twice",
+        ),
+        (
+            1,
+            "declare i64 @t_1200_ret(ptr, ptr, i32, i64)",
+            "declare i64 @t_1200_ret(ptr, ptr, i32, i64)\ndeclare i64 @tgd_1200(ptr)",
+            "a module defines or declares @tgd_1200 twice",
+        ),
+    ] {
+        let mut modules = [caller.to_string(), provider.into(), support.into()];
+        assert_eq!(modules[module].matches(from).count(), 1, "{from}");
+        modules[module] = modules[module].replace(from, to);
+        let (bad, _) = mismatches(&[&modules[0], &modules[1], &modules[2]]);
         assert_eq!(bad.len(), 1, "{bad:?}");
         assert!(bad[0].starts_with(what), "{bad:?}");
     }

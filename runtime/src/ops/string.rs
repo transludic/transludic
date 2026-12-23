@@ -121,6 +121,10 @@ impl Context {
             2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
             _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
         }
+        // After the bytes land, as above (issue 2939). (Real mode: no 32-bit code is copied.)
+        if !self.cpu.real_mode {
+            crate::code_copy::recheck_loop(gd, n, size, self.cpu.flags.contains(Flags::DF));
+        }
     }
 
     /// `rep stos` counterpart of `rep_movs32`.
@@ -423,6 +427,8 @@ impl Context {
             return;
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.movs64(size));
+        let down = self.cpu.flags.contains(Flags::DF);
+        crate::code_copy::recheck_loop(d as u32, n, size, down);
     }
 
     /// `rep stos` counterpart of `rep_movs64` (MSVC's inlined memset is `rep stosb`).

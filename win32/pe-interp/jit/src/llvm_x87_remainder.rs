@@ -198,6 +198,123 @@ impl Remainder {
         copy
     }
 
+    /// A table can name entries from a neighboring switch at a different
+    /// stack depth. Put the local suffixes first. On a miss, both n and
+    /// left = n - index are still needed for the guest state, so recover
+    /// index there instead of carrying three registers through the switch.
+    pub(super) fn local_cases(&self, l: &mut Lx<'_>, plan: &Fixed) -> Option<()> {
+        let d = self.dispatch;
+        if l.bi != d || plan.resume.is_empty() || l.index_alias.is_some() {
+            return None;
+        }
+        let [ops @ .., Op::Br(Target::Out(exit))] = l.r.blocks[d].ops.as_slice() else {
+            return None;
+        };
+        let Op::Load { size: 4, addr, .. } = ops[exit.pc as usize] else {
+            return None;
+        };
+        let Op::Bin(Bin::Add, table, shift) = ops[addr as usize] else {
+            return None;
+        };
+        let Op::Bin(Bin::Shl, left, scale) = ops[shift as usize] else {
+            return None;
+        };
+        let Op::Bin(Bin::Sub, n, index) = ops[left as usize] else {
+            return None;
+        };
+        if exit.kind != EXIT_JUMP
+            || !matches!(ops[table as usize], Op::Const(_))
+            || !matches!(ops[scale as usize], Op::Const(2))
+            || !matches!(ops[n as usize], Op::Load { size: 4, .. })
+            || !matches!(ops[index as usize], Op::Param(k) if k == self.index)
+        {
+            return None;
+        }
+
+        // Only reorder disjoint equality tests on a single loaded PC.
+        // Hoist pure masks and comparisons, never a load or a poll.
+        let mut local = Vec::new();
+        let mut foreign = Vec::new();
+        let mut prev = None;
+        let mut end = 0;
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) => {}
+                Op::Load { .. } if end == 0 => {}
+                Op::BrIf(cond, target @ Target::Block(edge)) if edge.poll.is_none() => {
+                    let Op::Bin(Bin::Eq, pc, k) = ops[*cond as usize] else {
+                        return None;
+                    };
+                    let Op::Const(addr) = ops[k as usize] else {
+                        return None;
+                    };
+                    if pc != exit.pc
+                        || prev.is_some_and(|v| addr <= v)
+                        || l.r.blocks[edge.to as usize].pc != addr
+                    {
+                        return None;
+                    }
+                    prev = Some(addr);
+                    end = i + 1;
+                    if plan.resumes(d, edge.to) {
+                        foreign.push((*cond, edge));
+                    } else if edge.to as usize == d + 1 + local.len() {
+                        local.push((*cond, target));
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if local.len() != self.count + 1 || foreign.is_empty() {
+            return None;
+        }
+        let mut start = 0;
+        for (i, op) in ops[..end].iter().enumerate() {
+            if matches!(op, Op::BrIf(..)) {
+                l.ops(start..i, None);
+                start = i + 1;
+            }
+        }
+        l.store_state(S_FTOP, &(8 + plan.tops[d]).to_string());
+        // Model the nonempty suffixes as equally likely. Leave the
+        // final comparison (empty suffix vs recovery) unweighted.
+        for (i, (cond, target)) in local.into_iter().enumerate() {
+            let value = l.val(cond);
+            let (yes, no) = (l.fresh("term"), l.fresh("miss"));
+            let _ = write!(
+                l.body,
+                "  %{yes}c = icmp ne i32 {value}, 0\n  br i1 %{yes}c, label %{yes}, label %{no}"
+            );
+            if i < self.count {
+                let other = 16 * (self.count - i) + 1;
+                let _ = write!(
+                    l.body,
+                    ", !prof !{{!\"branch_weights\", i32 16, i32 {other}}}"
+                );
+            }
+            l.body.push('\n');
+            l.label(yes);
+            l.target(target, None);
+            l.label(no);
+        }
+        // The difference used as a table index is already defined.
+        // Freeze prevents InstCombine from folding n - (n - i) back to i.
+        let (n, left) = (l.val(n), l.val(left));
+        let _ = writeln!(
+            l.body,
+            "  %rem_left = freeze i32 {left}\n  %b{d}_rem_index = sub i32 {n}, %rem_left"
+        );
+        l.index_alias = Some((self.index, "rem_index"));
+        for (cond, edge) in foreign {
+            l.conditional_resume(cond, edge);
+        }
+        l.ops(end..ops.len() + 1, None);
+        l.index_alias = None;
+        Some(())
+    }
+
     pub(in super::super) fn prepare(&self, l: &mut Lx<'_>) {
         let i = l.bi;
         let hi = 4 * (self.count - 1) as i32;
