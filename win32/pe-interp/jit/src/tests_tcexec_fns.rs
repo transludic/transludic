@@ -10089,15 +10089,20 @@ fn tc_spilled_count() {
 
 #[test]
 fn tc_inline_stack_arguments() {
-    check_inline_stack_arguments(false);
+    check_inline_stack_arguments(false, false);
 }
 
 #[test]
 fn tc_inline_retry_argument() {
-    check_inline_stack_arguments(true);
+    check_inline_stack_arguments(true, false);
 }
 
-fn check_inline_stack_arguments(retry: bool) {
+#[test]
+fn tc_inline_result_wrapper() {
+    check_inline_stack_arguments(true, true);
+}
+
+fn check_inline_stack_arguments(retry: bool, check_result: bool) {
     let _serial = crate::tests_exec::serial();
     const WRAP: u32 = CODE + SPAN;
     const INNER: u32 = WRAP + SPAN;
@@ -10137,6 +10142,13 @@ fn check_inline_stack_arguments(retry: bool) {
         a.stc()?;
         a.call(INNER as u64)?;
         a.add(esp, 4 * argc)?;
+        if check_result {
+            let mut done = a.create_label();
+            a.test(eax, eax)?;
+            a.je(done)?;
+            a.mov(dword_ptr(DATA + 4), eax)?;
+            a.set_label(&mut done)?;
+        }
         a.ret()
     });
     let inner = b(move |a| {
@@ -10177,6 +10189,21 @@ fn check_inline_stack_arguments(retry: bool) {
     let ll = emit(&wrapper);
     assert!(ll.contains("define internal i64 @t_1200("));
     assert!(ll.contains("call i64 @t_1400("));
+    if check_result {
+        let mut other_exit = wrapper.clone();
+        let ir::Op::Br(ir::Target::Out(x)) = other_exit
+            .blocks
+            .last_mut()
+            .unwrap()
+            .ops
+            .last_mut()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        x.kind = ir::EXIT_JUMP;
+        assert!(!emit(&other_exit).contains("define internal i64 @t_1200("));
+    }
     wrapper.split = true;
     assert!(!emit(&wrapper).contains("define internal i64 @t_1200("));
     // Run the inner callee in the interpreter via the ordinary direct
@@ -10204,6 +10231,9 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
         for k in 0..16 {
             let reset = |ctx: &mut Context| {
                 init(ctx, k);
+                if check_result && k == 0 {
+                    ctx.cpu.regs.ebx = 0;
+                }
                 ctx.cpu.regs.edi = to;
                 ctx.cpu.regs.ebp = offset;
                 ctx.depth = 3;

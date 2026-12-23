@@ -295,11 +295,11 @@ fn thread_leaf(r: &Region) -> bool {
             .all(|op| integer_op(op) || matches!(op, Op::LoadState(S_FS)))
 }
 
-/// A short integer helper that repeatedly calls the same leaf. Keep the
+/// A short integer helper that calls only a single direct target. Keep the
 /// helper's own depth frame and redirect handling. Only its child may
 /// run with a private register file. Forward edges bound the call count
 /// and exclude a loop inside the loop we are specializing.
-fn repeated_child(r: &Region) -> Option<(u32, usize)> {
+fn direct_child(r: &Region, minimum: usize) -> Option<(u32, usize)> {
     if r.split || r.blocks.len() > 16 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
         return None;
     }
@@ -325,7 +325,7 @@ fn repeated_child(r: &Region) -> Option<(u32, usize)> {
             }
         }
     }
-    (2..=6).contains(&sites).then_some((target?, sites))
+    (minimum..=6).contains(&sites).then_some((target?, sites))
 }
 
 /// Inline repeated direct targets and small integer leaves. Include a
@@ -381,6 +381,7 @@ pub(super) fn select<'a>(
     let mut extra = Vec::new();
     let mut candidates = Vec::new();
     let mut forwarding = None;
+    let mut result = None;
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
@@ -393,7 +394,7 @@ pub(super) fn select<'a>(
                 && matches!(caller.blocks[*site].ops.last(), Some(Op::Call(c)) if c.cont.is_some())
                 && let Some(&parent) = by_pc.get(&pc)
                 && parent.pc == pc
-                && let Some((to, count)) = repeated_child(parent)
+                && let Some((to, count)) = direct_child(parent, 2)
                 && to != caller.pc
                 && !sites.contains_key(&to)
                 && let Some(&child) = by_pc.get(&to)
@@ -499,6 +500,22 @@ pub(super) fn select<'a>(
         }
         if restricted {
             continue;
+        }
+        // A helper can always call out, then test and consume the
+        // result. Limit this to a small, forward-only continuation
+        // at a looped site and charge every copy to the extra budget.
+        if result.is_none()
+            && looped
+            && n <= 2
+            && cost <= 192
+            && (3..=6).contains(&r.blocks.len())
+            && r.entries.contains(&(r.pc, 0))
+            && matches!(r.blocks[0].ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
+            && r.blocks[0].ops.iter().rev().skip(1).all(integer_op)
+            && let Some((child, 1)) = direct_child(r, 1)
+            && child != caller.pc
+        {
+            result = Some((r, child, n * cost));
         }
         // One newly pushed argument can justify inlining a tiny
         // forwarding stub when every retry calls it again.
@@ -666,6 +683,15 @@ pub(super) fn select<'a>(
         && !leaves.iter().any(|r| r.pc == parent.pc || r.pc == child.pc)
     {
         leaves.extend([parent, child]);
+    } else if let Some((r, child, size)) = result
+        && size <= remaining
+        && leaves.len() < limit
+        && leaves
+            .iter()
+            .all(|l| l.pc != r.pc && l.pc != child && inline_return(l))
+        && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+    {
+        leaves.push(r);
     }
     // Keep one such wrapper alone. This also rules out cycles of
     // alwaysinline wrappers even with mutually recursive guest calls.
@@ -752,7 +778,7 @@ pub(super) fn forwardable(
         return Vec::new();
     }
     if leaves.iter().any(|l| l.pc == r.pc) {
-        if let Some((pc, _)) = repeated_child(r)
+        if let Some((pc, _)) = direct_child(r, 2)
             && leaves.iter().any(|l| l.pc == pc && integer_leaf(l))
         {
             return vec![pc];
