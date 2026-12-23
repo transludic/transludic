@@ -1870,7 +1870,8 @@ fn inherited_stack_and_double_pair() {
                     ctx.cpu.fpu.st_top = 8;
                     ctx.cpu.fpu.control = 0x027f;
                     for i in 0..6 {
-                        ctx.memory.write::<f64>(ctx.cpu.regs.esi + 8 * i, f64::from(i));
+                        ctx.memory
+                            .write::<f64>(ctx.cpu.regs.esi + 8 * i, f64::from(i));
                     }
                 },
                 ..Hooks::none()
