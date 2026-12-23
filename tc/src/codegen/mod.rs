@@ -66,6 +66,8 @@ mod tests_tcir;
 #[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
+mod tests_tcir_dos;
+#[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87cw;
@@ -1689,7 +1691,10 @@ regs.esp = {stack_pointer:#x};
                                 why,
                                 "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
                             ) {
-                                ir.blockers.insert(f.entry, Self::ir_blockers(f, blocks));
+                                ir.blockers.insert(
+                                    f.entry,
+                                    Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
+                                );
                             }
                             ir.unlowered.push((f.entry, why, at));
                             None

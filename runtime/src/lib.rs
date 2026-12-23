@@ -32,6 +32,7 @@ mod sse;
 /// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir;
+pub mod tcir_dos;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
 pub mod vga_planar;

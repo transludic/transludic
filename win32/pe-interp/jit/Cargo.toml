@@ -23,3 +23,5 @@ wasmtime = { version = "47.0.4", default-features = false, features = ["cranelif
 [dev-dependencies]
 # The tests assemble their cases (code_asm).
 iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "code_asm", "op_code_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
+# seg-bases: the flat DOS tests' selectors (tests_tcexec_dos.rs).
+runtime = { path = "../../../runtime", features = ["seg-bases"] }

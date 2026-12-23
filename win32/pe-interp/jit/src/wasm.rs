@@ -1674,9 +1674,12 @@ impl Fx<'_> {
             | Op::PortIn(_)
             | Op::MaskMov { .. }
             | Op::RepStr { .. }
+            | Op::Dos { .. }
+            | Op::DosDue
+            | Op::SegBase(_)
             | Op::DivError { .. } => {
                 unreachable!(
-                    "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, rep movs and stos, divide errors, counts are tc only"
+                    "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, rep movs and stos, divide errors, flat DOS programs' ops, counts are tc only"
                 )
             }
             Op::LoadSlot(s) => {

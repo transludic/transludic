@@ -513,8 +513,14 @@ pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::LoadSlot(_)
         | Op::Spin(_)
         | Op::Fence
+        | Op::DosDue
         | Op::Count(_)
         | Op::Rdtsc => {}
+        Op::Dos { a, b, state, .. } => {
+            use_v(*a);
+            use_v(*b);
+            state.iter().flat_map(|s| s.iter()).copied().for_each(use_v);
+        }
         Op::StoreState(_, v)
         | Op::StoreSlot(_, v)
         | Op::Eqz(v)
@@ -527,6 +533,7 @@ pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::FpuImage(_, v)
         | Op::Ldmxcsr(v)
         | Op::PortIn(v)
+        | Op::SegBase(v)
         | Op::RdtscHi(v)
         | Op::BcdHi(v)
         | Op::CmpXchg8Hi(v)

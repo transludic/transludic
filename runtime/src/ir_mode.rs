@@ -14,6 +14,30 @@
 #[macro_export]
 macro_rules! ir_mode_check {
     () => {};
+    // A flat DOS module's.
+    (dos) => {
+        $crate::ir_mode_check_dos!();
+    };
+}
+
+/// `ir_mode_check!(dos)`'s part: a program that needs `vga_planar` (mode X) reads and writes
+/// video memory with ordinary loads and stores, which the feature sends to the VGA's planes.
+#[cfg(not(feature = "vga_planar"))]
+#[macro_export]
+macro_rules! ir_mode_check_dos {
+    () => {};
+}
+
+#[cfg(feature = "vga_planar")]
+#[macro_export]
+macro_rules! ir_mode_check_dos {
+    () => {
+        compile_error!(
+            "this DOS program has functions compiled through tc's IR (TC_IR), whose loads and \
+             stores don't reach the VGA planes of the runtime feature vga_planar (mode X); the \
+             runtime is built with it. Translate without TC_IR."
+        );
+    };
 }
 
 #[cfg(any(
@@ -23,7 +47,7 @@ macro_rules! ir_mode_check {
 ))]
 #[macro_export]
 macro_rules! ir_mode_check {
-    () => {
+    ($(dos)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
              runtime features guest-fold, null_page_check and tso-atomic add to memory accesses; \
@@ -71,9 +95,16 @@ mod tests {
         const CHECK: &str = "ir_mode_check!();";
         let (ok, err) = build(None, CHECK);
         assert!(ok, "{err}");
-        // A feature that doesn't matter here.
+        // A Windows program has no VGA planes to reach; a DOS one does.
+        const DOS: &str = "ir_mode_check!(dos);";
         let (ok, err) = build(Some("vga_planar"), CHECK);
         assert!(ok, "{err}");
+        let (ok, err) = build(None, DOS);
+        assert!(ok, "{err}");
+        for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
+            let (ok, err) = build(Some(f), DOS);
+            assert!(!ok && err.contains("ranslate without TC_IR"), "{f}: {err}");
+        }
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(Some(f), CHECK);
             assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");

@@ -105,7 +105,7 @@ fn cpu_ptr(ctx: &mut Context) -> *mut u8 {
 /// # Safety
 /// `st` came from `cpu_ptr`, and the Context is not otherwise in use meanwhile.
 #[inline(always)]
-unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
+pub(crate) unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
@@ -240,6 +240,19 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     } else {
         ctx.cpu.flags.remove(crate::Flags::DF);
     }
+    run(ctx, entry, func, t)
+}
+
+/// `enter` for a flat DOS program's function (tc's WindowsModule::flat_dos): its calls pass
+/// flags both ways, so a function's own entry keeps the caller's too, as in Rust mode.
+#[inline(always)]
+pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    ctx.cpu.flags.remove(crate::Flags::DF);
+    run(ctx, entry, func, t)
+}
+
+#[inline(always)]
+fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
@@ -652,11 +665,10 @@ fn movsd_bulk(ctx: &Context, count: u32) -> bool {
 #[inline]
 fn flat_copy(ctx: &Context, bytes: u32) -> bool {
     let r = &ctx.cpu.regs;
-    if cfg!(any(
-        feature = "seg-bases",
-        feature = "vga_planar",
-        feature = "guest-fold"
-    )) || ctx.cpu.real_mode
+    // A flat DOS program's copies add segment bases and may finish a frame (dos::copied).
+    if cfg!(any(feature = "vga_planar", feature = "guest-fold"))
+        || cfg!(feature = "seg-bases") && crate::dos::installed()
+        || ctx.cpu.real_mode
         || ctx.cpu.flags.contains(crate::Flags::DF)
     {
         return false;

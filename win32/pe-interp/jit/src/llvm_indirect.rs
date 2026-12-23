@@ -383,6 +383,7 @@ impl<'a> Indirect<'a> {
     /// These non-leaf entries need the full depth and continuation protocol.
     pub fn dispatch_candidate(r: &Region) -> bool {
         !r.split
+            && !r.dos
             && r.blocks.iter().any(|b| {
                 matches!(b.ops.last(), Some(Op::Call(c))
                     if c.cont.is_some() && !matches!(b.ops[c.exit.pc as usize], Op::Const(_)))

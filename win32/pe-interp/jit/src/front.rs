@@ -26,6 +26,10 @@ use iced_x86::{
 
 use crate::ir::*;
 
+#[path = "front_dos.rs"]
+mod dos;
+pub use dos::{dos_lowers, loads_ds};
+
 pub const MAX_INSTRS_PER_BLOCK: usize = 64;
 pub const MAX_BLOCKS: usize = 48;
 pub const MAX_INSTRS: usize = 768;
@@ -144,6 +148,8 @@ pub struct Formed {
     /// address: the code bytes to compare before each runs. Others than these leave with
     /// `EXIT_GUARD` there.
     checks: HashMap<u32, Vec<ByteCheck>>,
+    /// tc: a flat DOS module's function (front_dos.rs).
+    dos: Option<dos::DosForm>,
 }
 
 /// Code bytes that must be as they were when the code was compiled: the `size` (1, 2 or 4) at
@@ -394,6 +400,7 @@ pub fn form(
         count: false,
         patched: HashMap::new(),
         checks: HashMap::new(),
+        dos: None,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -541,6 +548,13 @@ fn liveness(f: &Formed) -> Vec<u32> {
             // The guard before a rewritten instruction leaves with the flags as they are.
             if f.checks.contains_key(&i.ip32()) {
                 u |= TRACKED & !d;
+            }
+            if f.dos.is_some()
+                && let Some((reads, writes)) = dos::flag_use(i)
+            {
+                u |= reads & !d;
+                d |= writes;
+                continue;
             }
             u |= i.rflags_read() & TRACKED & !d;
             // A divide error leaves at the div (Op::Div) with the flags it came in with (the
@@ -1174,6 +1188,7 @@ impl Fe<'_> {
         if b.end != End::Jcc
             || self.f.spins.contains_key(&target)
             || self.f.checks.contains_key(&target)
+            || self.f.dos.as_ref().is_some_and(|d| d.is_due(target))
         {
             return None;
         }
@@ -1363,6 +1378,9 @@ impl Fe<'_> {
 
     /// An indirect branch's target: its register or dword memory operand.
     fn ind_target(&mut self, i: &Instruction) -> V {
+        if i.code() == Code::Call_m1632 {
+            return self.far_call(i); // flat DOS only (dos::end_of)
+        }
         match i.op0_kind() {
             OpKind::Register => self.reg32(i.op0_register()),
             _ => {
@@ -1507,6 +1525,13 @@ impl Fe<'_> {
                 })));
             }
             End::Ret => {
+                if self.f.dos.is_some()
+                    && let Some(t) = self.far_ret(i)
+                {
+                    let x = self.exit(EXIT_RET, at, n, t, frame, 0);
+                    self.emit(Op::Br(Target::Out(x)));
+                    return;
+                }
                 let esp = self.reg32(Register::ESP);
                 // irops: retf (tc only) to cs itself: eip popped, then the selector's dword
                 // (Intel SDM vol. 2B RET). Another selector leaves before anything is popped:
@@ -1670,27 +1695,28 @@ impl Fe<'_> {
                     | Scasd
             ),
         );
+        let (from, to) = self.string_at(i, esi, edi, src, dst);
         match m {
             Movsb | Movsw | Movsd => {
-                let v = self.load(size, false, esi);
-                self.store(size, edi, v);
+                let v = self.load(size, false, from);
+                self.store(size, to, v);
             }
             Stosb | Stosw | Stosd => {
                 let v = self.get_reg(acc);
-                self.store(size, edi, v);
+                self.store(size, to, v);
             }
             Lodsb | Lodsw | Lodsd => {
-                let v = self.load(size, false, esi);
+                let v = self.load(size, false, from);
                 self.set_reg(acc, v);
             }
             _ => {
                 // cmps: [esi] - [edi]; scas: acc - [edi]. Flags as cmp's.
                 let a = if src {
-                    self.load(size, false, esi)
+                    self.load(size, false, from)
                 } else {
                     self.get_reg(acc)
                 };
-                let b = self.load(size, false, edi);
+                let b = self.load(size, false, to);
                 let r = self.bin(Bin::Sub, a, b);
                 let r = if size == 4 {
                     r
@@ -1761,6 +1787,9 @@ impl Fe<'_> {
 
     /// The address an operand names: its offset (`ea_offset`) plus the FS base for `fs:`.
     fn ea(&mut self, i: &Instruction) -> V {
+        if self.f.dos.is_some() {
+            return self.dos_ea(i);
+        }
         let a = self.ea_offset(i);
         if i.memory_segment() == Register::FS {
             let fs = self.emit(Op::LoadState(S_FS));
@@ -4522,6 +4551,9 @@ impl Fe<'_> {
     }
 
     fn lower(&mut self, i: &Instruction) {
+        if self.f.dos.is_some() && self.dos(i) {
+            return;
+        }
         use Mnemonic::*;
         let m = i.mnemonic();
         let size = if i.op_count() > 0 { op_size(i, 0) } else { 4 };
@@ -5882,6 +5914,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         frames: f.frames.clone(),
         entries: Vec::new(),
         x87: mode,
+        dos: f.dos.is_some(),
     };
     let mut st = Stats::default();
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -5941,7 +5974,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
             let ok = if f.tc {
-                (supported(i) || tcfn::is_rep_bulk(i))
+                (supported(i) || tcfn::is_rep_bulk(i) || f.dos.is_some())
                     && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
                     // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (the
                     // interpreter runs no other: the model has no tags).
@@ -6002,6 +6035,9 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             pc: b.pc,
             ops: fe.ops,
         });
+    }
+    if let Some(d) = &f.dos {
+        dos::poll_loop_heads(f, d, &mut r);
     }
     st.ops = r.blocks.iter().map(|b| b.ops.len() as u32).sum();
     (r, st)
@@ -7145,7 +7181,7 @@ pub mod tcfn {
 
     /// How `i` ends a block (None: it doesn't), as `decode` classifies it; Err for control flow
     /// the front end has no block end for (it would `Stop` there).
-    fn end_of(i: &Instruction) -> Option<Result<End, ()>> {
+    pub(super) fn end_of(i: &Instruction) -> Option<Result<End, ()>> {
         Some(Ok(match i.flow_control() {
             FlowControl::Next => return None,
             FlowControl::ConditionalBranch if super::tc_loop(i) => End::Jcc,
@@ -7213,7 +7249,7 @@ pub mod tcfn {
 
     /// Why `form` refuses an instruction `supported` doesn't take: a lock prefix on a form
     /// lowered without it is a reason of its own.
-    fn unsupported(i: &Instruction) -> &'static str {
+    pub(super) fn unsupported(i: &Instruction) -> &'static str {
         if i.has_lock_prefix() {
             "unsupported lock"
         } else {
@@ -7237,11 +7273,47 @@ pub mod tcfn {
         v
     }
 
+    /// `blockers` in a flat DOS module.
+    pub fn blockers_dos(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
+        blocks
+            .iter()
+            .flat_map(|(_, is)| is.iter())
+            .filter(|i| !dos::is_trap(i) && !is_rep_string(&dos::bare(i)))
+            .filter_map(|i| {
+                let why = match dos::end_of(i, end_of) {
+                    None => dos::refused(i)?,
+                    Some(Err(())) => "control flow",
+                    Some(Ok(_)) => return None,
+                };
+                Some((why, i.mnemonic()))
+            })
+            .collect()
+    }
+
     /// The function at `entry` from its blocks (start address, instructions; the entry's block
     /// first is not required). A block runs on past calls (tc's builtin calls): it is split
     /// after each, the next instruction starting a block of its own. All or nothing: Err names
     /// the first instruction the front end would leave the region at or fall back on.
     pub fn form(entry: u32, blocks: &[(u32, &[Instruction])]) -> Result<Formed, Reject> {
+        form_in(entry, blocks, None)
+    }
+
+    /// `form` for a flat DOS module's function (front_dos.rs). `ds_moves`: it loads ds
+    /// (`loads_ds`), in this chunk of it or another.
+    pub fn form_dos(
+        entry: u32,
+        blocks: &[(u32, &[Instruction])],
+        ds_moves: bool,
+    ) -> Result<Formed, Reject> {
+        form_in(entry, blocks, Some(dos::DosForm::new(ds_moves)))
+    }
+
+    fn form_in(
+        entry: u32,
+        blocks: &[(u32, &[Instruction])],
+        in_dos: Option<dos::DosForm>,
+    ) -> Result<Formed, Reject> {
+        let is_dos = in_dos.is_some();
         let mut f = Formed {
             pc: entry,
             instrs: Vec::new(),
@@ -7260,6 +7332,7 @@ pub mod tcfn {
             count: false,
             patched: HashMap::new(),
             checks: HashMap::new(),
+            dos: in_dos,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
@@ -7276,8 +7349,11 @@ pub mod tcfn {
             let mut at = pc;
             let mut from = f.instrs.len();
             for (k, i) in ins.iter().enumerate() {
-                let i = &tc_flat_segment(*i);
-                if is_trap(i) {
+                let i = &if is_dos { *i } else { tc_flat_segment(*i) };
+                // What the instruction is, whatever its operand's segment and addressing.
+                let kind = if is_dos { dos::bare(i) } else { *i };
+                let trap = if is_dos { dos::is_trap(i) } else { is_trap(i) };
+                if trap {
                     // The block stops before it and leaves with EXIT_TRAP (End::Gap): the
                     // runtime does what the interpreter's step there does (tcir_trap), as Rust
                     // mode's translation gap comes to. The code after it, where a handler may
@@ -7298,11 +7374,11 @@ pub mod tcfn {
                     from = f.instrs.len();
                     continue;
                 }
-                if is_rep_bulk(i) {
+                if is_rep_bulk(&kind) {
                     f.instrs.push(*i);
                     continue;
                 }
-                if is_rep_string(i) {
+                if is_rep_string(&kind) {
                     // A block of its own, looping on itself (End::Rep); the block so far falls
                     // into it, the code after it starts another.
                     if at != i.ip32() {
@@ -7332,10 +7408,20 @@ pub mod tcfn {
                     from = f.instrs.len();
                     continue;
                 }
-                let end = match end_of(i) {
+                let end = if is_dos {
+                    dos::end_of(i, end_of)
+                } else {
+                    end_of(i)
+                };
+                let end = match end {
                     None => {
-                        if !supported(i) {
-                            return Err(reject(i, unsupported(i)));
+                        let refused = if is_dos {
+                            dos::refused(i)
+                        } else {
+                            (!supported(i)).then(|| unsupported(i))
+                        };
+                        if let Some(why) = refused {
+                            return Err(reject(i, why));
                         }
                         f.instrs.push(*i);
                         continue;

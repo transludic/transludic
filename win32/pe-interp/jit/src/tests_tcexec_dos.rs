@@ -1,0 +1,1168 @@
+//! tc IR in a flat DOS module (deusex-web task 2707; front::tcfn::form_dos): int, the ports,
+//! the interrupt flag, segment bases, far pointers, 16-bit addressing, far returns and calls,
+//! the flags across calls, the frame-copy watch and the interrupt check at loop heads. The DOS
+//! layer is a recorder here (`Call`): each test states what it must have been asked, in which
+//! machine state, and what the program does with the answers. The expected values are the
+//! documented ones: Intel SDM vol. 2 for the instructions, DPMI 0.9 for interrupts and
+//! exceptions, and the runtime hooks' contract (runtime dos.rs). Where the interpreter runs the
+//! instruction, it is compared too.
+//!
+//! The hooks, the selectors' bases and the interrupt flag are the process's, and other tests
+//! run with none installed: each test here runs in a process of its own (`alone`).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use iced_x86::code_asm::*;
+use runtime::{Context, Flags, dos, interrupt};
+
+use crate::tests_exec::{Asm, case};
+use crate::tests_tcexec_fns::{DATA, DATA_LEN, DONE, Dos, Hooks, Out, STACK, STACK_LO};
+use crate::tests_tcexec_fns::{check_hooked, fun};
+
+const RUNS: usize = 64;
+/// Flat (base 0) and based selectors.
+const FLAT: u16 = 0x23;
+const SEL_ES: u16 = 0x100;
+const SEL_FS: u16 = 0x108;
+const SEL_GS: u16 = 0x110;
+const SEL_DS: u16 = 0x118;
+const SEL_SS: u16 = 0x120;
+const BASES: [(u16, u32); 6] = [
+    (FLAT, 0),
+    (SEL_ES, 0x40),
+    (SEL_FS, 0x80),
+    (SEL_GS, 0xC0),
+    (SEL_DS, 0x20),
+    (SEL_SS, 0x60),
+];
+
+/// What the DOS layer was asked, and the machine state it saw.
+#[derive(Clone, Debug, PartialEq)]
+struct Call {
+    /// "int", "in", "out" or "irq".
+    what: &'static str,
+    /// The vector or port.
+    n: u32,
+    /// int: the next instruction's address; in, out: the size in bits.
+    arg: u32,
+    /// out: the value.
+    v: u32,
+    /// eax, ecx, edx, ebx, esi, edi, esp, ebp.
+    regs: [u32; 8],
+    es: u16,
+    cf: bool,
+    enabled: bool,
+}
+
+static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+
+fn calls() -> std::sync::MutexGuard<'static, Vec<Call>> {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn note(ctx: &Context, what: &'static str, n: u32, arg: u32, v: u32) -> u32 {
+    let g = &ctx.cpu.regs;
+    let mut c = calls();
+    c.push(Call {
+        what,
+        n,
+        arg,
+        v,
+        regs: [g.eax, g.ecx, g.edx, g.ebx, g.esi, g.edi, g.esp, g.ebp],
+        es: g.es,
+        cf: ctx.cpu.flags.contains(Flags::CF),
+        enabled: dos::interrupts_enabled(),
+    });
+    c.iter().filter(|c| c.what == what).count() as u32
+}
+
+/// The services: 21h changes eax, CF (ebx's low bit), es, memory, st0 and xmm1; 60h requests a
+/// runtime interrupt; 61h returns the frames counted; others only record.
+fn on_int(ctx: &mut Context, n: u8, next: u32) {
+    note(ctx, "int", n as u32, next, 0);
+    match n {
+        0x21 => {
+            ctx.cpu.regs.eax = ctx.cpu.regs.eax.rotate_left(8) ^ 0x5a;
+            let cf = ctx.cpu.regs.ebx & 1 != 0;
+            ctx.cpu.flags.set(Flags::CF, cf);
+            ctx.cpu.regs.es = SEL_ES;
+            let v = ctx.memory.read::<u32>(DATA);
+            ctx.memory.write::<u32>(DATA, !v);
+            let top = ctx.cpu.fpu.st_top & 7;
+            ctx.cpu.fpu.st[top] = 1234.5;
+            ctx.cpu64.xmm[1] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        }
+        0x60 => interrupt::request(),
+        0x61 => ctx.cpu.regs.eax = dos::take_frames(),
+        _ => {}
+    }
+}
+
+/// The k'th input (from 1): every byte differs, so a wrong size or merge shows.
+fn input(k: u32) -> u32 {
+    0x81c3_a5e7u32.wrapping_mul(2 * k + 1)
+}
+
+fn on_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
+    let v = input(note(ctx, "in", port as u32, size as u32, 0));
+    // A tick comes due with the third input (tc_dos_loop_head).
+    if port == 0x3da && calls().iter().filter(|c| c.what == "in").count() == 3 {
+        interrupt::request();
+    }
+    match size {
+        8 => v & 0xff,
+        16 => v & 0xffff,
+        _ => v,
+    }
+}
+
+fn on_out(ctx: &mut Context, port: u16, size: usize, v: u32) {
+    note(ctx, "out", port as u32, size as u32, v);
+}
+
+/// The tick's handler: counts at DATA + 0x10 and, for ebp = 1, changes edx and CF.
+fn on_irq(ctx: &mut Context) {
+    note(ctx, "irq", 0, 0, 0);
+    let v = ctx.memory.read::<u32>(DATA + 0x10);
+    ctx.memory.write::<u32>(DATA + 0x10, v.wrapping_add(1));
+    if ctx.cpu.regs.ebp == 1 {
+        ctx.cpu.regs.edx ^= 0xff00;
+        ctx.cpu.flags.toggle(Flags::CF);
+    }
+}
+
+/// Runs test `name` in a process of its own: true there, once the DOS layer is installed.
+fn alone(name: &str) -> bool {
+    const CHILD: &str = "TCDOS_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        dos::set_hooks(dos::Hooks {
+            int: on_int,
+            port_in: on_in,
+            port_out: on_out,
+        });
+        interrupt::set_handler(on_irq);
+        for (sel, base) in BASES {
+            dos::set_seg_base(sel, base);
+        }
+        assert_eq!(dos::seg_base_of(SEL_ES), 0x40, "the seg-bases feature");
+        return true;
+    }
+    let me = std::env::current_exe().expect("the test program");
+    let out = std::process::Command::new(me)
+        .args([&format!("tests_tcexec_dos::{name}"), "--exact"])
+        .env(CHILD, "1")
+        .output()
+        .expect("the test program again");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// The state a run starts from.
+#[derive(Clone)]
+struct Pre {
+    regs: [u32; 8],
+    mem: Vec<u8>,
+}
+
+/// The windows' bytes as `Out::mem` has them.
+fn index(a: u32) -> usize {
+    if (STACK_LO..STACK + 4).contains(&a) {
+        (DATA_LEN + a - STACK_LO) as usize
+    } else {
+        assert!((DATA..DATA + DATA_LEN).contains(&a), "{a:#x}: no window");
+        (a - DATA) as usize
+    }
+}
+
+fn get(mem: &[u8], a: u32, size: u32) -> u32 {
+    (0..size).fold(0, |v, k| v | (mem[index(a + k)] as u32) << (8 * k))
+}
+
+fn put(mem: &mut [u8], a: u32, size: u32, v: u32) {
+    for k in 0..size {
+        mem[index(a + k)] = (v >> (8 * k)) as u8;
+    }
+}
+
+/// One run's end and what the DOS layer was asked in it.
+struct End<'a> {
+    out: &'a Out,
+    calls: &'a [Call],
+}
+
+impl End<'_> {
+    fn mem(&self, a: u32, size: u32) -> u32 {
+        get(&self.out.mem, a, size)
+    }
+    /// The calls without their machine state: (what, n, arg or 0 for int, v).
+    fn asked(&self) -> Vec<(&'static str, u32, u32, u32)> {
+        let arg = |c: &Call| if c.what == "int" { 0 } else { c.arg };
+        self.calls
+            .iter()
+            .map(|c| (c.what, c.n, arg(c), c.v))
+            .collect()
+    }
+}
+
+/// `Out::regs`' order.
+const EAX: usize = 0;
+const ECX: usize = 1;
+const EDX: usize = 2;
+const EBX: usize = 3;
+const ESI: usize = 4;
+const EDI: usize = 5;
+const ESP: usize = 6;
+
+type Oracle<'a> = &'a dyn Fn(&str, usize, &Pre, &End) -> Vec<String>;
+
+/// Runs `cases` (name, body, callees) in a flat DOS module. `inputs` sets each run's inputs;
+/// `oracle` lists what is wrong in a run's end. `interp`: the interpreter has every instruction
+/// here and is held to the same oracle, its calls and state equal to the compiled code's.
+fn run(
+    name: &str,
+    interp: bool,
+    cases: Vec<(String, Asm, Vec<Asm>)>,
+    inputs: impl Fn(usize, &mut Context),
+    oracle: Oracle,
+) {
+    let pre: Mutex<BTreeMap<usize, Pre>> = Mutex::new(BTreeMap::new());
+    // The compiled run's calls, taken when the interpreter's run starts.
+    let first: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+    let prep = |k: usize, ctx: &mut Context| {
+        let r = &mut ctx.cpu.regs;
+        (r.ds, r.es, r.fs, r.gs, r.ss) = (FLAT, FLAT, FLAT, FLAT, FLAT);
+        dos::set_if(true);
+        dos::watch_frame_copies(0, u32::MAX);
+        dos::take_frames();
+        interrupt::set_max_depth(u32::MAX);
+        inputs(k, ctx);
+        *first.lock().unwrap() = std::mem::take(&mut *calls());
+        let g = &ctx.cpu.regs;
+        let regs = [g.eax, g.ecx, g.edx, g.ebx, g.esi, g.edi, g.esp, g.ebp];
+        let mem = (DATA..DATA + DATA_LEN)
+            .chain(STACK_LO..STACK + 4)
+            .map(|a| ctx.memory.read::<u8>(a))
+            .collect();
+        pre.lock().unwrap().insert(k, Pre { regs, mem });
+    };
+    let check = |name: &str, k: usize, c: &Out, i: &Out| {
+        let p = pre.lock().unwrap()[&k].clone();
+        let second = std::mem::take(&mut *calls());
+        // Without the interpreter there is one start, and the calls since are the compiled's.
+        let compiled = if interp {
+            std::mem::take(&mut *first.lock().unwrap())
+        } else {
+            second.clone()
+        };
+        let tag = |who: &str, v: Vec<String>| -> Vec<String> {
+            v.into_iter().map(|s| format!("{who}: {s}")).collect()
+        };
+        let end = |out, calls| End { out, calls };
+        let mut bad = tag("compiled", oracle(name, k, &p, &end(c, &compiled[..])));
+        if interp {
+            bad.extend(tag("interp", oracle(name, k, &p, &end(i, &second[..]))));
+            if compiled != second {
+                bad.push(format!("asked {compiled:x?}, interp {second:x?}"));
+            }
+        }
+        bad
+    };
+    let v = cases
+        .into_iter()
+        .map(|(n, body, callees)| {
+            let mut f = fun(&n, body, callees);
+            f.dos = Some(Dos { interp });
+            f
+        })
+        .collect();
+    let hooks = Hooks {
+        prep: &prep,
+        oracle: &check,
+    };
+    check_hooked(name, v, RUNS, &hooks);
+}
+
+fn one((name, body): (String, Asm)) -> Vec<(String, Asm, Vec<Asm>)> {
+    vec![(name, body, Vec::new())]
+}
+
+fn want<T: PartialEq + std::fmt::Debug>(bad: &mut Vec<String>, what: &str, got: T, want: T) {
+    if got != want {
+        bad.push(format!("{what} {got:x?}, want {want:x?}"));
+    }
+}
+
+fn none(_: usize, _: &mut Context) {}
+
+// ---- int
+
+/// `int 21h`: the service sees every register, flag and memory write before it, and the code
+/// after it sees all it changed: eax, CF, es (its base in the next es: access), memory already
+/// read once, st0 and an xmm register. The address given is the next instruction's.
+#[test]
+fn tc_dos_int() {
+    if !alone("tc_dos_int") {
+        return;
+    }
+    run(
+        "tc_dos_int",
+        true,
+        one(case("int 21h", |a| {
+            a.mov(ecx, dword_ptr(esi))?; // read before the service changes it
+            a.mov(dword_ptr(esi + 4), 0x600d_f00d)?;
+            a.fld1()?;
+            a.lea(edx, dword_ptr(ecx + 3))?;
+            a.mov(eax, 0x4c12_3400)?;
+            a.stc()?;
+            a.int(0x21)?;
+            a.setc(bl)?;
+            a.mov(edx, dword_ptr(esi))?;
+            a.mov(byte_ptr(DATA + 0x30).es(), 0x77)?;
+            a.fstp(qword_ptr(esi + 0x20))?;
+            a.movdqu(xmmword_ptr(esi + 0x50), xmm1)?;
+            a.ret()
+        })),
+        none,
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let m = get(&p.mem, DATA, 4);
+            let [c] = e.calls else {
+                return vec![format!("calls {:x?}", e.calls)];
+            };
+            want(&mut bad, "asked", (c.what, c.n), ("int", 0x21));
+            want(&mut bad, "eax in", c.regs[EAX], 0x4c12_3400);
+            want(&mut bad, "ecx in", c.regs[ECX], m);
+            want(&mut bad, "edx in", c.regs[EDX], m.wrapping_add(3));
+            want(&mut bad, "esp in", c.regs[ESP], STACK);
+            want(&mut bad, "CF in", c.cf, true);
+            want(&mut bad, "write before", e.mem(DATA + 4, 4), 0x600d_f00d);
+            want(&mut bad, "eax", e.out.regs[EAX], 0x1234_004cu32 ^ 0x5a);
+            let set = p.regs[EBX] & !0xff | p.regs[EBX] & 1;
+            want(&mut bad, "setc", e.out.regs[EBX], set);
+            want(&mut bad, "[esi] again", e.out.regs[EDX], !m);
+            want(&mut bad, "es:", e.mem(DATA + 0x70, 1), 0x77);
+            let st = (e.mem(DATA + 0x24, 4) as u64) << 32 | e.mem(DATA + 0x20, 4) as u64;
+            want(&mut bad, "st0", f64::from_bits(st), 1234.5);
+            want(&mut bad, "xmm1", e.mem(DATA + 0x50, 4), 0x7777_8888);
+            want(&mut bad, "xmm1 high", e.mem(DATA + 0x5c, 4), 0x1111_2222);
+            bad
+        },
+    );
+}
+
+/// Every vector reaches the service, in order, and `int` ends no block: the address given is
+/// the following instruction's (int n is 2 bytes long).
+#[test]
+fn tc_dos_int_vectors() {
+    if !alone("tc_dos_int_vectors") {
+        return;
+    }
+    const V: [u32; 6] = [0x10, 0x16, 0x33, 0x2f, 0x31, 0xff];
+    run(
+        "tc_dos_int_vectors",
+        true,
+        one(case("int n", |a| {
+            for v in V {
+                a.int(v)?;
+            }
+            a.ret()
+        })),
+        none,
+        &|_, _, _, e| {
+            let mut bad = Vec::new();
+            let got: Vec<u32> = e.calls.iter().map(|c| c.n).collect();
+            want(&mut bad, "vectors", got, V.to_vec());
+            let at = e.calls.first().map_or(0, |c| c.arg);
+            let next: Vec<u32> = e.calls.iter().map(|c| c.arg - at).collect();
+            want(&mut bad, "next", next, vec![0, 2, 4, 6, 8, 10]);
+            want(&mut bad, "function start", at % 0x200, 2);
+            bad
+        },
+    );
+}
+
+// ---- Ports (Intel SDM vol. 2A IN, vol. 2B OUT: an immediate port is 8 bits, dx 16; al, ax or
+// eax alone changes).
+
+#[test]
+fn tc_dos_ports() {
+    if !alone("tc_dos_ports") {
+        return;
+    }
+    run(
+        "tc_dos_ports",
+        true,
+        one(case("in and out", |a| {
+            a.mov(edx, 0x0003_03c9)?;
+            a.in_(al, 0x60)?;
+            a.mov(dword_ptr(esi), eax)?;
+            a.in_(ax, dx)?;
+            a.mov(dword_ptr(esi + 4), eax)?;
+            a.in_(eax, dx)?;
+            a.mov(dword_ptr(esi + 8), eax)?;
+            a.mov(eax, 0x1234_5678)?;
+            a.out(0x21, al)?;
+            a.out(dx, al)?;
+            a.out(dx, ax)?;
+            a.out(dx, eax)?;
+            a.ret()
+        })),
+        none,
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let byte = p.regs[EAX] & !0xff | input(1) & 0xff;
+            want(&mut bad, "in al", e.mem(DATA, 4), byte);
+            let word = byte & 0xffff_0000 | input(2) & 0xffff;
+            want(&mut bad, "in ax", e.mem(DATA + 4, 4), word);
+            want(&mut bad, "in eax", e.mem(DATA + 8, 4), input(3));
+            want(
+                &mut bad,
+                "asked",
+                e.asked(),
+                vec![
+                    ("in", 0x60, 8, 0),
+                    ("in", 0x3c9, 16, 0),
+                    ("in", 0x3c9, 32, 0),
+                    ("out", 0x21, 8, 0x78),
+                    ("out", 0x3c9, 8, 0x78),
+                    ("out", 0x3c9, 16, 0x5678),
+                    ("out", 0x3c9, 32, 0x1234_5678),
+                ],
+            );
+            bad
+        },
+    );
+}
+
+/// ins and outs, single and rep, both directions (Intel SDM vol. 2A INS, vol. 2B OUTS, REP):
+/// outs reads ds:esi (an override applies), ins writes es:edi; rep counts ecx down to 0, none
+/// when it starts at 0.
+#[test]
+fn tc_dos_string_ports() {
+    if !alone("tc_dos_string_ports") {
+        return;
+    }
+    let steps = |k: usize| (k % 6) as u32;
+    run(
+        "tc_dos_string_ports",
+        false,
+        one(case("ins and outs", |a| {
+            a.mov(edx, 0x3c9)?;
+            a.outsb()?;
+            a.outsw()?;
+            a.rep().outsb()?;
+            a.mov(ecx, 3)?;
+            a.std()?;
+            a.lea(esi, dword_ptr(esi + 0x20))?;
+            a.rep().outsw()?;
+            a.cld()?;
+            a.mov(eax, SEL_ES as i32)?;
+            a.mov(es, ax)?;
+            a.insb()?;
+            a.insw()?;
+            a.mov(ecx, 5)?;
+            a.rep().insb()?;
+            a.ret()
+        })),
+        |k, ctx| ctx.cpu.regs.ecx = steps(k),
+        &|_, k, p, e| {
+            let mut bad = Vec::new();
+            let n = steps(k);
+            let src = |a: u32, size| get(&p.mem, a, size);
+            let mut asked = vec![
+                ("out", 0x3c9, 8, src(DATA, 1)),
+                ("out", 0x3c9, 16, src(DATA + 1, 2)),
+            ];
+            asked.extend((0..n).map(|b| ("out", 0x3c9, 8, src(DATA + 3 + b, 1))));
+            let hi = DATA + 3 + n + 0x20;
+            asked.extend((0..3).map(|w| ("out", 0x3c9, 16, src(hi - 2 * w, 2))));
+            asked.push(("in", 0x3c9, 8, 0));
+            asked.push(("in", 0x3c9, 16, 0));
+            asked.extend((0..5).map(|_| ("in", 0x3c9, 8, 0)));
+            want(&mut bad, "asked", e.asked(), asked);
+            want(&mut bad, "esi", e.out.regs[ESI], hi - 6);
+            want(&mut bad, "edi", e.out.regs[EDI], p.regs[EDI] + 8);
+            want(&mut bad, "ecx", e.out.regs[ECX], 0);
+            let to = p.regs[EDI] + 0x40;
+            want(&mut bad, "insb", e.mem(to, 1), input(1) & 0xff);
+            want(&mut bad, "insw", e.mem(to + 1, 2), input(2) & 0xffff);
+            for b in 0..5 {
+                want(
+                    &mut bad,
+                    "rep insb",
+                    e.mem(to + 3 + b, 1),
+                    input(3 + b) & 0xff,
+                );
+            }
+            bad
+        },
+    );
+}
+
+// ---- The interrupt flag (Intel SDM vol. 2A CLI, vol. 2B STI, PUSHF, POPF: eflags bit 9).
+
+#[test]
+fn tc_dos_interrupt_flag() {
+    if !alone("tc_dos_interrupt_flag") {
+        return;
+    }
+    run(
+        "tc_dos_interrupt_flag",
+        true,
+        one(case("cli sti pushfd popfd", |a| {
+            a.pushfd()?;
+            a.cli()?;
+            a.pushfd()?;
+            a.int(0x80)?; // off
+            a.sti()?;
+            a.pushfd()?;
+            a.int(0x80)?; // on
+            for v in [0, 0x200] {
+                a.push(v)?;
+                a.popfd()?;
+                a.int(0x80)?; // off, on
+            }
+            for v in [0, 0x200] {
+                let [lo, hi] = (v as u16).to_le_bytes();
+                a.db(&[0x66, 0x68, lo, hi])?; // pushw v
+                a.popf()?;
+                a.pushf()?;
+                a.pop(ax)?;
+                a.mov(word_ptr(esi + v / 0x100), ax)?;
+            }
+            // The program's own idiom: save, off, restore.
+            a.pushfd()?;
+            a.cli()?;
+            a.popfd()?;
+            a.int(0x80)?; // on
+            a.pop(ecx)?;
+            a.pop(edx)?;
+            a.pop(ebx)?;
+            a.ret()
+        })),
+        none,
+        &|_, _, _, e| {
+            let mut bad = Vec::new();
+            let on: Vec<bool> = e.calls.iter().map(|c| c.enabled).collect();
+            want(&mut bad, "IF", on, vec![false, true, false, true, true]);
+            want(&mut bad, "pushfd first", e.out.regs[EBX] & 0x200, 0x200);
+            want(&mut bad, "pushfd off", e.out.regs[EDX] & 0x200, 0);
+            want(&mut bad, "pushfd on", e.out.regs[ECX] & 0x200, 0x200);
+            want(&mut bad, "pushf off", e.mem(DATA, 2) & 0x200, 0);
+            want(&mut bad, "pushf on", e.mem(DATA + 2, 2) & 0x200, 0x200);
+            bad
+        },
+    );
+}
+
+// ---- Segment bases (a selector's descriptor base is added to every offset through it).
+
+/// Loads, stores and read-modify-writes through es, fs and gs, and ds and ss at base 0; lea
+/// adds none (Intel SDM vol. 2A LEA).
+#[test]
+fn tc_dos_segment_bases() {
+    if !alone("tc_dos_segment_bases") {
+        return;
+    }
+    run(
+        "tc_dos_segment_bases",
+        true,
+        one(case("es: fs: gs:", |a| {
+            for (r, v) in [(es, SEL_ES), (fs, SEL_FS), (gs, SEL_GS)] {
+                a.mov(eax, v as i32)?;
+                a.mov(r, ax)?;
+            }
+            a.mov(eax, dword_ptr(esi).es())?;
+            a.mov(ecx, dword_ptr(esi + 4).fs())?;
+            a.movzx(edx, word_ptr(esi + 8).gs())?;
+            a.add(dword_ptr(esi + 0x10).es(), eax)?;
+            a.mov(word_ptr(esi + ebx * 1).fs(), 0x1234)?;
+            a.lea(edi, dword_ptr(esi + 0x44).es())?;
+            // The base follows the selector: es flat again.
+            a.push(ds)?;
+            a.pop(es)?;
+            a.mov(dword_ptr(esi).es(), 0x0bad_cafe)?;
+            a.mov(ebp, dword_ptr(esi + 0x1c))?;
+            a.ret()
+        })),
+        |_, ctx| ctx.cpu.regs.ebx = 0x12,
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let was = |a| get(&p.mem, a, 4);
+            let v = was(DATA + 0x40);
+            want(&mut bad, "es:[esi]", e.out.regs[EAX], v);
+            want(&mut bad, "fs:[esi+4]", e.out.regs[ECX], was(DATA + 0x84));
+            want(
+                &mut bad,
+                "gs: word",
+                e.out.regs[EDX],
+                was(DATA + 0xc8) & 0xffff,
+            );
+            let sum = was(DATA + 0x50).wrapping_add(v);
+            want(&mut bad, "add es:", e.mem(DATA + 0x50, 4), sum);
+            want(&mut bad, "fs: word", e.mem(DATA + 0x92, 2), 0x1234);
+            want(&mut bad, "lea", e.out.regs[EDI], DATA + 0x44);
+            want(&mut bad, "flat es:", e.mem(DATA, 4), 0x0bad_cafe);
+            want(&mut bad, "ds", e.out.regs[7], was(DATA + 0x1c));
+            bad
+        },
+    );
+}
+
+/// A function that loads another selector into ds: its base in every plain access (Watcom's
+/// startup reads the environment so), the stack's not.
+#[test]
+fn tc_dos_ds_moves() {
+    if !alone("tc_dos_ds_moves") {
+        return;
+    }
+    run(
+        "tc_dos_ds_moves",
+        true,
+        one(case("mov ds", |a| {
+            a.push(ds)?;
+            a.mov(eax, SEL_DS as i32)?;
+            a.mov(ds, ax)?;
+            a.mov(ecx, dword_ptr(esi))?;
+            a.mov(dword_ptr(esi + 0x100), ecx)?;
+            a.lodsb()?;
+            a.pop(ds)?;
+            a.mov(edx, dword_ptr(esi + 3))?;
+            a.ret()
+        })),
+        none,
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let was = |a| get(&p.mem, a, 4);
+            want(&mut bad, "ds:[esi]", e.out.regs[ECX], was(DATA + 0x20));
+            want(&mut bad, "to ds:", e.mem(DATA + 0x120, 4), was(DATA + 0x20));
+            let byte = was(DATA + 0x20) & 0xff;
+            want(&mut bad, "lodsb", e.out.regs[EAX] & 0xff, byte);
+            want(&mut bad, "flat again", e.out.regs[EDX], was(DATA + 4));
+            want(&mut bad, "esp", e.out.regs[ESP], STACK + 4);
+            bad
+        },
+    );
+}
+
+/// The string instructions: es:edi with es's base (no override applies to it), ds:esi with an
+/// override's (Intel SDM vol. 2 MOVS, STOS, SCAS, CMPS, LODS), single and rep, both ways.
+#[test]
+fn tc_dos_strings() {
+    if !alone("tc_dos_strings") {
+        return;
+    }
+    run(
+        "tc_dos_strings",
+        true,
+        one(case("strings", |a| {
+            a.mov(eax, SEL_ES as i32)?;
+            a.mov(es, ax)?;
+            a.mov(eax, SEL_FS as i32)?;
+            a.mov(fs, ax)?;
+            a.mov(eax, 0xa1b2_c3d4u32 as i32)?;
+            a.mov(edi, (DATA + 0xc0) as i32)?;
+            a.stosb()?;
+            a.stosd()?;
+            a.mov(ecx, 6)?;
+            a.rep().stosw()?;
+            a.rep().stosd()?; // ecx 0: none
+            a.mov(ecx, 4)?;
+            a.rep().movsd()?;
+            a.movsb()?;
+            // Backwards, bytes.
+            a.std()?;
+            a.mov(ecx, 3)?;
+            a.mov(edi, (DATA + 0x100) as i32)?;
+            a.rep().movsb()?;
+            a.cld()?;
+            // scas: al against es:[edi].
+            a.mov(byte_ptr(DATA + 0x160), 0x5b)?;
+            a.mov(al, 0x5b)?;
+            a.mov(edi, (DATA + 0x110) as i32)?;
+            a.mov(ecx, 0x40)?;
+            a.repne().scasb()?;
+            a.ret()
+        })),
+        |k, ctx| {
+            for n in 0..0x60 {
+                let v = (k as u32 * 31 + n * 7) as u8;
+                let v = if v == 0x5b { 0 } else { v };
+                ctx.memory.write::<u8>(DATA + 0x140 + n, v);
+            }
+        },
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let mut m = p.mem.clone();
+            let to = DATA + 0x100; // 0xc0 + es's base
+            put(&mut m, to, 1, 0xd4);
+            put(&mut m, to + 1, 4, 0xa1b2_c3d4);
+            for w in 0..6 {
+                put(&mut m, to + 5 + 2 * w, 2, 0xc3d4);
+            }
+            for b in 0..17 {
+                let v = get(&m, DATA + b, 1);
+                put(&mut m, to + 17 + b, 1, v);
+            }
+            for b in 0..3 {
+                let v = get(&m, DATA + 17 - b, 1);
+                put(&mut m, DATA + 0x140 - b, 1, v);
+            }
+            put(&mut m, DATA + 0x160, 1, 0x5b);
+            let n = DATA_LEN as usize;
+            want(&mut bad, "memory", &e.out.mem[..n], &m[..n]);
+            want(&mut bad, "esi", e.out.regs[ESI], DATA + 14);
+            // 0x150 + 0x10 is the match: 0x11 bytes looked at.
+            want(&mut bad, "scasb edi", e.out.regs[EDI], DATA + 0x121);
+            want(&mut bad, "scasb ecx", e.out.regs[ECX], 0x40 - 0x11);
+            bad
+        },
+    );
+}
+
+/// `rep movs` onto the watched frame address counts a frame and requests an interrupt; a
+/// shorter copy, one elsewhere and `stos` don't (runtime dos.rs `watch_frame_copies`).
+#[test]
+fn tc_dos_frame_copies() {
+    if !alone("tc_dos_frame_copies") {
+        return;
+    }
+    run(
+        "tc_dos_frame_copies",
+        true,
+        one(case("rep movs to the screen", |a| {
+            for (to, dwords) in [(0x100, 0x10), (0x100, 0xf), (0x104, 0x10), (0x100, 0x10)] {
+                a.lea(edi, dword_ptr(esi + to))?;
+                a.mov(ecx, dwords)?;
+                a.push(esi)?;
+                a.rep().movsd()?;
+                a.pop(esi)?;
+                a.int(0x61)?;
+                a.push(eax)?;
+            }
+            a.pop(edx)?;
+            a.pop(ecx)?;
+            a.pop(ebx)?;
+            a.pop(eax)?;
+            a.ret()
+        })),
+        |_, _| dos::watch_frame_copies(DATA + 0x100, 0x40),
+        &|_, _, _, e| {
+            let mut bad = Vec::new();
+            let r = &e.out.regs;
+            let got = [r[EAX], r[EBX], r[ECX], r[EDX]];
+            want(&mut bad, "frames", got, [1, 0, 0, 1]);
+            bad
+        },
+    );
+}
+
+// ---- Far pointers and the stack segment.
+
+/// les, lds, lfs, lgs (Intel SDM vol. 2A LDS/LES/LFS/LGS/LSS: m16:32, m16:16 with a 16-bit
+/// register, whose upper half stays): the offset, then the selector after it, whose base the
+/// next access has; the pointer's own address through an overridden segment.
+#[test]
+fn tc_dos_far_pointers() {
+    if !alone("tc_dos_far_pointers") {
+        return;
+    }
+    run(
+        "tc_dos_far_pointers",
+        true,
+        one(case("les lfs lgs lds", |a| {
+            a.les(edi, fword_ptr(esi + 0x180))?;
+            a.mov(byte_ptr(edi).es(), 0x11)?;
+            a.lfs(ebx, fword_ptr(esi + 0x188 - 0x40).es())?; // through es
+            a.mov(byte_ptr(ebx).fs(), 0x22)?;
+            a.mov(eax, 0x7777_0000)?;
+            a.lgs(ax, dword_ptr(esi + 0x190))?;
+            a.push(ds)?;
+            a.lds(edx, fword_ptr(esi + 0x198))?;
+            a.mov(ecx, dword_ptr(edx))?;
+            a.pop(ds)?;
+            a.ret()
+        })),
+        |_, ctx| {
+            let far = [
+                (0x180, DATA + 8, SEL_ES),
+                (0x188, DATA + 9, SEL_FS),
+                (0x198, DATA, SEL_DS),
+            ];
+            for (at, off, sel) in far {
+                ctx.memory.write::<u32>(DATA + at, off);
+                ctx.memory.write::<u16>(DATA + at + 4, sel);
+            }
+            ctx.memory.write::<u16>(DATA + 0x190, 0x4321);
+            ctx.memory.write::<u16>(DATA + 0x192, SEL_GS);
+        },
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            want(
+                &mut bad,
+                "les",
+                (e.out.regs[EDI], e.out.sregs[2]),
+                (DATA + 8, SEL_ES),
+            );
+            want(
+                &mut bad,
+                "lfs",
+                (e.out.regs[EBX], e.out.sregs[3]),
+                (DATA + 9, SEL_FS),
+            );
+            want(
+                &mut bad,
+                "lgs",
+                (e.out.regs[EAX], e.out.sregs[4]),
+                (0x7777_4321, SEL_GS),
+            );
+            want(
+                &mut bad,
+                "lds",
+                (e.out.regs[EDX], e.out.sregs[1]),
+                (DATA, FLAT),
+            );
+            want(&mut bad, "es:[edi]", e.mem(DATA + 0x48, 1), 0x11);
+            want(&mut bad, "fs:[ebx]", e.mem(DATA + 0x89, 1), 0x22);
+            want(
+                &mut bad,
+                "ds:[edx]",
+                e.out.regs[ECX],
+                get(&p.mem, DATA + 0x20, 4),
+            );
+            bad
+        },
+    );
+}
+
+/// A program's own stack behind a based selector, with `mov ss; mov esp` and with `lss`: the
+/// pushes land at the base plus the offset (the runtime keeps esp linear), and the caller's
+/// stack comes back.
+#[test]
+fn tc_dos_stack_switch() {
+    if !alone("tc_dos_stack_switch") {
+        return;
+    }
+    run(
+        "tc_dos_stack_switch",
+        false,
+        one(case("mov ss; mov esp; lss", |a| {
+            a.mov(ebp, esp)?;
+            a.mov(ecx, SEL_SS as i32)?;
+            a.lea(ebx, dword_ptr(esi + 0x20))?;
+            a.mov(ss, cx)?;
+            a.mov(esp, ebx)?;
+            a.push(0x0abc_def1)?;
+            a.lss(esp, fword_ptr(esi + 0x180))?;
+            a.push(0x0abc_def2)?;
+            a.mov(ecx, FLAT as i32)?;
+            a.mov(ss, cx)?;
+            a.mov(esp, ebp)?;
+            a.ret()
+        })),
+        |_, ctx| {
+            ctx.memory.write::<u32>(DATA + 0x180, DATA + 0x40);
+            ctx.memory.write::<u16>(DATA + 0x184, SEL_SS);
+        },
+        &|_, _, _, e| {
+            let mut bad = Vec::new();
+            want(&mut bad, "mov esp", e.mem(DATA + 0x7c, 4), 0x0abc_def1);
+            want(&mut bad, "lss", e.mem(DATA + 0x9c, 4), 0x0abc_def2);
+            want(&mut bad, "ss", e.out.sregs[5], FLAT);
+            want(&mut bad, "esp", e.out.regs[ESP], STACK + 4);
+            bad
+        },
+    );
+}
+
+/// 16-bit addressing in 32-bit code (Intel SDM vol. 2, table 2-1; vol. 1, 3.7.5): base + index
+/// + displacement modulo 64 KB, then the segment's base.
+#[test]
+fn tc_dos_addr16() {
+    if !alone("tc_dos_addr16") {
+        return;
+    }
+    run(
+        "tc_dos_addr16",
+        true,
+        one(case("es:[bx+si+d]", |a| {
+            a.mov(eax, SEL_ES as i32)?;
+            a.mov(es, ax)?;
+            a.mov(ebx, 0xdead_8010u32 as i32)?;
+            a.mov(esi, 0xbeef_8000u32 as i32)?;
+            a.mov(ecx, dword_ptr(bx + si + 4).es())?;
+            a.mov(byte_ptr(bx + si).es(), 0x3c)?;
+            a.ret()
+        })),
+        |_, _| dos::set_seg_base(SEL_ES, DATA),
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            want(
+                &mut bad,
+                "load",
+                e.out.regs[ECX],
+                get(&p.mem, DATA + 0x14, 4),
+            );
+            want(&mut bad, "store", e.mem(DATA + 0x10, 1), 0x3c);
+            bad
+        },
+    );
+}
+
+// ---- Far control transfers and the flags across calls.
+
+/// `iretd` pops eip, cs and eflags (12 bytes; the runtime restores the flags for the handlers
+/// it calls), `retf` eip and cs whatever the selector (every code selector is flat), `retf n`
+/// n more.
+#[test]
+fn tc_dos_far_returns() {
+    if !alone("tc_dos_far_returns") {
+        return;
+    }
+    let body = |last: fn(&mut CodeAssembler) -> Result<(), iced_x86::IcedError>| {
+        move |a: &mut CodeAssembler| {
+            a.mov(eax, 0x1357)?;
+            a.stc()?;
+            last(a)
+        }
+    };
+    let mut cases = one(case("iretd", body(|a| a.iretd())));
+    cases.extend(one(case("retf", body(|a| a.retf()))));
+    cases.extend(one(case("retf 8", body(|a| a.retf_1(8)))));
+    run(
+        "tc_dos_far_returns",
+        true,
+        cases,
+        |k, ctx| {
+            let at = STACK - 0x40;
+            ctx.cpu.regs.esp = at;
+            for (n, v) in [DONE, SEL_GS as u32 + k as u32, 0x202]
+                .into_iter()
+                .enumerate()
+            {
+                ctx.memory.write::<u32>(at + 4 * n as u32, v);
+            }
+        },
+        &|name, _, _, e| {
+            let mut bad = Vec::new();
+            let pops = match name {
+                "iretd" => 12,
+                "retf" => 8,
+                _ => 16,
+            };
+            want(&mut bad, "to", e.out.ret, DONE);
+            want(&mut bad, "esp", e.out.regs[ESP], STACK - 0x40 + pops);
+            want(&mut bad, "eax", e.out.regs[EAX], 0x1357);
+            want(&mut bad, "CF", e.out.flags & 1, 1);
+            bad
+        },
+    );
+}
+
+/// `call fword ptr [m]` (Intel SDM vol. 2A CALL, far): cs then eip pushed, 4 bytes each, which
+/// the callee's retf pops; a timer handler chains to the old one with pushfd before it, and
+/// the old one's iretd pops all three.
+#[test]
+fn tc_dos_far_call() {
+    if !alone("tc_dos_far_call") {
+        return;
+    }
+    let callee = |far: fn(&mut CodeAssembler) -> Result<(), iced_x86::IcedError>| -> Asm {
+        Box::new(move |a: &mut CodeAssembler| {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(edx, 0x2468)?;
+            far(a)
+        })
+    };
+    let caller = |chain: bool| {
+        move |a: &mut CodeAssembler| {
+            if chain {
+                a.pushfd()?;
+            }
+            a.call(fword_ptr(esi + 0x180))?;
+            a.mov(ebx, esp)?;
+            a.ret()
+        }
+    };
+    let mut cases = Vec::new();
+    for (chain, name) in [(false, "retf"), (true, "iretd")] {
+        let (n, body) = case(name, caller(chain));
+        let c = callee(if chain { |a| a.iretd() } else { |a| a.retf() });
+        cases.push((n, body, vec![c]));
+    }
+    // The callee is the span after the case's own (check_hooked's layout).
+    let at = std::cell::Cell::new(0u32);
+    run(
+        "tc_dos_far_call",
+        false,
+        cases,
+        |k, ctx| {
+            if k == 0 {
+                at.set(at.get() + 1);
+            }
+            let to = crate::tests_tcexec_fns::CODE
+                + crate::tests_tcexec_fns::SPAN * (2 * (at.get() - 1) + 1);
+            ctx.memory.write::<u32>(DATA + 0x180, to);
+            ctx.memory.write::<u16>(DATA + 0x184, 0x1b);
+        },
+        &|_, _, _, e| {
+            let mut bad = Vec::new();
+            want(&mut bad, "cs pushed", e.out.regs[ECX], 0x1b);
+            want(&mut bad, "callee ran", e.out.regs[EDX], 0x2468);
+            want(&mut bad, "esp after", e.out.regs[EBX], STACK);
+            want(&mut bad, "esp", e.out.regs[ESP], STACK + 4);
+            bad
+        },
+    );
+}
+
+/// Assembly routines pass status in the flags: a callee's CF reaches its caller (after a
+/// `call`, and out of the function), and a function reads its caller's.
+#[test]
+fn tc_dos_flags_across_calls() {
+    if !alone("tc_dos_flags_across_calls") {
+        return;
+    }
+    let callee: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.sbb(edx, edx)?; // the caller's CF
+        a.bt(eax, 0)?; // the answer
+        a.ret()
+    });
+    let (n, body) = case("CF in, out and through", |a| {
+        let mut odd = a.create_label();
+        a.sbb(ebx, ebx)?; // CF at the entry
+        a.cmp(eax, ecx)?;
+        a.call(crate::tests_tcexec_fns::CODE as u64 + 0x200)?;
+        a.jc(odd)?;
+        a.mov(ecx, 0x100)?;
+        a.clc()?;
+        a.ret()?;
+        a.set_label(&mut odd)?;
+        a.mov(ecx, 0x101)?;
+        a.stc()?;
+        a.ret()
+    });
+    run(
+        "tc_dos_flags_across_calls",
+        true,
+        vec![(n, body, vec![callee])],
+        |k, ctx| ctx.cpu.flags.set(Flags::CF, k % 3 == 0),
+        &|_, k, p, e| {
+            let mut bad = Vec::new();
+            let mask = |b: bool| if b { !0u32 } else { 0 };
+            let (a, c) = (p.regs[EAX], p.regs[ECX]);
+            want(&mut bad, "CF at entry", e.out.regs[EBX], mask(k % 3 == 0));
+            want(&mut bad, "CF to the callee", e.out.regs[EDX], mask(a < c));
+            want(&mut bad, "CF back", e.out.regs[ECX], 0x100 | a & 1);
+            want(&mut bad, "CF out", e.out.flags & 1, a & 1);
+            bad
+        },
+    );
+}
+
+// ---- The interrupt check at loop heads.
+
+/// A loop without calls that waits for its interrupt handler (a timer tick): the handler runs
+/// at the loop's head once one is due, with the program's registers and live flags in the
+/// context, and the loop sees the memory it wrote.
+#[test]
+fn tc_dos_loop_waits() {
+    if !alone("tc_dos_loop_waits") {
+        return;
+    }
+    run(
+        "tc_dos_loop_waits",
+        true,
+        one(case("until the tick", |a| {
+            let mut again = a.create_label();
+            a.mov(ebx, dword_ptr(esi + 0x10))?;
+            a.mov(ecx, 0x5000)?; // a bound: without the tick, ecx runs out
+            a.int(0x60)?;
+            a.set_label(&mut again)?;
+            a.dec(ecx)?;
+            a.js(again)?; // never
+            a.cmp(ebx, dword_ptr(esi + 0x10))?;
+            a.loope(again)?;
+            a.mov(edx, dword_ptr(esi + 0x10))?;
+            a.ret()
+        })),
+        none,
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let t = get(&p.mem, DATA + 0x10, 4);
+            want(&mut bad, "ticks", e.out.regs[EDX], t.wrapping_add(1));
+            let irqs: Vec<&Call> = e.calls.iter().filter(|c| c.what == "irq").collect();
+            want(&mut bad, "handler runs", irqs.len(), 1);
+            if let [c] = irqs[..] {
+                want(&mut bad, "ebx there", c.regs[EBX], t);
+                want(&mut bad, "ecx there", c.regs[ECX], 0x5000);
+                want(&mut bad, "esp there", c.regs[ESP], STACK);
+            }
+            // At the head's first time round: the loop's own steps after it are few.
+            want(&mut bad, "ecx", e.out.regs[ECX], 0x5000 - 2);
+            bad
+        },
+    );
+}
+
+/// The check is made every time round, not only at the entry, and doesn't disturb the loop: a
+/// tick due with the third status read is served before the fourth; CF, live around the head,
+/// is the program's at the handler, and what the handler changed is what the loop goes on with.
+#[test]
+fn tc_dos_loop_head() {
+    if !alone("tc_dos_loop_head") {
+        return;
+    }
+    run(
+        "tc_dos_loop_head",
+        true,
+        one(case("poll 3DAh", |a| {
+            let mut again = a.create_label();
+            a.mov(edx, 0x3da)?;
+            a.xor(edi, edi)?;
+            a.mov(ecx, 6)?;
+            a.stc()?;
+            a.set_label(&mut again)?;
+            a.adc(edi, 0)?;
+            a.in_(al, dx)?;
+            a.cmp(edi, 3)?; // CF while edi < 3
+            a.dec(ecx)?; // CF kept
+            a.jnz(again)?;
+            a.ret()
+        })),
+        |k, ctx| ctx.cpu.regs.ebp = k as u32 % 2,
+        &|_, k, _, e| {
+            let mut bad = Vec::new();
+            // The model: a tick before the fourth round, which toggles CF and dh when ebp = 1.
+            let (mut sum, mut cf, mut at) = (0u32, true, None);
+            for n in 0..6 {
+                if n == 3 {
+                    at = Some(cf);
+                    cf ^= k % 2 == 1;
+                }
+                sum += cf as u32;
+                cf = sum < 3;
+            }
+            want(&mut bad, "edi", e.out.regs[EDI], sum);
+            let port = if k % 2 == 1 { 0x3da ^ 0xff00 } else { 0x3da };
+            want(&mut bad, "edx", e.out.regs[EDX], port);
+            let ports: Vec<&str> = e.calls.iter().map(|c| c.what).collect();
+            want(
+                &mut bad,
+                "order",
+                ports,
+                vec!["in", "in", "in", "irq", "in", "in", "in"],
+            );
+            let irq = e.calls.iter().find(|c| c.what == "irq");
+            want(&mut bad, "CF there", irq.map(|c| c.cf), at);
+            want(&mut bad, "ecx there", irq.map(|c| c.regs[ECX]), Some(3));
+            bad
+        },
+    );
+}

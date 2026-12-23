@@ -37,6 +37,8 @@ mod abi;
 mod args;
 #[path = "llvm_div.rs"]
 mod division;
+#[path = "llvm_dos.rs"]
+mod dos;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_predicate.rs"]
@@ -1953,6 +1955,7 @@ impl Lx<'_> {
                         "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                     );
                 }
+                Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
                 Op::PortIn(p) => {
                     let p = self.val(*p);
                     let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
@@ -3542,6 +3545,11 @@ pub fn module_tc_linked(
     exact: bool,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
+    if r.dos {
+        // No private leaves: the callee reads and returns the flags.
+        let ll = module_tc_inner(&[r], resolve, exact, false, &[], Links::default());
+        return (ll, None);
+    }
     let mut regions = leaf::select(r, by_pc, resolve, exact);
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
@@ -3702,7 +3710,8 @@ fn module_tc_inner(
     let mut links = links;
     let mut local = None;
     for r in regions {
-        let primary = primary_entry(r, leaves).or_else(|| {
+        let primary = (!r.dos).then(|| primary_entry(r, leaves)).flatten();
+        let primary = primary.or_else(|| {
             let sites = sites.filter(|_| r.pc == regions[0].pc)?;
             indirect::callback_entry(r, sites, leaves)
         });
@@ -3724,6 +3733,8 @@ fn module_tc_inner(
             EntryMode::OtherEntry { preserve: false }
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
+        } else if r.dos {
+            EntryMode::Windows
         } else if let Some(mut plan) = x87win::fixed_stack(r, leaves) {
             if sites.is_none() && leaves.is_empty() {
                 plan.chop = x87win::Chop::plan(r, &plan);
@@ -3953,6 +3964,9 @@ fn module_tc_inner(
     }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
+    }
+    if s.contains("@tcir_seg_bases") {
+        s += "@tcir_seg_bases = external hidden global [8192 x i32]\n";
     }
     let limit = s.contains("@tcir_max_depth");
     if limit || links.dispatch.is_some() {
@@ -4758,7 +4772,7 @@ fn emit_with<'a>(
     // register. Keep the private allocation on loops so LLVM can promote
     // their arithmetic across repeated guest memory operations.
     let direct_xmm = split_xmm && xmm.as_ref().is_some_and(|paths| paths.acyclic);
-    let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
+    let integer_leaf = tc.is_some() && !r.dos && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
             b.ops
@@ -4782,6 +4796,7 @@ fn emit_with<'a>(
     // or a call, no ordinary branch can carry local x87 state. Load
     // it at each use and let calls and exits commit it as usual.
     let block_x87 = big_switch
+        && !r.dos
         && matches!(mode, EntryMode::Windows | EntryMode::Exact)
         && vmask == TC_X87
         && !fcwnote
@@ -4797,6 +4812,7 @@ fn emit_with<'a>(
     // locals on trampoline resumes. Skip divide loops whose blocks can
     // be cloned after this point.
     let x87_components = (!block_x87
+        && !r.dos
         && vmask == TC_X87
         && !fcwnote
         && !r.split
@@ -5104,7 +5120,7 @@ windows:"#,
     };
     let deferred = self_loop.and_then(|plan| plan.deferred(r));
     let r = deferred.as_ref().unwrap_or(r);
-    let floating = if matches!(mode, EntryMode::Windows) {
+    let floating = if matches!(mode, EntryMode::Windows) && !r.dos {
         recurrence::floating(r)
             .filter(|_| tc.and_then(|f| f(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
     } else {
@@ -5426,6 +5442,7 @@ windows:"#,
                     lx.copy_vector_prefix(ops);
                 }
                 if lx.vmask == 0
+                    && !r.dos
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {
                     lx.ops(0..first, None);

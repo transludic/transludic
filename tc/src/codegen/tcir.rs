@@ -595,15 +595,11 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
 /// test of them): a function with one stays Rust.
 pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 
-/// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
-/// front end only as the latter: the interrupt flag, the ports, and a far return's selector
-/// (ignored in a flat DOS module).
-pub(super) fn dos_only(m: Mnemonic) -> bool {
+/// `tc_supported` in a flat DOS module: the front end lowers these only there (front_dos.rs;
+/// tests_tcexec_dos.rs has a test of each).
+pub(super) fn tc_supported_dos(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(
-        m,
-        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
-    )
+    tc_supported(m) || matches!(m, Insb | Insw | Iretd | Outsb | Outsw | Popf | Pushf)
 }
 
 /// The addresses `r` has a self-modified code guard at (EXIT_GUARD), in order.
@@ -747,10 +743,13 @@ impl CodeGen<'_> {
             if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
-            if let Some(i) = is
-                .iter()
-                .find(|i| front::supported(&i.iced) && !tc_supported(i.iced.mnemonic()))
-            {
+            if let Some(i) = is.iter().find(|i| {
+                if dos {
+                    front::dos_lowers(&i.iced) && !tc_supported_dos(i.iced.mnemonic())
+                } else {
+                    front::supported(&i.iced) && !tc_supported(i.iced.mnemonic())
+                }
+            }) {
                 let m = i.iced.mnemonic();
                 let why = if JIT_ONLY.contains(&m) {
                     "jit only"
@@ -758,15 +757,6 @@ impl CodeGen<'_> {
                     "no tc test"
                 };
                 return Err((why, Some((i.ip.to_addr(), m))));
-            }
-            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
-            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
-            // front end's are the Windows ones.
-            if let Some(i) = is.iter().find(|i| dos && dos_only(i.iced.mnemonic())) {
-                return Err((
-                    "dos pushfd/popfd, port I/O, cli/sti, retf",
-                    Some((i.ip.to_addr(), i.iced.mnemonic())),
-                ));
             }
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
@@ -803,7 +793,19 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let formed = front::tcfn::form(f.entry, &refs)
+        let formed = if dos {
+            // ds's base counts in every chunk of a split function that loads ds.
+            let whole = part.split.get(&f.entry);
+            let ds_moves = part.funcs.iter().any(|g| {
+                (g.entry == f.entry || whole.is_some() && part.split.get(&g.entry) == whole)
+                    && func::loads_ds(g, blocks)
+            });
+            front::tcfn::form_dos(f.entry, &refs, ds_moves)
+                .map(|x| x.with_due(func::loop_heads(f, part, blocks)))
+        } else {
+            front::tcfn::form(f.entry, &refs)
+        };
+        let formed = formed
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
@@ -858,7 +860,7 @@ impl CodeGen<'_> {
     }
 
     /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
-    pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>) -> Vec<String> {
+    pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>, dos: bool) -> Vec<String> {
         let code: Vec<(u32, Vec<iced_x86::Instruction>)> = f
             .blocks
             .iter()
@@ -869,10 +871,12 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             code.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let mut v: Vec<String> = front::tcfn::blockers(&refs)
-            .into_iter()
-            .map(|(_, m)| format!("{m:?}"))
-            .collect();
+        let refused = if dos {
+            front::tcfn::blockers_dos(&refs)
+        } else {
+            front::tcfn::blockers(&refs)
+        };
+        let mut v: Vec<String> = refused.into_iter().map(|(_, m)| format!("{m:?}")).collect();
         for (_, is) in &code {
             v.extend(
                 is.iter()
@@ -892,12 +896,14 @@ impl CodeGen<'_> {
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
-        let body = if leaf && !part.split.contains_key(&f.entry) {
+        let dos = self.module.is_flat_dos();
+        let enter = if dos { "enter_dos" } else { "enter" };
+        let body = if leaf && !dos && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
             format!(
                 "if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-                 let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{:x}); ctx.depth -= 1; r",
+                 let r = runtime::tcir::{enter}(ctx, entry, {whole:#x}, t_{:x}); ctx.depth -= 1; r",
                 f.entry
             )
         };
@@ -916,9 +922,16 @@ impl CodeGen<'_> {
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
-        let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
-            part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc)
-        });
+        let dos = self.module.is_flat_dos();
+        // A flat DOS module's functions pass their whole state, the flags too, through their
+        // wrappers: no calls between compiled functions (llvm.rs module_tc_linked).
+        let mut plan = if dos {
+            llvm::Indirect::default()
+        } else {
+            llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
+                part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc)
+            })
+        };
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
         for f in &part.funcs {
@@ -963,7 +976,11 @@ impl CodeGen<'_> {
             }
         }
         // A compile error with a runtime whose features IR functions would ignore.
-        self.line("runtime::ir_mode_check!();");
+        self.line(if dos {
+            "runtime::ir_mode_check!(dos);"
+        } else {
+            "runtime::ir_mode_check!();"
+        });
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }

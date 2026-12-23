@@ -61,14 +61,29 @@ fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
 /// `interp`, stopping before `stop` (returns it) if it gets there first.
 pub(crate) fn interp_until(
     ctx: &mut Context,
+    pc: u32,
+    limit: usize,
+    stop: Option<u32>,
+) -> Result<u32, String> {
+    interp_served(ctx, pc, limit, stop, &BTreeSet::new())
+}
+
+/// `interp_until`; `heads`: where a flat DOS function serves a requested interrupt (its loop
+/// heads).
+fn interp_served(
+    ctx: &mut Context,
     mut pc: u32,
     limit: usize,
     stop: Option<u32>,
+    heads: &BTreeSet<u32>,
 ) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
         if Some(pc) == stop {
             return Ok(pc);
+        }
+        if heads.contains(&pc) && runtime::interrupt::max_depth() == 0 {
+            runtime::interrupt::serve(ctx);
         }
         STEPS.set(STEPS.get() + 1);
         let bytes = ctx.memory.read::<[u8; 15]>(pc);
@@ -188,6 +203,16 @@ pub(crate) struct Fun {
     /// function's own address, the compiled function and the interpreter alike: tc's dispatch
     /// enters a function at any block (front::tcfn::lower's entries).
     pub enter: usize,
+    /// A flat DOS module's function (front::tcfn::form_dos; tests_tcexec_dos.rs).
+    pub dos: Option<Dos>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dos {
+    /// The interpreter runs the case too, serving interrupts at the same loop heads as the
+    /// compiled code. False: it doesn't have one of the instructions, and the compiled run has
+    /// the hooks' oracle alone (which gets that run's end twice).
+    pub interp: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -209,6 +234,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         writable: false,
         site: None,
         enter: 0,
+        dos: None,
     }
 }
 
@@ -438,6 +464,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_bcd", "i64", &["i32", "i32", "i32", "i32"]),
     ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
     ("tcir_port_in", "i32", &["i32"]),
+    ("tcir_dos", "i32", &["ptr", "i32", "i32", "i32"]),
     ("tcir_rep_movs", "void", &["ptr", "i32", "i32"]),
     ("tcir_movsd_1", "void", &["ptr"]),
     ("tcir_movsd_2", "void", &["ptr"]),
@@ -493,6 +520,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         runtime::tcir_bcd as *const () as usize,
         t::tcir_locked as *const () as usize,
         t::tcir_port_in as *const () as usize,
+        runtime::tcir_dos::tcir_dos as *const () as usize,
         t::tcir_rep_movs as *const () as usize,
         t::tcir_movsd_1 as *const () as usize,
         t::tcir_movsd_2 as *const () as usize,
@@ -850,6 +878,8 @@ pub(crate) fn check_target(
     // Each case's block starts: its dispatch entries in the runtime (tc's FUNCS), where an
     // exit to the interpreter (EXIT_NEXT) would come straight back into the function.
     let mut starts = Vec::new();
+    // A flat DOS case's loop heads.
+    let mut heads: Vec<BTreeSet<u32>> = Vec::new();
     for f in cases {
         let at = CODE + slot * SPAN;
         slot += 1;
@@ -911,7 +941,29 @@ pub(crate) fn check_target(
             }
         }
         let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
-        let formed = front::tcfn::form(at, &refs)
+        let due: BTreeSet<u32> = blocks
+            .iter()
+            .flat_map(|(_, v)| v)
+            .filter(|i| {
+                f.dos.is_some()
+                    && matches!(
+                        i.flow_control(),
+                        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                    )
+                    && i.op0_kind() == OpKind::NearBranch32
+                    && i.near_branch32() <= i.ip32()
+            })
+            .map(|i| i.near_branch32())
+            .collect();
+        heads.push(due.clone());
+        let formed = if f.dos.is_some() {
+            let ds_moves = refs.iter().flat_map(|(_, v)| *v).any(front::loads_ds);
+            front::tcfn::form_dos(at, &refs, ds_moves)
+                .map(|f| f.with_due(due.into_iter().collect()))
+        } else {
+            front::tcfn::form(at, &refs)
+        };
+        let formed = formed
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
             .with_jumps(jumps)
             .with_spins(spins)
@@ -946,6 +998,24 @@ pub(crate) fn check_target(
     // Every test of the scheduler's mode sends parallel guests to the copy that keeps each access.
     crate::tests_tcexec_parallel::sites(&ll);
     inspect(&mut ll);
+    if cases.iter().any(|f| f.dos.is_some()) {
+        // The runtime's own variables, which its int and interrupt services change.
+        for (var, at) in [
+            (
+                "@tcir_max_depth",
+                &raw const runtime::interrupt::MAX_DEPTH as usize,
+            ),
+            (
+                "@tcir_seg_bases",
+                &raw const runtime::dos::SEG_BASES as usize,
+            ),
+        ] {
+            ll = ll.replace(
+                &format!("ptr {var}"),
+                &format!("ptr inttoptr (i64 {at} to ptr)"),
+            );
+        }
+    }
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
     };
@@ -953,7 +1023,12 @@ pub(crate) fn check_target(
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for ((f, starts), (&at, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+    for (((f, starts), heads), (&at, t)) in cases
+        .iter()
+        .zip(&starts)
+        .zip(&heads)
+        .zip(entries.iter().zip(&m.fns))
+    {
         let e = *starts
             .iter()
             .nth(f.enter)
@@ -1072,11 +1147,16 @@ pub(crate) fn check_target(
                 _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
             };
             let c = out(&ctx, pc);
+            if f.dos.is_some_and(|d| !d.interp) {
+                let bad = (hooks.oracle)(&f.name, k, &c, &c);
+                assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
+                continue;
+            }
             // The callees ran in the interpreter (`callee`): the runtime counts those as steps.
             let (counted, called) = (unsafe { *m.count }, STEPS.get());
             start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
             STEPS.set(0);
-            let ret = interp_until(&mut ctx, e, 100_000, gap)
+            let ret = interp_served(&mut ctx, e, 100_000, gap, heads)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(h) = f.count
                 && matches!(kind, ir::EXIT_RET | ir::EXIT_GUARD)
@@ -3380,6 +3460,7 @@ fn tc_jump_table() {
         writable: false,
         site: None,
         enter: 0,
+        dos: None,
     }];
     check("tc_jump_table", cases, 32);
 }

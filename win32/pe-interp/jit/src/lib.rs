@@ -91,6 +91,8 @@ mod tests_tcexec_dirty;
 #[cfg(test)]
 mod tests_tcexec_divleaf;
 #[cfg(test)]
+mod tests_tcexec_dos;
+#[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
 mod tests_tcexec_fastint;
