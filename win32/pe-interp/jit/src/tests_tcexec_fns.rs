@@ -59,7 +59,7 @@ fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
 }
 
 /// `interp`, stopping before `stop` (returns it) if it gets there first.
-fn interp_until(
+pub(crate) fn interp_until(
     ctx: &mut Context,
     mut pc: u32,
     limit: usize,
@@ -256,8 +256,8 @@ pub(crate) struct Loaded {
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     spins: *mut u32,
-    /// Private to this module so tests can simulate an interrupt safely.
-    limit: *mut u32,
+    /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
+    pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
     parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
@@ -576,7 +576,7 @@ const WVALS: [u32; 16] = [
 /// The state a run starts from (`k`: the variant): GPRs (esi, edi at DATA), the x87 stack at
 /// depth k % 4 (top 8 - depth) with DVALS, the control word's rounding mode by k / 4 % 4, the
 /// condition codes, xmm0-7, and the data window.
-fn init(ctx: &mut Context, k: usize) {
+pub(crate) fn init(ctx: &mut Context, k: usize) {
     // Everything a run can change, the parts set below included: a register left out would
     // carry the compiled run's value into the interpreter's (fs did).
     ctx.cpu = CPU::default();
@@ -682,7 +682,7 @@ pub(crate) struct Out {
     pub(crate) mem: Vec<u8>,
 }
 
-fn out(ctx: &Context, ret: u32) -> Out {
+pub(crate) fn out(ctx: &Context, ret: u32) -> Out {
     let g = &ctx.cpu.regs;
     let f = &ctx.cpu.fpu;
     let mut mem = Vec::new();
@@ -706,7 +706,7 @@ fn out(ctx: &Context, ret: u32) -> Out {
 }
 
 /// What differs between the compiled run (`c`) and the interpreter's (`i`).
-fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
+pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
@@ -1076,7 +1076,7 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_default()
 }
 
-fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
+pub(crate) fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
     case("", f).1
 }
 
@@ -4138,7 +4138,7 @@ fn tc_x87_recurrence() {
     );
 }
 
-fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
+pub(crate) fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
     lower_leaf_code(pc, &assemble(&body, pc, "tc_inline_leaf"))
 }
 

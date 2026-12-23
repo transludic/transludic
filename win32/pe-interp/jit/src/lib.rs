@@ -87,6 +87,8 @@ mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
 #[cfg(test)]
+mod tests_tcexec_fscale;
+#[cfg(test)]
 mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_ldmxcsr;
@@ -115,7 +117,11 @@ mod tests_tcexec_simd;
 #[cfg(test)]
 mod tests_tcexec_site;
 #[cfg(test)]
+mod tests_tcexec_spintrips;
+#[cfg(test)]
 mod tests_tcexec_trapcount;
+#[cfg(test)]
+mod tests_tcexec_wrapper;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
