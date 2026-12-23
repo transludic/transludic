@@ -180,6 +180,8 @@ python3 doc/tcir-gaps/compare_loops.py Misc__flops-5 \
 
 ### Does O3 explain the Rust gap?
 
+The [follow-up on 20 programs](tcir-gaps/optimization-levels.md) measured 0.99504 AM and 0.99498 GM for level 3 relative to level 2. It traces the Reed–Solomon improvement to machine block placement. The [precision controls](tcir-gaps/asm-precision.md) explain the Quake assembly image differences in the engine table.
+
 These [X1 comparisons](tcir-gaps/opt-pairs.tsv) change only the listed modules at `bd54f5901`. They use tc's release linker inputs, with both the optimizer and code generator varied on identical input IR. The flops experiments replace 401000. Each matrix experiment replaces the caller and the dot product. Rust runtime and linker inputs are held fixed within each pair. The flops test links omit Rust LTO for faster iteration. The Rust reference always uses its normal release configuration. The first three columns divide by the same tc code at O2 for both stages. The final columns compare with Rust on main. Each cell gives cycle AM / GM over nine warm pairs with matching output. The two digits in the log identify opt and llc levels in that order.
 
 | Program | opt O3 | llc O3 | Both O3 | Both O2 / main Rust | Both O3 / main Rust |
