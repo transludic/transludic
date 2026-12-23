@@ -420,6 +420,10 @@ pub enum Packed {
     /// or both are zeros (Intel SDM vol. 2B MINPS).
     MinPs,
     MaxPs,
+    /// punpcklbw, punpcklwd (false) and punpckhbw, punpckhwd (true): the bytes or words of
+    /// the low or high half of each operand interleaved, a's first.
+    UnpackB(bool),
+    UnpackW(bool),
     /// cvtps2dq (true: to nearest even) and cvttps2dq (false: truncated): `b`'s singles as
     /// dwords, 0x80000000 for a NaN or a magnitude of 2^31 and above (front.rs `cvt` on the
     /// lanes, range select included).

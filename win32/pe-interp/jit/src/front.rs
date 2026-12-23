@@ -3798,6 +3798,20 @@ impl Fe<'_> {
             }
             r
         };
+        // tc: one shuffle of the two registers (ir::Packed::UnpackB, UnpackW). The MMX low
+        // forms' 32-bit memory source stays on the lanes.
+        if self.f.tc && s.len() == n {
+            let op = match c {
+                Punpcklbw_mm_mmm32 | Punpcklbw_xmm_xmmm128 => Some(Packed::UnpackB(false)),
+                Punpckhbw_mm_mmm64 | Punpckhbw_xmm_xmmm128 => Some(Packed::UnpackB(true)),
+                Punpcklwd_mm_mmm32 | Punpcklwd_xmm_xmmm128 => Some(Packed::UnpackW(false)),
+                Punpckhwd_mm_mmm64 | Punpckhwd_xmm_xmmm128 => Some(Packed::UnpackW(true)),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return pk(self, op);
+            }
+        }
         match c {
             // Words of the low (high) half interleaved: d, s, d, s.
             Punpcklwd_mm_mmm32

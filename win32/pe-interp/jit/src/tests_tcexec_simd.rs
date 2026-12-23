@@ -1148,3 +1148,58 @@ fn tc_simd_packed_cmp_min() {
         );
     }
 }
+
+/// punpcklbw, punpckhbw, punpcklwd, punpckhwd as one shuffle (ir::Packed::UnpackB, UnpackW):
+/// xmm and mm, register and memory sources (the MMX low forms' 32-bit one included), a
+/// register with itself, results feeding one another.
+fn unpack_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("punpck bw wd xmm", |a| {
+            a.punpcklbw(xmm0, xmm1)?;
+            a.punpckhbw(xmm1, xmmword_ptr(esi))?;
+            a.punpcklwd(xmm2, xmm0)?;
+            a.punpckhwd(xmm3, xmmword_ptr(esi + 0x10))?;
+            a.punpcklbw(xmm4, xmm4)?;
+            a.punpckhwd(xmm5, xmm5)?;
+            a.punpckhbw(xmm6, xmm2)?;
+            a.punpcklwd(xmm7, xmm6)?;
+            a.movdqu(xmmword_ptr(edi), xmm7)?;
+            a.ret()
+        }),
+        case("punpck bw wd mm", |a| {
+            a.punpcklbw(mm0, mm1)?;
+            a.punpckhbw(mm1, qword_ptr(esi))?;
+            a.punpcklwd(mm2, mm0)?;
+            a.punpckhwd(mm3, qword_ptr(esi + 8))?;
+            a.punpcklbw(mm4, dword_ptr(esi + 0x10))?;
+            a.punpcklwd(mm5, dword_ptr(esi + 0x14))?;
+            a.punpckhbw(mm6, mm6)?;
+            a.punpcklwd(mm7, mm7)?;
+            a.movq(qword_ptr(edi + 0x10), mm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_packed_unpack() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = unpack_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_unpack",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for t in ["<16 x i8>", "<8 x i16>", "<8 x i8>", "<4 x i16>"] {
+                    assert!(ll.contains(&format!(" = shufflevector {t} ")), "{t}");
+                }
+            },
+        );
+    }
+}
