@@ -2108,6 +2108,12 @@ impl Lx<'_> {
                 && let Some((bit, fcc, other)) = self.predicate(i, *cond, target)
             {
                 self.branch_if(&bit, target, fcc);
+                if predicate::successor_load(self.r, self.bi, i) {
+                    // Keep one path distinct without guessing branch
+                    // weights or imposing volatile guest accesses.
+                    self.declare("declare void @llvm.sideeffect()".into());
+                    self.body += "  call void @llvm.sideeffect()\n";
+                }
                 on_fallthrough = other;
             } else if let Op::Br(target) = op
                 && let Some(status) = on_fallthrough.take()

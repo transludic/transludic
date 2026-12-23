@@ -264,6 +264,55 @@ impl Lx<'_> {
     }
 }
 
+/// A tree walk often compares a floating key, then loads one of two
+/// fields of the same node. Selecting the field offset first makes the
+/// next node depend on the entire floating-point computation. Leave the
+/// loads on their original edges so a predicted path can start earlier.
+pub(super) fn successor_load(r: &Region, bi: usize, branch: usize) -> bool {
+    let [Op::BrIf(_, Target::Block(a)), Op::Br(Target::Block(b))] = &r.blocks[bi].ops[branch..]
+    else {
+        return false;
+    };
+    let arm = |e: &Edge| {
+        let [body @ .., Op::Br(Target::Block(join))] = &r.blocks[e.to as usize].ops[..] else {
+            return None;
+        };
+        if e.poll.is_some() || join.poll.is_some() {
+            return None;
+        }
+        let mut load = None;
+        for (i, op) in body.iter().enumerate() {
+            match op {
+                Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) => {}
+                Op::Load { addr, size: 4, .. } if load.is_none() => {
+                    let (base, off) = ranges::displacement(body, *addr)?;
+                    let reg = join.args.iter().position(|&v| v as usize == i)?;
+                    load = Some((e.args[base as usize], off, reg, join.to));
+                }
+                // If the edge also saves the direction, let LLVM
+                // combine that store with the address selection.
+                _ => return None,
+            }
+        }
+        load
+    };
+    let (Some((x, left, k, join)), Some((y, right, l, other))) = (arm(a), arm(b)) else {
+        return false;
+    };
+    if x != y || left == right || k != l || join != other {
+        return false;
+    }
+    let ops = &r.blocks[join as usize].ops;
+    ops.iter().any(|op| match op {
+        Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+            e.poll.is_none()
+                && e.to as usize <= bi
+                && matches!(ops[e.args[k] as usize], Op::Param(p) if p as usize == k)
+        }
+        _ => false,
+    })
+}
+
 /// An unrolled sequence of FCOM / conditional replacement diamonds. A
 /// strict update keeps the earlier operand on a tie (including ±0) or
 /// unordered. Starting a partial reduction at -∞ (+∞ for minimum) skips

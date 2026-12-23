@@ -651,6 +651,93 @@ fn tc_x87_window_exact_nan() {
     );
 }
 
+#[test]
+fn tc_x87_successor_load() {
+    const ROOT: u32 = DATA + 128;
+    for (saved, same) in [(false, false), (true, false), (false, true)] {
+        let (name, body) = case("ordered x87 successor loads", move |a| {
+            let mut again = a.create_label();
+            let mut right = a.create_label();
+            let mut joined = a.create_label();
+            a.set_label(&mut again)?;
+            a.fld(dword_ptr(edx + 8))?;
+            a.fsub(dword_ptr(DATA))?;
+            a.fcomp(dword_ptr(DATA + 4))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            a.jp(right)?;
+            a.mov(edx, dword_ptr(edx))?;
+            if saved {
+                a.mov(byte_ptr(DATA + 12), 1)?;
+            }
+            a.jmp(joined)?;
+            a.set_label(&mut right)?;
+            a.mov(edx, dword_ptr(edx + if same { 0 } else { 4 }))?;
+            if saved {
+                a.mov(byte_ptr(DATA + 12), 0)?;
+            }
+            a.set_label(&mut joined)?;
+            a.test(edx, edx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let keys = [
+            -1.0,
+            1.0,
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        check_ir(
+            "tc_x87_successor_load",
+            vec![fun(&name, body, vec![])],
+            keys.len() * 3,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k % keys.len();
+                    ctx.cpu.regs.edx = ROOT;
+                    ctx.cpu.fpu.st_top = if k >= 2 * keys.len() { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if (keys.len()..2 * keys.len()).contains(&k) {
+                        0x067f
+                    } else {
+                        0x027f
+                    };
+                    ctx.memory
+                        .write::<f32>(DATA, if i == 7 { f32::INFINITY } else { 0.0 });
+                    ctx.memory
+                        .write::<f32>(DATA + 4, if i == 1 { 2.0 } else { 0.0 });
+                    for n in 0..3 {
+                        let p = ROOT + 12 * n;
+                        ctx.memory
+                            .write::<u32>(p, if n == 0 { ROOT + 12 } else { 0 });
+                        ctx.memory
+                            .write::<u32>(p + 4, if n == 0 { ROOT + 24 } else { 0 });
+                        ctx.memory
+                            .write::<f32>(p + 8, keys[(i + n as usize) % keys.len()]);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(
+                    hot.matches("call void @llvm.sideeffect()").count(),
+                    usize::from(!same && !saved)
+                );
+                assert_eq!(
+                    ll.contains("declare void @llvm.sideeffect()"),
+                    !same && !saved
+                );
+            },
+        );
+    }
+}
+
 /// The back edge has the same TOP on every trip. Only entry with an empty stack and the
 /// plain control word can use the fixed slots. The other runs use the window guards.
 #[test]
