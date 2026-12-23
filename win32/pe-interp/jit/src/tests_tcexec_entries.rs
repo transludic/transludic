@@ -63,3 +63,40 @@ fn tc_entry_not_primary() {
         },
     );
 }
+
+/// The ordinary entry clears EBX, but an external jump into the loop
+/// keeps the nonzero upper half through every BL and BH write.
+#[test]
+fn tc_entry_byte_index() {
+    let cases = (0..3)
+        .map(|enter| Fun {
+            enter,
+            ..fun(
+                &format!("byte index entered at block {enter}"),
+                b(|a| {
+                    let mut top = a.create_label();
+                    a.sub(ebx, ebx)?;
+                    a.set_label(&mut top)?;
+                    for n in 0..4 {
+                        a.mov(bl, byte_ptr(esi + n))?;
+                        a.mov(bh, 0)?;
+                        a.mov(al, byte_ptr(esi + ebx))?;
+                        a.mov(byte_ptr(edi + n), al)?;
+                    }
+                    a.dec(ecx)?;
+                    a.jnz(top)?;
+                    a.ret()
+                }),
+                vec![],
+            )
+        })
+        .collect();
+    let hooks = Hooks {
+        prep: &|_, ctx| ctx.cpu.regs.ebx = 0x1_abcd,
+        ..Hooks::none()
+    };
+    check_ir("tc_entry_byte_index", cases, 16, &hooks, false, |ll| {
+        assert_eq!(ll.matches("%primary = icmp eq i32 %pc_in").count(), 3);
+        assert_eq!(ll.matches("tail call i64 @t_").count(), 3);
+    });
+}

@@ -4213,6 +4213,37 @@ fn conditional_move_loop(r: &Region) -> Option<MoveLoop> {
     })
 }
 
+/// Repeated byte lookups through partial registers. A cold entry can
+/// supply arbitrary upper bits. In the primary copy LLVM sees the
+/// original index initialization and can remove the masks and merges
+/// on each successive lookup. This is a cost hint only.
+fn byte_index_loop(r: &Region) -> bool {
+    for (i, b) in r.blocks.iter().enumerate() {
+        let partial = |index: V| {
+            matches!(b.ops[index as usize], Op::Bin(Bin::Or, keep, _)
+                if matches!(b.ops[keep as usize], Op::Bin(Bin::And, _, mask)
+                    if matches!(b.ops[mask as usize], Op::Const(0xffff_ff00 | 0xffff_00ff))))
+        };
+        let mut lookups = 0;
+        for op in &b.ops {
+            match *op {
+                Op::Load { size: 1, addr, .. } => {
+                    if let Op::Bin(Bin::Add, base, index) = b.ops[addr as usize]
+                        && (partial(index) || partial(base))
+                    {
+                        lookups += 1;
+                    }
+                }
+                Op::BrIf(_, Target::Block(ref edge)) if edge.to as usize <= i && lookups >= 4 => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// The dispatch switch supplies arbitrary input registers to every loop
 /// header, hiding constant trip counts and pointer relationships. Keep a
 /// single-entry version for selected loops and direct recursion. Bound
@@ -4234,7 +4265,8 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && ops <= 1024
         && (conditional_move_loop(r).is_some()
             || ranges::lookup_loop(r, entry).is_some()
-            || reduce::Exchange::find(r, entry).is_some())
+            || reduce::Exchange::find(r, entry).is_some()
+            || byte_index_loop(r))
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
