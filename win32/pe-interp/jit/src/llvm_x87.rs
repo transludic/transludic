@@ -1187,6 +1187,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut calls = 0;
     let mut callback = false;
     let mut predicted = 0;
+    let mut forwarded_result = false;
     let mut delta = None;
     let mut consistent = true;
     let mut divisors = BTreeMap::new();
@@ -1267,7 +1268,22 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                             return None;
                         }
                     } else {
-                        top = return_top(&r.blocks[target? as usize]) - 8;
+                        let next = &r.blocks[target? as usize];
+                        top = return_top(next) - 8;
+                        // A producer can return ST(0) straight to a
+                        // conversion leaf. Its caller need not have any
+                        // x87 ops between the calls. As with return_top,
+                        // check the actual TOP and resume at the original
+                        // continuation if this prediction was wrong.
+                        if !hints.is_empty()
+                            && let [body @ .., Op::Call(consume)] = next.ops.as_slice()
+                            && !body.iter().any(|op| barrier(op) || matches!(op, Op::X87(_)))
+                            && let Some(Op::Const(pc)) = body.get(consume.exit.pc as usize)
+                            && hints.contains(&(*pc, 1))
+                        {
+                            top = -1;
+                            forwarded_result = true;
+                        }
                     }
                 }
                 Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
@@ -1375,9 +1391,18 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         && calls <= 12
         && windows >= (4 * calls).max(16)
         && r.blocks.len() <= 128;
+    // Several conversions in straight-line code can reuse the same
+    // private frame. Bound the number of return checks and the cold copy.
+    if forwarded_result
+        && (callback || r.blocks.len() > 64 || calls > 12 || predicted < 2
+            || windows < 2 || !needs_control)
+    {
+        return None;
+    }
     if calls > 0
         && (upper != 8
-            || (!recursive
+            || (!forwarded_result
+                && !recursive
                 && !dense_tail
                 && (!back_edge
                     || (calls > 4 && !callback_loop && !dense_loop && !comparison_loop)
@@ -1423,6 +1448,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         && r.blocks.len() <= 12
         && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 768;
     if !back_edge
+        && !forwarded_result
         && !recursive
         && !dense_tail
         && !directed

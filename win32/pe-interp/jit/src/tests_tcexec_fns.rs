@@ -9084,6 +9084,28 @@ fn tc_signed_after_add_constant() {
     check("tc_signed_after_add_constant", cases, 2);
 }
 
+fn install_conversion_leaf(ctx: &mut Context, helper: u32, redirect: u32) -> ir::Region {
+    install_leaf(
+        ctx,
+        helper,
+        b(move |a| {
+            let mut pop = a.create_label();
+            a.fld(st0)?;
+            a.fadd(qword_ptr(DATA))?;
+            a.fistp(qword_ptr(DATA + 32))?;
+            a.mov(eax, dword_ptr(DATA + 32))?;
+            a.fcom(qword_ptr(DATA))?;
+            a.test(edi, edi)?;
+            a.jnz(pop)?;
+            a.mov(dword_ptr(esp), redirect)?;
+            a.fchs()?;
+            a.set_label(&mut pop)?;
+            a.fstp(qword_ptr(DATA + 24))?;
+            a.ret()
+        }),
+    )
+}
+
 #[test]
 fn tc_inline_two_x87_calls() {
     let _serial = crate::tests_exec::serial();
@@ -9109,25 +9131,7 @@ fn tc_inline_two_x87_calls() {
             a.ret()
         }),
     );
-    let leaf = install_leaf(
-        &mut ctx,
-        HELPER,
-        b(|a| {
-            let mut pop = a.create_label();
-            a.fld(st0)?;
-            a.fadd(qword_ptr(DATA))?;
-            a.fistp(qword_ptr(DATA + 32))?;
-            a.mov(eax, dword_ptr(DATA + 32))?;
-            a.fcom(qword_ptr(DATA))?;
-            a.test(edi, edi)?;
-            a.jnz(pop)?;
-            a.mov(dword_ptr(esp), REDIRECT)?;
-            a.fchs()?;
-            a.set_label(&mut pop)?;
-            a.fstp(qword_ptr(DATA + 24))?;
-            a.ret()
-        }),
-    );
+    let leaf = install_conversion_leaf(&mut ctx, HELPER, REDIRECT);
     let (ll, _) = llvm::module_tc_linked(
         &caller,
         &[(HELPER, &leaf)].into(),
@@ -9138,8 +9142,16 @@ fn tc_inline_two_x87_calls() {
     let hot = ll.split("define internal").next().unwrap();
     let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
     assert_eq!(hot.matches(&private).count(), 2);
-    assert_eq!(hot.matches("rest = tail call i64 @t_1000_windows").count(), 2);
-    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_two_x87_calls", &[CODE]) else {
+    assert_eq!(
+        hot.matches("rest = tail call i64 @t_1000_windows").count(),
+        2
+    );
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_two_x87_calls",
+        &[CODE],
+    ) else {
         return;
     };
     for (limit, stop) in [(3, DONE), (2, HELPER), (3, REDIRECT)] {
@@ -9153,6 +9165,84 @@ fn tc_inline_two_x87_calls() {
                 ctx.memory.write::<f64>(DATA, 0.375);
                 ctx.memory.write::<i32>(DATA + 8, -3);
                 ctx.memory.write::<f64>(DATA + 16, 1.5);
+            });
+        }
+    }
+}
+
+#[test]
+fn tc_inline_returned_x87_value() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const PRODUCER: u32 = HELPER + SPAN;
+    const REDIRECT: u32 = DATA + 96;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.fld1()?;
+            a.fstp(qword_ptr(DATA + 48))?;
+            a.call(PRODUCER as u64)?;
+            a.add(ebx, eax)?;
+            a.call(HELPER as u64)?;
+            a.add(ebx, eax)?;
+            a.fild(dword_ptr(DATA + 8))?;
+            a.fmul(qword_ptr(DATA + 16))?;
+            a.call(HELPER as u64)?;
+            a.add(ebx, eax)?;
+            a.ret()
+        }),
+    );
+    // Keep the producer out of the inline set. It can change the CW
+    // or return with two live values instead of one.
+    install_leaf(
+        &mut ctx,
+        PRODUCER,
+        b(|a| {
+            let mut single = a.create_label();
+            a.fldcw(word_ptr(DATA + 56))?;
+            a.test(edx, edx)?;
+            a.jz(single)?;
+            a.fld1()?;
+            a.set_label(&mut single)?;
+            a.fld(qword_ptr(DATA + 48))?;
+            a.fadd(qword_ptr(DATA))?;
+            a.ret()
+        }),
+    );
+    let leaf = install_conversion_leaf(&mut ctx, HELPER, REDIRECT);
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(HELPER, &leaf)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    let hot = ll.split("define internal").next().unwrap();
+    let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
+    assert_eq!(hot.matches(&private).count(), 2);
+    assert_eq!(hot.matches("result_top = icmp eq").count(), 1);
+    let Some(m) = load(
+        &ll,
+        &stubs(&[PRODUCER].into()),
+        "tc_inline_returned_x87_value",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, stop) in [(3, DONE), (2, HELPER), (3, REDIRECT)] {
+        unsafe { *m.limit = limit };
+        for (cw, extra) in [(0x027f, 0), (0x027f, 1), (0x067f, 0), (0x0f7f, 0)] {
+            check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.edi = u32::from(stop != REDIRECT);
+                ctx.cpu.regs.edx = extra;
+                ctx.memory.write::<f64>(DATA, 0.375);
+                ctx.memory.write::<i32>(DATA + 8, -3);
+                ctx.memory.write::<f64>(DATA + 16, 1.5);
+                ctx.memory.write::<u16>(DATA + 56, cw);
             });
         }
     }
