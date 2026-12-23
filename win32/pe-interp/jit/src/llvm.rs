@@ -4568,7 +4568,7 @@ windows:"#,
         && !fcwnote
         && matches!(
             mode,
-            EntryMode::Windows | EntryMode::Exact | EntryMode::OtherEntry
+            EntryMode::Windows | EntryMode::Exact | EntryMode::OtherEntry { .. }
         )
         && leaves.iter().any(|leaf| division::inline_pair(leaf)))
     .then(|| x87win::call_state(r));
