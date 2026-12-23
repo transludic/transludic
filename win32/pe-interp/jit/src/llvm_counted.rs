@@ -238,7 +238,7 @@ pub(super) fn plan(r: &Region, i: usize, entry: usize, decls: &mut Vec<String>) 
         }),
         spill: None,
         unroll_bytes: false,
-        axpy: None,
+        update: None,
         scope: None,
     })
 }

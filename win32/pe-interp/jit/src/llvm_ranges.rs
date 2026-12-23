@@ -604,7 +604,7 @@ pub(super) struct Loop {
     forwarded: BTreeMap<usize, V>,
     spill: Option<(u32, i32)>,
     pub(super) unroll_bytes: bool,
-    axpy: Option<Axpy>,
+    update: Option<Update>,
     pub(super) scope: Option<StackScope>,
 }
 
@@ -685,7 +685,31 @@ pub(super) struct Axpy {
     pub(super) bytes: i32,
 }
 
-fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
+#[derive(Clone, Copy)]
+enum Update {
+    Axpy(Axpy),
+    Divide(Quotients),
+}
+
+#[derive(Clone, Copy)]
+struct Quotients {
+    src: u32,
+    dst: u32,
+    bytes: i32,
+    indexed: Option<Indexed>,
+}
+
+// One denominator may be addressed as dst + (src - dst) + displacement.
+// Prove equality on entry. Both base registers then advance in lockstep.
+#[derive(Clone, Copy)]
+struct Indexed {
+    addr: V,
+    delta: u32,
+    displacement: i32,
+    offset: i32,
+}
+
+fn update_terms(ops: &[Op]) -> Option<(&Edge, impl Iterator<Item = (usize, &Op)>)> {
     // Permit address and flag arithmetic, including the fallthrough
     // flag reconstruction between the conditional edge and the exit.
     let mut terms = ops.iter().enumerate().filter(|(_, op)| {
@@ -694,11 +718,93 @@ fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
             Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) | Op::Select(..)
         )
     });
-    if !matches!(terms.next_back()?.1, Op::Br(Target::Block(_)))
-        || !matches!(terms.next_back()?.1, Op::BrIf(_, Target::Block(_)))
-    {
+    if !matches!(terms.next_back()?.1, Op::Br(Target::Block(_))) {
         return None;
     }
+    let Op::BrIf(_, Target::Block(back)) = terms.next_back()?.1 else {
+        return None;
+    };
+    Some((back, terms))
+}
+
+// Match contiguous dst[i] /= src[i]. Preserve scalar x87 lowering,
+// including NaN quieting and the popped slot. Only expose the disjoint
+// accesses to LLVM's SLP vectorizer on the checked, serial edge.
+fn quotients(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Quotients> {
+    let (back, mut terms) = update_terms(ops)?;
+    let mut pair = None;
+    let mut indexed = None;
+    let mut bytes = 0;
+    while let Some((_, op)) = terms.next() {
+        let Op::X87(X87::LoadF64(x)) = *op else {
+            return None;
+        };
+        let Op::X87(X87::Arith(FOp::Div, 0, FSrc::Mem64(y))) = *terms.next()?.1 else {
+            return None;
+        };
+        let Op::X87(X87::StoreF64(out)) = *terms.next()?.1 else {
+            return None;
+        };
+        let (dst, off) = displacement(ops, x)?;
+        if !matches!(terms.next()?.1, Op::X87(X87::Pop)) || displacement(ops, out)? != (dst, off) {
+            return None;
+        }
+        if bytes == 0 {
+            let (src, _) = displacement(ops, y)?;
+            if src == dst {
+                return None;
+            }
+            pair = Some((src, dst));
+        }
+        let (src, base) = pair?;
+        let offset = streams.get(&src)?.lo.checked_add(bytes)?;
+        if dst != base || off != streams.get(&dst)?.lo.checked_add(bytes)? {
+            return None;
+        }
+        if displacement(ops, y) != Some((src, offset)) {
+            let Op::Bin(Bin::Add, a, b) = ops[y as usize] else {
+                return None;
+            };
+            let (delta, d) = displacement(ops, a)?;
+            let (root, k) = displacement(ops, b)?;
+            if root != dst
+                || indexed.is_some()
+                || displacement(ops, back.args[delta as usize]) != Some((delta, 0))
+            {
+                return None;
+            }
+            indexed = Some(Indexed {
+                addr: y,
+                delta,
+                displacement: d.wrapping_add(k),
+                offset,
+            });
+        }
+        bytes += 8;
+        if bytes > 64 {
+            return None;
+        }
+    }
+    let (src, dst) = pair?;
+    if bytes < 32 || bytes % 16 != 0 {
+        return None;
+    }
+    for k in [src, dst] {
+        let span = streams.get(&k)?;
+        if span.stride != bytes || span.hi.checked_sub(span.lo)? != bytes - 8 {
+            return None;
+        }
+    }
+    Some(Quotients {
+        src,
+        dst,
+        bytes,
+        indexed,
+    })
+}
+
+fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
+    let (_, mut terms) = update_terms(ops)?;
     let mut group = None;
     let mut bytes = 0;
     while let Some((i, op)) = terms.next() {
@@ -783,11 +889,18 @@ pub(super) fn loops(
             }
             let (from, edge) = pred?;
             let mut plan = loop_range(r, i, from, edge).or_else(|| stationary(r, i, from, edge))?;
-            if packed
+            if (packed || counted)
                 && plan.scalar.is_none()
                 && let Bounds::Streams(streams) = &plan.bounds
             {
-                plan.axpy = axpy(&r.blocks[i].ops, streams);
+                let ops = &r.blocks[i].ops;
+                plan.update = if packed && let Some(a) = axpy(ops, streams) {
+                    Some(Update::Axpy(a))
+                } else if counted {
+                    quotients(ops, streams).map(Update::Divide)
+                } else {
+                    None
+                };
             }
             Some(plan)
         })
@@ -804,6 +917,12 @@ pub(super) fn loops(
     // A stationary ESP stays in the original checked interval. A moving
     // stream or an additional spill needs a different proof.
     for (b, plan) in r.blocks.iter().zip(&mut plans) {
+        if let Some(plan) = plan
+            && matches!(plan.update, Some(Update::Divide(_)))
+        {
+            plan.scope = Some(StackScope::new(0, decls));
+            continue;
+        }
         if let Some(plan) = plan
             && matches!(plan.version, Version::Reuse { .. })
             && let Bounds::Stationary { stream, .. } = plan.bounds
@@ -843,7 +962,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
         let Some(plan) = &plans[i] else { continue };
         if plan.scalar.is_none()
             && plan.forwarded.is_empty()
-            && plan.axpy.is_none()
+            && plan.update.is_none()
             && !matches!(plan.bounds, Bounds::Stationary { .. })
         {
             continue;
@@ -859,7 +978,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
         let plan = plans[i].as_mut().unwrap();
         if !simple {
             plan.version = Version::Ordinary { source: i };
-            plan.axpy = None;
+            plan.update = None;
             plan.scalar = None;
             plan.forwarded.clear();
             plan.spill = None;
@@ -882,7 +1001,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
             scalar: None,
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
-            axpy: None,
+            update: None,
             spill: None,
             scope: None,
         };
@@ -1011,7 +1130,7 @@ fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         forwarded: BTreeMap::new(),
         spill: None,
         unroll_bytes: false,
-        axpy: None,
+        update: None,
         scope: None,
     })
 }
@@ -1060,7 +1179,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             scalar,
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
-            axpy: None,
+            update: None,
             spill: None,
             scope: None,
         })
@@ -1127,7 +1246,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
             span: Span { lo, hi, stride },
         },
         unroll_bytes,
-        axpy: None,
+        update: None,
         forwarded: BTreeMap::new(),
         spill: None,
         scope: None,
@@ -1323,7 +1442,27 @@ impl Lx<'_> {
     }
 
     pub(super) fn packed_axpy(&self) -> Option<Axpy> {
-        self.loops.get(self.bi)?.as_ref()?.axpy
+        match self.loops.get(self.bi)?.as_ref()?.update? {
+            Update::Axpy(a) => Some(a),
+            Update::Divide(_) => None,
+        }
+    }
+
+    fn quotients(&self) -> Option<Quotients> {
+        match self.loops.get(self.bi)?.as_ref()?.update? {
+            Update::Divide(d) => Some(d),
+            Update::Axpy(_) => None,
+        }
+    }
+
+    pub(super) fn divide_streams(&self) -> bool {
+        self.quotients().is_some()
+    }
+
+    fn indexed_denominator(&self, addr: V) -> Option<(u32, i32)> {
+        let q = self.quotients()?;
+        let indexed = q.indexed?;
+        (indexed.addr == addr).then_some((q.src, indexed.offset))
     }
 
     pub(super) fn ordinary_source(&self) -> Option<usize> {
@@ -1488,10 +1627,25 @@ impl Lx<'_> {
             }
             return ok;
         }
-        if let Some(Axpy {
-            src, dst, bytes, ..
-        }) = plan.axpy
-        {
+        if let Some(update) = plan.update {
+            let (src, dst, bytes, indexed) = match update {
+                Update::Axpy(a) => (a.src, a.dst, a.bytes, None),
+                Update::Divide(q) => (q.src, q.dst, q.bytes, q.indexed),
+            };
+            let mut turns = turns;
+            if let Some(index) = indexed {
+                let [a, b, d] = [dst, src, index.delta].map(|k| self.val(e.args[k as usize]));
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}_sum = add i32 {a}, {d}
+  %{tag}_indexed = add i32 %{tag}_sum, {}
+  %{tag}_expected = add i32 {b}, {}
+  %{tag}_same = icmp eq i32 %{tag}_indexed, %{tag}_expected
+  %{tag}_aligned = and i1 {turns}, %{tag}_same",
+                    index.displacement, index.offset
+                );
+                turns = format!("%{tag}_aligned");
+            }
             // stream_check has bounded every starting address. Include
             // all bytes of the last elements before testing separation.
             let last = bytes - 1;
@@ -1792,6 +1946,16 @@ impl Lx<'_> {
             return String::new();
         };
         let ops = &self.r.blocks[self.bi].ops;
+        if let Some(q) = self.quotients() {
+            let base = self
+                .indexed_denominator(addr)
+                .or_else(|| displacement(ops, addr));
+            return match base {
+                Some((k, _)) if k == q.dst => format!(", !alias.scope !{}", scope.list),
+                Some((k, _)) if k == q.src => format!(", !noalias !{}", scope.list),
+                _ => String::new(),
+            };
+        }
         if matches!(ops[addr as usize], Op::Const(_))
             || scope
                 .stream
@@ -1815,6 +1979,7 @@ impl Lx<'_> {
             && let Some((k, offset)) = self
                 .counted()
                 .and_then(|c| c.pointer(addr))
+                .or_else(|| self.indexed_denominator(addr))
                 .or_else(|| displacement(&self.r.blocks[self.bi].ops, addr))
             && self.linear_bases & (1 << k) != 0
         {

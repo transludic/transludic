@@ -1402,7 +1402,11 @@ impl Lx<'_> {
                 && (to as usize) < self.bi
                 && reduce::conditional_pair(self.r, self.bi, to)
         };
-        let hint = if self.nested_dot && to as usize == self.bi {
+        // Pack adjacent elements inside the unrolled body. Vectorizing
+        // across trips instead would require strided loads and shuffles.
+        let hint = if to as usize == self.bi && self.divide_streams() {
+            ", !llvm.loop !26"
+        } else if self.nested_dot && to as usize == self.bi {
             ", !llvm.loop !16, !tc.nested.dot !{}"
         } else if self.lookup_loop == Some((self.bi as B, to)) {
             ", !llvm.loop !16"
@@ -3668,6 +3672,9 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
+    }
+    if s.contains("!llvm.loop !26") {
+        s += "!26 = distinct !{!26, !27}\n!27 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n";
     }
     if s.contains("!llvm.loop !24") {
         s += "!24 = distinct !{!24, !25}\n!25 = !{!\"llvm.loop.interleave.count\", i32 8}\n";

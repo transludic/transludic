@@ -2435,6 +2435,99 @@ fn x87_reversed_comparison_status() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn divide_x87_streams() {
+    for (name, indexed, change) in [
+        ("direct_divide", false, false),
+        ("indexed_divide", true, false),
+        ("changing_difference", true, true),
+    ] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            for i in 0..8i32 {
+                a.fld(qword_ptr(eax + i * 8 - 8))?;
+                if i == 1 && indexed {
+                    a.fdiv(qword_ptr(esi + eax))?;
+                } else {
+                    a.fdiv(qword_ptr(ebx + i * 8 - 24))?;
+                }
+                a.fstp(qword_ptr(eax + i * 8 - 8))?;
+            }
+            a.add(eax, 64)?;
+            a.add(ebx, 64)?;
+            if change {
+                a.add(esi, 8)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        check_target(
+            name,
+            [fun(name, code, vec![])],
+            144,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    let (dst, src) = [
+                        (0, 224),
+                        (192, 0),
+                        (0, 192),
+                        (0, 191),
+                        (191, 0),
+                        (8, 0),
+                        (0, 8),
+                        (0, 0),
+                        (224, 0),
+                    ][i % 9];
+                    let (dst, src) = (DATA + dst, DATA + src);
+                    ctx.cpu.fpu.st_top = if i == 2 { 5 } else { 8 };
+                    ctx.cpu.fpu.control = if i == 1 { 0x0e7f } else { 0x027f };
+                    ctx.cpu.regs.eax = dst + 8;
+                    ctx.cpu.regs.ebx = src + 24;
+                    ctx.cpu.regs.esi =
+                        src.wrapping_sub(dst)
+                            .wrapping_add(if i >= 54 { 8 } else { 0 });
+                    for j in 0..64 {
+                        ctx.memory
+                            .write::<f64>(DATA + 8 * j, j as f64 * 0.5 - 3.125);
+                    }
+                    let bits = [
+                        0x7ff0_0000_0000_1234u64,
+                        0xfff8_0000_0000_0111,
+                        (-0.0f64).to_bits(),
+                        1,
+                        0,
+                        f64::INFINITY.to_bits(),
+                        2.0f64.to_bits(),
+                        3.0f64.to_bits(),
+                    ];
+                    ctx.memory.write::<u64>(src + 8, bits[i / 9]);
+                    ctx.memory.write::<u64>(dst + 184, bits[i / 9]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("!llvm.loop !26"), !change, "{name}");
+                assert_eq!(hot.contains("_same = icmp eq i32"), indexed && !change);
+                if !change {
+                    assert_eq!(copies(ll, "range"), 1);
+                    assert_eq!(hot.matches("!alias.scope").count(), 16);
+                    assert_eq!(hot.matches("!noalias").count(), 8);
+                    assert!(hot.contains("_xfirst = icmp ult i64"));
+                    assert!(hot.contains("load volatile double"));
+                }
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn scaled_x87_updates() {
     use crate::tests_tcexec_fns::{CODE, lower_leaf};
     for (name, stride, shifted, in_memory, scale_first, folds) in [
