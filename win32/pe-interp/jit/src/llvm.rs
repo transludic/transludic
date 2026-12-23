@@ -2692,7 +2692,12 @@ impl Lx<'_> {
                 if self.vmask == TC_X87 {
                     !self.block_x87 && self.x87_live.is_none() && leaf::accumulator(l)
                 } else {
-                    leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+                    // Only a fixed caller has checked the control word and
+                    // holds TOP. A block that left the state in the CPU
+                    // (`x87_components`) has nothing to pass on.
+                    self.vmask & TC_CHECK_CW != 0
+                        && leaf::eligible(l)
+                        && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
                 }
             });
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
