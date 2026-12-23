@@ -873,9 +873,15 @@ impl LateFlags {
     pub(super) fn cold_copy(&self, out: &mut String, r: &Region, i: usize) {
         let ops = &r.blocks[self.source].ops;
         out.push_str(
-            &replay(ops, &self.back, self.input.is_some(), &format!("_cold{i}"))
-                .unwrap()
-                .0,
+            &replay(
+                ops,
+                &self.back,
+                self.input.is_some(),
+                &format!("_cold{i}"),
+                self.back.to as usize == self.source,
+            )
+            .unwrap()
+            .0,
         );
     }
 
@@ -1031,11 +1037,18 @@ impl Lx<'_> {
         // A forward call can need incoming flags only on a depth
         // failure or a miss in the dispatch cache.
         let forward = to > self.bi && self.late_call_flags.get(to) == Some(&true);
-        if to >= self.bi && !returning && !forward {
+        // A checked divide in an x87 self-loop can need the incoming
+        // flags only at the error handler. Carry the preserved bits,
+        // then reconstruct the arithmetic bits from the edge operands.
+        let divide_loop = to == self.bi
+            && !self.fixed_tops.is_empty()
+            && self.divisor_source.is_none()
+            && target.iter().any(|op| matches!(op, Op::DivError { .. }));
+        if to >= self.bi && !returning && !forward && !divide_loop {
             return;
         }
         let masked_exit = returning || self.div_merges.contains(&to);
-        if !masked_exit && !forward {
+        if !masked_exit && !forward && !divide_loop {
             let Some(Op::Call(c)) = target.last() else {
                 return;
             };
@@ -1050,9 +1063,13 @@ impl Lx<'_> {
         if !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned()) {
             return;
         }
-        if let Some((code, input)) =
-            replay(&self.r.blocks[self.bi].ops, e, masked_exit || forward, "")
-        {
+        if let Some((code, input)) = replay(
+            &self.r.blocks[self.bi].ops,
+            e,
+            masked_exit || forward,
+            "",
+            divide_loop,
+        ) {
             // Mask before the PHI so InstCombine can remove bits set by
             // the comparison. A handler can change every bit on resume.
             let masked = masked_exit.then(|| {
@@ -1089,7 +1106,13 @@ impl Lx<'_> {
 /// incoming edge. Loads are never repeated: every nonconstant input must
 /// be carried by the edge. A loop testing against a memory operand
 /// may need one additional PHI for the value read before the branch.
-fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, Option<V>)> {
+fn replay(
+    ops: &[Op],
+    e: &Edge,
+    allow_load: bool,
+    tag: &str,
+    divide_loop: bool,
+) -> Option<(String, Option<V>)> {
     // A full CMP materializes five flags in about 20 operations. The
     // slice at a looped call can span two instructions: a DEC after
     // stack cleanup preserves ADD's carry. The other ADD flags fall out
@@ -1097,15 +1120,19 @@ fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, 
     let max_ops = if allow_load { 32 } else { 48 };
     let mut input = None;
     let flags = e.args[P_FLAGS as usize];
-    if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
+    let Op::Bin(Bin::Or, preserved, _) = ops[flags as usize] else {
         return None;
-    }
+    };
     let prefix = format!("%b{}", e.to);
 
     let mut code = String::new();
     let mut used = vec![flags];
     let mut copy = std::collections::BTreeSet::new();
     let mut names = HashMap::new();
+    if divide_loop {
+        input = Some(preserved);
+        names.insert(preserved, format!("{prefix}_saved"));
+    }
     while let Some(v) = used.pop() {
         if names.contains_key(&v) {
             continue;
@@ -1119,7 +1146,16 @@ fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, 
         } else if allow_load && input.is_none() && matches!(ops[v as usize], Op::Load { .. }) {
             input = Some(v);
             format!("{prefix}_saved")
-        } else if let Op::Param(k) = ops[v as usize] {
+        } else if let Op::Param(_) | Op::Select(..) = ops[v as usize] {
+            let k = match ops[v as usize] {
+                Op::Param(k) => k,
+                // The selected old value can be recovered exactly from
+                // the updated counter, even after a resumed fault.
+                _ if divide_loop => e.args[..P_FLAGS as usize].iter().position(
+                    |&x| matches!(ops[x as usize], Op::Bin(Bin::Sub | Bin::Add, a, _) if a == v),
+                )? as u32,
+                _ => return None,
+            };
             // A loop counter or argument cleanup carries the new value,
             // while carry/overflow also use the old one. Invert a constant
             // add or subtract modulo 2^32.

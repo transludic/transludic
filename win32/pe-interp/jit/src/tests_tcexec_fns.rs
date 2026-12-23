@@ -8818,9 +8818,12 @@ fn check_x87_divisor(memory: bool) {
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let body = b(move |a| {
         let mut again = a.create_label();
+        a.std()?;
+        a.stc()?;
         a.fld1()?;
         a.set_label(&mut again)?;
-        a.inc(dword_ptr(esi + 60))?;
+        // Invert once per trip without clobbering the previous DEC flags.
+        a.not(dword_ptr(esi + 60))?;
         for j in i32::from(memory)..2 {
             a.mov(eax, dword_ptr(esi + 4 * j))?;
             a.cdq()?;
@@ -8838,6 +8841,7 @@ fn check_x87_divisor(memory: bool) {
         if memory {
             // The next iteration must observe this store and any handler's update.
             a.dec(dword_ptr(esi + 0x34))?;
+            a.add(ebx, i32::MIN)?; // Alternating carry, preserved by DEC.
         } else {
             a.dec(ebx)?;
         }
@@ -8860,6 +8864,7 @@ fn check_x87_divisor(memory: bool) {
     let (hot, cold) = ll.split_once("define internal").unwrap();
     let guard = if memory { "div_fast" } else { "_idiv_biased" };
     assert!(hot.contains(guard));
+    assert_eq!(hot.contains("_saved = phi i32"), memory);
     assert_eq!(
         hot.matches("call i32 @tcir_divide_error").count(),
         usize::from(memory)
@@ -8890,6 +8895,8 @@ fn check_x87_divisor(memory: bool) {
         (DivMode::Push, 0, DONE),
         (DivMode::Push, 1, DONE),
         (DivMode::Unwind(DATA), -1, DATA),
+        (DivMode::Unwind(DATA), 1, DATA), // DEC from 4 to 3, PF set.
+        (DivMode::Unwind(DATA), 2, DATA), // DEC from 3 to 2, PF clear.
     ] {
         for (pc, cw) in [(CODE, 0x027f), (CODE, 0x0f7f), (side, 0x027f)] {
             for parallel in [0, 1] {
@@ -8904,7 +8911,7 @@ fn check_x87_divisor(memory: bool) {
                         ctx.cpu.fpu.push(1.0);
                     }
                     ctx.cpu.regs.ebx = divisor as u32;
-                    ctx.cpu.regs.ecx = 2;
+                    ctx.cpu.regs.ecx = if stop == DATA { 4 } else { 2 };
                     ctx.memory.write::<i32>(DATA, -25);
                     ctx.memory.write::<i32>(DATA + 4, i32::MIN);
                     ctx.memory.write::<i32>(DATA + 0x34, divisor);
