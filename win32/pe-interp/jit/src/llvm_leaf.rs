@@ -121,6 +121,95 @@ fn return_body(r: &Region, integer: bool) -> bool {
     returns
 }
 
+/// Saving two consecutive registers in reverse order on the stack often
+/// makes SLP load the pair as one i64. A caller publishing each i32
+/// independently then blocks store forwarding on almost every iteration.
+/// This is only a profitability test. All guest reads and writes remain.
+fn saves_pair(b: &Block) -> bool {
+    let mut first = None;
+    for op in &b.ops {
+        if matches!(op, Op::BrIf(..)) {
+            break;
+        }
+        let Op::Store { size: 4, addr, val } = *op else {
+            continue;
+        };
+        let Op::Param(reg @ 0..=5) = b.ops[val as usize] else {
+            continue;
+        };
+        let (base, off) = ranges::base_offset(&b.ops, addr);
+        if reg % 2 != 0 && first == Some((reg, base, off)) {
+            return true;
+        }
+        if matches!(b.ops[base as usize], Op::Param(P_ESP))
+            || matches!(b.ops[base as usize], Op::Bin(Bin::And, sp, mask)
+                if matches!(ranges::displacement(&b.ops, sp), Some((P_ESP, _)))
+                    && matches!(b.ops[mask as usize], Op::Const(k) if k.wrapping_neg().is_power_of_two()))
+        {
+            first = Some((reg + 1, base, off.wrapping_sub(4)));
+        }
+    }
+    false
+}
+
+/// Inline just the fixed entry of a branchy x87 leaf at one primary loop
+/// call. Keep the ordinary depth, interrupt and return-PC checks. Limit
+/// expansion to one call site, and leave all cold bodies out of line.
+pub(super) fn loop_primary<'a>(
+    links: Links<'a>,
+    leaves: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+) -> Option<(&'a Region, x87win::Fixed)> {
+    let caller = links.caller?;
+    if caller.split || links.sites.is_some() || caller.blocks.len() > 24 || vec_mask(caller) != 0 {
+        return None;
+    }
+    for (i, b) in caller.blocks.iter().enumerate() {
+        let Some(Op::Call(c)) = b.ops.last() else {
+            continue;
+        };
+        let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+            continue;
+        };
+        if !c.flags_dead || c.cont.is_none() || caller.pc == pc
+            || !links.dead_returns?.contains(&pc)
+            || links.signatures?.contains_key(&pc) || links.summaries?.contains_key(&pc)
+            || leaves.iter().any(|l| l.pc == pc)
+            || resolve(pc) != Some(format!("tcc_{pc:x}"))
+            || caller.blocks.iter().enumerate().any(|(j, o)| j != i
+                && matches!(o.ops.last(), Some(Op::Call(d)) if matches!(o.ops[d.exit.pc as usize], Op::Const(t) if t == pc)))
+            || !caller.blocks[i..].iter().flat_map(|b| &b.ops).any(|op|
+                matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.to as usize <= i && e.poll.is_none()))
+        {
+            continue;
+        }
+        let Some(&r) = links.by_pc?.get(&pc) else {
+            continue;
+        };
+        if r.split
+            || r.pc != pc
+            || !(9..=32).contains(&r.blocks.len())
+            || !r.entries.iter().any(|&(p, _)| p == pc)
+            || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 1536
+            || vec_mask(r) != TC_X87
+            || !return_body(r, false)
+        {
+            continue;
+        }
+        if let Some(plan) = x87win::fixed_stack(r, &[])
+            && !plan.relative()
+            && !plan.directed
+            && !plan.transfer_call
+            && !plan.serial_only()
+            && saves_pair(&r.blocks[plan.entry])
+        {
+            return Some((r, plan));
+        }
+    }
+    None
+}
+
 const GUARDED_BLOCKS: usize = 10;
 
 /// Some small integer helpers call out on only one path, e.g. a
@@ -1107,6 +1196,9 @@ impl Lx<'_> {
             _ if self.ordered_leaf == Some(pc) => {
                 debug_assert!(!self.private_regs);
                 format!("@t_{pc:x}_windows(ptr %st, ptr %mem, i32 {pc})")
+            }
+            Some(ret) if self.loop_primary == Some(pc) && !leaf && !self.private_regs => {
+                format!("@tcip_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 {ret})")
             }
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),

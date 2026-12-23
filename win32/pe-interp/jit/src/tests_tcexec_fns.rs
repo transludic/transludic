@@ -9218,6 +9218,141 @@ fn tc_linked_stack_arguments() {
 /// the pre-call flags, a primary entry clears them, and even a redirected
 /// return to the expected PC must process EXIT_UNWIND.
 #[test]
+fn tc_loop_fixed_primary() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    const NEXT: u32 = TARGET + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            a.add(esi, eax)?;
+            a.sub(edi, eax)?;
+            a.call(TARGET as u64)?;
+            a.add(eax, 1)?;
+            a.call(NEXT as u64)?;
+            a.sub(ecx, 1)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let callee = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            a.push(esi)?;
+            a.push(edi)?;
+            let mut inner = a.create_label();
+            a.mov(edi, 2)?;
+            a.set_label(&mut inner)?;
+            a.fld(qword_ptr(DATA))?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fstp(qword_ptr(DATA))?;
+            a.sub(edi, 1)?;
+            a.jnz(inner)?;
+            for bit in 0..5 {
+                let mut skip = a.create_label();
+                a.test(edx, 1 << bit)?;
+                a.jz(skip)?;
+                a.add(eax, esi)?;
+                a.set_label(&mut skip)?;
+            }
+            a.pop(edi)?;
+            a.pop(esi)?;
+            let mut ordinary = a.create_label();
+            a.cmp(edx, -1)?;
+            a.jne(ordinary)?;
+            a.mov(dword_ptr(esp), DATA)?;
+            a.set_label(&mut ordinary)?;
+            a.add(eax, edi)?;
+            a.ret()
+        }),
+    );
+    let next = install_leaf(
+        &mut ctx,
+        NEXT,
+        b(|a| {
+            a.add(eax, edx)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, callee, next];
+    let emit = |regions: &[ir::Region], index: usize, exact, resolved| {
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let plan = llvm::Indirect::new(regions, &[], |_| true);
+        llvm::module_tc_linked(
+            &regions[index],
+            &by_pc,
+            &|pc| (pc != TARGET || resolved).then(|| format!("tcc_{pc:x}")),
+            exact,
+            &plan,
+        )
+        .0
+    };
+    let marker = "call i64 @tcip_1200(";
+    for (exact, resolved) in [(true, true), (false, false)] {
+        assert!(!emit(&regions, 0, exact, resolved).contains(marker));
+    }
+    let mut split = regions.clone();
+    split[1].split = true;
+    assert!(!emit(&split, 0, false, true).contains(marker));
+    let mut unpaired = regions.clone();
+    let mut saves = unpaired[1].blocks[0]
+        .ops
+        .iter_mut()
+        .filter_map(|op| match op {
+            ir::Op::Store { val, .. } => Some(val),
+            _ => None,
+        });
+    let first = *saves.next().unwrap();
+    *saves.next().unwrap() = first;
+    assert!(!emit(&unpaired, 0, false, true).contains(marker));
+    let mut live = regions.clone();
+    for op in live[0].blocks.iter_mut().flat_map(|b| &mut b.ops) {
+        if let ir::Op::Call(c) = op {
+            c.flags_dead = false;
+        }
+    }
+    assert!(!emit(&live, 0, false, true).contains(marker));
+    let caller = emit(&regions, 0, false, true);
+    let callee = emit(&regions, 1, false, true);
+    assert_eq!(caller.matches(marker).count(), 1);
+    assert!(caller.contains("define internal i64 @tcip_1200("));
+    assert!(
+        caller
+            .contains("tail call i64 @t_1200_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)")
+    );
+    assert!(!caller.contains("@t_1200_windows"));
+    let Some(m) = load_modules(
+        &[&caller, &callee, &stubs(&BTreeSet::new())],
+        "tc_loop_fixed_primary",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // Resume at the loop header via the ordinary dispatcher as well.
+    for entry in [CODE, CODE + 5] {
+        for (limit, end) in [(0, TARGET), (2, TARGET), (3, DATA), (3, DONE)] {
+            unsafe { *m.limit = limit };
+            for (cw, top) in [(0x027f, 8), (0x027f, 6), (0x067f, 8)] {
+                assert!(!check_linked_call(&mut ctx, &m, entry, end, |ctx| {
+                    ctx.cpu.regs.ecx = 3;
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.fpu.control = cw;
+                    ctx.cpu.regs.edx = if end == DATA { u32::MAX } else { 19 };
+                    ctx.memory.write::<f64>(DATA, -0.25);
+                    ctx.memory.write::<f64>(DATA + 8, 0.375);
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_linked_primary() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;

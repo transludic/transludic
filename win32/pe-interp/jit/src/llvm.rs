@@ -166,6 +166,8 @@ struct Links<'a> {
     caller: Option<&'a Region>,
     /// Private helper whose fixed copy is reachable only in serial mode.
     aligned_leaf: Option<u32>,
+    /// Direct loop callee whose fixed entry has a private copy.
+    loop_primary: Option<u32>,
     sites: Option<&'a indirect::Sites<'a>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
@@ -197,6 +199,7 @@ struct Lx<'a> {
     resumed: u32,
     /// Use the private register frame during one inlined leaf call.
     private_regs: bool,
+    loop_primary: Option<u32>,
     can_forward: bool,
     forward_callbacks: bool,
     forward_arithmetic: bool,
@@ -3512,6 +3515,7 @@ pub fn module_tc_linked(
         reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
+        loop_primary: None,
         sites,
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
@@ -3628,12 +3632,17 @@ fn module_tc_inner(
         );
     }
     let mut links = links;
+    let mut local = None;
     for r in regions {
         let primary = primary_entry(r, leaves).or_else(|| {
             let sites = sites.filter(|_| r.pc == regions[0].pc)?;
             indirect::callback_entry(r, sites, leaves)
         });
         let mode = if let Some(entry) = primary {
+            if !exact && links.caller.is_some_and(|c| c.pc == r.pc) {
+                local = leaf::loop_primary(links, leaves, resolve);
+                links.loop_primary = local.as_ref().map(|(r, _)| r.pc);
+            }
             emit_with(
                 &mut s,
                 r,
@@ -3709,6 +3718,25 @@ fn module_tc_inner(
             native_sse,
             leaves,
             links,
+        );
+    }
+    if let Some((r, plan)) = local
+        && s.contains(&format!("call i64 @tcip_{:x}(", r.pc))
+    {
+        let expanded = leaf::split_returns(r);
+        emit_with(
+            &mut s,
+            expanded.as_ref().unwrap_or(r),
+            Some(resolve),
+            &mut decls,
+            EntryMode::Fixed(&plan, r.blocks.len()),
+            native_sse,
+            &[],
+            Links {
+                loop_primary: Some(r.pc),
+                dead_returns: links.dead_returns,
+                ..Links::default()
+            },
         );
     }
     for d in decls {
@@ -4788,10 +4816,19 @@ windows:"#,
                 r.pc
             );
         }
+        // The private entry has not run guest code at the guard. A miss
+        // can call the ordinary checked symbol with the original arguments.
+        let fallback = if links.loop_primary == Some(r.pc) {
+            format!(
+                "@t_{:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)",
+                r.pc
+            )
+        } else {
+            format!("@t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)", r.pc)
+        };
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
-            r.pc
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 {fallback}\n  ret i64 %ret"
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if r.entries.is_empty() {
@@ -5053,6 +5090,9 @@ windows:"#,
             borrowed_check,
             copy_flags: None,
             private_regs: guarded_regs,
+            loop_primary: links.loop_primary.filter(|_| {
+                matches!(mode, EntryMode::Primary(_)) && links.caller.is_some_and(|c| c.pc == r.pc)
+            }),
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             summaries: links.summaries,
@@ -5231,6 +5271,10 @@ windows:"#,
         ),
         (true, EntryMode::OtherEntry { .. }) => format!(
             "define internal i64 @t_{:x}_windows({params}, ptr %mem, i32 %pc_in) noinline cold {{",
+            r.pc
+        ),
+        (true, _) if links.loop_primary == Some(r.pc) => format!(
+            "define internal i64 @tcip_{:x}(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
             r.pc
         ),
         (true, _) if guarded_return => {
