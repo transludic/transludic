@@ -8528,6 +8528,7 @@ fn tc_linked_primary() {
     let ll = emit(&callee);
     assert!(ll.contains("call i64 @t_1200(ptr %st,"));
     assert!(ll.contains("call i32 @tcir_finish("));
+    assert!(ll.contains("expected = icmp eq i64 "));
     callee.split = true;
     assert!(emit(&callee).contains("call i32 @tcc_1200("));
     let mut support = stubs(&BTreeSet::new());
@@ -8550,7 +8551,11 @@ fn tc_linked_primary() {
   %kind = load i32, ptr %edx
   %kw = zext i32 %kind to i64
   %bits = shl i64 %kw, 32
-  %v = zext i32 %ret to i64
+  %ebx = getelementptr i8, ptr %st, i64 12
+  %redirect = load i32, ptr %ebx
+  %changed = icmp ne i32 %redirect, 0
+  %pc_out = select i1 %changed, i32 %redirect, i32 %ret
+  %v = zext i32 %pc_out to i64
   %r = or i64 %bits, %v
   ret i64 %r
 }
@@ -8558,19 +8563,32 @@ fn tc_linked_primary() {
     let Some(m) = load(&ll, &support, "tc_linked_primary", &[CODE]) else {
         return;
     };
-    for (limit, kind) in [(2, ir::EXIT_RET), (3, ir::EXIT_RET), (3, ir::EXIT_UNWIND)] {
+    for (limit, kind, redirect) in [
+        (2, ir::EXIT_RET, 0),
+        (3, ir::EXIT_RET, 0),
+        (3, ir::EXIT_UNWIND, 0),
+        (3, ir::EXIT_RET, 0x8000_abcd),
+        (3, ir::EXIT_UNWIND, 0x8000_abcd),
+    ] {
         let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
         ctx.cpu.regs.esp = STACK;
         ctx.cpu.regs.edx = kind;
+        ctx.cpu.regs.ebx = redirect;
         ctx.depth = 2;
         ctx.memory.write::<u32>(STACK, DONE);
         unsafe { *m.limit = limit };
         let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
         assert_eq!(ctx.depth, 2);
-        assert_eq!(ctx.unwinding, limit == 2 || kind == ir::EXIT_UNWIND);
+        assert_eq!(
+            ctx.unwinding,
+            limit == 2 || kind == ir::EXIT_UNWIND || redirect != 0
+        );
         if limit == 2 {
             assert_eq!((ret, ctx.cpu.regs.esp), (TARGET, STACK - 4));
             assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+        } else if redirect != 0 {
+            assert_eq!((ret, ctx.cpu.regs.esp), (redirect, STACK));
+            assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ecx), (3, 0));
         } else {
             assert_eq!((ret, ctx.cpu.regs.esp), (DONE, STACK + 4));
             assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ecx), (3, 0));

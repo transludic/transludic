@@ -266,7 +266,8 @@ fn translated_exit_kinds() {
     }
 }
 
-/// Complete the non-RET exit of a directly called IR primary entry.
+/// Complete an unexpected result from a directly called IR primary entry.
+/// A RET to another address passes its actual PC straight back to the caller.
 /// Keep the callee depth active until any dispatch or fault has returned.
 ///
 /// # Safety

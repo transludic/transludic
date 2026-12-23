@@ -852,6 +852,7 @@ impl Lx<'_> {
             vec_copy_frame(&mut self.body, mask, true, &format!("{}in", &me[1..]), true);
         }
         let mut extra = String::new();
+        let mut returned = format!("{me}ret");
         if leaf {
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
@@ -860,12 +861,25 @@ impl Lx<'_> {
             debug_assert!(!private || self.vmask == 0);
             self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
             let slow = self.fresh("finish");
-            let _ = writeln!(
-                self.body,
-                "  {me}kind = lshr i64 {me}res, 32
+            // Check both halves of a direct call result at once. On a
+            // redirected RET, tcir_finish simply returns the actual PC.
+            // Private frames must avoid the state transfer on that edge.
+            if !private && matches!(self.r.blocks[self.bi].ops[c.exit.pc as usize], Op::Const(_)) {
+                let packed = (u64::from(EXIT_RET) << 32) | u64::from(c.exit.next);
+                returned = c.exit.next.to_string();
+                let _ = writeln!(
+                    self.body,
+                    "  {me}expected = icmp eq i64 {me}res, {packed}
+  br i1 {me}expected, label %{join}, label %{slow}, !prof !5"
+                );
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}kind = lshr i64 {me}res, 32
   {me}normal = icmp eq i64 {me}kind, {EXIT_RET}
   br i1 {me}normal, label %{join}, label %{slow}, !prof !5"
-            );
+                );
+            }
             self.label(slow.clone());
             if private {
                 self.dispatch_state(false, "finish_out");
@@ -883,7 +897,7 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(
             self.body,
-            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]{extra}"
+            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {returned}, %{run} ]{extra}"
         );
         if !leaf || publish {
             let _ = writeln!(
