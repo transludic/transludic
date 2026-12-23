@@ -184,6 +184,43 @@ fn cargo_features_select_and_key_x86_64_objects() {
 }
 
 #[test]
+fn hardware_fma_requires_target_support_and_an_exact_residual() {
+    use super::tcir_build::target_fma;
+    let x86 = "x86_64-unknown-linux-gnu";
+    assert!(target_fma(x86, "sse2,fma,avx"));
+    for other in ["", "avx2,fma", "avx,fma4", "sse2,avx"] {
+        assert!(!target_fma(x86, other));
+    }
+    assert!(!target_fma("aarch64-apple-darwin", "avx,fma"));
+    let call = b"call double @llvm.fma.f64(double %a, double %b, double %neg)";
+    for mut base in [
+        cfg(),
+        Config::for_target(x86, "sse4.1", cfg().version).native_sse(),
+    ] {
+        assert!(base.for_residuals(b"fmul double %a, %b").is_none());
+        let tuned = base.for_residuals(call).unwrap();
+        assert_ne!(base.key(), tuned.key());
+        for args in [&tuned.opt_args, &tuned.llc_args] {
+            let attrs = args
+                .iter()
+                .filter(|s| s.starts_with("-mattr="))
+                .collect::<Vec<_>>();
+            assert_eq!(attrs.len(), 1);
+            assert!(attrs[0].ends_with("+fma"));
+            assert_eq!(
+                attrs[0].contains("sse4.1"),
+                base.opt_args.iter().any(|s| s.contains("sse4.1"))
+            );
+        }
+        base.enable_thinlto();
+        let thin = base.for_residuals(call).unwrap();
+        assert!(thin.llc_args.is_empty());
+        assert_ne!(base.key(), thin.key());
+        assert!(thin.opt_args.iter().any(|s| s.ends_with("+fma")));
+    }
+}
+
+#[test]
 fn thinlto_keys_the_prelink_bitcode() {
     let native = cfg();
     let mut thin = native.clone();

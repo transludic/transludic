@@ -4,7 +4,7 @@
 // rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
-// also enable SSE4 rounding and integer bit operations in translated functions.
+// also enable SSE4 rounding, integer bit operations and hardware FMA for x87 residuals.
 //
 // TCIR_THINLTO=1 on x86_64-unknown-linux-gnu caches per-module bitcode and runs
 // a native ThinLTO partial link over this PE before archiving. Rust's own LTO
@@ -135,6 +135,28 @@ impl Config {
         cfg
     }
 
+    /// Some x87 rounding paths use an exact fused residual. Allow LLVM
+    /// to replace libm calls there only when the deployment target has
+    /// FMA and AVX. Keep ordinary SSE modules and their cache keys intact.
+    pub fn for_residuals(&self, ir: &[u8]) -> Option<Self> {
+        if !std::str::from_utf8(ir).ok()?.contains("@llvm.fma.f64(") {
+            return None;
+        }
+        let mut cfg = self.clone();
+        for args in [&mut cfg.opt_args, &mut cfg.llc_args] {
+            // ThinLTO has no llc invocation.
+            if args.is_empty() {
+                continue;
+            }
+            if let Some(flag) = args.iter_mut().find(|a| a.starts_with("-mattr=")) {
+                flag.push_str(",+fma");
+            } else {
+                args.push("-mattr=+fma".into());
+            }
+        }
+        Some(cfg)
+    }
+
     pub fn enable_thinlto(&mut self) {
         self.opt_args.push("-module-summary".into());
         self.opt_args.push("-module-hash".into());
@@ -154,6 +176,13 @@ impl Config {
             self.version.as_bytes(),
         ])
     }
+}
+
+pub fn target_fma(target: &str, features: &str) -> bool {
+    target.starts_with("x86_64-")
+        && ["avx", "fma"]
+            .iter()
+            .all(|&name| features.split(',').any(|f| f == name))
 }
 
 /// The cache key of the object compiled from module text `ll` under configuration key `config`.
@@ -434,11 +463,9 @@ fn main() {
         }
     };
     let lls = module_sources(&dir, &target);
-    let mut cfg = Config::for_target(
-        &target,
-        &std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
-        version(&bin.join("opt")),
-    );
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let fma = target_fma(&target, &features);
+    let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
     if thin {
         cfg.enable_thinlto();
     } else {
@@ -475,11 +502,22 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let input = (thin || cache.is_some()).then(|| {
+                    let input = (thin || cache.is_some() || fma).then(|| {
                         let text =
                             std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
                         if thin { thin_module(ll, text) } else { text }
                     });
+                    let tuned = input
+                        .as_deref()
+                        .filter(|_| fma)
+                        .and_then(|ir| cfg.for_residuals(ir));
+                    let tuned_key;
+                    let (cfg, ckey) = if let Some(ref tuned) = tuned {
+                        tuned_key = tuned.key();
+                        (tuned, &tuned_key)
+                    } else {
+                        (cfg, ckey)
+                    };
                     let key = input
                         .as_ref()
                         .filter(|_| cache.is_some())
