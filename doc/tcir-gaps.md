@@ -4,6 +4,20 @@ Three engines beat main Rust over the measured runs. Quake assembly has the larg
 
 Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
+## Full sweep at 024b26c4c
+
+After the first run, each suite program ran five more times on X1 core 4. Each ratio divides the startup-adjusted median user cycles of tc by the corresponding reference. Each engine counts ten times as much as one suite program. Both views require matching output. The first also requires at least a million cycles on each side after subtraction.
+
+| Reference | At least 1M cycles | Slower | AM / GM | All positive pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 112 | 33 | 0.8386 / 0.8031 | 131 | 36 | 0.8165 / 0.6835 |
+| VC 7.1 | 111 | 68 | 1.2237 / 1.1198 | 131 | 83 | 1.2560 / 1.0121 |
+| Clang 21 | 87 | 69 | 2.5039 / 1.6976 | 105 | 77 | 2.3113 / 1.2637 |
+
+Quake III, Quake C and Doom 3 SIMD took 0.956×, 0.662× and 0.371× main Rust cycles. Their VC ratios were 1.699×, 1.444× and 1.421×. Together these three contribute 0.113 to the VC arithmetic mean above parity in the longer sample. The engine comparisons use core 3 for IR and Rust and earlier measurements on core 2 for VC. There are no Clang engine rows. [Quake assembly has a precision mismatch](tcir-gaps/asm-precision.md) and appears only in the unfiltered results.
+
+The [individual samples](tcir-gaps/024b26c4c/samples.tsv), [weighted scores](tcir-gaps/024b26c4c/scores.tsv) and [program rankings](tcir-gaps/024b26c4c/programs.tsv) describe this revision alone. Run `python3 doc/tcir-gaps/rank.py 024b26c4c` to regenerate the scores and rankings.
+
 ## Follow-up sweep at bd54f5901
 
 These are weighted cycle ratios on the X1. Each engine gets weight 10 and each suite program gets 1. The first run is discarded. Each ratio uses the medians of warm user cycles after subtracting the corresponding startup median. The first view requires at least one million cycles left on both sides. The second includes every positive pair. Both require comparable output, so Quake assembly is excluded. There is no Clang control for the engines.
