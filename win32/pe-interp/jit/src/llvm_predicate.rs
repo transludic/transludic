@@ -94,7 +94,41 @@ fn comparison(ops: &[Op]) -> Option<(usize, [u32; 4])> {
     ))
 }
 
+const FCC_MASK: u32 = 0x4500;
+
+/// FCC and the status bits copied to AX are often the only observations
+/// of an FCOM on a taken edge. Prove both values independently. Retain
+/// TOP, the high word, and any other potentially unknown bits of EAX.
+fn taken_status(ops: &[Op], cmp: usize, target: &Target, code: u32) -> Option<u32> {
+    let Target::Block(edge) = target else {
+        return None;
+    };
+    if !matches!(ops[cmp], Op::X87(X87::Com(FSrc::F32(_)))) || edge.poll.is_some() {
+        return None;
+    }
+    let last = ops[cmp + 1..].iter().rev().find_map(|op| match *op {
+        Op::StoreState(S_FCC, v) => Some(v),
+        _ => None,
+    })?;
+    if last as usize != cmp {
+        return None;
+    }
+    let Bits(ones, zeros) = outcome(ops, cmp, edge.args[0], code)?;
+    ((ones | zeros) & FCC_MASK == FCC_MASK && ones & FCC_MASK == code).then_some(code)
+}
+
 impl Lx<'_> {
+    pub(super) fn apply_status(&mut self, eax: &mut String, fcc: u32) {
+        self.store_state(S_FCC, &fcc.to_string());
+        let name = self.fresh("known_fcc");
+        let _ = writeln!(
+            self.body,
+            "  %{name}keep = and i32 {eax}, {}\n  %{name} = or i32 %{name}keep, {fcc}",
+            !FCC_MASK as i32
+        );
+        *eax = format!("%{name}");
+    }
+
     /// TEST AH after FNSTSW can leave parity and zero flags live on a
     /// return edge. Reuse the direct comparison bits instead of rebuilding
     /// them from the packed status. Require a constant update for every
@@ -135,15 +169,22 @@ impl Lx<'_> {
 
     /// Only called in a fixed block, where the comparison dominates the branch
     /// and its i1 results don't have to cross a slow-window join.
-    pub(super) fn predicate(&mut self, end: usize, cond: V) -> Option<String> {
+    pub(super) fn predicate(
+        &mut self,
+        end: usize,
+        cond: V,
+        target: &Target,
+    ) -> Option<(String, Option<u32>)> {
         let ops = &self.r.blocks[self.bi].ops[..end];
         let (cmp, codes) = comparison(ops)?;
         // Greater has no set condition bits. If it succeeds, construct
         // the complementary predicate and invert it once.
-        let invert = outcome(ops, cmp, cond, codes[3])?.condition()?;
+        let [lt, eq, un, gt] = codes.map(|code| outcome(ops, cmp, cond, code)?.condition());
+        let taken = [lt?, eq?, un?, gt?];
+        let invert = taken[3];
         let mut result = None;
-        for (suffix, code) in ["lt", "eq", "un"].into_iter().zip(codes) {
-            if outcome(ops, cmp, cond, code)?.condition()? == invert {
+        for (suffix, yes) in ["lt", "eq", "un"].into_iter().zip(taken) {
+            if yes == invert {
                 continue;
             }
             let bit = format!("{}{suffix}", self.val(cmp as V));
@@ -157,12 +198,17 @@ impl Lx<'_> {
             });
         }
         let value = result?;
+        let mut matching = codes.into_iter().zip(taken).filter(|&(_, yes)| yes);
+        let status = match (matching.next(), matching.next()) {
+            (Some((code, _)), None) => taken_status(ops, cmp, target, code),
+            _ => None,
+        };
         if !invert {
-            return Some(value);
+            return Some((value, status));
         }
         let inv = self.fresh("fcond");
         let _ = writeln!(self.body, "  %{inv} = xor i1 {value}, true");
-        Some(format!("%{inv}"))
+        Some((format!("%{inv}"), status))
     }
 }
 

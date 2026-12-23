@@ -1621,9 +1621,9 @@ impl Lx<'_> {
                 self.resume_windows(edge, &yes);
                 self.label(no);
             } else if let Op::BrIf(cond, target) = op
-                && let Some(bit) = self.predicate(i, *cond)
+                && let Some((bit, fcc)) = self.predicate(i, *cond, target)
             {
-                self.branch_if(&bit, target);
+                self.branch_if(&bit, target, fcc);
             } else {
                 self.ops(i..i + 1, None);
             }

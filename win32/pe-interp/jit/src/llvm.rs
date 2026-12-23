@@ -1417,7 +1417,7 @@ impl Lx<'_> {
             .or_default()
             .push((self.cur.clone(), args));
     }
-    fn target(&mut self, t: &Target) {
+    fn target(&mut self, t: &Target, taken_fcc: Option<u32>) {
         match t {
             Target::Out(x) => self.exit(x),
             Target::Block(e) => {
@@ -1435,6 +1435,9 @@ impl Lx<'_> {
                 }
                 self.check_loop_entry(e);
                 let mut args: Vec<_> = e.args.iter().map(|&a| self.val(a)).collect();
+                if let Some(fcc) = taken_fcc {
+                    self.apply_status(&mut args[0], fcc);
+                }
                 self.scan_prefix(e.to, &mut args);
                 self.reduce_prefix(e.to, &mut args);
                 self.delay_flags(e, &args);
@@ -1443,7 +1446,7 @@ impl Lx<'_> {
         }
     }
 
-    fn branch_if(&mut self, cond: &str, t: &Target) {
+    fn branch_if(&mut self, cond: &str, t: &Target, taken_fcc: Option<u32>) {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
         let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
             ", !prof !18"
@@ -1452,7 +1455,7 @@ impl Lx<'_> {
         };
         let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}{hint}");
         self.label(yes);
-        self.target(t);
+        self.target(t, taken_fcc);
         self.label(no);
     }
 
@@ -2324,9 +2327,9 @@ impl Lx<'_> {
                 Op::BrIf(c, t) => {
                     let c = self.val(*c);
                     let _ = writeln!(self.body, "  {me}c = icmp ne i32 {c}, 0");
-                    self.branch_if(&format!("{me}c"), t);
+                    self.branch_if(&format!("{me}c"), t, None);
                 }
-                Op::Br(t) => self.target(t),
+                Op::Br(t) => self.target(t, None),
                 Op::Call(c) => {
                     if self.tc.is_some() {
                         self.call_tc(c, &me);

@@ -877,6 +877,71 @@ fn tc_x87_window_compare_reload() {
 }
 
 #[test]
+fn tc_x87_window_taken_fcc() {
+    let (name, body) = case("comparison edges share a return", |a| {
+        let mut done = a.create_label();
+        for i in 0..6u32 {
+            a.fld(dword_ptr(esi + 4 * i))?;
+            a.fcomp(dword_ptr(esi + 24))?;
+            a.fnstsw(ax)?;
+            a.test(ah, [0x41, 5, 0x44, 4, 0x41, 0x41][i as usize])?;
+            match i {
+                0 => a.jz(done)?,  // greater
+                1 => a.jnp(done)?, // less
+                2 => a.jnp(done)?, // equal
+                3 => a.jnz(done)?, // unordered
+                4 => a.jnz(done)?, // multiple outcomes including unordered
+                _ => {
+                    // This branch still tests the comparison, but AX is
+                    // no longer a copy of its condition bits.
+                    a.mov(eax, edx)?;
+                    a.jz(done)?;
+                }
+            }
+        }
+        a.inc(ebx)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let inputs = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, f32::NAN, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0, f32::NAN, 0.0],
+        [0.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+        [f32::NAN, f32::NAN, f32::NAN, 0.0, 1.0, -1.0],
+        [f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0],
+    ];
+    check_ir(
+        "tc_x87_window_taken_fcc",
+        vec![fun(&name, body, vec![])],
+        2 * inputs.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.eax = 0xcdef_1234;
+                ctx.cpu.regs.edx = 0x2468_ffff;
+                ctx.cpu.fpu.st_top = if k < inputs.len() { 8 } else { 5 };
+                for (i, x) in inputs[k % inputs.len()].into_iter().enumerate() {
+                    ctx.memory.write::<f32>(DATA + i as u32 * 4, x);
+                }
+                ctx.memory.write::<f32>(DATA + 24, 0.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            let known = hot
+                .lines()
+                .filter(|s| s.contains("known_fcc") && s.contains("keep = and i32"));
+            assert_eq!(known.count(), 4);
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_unrolled_comparisons() {
     let (name, body) = case("unrolled comparisons after calls", |a| {
         let mut again = a.create_label();
