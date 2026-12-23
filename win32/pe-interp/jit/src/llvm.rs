@@ -3779,6 +3779,24 @@ fn module_tc_inner(
     }
     let mut links = links;
     let mut local = None;
+    let dead_returns = links.dead_returns;
+    let emit_local = |out: &mut String, decls: &mut Vec<String>, r: &Region, plan: &_| {
+        let expanded = leaf::split_returns(r);
+        emit_with(
+            out,
+            expanded.as_ref().unwrap_or(r),
+            Some(resolve),
+            decls,
+            EntryMode::Fixed(plan, r.blocks.len()),
+            native_sse,
+            &[],
+            Links {
+                loop_primary: Some(r.pc),
+                dead_returns,
+                ..Links::default()
+            },
+        );
+    };
     for r in regions {
         let primary = primary_entry(r, leaves)
             .or_else(|| {
@@ -3796,7 +3814,13 @@ fn module_tc_inner(
             EntryMode::Windows
         } else if let Some(entry) = primary {
             if !exact && links.caller.is_some_and(|c| c.pc == r.pc) {
-                local = leaf::loop_primary(links, leaves, resolve);
+                // Only the callee's own module has its general body. A copy
+                // that would resume there can't be used.
+                local = leaf::loop_primary(links, leaves, resolve).filter(|(r, plan)| {
+                    let mut copy = String::new();
+                    emit_local(&mut copy, &mut Vec::new(), r, plan);
+                    !copy.contains(&format!("@t_{:x}_windows(", r.pc))
+                });
                 links.loop_primary = local.as_ref().map(|(r, _)| r.pc);
             }
             emit_with(
@@ -3910,21 +3934,7 @@ fn module_tc_inner(
     if let Some((r, plan)) = local
         && s.contains(&format!("call i64 @tcip_{:x}(", r.pc))
     {
-        let expanded = leaf::split_returns(r);
-        emit_with(
-            &mut s,
-            expanded.as_ref().unwrap_or(r),
-            Some(resolve),
-            &mut decls,
-            EntryMode::Fixed(&plan, r.blocks.len()),
-            native_sse,
-            &[],
-            Links {
-                loop_primary: Some(r.pc),
-                dead_returns: links.dead_returns,
-                ..Links::default()
-            },
-        );
+        emit_local(&mut s, &mut decls, r, &plan);
     }
     if let Some(pc) = links.dispatch {
         indirect::emit_dispatch_entry(&mut s, pc);
