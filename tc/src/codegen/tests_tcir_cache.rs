@@ -247,6 +247,36 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
 }
 
 #[test]
+fn bounded_switch_native_cache_key() {
+    let mark = b"], !tc.bounded.switch !{}";
+    for mut base in [cfg(), cfg().native_sse()] {
+        assert!(
+            base.for_module(b"switch i32 %v, label %m []", false)
+                .is_none()
+        );
+        let tuned = base.for_module(mark, false).unwrap();
+        assert_eq!(tuned.opt_args, base.opt_args);
+        assert_eq!(
+            &tuned.llc_args[base.llc_args.len()..],
+            ["-jump-table-density=2", "-max-jump-table-size=8192"]
+        );
+        assert_ne!(
+            object_key(&base.key(), mark),
+            object_key(&tuned.key(), mark)
+        );
+        base.enable_thinlto();
+        assert!(base.for_module(mark, false).is_none());
+    }
+    for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        assert!(
+            Config::for_target(target, "", String::new())
+                .for_module(mark, false)
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn machine_passes_only_change_native_x86_llc() {
     for (mark, flag) in [
         (

@@ -250,9 +250,14 @@ impl Config {
         } else {
             [placement_pass(text), reduction_pass(text)]
         };
+        let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if pipeline.is_none() && passes.iter().chain(&machine).all(Option::is_none) && !residuals {
+        if pipeline.is_none()
+            && passes.iter().chain(&machine).all(Option::is_none)
+            && !residuals
+            && !bounded
+        {
             return None;
         }
         let mut cfg = self.clone();
@@ -264,6 +269,14 @@ impl Config {
         }
         for flag in machine.into_iter().flatten() {
             cfg.llc_args.push(flag.into());
+        }
+        if bounded {
+            // One destination per 50 guest code bytes, at most 32 KiB
+            // of PIC offsets per table, including any resume table.
+            cfg.llc_args.extend([
+                "-jump-table-density=2".into(),
+                "-max-jump-table-size=8192".into(),
+            ]);
         }
         if !residuals {
             return Some(cfg);

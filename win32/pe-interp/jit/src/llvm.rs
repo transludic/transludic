@@ -1494,6 +1494,102 @@ impl Lx<'_> {
         }
     }
 
+    /// A guest jump table becomes a chain of comparisons against the
+    /// *loaded* target. SimplifyCFG splits long chains into several
+    /// switches. Keep one switch so the backend can index the complete
+    /// range, including holes that take the ordinary dynamic exit.
+    fn target_table(&mut self) -> Option<()> {
+        let b = &self.r.blocks[self.bi];
+        if b.ops.len() < 128 * 3 || self.tc.is_none() || self.r.blocks.len() > 1024 {
+            return None;
+        }
+        let [ops @ .., Op::Br(default @ Target::Out(exit))] = b.ops.as_slice() else {
+            return None;
+        };
+        if !matches!(ops[exit.pc as usize], Op::Load { size: 4, .. }) {
+            return None;
+        }
+        // Keep the prefix, including any pending flag calculations.
+        // After the first branch only hoist pure masks. A comparison
+        // that also supplies an edge operand must survive.
+        let next = ops.iter().position(|op| matches!(op, Op::BrIf(..)))?;
+        let compared =
+            |&v: &V| v as usize >= next && matches!(ops[v as usize], Op::Bin(Bin::Eq, ..));
+        if ops[..next].iter().any(|op| matches!(op, Op::X87(_))) || exit.state.iter().any(compared)
+        {
+            return None;
+        }
+        let mut cases = Vec::new();
+        let mut masks = Vec::new();
+        for (i, op) in ops.iter().enumerate().skip(next) {
+            let Op::BrIf(cond, target @ Target::Block(e)) = op else {
+                match op {
+                    Op::Param(_) | Op::Const(_) | Op::Bin(Bin::Eq, ..) => {}
+                    Op::Bin(Bin::And, a, b) if !compared(a) && !compared(b) => masks.push(i),
+                    _ => return None,
+                }
+                continue;
+            };
+            let Op::Bin(Bin::Eq, value, k) = ops[*cond as usize] else {
+                return None;
+            };
+            let Op::Const(pc) = ops[k as usize] else {
+                return None;
+            };
+            if value != exit.pc
+                || e.poll.is_some()
+                || e.args.iter().any(compared)
+                || pc != self.r.blocks[e.to as usize].pc
+                || cases.last().is_some_and(|&(_, prev, _)| pc <= prev)
+            {
+                return None;
+            }
+            cases.push((i, pc, target));
+        }
+        if !(128..=256).contains(&cases.len()) {
+            return None;
+        }
+        let width = u64::from(cases.last()?.1 - cases[0].1) + 1;
+        if width > 8192 || width > 50 * cases.len() as u64 {
+            return None;
+        }
+        // llc's density threshold applies to the public entry switch
+        // too. Bound its potential table ranges, omitting gaps too large
+        // for a single table. Leave multiple large dispatchers alone.
+        let mut entries: Vec<_> = self.r.entries.iter().map(|&(pc, _)| pc).collect();
+        entries.sort_unstable();
+        let slots = entries.windows(2).fold(1u64, |n, w| {
+            let gap = w[1] - w[0];
+            n + if gap >= 8192 { 1 } else { u64::from(gap) }
+        });
+        if slots > 12288
+            || self.r.blocks.iter().enumerate().any(|(i, b)| {
+                i != self.bi && b.ops.iter().filter(|op| matches!(op, Op::BrIf(..))).count() >= 64
+            })
+        {
+            return None;
+        }
+
+        self.ops(0..next, None);
+        for i in masks {
+            self.ops(i..i + 1, None);
+        }
+        let unknown = self.fresh("unknown");
+        let pc = self.val(exit.pc);
+        let _ = writeln!(self.body, "  switch i32 {pc}, label %{unknown} [");
+        for &(i, addr, _) in &cases {
+            let _ = writeln!(self.body, "    i32 {addr}, label %b{}_case{i}", self.bi);
+        }
+        self.body.push_str("  ], !tc.bounded.switch !{}\n");
+        for (i, _, target) in cases {
+            self.label(format!("b{}_case{i}", self.bi));
+            self.target(target, None);
+        }
+        self.label(unknown);
+        self.target(default, None);
+        Some(())
+    }
+
     fn branch_if(&mut self, cond: &str, t: &Target, taken_fcc: Option<predicate::Status>) {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
         let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
@@ -5092,6 +5188,7 @@ windows:"#,
             {
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
+            _ if lx.target_table().is_some() => {}
             _ => {
                 if tc.is_some() && lx.vmask & 0xff != 0 && lx.body.is_empty() {
                     lx.copy_vector_prefix(ops);

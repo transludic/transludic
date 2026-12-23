@@ -3539,6 +3539,7 @@ fn tc_jump_table_block_x87() {
             .split_once("resume:")
             .unwrap()
             .0;
+        assert_eq!(ll.matches("!tc.bounded.switch ").count(), 1);
         assert_eq!(entry.contains("%vin_fp"), fallthrough);
         assert_eq!(
             ll.matches("_vin_fpcc =").count(),
@@ -3702,6 +3703,89 @@ fn tc_load_branch_chain() {
             false,
             |ll| assert_eq!(ll.contains("!tc.load.branch.chain "), count == 4),
         );
+    }
+}
+
+#[test]
+fn tc_jump_table_bounded() {
+    let labels: Labels = Rc::new(RefCell::new(Vec::new()));
+    let cases = labels.clone();
+    let body = b(move |a| {
+        a.cmp(ecx, 64)?;
+        a.jmp(dword_ptr(ecx * 4 + TABLE as i32))?;
+        for i in 0..128 {
+            let mut target = a.create_label();
+            a.set_label(&mut target)?;
+            cases.borrow_mut().push(target);
+            a.mov(al, i)?;
+            a.ret()?;
+        }
+        Ok(())
+    });
+    let mut f = fun("bounded dispatch", body, vec![b(|a| a.ret())]);
+    f.table = Some((TABLE, labels));
+    f.leaves = true;
+    check_ir(
+        "tc_jump_table_bounded",
+        vec![f],
+        130,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = k as u32 & 127;
+                if k == 128 {
+                    // Mutate the table after lowering. Take the actual
+                    // target, preserving the CMP flags and EAX high bytes.
+                    let target = ctx.memory.read::<u32>(TABLE + 127 * 4);
+                    ctx.memory.write::<u32>(TABLE, target);
+                } else if k == 129 {
+                    // An unlisted destination must use dynamic dispatch.
+                    ctx.memory.write::<u32>(TABLE + 4, CODE + SPAN);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("!tc.bounded.switch ").count(), 1),
+    );
+}
+
+#[test]
+fn tc_jump_table_sparse() {
+    for (count, stride, bounded) in [
+        (127, 20, false),
+        (128, 20, true),
+        (128, 60, false), // density below 2%
+        (200, 45, false), // dense enough, but too wide
+        (128, 0x10_0000, false),
+    ] {
+        let mut code = vec![0xff, 0x24, 0x8d]; // jmp [ecx*4+TABLE]
+        code.extend(TABLE.to_le_bytes());
+        let arms: Vec<_> = (0..count).map(|n| CODE + 16 + n * stride).collect();
+        let mut blocks = blocks_of(&code, CODE, &[]);
+        for &addr in &arms {
+            blocks.extend(blocks_of(&[0xc3], addr, &[]));
+        }
+        let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+        let f = front::tcfn::form(CODE, &refs)
+            .unwrap()
+            .with_jumps([(CODE, arms)].into());
+        let caller = front::tcfn::lower(&f).0;
+        ir::verify(&caller).unwrap();
+        llvm::tc_check(&caller).unwrap();
+        let ll = llvm::module_tc(&[&caller], &|_| None);
+        assert_eq!(
+            ll.contains("!tc.bounded.switch "),
+            bounded,
+            "{count}x{stride}"
+        );
+        if bounded {
+            // A side effect confined to the default must not be hoisted.
+            let mut other = caller;
+            let ops = &mut other.blocks[0].ops;
+            ops.insert(ops.len() - 1, ir::Op::Fence);
+            ir::verify(&other).unwrap();
+            assert!(!llvm::module_tc(&[&other], &|_| None).contains("!tc.bounded.switch "));
+        }
     }
 }
 
