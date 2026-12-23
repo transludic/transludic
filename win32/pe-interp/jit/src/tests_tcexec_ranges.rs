@@ -313,6 +313,50 @@ fn word_fill_guards() {
 }
 
 #[test]
+fn counted_conditional_exchange() {
+    for (name, second) in [("exchange_words", true), ("one_store", false)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            let mut step = a.create_label();
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi + 4))?;
+            a.mov(edx, dword_ptr(esi))?;
+            a.cmp(edx, eax)?;
+            a.jle(step)?;
+            a.mov(dword_ptr(esi), eax)?;
+            if second {
+                a.mov(dword_ptr(esi + 4), edx)?;
+            }
+            a.set_label(&mut step)?;
+            a.add(esi, 4)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            36,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let base = DATA + 64 + k as u32 % 4;
+                    ctx.cpu.regs.ecx = (k / 2 + 1) as u32;
+                    ctx.cpu.regs.esi = base;
+                    for i in 0..=18 {
+                        let words = [i32::MIN, 7, -9, i32::MAX, 7, 7];
+                        ctx.memory
+                            .write::<i32>(base + 4 * i, words[(i as usize + k) % words.len()]);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("!llvm.loop !6"), second),
+        );
+    }
+}
+
+#[test]
 fn counted_indirect_dot_product() {
     for (name, store) in [("gather_product", false), ("gather_store", true)] {
         let (_, code) = case(name, move |a| {

@@ -41,6 +41,70 @@ pub(super) fn load_product(block: &Block, to: B) -> bool {
         })
 }
 
+/// A short compare and conditional exchange followed by a separate loop
+/// latch. A pair amortizes pointer and branch overhead without replicating
+/// the data-dependent branch many times. The hint alone permits no change
+/// to the guest loads and stores when adjacent pairs overlap.
+pub(super) fn conditional_pair(r: &Region, latch: usize, head: B) -> bool {
+    let [step @ .., Op::Br(_)] = &r.blocks[latch].ops[..] else {
+        return false;
+    };
+    let [
+        compare @ ..,
+        Op::BrIf(_, Target::Block(skip)),
+        Op::Br(Target::Block(take)),
+    ] = &r.blocks[head as usize].ops[..]
+    else {
+        return false;
+    };
+    if skip.to as usize != latch
+        || take.to == head
+        || take.to == skip.to
+        || skip.poll.is_some()
+        || take.poll.is_some()
+    {
+        return false;
+    }
+    let [swap @ .., Op::Br(Target::Block(join))] = &r.blocks[take.to as usize].ops[..] else {
+        return false;
+    };
+    if join.to != skip.to || join.poll.is_some() || step.len() + compare.len() + swap.len() > 128 {
+        return false;
+    }
+    let pure = |op: &Op| {
+        matches!(
+            op,
+            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_)
+        )
+    };
+    // Keep the final flag computations on the branch's fallthrough.
+    let mut branches = step.iter().filter(|op| !pure(op));
+    if !matches!(branches.next(), Some(Op::BrIf(_, Target::Block(e))) if e.to == head && e.poll.is_none())
+        || branches.next().is_some()
+    {
+        return false;
+    }
+    let mut loads = compare.iter().filter(|op| !pure(op));
+    let mut stores = swap.iter().filter(|op| !pure(op));
+    let mut first = None;
+    for _ in 0..2 {
+        let (Some(Op::Load { size: 4, .. }), Some(Op::Store { size: 4, val, .. })) =
+            (loads.next(), stores.next())
+        else {
+            return false;
+        };
+        let Op::Param(reg) = swap[*val as usize] else {
+            return false;
+        };
+        let source = take.args[reg as usize];
+        if Some(source) == first || !matches!(compare.get(source as usize), Some(Op::Load { .. })) {
+            return false;
+        }
+        first = Some(source);
+    }
+    loads.next().is_none() && stores.next().is_none()
+}
+
 struct Reduction {
     count: u32,
     acc: u32,

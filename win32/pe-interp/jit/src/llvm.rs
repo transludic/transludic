@@ -1358,12 +1358,17 @@ impl Lx<'_> {
         if let Some(plan) = self.tail.filter(|p| p.block == to) {
             plan.prepare(self, &mut args);
         }
-        // A pair exposes independent reads without a long scalar tail or
-        // a large unrolled body for a dot product with a runtime trip count.
-        let hint = if to as usize == self.bi
-            && (self.unroll_pairs
-                || self.tc.is_some() && reduce::load_product(&self.r.blocks[self.bi], to))
-        {
+        // A pair exposes independent reads without a long scalar tail
+        // for a dot product or many copies of a conditional exchange.
+        let pair = if to as usize == self.bi {
+            self.unroll_pairs
+                || self.tc.is_some() && reduce::load_product(&self.r.blocks[self.bi], to)
+        } else {
+            self.tc.is_some()
+                && (to as usize) < self.bi
+                && reduce::conditional_pair(self.r, self.bi, to)
+        };
+        let hint = if pair {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
             && (plan.head, plan.latch) == (to, self.bi as B)
