@@ -183,6 +183,32 @@ fn cargo_features_select_and_key_x86_64_objects() {
     }
 }
 
+fn residual_module() -> String {
+    // FMUL dword [esi], FDIV dword [esi], RET. Both need a PC53 residual.
+    let r = region(0x3000, &[0xd8, 0x0e, 0xd8, 0x36, 0xc3]);
+    crate::llvm::module_tc_x87(&[&r], &resolve, false)
+}
+
+#[test]
+fn generic_x86_fma_is_guarded_and_changes_the_cache_key() {
+    use super::tcir_build::dynamic_fma;
+    let old = residual_module();
+    assert_eq!(old.matches("call double @llvm.fma.f64").count(), 2);
+    assert!(!old.contains("tcir_has_fma"));
+    let mut new = old.as_bytes().to_vec();
+    assert!(dynamic_fma(&mut new));
+    assert_ne!(object_key("cfg", old.as_bytes()), object_key("cfg", &new));
+    let ir = std::str::from_utf8(&new).unwrap();
+    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 2);
+    assert_eq!(ir.matches("call double @llvm.fma.f64").count(), 2);
+    for instruction in ["vfmsub213sd", "vfnmadd213sd"] {
+        assert_eq!(ir.matches(instruction).count(), 1);
+    }
+    assert!(!dynamic_fma(&mut new));
+    let mut other = texts(&[a()])["t_1000.ll"].as_bytes().to_vec();
+    assert!(!dynamic_fma(&mut other));
+}
+
 #[test]
 fn hardware_fma_requires_target_support_and_an_exact_residual() {
     use super::tcir_build::target_fma;
@@ -349,13 +375,55 @@ define i64 @invoke(ptr %st, ptr %mem) {
 "#,
     )
     .unwrap();
+    // Exercise both the ordinary and the ThinLTO path with the actual helpers.
+    // Isolate those functions so the test needs no guest CPU or runtime.
+    let module = residual_module();
+    let mut helpers = format!(
+        "{}declare double @llvm.fma.f64(double, double, double)\n",
+        crate::llvm::FOOTER
+    );
+    for kind in ["mul", "div"] {
+        let sig = format!("define internal double @tcir_residual_{kind}");
+        let (_, text) = module.split_once(&sig).unwrap();
+        let (body, _) = text.split_once("\n}").unwrap();
+        helpers += &format!("{sig}{body}\n}}\n");
+        helpers += &format!(
+            "define double @probe_{kind}(double %a, double %b, double %r) {{
+  %v = call double @tcir_residual_{kind}(double %a, double %b, double %r)
+  ret double %v
+}}\n"
+        );
+    }
+    let caller = ir.join("t_2000.ll-x86_64");
+    fs::write(&caller, fs::read_to_string(&caller).unwrap() + &helpers).unwrap();
     fs::write(
         d.join("main.c"),
         r#"
 #include <stdint.h>
+#include <math.h>
+#include <string.h>
+_Atomic unsigned char tcir_has_fma;
+extern double probe_mul(double, double, double);
+extern double probe_div(double, double, double);
+static int check(double got, double want) {
+    return isnan(want) ? !isnan(got) : memcmp(&got, &want, sizeof(double));
+}
 extern const int *address(void);
 extern uint64_t invoke(void *, void *);
 int main(void) {
+    double vals[] = {0., -0., 0x1p-1074, 0x1p-1022, 0x1.0000000000001p0,
+                     -0x1.0000001p0, -1., 3., 7., 0x1p512, INFINITY, NAN};
+    int detected = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+    for (int hw = 0; hw <= detected; hw++) {
+        tcir_has_fma = hw;
+        for (int i = 0; i < sizeof(vals)/sizeof(double); i++) {
+            for (int j = 0; j < sizeof(vals)/sizeof(double); j++) {
+                double a = vals[i], b = vals[j], p = a*b, q = a/b;
+                if (check(probe_mul(a,b,p), fma(a,b,-p))) return 2;
+                if (check(probe_div(q,b,a), fma(-q,b,a))) return 3;
+            }
+        }
+    }
     uint32_t st[256] = {0}, pc = 123;
     return (uint32_t)invoke(st, &pc) != 123 || st[0] != EXPECT || st[6] != 4 || *address() != 42;
 }
@@ -373,6 +441,7 @@ int main(void) {
         .env("TARGET", target)
         .env("OUT_DIR", &out)
         .env("TCIR_LLVM_BIN", bin)
+        .env("CARGO_CFG_TARGET_FEATURE", "sse2")
         .env("TCIR_CACHE", "1")
         .env("TCIR_CACHE_DIR", d.join("cache"))
         .env("TCIR_LLC_JOBS", "1");
@@ -397,6 +466,7 @@ int main(void) {
                 "-pie",
                 "main.c",
                 "out/libtcir_cache.a",
+                "-lm",
                 "-o",
                 "run",
             ]));

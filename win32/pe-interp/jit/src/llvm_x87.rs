@@ -2782,11 +2782,25 @@ precision:
             // Match fpu_pc::{mul_slow,div_slow}. PC=53 intermediates can
             // have 53 significant bits even when every input was an f32.
             self.declare("declare double @llvm.fma.f64(double, double, double)".into());
-            let _ = writeln!(self.body, "  {me}neg = fneg double {me}r");
+            // Keep exact residuals portable. Generic x86-64 builds can add a
+            // guarded hardware arm to these two helpers before inlining.
+            let (kind, neg, args) = if op == FOp::Mul {
+                ("mul", "%r", "double %a, double %b, double %neg")
+            } else {
+                ("div", "%a", "double %neg, double %b, double %r")
+            };
+            self.declare(format!(
+                "define internal double @tcir_residual_{kind}(double %a, double %b, double %r) alwaysinline {{
+; tc.residual.{kind}
+  %neg = fneg double {neg}
+  %error = call double @llvm.fma.f64({args})
+  ret double %error
+}}"
+            ));
             if op == FOp::Mul {
                 let _ = writeln!(
                     self.body,
-                    "  {me}error = call double @llvm.fma.f64(double {a}, double {b}, double {me}neg)"
+                    "  {me}error = call double @tcir_residual_mul(double {a}, double {b}, double {me}r)"
                 );
             } else {
                 // The signed remainder has the opposite sign to the
@@ -2794,7 +2808,7 @@ precision:
                 // either signed zero, including underflow to zero.
                 let _ = writeln!(
                     self.body,
-                    r#"  {me}rem = call double @llvm.fma.f64(double {me}neg, double {b}, double {a})
+                    r#"  {me}rem = call double @tcir_residual_div(double {me}r, double {b}, double {a})
   {me}minus = fcmp olt double {b}, 0.0
   {me}flip = fneg double {me}rem
   {me}res = select i1 {me}minus, double {me}flip, double {me}rem

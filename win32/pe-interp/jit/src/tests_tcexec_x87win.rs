@@ -2509,7 +2509,7 @@ fn tc_x87_window_wide_product() {
             let (wide, _) = tail.split_once("single:\n").unwrap();
             let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
             for path in [chop, ceil] {
-                assert_eq!(path.matches("call double @llvm.fma.f64").count(), 1);
+                assert_eq!(path.matches("call double @tcir_residual_mul").count(), 1);
                 assert_eq!(path.matches("change = fcmp olt <2 x double>").count(), 1);
                 assert_eq!(path.matches("rounded = extractelement <2 x i64>").count(), 1);
             }
@@ -2565,7 +2565,7 @@ fn tc_x87_directed_product_width() {
             let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
             for path in [chop, ceil] {
                 assert_eq!(path.matches("product = phi double").count(), 2);
-                assert_eq!(path.matches("call double @llvm.fma.f64").count(), 2);
+                assert_eq!(path.matches("call double @tcir_residual_mul").count(), 2);
             }
             assert!(!rest.contains("product = phi double"));
         },
