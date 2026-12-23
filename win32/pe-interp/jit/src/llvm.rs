@@ -15,8 +15,9 @@
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
 //! **Vector state** uses locals: %vx for xmm, %vs for mm, x87 TOP, condition codes and control
-//! word. An outlined x87 window addresses xmm in the CPU, where its caller puts the registers it
-//! uses around the call (TC_DIRECT_XMM). The x87 register slots (%vst) point into the CPU, but for
+//! word. An outlined x87 window uses the CPU's XMM slots, with the caller copying the live
+//! locals around the call. Acyclic routines with disjoint scalar paths can use the CPU's slots
+//! throughout (TC_DIRECT_XMM). The x87 register slots (%vst) point into the CPU, but for
 //! an entry that proved a fixed local depth (TC_DEPTH): that uses a local array, so LLVM can
 //! promote individual slots across blocks. Local fields are copied in at entry and after each
 //! call, out before calls and exits (vec_copy).
@@ -2950,9 +2951,8 @@ const TC_DEPTH: u32 = 18;
 const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
 /// Fixed slots in the CPU for calls surrounded by transfers and comparisons.
 const TC_TOP_ONLY: u32 = 1 << 22;
-/// Set while emitting an outlined x87 window that uses XMM registers: it
-/// addresses the CPU's slots (`%xmmb`), which its caller fills before the
-/// call and reads back after it.
+/// Use the CPU's XMM slots (`%xmmb`) directly. An outlined window can
+/// borrow them from a caller with locals, or a whole routine can use them.
 const TC_DIRECT_XMM: u32 = 1 << 23;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
@@ -3795,12 +3795,17 @@ fn dirty_params(
     dirty
 }
 
+struct XmmPaths {
+    live: Vec<u32>,
+    acyclic: bool,
+}
+
 /// A mixed scalar/SIMD function can choose between disjoint implementations.
 /// Keep each local XMM register only along paths that reach an access or
 /// could still carry its value. A call on a clean path into a shared join
 /// must also reload the CPU's value: a different incoming edge can make
 /// that join write the local copy back.
-fn xmm_paths(r: &Region) -> Vec<u32> {
+fn xmm_paths(r: &Region) -> XmmPaths {
     let mut next = vec![Vec::new(); r.blocks.len()];
     let mut prev = next.clone();
     let mut mask = Vec::with_capacity(r.blocks.len());
@@ -3830,7 +3835,21 @@ fn xmm_paths(r: &Region) -> Vec<u32> {
             }
         }
     }
-    mask
+    // A backwards branch to a shared exit need not be a loop.
+    let mut degree: Vec<_> = prev.iter().map(Vec::len).collect();
+    let mut ready: Vec<_> = (0..degree.len()).filter(|&i| degree[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        for &to in &next[i] {
+            degree[to] -= 1;
+            if degree[to] == 0 {
+                ready.push(to);
+            }
+        }
+    }
+    XmmPaths {
+        live: mask,
+        acyclic: degree.iter().all(|&n| n == 0),
+    }
 }
 
 fn emit_with<'a>(
@@ -4031,6 +4050,14 @@ fn emit_with<'a>(
             EntryMode::Windows | EntryMode::OtherEntry | EntryMode::Exact
         ))
     .then(|| xmm_paths(r));
+    let split_xmm = r.entries.len() > 1
+        && r.entries[0] == (r.pc, 0)
+        && !matches!(mode, EntryMode::OtherEntry)
+        && xmm.as_ref().is_some_and(|paths| paths.live.contains(&0));
+    // Acyclic helpers can take the scalar path without loading any XMM
+    // register. Keep the private allocation on loops so LLVM can promote
+    // their arithmetic across repeated guest memory operations.
+    let direct_xmm = split_xmm && xmm.as_ref().is_some_and(|paths| paths.acyclic);
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
@@ -4049,9 +4076,14 @@ fn emit_with<'a>(
             let _ = writeln!(entry, "  %vst = alloca [64 x i8], align 8");
         }
         if vmask & 0xff != 0 {
+            if direct_xmm {
+                vmask = (vmask & !0xff) | TC_DIRECT_XMM;
+            } else {
+                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
+            }
             let _ = writeln!(
                 entry,
-                "  %vx = alloca [128 x i8], align 16\n  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
             );
         }
         if vmask & TC_MM != 0 {
@@ -4161,11 +4193,7 @@ windows:"#,
         // routines with independent scalar and SIMD paths. The common
         // entry can then bypass the switch's XMM and GPR shuffles.
         let mut entries = r.entries.as_slice();
-        let dispatch = if entries.len() > 1
-            && entries[0] == (r.pc, 0)
-            && !matches!(mode, EntryMode::OtherEntry)
-            && xmm.as_ref().is_some_and(|paths| paths.contains(&0))
-        {
+        let dispatch = if split_xmm {
             let _ = writeln!(
                 entry,
                 "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b0, label %resume, !prof !5\nresume:",
@@ -4304,9 +4332,9 @@ windows:"#,
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
-    let xmm = xmm.filter(|_| divided.is_none() && floating.is_none());
+    let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
     for bi in 0..r.blocks.len() {
-        let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m[bi]);
+        let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
         let copied_return = copy
             .as_ref()
             .and_then(|(source, _)| (*source == bi).then_some(original_count as B));

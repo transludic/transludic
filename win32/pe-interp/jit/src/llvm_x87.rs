@@ -1758,12 +1758,13 @@ entry:
         let id = self.fresh("x87");
         let name = format!("x87_slow_{:x}_{id}", self.r.pc);
         let mut args = String::from("ptr %st, ptr %mem, ptr %vs, ptr %vst");
-        // The XMM registers are locals this function alone addresses, so
-        // LLVM keeps them in registers. An outlined copy that uses them
-        // works on the CPU's slots: filled before the call, read back after.
-        let xmm = self.vmask & 0xff;
-        let direct =
-            xmm != 0 && ops_mask(self.r.blocks[self.bi].ops[w.range.clone()].iter()) & 0xff != 0;
+        // An outlined copy uses the CPU's XMM slots. Copy only the
+        // caller's locals around the call. A caller already using the
+        // CPU slots has no locals and stays in direct mode afterward.
+        let saved = self.vmask;
+        let xmm = saved & 0xff;
+        let direct = saved & (TC_DIRECT_XMM | 0xff) != 0
+            && ops_mask(self.r.blocks[self.bi].ops[w.range.clone()].iter()) & 0xff != 0;
         if direct {
             args += ", ptr %xmmb";
             self.vmask |= TC_DIRECT_XMM;
@@ -1786,7 +1787,7 @@ entry:
             exact.start = tail.range.start;
         }
         self.ops(exact, None);
-        self.vmask &= !TC_DIRECT_XMM;
+        self.vmask = saved;
         let _ = writeln!(
             self.slow,
             "define internal void @{name}({args}) noinline cold {{\nentry:\n{}",

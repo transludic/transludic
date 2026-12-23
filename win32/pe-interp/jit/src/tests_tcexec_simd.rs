@@ -810,7 +810,13 @@ fn tc_mixed_xmm_locals() {
 
 #[test]
 fn tc_xmm_paths() {
-    for (join, enter) in [(false, 0), (false, 1), (false, 2), (true, 0)] {
+    for (join, enter, looped) in [
+        (false, 0, false),
+        (false, 1, false),
+        (false, 2, false),
+        (true, 0, false),
+        (false, 0, true),
+    ] {
         let mut f = fun(
             "x87 fallback call changes XMM registers",
             Box::new(move |a| {
@@ -827,7 +833,19 @@ fn tc_xmm_paths() {
                     a.ret()?;
                 }
                 a.set_label(&mut sse)?;
+                let mut again = a.create_label();
+                if looped {
+                    a.mov(ecx, 3)?;
+                    a.set_label(&mut again)?;
+                }
+                a.fld1()?;
                 a.movaps(xmm2, xmm0)?;
+                a.fstp(dword_ptr(edi + 8))?;
+                a.movaps(xmm3, xmm2)?;
+                if looped {
+                    a.dec(ecx)?;
+                    a.jnz(again)?;
+                }
                 a.set_label(&mut done)?;
                 a.fstp(dword_ptr(edi))?;
                 a.ret()
@@ -844,10 +862,15 @@ fn tc_xmm_paths() {
                 std::slice::from_ref(&f),
                 16,
                 &Hooks::none(),
-                false,
+                // Keep the loop in the ordinary multi-entry graph.
+                looped,
                 native,
                 |ll| {
                     assert_eq!(ll.contains("label %b0, label %resume, !prof !5"), !join);
+                    assert_eq!(ll.contains("%vx = alloca"), join || looped);
+                    if !looped {
+                        assert!(ll.contains("ptr %vst, ptr %xmmb"));
+                    }
                     let branch = ll
                         .split_once("\nb1:\n")
                         .unwrap()
