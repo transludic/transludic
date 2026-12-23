@@ -579,3 +579,106 @@ fn rewritten_site_in_ir() {
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
     assert_eq!(guards(&s, 0x1800), Err("smc site"));
 }
+
+/// The bytes smc_fixed_bytes frees must be bytes both generators read at run time (issue
+/// 2574): aam's and aad's base and a 2-byte displacement are baked, so they are fixed bytes and
+/// a store into one makes a checked site.
+#[test]
+fn baked_operand_bytes_are_fixed() {
+    for b in [[0xd4u8, 0x0a], [0xd5, 0x0a]] {
+        assert_eq!(
+            crate::smc_fixed_bytes(&b, 0x1000, 32),
+            [true, true],
+            "{b:x?}"
+        );
+    }
+    // mov eax, [si+0x1234] under a 67h prefix: a 2-byte displacement.
+    let b = [0x67u8, 0x8b, 0x84, 0x34, 0x12];
+    assert_eq!(crate::smc_fixed_bytes(&b, 0x1000, 32), [true; 5]);
+    // Controls: operands the generators do read stay free.
+    assert_eq!(
+        crate::smc_fixed_bytes(&[0x04, 0x0a], 0x1000, 32), // add al, 0xa
+        [true, false]
+    );
+    let b = [0x8bu8, 0x87, 0x80, 0, 0, 0]; // mov eax, [edi+0x80]
+    assert_eq!(
+        crate::smc_fixed_bytes(&b, 0x1000, 32),
+        [true, true, false, false, false, false]
+    );
+}
+
+/// So a store into aam's base, or into a 2-byte displacement, gives what a store into an opcode
+/// gives: Rust mode compares the instruction's bytes and leaves for the interpreter on others,
+/// the IR has a guard that does, and what Rust mode has a variant for stays Rust.
+#[test]
+fn a_store_into_a_baked_operand_is_a_site() {
+    use crate::front::ByteCheck;
+    let c = |addr, size, mask, val| ByteCheck {
+        addr,
+        size,
+        mask,
+        val,
+    };
+    let guards = |s: &State, e: u32| {
+        lower_ir(s, e).map(|r| {
+            super::tcir::guard_addrs(&r)
+                .into_iter()
+                .collect::<Vec<u32>>()
+        })
+    };
+    // mov [1801h], al over `aam 10; add eax, ecx; ret`: both of aam's bytes are compared.
+    let s = state(
+        &[0xa2, 0x01, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0xd4, 0x0a, 0x01, 0xc8, 0xc3])],
+    );
+    let spans: Vec<(u32, u32)> = s.smc_sites.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(spans, vec![(0x1800, 0x1802)]);
+    assert_eq!(s.smc_sites[0].variants.len(), 1, "{:x?}", s.smc_sites);
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1800),
+        vec![c(0x1800, 2, 0xffff, 0x0ad4)]
+    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
+    let text = block_text(&s, 0x1800);
+    assert!(
+        text.contains("if ctx.memory.read::<u16>(0x1800) == 0xad4 {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
+        "{text}"
+    );
+    // mov byte [1801h], 10h: Rust mode has `aam 16` too; the function stays Rust.
+    let s = state(
+        &[0xc6, 0x05, 0x01, 0x18, 0x00, 0x00, 0x10, 0xc3],
+        &[(0x1800, &[0xd4, 0x0a, 0x01, 0xc8, 0xc3])],
+    );
+    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+    let text = block_text(&s, 0x1800);
+    assert!(
+        text.contains("runtime::aam(ctx.cpu.regs.eax, 0xa,"),
+        "{text}"
+    );
+    assert!(
+        text.contains("runtime::aam(ctx.cpu.regs.eax, 0x10,"),
+        "{text}"
+    );
+    // mov [1803h], al over `mov eax, [si+1234h]` under a 67h prefix, then `add eax, ecx; ret`:
+    // all five bytes are compared, in a compare of four and one of one.
+    let s = state(
+        &[0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x67, 0x8b, 0x84, 0x34, 0x12, 0x01, 0xc8, 0xc3])],
+    );
+    let spans: Vec<(u32, u32)> = s.smc_sites.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(spans, vec![(0x1800, 0x1805)]);
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1800),
+        vec![
+            c(0x1800, 4, 0xffff_ffff, 0x3484_8b67),
+            c(0x1804, 1, 0xff, 0x12)
+        ]
+    );
+}

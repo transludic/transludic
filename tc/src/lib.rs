@@ -1088,8 +1088,9 @@ fn overlapped(instrs: &[(u32, u32)], at: u32, size: u32) -> Vec<(u32, u32)> {
 }
 
 /// Which bytes of the instructions in `bytes` (decoded from `ip`) decide what they do: every
-/// byte but displacements and immediates (prefixes, opcode, ModRM, SIB). Those operands are read
-/// from guest memory in patched code (codegen smc_offsets), so only these bytes need checking.
+/// byte but the displacements and immediates that patched code reads from guest memory (codegen
+/// smc_offsets), so only these bytes need checking: prefixes, opcode, ModRM, SIB, and the
+/// operands a generator bakes (a 2-byte displacement; smc_imm_read's exceptions).
 pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
     let mut fixed = vec![true; bytes.len()];
     let mut d = iced_x86::Decoder::with_ip(bits, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
@@ -1102,7 +1103,10 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
                 *f = false;
             }
         };
-        if co.has_displacement() {
+        // Codegen reads a 4-byte displacement and a sign-extended 1-byte one (codegen/mod.rs's
+        // address; the IR's front.rs ea_offset): a 2-byte one (a 67h prefix in 32-bit code)
+        // is baked by both, so its bytes stay fixed (issue 2574).
+        if co.has_displacement() && matches!(co.displacement_size(), 1 | 4) {
             clear(co.displacement_offset(), co.displacement_size());
         }
         if co.has_immediate() && smc_imm_read(&x, false) {
@@ -1218,7 +1222,8 @@ fn smc_hits_branch_target(bytes: &[u8], ip: u32, bits: u32, at: u32, size: u32) 
 ///   codegen bakes the target (control_flow.rs jmp_target, func.rs near_target; issue 1765);
 /// - an immediate a generator bakes (issue 1766): ret's count outside real mode (function
 ///   mode's stack analyses use it), MMX/SSE shuffle, compare and shift immediates, and a
-///   second immediate (enter's nesting level, a far pointer's selector).
+///   second immediate (enter's nesting level, a far pointer's selector);
+/// - aam's and aad's base (issue 2574).
 pub(crate) fn smc_imm_read(x: &iced_x86::Instruction, real_mode: bool) -> bool {
     use iced_x86::{Mnemonic as M, OpKind as K};
     let ops = || (0..x.op_count()).map(|n| (x.op_kind(n), x.op_register(n)));
@@ -1228,6 +1233,11 @@ pub(crate) fn smc_imm_read(x: &iced_x86::Instruction, real_mode: bool) -> bool {
             K::NearBranch16 | K::NearBranch32 | K::NearBranch64 | K::FarBranch16 | K::FarBranch32
         ) || (k == K::Register && (r.is_mm() || r.is_xmm() || r.is_ymm()))
     }) {
+        return false;
+    }
+    // aam's and aad's base: codegen/misc.rs `Aam | Aad` formats instr.immediate8(), and the IR
+    // front end (front.rs Aam/Aad arms, the aam 0 divide error, liveness) uses it too.
+    if matches!(x.mnemonic(), M::Aam | M::Aad) {
         return false;
     }
     !matches!(x.mnemonic(), M::Ret | M::Retf) || real_mode
