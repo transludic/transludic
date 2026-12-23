@@ -54,6 +54,7 @@ pub fn request_after_return() {
 }
 
 /// Taken by Context::enter_func when the function it entered has returned.
+#[inline(always)]
 pub(crate) fn take_after_return() -> bool {
     // In the usual case no handler requested a deferred interrupt.
     // Keep a single atomic consumer when two trampolines see a request.
@@ -68,6 +69,12 @@ pub fn serve(ctx: &mut Context) {
     if max_depth() != 0 {
         return;
     }
+    serve_requested(ctx);
+}
+
+#[cold]
+#[inline(never)]
+fn serve_requested(ctx: &mut Context) {
     MAX_DEPTH.store(LIMIT.load(Ordering::Relaxed), Ordering::Relaxed);
     if PREEMPT.swap(false, Ordering::Relaxed) {
         if let Some(f) = PREEMPT_HOOK.get() {

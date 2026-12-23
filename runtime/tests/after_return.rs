@@ -136,3 +136,29 @@ fn quiet_returns_do_not_hide_a_later_request_from_another_thread() {
     let _ = ctx.enter_func();
     assert_ne!(interrupt::max_depth(), 0, "no second request");
 }
+
+#[test]
+fn served_preemption_can_request_a_second_interrupt_after_return() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    interrupt::set_max_depth(13);
+    interrupt::set_preempt_hook(|ctx| {
+        assert_eq!(ctx.cont_pc, INNER);
+        assert_eq!(
+            interrupt::max_depth(),
+            13,
+            "restore the bound before the hook"
+        );
+        RUNS.fetch_add(1, Ordering::Relaxed);
+        interrupt::request_after_return();
+    });
+    let mut ctx = quiet_context();
+    interrupt::preempt();
+    let _ = ctx.enter_func();
+    assert_eq!(RUNS.load(Ordering::Relaxed), 1);
+    assert_eq!(interrupt::max_depth(), 0, "request deferred until return");
+    let _ = ctx.enter_func();
+    assert_eq!(interrupt::max_depth(), 13);
+    assert_eq!(RUNS.load(Ordering::Relaxed), 1, "take preemption only once");
+    reset();
+}
