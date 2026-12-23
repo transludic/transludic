@@ -45,7 +45,7 @@ fn jit_leaves_memory_xchg_to_the_interpreter() {
     }
 }
 
-/// With a lock prefix, xchg is the same operation. tc IR doesn't take that spelling either.
+/// With a lock prefix, xchg is the same operation, and tc IR lowers it alike.
 #[test]
 fn jit_leaves_lock_xchg_to_the_interpreter() {
     for bytes in [
@@ -55,8 +55,19 @@ fn jit_leaves_lock_xchg_to_the_interpreter() {
     ] {
         let i = decode(bytes);
         assert!(i.has_lock_prefix());
+        assert!(front::supported(&i), "{:?}: tc IR lowers it", i.code());
         assert!(!front::jit_supported(&i), "{:?}: lowered", i.code());
     }
+    // lock xchg ebx, eax: #UD.
+    let i = Decoder::with_ip(
+        32,
+        &[0xf0, 0x87, 0xc3],
+        0x1000,
+        DecoderOptions::NO_INVALID_CHECK,
+    )
+    .decode();
+    assert!(i.has_lock_prefix());
+    assert!(!front::supported(&i));
 }
 
 /// Each lock-prefixed form `supported` takes, in each operand size it has.

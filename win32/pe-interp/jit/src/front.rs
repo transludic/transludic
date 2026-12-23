@@ -6272,11 +6272,12 @@ pub fn supported(i: &Instruction) -> bool {
         return false;
     }
     // irops: lock only on the read-modify-writes to memory that lower as Op::Locked (Rust
-    // mode's gen_locked forms; the others stay refused).
+    // mode's gen_locked forms; the others stay refused), and on xchg with memory, which is
+    // locked without it: the same lowering.
     if i.has_lock_prefix()
         && !(matches!(
             i.mnemonic(),
-            Add | Sub | And | Or | Xor | Inc | Dec | Xadd | Cmpxchg | Cmpxchg8b
+            Add | Sub | And | Or | Xor | Inc | Dec | Xadd | Cmpxchg | Cmpxchg8b | Xchg
         ) && i.op0_kind() == OpKind::Memory)
     {
         return false;

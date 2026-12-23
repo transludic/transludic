@@ -18,6 +18,9 @@ const FENCES: &[Fence] = &[
     ("xchg [esi], edx", &[0x87, 0x16], |o| {
         matches!(o, Op::Swap { .. })
     }),
+    ("lock xchg [esi], edx", &[0xf0, 0x87, 0x16], |o| {
+        matches!(o, Op::Swap { .. })
+    }),
     ("lock add dword [esi], 0", &[0xf0, 0x83, 0x06, 0], |o| {
         matches!(o, Op::Locked { .. })
     }),
