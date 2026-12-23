@@ -968,6 +968,38 @@ fn serial_quotient_tuning_is_scoped_and_keyed() {
         assert_eq!(tuned.llc_args, base.llc_args);
         assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
         assert!(base.native_sse().for_module(ir, false).is_none());
+
+        let mut packed = base.clone();
+        packed.tune_cpu("-Ctarget-cpu=raptorlake");
+        assert_eq!(packed.key(), base.key());
+        assert!(packed.for_module(short.as_bytes(), false).is_none());
+        assert!(packed.native_sse().for_module(ir, false).is_none());
+        let packed = packed.for_module(ir, false).unwrap();
+        assert_eq!(
+            packed.opt_args.last().unwrap(),
+            "-slp-recursion-max-depth=32"
+        );
+        assert_eq!(packed.llc_args, tuned.llc_args);
+        assert_ne!(object_key(&packed.key(), ir), object_key(&tuned.key(), ir));
+
+        base.version += "  Host CPU: raptorlake\n";
+        for (flags, expected) in [
+            ("", false),
+            ("-C\x1ftarget-cpu=native", true),
+            ("--codegen=target-cpu=raptorlake", true),
+            (
+                "--codegen\x1ftarget-cpu=native\x1f-Ctarget-cpu=x86-64-v3",
+                false,
+            ),
+            ("-Clink-arg=target-cpu=raptorlake", false),
+        ] {
+            base.tune_cpu(flags);
+            let choice = base.for_module(ir, false).unwrap();
+            assert_eq!(choice.opt_args == packed.opt_args, expected, "{flags}");
+        }
+        base.version = "  Host CPU: skylake\n".to_string();
+        base.tune_cpu("-Ctarget-cpu=native");
+        assert_eq!(base.for_module(ir, false).unwrap().opt_args, tuned.opt_args);
     }
     for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());

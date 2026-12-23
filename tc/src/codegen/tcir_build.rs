@@ -56,6 +56,8 @@ pub struct Config {
     pub llc_args: Vec<String>,
     /// Versions of the tools that produce the cached artifact.
     pub version: String,
+    // Only the selected per-module opt flag affects the artifact key.
+    packed_divides: bool,
 }
 
 /// The JIT execution tests also use these x86-64 opt arguments.
@@ -219,7 +221,34 @@ impl Config {
             opt_args,
             llc_args,
             version,
+            packed_divides: false,
         }
+    }
+
+    /// Honor an explicit deployment CPU. Only resolve the build host for
+    /// target-cpu=native. opt already reports it in the version string.
+    pub fn tune_cpu(&mut self, encoded_flags: &str) {
+        let mut flags = encoded_flags.split('\x1f');
+        let mut cpu = None;
+        while let Some(flag) = flags.next() {
+            let option = match flag {
+                "-C" | "--codegen" => flags.next(),
+                _ => flag
+                    .strip_prefix("-C")
+                    .or_else(|| flag.strip_prefix("--codegen=")),
+            };
+            if let Some(name) = option.and_then(|s| s.strip_prefix("target-cpu=")) {
+                cpu = Some(name);
+            }
+        }
+        self.packed_divides = match cpu {
+            Some("raptorlake") => true,
+            Some("native") => self
+                .version
+                .lines()
+                .any(|l| l.trim() == "Host CPU: raptorlake"),
+            _ => false,
+        };
     }
 
     /// These modules already have explicit packed operations. SLP can
@@ -242,7 +271,16 @@ impl Config {
         let slp = if self.opt_args.iter().any(|a| a == LARGE_SLP_TREES) {
             None
         } else {
-            quotient_pass(text)
+            // Raptor Lake benefits from packing more independent divides
+            // even with scalar extraction. Deeper SLP search finds the
+            // pairs without reassociating the ordered subtraction chain.
+            quotient_pass(text).map(|flag| {
+                if self.packed_divides {
+                    "-slp-recursion-max-depth=32"
+                } else {
+                    flag
+                }
+            })
         };
         let passes = [frame_pass(text), dot_pass(text), slp];
         let machine = if self.llc_args.is_empty() {
@@ -636,6 +674,9 @@ fn main() {
     let x86_64 = target.starts_with("x86_64-");
     let fma = target_fma(&target, &features);
     let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
+    if x86_64 && let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        cfg.tune_cpu(&flags);
+    }
     if thin {
         cfg.enable_thinlto();
     } else {
