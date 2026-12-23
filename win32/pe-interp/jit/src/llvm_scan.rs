@@ -157,6 +157,7 @@ impl Lx<'_> {
     /// than 16 bytes ahead can replace a later input within the chunk, so
     /// keep that case scalar. Longer dependencies across chunks remain
     /// ordered. Fall back before a page-crossing read or a wrapping store.
+    /// Parallel guests must observe the original ordered byte stores.
     fn copy_prefix(&mut self, ptr: u32, delta: u32, args: &mut [String]) {
         let tag = self.fresh("copy");
         let start = &self.cur;
@@ -165,7 +166,10 @@ impl Lx<'_> {
         let t = format!("%{tag}");
         let _ = writeln!(
             self.body,
-            r#"  {t}far = icmp uge i32 {d}, 16
+            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}serial = icmp eq i8 {t}mode, 0
+  {t}far = icmp uge i32 {d}, 16
+  {t}vector = and i1 {t}serial, {t}far
   br label {t}
 {tag}:
   {t}pos = phi i32 [ {p}, %{start} ], [ {t}next, {t}write ]
@@ -173,7 +177,7 @@ impl Lx<'_> {
   {t}fits = icmp ule i32 {t}page, 4080
   {t}dest = add i32 {t}pos, {d}
   {t}linear = icmp ule i32 {t}dest, -16
-  {t}canread = and i1 {t}far, {t}fits
+  {t}canread = and i1 {t}vector, {t}fits
   {t}safe = and i1 {t}canread, {t}linear
   br i1 {t}safe, label {t}read, label {t}done
 {tag}read:

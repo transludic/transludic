@@ -86,6 +86,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("range", "_serial", "_ordinary"),
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
+                        ("copy", "read", "done"),
                     ]
                     .into_iter()
                     .find(|(_, s, p)| {

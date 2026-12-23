@@ -630,6 +630,8 @@ fn zero_byte_copy() {
         false,
         |ll| {
             assert!(ll.contains("store <16 x i8>"));
+            let sites = crate::tests_tcexec_parallel::sites(ll);
+            assert_eq!(sites.iter().filter(|s| s.kind == "copy").count(), 1);
             assert!(!ll.contains("@llvm.cttz.i32"));
         },
     );
