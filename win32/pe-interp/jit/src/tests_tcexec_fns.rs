@@ -5903,15 +5903,27 @@ fn tc_inline_leaf_pending_stores() {
 #[test]
 fn tc_inline_mixed_control() {
     let _serial = crate::tests_exec::serial();
+    check_mixed_control(true);
+    check_mixed_control(false);
+}
+
+fn check_mixed_control(load_first: bool) {
     const LEAF: u32 = CODE + SPAN;
     let caller = lower_leaf(
         CODE,
-        b(|a| {
+        b(move |a| {
             let mut again = a.create_label();
             a.mov(edi, 3)?;
             a.set_label(&mut again)?;
-            a.fld1()?;
-            a.movq(xmm2, qword_ptr(DATA))?;
+            // MOVQ is a packed load and delimits x87 windows. Exercise both
+            // an XMM operation inside a window and a load splitting it.
+            if load_first {
+                a.movq(xmm2, qword_ptr(DATA))?;
+                a.fld1()?;
+            } else {
+                a.fld1()?;
+                a.movq(xmm2, qword_ptr(DATA))?;
+            }
             a.addsd(xmm2, xmm2)?;
             a.fadd(qword_ptr(DATA + 40))?;
             a.call(LEAF as u64)?;
@@ -5946,9 +5958,9 @@ fn tc_inline_mixed_control() {
     );
     assert!(ll.contains("define internal i64 @t_1200"));
     assert!(ll.contains("@tcir_fcw_note"));
-    // The outlined window works on the CPU's XMM slots; the caller's own
+    // When the window contains ADDSD it uses the CPU XMM slots. The local
     // copy of the registers never leaves it.
-    assert!(ll.contains("ptr %vst, ptr %xmmb"));
+    assert_eq!(ll.contains("ptr %vst, ptr %xmmb"), load_first);
     assert!(ll.contains("%vx = alloca [128 x i8]"));
     assert!(
         !ll.lines()
