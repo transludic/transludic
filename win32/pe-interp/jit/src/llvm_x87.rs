@@ -339,8 +339,8 @@ impl Window {
         })
     }
 
-    /// Single-precision inputs and checked x87 live-ins. Every
-    /// intermediate therefore has at most 24 significant bits after directed rounding.
+    /// The PC=24 copy checks x87 live-ins for narrow products. The
+    /// PC=53 copy accepts wide operands and computes their residuals.
     /// No writes until after the last operation that could restart the window.
     fn directed_suffix(&self, ops: &[Op]) -> Option<Self> {
         // FCW and TOP are live across stores, e.g. when several FILDs
@@ -781,8 +781,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         return None;
     }
     // A small read-only leaf can retry from entry on an exceptional value.
-    // With empty TOP at entry, f32 loads and checked integer inputs, every
-    // subsequent directed result has at most 24 significant bits on all paths.
+    // Empty TOP at entry excludes unverified live-ins in the PC=24 copy.
     // Bound code growth and leave large dispatchers and loops alone.
     let directed = !back_edge
         && upper == 8
@@ -896,11 +895,26 @@ fn windows(ops: &[Op]) -> Vec<Window> {
     list
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Precision {
+    Single,
+    Double,
+}
+
+impl Precision {
+    pub(super) fn bits(self) -> u32 {
+        match self {
+            Self::Single => 24,
+            Self::Double => 53,
+        }
+    }
+}
+
 /// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
 pub(super) struct Stack {
     guard_nan: bool,
-    directed: bool,
+    directed: Option<Precision>,
     base: String,
     delta: i32,
     slots: BTreeMap<i32, (String, Slot)>,
@@ -909,7 +923,7 @@ pub(super) struct Stack {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Clean,
-    // In a directed PC=24 window, track finite values on a bounded binary grid.
+    // In either directed copy, track finite values on a bounded binary grid.
     // Zero denotes a raw f32 which could still be infinite or NaN.
     Single(u8),
     Dirty,
@@ -991,7 +1005,7 @@ impl Stack {
     }
 
     fn moved(&self, k: u32) -> Slot {
-        if self.directed
+        if self.directed.is_some()
             && let Some(n) = self.single(FSrc::St(k))
         {
             Slot::Single(n)
@@ -1072,7 +1086,7 @@ impl Lx<'_> {
 
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
-    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: bool) {
+    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: Option<Precision>) {
         let source = self.ordinary_source().unwrap_or(self.bi);
         let (base, origin, mut top) = if plan.relative() {
             ("%origin", Some("%top"), plan.tops[source])
@@ -1121,7 +1135,7 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
-                guard_nan: plan.directed && !directed,
+                guard_nan: plan.directed && directed.is_none(),
                 directed,
                 base: base.into(),
                 delta: top,
@@ -1273,13 +1287,13 @@ impl Lx<'_> {
   %{id}turns = icmp eq i8 %{id}parallel, 0
   br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
             );
-            self.loop_copy = Some("shared");
+            self.fast_suffix = Some("shared");
             self.balanced_body(&id, &top, &w, branch, true);
-            self.loop_copy = Some("serial");
+            self.fast_suffix = Some("serial");
             self.paired_words = pairs;
             self.balanced_body(&id, &top, &w, branch, false);
             self.paired_words.clear();
-            self.loop_copy = None;
+            self.fast_suffix = None;
         } else {
             self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
         }
@@ -1287,7 +1301,7 @@ impl Lx<'_> {
     }
 
     fn balanced_body(&mut self, guard: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
-        let id = &format!("{guard}{}", self.loop_copy.unwrap_or(""));
+        let id = &format!("{guard}{}", self.fast_suffix.unwrap_or(""));
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
         let [
@@ -1309,12 +1323,12 @@ impl Lx<'_> {
                 .insert(k, (format!("%{id}live{k}"), Slot::Clean));
         }
         self.fast = 0..ops.len();
-        let check_ranges = self.loop_copy.is_none() || !self.paired_words.is_empty();
+        let check_ranges = self.fast_suffix.is_none() || !self.paired_words.is_empty();
         if !check_ranges || self.local_ranges(id, guard, *cond, back).is_none() {
             let _ = writeln!(self.body, "  br label %{id}body");
         }
         self.label(format!("{id}body"));
-        let suffix = self.loop_copy.unwrap_or("fast");
+        let suffix = self.fast_suffix.unwrap_or("fast");
         for (k, &v) in back.args.iter().enumerate() {
             let next = self.val(v);
             let _ = writeln!(
@@ -1380,34 +1394,55 @@ impl Lx<'_> {
         self.ops(start..ops.len(), None);
     }
 
-    // A second fast path inside the outlined copy. Keep it out of the
-    // ordinary PC=53 path, including its control-word test. PC = 24 is read with the runtime's
-    // PC force ORed in (`@tcir_x87_pc_force`, as the window guard and llvm.rs x87_pc): by
-    // default PC = 24 is ignored, so the mode is never 24-bit and the general copy runs.
+    // The ordinary nearest path stays outside this outlined helper. Only
+    // retry the suffix after the last guest store if a math check fails.
     fn directed_window(&mut self, w: &Window, outputs: &[V]) {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
             self.body,
-            "  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %dpg = zext i16 %dpf to i32\n  %dcwf = or i32 {cw}, %dpg\n  %mode = and i32 %dcwf, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
+            r#"  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2
+  %dpg = zext i16 %dpf to i32
+  %dcwf = or i32 {cw}, %dpg
+  %mode = and i32 %dcwf, 3840
+  %rc = and i32 %mode, 3072
+  %ceil = icmp eq i32 %rc, 2048
+  %chop = icmp eq i32 %rc, 3072
+  %directed = or i1 %ceil, %chop
+  %adj = sub i32 {top}, {}
+  %room = icmp ule i32 %adj, {}
+  %use = and i1 %directed, %room
+  br i1 %use, label %precision, label %general
+precision:
+  %idx = zext i32 {top} to i64
+  %base = getelementptr double, ptr %vst, i64 %idx
+  %pc = and i32 %mode, 768
+  %wide = icmp uge i32 %pc, 512
+  br i1 %wide, label %double, label %try24
+try24:
+  %pc24 = icmp eq i32 %pc, 0
+  br i1 %pc24, label %single, label %general"#,
             w.lower,
             w.upper - w.lower
         );
+        self.label("double".into());
+        self.directed_copy(w, outputs, &top, Precision::Double);
         self.label("single".into());
-        let _ = writeln!(
-            self.body,
-            "  %idx = zext i32 {top} to i64\n  %base = getelementptr double, ptr %vst, i64 %idx"
-        );
+        self.directed_copy(w, outputs, &top, Precision::Single);
+        self.label("general".into());
+    }
+
+    fn directed_copy(&mut self, w: &Window, outputs: &[V], top: &str, precision: Precision) {
         let mut stack = Stack {
             guard_nan: false,
-            directed: true,
+            directed: Some(precision),
             base: "%base".into(),
             delta: 0,
             slots: BTreeMap::new(),
         };
         // FCW can change while wider values remain on the stack. Only
         // multiply directly if all incoming slots fit in 24 bits.
-        if w.upper < 8 {
+        if precision == Precision::Single && w.upper < 8 {
             let mut bits = "0".to_owned();
             for k in 0..(8 - w.upper) as u32 {
                 let v = stack.get(self, k);
@@ -1423,19 +1458,25 @@ impl Lx<'_> {
             );
             self.label("checked".into());
         }
+        let suffix = if precision == Precision::Double {
+            "wide"
+        } else {
+            "fast"
+        };
+        self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
         self.ops(w.range.clone(), Some(&mut stack));
-        stack.flush(self, Some(&top), 0);
+        stack.flush(self, Some(top), 0);
         for (i, &v) in outputs.iter().enumerate() {
             let val = self.val(v);
             let _ = writeln!(
                 self.body,
-                "  %out{i}fast = getelementptr i32, ptr %x87out, i64 {i}\n  store i32 {val}, ptr %out{i}fast, align 4"
+                "  %out{i}{suffix} = getelementptr i32, ptr %x87out, i64 {i}\n  store i32 {val}, ptr %out{i}{suffix}, align 4"
             );
         }
+        self.fast_suffix = None;
         self.fast = 0..0;
         self.body.push_str("  ret void\n");
-        self.label("general".into());
     }
 
     /// PC=24 keeps the exponent range. A product of two 24-bit operands
@@ -1449,8 +1490,10 @@ impl Lx<'_> {
         a: &str,
         b: &str,
         bounds: Option<(u8, bool)>,
+        precision: Precision,
+        exact_product: bool,
     ) -> String {
-        let mask = -(1i64 << (53 - 24));
+        let single = precision == Precision::Single;
         let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
         if !matches!(bounds, Some((_, false))) {
             let good = self.fresh("finite");
@@ -1475,7 +1518,10 @@ impl Lx<'_> {
             }
             self.label(good);
         }
-        if matches!(op, FOp::Div | FOp::DivR) {
+        if !single && exact_product {
+            return format!("{me}r");
+        }
+        if single && matches!(op, FOp::Div | FOp::DivR) {
             // As in tcir_x87, clearing the low bits is exact between
             // boundaries. At a boundary the quotient needs its residual.
             let interior = self.fresh("interior");
@@ -1485,17 +1531,14 @@ impl Lx<'_> {
             );
             self.label(interior);
         }
-        // Round upward by adding the low-bit mask to a positive value
-        // before truncating. Negative values still round toward zero.
         let _ = writeln!(
             self.body,
             "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 %ceil, {me}pos"
         );
-        if matches!(op, FOp::Add | FOp::Sub | FOp::SubR) {
-            // TwoSum, as in runtime fpu_pc::add_slow. SubR has already
-            // swapped a and b. On a boundary, correct toward zero for a
-            // negative magnitude error and away for a positive one. The
-            // one-bit adjustments have no effect between boundaries.
+        let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
+        if add {
+            // TwoSum, as in runtime fpu_pc::add_slow. Reverse operations
+            // have already exchanged a and b.
             let rhs = if op == FOp::Add {
                 b.to_owned()
             } else {
@@ -1508,16 +1551,56 @@ impl Lx<'_> {
   {me}aa = fsub double {me}r, {me}bb
   {me}da = fsub double {a}, {me}aa
   {me}db = fsub double {rhs}, {me}bb
-  {me}error = fadd double {me}da, {me}db
-  {me}ebits = bitcast double {me}error to i64
+  {me}error = fadd double {me}da, {me}db"#
+            );
+        } else if !single {
+            // Match fpu_pc::{mul_slow,div_slow}. PC=53 intermediates can
+            // have 53 significant bits even when every input was an f32.
+            self.declare("declare double @llvm.fma.f64(double, double, double)".into());
+            let _ = writeln!(self.body, "  {me}neg = fneg double {me}r");
+            if op == FOp::Mul {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}error = call double @llvm.fma.f64(double {a}, double {b}, double {me}neg)"
+                );
+            } else {
+                // The signed remainder has the opposite sign to the
+                // quotient error for a negative divisor. round_cw keeps
+                // either signed zero, including underflow to zero.
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}rem = call double @llvm.fma.f64(double {me}neg, double {b}, double {a})
+  {me}minus = fcmp olt double {b}, 0.0
+  {me}flip = fneg double {me}rem
+  {me}res = select i1 {me}minus, double {me}flip, double {me}rem
+  {me}error = select i1 {me}zero, double 0.0, double {me}res"#
+                );
+            }
+        }
+        if add || !single {
+            // The error relative to the magnitude tells us which way to
+            // step at a precision boundary. At PC=53 every value is one.
+            let _ = writeln!(
+                self.body,
+                r#"  {me}ebits = bitcast double {me}error to i64
   {me}sign = and i64 {me}bits, -9223372036854775808
   {me}relative = xor i64 {me}sign, {me}ebits
   {me}delta = bitcast i64 {me}relative to double
   {me}above = fcmp olt double {me}delta, 0.0
   {me}below = fcmp ogt double {me}delta, 0.0
-  {me}down = sext i1 {me}above to i64
-  {me}up = select i1 {me}below, i64 536870912, i64 536870911
-  {me}offset = select i1 {me}away, i64 {me}up, i64 {me}down"#
+  {me}down = sext i1 {me}above to i64"#
+            );
+            if single {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}up = select i1 {me}below, i64 536870912, i64 536870911"
+                );
+            } else {
+                let _ = writeln!(self.body, "  {me}up = zext i1 {me}below to i64");
+            }
+            let _ = writeln!(
+                self.body,
+                "  {me}offset = select i1 {me}away, i64 {me}up, i64 {me}down"
             );
         } else {
             let _ = writeln!(
@@ -1525,10 +1608,15 @@ impl Lx<'_> {
                 "  {me}offset = select i1 {me}away, i64 536870911, i64 0"
             );
         }
-        let _ = writeln!(
-            self.body,
-            "  {me}rounded = add i64 {me}bits, {me}offset\n  {me}high = and i64 {me}rounded, {mask}\n  {me}cut = bitcast i64 {me}high to double"
-        );
+        let _ = writeln!(self.body, "  {me}rounded = add i64 {me}bits, {me}offset");
+        if single {
+            let _ = writeln!(
+                self.body,
+                "  {me}high = and i64 {me}rounded, -536870912\n  {me}cut = bitcast i64 {me}high to double"
+            );
+        } else {
+            let _ = writeln!(self.body, "  {me}cut = bitcast i64 {me}rounded to double");
+        }
         format!("{me}cut")
     }
 
@@ -1571,7 +1659,7 @@ impl Lx<'_> {
         );
         Stack {
             guard_nan: false,
-            directed: false,
+            directed: None,
             base: format!("%{id}base"),
             delta: 0,
             slots: BTreeMap::new(),
@@ -1770,7 +1858,7 @@ entry:
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
-                if st.directed {
+                if st.directed == Some(Precision::Single) {
                     // FILD preserves the full integer regardless of PC.
                     // The 48-bit product bound needs a 24-bit input.
                     let narrow = self.fresh("narrow");
@@ -1881,7 +1969,7 @@ entry:
                     _ => FSrc::St(a),
                 };
                 let v = self.fast_src(st, src, me, i);
-                let state = if st.directed
+                let state = if st.directed.is_some()
                     && let Some(n) = st.single(src)
                 {
                     Slot::Single(n)
@@ -1928,7 +2016,7 @@ entry:
             X87::St0F32 => {
                 let v = st.get(self, 0);
                 let _ = writeln!(self.body, "  {me}f = fptrunc double {v} to float");
-                if st.directed {
+                if st.directed.is_some() {
                     // Handle overflow and the single subnormal range too.
                     // As in fpu_pc::f32_slow, correct an inexact cast by
                     // one float if it rounded in the wrong direction.
@@ -1961,7 +2049,7 @@ entry:
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
                 let v = st.get(self, 0);
-                let input = if st.directed {
+                let input = if st.directed.is_some() {
                     IntInput::Directed(&v)
                 } else {
                     IntInput::Nearest(&v)
@@ -1991,7 +2079,7 @@ entry:
                     FOp::Div | FOp::DivR => "fdiv",
                 };
                 if self.native_stores
-                    && !st.directed
+                    && st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
                     && matches!(
@@ -2011,9 +2099,15 @@ entry:
                     return;
                 }
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
-                let result = if st.directed {
+                let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
-                    let value = self.directed_result(me, op, &a, &b, bounds);
+                    // Only two raw f32 operands are known to have a product
+                    // representable in f64, irrespective of precision.
+                    let exact_product = op == FOp::Mul
+                        && st.single(FSrc::St(d)) == Some(0)
+                        && st.single(src) == Some(0);
+                    let value =
+                        self.directed_result(me, op, &a, &b, bounds, precision, exact_product);
                     if let Some((n, _)) = bounds {
                         st.slots
                             .insert(st.delta + d as i32, (value, Slot::Single(n)));

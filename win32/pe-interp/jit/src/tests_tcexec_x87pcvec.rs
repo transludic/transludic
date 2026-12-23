@@ -10,9 +10,8 @@
 //! the result. fsqrt isn't a directed candidate; its function is the plain window. fadd m64 and
 //! fsub m64 run as the register forms: their m64 operand is the same double. So under PC = 24
 //! with RC up or chop the 24-bit fast path (`directed_window`) runs when the inputs are narrow,
-//! and otherwise the outlined exact copy and its helper (runtime tcir.rs `tcir_x87`); under
-//! the other modes the window's guard sends the run to the exact copy. Every function is also
-//! built exact (per-operation lowering, no windows).
+//! and the PC = 53 copy accepts wide inputs for the same two rounding modes.
+//! Every function is also built exact (per-operation lowering, no windows).
 //!
 //! - PC = 24 on (force 0): each result is the vector's, except where the operation's result is
 //!   beyond a double's range and the vector holds the double fst m64 stored (issue 2551): there
@@ -89,6 +88,7 @@ fn tc_x87_windows_match_the_hardware() {
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let ops: BTreeSet<&'static str> = VECTORS.iter().map(|v| v.0).collect();
     let (mut bad, mut ran, mut fast, mut stored) = (Vec::new(), 0usize, 0usize, 0usize);
+    let mut wide = 0;
     const LOW: u64 = (1 << (53 - 24)) - 1;
     for op in ops {
         let Some((name, body)) = shape(op) else {
@@ -177,10 +177,15 @@ fn tc_x87_windows_match_the_hardware() {
                         "{what}: the exit"
                     );
                     ran += 1;
-                    let pc24_directed = cw & 0x300 == 0 && matches!(cw & 0xc00, 0x800 | 0xc00);
-                    if directed && force == 0 && pc24_directed && unsafe { *m.calls[x87] } == calls
+                    if directed
+                        && matches!(cw & 0xc00, 0x800 | 0xc00)
+                        && unsafe { *m.calls[x87] } == calls
                     {
-                        fast += 1;
+                        if (cw | force) & 0x300 == 0 {
+                            fast += 1;
+                        } else if force != 0 && cw & 0x300 == 0 {
+                            wide += 1;
+                        }
                     }
                     let got = ctx.memory.read::<u64>(DATA + 0x100);
                     if got != want {
@@ -202,5 +207,6 @@ fn tc_x87_windows_match_the_hardware() {
     // 18 vectors (DBL_MAX + DBL_MAX and the like), in both lowerings.
     assert_eq!(stored, 36, "runs skipped as stores beyond a double's range");
     // The 24-bit fast path ran (no helper call) for the narrow inputs, not only the exact copy.
-    assert!(fast >= 100, "{fast} runs on the directed fast path");
+    assert!(fast >= 100, "{fast} runs on the directed PC=24 path");
+    assert!(wide >= 100, "{wide} runs on the forced PC=53 path");
 }

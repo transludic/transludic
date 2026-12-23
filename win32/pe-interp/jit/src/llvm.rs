@@ -240,8 +240,8 @@ struct Lx<'a> {
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
-    /// Separate SSA names for the serial and parallel x87 loops.
-    loop_copy: Option<&'static str>,
+    /// Distinct SSA names for x87 loop and directed rounding copies.
+    fast_suffix: Option<&'static str>,
     /// (x87 read, low dword, high dword) in the serial copy only.
     paired_words: Vec<(usize, V, V)>,
     /// Keep the original guest accesses on a loop with no scheduler check.
@@ -290,7 +290,7 @@ impl Lx<'_> {
             Some(Op::Const(c)) => format!("{}", *c as i32),
             // A whole-block fast loop has its own backedge and PHIs.
             Some(Op::Param(k)) if bi == self.bi && self.fast.len() == ops.len() => {
-                format!("%b{bi}_p{k}{}", self.loop_copy.unwrap_or("fast"))
+                format!("%b{bi}_p{k}{}", self.fast_suffix.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
@@ -298,7 +298,7 @@ impl Lx<'_> {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
             _ if bi == self.bi && self.fast.contains(&(v as usize)) => {
-                format!("%b{bi}_v{v}{}", self.loop_copy.unwrap_or("fast"))
+                format!("%b{bi}_v{v}{}", self.fast_suffix.unwrap_or("fast"))
             }
             _ => format!("%b{bi}_v{v}"),
         }
@@ -2428,14 +2428,7 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, leaf.pc);
-            self.call_primary(
-                me,
-                leaf.pc,
-                c,
-                returns || leaf::guarded(leaf),
-                expected,
-                0,
-            );
+            self.call_primary(me, leaf.pc, c, returns || leaf::guarded(leaf), expected, 0);
         } else if let Some(r) = primary {
             self.invalidate_indirect();
             let expected = self.dead_return(c, r.pc);
@@ -3267,12 +3260,9 @@ pub fn module_tc_linked(
             .iter()
             .flat_map(|r| &r.blocks)
             .any(|b| x87win::store_chain(&b.ops));
-    let native = (fist
-        || cvt
-        || chain
-        || ll.contains("@tcir_result32(")
-        || ll.contains("@tcir_result4("))
-    .then(|| emit(true));
+    let native =
+        (fist || cvt || chain || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
+            .then(|| emit(true));
     (ll, native)
 }
 
@@ -3352,16 +3342,18 @@ fn module_tc_inner(
                 links,
             );
             if plan.directed {
-                emit_with(
-                    &mut s,
-                    r,
-                    Some(resolve),
-                    &mut decls,
-                    EntryMode::Directed(&plan),
-                    native_sse,
-                    leaves,
-                    links,
-                );
+                for precision in [x87win::Precision::Double, x87win::Precision::Single] {
+                    emit_with(
+                        &mut s,
+                        r,
+                        Some(resolve),
+                        &mut decls,
+                        EntryMode::Directed(&plan, precision),
+                        native_sse,
+                        leaves,
+                        links,
+                    );
+                }
             }
             EntryMode::OtherEntry
         } else {
@@ -3710,7 +3702,7 @@ enum EntryMode<'a> {
     Windows,
     /// Original blocks use the x87 plan. Added epilogues are pure integer code.
     Fixed(&'a x87win::Fixed, usize),
-    Directed(&'a x87win::Fixed),
+    Directed(&'a x87win::Fixed, x87win::Precision),
     Primary(usize),
     Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
@@ -3813,7 +3805,7 @@ fn emit_with<'a>(
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
         || links.carry_returns.contains(&r.pc))
-        && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
+        && !matches!(mode, EntryMode::Directed(..) | EntryMode::OtherEntry);
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
     let sites = sites.filter(|s| {
@@ -3967,7 +3959,7 @@ fn emit_with<'a>(
         );
     }
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan) = mode
+    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan, _) = mode
         && !plan.relative()
     {
         vmask |= if plan.transfer_call {
@@ -4046,7 +4038,7 @@ fn emit_with<'a>(
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
-    } else if let EntryMode::Directed(plan) = mode {
+    } else if let EntryMode::Directed(plan, _) = mode {
         let b = plan.entry;
         // Only the guarded primary entry reaches this copy. A failed math
         // check discards its locals and restarts the original function.
@@ -4074,11 +4066,25 @@ fn emit_with<'a>(
             // The control-free comparison and transfer entries do not
             // define the %cw and %initial operands consumed below.
             assert!(!plan.comparison && !plan.transfer_call);
-            // PC=00 and RC=10 (ceil) or 11 (chop), PC read with the runtime's force ORed in
-            // (`%cwf` above): by default PC = 24 is ignored and the single-precision copy never runs.
+            // Test both precision and direction after applying the runtime force.
+            // Keep reserved PC=01 and any side entry on the ordinary window path.
             let _ = writeln!(
                 directed,
-                "  %mode = and i32 %cwf, 2816\n  %directed = icmp eq i32 %mode, 2048\n  %valid = and i1 %initial, %directed\n  br i1 %valid, label %single, label %windows\nsingle:\n  %result = tail call i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %result\nwindows:",
+                r#"  %mode = and i32 %cwf, 2816
+  %wide = icmp uge i32 %mode, 2560
+  %use53 = and i1 %initial, %wide
+  br i1 %use53, label %double, label %try24
+double:
+  %result53 = tail call i64 @t_{0:x}_pc53(ptr %st, ptr %mem, i32 %pc_in)
+  ret i64 %result53
+try24:
+  %directed = icmp eq i32 %mode, 2048
+  %valid = and i1 %initial, %directed
+  br i1 %valid, label %single, label %windows
+single:
+  %result = tail call i64 @t_{0:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)
+  ret i64 %result
+windows:"#,
                 r.pc
             );
         }
@@ -4311,7 +4317,7 @@ fn emit_with<'a>(
             vmask,
             fcwnote,
             fast: 0..0,
-            loop_copy: None,
+            fast_suffix: None,
             paired_words: Vec::new(),
             preserve_accesses: false,
             spill_slow: false,
@@ -4341,8 +4347,8 @@ fn emit_with<'a>(
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
             EntryMode::Fixed(..) if lx.private_return => lx.ops(0..ops.len(), None),
-            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, false),
-            EntryMode::Directed(plan) => lx.fixed_block(plan, true),
+            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, None),
+            EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
             EntryMode::Windows if lx.balanced_loop().is_some() => {}
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
@@ -4379,13 +4385,14 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
-    let head = match (tc.is_some(), r.entries.is_empty()) {
+    let head = match (tc.is_some(), &mode) {
         (true, _) if values.is_some() => values.unwrap().head(true),
-        (true, _) if matches!(mode, EntryMode::Directed(_)) => format!(
-            "define internal i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in) {{",
-            r.pc
+        (true, EntryMode::Directed(_, precision)) => format!(
+            "define internal i64 @t_{:x}_pc{}(ptr %st, ptr %mem, i32 %pc_in) {{",
+            r.pc,
+            precision.bits()
         ),
-        (true, _) if matches!(mode, EntryMode::OtherEntry) => format!(
+        (true, EntryMode::OtherEntry) => format!(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
@@ -4405,11 +4412,11 @@ fn emit_with<'a>(
             r.pc
         ),
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
-        (false, true) => format!(
+        (false, _) if r.entries.is_empty() => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",
             r.pc
         ),
-        (false, false) => format!(
+        (false, _) => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem, i32 %pc_in) nounwind {{",
             r.pc
         ),

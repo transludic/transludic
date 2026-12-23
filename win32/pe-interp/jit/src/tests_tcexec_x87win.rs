@@ -1163,7 +1163,43 @@ fn tc_x87_window_chop() {
 }
 
 #[test]
+fn tc_x87_window_wide_product() {
+    let _pc = crate::tests_exec::pc_scope(false);
+    let (name, body) = case("directed product of a wide intermediate", |a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi))?;
+        a.ret()
+    });
+    // The square fits exactly. The cube of 1 + 2^-23 has a residual
+    // of 2^-69. Check all bits of ST(0) before any conversion to f32.
+    let x = f32::from_bits(0x3f80_0001);
+    let values = [x, -x, f32::MAX, f32::from_bits(1), -0.0];
+    let modes = [0x083f, 0x0c3f, 0x0a3f, 0x0e3f, 0x0b3f, 0x0f3f];
+    check_ir(
+        "tc_x87_window_wide_product",
+        vec![fun(&name, body, vec![])],
+        values.len() * modes.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = modes[k / values.len()];
+                ctx.memory.write::<f32>(DATA, values[k % values.len()]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (_, tail) = ll.split_once("double:\n").unwrap();
+            let (wide, _) = tail.split_once("single:\n").unwrap();
+            assert_eq!(wide.matches("call double @llvm.fma.f64").count(), 1);
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_single_bounds() {
+    let _pc = crate::tests_exec::pc_scope(true);
     let tiny = f32::from_bits(1);
     let values = [
         [tiny, tiny, tiny, -tiny],
