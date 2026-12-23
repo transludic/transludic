@@ -4,6 +4,71 @@ use super::CodeGen;
 use crate::{Module, State, WindowsModule};
 
 #[test]
+fn ir_compact_switch() {
+    use super::func::partition_selected;
+    use crate::{Block, BlockType, Instr};
+    use std::collections::HashMap;
+
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    const START: u32 = 0x1000;
+    let block = |pc: u32, bytes: &[u8]| {
+        let insns = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        }
+    };
+    let table = |count: u32, body: &[u8]| {
+        let targets = (1..=count).map(|i| START + i * 16).collect::<Vec<_>>();
+        let mut blocks = HashMap::from([(START, block(START, &[0xff, 0x24, 0x85, 0, 0, 1, 0]))]);
+        for &pc in &targets {
+            blocks.insert(pc, block(pc, body));
+        }
+        (blocks, HashMap::from([(START, targets)]))
+    };
+    let (mut blocks, targets) = table(512, &[0xc3]);
+    let plan = |blocks: &_, skip, limit| {
+        partition_selected(blocks, &targets, START, &[], |pc| pc != skip, limit)
+    };
+    let p = plan(&blocks, 0, None);
+    assert!(p.split.is_empty());
+    assert_eq!(p.funcs.len(), 1);
+    assert_eq!(p.owner.len(), 513);
+    assert!(!plan(&blocks, START + 16, None).split.is_empty());
+    assert!(!plan(&blocks, 0, Some(500)).split.is_empty());
+    // Jump from the last arm back to the switch: retain the trampoline
+    // on this cycle. The same jump to a terminating arm is harmless.
+    let last = START + 512 * 16;
+    for target in [START, START + 16] {
+        let mut jump = vec![0xe9];
+        jump.extend(target.wrapping_sub(last + 5).to_le_bytes());
+        blocks.insert(last, block(last, &jump));
+        assert_eq!(plan(&blocks, 0, None).split.is_empty(), target != START);
+    }
+    for (n, body) in [
+        (768, &[0xc3][..]),
+        (512, &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3][..]),
+    ] {
+        let (blocks, targets) = table(n, body);
+        let p = partition_selected(&blocks, &targets, START, &[], |_| true, None);
+        assert!(!p.split.is_empty());
+    }
+}
+
+#[test]
 fn ir_split_chunks() {
     // 0x1000 split into chunks 0x1000 (blocks 0x1000, 0x1010) and 0x1020 (0x1020, 0x1030);
     // 0x1040 a whole function. A chunk's IR leaves for its siblings' blocks (tcir.rs

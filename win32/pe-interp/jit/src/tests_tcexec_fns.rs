@@ -3287,6 +3287,78 @@ fn tc_jump_table() {
     check("tc_jump_table", cases, 32);
 }
 
+/// A switch larger than tc's ordinary split limit. Reaching an arm in
+/// the upper half must preserve flags. Calls from there still check the
+/// depth bound (including an interrupt), and propagate redirected RETs.
+#[test]
+fn tc_jump_table_large_call() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + 0x1000;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    // stc; jmp [ecx*4+TABLE]. Every arm but the last does adc eax,imm8; ret.
+    let mut code = vec![0xf9, 0xff, 0x24, 0x8d];
+    code.extend(TABLE.to_le_bytes());
+    let mut arms = Vec::new();
+    for n in 0..512 {
+        let pc = CODE + code.len() as u32;
+        arms.push(pc);
+        ctx.memory.write::<u32>(TABLE + n * 4, pc);
+        if n == 511 {
+            code.push(0xe8);
+            code.extend((LEAF - (pc + 5)).to_le_bytes());
+            code.extend([0x83, 0xd7, 0, 0xc3]); // adc edi,0; ret
+        } else {
+            code.extend([0x83, 0xd0, n as u8, 0xc3]);
+        }
+    }
+    ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
+    let blocks = blocks_of(&code, CODE, &arms);
+    let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let f = front::tcfn::form(CODE, &refs)
+        .unwrap()
+        .with_jumps([(CODE + 1, arms)].into());
+    let caller = front::tcfn::lower(&f).0;
+    assert!(caller.blocks.len() > 500 && !caller.split);
+    ir::verify(&caller).unwrap();
+    llvm::tc_check(&caller).unwrap();
+    let callee = install_leaf(&mut ctx, LEAF, branchy_body(2));
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &callee)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("call i64 @t_2000"));
+    let Some(m) = load_modules(
+        &[
+            &ll,
+            &llvm::module_tc(&[&callee], &|_| None),
+            &stubs(&BTreeSet::new()),
+        ],
+        "tc_jump_table_large_call",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, index, redirect, target) in [
+        (3, 0, 0, DONE),
+        (3, 510, 0, DONE),
+        (3, 511, 0, DONE),
+        (3, 511, DONE - 4, DONE - 4),
+        (2, 511, 0, LEAF),
+        (0, 511, 0, LEAF),
+    ] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.ecx = index;
+            ctx.cpu.regs.eax = u32::MAX - 1;
+            ctx.cpu.regs.edx = 3;
+            ctx.cpu.regs.ebp = redirect;
+        }));
+    }
+}
+
 #[test]
 fn tc_jump_table_flags() {
     let labels: Labels = Rc::new(RefCell::new(Vec::new()));
