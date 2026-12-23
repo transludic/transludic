@@ -70,6 +70,14 @@ pub fn frame_pass(ir: &str) -> Option<&'static str> {
         .then_some("-enable-nontrivial-unswitch")
 }
 
+/// Rotating the outer loop puts the seed load on the back edge and
+/// introduces a loop-carried phi. Keep the load in the body so LLVM
+/// can vectorize across independent results after the dot fully unrolls.
+pub fn dot_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.nested.dot ")
+        .then_some("-rotation-max-header-size=0")
+}
+
 impl Config {
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
@@ -150,14 +158,14 @@ impl Config {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
-        let pass = frame_pass(text);
+        let passes = [frame_pass(text), dot_pass(text)];
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if pass.is_none() && !residuals {
+        if passes.iter().all(Option::is_none) && !residuals {
             return None;
         }
         let mut cfg = self.clone();
-        if let Some(flag) = pass {
+        for flag in passes.into_iter().flatten() {
             cfg.opt_args.push(flag.into());
         }
         if !residuals {

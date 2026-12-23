@@ -768,3 +768,40 @@ fn stack_callback_hints() {
     let plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
     assert_eq!(plan.targets(), [0x1000].into());
 }
+
+#[test]
+fn retain_the_dot_seed_only_in_marked_modules() {
+    let flag = "-rotation-max-header-size=0";
+    let ordinary = b"br label %b2, !llvm.loop !16";
+    let ir = b"br label %b2, !llvm.loop !16, !tc.nested.dot !18";
+    for mut base in [cfg(), cfg().native_sse()] {
+        for thin in [false, true] {
+            if thin {
+                base.enable_thinlto();
+            }
+            assert!(base.for_module(ordinary, false).is_none());
+            let tuned = base.for_module(ir, false).unwrap();
+            assert!(tuned.opt_args.iter().any(|a| a == flag));
+            assert_eq!(base.llc_args, tuned.llc_args);
+            assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
+            let both = [
+                ir.as_slice(),
+                b"\nbr i1 %s, label %b2_scoped, label %b2_ordered",
+            ]
+            .concat();
+            let scoped = base.for_module(&both, false).unwrap();
+            assert!(scoped.opt_args.iter().any(|a| a == flag));
+            assert!(
+                scoped
+                    .opt_args
+                    .iter()
+                    .any(|a| a == "-enable-nontrivial-unswitch")
+            );
+            assert_ne!(scoped.key(), tuned.key());
+        }
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(ir, false).is_none());
+    }
+}

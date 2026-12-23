@@ -226,10 +226,9 @@ fn replacement(r: &Region, i: usize, incoming: &[usize]) -> Option<(usize, bool)
     Some((to, lt? != eq?))
 }
 
-/// Only the fixed primary entry can reach the chain. Reject any other
-/// path into its interior and any opportunity to yield after the entry
-/// check for parallel guest threads.
-pub(super) fn extrema(r: &Region, entry: usize) -> Vec<Option<Extremum>> {
+/// The fixed primary entry can test for concurrent guests just once if
+/// no helper or poll can run between that test and the loop.
+pub(super) fn uninterrupted(r: &Region, entry: usize) -> Option<Vec<usize>> {
     let mut incoming = vec![0; r.blocks.len()];
     incoming[entry] += 1;
     for op in r.blocks.iter().flat_map(|b| &b.ops) {
@@ -241,11 +240,19 @@ pub(super) fn extrema(r: &Region, entry: usize) -> Vec<Option<Extremum>> {
             | Op::BrIf(_, Target::Block(_))
             | Op::Call(_)
             | Op::Spin(_)
-            | Op::DivError { .. } => return Vec::new(),
-            op if op.is_helper() => return Vec::new(),
+            | Op::DivError { .. } => return None,
+            op if op.is_helper() => return None,
             _ => {}
         }
     }
+    Some(incoming)
+}
+
+/// Reject any other path into the interior of the comparison chain.
+pub(super) fn extrema(r: &Region, entry: usize) -> Vec<Option<Extremum>> {
+    let Some(incoming) = uninterrupted(r, entry) else {
+        return Vec::new();
+    };
     let mut seen = vec![false; incoming.len()];
     for first in 0..incoming.len() {
         if seen[first] {

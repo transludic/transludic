@@ -576,6 +576,7 @@ pub(super) struct Fixed {
     recursive: bool,
     pub(super) tops: Vec<i32>,
     pub(super) extrema: Vec<Option<predicate::Extremum>>,
+    pub(super) nested_dot: Option<usize>,
     /// Net TOP change if every return under this plan agrees.
     delta: Option<i32>,
     resume: Vec<Vec<B>>,
@@ -598,9 +599,20 @@ impl Fixed {
         if self.recursive { 0 } else { self.lower as u32 }
     }
 
+    pub(super) fn serial_only(&self) -> bool {
+        !self.extrema.is_empty() || self.nested_dot.is_some()
+    }
+
     pub(super) fn guard(&self) -> String {
-        if !self.extrema.is_empty() {
-            return "%ext_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %ext_serial = icmp eq i8 %ext_parallel, 0\n  %ext_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %ext_serial, %ext_empty".into();
+        if self.serial_only() {
+            let kind = if self.nested_dot.is_some() {
+                "dot"
+            } else {
+                "ext"
+            };
+            return format!(
+                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %{kind}_serial, %{kind}_empty"
+            );
         }
         if !self.relative() {
             return "%valid_top = icmp eq i32 %top, 8".into();
@@ -941,6 +953,18 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         directed,
         entry,
         tops,
+        nested_dot: if back_edge
+            && calls == 0
+            && comparisons == 0
+            && upper == 8
+            && resume.is_empty()
+            && !r.split
+            && r.blocks.len() <= 32
+        {
+            reduce::nested_dot(r, entry)
+        } else {
+            None
+        },
         extrema: if back_edge
             && calls == 0
             && comparisons >= 4

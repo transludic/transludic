@@ -224,6 +224,7 @@ struct Lx<'a> {
     copy_flags: Option<V>,
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
+    nested_dot: bool,
     move_loop: Option<MoveLoop>,
     grow: Option<B>,
     /// Only set on a primary path with exactly one proven self call.
@@ -1374,7 +1375,9 @@ impl Lx<'_> {
                 && (to as usize) < self.bi
                 && reduce::conditional_pair(self.r, self.bi, to)
         };
-        let hint = if pair {
+        let hint = if self.nested_dot && to as usize == self.bi {
+            ", !llvm.loop !16, !tc.nested.dot !18"
+        } else if pair {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
             && (plan.head, plan.latch) == (to, self.bi as B)
@@ -3396,7 +3399,7 @@ fn module_tc_inner(
                 }
             }
             EntryMode::OtherEntry {
-                preserve: !plan.extrema.is_empty(),
+                preserve: plan.serial_only(),
             }
         } else {
             EntryMode::Windows
@@ -3498,6 +3501,9 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !16") {
         s += "!16 = distinct !{!16, !17}\n!17 = !{!\"llvm.loop.unroll.full\"}\n";
+    }
+    if s.contains("!tc.nested.dot ") {
+        s += "!18 = !{}\n";
     }
     if s.contains("!llvm.loop !10") {
         s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
@@ -4602,6 +4608,7 @@ windows:"#,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
+            nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
             grow: append.get(&bi).copied(),
             tail,

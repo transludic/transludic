@@ -45,28 +45,99 @@ pub(super) fn load_product(block: &Block, to: B) -> bool {
 /// and products to LLVM without changing the order of additions, the
 /// final popped slot or guest address arithmetic. Skip stores and polls.
 pub(super) fn x87_dot(ops: &[Op], to: B) -> bool {
-    if ops.len() > 128 {
-        return false;
-    }
-    let mut body = ops.iter().filter(|op| {
+    ops.len() <= 128 && dot_terms(ops, to) == Some(1)
+}
+
+fn dot_body(ops: &[Op]) -> impl Iterator<Item = &Op> {
+    ops.iter().filter(|op| {
         !matches!(
             op,
             Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_)
         )
-    });
-    matches!(body.next(), Some(Op::X87(X87::LoadF64(_))))
-        && matches!(
+    })
+}
+
+fn dot_terms(ops: &[Op], to: B) -> Option<usize> {
+    let mut body = dot_body(ops).peekable();
+    let mut terms = 0;
+    while matches!(body.peek(), Some(Op::X87(X87::LoadF64(_)))) {
+        body.next();
+        if !matches!(
             body.next(),
             Some(Op::X87(X87::Arith(FOp::Mul, 0, FSrc::Mem64(_))))
-        )
-        && matches!(
+        ) || !matches!(
             body.next(),
             Some(Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0))))
-        )
-        && matches!(body.next(), Some(Op::X87(X87::Pop)))
+        ) || !matches!(body.next(), Some(Op::X87(X87::Pop)))
+        {
+            return None;
+        }
+        terms += 1;
+    }
+    (terms > 0
         && matches!(body.next(), Some(Op::BrIf(_, Target::Block(e))) if e.to == to && e.poll.is_none())
         && matches!(body.next(), Some(Op::Br(Target::Block(e))) if e.to != to && e.poll.is_none())
-        && body.next().is_none()
+        && body.next().is_none()).then_some(terms)
+}
+
+/// Expose independent columns to LLVM's loop vectorizer. Require a
+/// preheader that seeds the accumulator and a latch that stores it,
+/// with no other memory operations. The hint changes no alias facts.
+/// Cap full unrolling at 64 products and one such loop per function.
+pub(super) fn nested_dot(r: &Region, entry: usize) -> Option<usize> {
+    let incoming = predicate::uninterrupted(r, entry)?;
+    r.blocks.iter().enumerate().find_map(|(i, b)| {
+        let ops = &b.ops;
+        if i == entry || incoming[i] != 2 || ops.len() > 256 {
+            return None;
+        }
+        let terms = dot_terms(ops, i as B)?;
+        let [
+            ..,
+            Op::BrIf(c, Target::Block(back)),
+            Op::Br(Target::Block(out)),
+        ] = &ops[..]
+        else {
+            return None;
+        };
+        let Op::Bin(Bin::Ne, next, zero) = ops[*c as usize] else {
+            return None;
+        };
+        let (count, -1) = displacement(ops, next)? else {
+            return None;
+        };
+        if !matches!(ops[zero as usize], Op::Const(0)) || back.args[count as usize] != next {
+            return None;
+        }
+        let latch = dot_body(&r.blocks[out.to as usize].ops)
+            .take(5)
+            .collect::<Vec<_>>();
+        let [
+            Op::X87(X87::StoreF64(_)),
+            Op::X87(X87::Pop),
+            Op::BrIf(_, Target::Block(outer)),
+            Op::Br(_),
+        ] = &latch[..]
+        else {
+            return None;
+        };
+        let header = &r.blocks[outer.to as usize].ops;
+        let seed = dot_body(header).take(3).collect::<Vec<_>>();
+        let [
+            Op::X87(X87::LoadF64(_) | X87::PushF32(_)),
+            Op::Br(Target::Block(start)),
+        ] = &seed[..]
+        else {
+            return None;
+        };
+        if start.to as usize != i {
+            return None;
+        }
+        let Op::Const(trips @ 2..=64) = header[start.args[count as usize] as usize] else {
+            return None;
+        };
+        (terms * trips as usize <= 64 && ops.len() * trips as usize <= 4096).then_some(i)
+    })
 }
 
 /// A short compare and conditional exchange followed by a separate loop

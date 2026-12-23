@@ -1764,3 +1764,89 @@ fn counted_x87_scalar_add_store() {
         );
     }
 }
+
+#[test]
+fn counted_nested_x87_dot_product() {
+    // A checked displacement wraps into DATA. The result can overlap
+    // the next input or the seed by as little as one byte.
+    for (terms, count, spill, full) in [
+        (1, 8, false, true),
+        (3, 5, false, true),
+        (2, 33, false, false), // Would exceed the expansion cap.
+        (2, 0, false, false),  // Dynamic trip count.
+        (2, 5, true, false),   // An intermediate result is visible.
+    ] {
+        let (name, body) = case("dot products inside a column loop", move |a| {
+            let mut outer = a.create_label();
+            let mut inner = a.create_label();
+            a.mov(edx, 6)?;
+            a.set_label(&mut outer)?;
+            a.mov(eax, esi)?;
+            if count == 0 {
+                a.mov(ecx, ebp)?;
+            } else {
+                a.mov(ecx, count)?;
+            }
+            a.fld(qword_ptr(DATA + 464))?;
+            a.set_label(&mut inner)?;
+            for j in 0..terms {
+                a.fld(qword_ptr(eax + 0x100000 + j * 8))?;
+                a.fmul(qword_ptr(ebx + j * 8))?;
+                a.faddp(st1, st0)?;
+                if spill {
+                    a.fst(qword_ptr(edi))?;
+                }
+            }
+            a.add(eax, 8)?;
+            a.dec(ecx)?;
+            a.jnz(inner)?;
+            a.fstp(qword_ptr(edi))?;
+            a.add(edi, 8)?;
+            a.add(ebx, 8)?;
+            a.dec(edx)?;
+            a.jnz(outer)?;
+            a.ret()
+        });
+        check_ir(
+            "counted_nested_x87_dot_product",
+            vec![fun(&name, body, vec![])],
+            if full { 64 } else { 8 },
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i == 1 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i == 2 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebp = 5;
+                    ctx.cpu.regs.ebx = DATA + 288;
+                    ctx.cpu.regs.edi = DATA + [368, 8, 23, 288, 295, 304, 457, 464][i % 8];
+                    for j in 0..64 {
+                        ctx.memory
+                            .write::<f64>(DATA + 8 * j, [0.25, 3.5, -0.0, -2.25][j as usize % 4]);
+                    }
+                    let bits = [
+                        1.0f64.to_bits(),
+                        0x7ff0_0000_0000_1234,
+                        (-0.0f64).to_bits(),
+                        1,
+                    ];
+                    ctx.memory.write::<u64>(DATA + 24, bits[i / 8]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, rest) = ll.split_once("define internal").unwrap();
+                assert_eq!(hot.contains("!tc.nested.dot "), full);
+                assert_eq!(hot.contains("!llvm.loop !16"), full);
+                assert!(!rest.contains("!tc.nested.dot "));
+                if full {
+                    assert_eq!(sites(ll).iter().filter(|s| s.kind == "dot").count(), 1);
+                    let cold = rest.split("define internal").next().unwrap();
+                    assert!(cold.contains("load volatile double"));
+                    assert!(cold.contains("store volatile double"));
+                }
+            },
+        );
+    }
+}

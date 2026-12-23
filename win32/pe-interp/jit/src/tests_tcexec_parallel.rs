@@ -81,14 +81,19 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
-                    if mode == "%ext_parallel" {
+                    if matches!(mode, "%ext_parallel" | "%dot_parallel") {
                         assert!(
                             serial
                                 .strip_prefix('b')
                                 .is_some_and(|s| s.parse::<usize>().is_ok())
                         );
                         assert_eq!(parallel, "other");
-                        break ("extrema", serial.to_string(), parallel.to_string());
+                        let kind = if mode == "%ext_parallel" {
+                            "extrema"
+                        } else {
+                            "dot"
+                        };
+                        break (kind, serial.to_string(), parallel.to_string());
                     }
                     // The names the emitters give the two copies.
                     let kind = [
