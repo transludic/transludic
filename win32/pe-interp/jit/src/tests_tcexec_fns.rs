@@ -7706,7 +7706,7 @@ fn tc_stack_add_flags() {
 
 #[test]
 fn tc_sbb_carry() {
-    let cases = (0..8)
+    let cases = (0..13)
         .map(|op| {
             let body = b(move |a| {
                 a.bt(ebx, 0)?;
@@ -7718,6 +7718,14 @@ fn tc_sbb_carry() {
                     4 => a.sbb(ax, -1i32)?,
                     5 => a.sbb(al, 0xffu32)?,
                     6 => a.sbb(eax, eax)?,
+                    7 => a.sbb(al, 0)?,
+                    8 => a.sbb(ah, 0)?,
+                    9 => a.sbb(ax, 0)?,
+                    10 => a.sbb(eax, 0)?,
+                    11 => {
+                        a.sbb(eax, 0)?;
+                        a.sbb(edx, 0)?;
+                    }
                     _ => {
                         a.cmp(eax, edx)?;
                         a.sbb(eax, eax)?;
