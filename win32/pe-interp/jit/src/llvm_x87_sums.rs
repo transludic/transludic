@@ -48,7 +48,33 @@ impl Stack {
     }
 
     pub(super) fn finish_sums(&mut self, lx: &mut Lx) {
-        let Some(sums) = self.sums.take() else { return };
+        let Some(ops) = self.sums.take() else { return };
+        // before_arith accepts only exact f32 x f32 products here.
+        // The ordered inverse checks below already reject a nonfinite
+        // operand. If every product is checked, move its finite guard
+        // to the correction path. An unused or popped product can still
+        // be visible in a stale slot, so keep the guards otherwise.
+        let (products, sums): (Vec<_>, Vec<_>) = ops.into_iter().partition(|op| op.op == FOp::Mul);
+        let covered = products.iter().all(|p| {
+            let value = format!("{}r", p.me);
+            sums.iter().any(|s| s.a == value || s.b == value)
+        });
+        let check = |lx: &mut Lx| {
+            for p in &products {
+                lx.directed_result(
+                    &p.me,
+                    p.op,
+                    &p.a,
+                    &p.b,
+                    Some(p.bounds),
+                    Precision::DoubleChop,
+                    (true, true),
+                );
+            }
+        };
+        if !covered {
+            check(lx);
+        }
         if sums.is_empty() {
             return;
         }
@@ -84,6 +110,9 @@ impl Stack {
             "  br i1 {exact}, label %{end}, label %{slow}, !prof !5"
         );
         lx.label(slow);
+        if covered {
+            check(lx);
+        }
         // Execute all corrections in guest order. Each later sum must
         // use the corrected SSA result of any earlier one it consumes.
         let mut corrected = BTreeMap::new();

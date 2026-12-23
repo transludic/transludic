@@ -3836,9 +3836,9 @@ entry:
                     let bounds = st.single_result(op, d, src);
                     let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
                     if let Some(sums) = &mut st.sums
-                        && op != FOp::Mul
                         && let Some(bounds) = bounds
                     {
+                        debug_assert!(op != FOp::Mul || raw_f32 == (true, true));
                         sums.push(sums::Sum {
                             me: me.to_owned(),
                             a,

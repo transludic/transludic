@@ -2557,10 +2557,15 @@ fn tc_x87_directed_exact_sums() {
         (1.0, 1.0, f32::from_bits(0x7fc0_0012), 1.0),
     ];
     let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
-    for shape in 0..6 {
+    for shape in 0..7 {
         let (name, body) = case(
             "check dependent directed sums before observing them",
             move |a| {
+                if shape == 6 {
+                    // Unconsumed nonfinite products still affect stale slots.
+                    a.fld(dword_ptr(esi + 28))?;
+                    a.fmul(dword_ptr(esi + 32))?;
+                }
                 a.fld(dword_ptr(esi))?;
                 a.fmul(dword_ptr(esi + 4))?;
                 a.fld(dword_ptr(esi + 8))?;
@@ -2598,6 +2603,8 @@ fn tc_x87_directed_exact_sums() {
                     let y = if k & 2 == 0 { tiny } else { 0.5 };
                     ctx.cpu.fpu.st_top = 8;
                     ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
+                    ctx.memory.write::<f32>(DATA + 28, f32::INFINITY);
+                    ctx.memory.write::<f32>(DATA + 32, 0.0);
                     for (n, v) in [if k & 1 == 0 { a } else { -a }, b, c, d, y, 1.0, -y]
                         .into_iter()
                         .enumerate()
@@ -2611,11 +2618,19 @@ fn tc_x87_directed_exact_sums() {
             |ll| {
                 // In shape 3 the first four adds precede the split at
                 // FST. Splitting after just two in shape 5 is too short.
-                let eligible = matches!(shape, 0 | 1 | 3);
+                let eligible = matches!(shape, 0 | 1 | 3 | 6);
                 assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
                 if eligible {
                     assert!(ll.contains("widechopsamea = fcmp oeq double"));
                     assert!(!ll.contains("wideupsamea"));
+                    let fast = ll
+                        .split_once("chop53:")
+                        .unwrap()
+                        .1
+                        .split_once("_correct_sums")
+                        .unwrap()
+                        .0;
+                    assert_eq!(fast.contains("widechopfinite"), shape == 6);
                 }
             },
         );
