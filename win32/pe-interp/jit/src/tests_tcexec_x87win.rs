@@ -1040,6 +1040,70 @@ fn tc_x87_window_chop() {
 }
 
 #[test]
+fn tc_x87_window_single_bounds() {
+    let tiny = f32::from_bits(1);
+    let values = [
+        [tiny, tiny, tiny, -tiny],
+        [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+        [f32::MAX, f32::MAX, f32::MAX, -f32::MAX],
+        [0.0, -0.0, -0.0, 1.0],
+        [0.0, f32::INFINITY, 1.0, 2.0],
+        [1.0, 2.0, f32::from_bits(0x7f81_2345), 3.0],
+    ];
+    for long in [false, true] {
+        let (name, body) = case("PC=24, finite product bounds and cancellation", move |a| {
+            a.fld(dword_ptr(esi))?;
+            if long {
+                // Seven smallest singles multiply to 2^-1043, subnormal
+                // in f64. The last operation needs the general check.
+                for _ in 0..6 {
+                    a.fmul(dword_ptr(esi))?;
+                }
+            } else {
+                a.fmul(dword_ptr(esi + 4))?;
+                a.fld(dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.fxch(st0, st1)?;
+                a.fsubp(st1, st0)?;
+                a.fld(st0)?;
+                a.faddp(st1, st0)?;
+            }
+            a.fstp(dword_ptr(edi))?;
+            a.ret()
+        });
+        check_ir(
+            if long {
+                "tc_x87_window_single_long"
+            } else {
+                "tc_x87_window_single_bounds"
+            },
+            vec![fun(&name, body, vec![])],
+            values.len() * 2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x087f, 0x0c7f][k / values.len()];
+                    for (i, v) in values[k % values.len()].iter().enumerate() {
+                        ctx.memory.write::<f32>(DATA + 4 * i as u32, *v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, tail) = ll.split_once("single:\n").unwrap();
+                let (fast, _) = tail.split_once("general:\n").unwrap();
+                assert_eq!(fast.matches("normal = icmp ult").count(), usize::from(long));
+                assert_eq!(
+                    fast.matches("finite = icmp ult").count(),
+                    if long { 5 } else { 2 }
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_chop_live() {
     let (name, body) = case("PC=24, values left on the stack across fldcw", |a| {
         a.fdivr(dword_ptr(esi))?;

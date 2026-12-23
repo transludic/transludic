@@ -869,6 +869,9 @@ pub(super) struct Stack {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Clean,
+    // In a directed PC=24 window, track finite values on a bounded binary grid.
+    // Zero denotes a raw f32 which could still be infinite or NaN.
+    Single(u8),
     Dirty,
     // Either a converted integer or an SSE2 arithmetic result. FST can
     // use its bits directly until another operation replaces the slot.
@@ -918,6 +921,45 @@ fn paired_words(ops: &[Op]) -> Vec<(usize, V, V)> {
 }
 
 impl Stack {
+    fn single(&self, src: FSrc) -> Option<u8> {
+        match src {
+            FSrc::F32(_) => Some(0),
+            FSrc::I32(_) => Some(1),
+            FSrc::St(k) => match self.slots.get(&(self.delta + k as i32))?.1 {
+                Slot::Single(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // A finite input has magnitude <= 2^128 and is a multiple of 2^-149.
+    // A product adds the two scale bounds. A sum costs at most one more
+    // unit than the larger scale. Both f64 rounding and the PC=24 cut
+    // preserve this grid and its inclusive upper bound (a power of two).
+    // Six units fit within the normal f64 range, including cancellation
+    // down to the smallest nonzero multiple, 2^-894. Still check untrusted
+    // inputs: any nonfinite operand makes +, - or * nonfinite.
+    fn single_result(&self, op: FOp, d: u32, src: FSrc) -> Option<(u8, bool)> {
+        let (a, b) = (self.single(FSrc::St(d))?, self.single(src)?);
+        let n = match op {
+            FOp::Mul => a.max(1) + b.max(1),
+            FOp::Add | FOp::Sub | FOp::SubR => a.max(b).max(1) + 1,
+            _ => return None,
+        };
+        (n <= 6).then_some((n, a == 0 || b == 0))
+    }
+
+    fn moved(&self, k: u32) -> Slot {
+        if self.directed
+            && let Some(n) = self.single(FSrc::St(k))
+        {
+            Slot::Single(n)
+        } else {
+            Slot::Dirty
+        }
+    }
+
     fn operand(&mut self, lx: &mut Lx, k: u32) -> (String, Slot) {
         let i = self.delta + k as i32;
         self.slots.entry(i).or_insert_with(|| {
@@ -1358,21 +1400,39 @@ impl Lx<'_> {
     /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
     /// which case the sign of its residual decides (runtime round_cw).
     /// Restart on exceptional values before any memory or state writes.
-    fn directed_result(&mut self, me: &str, op: FOp, a: &str, b: &str) -> String {
-        let good = self.fresh("finite");
+    fn directed_result(
+        &mut self,
+        me: &str,
+        op: FOp,
+        a: &str,
+        b: &str,
+        bounds: Option<(u8, bool)>,
+    ) -> String {
         let mask = -(1i64 << (53 - 24));
-        let _ = writeln!(
-            self.body,
-            r#"  {me}bits = bitcast double {me}r to i64
-  {me}exp = lshr i64 {me}bits, 52
+        let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
+        if !matches!(bounds, Some((_, false))) {
+            let good = self.fresh("finite");
+            if bounds.is_some() {
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}twice = shl i64 {me}bits, 1
+  {me}finite = icmp ult i64 {me}twice, -9007199254740992
+  br i1 {me}finite, label %{good}, label %general, !prof !5"#
+                );
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}exp = lshr i64 {me}bits, 52
   {me}e = and i64 {me}exp, 2047
   {me}bias = sub i64 {me}e, 1
   {me}normal = icmp ult i64 {me}bias, 2046
   {me}zero = fcmp oeq double {me}r, 0.0
   {me}ok = or i1 {me}normal, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
-        );
-        self.label(good);
+                );
+            }
+            self.label(good);
+        }
         if matches!(op, FOp::Div | FOp::DivR) {
             // As in tcir_x87, clearing the low bits is exact between
             // boundaries. At a boundary the quotient needs its residual.
@@ -1749,7 +1809,11 @@ entry:
                     _ => FSrc::St(a),
                 };
                 let v = self.fast_src(st, src, me, i);
-                let state = if matches!(src, FSrc::I32(_)) {
+                let state = if st.directed
+                    && let Some(n) = st.single(src)
+                {
+                    Slot::Single(n)
+                } else if matches!(src, FSrc::I32(_)) {
                     Slot::Quiet
                 } else {
                     Slot::Dirty
@@ -1763,12 +1827,13 @@ entry:
             }
             X87::SetSt(k) => {
                 let v = st.get(self, 0);
-                st.set(k, v);
+                st.slots.insert(st.delta + k as i32, (v, st.moved(0)));
             }
             X87::Xch(k) => {
                 let (a, b) = (st.get(self, 0), st.get(self, k));
-                st.set(k, a);
-                st.set(0, b);
+                let (sa, sb) = (st.moved(0), st.moved(k));
+                st.slots.insert(st.delta + k as i32, (a, sa));
+                st.slots.insert(st.delta, (b, sb));
             }
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
@@ -1875,7 +1940,14 @@ entry:
                 }
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
                 let result = if st.directed {
-                    self.directed_result(me, op, &a, &b)
+                    let bounds = st.single_result(op, d, src);
+                    let value = self.directed_result(me, op, &a, &b, bounds);
+                    if let Some((n, _)) = bounds {
+                        st.slots
+                            .insert(st.delta + d as i32, (value, Slot::Single(n)));
+                        return;
+                    }
+                    value
                 } else {
                     // A larger f64 block can change LLVM's choice of NaN
                     // payload. Retry in the original windows in that case.
