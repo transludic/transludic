@@ -313,7 +313,24 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
     sums >= 2 && differences >= 2
 }
 
-pub(super) fn store_chain(ops: &[Op]) -> bool {
+// FST m64 followed by FSTP ST(i) saves the same result to memory
+// and to a carried register. Quiet it once in the arithmetic so a
+// later iteration can consume either copy without another multiply.
+fn carried_store(ops: &[Op], bi: usize) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if (e.to as usize) <= bi))
+        && ops.iter().enumerate().any(|(i, op)| {
+            if !matches!(op, Op::X87(X87::Arith(_, 0, _))) {
+                return false;
+            }
+            let mut uses = following(ops, i);
+            matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
+                && matches!(uses.next(), Some(Op::X87(X87::SetSt(1..))))
+                && matches!(uses.next(), Some(Op::X87(X87::Pop)))
+        })
+}
+
+pub(super) fn store_chain(ops: &[Op], bi: usize) -> bool {
     ops.iter()
         .enumerate()
         .filter(|(i, op)| {
@@ -347,6 +364,7 @@ pub(super) fn store_chain(ops: &[Op]) -> bool {
         .is_some()
         || accumulator_updates(ops)
         || scaled_recurrence(ops)
+        || carried_store(ops, bi)
 }
 
 pub(super) fn trig_function(op: FUn) -> &'static str {

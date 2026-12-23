@@ -3761,6 +3761,54 @@ fn tc_x87_deferred_second_register() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_carried_store() {
+    let (name, body) = case("store and carry the same x87 sum", |a| {
+        let mut again = a.create_label();
+        a.fld(qword_ptr(DATA))?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(DATA + 8))?;
+        a.fadd_2(st0, st1)?;
+        a.fst(qword_ptr(DATA + 16))?;
+        a.fstp(st1)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fstp(qword_ptr(DATA + 24))?;
+        a.ret()
+    });
+    let snan = f64::from_bits(0x7ff0_0000_0000_0012);
+    let inputs = [
+        (0.5, 0.25),
+        (-0.0, -0.0),
+        (snan, 0.25),
+        (0.5, snan),
+        (f64::INFINITY, f64::NEG_INFINITY),
+    ];
+    crate::tests_tcexec_fns::check_target(
+        "tc_x87_carried_store",
+        vec![fun(&name, body, vec![])],
+        inputs.len() * 6,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 4][k % 2];
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 2 % 3];
+                let (a, b) = inputs[k / 6];
+                ctx.memory.write::<f64>(DATA, a);
+                ctx.memory.write::<f64>(DATA + 8, b);
+            },
+            ..Hooks::none()
+        },
+        false,
+        true,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains(r#"call double asm "addsd "#));
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_global_updates() {
     for offset in [0, 8] {
         let (name, body) = case("repeated absolute updates", move |a| {

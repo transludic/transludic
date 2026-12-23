@@ -3403,7 +3403,7 @@ pub fn module_tc_linked(
         && regions.iter().any(|r| {
             x87win::branch_sqrt(r)
                 || r.blocks.iter().enumerate().any(|(i, b)| {
-                    x87win::store_chain(&b.ops)
+                    x87win::store_chain(&b.ops, i)
                         || x87win::scaled_updates(&b.ops, i)
                         || balanced && x87win::paired_outputs(&b.ops, i)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
@@ -4915,7 +4915,7 @@ windows:"#,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
-            native_stores: native_sse && x87win::store_chain(ops),
+            native_stores: native_sse && x87win::store_chain(ops, bi),
             native_pairs: false,
             native_updates: native_sse
                 && matches!(mode, EntryMode::Fixed(..))
