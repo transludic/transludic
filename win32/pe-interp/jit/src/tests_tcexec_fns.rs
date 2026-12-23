@@ -905,9 +905,11 @@ pub(crate) fn check_target(
             .iter()
             .nth(f.enter)
             .unwrap_or_else(|| panic!("{}: no block {}", f.name, f.enter));
-        assert!(
-            f.enter == 0 || e != at,
-            "{}: block {} is the start",
+        // Block 0, and only block 0, is the function's start.
+        assert_eq!(
+            f.enter == 0,
+            e == at,
+            "{}: block {} at {e:#x}, the start {at:#x}",
             f.name,
             f.enter
         );

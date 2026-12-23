@@ -8,7 +8,10 @@
 
 use crate::{Context, FuncFn, machine::CPU};
 
-/// The IR's exit kinds (theseus-jit ir.rs; front.rs's EXIT_SMC is never built in tc mode).
+/// The IR's exit kinds (theseus-jit ir.rs) that reach the runtime from tc code. Never the others:
+/// EXIT_FLOW (tc functions have no fallbacks: llvm.rs tc_check), EXIT_CALL (the compiled code
+/// makes its calls itself), EXIT_TRAP (llvm.rs turns it into the `tcir_trap` call) and front.rs's
+/// 5 to 8 (EXIT_POLL, EXIT_SMC, EXIT_NOTE, EXIT_MODE: the JIT's regions only).
 const EXIT_NEXT: u32 = 0;
 const EXIT_JUMP: u32 = 1;
 const EXIT_RET: u32 = 4;
