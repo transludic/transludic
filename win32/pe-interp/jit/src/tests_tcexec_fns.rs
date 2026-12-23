@@ -13476,6 +13476,112 @@ fn tc_saved_register_loads() {
 }
 
 #[test]
+fn tc_x87_chop_balanced_self() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            let mut done = a.create_label();
+            a.fldcw(word_ptr(DATA + 24))?;
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.fld1()?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let r = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut entry = a.create_label();
+            let mut next = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut entry)?;
+            a.fild(dword_ptr(DATA))?;
+            a.fmul(dword_ptr(DATA + 4))?;
+            a.fild(dword_ptr(DATA + 8))?;
+            a.fmul(dword_ptr(DATA + 12))?;
+            a.faddp(st1, st0)?;
+            a.fdivr(dword_ptr(DATA + 16))?;
+            a.fstp(qword_ptr(edi))?;
+            for bit in 0..6 {
+                let mut skip = a.create_label();
+                a.fld(dword_ptr(DATA + 4))?;
+                a.fadd(dword_ptr(DATA + 12))?;
+                a.fstp(dword_ptr(edi + 8))?;
+                a.test(ecx, 1 << bit)?;
+                a.jz(skip)?;
+                a.add(esi, 1)?;
+                a.set_label(&mut skip)?;
+            }
+            a.dec(ecx)?;
+            a.jz(done)?;
+            a.cmp(ecx, 2)?;
+            a.jne(next)?;
+            a.call(HELPER as u64)?;
+            a.set_label(&mut next)?;
+            a.call(entry)?;
+            a.add(eax, 1)?;
+            a.fld(dword_ptr(edi + 8))?;
+            a.fadd(dword_ptr(DATA + 4))?;
+            a.fstp(dword_ptr(edi + 8))?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let links = llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);
+    let (ll, _) = llvm::module_tc_linked(
+        &r,
+        &[(CODE, &r)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &links,
+    );
+    let (nearest, other) = ll.split_once("define internal i64 @t_1000_chop(").unwrap();
+    assert!(nearest.contains("= call i64 @t_1000_recur("));
+    assert!(!other.contains("@t_1000_recur("));
+    let marker = "define internal i64 @t_1000_recur(";
+    let start = ll.find(marker).unwrap();
+    let i = start + ll[start..].find("entry:\n").unwrap();
+    let mut ll = ll;
+    ll.insert_str(i + "entry:\n".len(), "  call void @tcir_spin()\n");
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::from([HELPER])),
+        "tc_x87_chop_self",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (from, to, extra, visits) in [
+        (0x27f, 0x27f, false, 4),
+        (0x27f, 0xe7f, false, 2),
+        (0x27f, 0x27f, true, 2),
+        (0xe7f, 0xe7f, false, 0),
+        (0xe7f, 0x27f, false, 2),
+    ] {
+        unsafe { *m.spins = 0 };
+        check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+            ctx.cpu.fpu.control = from;
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu.regs.ecx = 4;
+            ctx.cpu.regs.edx = u32::from(extra);
+            ctx.memory.write::<i32>(DATA, 0x1234567);
+            ctx.memory.write::<f32>(DATA + 4, 1.0000001);
+            ctx.memory.write::<i32>(DATA + 8, i32::MAX);
+            ctx.memory.write::<f32>(DATA + 12, -1.25);
+            ctx.memory.write::<f32>(DATA + 16, 1.0);
+            ctx.memory.write::<u16>(DATA + 24, to);
+        });
+        assert_eq!(unsafe { *m.spins }, visits, "{from:x} {to:x} {extra}");
+    }
+}
+
+#[test]
 fn tc_x87_balanced_self_calls() {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);

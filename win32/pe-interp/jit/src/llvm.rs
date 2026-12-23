@@ -5204,14 +5204,15 @@ windows:"#,
         // excludes CW writes, PC_FORCE is set before guest execution,
         // and call_tc checks TOP and CW again after calls that could
         // change them. The unchecked integer epilogues cannot recurse.
-        // Keep all other entry paths on the ordinary dispatcher.
+        // A truncating copy has a separate entry and still calls the
+        // dispatcher on recursion. Only the nearest body can bypass it.
         let split_guard = plan.balanced_self
             && guarded_return
             && fixed_caller
             && !callback_body
             && !guarded_regs
             && !plan.serial_only()
-            && directed.is_empty()
+            && (directed.is_empty() || plan.chop.is_some())
             && vmask == (TC_X87 | TC_CHECK_CW)
             && links.aligned_leaf.is_none()
             && links.loop_primary.is_none()
@@ -5228,7 +5229,7 @@ windows:"#,
         if split_guard {
             let _ = writeln!(
                 wrapper,
-                "b{b}:\n  %result = tail call i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return)\n  ret i64 %result\n}}\ndefine internal i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return) noinline {{",
+                "b{b}:\n  %nearest = tail call i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return)\n  ret i64 %nearest\n}}\ndefine internal i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return) noinline {{",
                 r.pc
             );
             let _ = writeln!(entry, "  br label %b{b}");
