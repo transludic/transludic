@@ -11179,9 +11179,15 @@ fn tc_x87_aligned_leaf_frame() {
 
 #[test]
 fn tc_recursive_shared_exit() {
+    for live in [false, true] {
+        check_recursive_exit(live);
+    }
+}
+
+fn check_recursive_exit(live: bool) {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    let body = b(|a| {
+    let body = b(move |a| {
         let mut entry = a.create_label();
         let mut head = a.create_label();
         let mut latch = a.create_label();
@@ -11200,6 +11206,9 @@ fn tc_recursive_shared_exit() {
         a.lea(eax, dword_ptr(ebx - 1))?;
         a.push(eax)?;
         a.call(entry)?;
+        if live {
+            a.adc(edx, 0)?;
+        }
         a.add(esp, 4)?;
         a.set_label(&mut latch)?;
         a.cmp(dword_ptr(edi), 0)?;
@@ -11207,17 +11216,23 @@ fn tc_recursive_shared_exit() {
         a.set_label(&mut done)?;
         a.pop(esi)?;
         a.pop(ebx)?;
+        a.mov(dword_ptr(ebp), edi)?;
         a.ret()
     });
-    let r = install_leaf(&mut ctx, CODE, body);
-    let ll = llvm::module_tc_linked(
-        &r,
-        &[(CODE, &r)].into(),
-        &|pc| Some(format!("tcc_{pc:x}")),
-        false,
-        &Default::default(),
-    )
-    .0;
+    let mut r = install_leaf(&mut ctx, CODE, body);
+    let emit = |r: &ir::Region| {
+        llvm::module_tc_linked(
+            r,
+            &[(CODE, r)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&r);
+    let primary = ll.split("define internal").next().unwrap();
+    assert_eq!(primary.contains("and i32 %b0_p8, -2246"), !live);
     assert_eq!(ll.matches(", !prof !18").count(), 1);
     assert_eq!(
         ll.matches(", !prof !{!\"branch_weights\", i32 16, i32 1}")
@@ -11236,9 +11251,41 @@ fn tc_recursive_shared_exit() {
         for value in [0, 1, 0x8000_0000] {
             assert!(!check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
                 ctx.cpu.regs.edi = DATA;
+                ctx.cpu.regs.ebp = DATA + 8;
                 ctx.memory.write::<u32>(STACK + 4, n);
                 ctx.memory.write::<u32>(DATA, value);
             }));
+        }
+    }
+    // Compare all flags, including DF, with ordinary recursive calls.
+    // Exercise a depth denial and an aliased first child return.
+    r.entries.retain(|&(pc, _)| pc == CODE);
+    let Some(ordinary) = load(
+        &emit(&r),
+        &stubs(&BTreeSet::new()),
+        "tc_recursive_exit_frames",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for n in [0, 1, 3] {
+        for dst in [DATA + 8, STACK - 16] {
+            for limit in [2, 3, 4, u32::MAX] {
+                let mut run = |module: &Loaded| {
+                    init(&mut ctx, 0);
+                    ctx.depth = 2;
+                    ctx.unwinding = false;
+                    ctx.cpu.flags = runtime::Flags::DF | runtime::Flags::CF | runtime::Flags::OF;
+                    ctx.cpu.regs.edi = DATA;
+                    ctx.cpu.regs.ebp = dst;
+                    ctx.memory.write::<u32>(STACK + 4, n);
+                    ctx.memory.write::<u32>(DATA, 0);
+                    unsafe { *module.limit = limit };
+                    let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, module.fns[0]);
+                    (ctx.depth, ctx.unwinding, out(&ctx, pc))
+                };
+                assert_eq!(run(&m), run(&ordinary), "live {live}, n {n}, limit {limit}");
+            }
         }
     }
 }
