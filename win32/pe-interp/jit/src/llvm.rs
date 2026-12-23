@@ -3542,6 +3542,9 @@ fn emit_with<'a>(
             && lx.vmask == 0
             && lx.tail.is_none()
             && recurrence.is_none()
+            // A wrap can resume the multi-entry copy only at native
+            // depth. It cannot abandon pending local continuations.
+            && self_loop.is_none()
             && ranges::stack_frame(&r.blocks[bi])
         {
             lx.check_displacements();

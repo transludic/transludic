@@ -3399,6 +3399,47 @@ fn tc_recursive_decision_tree() {
 }
 
 #[test]
+fn tc_recursive_stack_guard() {
+    let _serial = crate::tests_exec::serial();
+    let r = lower_leaf(
+        CODE,
+        b(|a| {
+            let mut entry = a.create_label();
+            a.set_label(&mut entry)?;
+            for i in 1..=8 {
+                a.mov(dword_ptr(esp - i * 4), ecx)?;
+            }
+            a.inc(ecx)?;
+            a.call(entry)?;
+            a.ret()
+        }),
+    );
+    assert_eq!(r.blocks.len(), 2);
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let by_pc = [(CODE, &r)].into();
+    let ll = llvm::module_tc_linked(&r, &by_pc, &resolve, false, &Default::default()).0;
+    assert!(ll.contains("%active = alloca"));
+    // A failed displacement check in a nested frame must not jump to
+    // the multi-entry body, which has no knowledge of the pending depth.
+    assert!(!ll.contains("b0_wrap:"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&[CODE].into()),
+        "tc_recursive_stack_guard",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    unsafe { *m.limit = 2 };
+    ctx.cpu.regs.esp = STACK;
+    let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+    assert_eq!((pc, ctx.depth, ctx.unwinding), (CODE, 0, true));
+    assert_eq!((ctx.cpu.regs.ecx, ctx.cpu.regs.esp), (3, STACK - 12));
+    assert_eq!(ctx.memory.read::<u32>(STACK - 40), 2);
+}
+
+#[test]
 fn tc_single_site_recursion() {
     let _serial = crate::tests_exec::serial();
     let body = b(|a| {
