@@ -1057,6 +1057,9 @@ fn tc_xchg_atomic() {
             a.mov(ecx, dword_ptr(edi))?;
             a.xchg(word_ptr(esi + 0x0a), bx)?;
             a.xchg(byte_ptr(edi + 7), dl)?;
+            // The prefix changes nothing.
+            a.lock().xchg(dword_ptr(edi + 0x14), edx)?;
+            a.add(edx, dword_ptr(edi + 0x14))?;
             a.mfence()?;
             a.add(ecx, dword_ptr(esi + 0x0a))?;
             a.xchg(dword_ptr(esp - 8), ecx)?;

@@ -436,6 +436,8 @@ fn op_call() {
                 state: p,
             },
             cont,
+            flags_dead: false,
+            flags_carry_only: false,
             after: EXIT_NEXT,
         })));
         let mut blocks = vec![Block {
@@ -832,18 +834,17 @@ fn tc_function_vec() {
         "{ll}"
     );
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
-    // The control word's offset is the runtime's (130 natively, 126 on wasm32; issue 2427).
+    // Issue 2427. The cc/control pair follows a target pointer. The
+    // control word is at 130 on 64-bit targets, 126 on wasm32.
+    assert!(!ll.contains("@tcir_fpu_cw_off"), "{ll}");
+    assert!(ll.contains("%topb = getelementptr inbounds i8, ptr %st, i64 120"));
+    assert!(ll.contains("%fccb = getelementptr inbounds ptr, ptr %topb, i32 1"));
+    assert!(ll.contains("load i32, ptr %fccb, align 4"));
     assert!(
-        ll.contains("@tcir_fpu_cw_off = external global i64"),
-        "{ll}"
+        ll.lines()
+            .any(|line| line.contains("store i32 ") && line.contains(", ptr %fccb, align 4"))
     );
-    assert!(!ll.contains("ptr %st, i64 130"), "{ll}");
-    // The condition codes are just before it, wherever that is (128 natively, 124 on wasm32).
-    assert!(!ll.contains("ptr %st, i64 128"), "{ll}");
-    assert!(
-        ll.contains("%fccb = getelementptr inbounds i8, ptr %fcwb, i64 -2"),
-        "{ll}"
-    );
+    assert!(!ll.contains("load i16, ptr %fccb"));
     // No st[0..8] copies at entry, around the call or on exit.
     let hot = ll.split("define internal").next().unwrap();
     assert!(!hot.contains("load i64, ptr %"), "{ll}");

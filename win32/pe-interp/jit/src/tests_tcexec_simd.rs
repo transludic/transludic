@@ -10,7 +10,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{check, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_target, fun};
 
 /// Singles the harness's data lacks: SNaNs (positive, negative), a negative QNaN, -1, -0, the
 /// smallest denormal, +inf, -inf.
@@ -658,4 +658,708 @@ fn fx_cases() -> Vec<(String, Asm)> {
 #[test]
 fn tc_simd_fxsave() {
     run("tc_simd_fxsave", fx_cases(), 16);
+}
+
+/// Functions with both x87 and XMM code keep the XMM registers in locals of their own (llvm.rs
+/// `tc_base`): values live across a call whose callee reads and writes the registers, across
+/// a loop's back edge, in x87 windows whose outlined copies use them (the sixteen states'
+/// control words and stack depths take both copies), and NaN payloads and signed zeros through
+/// all of them.
+fn mixed_cases() -> Vec<Fun> {
+    let callee = CODE as u64 + SPAN as u64;
+    let specials = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        for (k, v) in SPECIAL32.iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    };
+    vec![
+        fun(
+            "xmm live across a call that changes them",
+            Box::new(move |a| {
+                a.movups(xmm0, xmmword_ptr(esi))?;
+                a.addps(xmm0, xmmword_ptr(esi + 16))?;
+                a.movaps(xmm4, xmm0)?;
+                a.fld(dword_ptr(esi))?;
+                a.call(callee)?;
+                a.fstp(dword_ptr(edi + 0x20))?;
+                a.addps(xmm1, xmm0)?;
+                a.mulps(xmm4, xmm6)?;
+                a.movups(xmmword_ptr(edi), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0x10), xmm4)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.mulps(xmm0, xmm0)?;
+                a.shufps(xmm1, xmm0, 0x1b)?;
+                a.xorps(xmm6, xmm6)?;
+                a.subps(xmm6, xmm1)?;
+                a.fadd_2(st0, st0)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "a loop of scalar and packed sums with x87 and a call",
+            Box::new(move |a| {
+                let mut top = a.create_label();
+                a.mov(ecx, 5)?;
+                a.fldz()?;
+                a.set_label(&mut top)?;
+                a.movss(xmm2, dword_ptr(esi + ecx * 4))?;
+                a.mulss(xmm2, xmm0)?;
+                a.addss(xmm1, xmm2)?;
+                a.addps(xmm3, xmm2)?;
+                a.fadd(dword_ptr(esi + ecx * 4 + 4))?;
+                a.call(callee + 2 * SPAN as u64)?;
+                a.unpcklps(xmm5, xmm1)?;
+                a.dec(ecx)?;
+                a.jnz(top)?;
+                a.fstp(qword_ptr(edi + 0x30))?;
+                a.movups(xmmword_ptr(edi), xmm5)?;
+                a.movups(xmmword_ptr(edi + 0x10), xmm3)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.movaps(xmm7, xmm1)?;
+                a.addss(xmm5, xmm7)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "x87 windows that use xmm registers, then a call",
+            Box::new(move |a| {
+                a.fld(dword_ptr(esi + 4))?;
+                a.movss(xmm0, dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.addss(xmm0, xmm1)?;
+                a.cvtss2sd(xmm2, xmm0)?;
+                a.fadd(qword_ptr(esi + 0x80))?;
+                a.addsd(xmm2, xmm3)?;
+                a.fstp(qword_ptr(edi))?;
+                a.movsd_2(qword_ptr(edi + 8), xmm2)?;
+                a.call(callee + 4 * SPAN as u64)?;
+                a.fld(qword_ptr(edi))?;
+                a.mulsd(xmm2, xmm4)?;
+                a.fsqrt()?;
+                a.sqrtss(xmm0, xmm0)?;
+                a.fstp(dword_ptr(edi + 0x10))?;
+                a.movups(xmmword_ptr(edi + 0x20), xmm0)?;
+                a.movups(xmmword_ptr(edi + 0x30), xmm2)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.addps(xmm4, xmm0)?;
+                a.movaps(xmm0, xmm2)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "NaN payloads and signed zeros across x87 code and a call",
+            Box::new(move |a| {
+                specials(a)?;
+                a.movups(xmm0, xmmword_ptr(edi + 0x40))?;
+                a.movups(xmm1, xmmword_ptr(edi + 0x50))?;
+                a.fld(dword_ptr(esi + 4))?;
+                a.addps(xmm0, xmm1)?;
+                a.movaps(xmm2, xmm1)?;
+                a.mulps(xmm2, xmm0)?;
+                a.fadd(dword_ptr(esi + 8))?;
+                a.call(callee + 6 * SPAN as u64)?;
+                a.subps(xmm1, xmm0)?;
+                a.minps(xmm3, xmm2)?;
+                a.maxss(xmm2, xmm1)?;
+                a.fstp(dword_ptr(edi + 0x30))?;
+                a.movups(xmmword_ptr(edi), xmm0)?;
+                a.movups(xmmword_ptr(edi + 0x10), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0x20), xmm2)?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.xorps(xmm3, xmm3)?;
+                a.subps(xmm3, xmm0)?;
+                a.addps(xmm0, xmm2)?;
+                a.ret()
+            })],
+        ),
+    ]
+}
+
+#[test]
+fn tc_mixed_xmm_locals() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        check_target(
+            "tc_mixed_xmm_locals",
+            mixed_cases(),
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                // The registers' own allocation, never passed to a call; an outlined window
+                // that uses them gets the CPU's.
+                assert!(ll.contains("%vx = alloca [128 x i8]"));
+                assert!(
+                    !ll.lines()
+                        .any(|s| s.contains("call ") && s.contains("ptr %vx"))
+                );
+                assert!(ll.contains("ptr %vst, ptr %xmmb"));
+            },
+        );
+    }
+}
+
+/// Singles at the conversions' edges: ties (to even), the largest below 2^31, 2^31, -2^31
+/// (itself the integer indefinite), just below it, the largest with a fraction, NaNs,
+/// infinities, a denormal, -0.
+const CVT32: [u32; 24] = [
+    0x3f00_0000, // 0.5
+    0xbf00_0000, // -0.5
+    0x3fc0_0000, // 1.5
+    0x4020_0000, // 2.5
+    0xc020_0000, // -2.5
+    0x4060_0000, // 3.5
+    0x3eff_ffff, // just below 0.5
+    0x3f00_0001, // just above 0.5
+    0x4eff_ffff, // 2^31 - 128
+    0x4f00_0000, // 2^31
+    0xcf00_0000, // -2^31
+    0xcf00_0001, // -2^31 - 256
+    0x4aff_ffff, // 8388607.5
+    0x4b7f_ffff, // 16777215
+    0x7f80_0000,
+    0xff80_0000,
+    0x7fc0_0000,
+    0x7f80_0005,
+    0xffc0_0002,
+    0x0000_0001,
+    0x8000_0000,
+    0x5f00_0000, // 2^63
+    0xc0a0_0000, // -5
+    0x42f6_e979, // 123.456
+];
+
+/// cvtss2si, cvttss2si, cvtps2dq, cvttps2dq, cvtps2pi, cvttps2pi over CVT32 (the harness's
+/// own singles in the registers besides).
+fn cvt_cases() -> Vec<Fun> {
+    let put = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        for (k, v) in CVT32.iter().enumerate() {
+            a.mov(dword_ptr(edi + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    };
+    let mut v = Vec::new();
+    for near in [true, false] {
+        v.push(fun(
+            if near { "cvtss2si" } else { "cvttss2si" },
+            Box::new(move |a| {
+                put(a)?;
+                for k in 0..CVT32.len() as u32 {
+                    let m = dword_ptr(edi + 4 * k);
+                    if near {
+                        a.cvtss2si(eax, m)?;
+                    } else {
+                        a.cvttss2si(eax, m)?;
+                    }
+                    a.mov(dword_ptr(edi + 0x80 + 4 * k), eax)?;
+                }
+                if near {
+                    a.cvtss2si(ebx, xmm3)?;
+                    a.cvtss2si(edx, xmm5)?;
+                } else {
+                    a.cvttss2si(ebx, xmm3)?;
+                    a.cvttss2si(edx, xmm5)?;
+                }
+                a.ret()
+            }),
+            vec![],
+        ));
+        v.push(fun(
+            if near { "cvtps2dq" } else { "cvttps2dq" },
+            Box::new(move |a| {
+                put(a)?;
+                for k in 0..CVT32.len() as u32 / 4 {
+                    let m = xmmword_ptr(edi + 16 * k);
+                    if near {
+                        a.cvtps2dq(xmm0, m)?;
+                    } else {
+                        a.cvttps2dq(xmm0, m)?;
+                    }
+                    a.movups(xmmword_ptr(edi + 0x80 + 16 * k), xmm0)?;
+                }
+                if near {
+                    a.cvtps2dq(xmm1, xmm2)?;
+                    a.cvtps2dq(xmm4, xmm4)?;
+                } else {
+                    a.cvttps2dq(xmm1, xmm2)?;
+                    a.cvttps2dq(xmm4, xmm4)?;
+                }
+                a.ret()
+            }),
+            vec![],
+        ));
+        v.push(fun(
+            if near { "cvtps2pi" } else { "cvttps2pi" },
+            Box::new(move |a| {
+                put(a)?;
+                for k in 0..CVT32.len() as u32 / 2 {
+                    let m = qword_ptr(edi + 8 * k);
+                    if near {
+                        a.cvtps2pi(mm0, m)?;
+                    } else {
+                        a.cvttps2pi(mm0, m)?;
+                    }
+                    a.movq(qword_ptr(edi + 0x80 + 8 * k), mm0)?;
+                }
+                if near {
+                    a.cvtps2pi(mm1, xmm6)?;
+                } else {
+                    a.cvttps2pi(mm1, xmm6)?;
+                }
+                a.ret()
+            }),
+            vec![],
+        ));
+    }
+    v
+}
+
+#[test]
+fn tc_simd_cvt_native() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        check_target(
+            "tc_simd_cvt_native",
+            cvt_cases(),
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                // The instructions themselves on x86-64; no libm rounding call either way
+                // there.
+                assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvtss2si("), native);
+                assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvttss2si("), native);
+                assert_eq!(ll.contains("@llvm.roundeven.f64(double %"), !native);
+                // The packed forms: the instructions on x86-64, four lanes of the same
+                // steps elsewhere.
+                assert_eq!(ll.contains("@llvm.x86.sse2.cvtps2dq(<4 x float> %"), native);
+                assert_eq!(
+                    ll.contains("@llvm.x86.sse2.cvttps2dq(<4 x float> %"),
+                    native
+                );
+                assert_eq!(ll.contains("@llvm.roundeven.v4f64(<4 x double> %"), !native);
+            },
+        );
+    }
+}
+
+/// pand, por, pxor, pandn, paddd, psubd and the ps and pd forms of the first four as whole
+/// registers (ir::Packed::And ..): xmm and mm, register and memory sources, a register with
+/// itself (which stays on the lanes), results feeding one another and single lanes.
+fn bits_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("andps andnps orps xorps", |a| {
+            a.andps(xmm0, xmm1)?;
+            a.andnps(xmm1, xmm2)?;
+            a.orps(xmm2, xmmword_ptr(esi))?;
+            a.xorps(xmm3, xmmword_ptr(esi + 16))?;
+            a.xorps(xmm4, xmm4)?;
+            a.andnps(xmm5, xmm5)?;
+            a.orps(xmm6, xmm6)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.ret()
+        }),
+        case("andpd andnpd orpd xorpd", |a| {
+            a.andpd(xmm0, xmmword_ptr(esi + 0x80))?;
+            a.andnpd(xmm1, xmm0)?;
+            a.orpd(xmm2, xmm1)?;
+            a.xorpd(xmm3, xmm2)?;
+            a.movupd(xmmword_ptr(edi + 16), xmm3)?;
+            a.ret()
+        }),
+        case("pand pandn por pxor paddd psubd xmm", |a| {
+            a.pand(xmm0, xmm1)?;
+            a.pandn(xmm1, xmmword_ptr(esi))?;
+            a.por(xmm2, xmm0)?;
+            a.pxor(xmm3, xmm1)?;
+            a.paddd(xmm4, xmm3)?;
+            a.psubd(xmm5, xmmword_ptr(esi + 0x20))?;
+            a.paddd(xmm6, xmm6)?;
+            a.psubd(xmm7, xmm7)?;
+            a.movdqu(xmmword_ptr(edi + 0x20), xmm4)?;
+            a.ret()
+        }),
+        case("pand pandn por pxor paddd psubd mm", |a| {
+            a.pand(mm0, mm1)?;
+            a.pandn(mm1, qword_ptr(esi))?;
+            a.por(mm2, mm0)?;
+            a.pxor(mm3, mm1)?;
+            a.paddd(mm4, mm3)?;
+            a.psubd(mm5, qword_ptr(esi + 8))?;
+            a.pxor(mm6, mm6)?;
+            a.movq(qword_ptr(edi + 0x30), mm4)?;
+            a.ret()
+        }),
+        // The sign mask and a single lane taken from the result: abs and negate as SSE
+        // code writes them, around arithmetic.
+        case("masks around arithmetic and single lanes", |a| {
+            a.mov(dword_ptr(edi + 0x40), 0x7fff_ffffu32)?;
+            a.mov(dword_ptr(edi + 0x44), 0x8000_0000u32)?;
+            a.mov(dword_ptr(edi + 0x48), 0x7fff_ffffu32)?;
+            a.mov(dword_ptr(edi + 0x4c), 0xffff_ffffu32)?;
+            a.mulps(xmm0, xmm1)?;
+            a.andps(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.addps(xmm0, xmm2)?;
+            a.xorps(xmm3, xmm0)?;
+            a.movss(dword_ptr(edi + 0x50), xmm3)?;
+            a.movd(eax, xmm0)?;
+            a.andnps(xmm2, xmm3)?;
+            a.subps(xmm2, xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x60), xmm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_packed_bits() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = bits_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_bits",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for op in ["and", "or", "xor", "add", "sub"] {
+                    assert!(ll.contains(&format!(" = {op} <4 x i32> ")), "{op}");
+                    assert!(ll.contains(&format!(" = {op} <2 x i32> ")), "{op} mm");
+                }
+            },
+        );
+    }
+}
+
+/// cmpps (all eight predicates), minps, maxps and cvtdq2ps as whole registers
+/// (ir::Packed::CmpPs ..), over SPECIAL32 (NaNs of both kinds and signs, -0 against +0,
+/// infinities, a denormal) and the harness's own registers: register and memory sources, a
+/// register with itself, the scalar forms beside them.
+fn cmp_min_cases() -> Vec<(String, Asm)> {
+    fn put(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        for (k, v) in SPECIAL32.iter().enumerate() {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        // +0 and -0 lane against lane, both ways; a NaN against a number, both ways.
+        for (k, v) in [0u32, 0x8000_0000, 0x7fc0_0001, 0x3f80_0000]
+            .iter()
+            .enumerate()
+        {
+            a.mov(dword_ptr(edi + 0x60 + 4 * k as u32), *v)?;
+        }
+        for (k, v) in [0x8000_0000u32, 0, 0x4000_0000, 0xffc0_0003]
+            .iter()
+            .enumerate()
+        {
+            a.mov(dword_ptr(edi + 0x70 + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    }
+    let mut v = Vec::new();
+    for p in 0..8i32 {
+        v.push(case(&format!("cmpps {p}"), move |a| {
+            put(a)?;
+            a.movups(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.movups(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.movups(xmm4, xmmword_ptr(edi + 0x60))?;
+            a.cmpps(xmm0, xmm1, p)?;
+            a.cmpps(xmm1, xmmword_ptr(edi + 0x40), p)?;
+            a.cmpps(xmm4, xmmword_ptr(edi + 0x70), p)?;
+            a.cmpps(xmm2, xmm3, p)?;
+            a.cmpps(xmm5, xmm5, p)?;
+            a.cmpss(xmm6, xmm7, p)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x10), xmm4)?;
+            a.ret()
+        }));
+    }
+    for min in [true, false] {
+        v.push(case(if min { "minps" } else { "maxps" }, move |a| {
+            put(a)?;
+            let op = |a: &mut CodeAssembler, x, y| if min { a.minps(x, y) } else { a.maxps(x, y) };
+            a.movups(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.movups(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.movups(xmm4, xmmword_ptr(edi + 0x60))?;
+            a.movups(xmm5, xmmword_ptr(edi + 0x70))?;
+            a.movaps(xmm6, xmm5)?;
+            op(a, xmm0, xmm1)?;
+            op(a, xmm1, xmm0)?;
+            op(a, xmm5, xmm4)?;
+            op(a, xmm4, xmm6)?;
+            op(a, xmm2, xmm3)?;
+            op(a, xmm7, xmm7)?;
+            if min {
+                a.minps(xmm3, xmmword_ptr(edi + 0x40))?;
+                a.minss(xmm2, xmm6)?;
+            } else {
+                a.maxps(xmm3, xmmword_ptr(edi + 0x40))?;
+                a.maxss(xmm2, xmm6)?;
+            }
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x10), xmm4)?;
+            a.movups(xmmword_ptr(edi + 0x20), xmm5)?;
+            a.ret()
+        }));
+    }
+    v.push(case("cvtdq2ps", |a| {
+        for (k, v) in [0x7fff_ffffu32, 0x8000_0000, 0x0100_0001, 0xfeff_ffff]
+            .iter()
+            .enumerate()
+        {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        // Ties at 2^24 + 1 and 2^25 + 3, a negative one, 2^31 - 65.
+        for (k, v) in [0x0100_0001u32, 0x0200_0003, 0xfeff_ffff, 0x7fff_ffbf]
+            .iter()
+            .enumerate()
+        {
+            a.mov(dword_ptr(edi + 0x50 + 4 * k as u32), *v)?;
+        }
+        a.cvtdq2ps(xmm0, xmmword_ptr(edi + 0x40))?;
+        a.cvtdq2ps(xmm1, xmmword_ptr(edi + 0x50))?;
+        a.cvtdq2ps(xmm2, xmm3)?;
+        a.cvtdq2ps(xmm4, xmm4)?;
+        a.movups(xmmword_ptr(edi), xmm0)?;
+        a.movups(xmmword_ptr(edi + 0x10), xmm1)?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_packed_cmp_min() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = cmp_min_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_cmp_min",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for c in ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"] {
+                    assert!(ll.contains(&format!(" = fcmp {c} <4 x float> ")), "{c}");
+                }
+                assert!(ll.contains(" = select <4 x i1> "));
+                assert!(ll.contains(" = sitofp <4 x i32> "));
+            },
+        );
+    }
+}
+
+/// punpcklbw, punpckhbw, punpcklwd, punpckhwd as one shuffle (ir::Packed::UnpackB, UnpackW):
+/// xmm and mm, register and memory sources (the MMX low forms' 32-bit one included), a
+/// register with itself, results feeding one another.
+fn unpack_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("punpck bw wd xmm", |a| {
+            a.punpcklbw(xmm0, xmm1)?;
+            a.punpckhbw(xmm1, xmmword_ptr(esi))?;
+            a.punpcklwd(xmm2, xmm0)?;
+            a.punpckhwd(xmm3, xmmword_ptr(esi + 0x10))?;
+            a.punpcklbw(xmm4, xmm4)?;
+            a.punpckhwd(xmm5, xmm5)?;
+            a.punpckhbw(xmm6, xmm2)?;
+            a.punpcklwd(xmm7, xmm6)?;
+            a.movdqu(xmmword_ptr(edi), xmm7)?;
+            a.ret()
+        }),
+        case("punpck bw wd mm", |a| {
+            a.punpcklbw(mm0, mm1)?;
+            a.punpckhbw(mm1, qword_ptr(esi))?;
+            a.punpcklwd(mm2, mm0)?;
+            a.punpckhwd(mm3, qword_ptr(esi + 8))?;
+            a.punpcklbw(mm4, dword_ptr(esi + 0x10))?;
+            a.punpcklwd(mm5, dword_ptr(esi + 0x14))?;
+            a.punpckhbw(mm6, mm6)?;
+            a.punpcklwd(mm7, mm7)?;
+            a.movq(qword_ptr(edi + 0x10), mm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_packed_unpack() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = unpack_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_unpack",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for t in ["<16 x i8>", "<8 x i16>", "<8 x i8>", "<4 x i16>"] {
+                    assert!(ll.contains(&format!(" = shufflevector {t} ")), "{t}");
+                }
+            },
+        );
+    }
+}
+
+/// pmullw, pmulhw, pmulhuw as whole registers (ir::Packed::MulLW ..): xmm and mm, register
+/// and memory sources, a register with itself, and words whose signed and unsigned products
+/// differ (0x8000, 0xffff, 0x7fff against each other).
+fn mulw_cases() -> Vec<(String, Asm)> {
+    fn put(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        for (k, v) in [0x8000_7fffu32, 0xffff_8000, 0x7fff_ffff, 0x0001_8001]
+            .iter()
+            .enumerate()
+        {
+            a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+        }
+        for (k, v) in [0xffff_8000u32, 0x8000_8000, 0x7fff_0002, 0xfffe_ffff]
+            .iter()
+            .enumerate()
+        {
+            a.mov(dword_ptr(edi + 0x50 + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    }
+    vec![
+        case("pmullw pmulhw pmulhuw xmm", |a| {
+            put(a)?;
+            a.movdqu(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.movdqa(xmm1, xmm0)?;
+            a.movdqa(xmm2, xmm0)?;
+            a.pmullw(xmm0, xmmword_ptr(edi + 0x50))?;
+            a.pmulhw(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.pmulhuw(xmm2, xmmword_ptr(edi + 0x50))?;
+            a.pmullw(xmm3, xmm4)?;
+            a.pmulhw(xmm4, xmm5)?;
+            a.pmulhuw(xmm5, xmm6)?;
+            a.pmullw(xmm6, xmm6)?;
+            a.pmulhw(xmm7, xmm7)?;
+            a.movdqu(xmmword_ptr(edi), xmm0)?;
+            a.movdqu(xmmword_ptr(edi + 0x10), xmm1)?;
+            a.movdqu(xmmword_ptr(edi + 0x20), xmm2)?;
+            a.ret()
+        }),
+        case("pmullw pmulhw pmulhuw mm", |a| {
+            put(a)?;
+            a.movq(mm0, qword_ptr(edi + 0x40))?;
+            a.movq(mm1, mm0)?;
+            a.movq(mm2, qword_ptr(edi + 0x48))?;
+            a.pmullw(mm0, qword_ptr(edi + 0x50))?;
+            a.pmulhw(mm1, qword_ptr(edi + 0x58))?;
+            a.pmulhuw(mm2, qword_ptr(edi + 0x50))?;
+            a.pmullw(mm3, mm4)?;
+            a.pmulhw(mm4, mm5)?;
+            a.pmulhuw(mm5, mm5)?;
+            a.movq(qword_ptr(edi), mm0)?;
+            a.movq(qword_ptr(edi + 8), mm1)?;
+            a.movq(qword_ptr(edi + 0x10), mm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_packed_mulw() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = mulw_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_mulw",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for t in ["<8 x i16>", "<4 x i16>"] {
+                    assert!(ll.contains(&format!(" = mul {t} ")), "{t}");
+                    assert!(ll.contains(&format!(" = sext {t} ")), "{t}");
+                    assert!(ll.contains(&format!(" = zext {t} ")), "{t}");
+                }
+            },
+        );
+    }
+}
+
+/// rcpps, rsqrtps, rcpss and rsqrtss with the table lookup inline (llvm.rs `rt_f32`): every
+/// exponent at which the inline path begins or ends (0, 1, 2, 126 to 128, 252 to 255), both
+/// signs, and mantissas at both ends of a table entry and of the table.
+fn rt_f32_cases() -> Vec<(String, Asm)> {
+    let mut vals = Vec::new();
+    for sign in [0u32, 0x8000_0000] {
+        for exp in [0u32, 1, 2, 126, 127, 128, 252, 253, 254, 255] {
+            for mant in [
+                0u32, 0xfff, 0x1000, 0x1fff, 0x2000, 0x40_0000, 0x7f_f000, 0x7f_ffff,
+            ] {
+                vals.push(sign | exp << 23 | mant);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    for (n, part) in vals.chunks(16).enumerate() {
+        let part = part.to_vec();
+        v.push(case(&format!("rcp rsqrt {n}"), move |a| {
+            for (k, x) in part.iter().enumerate() {
+                a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *x)?;
+            }
+            for q in 0..4u32 {
+                a.movups(xmm0, xmmword_ptr(edi + 0x40 + 16 * q))?;
+                a.rcpps(xmm1, xmm0)?;
+                a.rsqrtps(xmm2, xmm0)?;
+                a.movups(xmmword_ptr(edi + 0x80 + 16 * q), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0xc0 + 16 * q), xmm2)?;
+                a.rcpss(xmm3, xmm0)?;
+                a.rsqrtss(xmm4, dword_ptr(edi + 0x44 + 16 * q))?;
+                a.addps(xmm5, xmm3)?;
+                a.xorps(xmm6, xmm4)?;
+            }
+            a.ret()
+        }));
+    }
+    v
+}
+
+#[test]
+fn tc_simd_rt_f32_inline() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = rt_f32_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_rt_f32_inline",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for t in ["tcir_rcp_tab", "tcir_rsqrt_tab"] {
+                    assert!(ll.contains(&format!("@{t} = linkonce_odr hidden")), "{t}");
+                }
+                assert!(ll.contains("call i32 @tcir_rcpss("));
+                assert!(ll.contains("call i32 @tcir_rsqrtss("));
+            },
+        );
+    }
 }

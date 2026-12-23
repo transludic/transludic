@@ -9,6 +9,8 @@
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
 //! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
 //! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
+//! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
+//! it for programs that do not pass flags across normal calls and returns.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -103,6 +105,38 @@ pub fn selection() -> Option<&'static Selection> {
         })
     })
     .as_ref()
+}
+
+/// Under the PE call convention arithmetic flags are dead at CALL/RET and
+/// DF must be clear (func::SPILL_DF). Use a known clear word there. Keep
+/// the real flags on jumps, guards, exceptions, and split-function edges.
+/// This is opt-in because assembly helpers can return a result in CF.
+pub(super) fn pe_call_flags(r: &mut ir::Region) {
+    use ir::{EXIT_RET, Op, P_FLAGS, Target, V};
+    if r.split {
+        return;
+    }
+    for b in &mut r.blocks {
+        let Some(mut last) = b.ops.pop() else {
+            continue;
+        };
+        let flags = match &mut last {
+            Op::Call(c) => Some(&mut c.exit.state[P_FLAGS as usize]),
+            Op::Br(Target::Out(x)) if x.kind == EXIT_RET => Some(&mut x.state[P_FLAGS as usize]),
+            _ => None,
+        };
+        if let Some(flags) = flags {
+            *flags = b
+                .ops
+                .iter()
+                .position(|op| matches!(op, Op::Const(0)))
+                .unwrap_or_else(|| {
+                    b.ops.push(Op::Const(0));
+                    b.ops.len() - 1
+                }) as V;
+        }
+        b.ops.push(last);
+    }
 }
 
 /// One module's IR functions and the report.
@@ -787,7 +821,10 @@ impl CodeGen<'_> {
         } else {
             formed.with_cpuid(super::sse())
         };
-        let (r, st) = front::tcfn::lower(&formed);
+        let (mut r, st) = front::tcfn::lower(&formed);
+        if !dos && std::env::var("TC_IR_PE_FLAGS").as_deref() == Ok("abi") {
+            pe_call_flags(&mut r);
+        }
         if st.fallbacks != 0 {
             // The first instruction lowering left to the interpreter, for the report.
             let at = r
@@ -852,14 +889,21 @@ impl CodeGen<'_> {
     /// A chunk of a split function passes the whole function's entry to `enter`: only there do
     /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
     /// mode's chunks take from the Context).
-    pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition) {
+    pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+        let body = if leaf && !part.split.contains_key(&f.entry) {
+            format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
+        } else {
+            format!(
+                "if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
+                 let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{:x}); ctx.depth -= 1; r",
+                f.entry
+            )
+        };
         self.line(format!(
             "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
-             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
-             if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-             let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
+             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
             e = f.entry
         ));
     }
@@ -885,7 +929,11 @@ impl CodeGen<'_> {
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
-        for (name, ll) in modules(&ir.regions, &resolve) {
+        let plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
+            part.owner.get(&pc) == Some(&pc) && !cold.contains(&pc)
+        });
+        let checked = plan.targets();
+        for (name, ll) in modules(&ir.regions, &resolve, plan) {
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }
@@ -902,6 +950,13 @@ impl CodeGen<'_> {
         self.line("runtime::ir_mode_check!();");
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
+        }
+        for pc in checked {
+            let name = Self::func_name(pc);
+            self.line(format!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
+                 unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
+            ));
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
@@ -1009,26 +1064,15 @@ impl CodeGen<'_> {
 pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
+    plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
     // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
     // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
     let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let ll = llvm::module_tc_x87(&[r], resolve, exact);
-        // The ordinary .ll stays portable. Only emit an x86-64 variant for
-        // SSE payload repairs or integer stores inside x87 windows.
-        let fist = !exact
-            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                use ir::X87::*;
-                matches!(op, ir::Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
-            });
-        let native = (fist || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
-            .then(|| {
-                (
-                    format!("t_{:x}.ll-x86_64", r.pc),
-                    llvm::module_tc_target(&[r], resolve, exact, true),
-                )
-            });
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact, &plan);
+        let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })
 }

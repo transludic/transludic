@@ -276,7 +276,7 @@ fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
         let o = dir.join(format!("{stem}.o"));
         run(
             std::process::Command::new(tool("opt"))
-                .args(["-O2", "-o"])
+                .args([crate::tests_tcexec_opt::opt_passes(), "-o"])
                 .arg(&bc)
                 .arg(&src),
             &format!("opt {stem}.ll"),
@@ -576,6 +576,8 @@ pub(crate) enum DivMode {
     /// The handler changes eax, edx, ebx, CF, st0, xmm0 and the dword at esi + 0x34, then
     /// resumes after the instruction.
     Resume,
+    /// Resume with a different x87 stack and control word.
+    Push,
     /// The handler goes on at this address instead (an `__except` block, say).
     Unwind(u32),
 }
@@ -610,6 +612,12 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
             }
             ctx.cpu64.xmm[0] = 0x4040_0000;
             ctx.memory.write::<u32>(data, 9);
+            Some(next)
+        }
+        DivMode::Push => {
+            let f = &mut ctx.cpu.fpu;
+            f.push(2.5);
+            f.control = 0x0f7f;
             Some(next)
         }
         DivMode::Unwind(to) => Some(to),
@@ -683,6 +691,11 @@ fn div_run(mode: DivMode, name: &str) -> (u32, bool) {
     assert_eq!(st.fallbacks, 0, "{name}");
     assert_eq!(r.helper_ops().divide, 1, "{name}: the Op::DivError");
     let ll = llvm::module_tc(&[&r], &|_| None);
+    assert!(
+        ll.lines()
+            .any(|line| line.contains(" = phi i32 ") && line.contains("_deb")),
+        "{name}: merge resumed registers at the continue block"
+    );
     let h = load(&ll, name, tcc as *const () as usize);
     let t = sym(h, DIV_AT);
 

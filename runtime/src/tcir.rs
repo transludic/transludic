@@ -8,7 +8,10 @@
 
 use crate::{Context, FuncFn, machine::CPU};
 
-/// The IR's exit kinds (theseus-jit ir.rs; front.rs's EXIT_SMC is never built in tc mode).
+/// The IR's exit kinds (theseus-jit ir.rs) that reach the runtime from tc code. Never the others:
+/// EXIT_FLOW (tc functions have no fallbacks: llvm.rs tc_check), EXIT_CALL (the compiled code
+/// makes its calls itself), EXIT_TRAP (llvm.rs turns it into the `tcir_trap` call) and front.rs's
+/// 5 to 8 (EXIT_POLL, EXIT_SMC, EXIT_NOTE, EXIT_MODE: the JIT's regions only).
 const EXIT_NEXT: u32 = 0;
 const EXIT_JUMP: u32 = 1;
 const EXIT_RET: u32 = 4;
@@ -38,19 +41,20 @@ const _: () = {
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
 // llvm.rs TC_FPU_*): st[0..8] as f64 bits at 56, st_top's low 32 bits at 120, on every target;
-// the control word (u16) where `tcir_fpu_cw_off` says (st_top is a usize: 130 natively, 126 on
-// wasm32; issue 2427), the condition codes (u16) just before it (llvm.rs TC_FPU_CC_FROM_CW).
+// the condition codes and control word (both u16) follow the pointer-sized st_top.
+// The control word is at 130 on 64-bit targets and 126 on wasm32 (issue 2427).
 const _: () = {
     use crate::fpu::FPU;
     use std::mem::offset_of;
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
     assert!(cfg!(target_endian = "little"));
+    assert!(offset_of!(FPU, st_top) + std::mem::size_of::<usize>() == offset_of!(FPU, cc));
     assert!(offset_of!(FPU, cc) + 2 == offset_of!(FPU, control));
 };
 
-/// The offset of the x87 control word in the CPU (`st`), which differs between targets: the
-/// compiled code (target-independent .ll) reads it from here (theseus-jit llvm.rs).
+/// Control word offset for compatibility with previously translated modules.
+/// New modules derive this from the target pointer size.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static tcir_fpu_cw_off: u64 =
@@ -105,6 +109,14 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
+/// An inlined return-only call checks the same two words as
+/// tcir_recursion_room. The offset can be negative on a 32-bit-only build.
+/// The IR loads the bound directly from interrupt.rs's tcir_max_depth.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_depth_off: i64 =
+    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64;
+
 /// How many further translated calls can enter without a trampoline exit.
 /// A pending interrupt sets the bound to zero.
 ///
@@ -144,6 +156,59 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
     unsafe { callee(st, entry) }
 }
 
+/// A guarded inline body can execute a nested call. Materialize its
+/// skipped frame for the duration of that call. On a redirected return
+/// the inlined wrapper would have processed EXIT_UNWIND in `enter`, even
+/// if the redirect happens to be its caller's continuation.
+///
+/// # Safety
+/// As for `tcir_call_skipped` with one skipped frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call_nested(
+    st: *mut u8,
+    entry: u32,
+    next: u32,
+    callee: unsafe extern "C-unwind" fn(*mut u8, u32) -> u32,
+) -> u32 {
+    let pc = unsafe { tcir_call_skipped(st, entry, 1, callee) };
+    if pc != next {
+        unsafe { ctx_of(st) }.unwinding = true;
+    }
+    pc
+}
+
+/// A tc function whose primary entry has only return exits and cannot
+/// observe Context depth (the translator's `tc_return_leaf` proof). Keep
+/// the trampoline check for every entry. On the primary path the wrapper's
+/// balanced depth changes cancel and the low half is always the RET address.
+#[inline(always)]
+pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return entry;
+    }
+    if entry != func {
+        return call_leaf_side(ctx, entry, func, t);
+    }
+    ctx.cpu.flags = crate::Flags::empty();
+    let mem = ctx.memory.base_ptr();
+    let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
+    assert!(
+        (result >> 32) as u32 == EXIT_RET,
+        "non-RET exit from tc leaf"
+    );
+    result as u32
+}
+
+/// A side entry can have live flags or require dispatch (EXIT_ENTRY).
+#[cold]
+#[inline(never)]
+fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    ctx.depth += 1;
+    let pc = enter(ctx, entry, func, t);
+    ctx.depth -= 1;
+    pc
+}
+
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
 /// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
 /// none at the function's own entry (calls end flag liveness), the Context's with DF clear at
@@ -158,6 +223,22 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
+    finish(ctx, func, r)
+}
+
+/// Complete the non-RET exit of a directly called IR primary entry.
+/// Keep the callee depth active until any dispatch or fault has returned.
+///
+/// # Safety
+/// `st` must be the CPU pointer supplied to the completed function.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_finish(st: *mut u8, func: u32, r: u64) -> u32 {
+    finish(unsafe { ctx_of(st) }, func, r)
+}
+
+#[inline(always)]
+fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
     let (kind, pc) = ((r >> 32) as u32, r as u32);
     match kind {
         EXIT_RET => pc,
@@ -456,6 +537,57 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
     ctx.rep_movs32(size, seg);
 }
 
+/// Can a short DS:ESI -> ES:EDI REP MOVSD use a fixed-size memmove?
+/// Keep segmented or special memory, the null page, address wrap and
+/// forward smearing on the ordinary rep_movs32 path. Even for a bulk
+/// copy, leave a crossing of host pages to the original implementation
+/// so a fault cannot expose a different partially copied prefix.
+///
+/// # Safety
+/// As for `tcir_rep_movs`. The caller committed the pre-copy CPU state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tcir_movsd_bulk(st: *mut u8, count: u32) -> u32 {
+    let ctx = unsafe { ctx_of(st) };
+    let r = &ctx.cpu.regs;
+    if cfg!(any(
+        feature = "seg-bases",
+        feature = "vga_planar",
+        feature = "guest-fold"
+    )) || ctx.cpu.real_mode
+        || ctx.cpu.flags.contains(crate::Flags::DF)
+        || r.ecx != count
+        || !(1..=16).contains(&count)
+    {
+        return 0;
+    }
+    let bytes = 4 * count;
+    let base = ctx.memory.bytes.as_ptr() as usize;
+    let valid = |addr: u32| {
+        addr >= 0x1000
+            && u64::from(addr) + u64::from(bytes) <= (ctx.memory.bytes.len() as u64).min(1 << 32)
+            && (base.wrapping_add(addr as usize) & 4095) + bytes as usize <= 4096
+    };
+    (valid(r.esi) && valid(r.edi) && (r.edi <= r.esi || r.edi - r.esi >= bytes)) as u32
+}
+
+/// Record a completed flat copy before advancing the CPU, just like
+/// rep_movs32. This also invalidates a stale copied-code check (issue 905).
+///
+/// # Safety
+/// As for `tcir_movsd_bulk`, after a successful check and a copy of
+/// exactly ECX dwords, with the pre-copy registers still in the CPU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
+    let ctx = unsafe { ctx_of(st) };
+    let r = &ctx.cpu.regs;
+    let bytes = 4 * r.ecx;
+    ctx.note_copy(r.edi, bytes, r.esi);
+    let r = &mut ctx.cpu.regs;
+    r.esi = r.esi.wrapping_add(bytes);
+    r.edi = r.edi.wrapping_add(bytes);
+    r.ecx = 0;
+}
+
 /// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.
 ///
 /// # Safety
@@ -463,6 +595,20 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_rep_stos(st: *mut u8, size: u32) {
     unsafe { ctx_of(st) }.rep_stos32(size);
+}
+
+/// Is this the exact function and primary entry that dispatch would call?
+/// Misses must still go through dispatch for thunk resolution, code hooks,
+/// forced interpretation, dynamic modules and the ordinary cache fill.
+///
+/// # Safety
+/// As for `ctx_of`.
+#[inline(always)]
+pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
+    use crate::machine::{Target, func_slot};
+    let ctx = unsafe { ctx_of(st) };
+    matches!(ctx.func_cache[func_slot(pc)], (a, Some(Target::Func(g, entry)))
+        if a == pc && entry == pc && std::ptr::fn_addr_eq(f,g)) as u32
 }
 
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,

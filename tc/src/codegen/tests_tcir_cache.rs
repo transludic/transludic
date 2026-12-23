@@ -1,5 +1,5 @@
 //! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
-//! own function, and the key (tcir_build.rs, the generated build.rs) covers every input.
+//! own function and inlined dependencies, and the key (tcir_build.rs, the generated build.rs) covers every input.
 
 use std::time::{Duration, SystemTime};
 
@@ -36,7 +36,7 @@ fn resolve(t: u32) -> Option<String> {
 }
 
 fn texts(rs: &[ir::Region]) -> std::collections::BTreeMap<String, String> {
-    modules(rs, &resolve).collect()
+    modules(rs, &resolve, Default::default()).collect()
 }
 
 /// A module with an IR function asks the runtime whether it may have one (ir_mode.rs: the
@@ -82,19 +82,26 @@ fn modules_one_per_function_by_entry() {
         m.keys().cloned().collect::<Vec<_>>(),
         ["t_1000.ll", "t_2000.ll", "t_3000.ll"]
     );
-    assert!(
-        m["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"),
-        "{}",
-        m["t_2000.ll"]
-    );
-    assert!(!m["t_3000.ll"].contains("tcc_1000"));
+    // A one-call wrapper embeds its leaf privately. The leaf still has
+    // exactly one public entry and can be compiled independently.
+    let wrapper = &m["t_2000.ll"];
+    assert!(wrapper.contains("define internal i64 @t_1000("));
+    assert!(wrapper.contains("call i64 @t_1000("));
+    assert!(!wrapper.contains("tcc_1000"));
+    assert!(!m["t_3000.ll"].contains("t_1000"));
     for (n, t) in &m {
-        assert_eq!(
-            t.matches("\ndefine ").count(),
-            1,
-            "{n}: one function per module"
-        );
+        let public = t
+            .lines()
+            .filter(|l| l.starts_with("define i64 @"))
+            .collect::<Vec<_>>();
+        assert_eq!(public.len(), 1, "{n}: one public function per module");
+        assert!(public[0].starts_with(&format!("define i64 @{}(", n.trim_end_matches(".ll"))));
     }
+    let separate = texts(&[b()]);
+    assert!(separate["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"));
+    let modified = texts(&[region(0x1000, &[0xb8, 2, 0, 0, 0, 0xc3]), b(), c()]);
+    assert_ne!(modified["t_2000.ll"], *wrapper);
+    assert_eq!(modified["t_3000.ll"], m["t_3000.ll"]);
 }
 
 /// Reordering the functions or adding one changes no other function's module, so no other key.
@@ -130,6 +137,25 @@ fn x86_byte_load_workaround_is_target_specific() {
         assert!(cfg.opt_args.iter().all(|s| s != flag));
         assert_eq!(cfg.llc_args.iter().any(|s| s == flag), x86, "{target}");
         assert_eq!(cfg.native_sse().llc_args, cfg.llc_args);
+    }
+}
+
+#[test]
+fn x86_64_flag_sinking_changes_the_object_key() {
+    let current = cfg();
+    let mut previous = current.clone();
+    previous.opt_args[0] = "-O2".into();
+    assert_ne!(current.key(), previous.key());
+    assert_ne!(current.native_sse().key(), previous.native_sse().key());
+    assert!(current.opt_args[0].contains("break-crit-edges,sink,simplifycfg"));
+    assert_eq!(current.llc_args[0], "-O2");
+    for target in [
+        "i686-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "wasm32-unknown-unknown",
+    ] {
+        let other = Config::for_target(target, "", String::new());
+        assert_eq!(other.opt_args[0], "-O2");
     }
 }
 
@@ -318,4 +344,231 @@ fn sse_variant_selected_by_build_target() {
         );
     }
     std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn inline_leaf_cache_dependencies() {
+    let caller = || {
+        region(
+            0x2000,
+            &[
+                0xe8, 0xfb, 0xef, 0xff, 0xff, 0xe8, 0xf6, 0xef, 0xff, 0xff, 0xc3,
+            ],
+        )
+    };
+    let rendered = texts(&[caller(), a(), c()]);
+    let linked = &rendered["t_2000.ll"];
+    assert_eq!(linked.matches("call i64 @t_1000(").count(), 2);
+    assert!(linked.contains("define internal i64 @t_1000("));
+    assert!(rendered["t_1000.ll"].contains("define i64 @t_1000("));
+    assert_eq!(rendered, texts(&[c(), a(), caller()]));
+    let changed = texts(&[caller(), region(0x1000, &[0xb8, 2, 0, 0, 0, 0xc3]), c()]);
+    assert_ne!(linked, &changed["t_2000.ll"]);
+    assert_eq!(rendered["t_3000.ll"], changed["t_3000.ll"]);
+
+    // A call to a different owner or a dispatch target must go through
+    // the same wrapper as an unresolved call without a visible body.
+    for owner in [None, Some("tcc_1001".to_owned())] {
+        let entries = [a(), caller()];
+        let output = modules(&entries, &|_| owner.clone(), Default::default())
+            .collect::<std::collections::HashMap<_, _>>();
+        assert!(!output["t_2000.ll"].contains("call i64 @t_1000("));
+    }
+    let count = |region: &mut ir::Region| {
+        let ops = &mut region.blocks[0].ops;
+        ops.insert(ops.len() - 1, ir::Op::Count([1, 0]));
+        ir::verify(region).unwrap();
+    };
+    for case in 0..6 {
+        let (mut r, mut l) = (caller(), a());
+        match case {
+            0 => l.split = true,
+            1 => l.entries.clear(),
+            2 => count(&mut l),
+            3 => count(&mut r),
+            4 => l = region(0x1000, &[0xe8, 0xfb, 0x1f, 0, 0, 0xc3]),
+            _ => {
+                let Some(ir::Op::Br(ir::Target::Out(exit))) = l.blocks[0].ops.last_mut() else {
+                    panic!("expected ret");
+                };
+                exit.kind = ir::EXIT_GUARD;
+            }
+        }
+        let output = texts(&[r, l]);
+        let caller = &output["t_2000.ll"];
+        assert!(!caller.contains("define internal i64 @t_1000("));
+        if case < 4 {
+            assert!(caller.contains("call i32 @tcc_1000("), "case {case}");
+        } else {
+            // A nested call or guard requires full exit processing.
+            assert!(caller.contains("declare i64 @t_1000("));
+            assert!(caller.contains("call i32 @tcir_finish("));
+        }
+    }
+}
+
+#[test]
+fn inline_tiny_siblings() {
+    // One call each to the two integer leaves. The resolver knows both.
+    let caller = region(
+        0x2000,
+        &[0xe8, 0xfb, 0xef, 0xff, 0xff, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3],
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let linked = |entries: &[ir::Region]| {
+        modules(entries, &resolve, Default::default())
+            .find(|(name, _)| name == "t_2000.ll")
+            .unwrap()
+            .1
+    };
+    let body = linked(&[caller.clone(), a(), c()]);
+    assert_eq!(body, linked(&[c(), a(), caller.clone()]));
+    assert!(body.contains("define internal i64 @t_1000("));
+    assert!(body.contains("define internal i64 @t_3000("));
+    assert_eq!(body.matches("load atomic volatile i32,").count(), 2);
+    assert!(!body.contains("@tcc_"));
+    // Keep the small site eligible if the other target needs a depth frame.
+    let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret
+    let mixed = linked(&[caller, a(), other]);
+    assert!(mixed.contains("define internal i64 @t_1000("));
+    assert!(mixed.contains("declare i64 @t_3000("));
+    assert!(mixed.contains("call i32 @tcir_finish("));
+}
+
+#[test]
+fn pe_abi_flags_only_at_calls_and_returns() {
+    use ir::{Op, P_FLAGS, Target};
+    for mut r in [c(), b()] {
+        let before = texts(&[r.clone()]);
+        let mut chunk = r.clone();
+        chunk.split = true;
+        let old = texts(&[chunk.clone()]);
+        super::tcir::pe_call_flags(&mut chunk);
+        assert_eq!(old, texts(&[chunk]));
+        super::tcir::pe_call_flags(&mut r);
+        ir::verify(&r).unwrap();
+        for block in &r.blocks {
+            let flags = match block.ops.last().unwrap() {
+                Op::Call(c) => c.exit.state[P_FLAGS as usize],
+                Op::Br(Target::Out(x)) if x.kind == ir::EXIT_RET => x.state[P_FLAGS as usize],
+                _ => continue,
+            };
+            assert!(matches!(block.ops[flags as usize], Op::Const(0)));
+        }
+        assert_ne!(before, texts(&[r]));
+    }
+    // add eax, ebx / jmp 0x5000 can carry live flags across a tail jump.
+    let mut jump = region(0x4000, &[0x01, 0xd8, 0xe9, 0xf9, 0x0f, 0, 0]);
+    let before = texts(&[jump.clone()]);
+    super::tcir::pe_call_flags(&mut jump);
+    assert_eq!(before, texts(&[jump]));
+}
+
+#[test]
+fn indirect_leaf_hints() {
+    let caller = || region(0x2000, &[0xff, 0x14, 0x8d, 0, 0x40, 0, 0, 0xc3]); // call [ecx*4+0x4000]
+    let mut image = vec![0; 0x4000];
+    image.extend_from_slice(&0x1000u32.to_le_bytes());
+    let entries = [a(), caller(), c()];
+    let body = |data: &[u8]| {
+        let plan = crate::llvm::Indirect::new(&entries, data, |_| true);
+        modules(&entries, &resolve, plan)
+            .find(|(name, _)| name == "t_2000.ll")
+            .unwrap()
+            .1
+    };
+    let first = body(&image);
+    assert!(first.contains("call i32 @tcic_1000("));
+    assert!(!first.contains("call i32 @tcic_3000("));
+    image.extend_from_slice(&0x3000u32.to_le_bytes());
+    assert!(body(&image).contains("call i32 @tcic_3000("));
+    assert!(!body(&image[..0x4003]).contains("@tcic_"));
+    let cold = crate::llvm::Indirect::new(&entries, &image, |_| false);
+    assert!(cold.targets().is_empty());
+
+    // A vtable's second slot: lea edx,[eax*8+0x4000]; mov ecx,[ebx]; call [ecx+4].
+    let vtable = region(
+        0x2000,
+        &[
+            0x8d, 0x14, 0xc5, 0, 0x40, 0, 0, 0x8b, 0x0b, 0xff, 0x51, 4, 0xc3,
+        ],
+    );
+    let vt = [a(), vtable, c()];
+    let plan = crate::llvm::Indirect::new(&vt, &image, |_| true);
+    assert_eq!(plan.targets(), [0x3000].into());
+
+    // A comparator passed to a direct callee and called via a register.
+    let push = region(0x2000, &[0x68, 0, 0x10, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3]);
+    let callback = region(0x3000, &[0xff, 0xd3, 0xc3]);
+    let rs = [a(), push, callback];
+    let plan = crate::llvm::Indirect::new(&rs, &[], |_| true);
+    assert_eq!(plan.targets(), [0x1000].into());
+}
+
+#[test]
+fn method_initializer_hints() {
+    let hints = |code: &[u8], image: &[u8]| {
+        let rs = [a(), region(0x2000, code), c()];
+        crate::llvm::Indirect::new(&rs, image, |_| true).targets()
+    };
+    // mov [eax],0x4000 / mov edx,[ebp] / call [edx+4] / ret
+    let table = [0xc7, 0, 0, 0x40, 0, 0, 0x8b, 0x55, 0, 0xff, 0x52, 4, 0xc3];
+    let mut image = vec![0; 0x4004];
+    image[0x4000..].copy_from_slice(&0x3000u32.to_le_bytes());
+    image.extend_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(hints(&table, &image), [0x1000].into());
+    assert!(hints(&table, &image[..0x4007]).is_empty());
+    // A base near UINT_MAX cannot wrap around to an unrelated slot.
+    let mut wrap = table;
+    wrap[2..6].copy_from_slice(&0xffff_fffcu32.to_le_bytes());
+    assert!(hints(&wrap, &0x1000u32.to_le_bytes()).is_empty());
+
+    // mov [esi+8],0x1000 / mov [esi+4],0x3000 / call [eax+8] / ret
+    let slots = [
+        0xc7, 0x46, 8, 0, 0x10, 0, 0, 0xc7, 0x46, 4, 0, 0x30, 0, 0, 0xff, 0x50, 8, 0xc3,
+    ];
+    assert_eq!(hints(&slots, &[]), [0x1000].into());
+}
+
+#[test]
+fn stack_callback_hints() {
+    // Pass a function pointer through two wrappers. The first gets it
+    // from ESP, the second from EBP. The last call reads a frame slot.
+    let push = region(0x2000, &[0x68, 0, 0x10, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0xc3]);
+    let first = region(0x3000, &[0xff, 0x74, 0x24, 4, 0xe8, 0xf7, 0x0f, 0, 0, 0xc3]);
+    let second = region(0x4000, &[0xff, 0x75, 8, 0xe8, 0xf8, 0x0f, 0, 0, 0xc3]);
+    let callback = region(0x5000, &[0xff, 0x55, 8, 0xc3]);
+    let body = |rs: &[ir::Region]| {
+        let plan = crate::llvm::Indirect::new(rs, &[], |_| true);
+        modules(rs, &resolve, plan)
+            .find(|(name, _)| name == "t_5000.ll")
+            .unwrap()
+            .1
+    };
+    let mut entries = [a(), push, first, second, callback];
+    let expected = body(&entries);
+    assert!(expected.contains("call i32 @tcic_1000("));
+    assert!(expected.contains("call i32 @tcir_dispatch("));
+    entries.reverse();
+    assert_eq!(expected, body(&entries));
+    // Two different callers can pass different comparators to the
+    // same sorting wrapper. Keep both hints through the second wrapper.
+    let mut pair = entries.to_vec();
+    pair.push(region(0x6000, &[0xc3]));
+    pair.push(region(
+        0x7000,
+        &[0x68, 0, 0x60, 0, 0, 0xe8, 0xf6, 0xbf, 0xff, 0xff, 0xc3],
+    ));
+    let both = body(&pair);
+    assert!(both.contains("call i32 @tcic_1000("));
+    assert!(both.contains("call i32 @tcic_6000("));
+    pair.reverse();
+    assert_eq!(both, body(&pair));
+    // A load through EAX gives no stack forwarding hint.
+    entries[1] = region(0x4000, &[0xff, 0x70, 8, 0xe8, 0xf8, 0x0f, 0, 0, 0xc3]);
+    assert!(!body(&entries).contains("@tcic_"));
+    // A direct callee may also call through a displaced ESP without forwarding.
+    entries[2] = region(0x3000, &[0xff, 0x94, 0x24, 0x20, 1, 0, 0, 0xc3]);
+    let plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    assert_eq!(plan.targets(), [0x1000].into());
 }

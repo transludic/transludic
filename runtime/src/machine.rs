@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
-use crate::codemap::{self, Index};
+use crate::codemap::Lookup;
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
@@ -102,6 +102,38 @@ impl Default for BlockCache {
     }
 }
 
+#[test]
+fn indirect_cache_keeps_block_and_function_continuations_distinct() {
+    const FUNC: u32 = 0x1110;
+    const BLOCK: u32 = 0x1210;
+    assert_eq!(BlockCache::slot(FUNC), BlockCache::slot(BLOCK));
+    let mut ctx = crate::test_context();
+    ctx.funcs = &[(FUNC, |_, _| BLOCK)];
+    ctx.blocks = &[(BLOCK, Context::return_from_x86)];
+    for _ in 0..2 {
+        let entry = ctx.indirect32(FUNC);
+        assert!(std::ptr::fn_addr_eq(entry.0, Context::enter_func as ContFn));
+        assert_eq!(entry.1, FUNC);
+        assert!(ctx.cache.borrow_mut().get(FUNC).is_some());
+        assert!(ctx.cache.borrow_mut().get(BLOCK).is_none());
+        assert_eq!(ctx.try_indirect32(FUNC).unwrap().1, FUNC);
+
+        // A segmented jump to the block evicts the function. A flat
+        // jump to the same address must hit that block continuation.
+        let segmented = ctx.indirect16(SegOfs::new(0x120, 0x10));
+        assert!(ctx.cache.borrow_mut().get(BLOCK).is_some());
+        assert!(ctx.cache.borrow_mut().get(FUNC).is_none());
+        for block in [segmented, ctx.indirect32(BLOCK)] {
+            assert!(std::ptr::fn_addr_eq(
+                block.0,
+                Context::return_from_x86 as ContFn
+            ));
+            assert_eq!(block.1, 0);
+        }
+        assert!(ctx.try_indirect32(0).is_none());
+    }
+}
+
 /// With the x64 feature: `repr(C)`, in the order rustc chose for main's (32-bit only) Context
 /// in wasm, with the 64-bit state last: what 32-bit code touches on every call (`cpu`,
 /// `depth`, the dispatch cache) stays at main's offsets. Rustc's own order put `cpu64` among
@@ -194,7 +226,6 @@ pub fn set_follow_thunks(on: bool) {
     FOLLOW_THUNKS.store(on, Ordering::Relaxed);
 }
 
-/// Code indexes of `Context::funcs` and `Context::blocks` (codemap.rs).
 /// Translated code a thread must get ready before it first enters it: `hook(addr)` runs before
 /// a thread's first call into [lo, hi) through each of its function-cache slots (set_code_hook).
 static CODE_HOOK: OnceLock<(u32, u32, fn(u32))> = OnceLock::new();
@@ -207,26 +238,27 @@ pub fn set_code_hook(lo: u32, hi: u32, hook: fn(u32)) {
     let _ = CODE_HOOK.set((lo, hi, hook));
 }
 
-static FUNCS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
-static BLOCKS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
+/// Shared indexes for the sorted code tables.
+static FUNCS_INDEX: Lookup = Lookup::new();
+static BLOCKS_INDEX: Lookup = Lookup::new();
 
 /// Cache slot of an address. Function entries are mostly 16-byte aligned, but builtins are
 /// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
 /// hashing), or neighbours share a slot and evict each other on every call.
 #[inline(always)]
-fn func_slot(addr: u32) -> usize {
+pub(crate) fn func_slot(addr: u32) -> usize {
     (addr.wrapping_mul(0x9E37_79B1) >> (32 - FUNC_CACHE.trailing_zeros())) as usize
 }
 
 impl Context {
     /// Given an address (jump target), look up the Cont registered for it.
     pub fn indirect16(&self, addr: SegOfs) -> Cont {
-        self.indirect(addr.abs(), || format!("{addr}"))
+        self.indirect(addr.abs(), move || format!("{addr}"))
     }
 
     /// Given an address (jump target), look up the Cont registered for it.
     pub fn indirect32(&self, addr: u32) -> Cont {
-        self.indirect(addr, || format!("{addr:x}"))
+        self.indirect(addr, move || format!("{addr:x}"))
     }
 
     /// `indirect32` for an address that may not be code: None instead of the panic (a callback
@@ -252,15 +284,24 @@ impl Context {
 
     /// Given an address (jump target), look up the Cont registered for it.
     fn indirect(&self, addr: u32, addr_str: impl FnOnce() -> String) -> Cont {
+        if addr != 0
+            && let Some(cont) = self.cache.borrow_mut().get(addr)
+        {
+            return cont;
+        }
+        self.indirect_miss(addr, addr_str)
+    }
+
+    /// Keep lookup, code validation and diagnostics off cached jumps.
+    #[cold]
+    #[inline(never)]
+    fn indirect_miss(&self, addr: u32, addr_str: impl FnOnce() -> String) -> Cont {
         if addr == 0 {
             self.dump();
             crate::note_failure("unknown-addr", 0);
             panic!("jmp to null ptr");
         }
         let mut cache = self.cache.borrow_mut();
-        if let Some(cont) = cache.get(addr) {
-            return cont;
-        }
         let cont = if let Some(b) = self.find_block(addr) {
             Cont(b, 0)
         } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
@@ -286,7 +327,7 @@ impl Context {
 
     /// The block-mode block or builtin at `addr` (codemap.rs).
     pub fn find_block(&self, addr: u32) -> Option<ContFn> {
-        let i = match codemap::index_of(&BLOCKS_INDEX, self.blocks) {
+        let i = match BLOCKS_INDEX.index_of(self.blocks) {
             Some(index) => index.find(addr, |i| self.blocks[i].0)?,
             None => self.blocks.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
         };
@@ -310,7 +351,7 @@ impl Context {
 
     /// `find_func`, dropped functions included.
     pub fn find_func_raw(&self, addr: u32) -> Option<FuncFn> {
-        let i = match codemap::index_of(&FUNCS_INDEX, self.funcs) {
+        let i = match FUNCS_INDEX.index_of(self.funcs) {
             Some(index) => index.find(addr, |i| self.funcs[i].0)?,
             None => self.funcs.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
         };

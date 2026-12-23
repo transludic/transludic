@@ -62,10 +62,10 @@ fn thread_objects() -> Vec<ThreadObject> {
 
 fn heaps() -> Vec<HeapStat> {
     let k = crate::kernel32::lock();
-    std::iter::once((k.process_heap.addr, &k.process_heap))
-        .chain(k.heaps.iter().map(|(a, h)| (*a, h)))
-        .map(|(addr, h)| HeapStat {
-            addr,
+    std::iter::once(&k.process_heap)
+        .chain(k.heaps.values())
+        .map(|h| HeapStat {
+            addr: h.addr,
             desc: h.desc().to_string(),
             stats: h.stats(),
             segments: h.segments(),

@@ -1,0 +1,867 @@
+//! Guest addresses are computed modulo 2^32. Share the host pointer only
+//! where the guest additions are proved not to cross zero.
+use super::*;
+use std::collections::BTreeMap;
+
+#[path = "llvm_scalar.rs"]
+mod scalar;
+
+/// A block parameter and an i32 displacement, with the same wrapping
+/// semantics as the guest. Ignore dynamic indices and non-affine terms.
+pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
+    let mut offset = 0i32;
+    loop {
+        match ops[v as usize] {
+            Op::Param(k) => return Some((k, offset)),
+            Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) => {
+                let Op::Const(c) = ops[c as usize] else {
+                    return None;
+                };
+                offset = if op == Bin::Add {
+                    offset.wrapping_add(c as i32)
+                } else {
+                    offset.wrapping_sub(c as i32)
+                };
+                v = base;
+            }
+            _ => return None,
+        }
+    }
+}
+
+const MIN_ACCESSES: usize = 5;
+
+fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
+    repeated_ranges(b, MIN_ACCESSES)
+}
+
+fn repeated_ranges(b: &Block, minimum: usize) -> BTreeMap<u32, (i32, i32, usize)> {
+    let mut ranges = all_ranges(b);
+    // Amortise the check over several distinct accesses.
+    ranges.retain(|_, (lo, hi, count)| *count >= minimum && *lo < *hi);
+    ranges
+}
+
+fn all_ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
+    let mut ranges = BTreeMap::new();
+    for op in &b.ops {
+        let a = match *op {
+            Op::X87(
+                X87::LoadF64(a)
+                | X87::StoreF64(a)
+                | X87::Arith(_, _, FSrc::Mem64(a))
+                | X87::Com(FSrc::Mem64(a)),
+            )
+            | Op::Load { addr: a, .. }
+            | Op::Store { addr: a, .. } => a,
+            _ => continue,
+        };
+        if let Some((k, offset)) = displacement(&b.ops, a) {
+            let (lo, hi, count) = ranges.entry(k).or_insert((offset, offset, 0));
+            *lo = offset.min(*lo);
+            *hi = offset.max(*hi);
+            *count += 1;
+        }
+    }
+    ranges
+}
+
+/// Amortize a single ESP guard over a wrapper that both saves registers
+/// and accesses arguments. Other bases would require additional checks.
+pub(super) fn stack_frame(b: &Block) -> bool {
+    let ranges = ranges(b);
+    ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Frame {
+    Check { lo: i32, hi: i32 },
+    Offset { root: usize, delta: i32 },
+}
+
+/// Share one ESP check among blocks with the same stack frame. Only a
+/// guarded Fixed function has a single primary entry. Every continuation
+/// starts over, even if another predecessor reaches it with a known ESP.
+pub(super) fn frames(r: &Region, entry: usize, loops: &[Option<Loop>]) -> Vec<Option<Frame>> {
+    const ESP: usize = 6;
+    if r.blocks.len() < 2 {
+        return Vec::new();
+    }
+    let bounds: Vec<_> = r
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if loops[i].is_some() || !r.entries.contains(&(b.pc, i as B)) {
+                return None;
+            }
+            // An isolated access can share another block's guard.
+            let &(lo, hi, n) = all_ranges(b).get(&(ESP as u32))?;
+            Some((lo.min(0), hi.max(0), n >= MIN_ACCESSES && lo < hi))
+        })
+        .collect();
+    if !bounds.iter().flatten().any(|&(_, _, guarded)| guarded) {
+        return Vec::new();
+    }
+    // A block starts unvisited. Its first incoming edge can provide a
+    // proof. Disagreement permanently drops it, in which case the block
+    // can still start a new frame with its own check.
+    let mut input = vec![None::<Option<(usize, i32)>>; r.blocks.len()];
+    let mut work = vec![(entry, None)];
+    while let Some((i, incoming)) = work.pop() {
+        let known = match input[i] {
+            None => incoming,
+            Some(old) if old.is_none() || old == incoming => continue,
+            _ => None,
+        };
+        input[i] = Some(known);
+        let base = known.or_else(|| bounds[i].map(|_| (i, 0i32)));
+        let ops = &r.blocks[i].ops;
+        for op in ops {
+            match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+                    let next = base.and_then(|(root, offset)| {
+                        let (k, step) = displacement(ops, e.args[ESP])?;
+                        (k as usize == ESP).then_some((root, offset.wrapping_add(step)))
+                    });
+                    work.push((e.to as usize, next));
+                }
+                Op::Call(c) => {
+                    if let Some(to) = c.cont {
+                        work.push((to as usize, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // A smaller block can start a frame when a descendant's existing
+    // guard can be moved up to cover earlier stack traffic. Require
+    // at least one existing guard in the group.
+    let mut guarded = vec![false; r.blocks.len()];
+    for (i, state) in input.iter().enumerate() {
+        if let Some((lo, hi, true)) = bounds[i] {
+            let (root, delta) = state.flatten().unwrap_or((i, 0));
+            if delta.checked_add(lo).is_some() && delta.checked_add(hi).is_some() {
+                guarded[root] = true;
+            }
+        }
+    }
+    let mut frames = vec![None; r.blocks.len()];
+    for (i, state) in input.into_iter().enumerate() {
+        let (Some(Some((root, delta))), Some((lo, hi, _))) = (state, bounds[i]) else {
+            continue;
+        };
+        if !guarded[root] {
+            continue;
+        }
+        let (Some(begin), Some(end)) = (delta.checked_add(lo), delta.checked_add(hi)) else {
+            continue;
+        };
+        let (start, last, _) = bounds[root].unwrap();
+        let Frame::Check { lo, hi } = frames[root].get_or_insert(Frame::Check {
+            lo: start,
+            hi: last,
+        }) else {
+            unreachable!()
+        };
+        *lo = (*lo).min(begin);
+        *hi = (*hi).max(end);
+        frames[i] = Some(Frame::Offset { root, delta });
+    }
+    frames
+}
+
+/// A counted self loop whose existing wrap checks can share one bound.
+/// Single-base checks are cheap locally. Hoist those only for loops
+/// with a long, statically known trip count.
+pub(super) struct Loop {
+    count: u32,
+    version: Version,
+    bounds: Bounds,
+    scalar: Option<scalar::Scalar>,
+    forwarded: BTreeMap<usize, V>,
+    spill: Option<(u32, i32)>,
+    pub(super) unroll_bytes: bool,
+}
+
+enum Version {
+    Original,
+    Reuse { ordinary: B },
+    Ordinary { source: usize },
+}
+
+#[derive(Clone)]
+enum Bounds {
+    // A single envelope, relative to the predecessor's register.
+    Shared { root: u32, span: Span },
+    // Independent advancing pointers, using the incoming edge's values.
+    Streams(BTreeMap<u32, Span>),
+}
+
+#[derive(Clone)]
+struct Span {
+    lo: i32,
+    hi: i32,
+    stride: i32,
+}
+
+fn advancing(block: &Block, back: &Edge, minimum: usize) -> BTreeMap<u32, Span> {
+    repeated_ranges(block, minimum)
+        .into_iter()
+        .filter_map(|(k, (lo, hi, _))| {
+            let (root, stride) = displacement(&block.ops, back.args[k as usize])?;
+            (root == k && stride > 0).then_some((
+                k,
+                Span {
+                    lo: lo.min(0),
+                    hi: hi.max(0),
+                    stride,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn loops(r: &Region, entry: usize) -> (Vec<Option<Loop>>, Option<Region>) {
+    let mut incoming = vec![None; r.blocks.len()];
+    let mut exclude = vec![false; r.blocks.len()];
+    exclude[entry] = true;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize != i => {
+                    let to = e.to as usize;
+                    exclude[to] |= incoming[to].replace((b, e)).is_some();
+                }
+                // Continuations reload arbitrary state and bypass ordinary edges.
+                Op::Call(c) => {
+                    if let Some(to) = c.cont {
+                        exclude[to as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut plans: Vec<_> = incoming
+        .into_iter()
+        .enumerate()
+        .map(|(i, pred)| {
+            if exclude[i] {
+                return None;
+            }
+            let (from, edge) = pred?;
+            loop_range(r, i, from, edge)
+        })
+        .collect();
+    let copies = ordinary_copies(r, &mut plans);
+    (plans, copies)
+}
+
+/// A guest load is not invariant across another thread's writes. Keep the
+/// address proof and the fixed x87 stack in both versions, but issue each
+/// memory operation in guest order in the ordinary version. Copy only the
+/// loop block, not the surrounding graph or the multi-entry fallback.
+fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> {
+    let mut copies = None;
+    for (i, b) in r.blocks.iter().enumerate() {
+        let Some(plan) = &plans[i] else { continue };
+        if plan.scalar.is_none() && plan.forwarded.is_empty() {
+            continue;
+        }
+        // Never duplicate a second guard's unique incoming edge, a call
+        // continuation or a jump-table dispatch with per-edge recovery.
+        let simple = b.ops.iter().all(|op| match op {
+            Op::BrIf(_, Target::Block(e)) => e.to as usize == i && e.poll.is_none(),
+            Op::Br(Target::Block(e)) => plans[e.to as usize].is_none(),
+            Op::BrIf(..) | Op::Call(_) => false,
+            _ => true,
+        });
+        let plan = plans[i].as_mut().unwrap();
+        if !simple {
+            plan.version = Version::Ordinary { source: i };
+            plan.scalar = None;
+            plan.forwarded.clear();
+            plan.spill = None;
+            continue;
+        }
+        let copy = copies.get_or_insert_with(|| r.clone());
+        let ordinary = copy.blocks.len() as B;
+        let mut block = b.clone();
+        for op in &mut block.ops {
+            if let Op::BrIf(_, Target::Block(e)) = op {
+                e.to = ordinary;
+            }
+        }
+        copy.blocks.push(block);
+        plan.version = Version::Reuse { ordinary };
+        let plain = Loop {
+            count: plan.count,
+            bounds: plan.bounds.clone(),
+            version: Version::Ordinary { source: i },
+            scalar: None,
+            forwarded: BTreeMap::new(),
+            unroll_bytes: false,
+            spill: None,
+        };
+        plans.push(Some(plain));
+    }
+    copies
+}
+
+fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
+    let b = &r.blocks[i];
+    let mut back = None;
+    for op in &b.ops {
+        match op {
+            Op::BrIf(c, Target::Block(e)) if e.to as usize == i && back.is_none() => {
+                back = Some((*c, e))
+            }
+            Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize == i => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let (c, e) = back?;
+    let Op::Bin(Bin::Ne, next, zero) = b.ops[c as usize] else {
+        return None;
+    };
+    let (count, -1) = displacement(&b.ops, next)? else {
+        return None;
+    };
+    if !matches!(b.ops[zero as usize], Op::Const(0))
+        || e.args[count as usize] != next
+        || !r.entries.contains(&(b.pc, i as B))
+    {
+        return None;
+    }
+    shared_range(b, from, edge, e, count).or_else(|| {
+        if !b.ops.iter().any(|op| matches!(op, Op::X87(X87::Arith(..)))) {
+            return None;
+        }
+        let streams = advancing(b, e, 3);
+        // One base can be cheaper to check directly on each trip.
+        if streams.len() < 2 {
+            return None;
+        }
+        let scalar = scalar::Scalar::analyze(&b.ops, e, &streams);
+        Some(Loop {
+            count,
+            version: Version::Original,
+            bounds: Bounds::Streams(streams),
+            scalar,
+            forwarded: BTreeMap::new(),
+            unroll_bytes: false,
+            spill: None,
+        })
+    })
+}
+
+fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> Option<Loop> {
+    let bases = ranges(b);
+    if bases.len() < 2
+        && !matches!(
+            from.ops[edge.args[count as usize] as usize],
+            Op::Const(16..)
+        )
+    {
+        return None;
+    }
+    // Pure byte loops expose several dependent operations per iteration.
+    // Amortize the pointer update after removing the per-trip range guard.
+    // Bound code growth and leave loops with stores, polls and helpers alone.
+    let unroll_bytes = bases.len() == 1
+        && b.ops.len() <= 384
+        && b.ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Param(_)
+                    | Op::Const(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Select(..)
+                    | Op::Load { size: 1, .. }
+                    | Op::Br(Target::Block(Edge { poll: None, .. }))
+                    | Op::BrIf(_, Target::Block(Edge { poll: None, .. }))
+            )
+        });
+    // All initial pointer values are displacements of the same predecessor
+    // parameter. Include the bases themselves, since guest_ptr widens them
+    // before adding each field offset. Mixed directions need two bounds.
+    let mut root = None;
+    let (mut lo, mut hi, mut stride) = (0, 0, 0i32);
+    let mut paths = BTreeMap::new();
+    for (k, (first, last, _)) in bases {
+        let (reg, step) = displacement(&b.ops, e.args[k as usize])?;
+        let (base, offset) = displacement(&from.ops, edge.args[k as usize])?;
+        if reg != k
+            || *root.get_or_insert(base) != base
+            || (step != 0 && stride != 0 && step.signum() != stride.signum())
+        {
+            return None;
+        }
+        paths.insert(k, (offset, step));
+        lo = lo.min(offset.checked_add(first.min(0))?);
+        hi = hi.max(offset.checked_add(last.max(0))?);
+        if step.unsigned_abs() > stride.unsigned_abs() {
+            stride = step;
+        }
+    }
+    let mut plan = Loop {
+        count,
+        version: Version::Original,
+        scalar: None,
+        bounds: Bounds::Shared {
+            root: root?,
+            span: Span { lo, hi, stride },
+        },
+        unroll_bytes,
+        forwarded: BTreeMap::new(),
+        spill: None,
+    };
+    forward_loads(&b.ops, &paths, e, &mut plan);
+    Some(plan)
+}
+
+/// The entry check proves every starting address is root + first + t*step
+/// without wrap. Two byte ranges that start disjoint and move apart remain
+/// disjoint in every trip. Reuse within one trip only, never across a back edge.
+fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>, back: &Edge, plan: &mut Loop) {
+    let address = |v| {
+        let (k, disp) = displacement(ops, v)?;
+        let &(start, step) = paths.get(&k)?;
+        Some((i64::from(start) + i64::from(disp), step))
+    };
+    let mut seen = BTreeMap::new();
+    // One extra invariant qword (typically an x87 spill) can be checked
+    // against the same envelope. Count only reuses across stores, since
+    // LLVM already eliminates adjacent reloads.
+    let mut spill = None;
+    let mut cached = None;
+    let mut crossed_store = false;
+    let mut reloads = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if x87win::barrier(op) {
+            seen.clear();
+            cached = None;
+            continue;
+        }
+        match *op {
+            Op::X87(
+                X87::LoadF64(a) | X87::Arith(_, _, FSrc::Mem64(a)) | X87::Com(FSrc::Mem64(a)),
+            ) => {
+                if let Some(key) = address(a) {
+                    let prev = *seen.entry(key).or_insert(i as V);
+                    if prev != i as V {
+                        plan.forwarded.insert(i, prev);
+                    }
+                } else if let Some(slot @ (k, _)) = displacement(ops, a)
+                    && displacement(ops, back.args[k as usize]) == Some((k, 0))
+                    && *spill.get_or_insert(slot) == slot
+                {
+                    if let Some(prev) = cached
+                        && crossed_store
+                    {
+                        reloads.push((i, prev));
+                    }
+                    cached.get_or_insert(i as V);
+                    crossed_store = false;
+                }
+            }
+            Op::X87(X87::StoreF64(a)) | Op::Store { addr: a, .. } => {
+                let size = match *op {
+                    Op::Store { size, .. } => i64::from(size),
+                    _ => 8,
+                };
+                if let Some((dst, inc)) = address(a) {
+                    if size > 8 {
+                        cached = None;
+                    }
+                    crossed_store = true;
+                    seen.retain(|&(src, step), _| {
+                        (src + 8 <= dst && step <= inc) || (dst + size <= src && inc <= step)
+                    });
+                } else {
+                    seen.clear();
+                    cached = None;
+                }
+            }
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Load { .. }
+            | Op::LoadState(_)
+            | Op::StoreState(..)
+            | Op::X87(
+                X87::Arith(..)
+                | X87::Pop
+                | X87::PushSt(_)
+                | X87::SetSt(_)
+                | X87::Un(_)
+                | X87::Xch(_),
+            ) => {}
+            _ => {
+                seen.clear();
+                cached = None;
+            }
+        }
+    }
+    if reloads.len() >= 2
+        && let Bounds::Shared { span, .. } = &plan.bounds
+        && span.stride >= 0
+        && span.hi.abs_diff(span.lo) <= u32::MAX - 15
+    {
+        plan.spill = spill;
+        plan.forwarded.extend(reloads);
+    }
+}
+
+impl Lx<'_> {
+    /// On a balanced x87 fast loop there is a preheader and an exact
+    /// fallback in the same function. For a countdown, guard each
+    /// advancing stream once, with the same biased span as check_loop_entry.
+    pub(super) fn local_ranges(&mut self, id: &str, cond: V, back: &Edge) -> Option<()> {
+        let bi = self.bi;
+        let block = &self.r.blocks[bi];
+        let ops = &block.ops;
+        let counted = (|| {
+            let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
+                return None;
+            };
+            let (counter, -1) = displacement(ops, next)? else {
+                return None;
+            };
+            (matches!(ops[zero as usize], Op::Const(0)) && back.args[counter as usize] == next)
+                .then_some(counter)
+        })();
+        let mut streams = BTreeMap::new();
+        if counted.is_some() {
+            streams = advancing(block, back, 4);
+        }
+        // A stationary base, e.g. the stack pointer for local spills,
+        // needs no trip-count proof. Guard once for all iterations.
+        for (k, (lo, hi, _)) in ranges(block) {
+            if displacement(ops, back.args[k as usize]) == Some((k, 0)) {
+                streams.insert(
+                    k,
+                    Span {
+                        lo: lo.min(0),
+                        hi: hi.max(0),
+                        stride: 0,
+                    },
+                );
+            }
+        }
+        if streams.is_empty() {
+            return None;
+        }
+        let count = counted.map_or_else(|| "1".to_string(), |k| format!("%b{bi}_p{k}"));
+        let ok = self.stream_check(id, &streams, &count, None);
+        for &k in streams.keys() {
+            self.linear_bases |= 1 << k;
+        }
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ok}, label %{id}body, label %{id}slow, !prof !5"
+        );
+        Some(())
+    }
+
+    /// Include the current base as well as each displacement so widening
+    /// a wrapping induction variable never changes the guest address.
+    /// Independent bounds ensure linear addresses, not disjoint memory.
+    fn stream_check(
+        &mut self,
+        id: &str,
+        streams: &BTreeMap<u32, Span>,
+        count: &str,
+        incoming: Option<&Edge>,
+    ) -> String {
+        let mut ok = String::from("true");
+        for (&k, &Span { lo, hi, stride }) in streams {
+            let base = match incoming {
+                Some(e) => self.val(e.args[k as usize]),
+                None => format!("%b{}_p{k}", self.bi),
+            };
+            let limit = u32::MAX - hi.abs_diff(lo);
+            let tag = format!("%{id}stream{k}");
+            let _ = writeln!(
+                self.body,
+                "  {tag}n = sub i32 {count}, 1
+  {tag}last = zext i32 {tag}n to i64
+  {tag}lower = add i32 {base}, {lo}
+  {tag}start = zext i32 {tag}lower to i64
+  {tag}size = mul i64 {tag}last, {stride}
+  {tag}end = add i64 {tag}start, {tag}size
+  {tag}fits = icmp ule i64 {tag}end, {limit}
+  {tag}ok = and i1 {ok}, {tag}fits"
+            );
+            ok = format!("{tag}ok");
+        }
+        ok
+    }
+
+    pub(super) fn ordinary_source(&self) -> Option<usize> {
+        match self.loops.get(self.bi)?.as_ref()?.version {
+            Version::Ordinary { source } => Some(source),
+            _ => None,
+        }
+    }
+
+    /// Preserve the original accesses through LLVM's own LICM, DSE and
+    /// vectorization as well. CPU-private state needs no such restriction.
+    pub(super) fn guest_volatile(&self) -> &'static str {
+        if self.preserve_accesses || self.spill_slow || self.ordinary_source().is_some() {
+            "volatile "
+        } else {
+            ""
+        }
+    }
+
+    pub(super) fn redundant_store(&self, i: usize) -> bool {
+        self.loops
+            .get(self.bi)
+            .and_then(Option::as_ref)
+            .and_then(|plan| plan.scalar.as_ref())
+            .is_some_and(|slot| slot.redundant_store(i))
+    }
+
+    pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
+        let plan = self.loops.get(self.bi)?.as_ref()?;
+        if let Some(value) = plan
+            .scalar
+            .as_ref()
+            .and_then(|slot| slot.forwarded(i, self.bi))
+        {
+            return Some(value);
+        }
+        let source = *plan.forwarded.get(&i)?;
+        // The raw SSA load is available only inside one straight-line
+        // run of a Fixed block. A cloned window has its own value names.
+        assert!(self.fast.is_empty() && (source as usize) < i);
+        assert!(
+            !self.r.blocks[self.bi].ops[source as usize..i]
+                .iter()
+                .any(x87win::barrier)
+        );
+        Some(format!("{}src", self.val(source)))
+    }
+
+    /// At trip t all addresses are within [root + lo, root + hi] extended
+    /// by t * |stride| in the stride direction. Bias the first endpoint
+    /// into [0, MAX - width], measuring from MAX for descending loops.
+    /// Bias wrap itself gives a value above the allowed interval. The
+    /// last trip has unsigned index (count - 1) mod 2^32, even for count
+    /// zero. The widened product plus the bias always fits in u64.
+    fn shared_check(&mut self, tag: &str, count: &str, root: u32, span: &Span) -> String {
+        let base = format!("%b{}_p{}", self.bi, root);
+        let bias = if span.stride < 0 {
+            format!("sub i32 {}, {base}", !span.hi)
+        } else {
+            format!("add i32 {base}, {}", span.lo)
+        };
+        let width = span.hi.abs_diff(span.lo);
+        let limit = u32::MAX - width;
+        let step = span.stride.unsigned_abs();
+        let _ = writeln!(
+            self.body,
+            "  %{tag}_n = sub i32 {count}, 1\n  %{tag}_last = zext i32 %{tag}_n to i64\n  %{tag}_low = {bias}\n  %{tag}_base = zext i32 %{tag}_low to i64\n  %{tag}_delta = mul i64 %{tag}_last, {step}\n  %{tag}_end = add i64 %{tag}_base, %{tag}_delta\n  %{tag}_fits = icmp ule i64 %{tag}_end, {limit}"
+        );
+        format!("%{tag}_fits")
+    }
+
+    fn reuse_check(&mut self, plan: &Loop, tag: &str, e: &Edge) -> String {
+        let _ = writeln!(
+            self.body,
+            "  %{tag}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
+        );
+        let turns = format!("%{tag}_turns");
+        if let Some(slot) = &plan.scalar {
+            return slot.check(self, tag, e, turns);
+        }
+        if let (Some((k, offset)), Bounds::Shared { span, .. }) = (plan.spill, &plan.bounds) {
+            // A qword can overlap a store of up to eight bytes when its
+            // start lies in [low - 7, high + delta + 7]. The biased unsigned
+            // distance tests both ends, including wrap. The tighter limit
+            // guarantees delta + width fits u32 before truncation.
+            let ptr = self.val(e.args[k as usize]);
+            let last = offset.wrapping_add(7);
+            let width = span.hi.abs_diff(span.lo) + 15;
+            let limit = u32::MAX - width;
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_spill = add i32 {ptr}, {last}
+  %{tag}_dist = sub i32 %{tag}_spill, %{tag}_low
+  %{tag}_span = add i64 %{tag}_delta, {width}
+  %{tag}_size = trunc i64 %{tag}_span to i32
+  %{tag}_apart = icmp uge i32 %{tag}_dist, %{tag}_size
+  %{tag}_room = icmp ule i64 %{tag}_end, {limit}
+  %{tag}_safe = and i1 %{tag}_room, %{tag}_apart
+  %{tag}_reuse = and i1 %{tag}_safe, {turns}"
+            );
+            return format!("%{tag}_reuse");
+        }
+        turns
+    }
+
+    pub(super) fn check_loop_entry(&mut self, e: &Edge) {
+        let to = e.to as usize;
+        if to == self.bi {
+            return;
+        }
+        let Some(Some(plan)) = self.loops.get(to) else {
+            return;
+        };
+        let count = self.val(e.args[plan.count as usize]);
+        let tag = format!("range{to}");
+        let fits = match &plan.bounds {
+            Bounds::Streams(streams) => self.stream_check(&tag, streams, &count, Some(e)),
+            Bounds::Shared { root, span } => self.shared_check(&tag, &count, *root, span),
+        };
+        let _ = writeln!(
+            self.body,
+            "  br i1 {fits}, label %{tag}_ok, label %{tag}_wrap, !prof !5"
+        );
+        self.label(format!("{tag}_wrap"));
+        self.commit_state(&e.args);
+        vec_copy(&mut self.body, self.vmask, false, &tag);
+        let _ = writeln!(
+            self.body,
+            "  %{tag}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{tag}_resume",
+            self.r.pc, self.r.blocks[to].pc as i32
+        );
+        self.label(format!("{tag}_ok"));
+        if let Version::Reuse { ordinary } = plan.version {
+            let reuse = self.reuse_check(plan, &tag, e);
+            let _ = writeln!(
+                self.body,
+                "  br i1 {reuse}, label %{tag}_serial, label %{tag}_ordinary, !prof !5"
+            );
+            self.label(format!("{tag}_ordinary"));
+            self.edge(ordinary, e.args.iter().map(|&a| self.val(a)).collect());
+            self.label(format!("{tag}_serial"));
+        }
+        if let Some(slot) = &plan.scalar {
+            slot.load(&mut self.body, &tag);
+        }
+    }
+
+    /// Several memory operands with one base can share an address calculation
+    /// if their displacements don't wrap the guest address space. Check at
+    /// block entry, before any effects. The normal multi-entry function can
+    /// resume at this exact PC on failure, including on later iterations.
+    pub(super) fn check_displacements(&mut self) {
+        let bi = self.bi;
+        let b = &self.r.blocks[bi];
+        // Only widen bases covered by the plan. A third register may
+        // advance irregularly or have no usable bound at all.
+        if let Some(Some(Loop {
+            bounds: Bounds::Streams(streams),
+            scalar,
+            ..
+        })) = self.loops.get(bi)
+        {
+            for &k in streams.keys() {
+                self.linear_base(k);
+            }
+            if let Some(slot) = scalar {
+                slot.preload(&mut self.body, bi);
+            }
+            return;
+        }
+        let mut ranges = ranges(b);
+        match self.frame {
+            Some(Frame::Check { lo, hi }) => {
+                ranges.insert(6, (lo, hi, 0));
+            }
+            Some(Frame::Offset { root, delta }) => {
+                ranges.remove(&6);
+                self.linear_bases |= 1 << 6;
+                let _ = writeln!(
+                    self.body,
+                    "  %b{bi}_base6 = getelementptr i8, ptr %b{root}_base6, i64 {delta}"
+                );
+            }
+            None => {}
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        if !matches!(self.loops.get(bi), Some(Some(_))) {
+            if !self.r.entries.contains(&(b.pc, bi as B)) {
+                return;
+            }
+            let mut ok = "true".to_string();
+            for (&k, &(lo, hi, _)) in &ranges {
+                let (lo, hi) = (lo.min(0), hi.max(0));
+                let name = format!("%b{bi}_base{k}");
+                // lo <= 0 <= hi. In unsigned arithmetic the accepted interval
+                // is [-lo, UINT_MAX-hi]. Bias its lower bound down to zero.
+                let limit = u32::MAX - hi.wrapping_sub(lo) as u32;
+                let _ = writeln!(
+                    self.body,
+                    "  {name}low = add i32 %b{bi}_p{k}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
+                );
+                ok = format!("{name}ok");
+            }
+            let _ = writeln!(
+                self.body,
+                "  br i1 {ok}, label %b{bi}_linear, label %b{bi}_wrap, !prof !5"
+            );
+            self.label(format!("b{bi}_wrap"));
+            for k in 0..NP as u32 {
+                if self.dirty & (1 << k) != 0 {
+                    self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
+                }
+            }
+            vec_copy(&mut self.body, self.vmask, false, &format!("wrap{bi}"));
+            let _ = writeln!(
+                self.body,
+                "  %b{bi}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %b{bi}_resume",
+                self.r.pc, b.pc
+            );
+            self.label(format!("b{bi}_linear"));
+        }
+        for &k in ranges.keys() {
+            self.linear_base(k);
+        }
+    }
+
+    fn linear_base(&mut self, k: u32) {
+        let bi = self.bi;
+        self.linear_bases |= 1 << k;
+        let _ = writeln!(
+            self.body,
+            "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+        );
+    }
+
+    /// Share the base only for address operands covered by check_displacements.
+    /// Keep the short scalar operand names stable in unchanged modules.
+    pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
+        let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
+        if self.linear_bases != 0
+            && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
+            && self.linear_bases & (1 << k) != 0
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
+                self.bi
+            );
+        } else {
+            let a = self.val(addr);
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
+            );
+        }
+        format!("{me}{ptr}")
+    }
+}

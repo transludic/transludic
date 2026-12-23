@@ -87,6 +87,8 @@ mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
 #[cfg(test)]
+mod tests_tcexec_fscale;
+#[cfg(test)]
 mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_ldmxcsr;
@@ -99,9 +101,15 @@ mod tests_tcexec_ops2;
 #[cfg(test)]
 mod tests_tcexec_ops2_forget;
 #[cfg(test)]
+mod tests_tcexec_opt;
+#[cfg(test)]
+mod tests_tcexec_parallel;
+#[cfg(test)]
 mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_patch_flags;
+#[cfg(test)]
+mod tests_tcexec_ranges;
 #[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
@@ -109,11 +117,17 @@ mod tests_tcexec_simd;
 #[cfg(test)]
 mod tests_tcexec_site;
 #[cfg(test)]
+mod tests_tcexec_spintrips;
+#[cfg(test)]
 mod tests_tcexec_trapcount;
+#[cfg(test)]
+mod tests_tcexec_wrapper;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
 mod tests_tcexec_x87pcdefault;
+#[cfg(test)]
+mod tests_tcexec_x87pcfixed;
 #[cfg(test)]
 mod tests_tcexec_x87pcvec;
 #[cfg(test)]

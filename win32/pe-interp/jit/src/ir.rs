@@ -171,6 +171,12 @@ pub struct Call {
     pub stack_adj: Option<u32>,
     pub exit: Exit,
     pub cont: Option<B>,
+    /// The normal continuation kills all modeled arithmetic flags before
+    /// any read, fault check or exit. Other return addresses can use them.
+    pub flags_dead: bool,
+    /// The only modeled arithmetic bit live at the normal continuation
+    /// is CF (e.g. an INC or DEC before a branch back to another call).
+    pub flags_carry_only: bool,
     /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
     /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
     pub after: u32,
@@ -415,6 +421,36 @@ pub enum Packed {
     MulPs,
     DivPs,
     SqrtPs,
+    /// cmpps by its predicate (0-7: eq, lt, le, unord and their negations): each lane all ones
+    /// or 0, as Bin::FEq .. FUno on the lanes (and Eqz for the negations).
+    CmpPs(u8),
+    /// minps, maxps: a < b ? a : b and b < a ? a : b on each lane, so `b` when either is a NaN
+    /// or both are zeros (Intel SDM vol. 2B MINPS).
+    MinPs,
+    MaxPs,
+    /// pmullw, pmulhw, pmulhuw: the low 16 bits of each word pair's product, or the high 16 of
+    /// the signed or unsigned one.
+    MulLW,
+    MulHW,
+    MulHUW,
+    /// punpcklbw, punpcklwd (false) and punpckhbw, punpckhwd (true): the bytes or words of
+    /// the low or high half of each operand interleaved, a's first.
+    UnpackB(bool),
+    UnpackW(bool),
+    /// cvtps2dq (true: to nearest even) and cvttps2dq (false: truncated): `b`'s singles as
+    /// dwords, 0x80000000 for a NaN or a magnitude of 2^31 and above (front.rs `cvt` on the
+    /// lanes, range select included).
+    CvtPs2Dq(bool),
+    /// cvtdq2ps: `b`'s dwords as singles, to nearest even (as Op::I32ToF32 on the lanes).
+    CvtDq2Ps,
+    /// pand, por, pxor, pandn (!a & b) and the ps and pd forms, which are the same on the bits;
+    /// paddd, psubd: wrapping dwords.
+    And,
+    Or,
+    Xor,
+    AndN,
+    AddD,
+    SubD,
     /// paddb, psubb: wrapping.
     AddB,
     SubB,
@@ -479,7 +515,7 @@ pub enum X87 {
     /// to even (fild m64; Rust's `i64 as f64`).
     PushI64(V, V),
     /// Push the 80-bit value with these mantissa halves and sign|exponent word (fld m80),
-    /// as runtime fpu.rs f80_to_f64 computes it (tc only: it calls llvm.powi).
+    /// as runtime fpu.rs f80_to_f64 computes it (tc only).
     PushF80(V, V, V),
     /// fpatan's first step: st(1) = atan2(st(1), st(0)) by the host's libm, as the
     /// interpreter's f64::atan2 (tc only); the pop follows.
@@ -1050,7 +1086,20 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Store128(addr, lanes) => ok_v(*addr, i) && lanes.iter().all(|x| ok_v(*x, i)),
                 Op::Packed { op, wide, a, b } => {
                     use Packed::*;
-                    (*wide || !matches!(op, AddPs | SubPs | MulPs | DivPs | SqrtPs))
+                    (*wide
+                        || !matches!(
+                            op,
+                            AddPs | SubPs
+                                | MulPs
+                                | DivPs
+                                | SqrtPs
+                                | CmpPs(_)
+                                | MinPs
+                                | MaxPs
+                                | CvtDq2Ps
+                                | CvtPs2Dq(_)
+                        ))
+                        && !matches!(op, CmpPs(8..))
                         && a.iter().chain(b).all(|x| ok_v(*x, i))
                 }
                 Op::MaskMov { addr, val, mask } => ok_v(*addr, i) && ok_v(*val, i) && ok_v(*mask, i),

@@ -1,7 +1,7 @@
 // Written by tc (IR mode) from tc/src/codegen/tcir_build.rs, verbatim; edit it there.
 //
 // The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
-// rustup's llvm-tools (`opt -O2 | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
+// rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
 // also enable SSE4 rounding and integer bit operations in translated functions.
@@ -51,6 +51,10 @@ pub struct Config {
     pub version: String,
 }
 
+/// opt's passes for x86-64. The jit crate's execution tests (tests_tcexec_opt.rs) read this
+/// line, so they run the code that ships: keep it a one-line constant.
+const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
+
 impl Config {
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
@@ -78,7 +82,17 @@ impl Config {
         ) {
             llc_args.push("-fixup-byte-word-insts=false".into());
         }
-        let mut opt_args = vec!["-O2".to_string(), format!("-mtriple={triple}")];
+        // A compare can feed both a branch and the packed flags of a
+        // later call. After O2 the latter use often lives in a PHI at a
+        // join. Split critical edges so sink can put parity and the other
+        // flag calculations on just the edge that needs them. Fold back
+        // the empty splits. Keep this to the target measured so far.
+        let pipeline = if target.starts_with("x86_64-") {
+            X86_64_PASSES
+        } else {
+            "-O2"
+        };
+        let mut opt_args = vec![pipeline.to_string(), format!("-mtriple={triple}")];
         if target.starts_with("x86_64-") {
             // Use the deployment target exposed by Cargo, even for local builds.
             // Keep a stable order for the cache. Only pass known LLVM spellings
@@ -254,7 +268,7 @@ impl Cache {
     }
 }
 
-/// `opt -O2 <ll> | llc <llc_args> -o <obj>`.
+/// `opt <opt_args> <ll> | llc <llc_args> -o <obj>`.
 fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path) {
     let _ = std::fs::remove_file(obj);
     let mut opt = Command::new(bin.join("opt"))
@@ -318,6 +332,10 @@ fn main() {
     let target = env("TARGET");
     println!("cargo:rerun-if-changed=ir");
     for v in [
+        // Target CPU and feature flags determine CARGO_CFG_TARGET_FEATURE.
+        // Re-evaluate it before choosing cached objects after a flag change.
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
         "TCIR_CACHE",

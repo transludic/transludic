@@ -17,7 +17,7 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, IcedError, Instruction, MemoryOperand, Register};
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{Hooks, Out, check_hooked, check_ir, fun};
+use crate::tests_tcexec_fns::{Hooks, Out, check_hooked, check_target, fun};
 
 unsafe extern "C" {
     fn mmap(
@@ -491,18 +491,23 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
     let mut n = 0;
     while !cases.is_empty() {
         let rest = cases.split_off(cases.len().min(24));
-        crate::tests_tcexec_fns::check_target(
-            &format!("{name}_{n}"),
-            std::mem::replace(&mut cases, rest),
-            runs,
-            &Hooks {
-                prep: &prep,
-                oracle: &oracle,
-            },
-            false,
-            cfg!(target_arch = "x86_64"),
-            |_| {},
-        );
+        let some = std::mem::replace(&mut cases, rest);
+        // The portable lowering, which wasm ships (issue 2872), and the one that uses x86-64's own
+        // instructions.
+        for native_sse in [false, true] {
+            crate::tests_tcexec_fns::check_target(
+                &format!("{name}_{n}{}", if native_sse { "_host" } else { "" }),
+                &some,
+                runs,
+                &Hooks {
+                    prep: &prep,
+                    oracle: &oracle,
+                },
+                false,
+                native_sse,
+                |_| {},
+            );
+        }
         n += 1;
     }
 }
@@ -837,7 +842,7 @@ fn whole(
     cases: Vec<(String, Asm)>,
     fill: &dyn Fn(usize) -> [u8; 0x100],
     runs: usize,
-    exact_x87: bool,
+    both_x87_modes: bool,
 ) {
     let mut page = Page::new();
     let host: HashMap<String, Whole> = cases
@@ -874,27 +879,37 @@ fn whole(
         }
         bad
     };
-    let mut cases: Vec<_> = cases
+    let cases: Vec<_> = cases
         .into_iter()
         .map(|(n, a)| fun(&n, a, Vec::new()))
         .collect();
-    let mut n = 0;
-    while !cases.is_empty() {
-        let rest = cases.split_off(cases.len().min(24));
-        // The x87 cases compare every bit, including the quiet bit of an SNaN
-        // loaded with fld m64 and left in a popped register.
-        check_ir(
+    let hooks = Hooks {
+        prep: &prep,
+        oracle: &oracle,
+    };
+    // Exercise the default f64 windows and the exact lowering against identical
+    // host inputs, including SNaNs and the stale values in popped slots.
+    for (n, group) in cases.chunks(24).enumerate() {
+        check_target(
             &format!("{name}_{n}"),
-            std::mem::replace(&mut cases, rest),
+            group,
             runs,
-            &Hooks {
-                prep: &prep,
-                oracle: &oracle,
-            },
-            exact_x87,
+            &hooks,
+            false,
+            false,
             |_| {},
         );
-        n += 1;
+        if both_x87_modes {
+            check_target(
+                &format!("{name}_exact_{n}"),
+                group,
+                runs,
+                &hooks,
+                true,
+                false,
+                |_| {},
+            );
+        }
     }
 }
 

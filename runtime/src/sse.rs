@@ -317,6 +317,12 @@ pub fn rsqrtss(x: u32) -> u32 {
     }
 }
 
+/// rcpss's and rsqrtss's tables, for code that inlines the lookups above (jit llvm.rs
+/// `rt_f32`).
+pub fn rcp_tables() -> [&'static [u16; 2048]; 2] {
+    [&crate::rcp_tables::RCP, &crate::rcp_tables::RSQRT]
+}
+
 /// rcpps/rsqrtps: rcpss/rsqrtss on each lane.
 #[inline]
 pub fn rcpps(x: u128) -> u128 {

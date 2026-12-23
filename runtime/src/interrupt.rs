@@ -15,6 +15,7 @@ use crate::Context;
 
 /// The current bound on nested translated calls: the configured one (`LIMIT`), or 0 while an
 /// interrupt is requested.
+#[unsafe(export_name = "tcir_max_depth")]
 pub static MAX_DEPTH: AtomicU32 = AtomicU32::new(u32::MAX);
 static LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static HANDLER: OnceLock<fn(&mut Context)> = OnceLock::new();
@@ -53,8 +54,11 @@ pub fn request_after_return() {
 }
 
 /// Taken by Context::enter_func when the function it entered has returned.
+#[inline(always)]
 pub(crate) fn take_after_return() -> bool {
-    AFTER_RETURN.swap(false, Ordering::Relaxed)
+    // In the usual case no handler requested a deferred interrupt.
+    // Keep a single atomic consumer when two trampolines see a request.
+    AFTER_RETURN.load(Ordering::Relaxed) && AFTER_RETURN.swap(false, Ordering::Relaxed)
 }
 
 static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -65,6 +69,12 @@ pub fn serve(ctx: &mut Context) {
     if max_depth() != 0 {
         return;
     }
+    serve_requested(ctx);
+}
+
+#[cold]
+#[inline(never)]
+fn serve_requested(ctx: &mut Context) {
     MAX_DEPTH.store(LIMIT.load(Ordering::Relaxed), Ordering::Relaxed);
     if PREEMPT.swap(false, Ordering::Relaxed) {
         if let Some(f) = PREEMPT_HOOK.get() {
@@ -195,6 +205,9 @@ impl Drop for GuestRun {
 /// interpreter runs lock-prefixed instructions and xchg with memory as atomic operations
 /// (interp_isa locked_step). Off, the default (threads take turns), they take the ordinary memory
 /// path, as before parallel threads.
+/// The same mode gates tc's loop-invariant guest-memory optimizations.
+/// gil::install sets it before guest entry, and it stays fixed thereafter.
+#[unsafe(export_name = "tcir_parallel")]
 static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_atomic_locked(on: bool) {

@@ -135,6 +135,106 @@ fn tc_rep_bulk() {
     }
 }
 
+/// The fixed-size copy must also work with unaligned addresses. Positive
+/// overlap smears each newly produced element into the next source.
+#[test]
+fn tc_rep_movsd_short() {
+    use crate::tests_tcexec_fns::check_ir;
+
+    for (count, down) in [
+        (1, false),
+        (7, false),
+        (8, false),
+        (8, true),
+        (16, false),
+        (17, false),
+    ] {
+        let (name, body) = case(format!("rep movsd {count} df {down}"), move |a| {
+            a.mov(ecx, count)?;
+            if down {
+                a.std()?;
+            }
+            a.rep().movsd()?;
+            a.cld()?;
+            a.ret()
+        });
+        let deltas = [96, 4, 2, 1, 0, -1, -2, -4, -96];
+        let initial = |i: usize| (i * 13 + 7) as u8;
+        let src = DATA + 0xc1;
+        let dst = |i: usize| src.wrapping_add_signed(deltas[i]);
+        let prep = |k: usize, ctx: &mut Context| {
+            for i in 0..DATA_LEN {
+                ctx.memory.write::<u8>(DATA + i, initial(i as usize));
+            }
+            ctx.cpu.regs.esi = src;
+            ctx.cpu.regs.edi = dst(k);
+            ctx.cpu.regs.ecx = 0;
+        };
+        let oracle = |_: &str, k: usize, c: &crate::tests_tcexec_fns::Out, _: &_| {
+            let mut mem: Vec<u8> = (0..DATA_LEN as usize).map(initial).collect();
+            let step = if down { -4 } else { 4 };
+            for n in 0..count {
+                let v = get(&mem, src.wrapping_add_signed(n * step), 4);
+                put(&mut mem, dst(k).wrapping_add_signed(n * step), 4, v);
+            }
+            assert_eq!(&c.mem[..DATA_LEN as usize], &mem);
+            assert_eq!(c.regs[ESI], src.wrapping_add_signed(count * step));
+            assert_eq!(c.regs[EDI], dst(k).wrapping_add_signed(count * step));
+            assert_eq!(c.regs[ECX], 0);
+            Vec::new()
+        };
+        check_ir(
+            "tc_rep_movsd_short",
+            vec![fun(&name, body, vec![])],
+            deltas.len(),
+            &Hooks {
+                prep: &prep,
+                oracle: &oracle,
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("words = load <"), count <= 16);
+                assert!(ll.contains("call void @tcir_rep_movs("));
+            },
+        );
+    }
+}
+
+/// The same register can be overwritten across a call. Its previous
+/// value is a size hint only. Exercise a hit, a miss and a zero count.
+#[test]
+fn tc_rep_movsd_count_hint() {
+    use crate::tests_tcexec_fns::{CODE, SPAN, check_ir};
+    let (name, body) = case("repeat copy length after a call", |a| {
+        a.mov(ebx, 7)?;
+        a.mov(ecx, ebx)?;
+        a.rep().movsd()?;
+        a.call((CODE + SPAN) as u64)?;
+        a.mov(ecx, ebx)?;
+        a.rep().movsd()?;
+        a.ret()
+    });
+    let (_, callee) = case("change saved count", |a| {
+        a.mov(ebx, edx)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_rep_movsd_count_hint",
+        vec![fun(&name, body, vec![callee])],
+        3,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.edx = [7, 9, 0][k];
+                ctx.cpu.regs.esi = DATA;
+                ctx.cpu.regs.edi = DATA + 128;
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("words = load <").count(), 2),
+    );
+}
+
 /// tc's coverage columns: a rep movs or rep stos is one helper call, whatever it copies, in the
 /// block it is in; a repe cmps stays a loop, with no helper.
 ///   0x1000: rep movsd / rep stosb / ret
@@ -388,6 +488,7 @@ fn tc_rep_movs_fault() {
     let (name, body) = case(mode.clone(), move |a| {
         a.lea(eax, dword_ptr(edx + 0x77))?;
         a.mov(ebx, 0x5eed)?;
+        a.mov(ecx, 8)?;
         if down {
             a.std()?;
         }
