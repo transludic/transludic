@@ -217,8 +217,7 @@ struct Lx<'a> {
     copy_flags: Option<V>,
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
-    /// Header and latch of an if-convertible primary loop.
-    move_loop: Option<(B, B)>,
+    move_loop: Option<MoveLoop>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
     self_loop: Option<recurrence::SelfLoop>,
@@ -1352,8 +1351,14 @@ impl Lx<'_> {
         }
         let hint = if self.unroll_pairs && to as usize == self.bi {
             ", !llvm.loop !6"
-        } else if self.move_loop == Some((to, self.bi as B)) {
-            ", !llvm.loop !12"
+        } else if let Some(plan) = self.move_loop
+            && (plan.head, plan.latch) == (to, self.bi as B)
+        {
+            if plan.reduction {
+                ", !llvm.loop !10"
+            } else {
+                ", !llvm.loop !12"
+            }
         } else if to as usize == self.bi
             && (self
                 .loops
@@ -3472,11 +3477,56 @@ fn module_tc_inner(
     s
 }
 
+#[derive(Clone, Copy)]
+struct MoveLoop {
+    head: B,
+    latch: B,
+    reduction: bool,
+}
+
+/// A conditional reduction reads and updates one address each trip.
+/// LLVM often leaves it scalar, so an epilogue-only hint never fires.
+/// Unroll the loop itself without assuming its inputs are disjoint.
+fn move_reduction(head: &Block, latch: &Block, changed: u32) -> bool {
+    // Keep the larger unroll factor for short integer loops.
+    if head.ops.len() + latch.ops.len() > 128
+        || head.ops.iter().chain(&latch.ops).any(|op| {
+            !matches!(
+                op,
+                Op::Param(_)
+                    | Op::Const(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Load { size: 4, .. }
+                    | Op::Store { size: 4, .. }
+                    | Op::BrIf(..)
+                    | Op::Br(_)
+            )
+        })
+    {
+        return false;
+    }
+    let mut stores = latch.ops.iter().filter(|op| matches!(op, Op::Store { .. }));
+    let Some(Op::Store { size: 4, addr, .. }) = stores.next() else {
+        return false;
+    };
+    let Op::Param(p) = latch.ops[*addr as usize] else {
+        return false;
+    };
+    stores.next().is_none()
+        && changed & (1 << p) == 0
+        && head.ops.iter().any(|op| {
+            matches!(op, Op::Load { size: 4, addr, .. }
+                if matches!(head.ops[*addr as usize], Op::Param(q) if q == p))
+        })
+}
+
 /// Look for a branch around a register move, followed by a loop latch.
 /// With arbitrary entries into the move and latch LLVM cannot fold the
 /// branch to a select. This only guides cloning. LLVM still has to prove
 /// the select and check memory dependencies before vectorizing the loop.
-fn conditional_move_loop(r: &Region) -> Option<(B, B)> {
+fn conditional_move_loop(r: &Region) -> Option<MoveLoop> {
     r.blocks.iter().enumerate().find_map(|(i, block)| {
         let [.., Op::BrIf(_, Target::Block(a)), Op::Br(Target::Block(b))] = &block.ops[..] else {
             return None;
@@ -3493,12 +3543,21 @@ fn conditional_move_loop(r: &Region) -> Option<(B, B)> {
             {
                 continue;
             }
-            if r.blocks[join.to as usize]
-                .ops
-                .iter()
-                .any(|op| matches!(op, Op::BrIf(_, Target::Block(edge)) if edge.to as usize == i))
-            {
-                return Some((i as B, join.to));
+            let latch = &r.blocks[join.to as usize];
+            for op in &latch.ops {
+                if let Op::BrIf(_, Target::Block(back)) = op
+                    && back.to as usize == i
+                {
+                    let changed = changed_args(block, &via.args)
+                        | changed_args(block, &join.args)
+                        | changed_args(&r.blocks[via.to as usize], &next.args)
+                        | changed_args(latch, &back.args);
+                    return Some(MoveLoop {
+                        head: i as B,
+                        latch: join.to,
+                        reduction: back.poll.is_none() && move_reduction(block, latch, changed),
+                    });
+                }
             }
         }
         None

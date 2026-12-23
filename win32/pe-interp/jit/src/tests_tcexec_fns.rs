@@ -3449,6 +3449,49 @@ fn tc_conditional_move_loop_entry() {
 }
 
 #[test]
+fn tc_conditional_move_reduction() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        let mut store = a.create_label();
+        a.mov(ebp, DATA + 0x100)?;
+        a.set_label(&mut top)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.add(eax, dword_ptr(ebp))?;
+        a.mov(edx, dword_ptr(edi))?;
+        a.cmp(eax, edx)?;
+        a.jge(store)?;
+        a.mov(eax, edx)?;
+        a.set_label(&mut store)?;
+        a.add(esi, 4)?;
+        a.add(ebp, 8)?;
+        a.dec(ecx)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_conditional_move_reduction",
+        vec![fun("maximum with an invariant destination", body, vec![])],
+        32,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 2, 7, 8, 9, 15, 16, 17][k / 4];
+                // Separate, overlapping either input, or partially overlapping.
+                ctx.cpu.regs.edi = DATA + [0x1f0, 4, 0x110, 7][k % 4];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (hot, fallback) = ll.split_once("define internal i64").unwrap();
+            assert_eq!(hot.matches("!llvm.loop !10").count(), 1);
+            assert!(!fallback.contains("!llvm.loop !10"));
+            assert!(!ll.contains("llvm.loop.vectorize.followup_epilogue"));
+        },
+    );
+}
+
+#[test]
 fn tc_packed_loop_entry() {
     let body = b(|a| {
         let mut top = a.create_label();
