@@ -291,6 +291,7 @@ pub(super) struct StackScope {
     end: u32,
     list: usize,
     base: u32,
+    stream: Option<u32>,
 }
 
 impl StackScope {
@@ -306,6 +307,7 @@ impl StackScope {
             end,
             list,
             base: P_ESP,
+            stream: None,
         }
     }
 
@@ -627,6 +629,7 @@ enum Bounds {
         lo: i32,
         width: u32,
         conflicts: Vec<(u32, u32)>,
+        stream: Option<(u32, u32)>,
     },
 }
 
@@ -779,10 +782,11 @@ pub(super) fn loops(
     for (b, plan) in r.blocks.iter().zip(&mut plans) {
         if let Some(plan) = plan
             && matches!(plan.version, Version::Reuse { .. })
-            && matches!(plan.bounds, Bounds::Stationary { .. })
+            && let Bounds::Stationary { stream, .. } = plan.bounds
         {
             plan.scope = Some(StackScope {
                 base: plan.input,
+                stream: stream.map(|(k, _)| k),
                 ..StackScope::new(0, decls)
             });
             continue;
@@ -863,10 +867,33 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
     copies
 }
 
+/// A single double stream can stop on pointer equality. Require the
+/// compared increment on the back edge and an invariant end pointer.
+fn double_stream(b: &Block, i: usize) -> Option<(u32, u32)> {
+    let (c, e) = b.ops.iter().find_map(|op| match op {
+        Op::BrIf(c, Target::Block(e)) if e.to as usize == i => Some((*c, e)),
+        _ => None,
+    })?;
+    let Op::Bin(Bin::Ne, next, limit) = b.ops[c as usize] else {
+        return None;
+    };
+    let (k, 8) = displacement(&b.ops, next)? else {
+        return None;
+    };
+    let (end, 0) = displacement(&b.ops, limit)? else {
+        return None;
+    };
+    (k < P_FLAGS
+        && end < P_FLAGS
+        && e.args[k as usize] == next
+        && displacement(&b.ops, e.args[end as usize]) == Some((end, 0)))
+    .then_some((k, end))
+}
+
 /// Repeated updates to a small record can carry its fields in registers
-/// if the record misses the globals used for scales and loop counters.
-/// The base must be unchanged on the only back edge. No trip count is
-/// needed, including when the counter itself lives in guest memory.
+/// when the record misses the globals and any advancing input stream.
+/// The record base must be unchanged on the only back edge. Absolute
+/// operands alone need no trip count, even with a counter in memory.
 fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     let b = &r.blocks[i];
     if !r.entries.contains(&(b.pc, i as B))
@@ -879,6 +906,8 @@ fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     let (mut reads, mut writes) = (0, 0);
     let (mut lo, mut hi) = (0, 0);
     let mut globals = Vec::new();
+    let cursor = double_stream(b, i);
+    let mut stream = None;
     for op in &b.ops {
         match op {
             Op::BrIf(_, Target::Block(e))
@@ -901,6 +930,13 @@ fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             continue;
         }
         let (k, d) = displacement(&b.ops, addr)?;
+        if matches!(op, Op::X87(X87::LoadF64(_)))
+            && d == 0
+            && cursor.is_some_and(|(ptr, _)| k == ptr)
+        {
+            stream = cursor;
+            continue;
+        }
         if *reg.get_or_insert(k) != k || k >= P_FLAGS {
             return None;
         }
@@ -915,7 +951,7 @@ fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
     let input = reg?;
     if writes < 3
         || reads < 3
-        || globals.is_empty()
+        || (globals.is_empty() && stream.is_none())
         || displacement(&b.ops, back?.args[input as usize]) != Some((input, 0))
     {
         return None;
@@ -945,6 +981,7 @@ fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             lo,
             width,
             conflicts,
+            stream,
         },
         scalar: None,
         forwarded: BTreeMap::new(),
@@ -1379,8 +1416,36 @@ impl Lx<'_> {
   %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
         );
         let turns = format!("%{tag}_turns");
-        if let Bounds::Stationary { conflicts, .. } = &plan.bounds {
+        if let Bounds::Stationary {
+            conflicts,
+            stream,
+            width,
+            ..
+        } = &plan.bounds
+        {
             let mut ok = turns;
+            if let Some((ptr, end)) = *stream {
+                // Limiting the positive distance to a multiple of eight
+                // proves termination without wrap and covers every byte
+                // in [start, limit). The record's high byte is inclusive.
+                let start = self.val(e.args[ptr as usize]);
+                let limit = self.val(e.args[end as usize]);
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}_bytes = sub i32 {limit}, {start}
+  %{tag}_tail = and i32 %{tag}_bytes, 7
+  %{tag}_exact = icmp eq i32 %{tag}_tail, 0
+  %{tag}_forward = icmp ult i32 {start}, {limit}
+  %{tag}_linear = and i1 %{tag}_exact, %{tag}_forward
+  %{tag}_high = add i32 %{tag}_low, {width}
+  %{tag}_before = icmp ule i32 {limit}, %{tag}_low
+  %{tag}_after = icmp ugt i32 {start}, %{tag}_high
+  %{tag}_apart = or i1 %{tag}_before, %{tag}_after
+  %{tag}_safe = and i1 %{tag}_linear, %{tag}_apart
+  %{tag}_reuse = and i1 %{tag}_safe, {ok}"
+                );
+                ok = format!("%{tag}_reuse");
+            }
             for (i, (low, high)) in conflicts.iter().enumerate() {
                 let name = format!("%{tag}_gap{i}");
                 let _ = writeln!(
@@ -1626,7 +1691,11 @@ impl Lx<'_> {
             return String::new();
         };
         let ops = &self.r.blocks[self.bi].ops;
-        if matches!(ops[addr as usize], Op::Const(_)) {
+        if matches!(ops[addr as usize], Op::Const(_))
+            || scope
+                .stream
+                .is_some_and(|k| displacement(ops, addr) == Some((k, 0)))
+        {
             format!(", !alias.scope !{}", scope.list)
         } else if self.linear_bases & (1 << scope.base) != 0
             && matches!(displacement(ops, addr), Some((k, _)) if k == scope.base)

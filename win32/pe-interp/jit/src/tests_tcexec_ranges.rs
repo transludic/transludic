@@ -1637,6 +1637,65 @@ fn stationary_record_and_globals() {
 }
 
 #[test]
+fn stationary_record_and_double_stream() {
+    // The input can be on either side of the record, exactly adjacent,
+    // or overlap a previous iteration's updated field by one byte.
+    for moving_limit in [false, true] {
+        let (name, body) = case("stream into record", move |a| {
+            let mut again = a.create_label();
+            a.mov(edx, eax)?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(edx))?;
+            for offset in [-8, 0] {
+                a.fadd(qword_ptr(ebx + offset))?;
+                a.fst(qword_ptr(ebx + offset))?;
+            }
+            a.fadd(qword_ptr(ebx + 8))?;
+            a.fstp(qword_ptr(ebx + 8))?;
+            a.add(edx, 8)?;
+            if moving_limit {
+                a.add(ecx, 4)?;
+            }
+            a.cmp(edx, ecx)?;
+            a.jne(again)?;
+            a.ret()
+        });
+        let offsets = [0, 40, 41, 47, 48, 64, 65, 80, 87, 88, 96];
+        check_fixed(
+            "stationary_record_and_double_stream",
+            fun(&name, body, vec![]),
+            2 * offsets.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.ebx = DATA + 72;
+                    ctx.cpu.regs.eax = DATA + offsets[k / 2];
+                    ctx.cpu.regs.ecx = ctx.cpu.regs.eax + 24;
+                    for i in 0..18 {
+                        ctx.memory.write::<f64>(DATA + i * 8, 0.25 + i as f64);
+                    }
+                },
+                ..Hooks::none()
+            },
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(copies(hot, "range"), usize::from(!moving_limit));
+                if !moving_limit {
+                    assert!(hot.contains("_forward = icmp ult i32"));
+                    assert!(hot.contains("_tail = and i32"));
+                    assert!(hot.contains("_before = icmp ule i32"));
+                    assert!(hot.contains("_after = icmp ugt i32"));
+                    assert!(hot.contains("!alias.scope"));
+                    assert!(hot.contains("!noalias"));
+                    assert!(hot.contains("store volatile double"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn counted_loop_stack_and_absolute() {
     // Install a temporary stack in the compared data window. The last
     // absolute store and first ESP load can overlap by a single byte.
