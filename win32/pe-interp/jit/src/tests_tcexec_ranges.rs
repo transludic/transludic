@@ -447,7 +447,7 @@ fn paired_word_scan() {
         check_ir(
             "paired_word_scan",
             vec![f],
-            288,
+            384,
             &Hooks {
                 prep: &|k, ctx| {
                     // The harness alternates serial and parallel mode.
@@ -456,17 +456,19 @@ fn paired_word_scan() {
                         0 => (0, 29),
                         1 => (u32::MAX - 10, 20), // crosses signed zero
                         2 => (0x7fff_fff0, 0x8000_0007),
-                        3 => (3, 11),
+                        3 => (3, 19),
                         4 => (5, 5),
                         6 => (0x8000_0000, 0x7fff_ffff),
                         7 => (0, u32::MAX),
+                        9 | 10 => (0, 35), // two vectors followed by a tail
                         _ => (0, 31),
                     };
                     let a = match k / 16 {
-                        3 => DATA + 0x1000 - 32,
+                        3 => DATA + 0x1000 - 64,
                         4 => DATA + 0x1000 - 1,
-                        5 => DATA + 0x1000 - 35,
+                        5 => DATA + 0x1000 - 67,
                         8 => u32::MAX - 12, // first pointer would wrap inside a vector
+                        11 => DATA + 0x1000 - 63, // one byte short of a vector
                         _ => DATA + (k as u32 & 3),
                     };
                     let b = if k / 16 == 5 {
@@ -474,13 +476,17 @@ fn paired_word_scan() {
                     } else {
                         DATA + 0x100
                     };
-                    let hit = k as u32 % 16;
+                    let hit = k as u32 % 16 + if matches!(k / 16, 9 | 10) { 16 } else { 0 };
                     ctx.cpu.regs.eax = index;
                     ctx.cpu.regs.ebx = limit;
                     ctx.cpu.regs.esi = a;
                     ctx.cpu.regs.edi = b;
                     for i in 0..36 {
-                        let left = k / 16 != 8 && (i == hit || i % 3 == 1);
+                        let left = match k / 16 {
+                            8 => false,
+                            10 => i == hit, // first vector empty
+                            _ => i == hit || i % 3 == 1,
+                        };
                         // Even an inclusive maximum bound terminates on a hit.
                         let right = i >= hit && (k / 16 >= 6 || hit != 15);
                         ctx.memory.write::<u32>(
@@ -497,7 +503,7 @@ fn paired_word_scan() {
             |ll| {
                 let vector = !modified && !counted;
                 assert_eq!(
-                    ll.contains("load <8 x i32>"),
+                    ll.contains("load <16 x i32>"),
                     vector,
                     "{name}: {signed} {inclusive}"
                 );
@@ -1037,6 +1043,93 @@ fn counted_x87_unrolled_inputs() {
                 assert_eq!(hot.contains("_related = and i1"), derived);
                 assert_eq!(hot.matches("load volatile ").count(), 12);
                 assert_eq!(hot.matches("store volatile ").count(), 4);
+            },
+        );
+    }
+}
+
+#[test]
+fn fixed_stack_frame() {
+    use crate::tests_tcexec_fns::{CODE, SPAN, STACK};
+    for (name, split, call, start, slots) in [
+        ("affine_frame", false, false, 5, 5),
+        ("single_slot", false, false, 5, 1),
+        ("small_prologue", false, false, 1, 5),
+        ("different_esp", true, false, 5, 5),
+        ("callee_pops", false, true, 5, 5),
+    ] {
+        let (_, body) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            for i in 0..start {
+                a.fadd(qword_ptr(esp + 0x4000 + i * 8))?;
+            }
+            a.fstp(qword_ptr(edi))?;
+            if call {
+                a.call((CODE + SPAN) as u64)?;
+            }
+            a.sub(esp, 0x2000)?;
+            a.mov(ecx, 2)?;
+            a.test(eax, eax)?;
+            a.jz(again)?;
+            if split {
+                a.add(esp, 8)?;
+            } else {
+                a.inc(esi)?;
+            }
+            a.set_label(&mut again)?;
+            a.fld1()?;
+            for i in 0..slots {
+                a.fadd(qword_ptr(esp + 0x6000 + i * 8))?;
+            }
+            a.fstp(qword_ptr(edi + 8))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.mov(esp, ebx)?;
+            a.ret()
+        });
+        let callees = if call {
+            vec![case("pop one argument", |a| a.ret_1(8)).1]
+        } else {
+            vec![]
+        };
+        check_ir(
+            name,
+            vec![fun(name, body, callees)],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f][k / 4];
+                    ctx.cpu.regs.eax = (k % 2) as u32;
+                    ctx.cpu.regs.ebx = STACK;
+                    // The lower base wraps during SUB ESP. All guest
+                    // addresses, including the return slots, remain valid.
+                    ctx.cpu.regs.esp = [0x6000, 0x1000][k / 2 % 2];
+                    for j in 0..6u32 {
+                        let address = ctx.cpu.regs.esp + 0x4000 + j * 8;
+                        ctx.memory.write::<f64>(address, j as f64 + 0.5);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, slow) = ll
+                    .split_once("define internal i64 @t_1000_windows")
+                    .unwrap();
+                assert!(hot.contains("%primary = icmp eq i32 %pc_in"));
+                assert!(slow.contains("switch i32 %pc_in"));
+                assert!(!slow.contains("_base6fits"));
+                assert_eq!(
+                    hot.matches("_base6fits = icmp").count(),
+                    if split || call { 2 } else { 1 },
+                    "{name}"
+                );
+                assert_eq!(
+                    hot.contains("getelementptr i8, ptr %b0_base6, i64 -8192"),
+                    !split && !call
+                );
             },
         );
     }

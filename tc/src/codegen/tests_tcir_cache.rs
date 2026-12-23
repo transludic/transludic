@@ -141,6 +141,25 @@ fn x86_byte_load_workaround_is_target_specific() {
 }
 
 #[test]
+fn x86_64_flag_sinking_changes_the_object_key() {
+    let current = cfg();
+    let mut previous = current.clone();
+    previous.opt_args[0] = "-O2".into();
+    assert_ne!(current.key(), previous.key());
+    assert_ne!(current.native_sse().key(), previous.native_sse().key());
+    assert!(current.opt_args[0].contains("break-crit-edges,sink,simplifycfg"));
+    assert_eq!(current.llc_args[0], "-O2");
+    for target in [
+        "i686-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "wasm32-unknown-unknown",
+    ] {
+        let other = Config::for_target(target, "", String::new());
+        assert_eq!(other.opt_args[0], "-O2");
+    }
+}
+
+#[test]
 fn cargo_features_select_and_key_x86_64_objects() {
     let target = "x86_64-unknown-linux-gnu";
     let build = |features| Config::for_target(target, features, cfg().version);

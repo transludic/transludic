@@ -176,7 +176,7 @@ fn holding() -> bool {
 /// Nothing in turn mode.
 /// `name`: the builtin's, for THESEUS_THREAD_STATS's table of the longest holds and waits.
 #[must_use]
-pub struct Enter(Option<(&'static str, u64)>);
+pub struct Enter(Option<&'static str>);
 
 #[inline]
 pub fn enter(name: &'static str) -> Enter {
@@ -184,6 +184,12 @@ pub fn enter(name: &'static str) -> Enter {
         held::event(held::ENTER);
         return Enter(None);
     }
+    enter_parallel(name)
+}
+
+// Keep the lock and statistics code out of every generated builtin wrapper.
+#[inline(never)]
+fn enter_parallel(name: &'static str) -> Enter {
     let d = DEPTH.get();
     if d == 0 {
         LOCKS.fetch_add(1, Ordering::Relaxed);
@@ -193,7 +199,7 @@ pub fn enter(name: &'static str) -> Enter {
         lock_stats::waited(name, lock_stats::now().saturating_sub(t0));
     }
     DEPTH.set(d.saturating_add(1));
-    Enter(Some((name, 0)))
+    Enter(Some(name))
 }
 
 impl Drop for Enter {
@@ -202,21 +208,26 @@ impl Drop for Enter {
     /// In parallel mode, the outermost builtin's return lets go of the lock.
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some((name, _)) = self.0 {
-            // Let go only on the outermost return (1 -> 0), never at a DEPTH already 0.
-            let d = DEPTH.get();
-            DEPTH.set(d.saturating_sub(1));
-            if d == 1 {
-                release();
-                lock_stats::held(name, lock_stats::HELD_NS.get());
-                stats_tick();
-            }
+        if let Some(name) = self.0 {
+            leave_parallel(name);
         } else {
             held::event(held::RETURN);
             if WAITING.load(Ordering::Relaxed) != 0 {
                 time_slice();
             }
         }
+    }
+}
+
+#[inline(never)]
+fn leave_parallel(name: &'static str) {
+    // Let go only on the outermost return (1 -> 0), never at a DEPTH already 0.
+    let d = DEPTH.get();
+    DEPTH.set(d.saturating_sub(1));
+    if d == 1 {
+        release();
+        lock_stats::held(name, lock_stats::HELD_NS.get());
+        stats_tick();
     }
 }
 
@@ -673,10 +684,17 @@ thread_local! {
 /// Parallel mode: winapi state reached by a guest thread without the lock (an entry into
 /// winapi that bypasses the builtins' wrappers). Logged the first few times per `what`, with
 /// where from, then counted (THESEUS_THREAD_STATS).
+#[inline]
 pub fn check_held(what: &'static str) {
     if !parallel() || OWN.get() || !GUEST.get() || ACQUIRING.get() {
         return;
     }
+    check_held_report(what);
+}
+
+#[cold]
+#[inline(never)]
+fn check_held_report(what: &'static str) {
     static SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
     let n = {
         let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1510,6 +1528,50 @@ pub fn thread_failed(ticket: u64) {
 mod tests {
     use super::Turn;
     use crate::test_util::in_own_process;
+
+    fn nested_entries(parallel: bool) {
+        // SAFETY: in its own process, before starting the watchdog.
+        unsafe {
+            envvar::set_var(
+                "THESEUS_THREADS",
+                if parallel { "parallel" } else { "turn" },
+            )
+        };
+        watchdog(20);
+        assert_eq!(super::parallel(), parallel);
+        let acquired = super::ACQUIRES.get();
+        let yielded = runtime::yields();
+        let outer = super::enter("outer");
+        assert_eq!(super::DEPTH.get(), u32::from(parallel));
+        let inner = super::enter("inner");
+        assert_eq!(super::DEPTH.get(), 2 * u32::from(parallel));
+        assert_eq!(super::ACQUIRES.get() - acquired, u64::from(parallel));
+        drop(inner);
+        assert_eq!(super::DEPTH.get(), u32::from(parallel));
+        assert_eq!(super::OWN.get(), parallel);
+        assert_eq!(runtime::yields(), yielded);
+        drop(outer);
+        assert_eq!(super::DEPTH.get(), 0);
+        assert!(!super::OWN.get());
+        assert_eq!(runtime::yields() - yielded, u64::from(parallel));
+    }
+
+    #[test]
+    fn nested_turn_entries_leave_the_turn_held() {
+        in_own_process(
+            "gil::tests::nested_turn_entries_leave_the_turn_held",
+            || {
+                nested_entries(false);
+            },
+        );
+    }
+
+    #[test]
+    fn nested_parallel_entries_lock_once() {
+        in_own_process("gil::tests::nested_parallel_entries_lock_once", || {
+            nested_entries(true);
+        });
+    }
 
     /// Ends the test process if it deadlocks: the turn never comes back.
     fn watchdog(secs: u64) {

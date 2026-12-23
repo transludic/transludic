@@ -64,6 +64,12 @@ pub fn get(cache: &mut Option<Trace>, path: &str) -> Trace {
     if let Some(trace) = *cache {
         return trace;
     }
+    fill(cache, path)
+}
+
+#[inline(never)]
+#[cold]
+fn fill(cache: &mut Option<Trace>, path: &str) -> Trace {
     let trace = get_uncached(path);
     *cache = Some(trace);
     trace
@@ -266,6 +272,33 @@ pub fn note_spin() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_trace_honors_the_last_matching_rule() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::cached_trace_honors_the_last_matching_rule"
+            ),
+            || {
+                init("+kernel32,-heap,+HeapAlloc");
+                let mut alloc = None;
+                let mut free = None;
+                for _ in 0..2 {
+                    assert!(matches!(
+                        get(&mut alloc, "kernel32/heap/HeapAlloc"),
+                        Trace::Before
+                    ));
+                    assert!(matches!(
+                        get(&mut free, "kernel32/heap/HeapFree"),
+                        Trace::None
+                    ));
+                }
+                assert!(matches!(alloc, Some(Trace::Before)));
+                assert!(matches!(free, Some(Trace::None)));
+            },
+        );
+    }
 
     /// THESEUS_LAST_CALLS set before the first call (as the page sets it) turns the notes on
     /// without anything reading it first: the first call claims a slot and notes itself.

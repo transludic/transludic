@@ -43,6 +43,8 @@ mod recurrence;
 mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_spill.rs"]
+mod spill;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -203,8 +205,8 @@ struct Lx<'a> {
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
     copy_flags: Option<V>,
-    /// The primary entry exposes the loop's initial induction variables.
-    unroll_packed: bool,
+    /// Pair trips of short packed and register-only self loops.
+    unroll_pairs: bool,
     /// Header and latch of an if-convertible primary loop.
     move_loop: Option<(B, B)>,
     /// Only set on a primary path with exactly one proven self call.
@@ -215,6 +217,7 @@ struct Lx<'a> {
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     loops: &'a [Option<ranges::Loop>],
+    frame: Option<ranges::Frame>,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -227,6 +230,11 @@ struct Lx<'a> {
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
+    /// Separate SSA names for the serial and parallel transfer loops.
+    transfer: Option<&'static str>,
+    /// Keep the original guest accesses on a loop with no scheduler check.
+    preserve_accesses: bool,
+    spill_slow: bool,
     slow: String,
     /// Shared return buffer for the outlined copies' integer live-outs, in i32s.
     scratch: usize,
@@ -270,13 +278,16 @@ impl Lx<'_> {
             Some(Op::Const(c)) => format!("{}", *c as i32),
             // A whole-block fast loop has its own backedge and PHIs.
             Some(Op::Param(k)) if bi == self.bi && self.fast.len() == ops.len() => {
-                format!("%b{bi}_p{k}fast")
+                format!("%b{bi}_p{k}{}", self.transfer.unwrap_or("fast"))
             }
+            Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
-            _ if bi == self.bi && self.fast.contains(&(v as usize)) => format!("%b{bi}_v{v}fast"),
+            _ if bi == self.bi && self.fast.contains(&(v as usize)) => {
+                format!("%b{bi}_v{v}{}", self.transfer.unwrap_or("fast"))
+            }
             _ => format!("%b{bi}_v{v}"),
         }
     }
@@ -307,7 +318,7 @@ impl Lx<'_> {
             RtF32::Rcp => {
                 let _ = writeln!(
                     self.body,
-                    "  {me}e1 = add i32 {me}e, -1\n  {me}in = icmp ult i32 {me}e1, 252\n  br i1 {me}in, label %{fast}, label %{slow}"
+                    "  {me}e1 = add i32 {me}e, -1\n  {me}in = icmp ult i32 {me}e1, 252\n  br i1 {me}in, label %{fast}, label %{slow}, !prof !5"
                 );
                 self.label(fast.clone());
                 let _ = writeln!(
@@ -320,7 +331,7 @@ impl Lx<'_> {
             RtF32::Rsqrt => {
                 let _ = writeln!(
                     self.body,
-                    "  {me}e1 = add i32 {x}, -8388608\n  {me}in = icmp ult i32 {me}e1, 2130706432\n  br i1 {me}in, label %{fast}, label %{slow}"
+                    "  {me}e1 = add i32 {x}, -8388608\n  {me}in = icmp ult i32 {me}e1, 2130706432\n  br i1 {me}in, label %{fast}, label %{slow}, !prof !5"
                 );
                 self.label(fast.clone());
                 let _ = writeln!(
@@ -1324,7 +1335,7 @@ impl Lx<'_> {
         if let Some(plan) = self.tail.filter(|p| p.block == to) {
             plan.prepare(self, &mut args);
         }
-        let hint = if self.unroll_packed && to as usize == self.bi {
+        let hint = if self.unroll_pairs && to as usize == self.bi {
             ", !llvm.loop !6"
         } else if self.move_loop == Some((to, self.bi as B)) {
             ", !llvm.loop !12"
@@ -3449,6 +3460,9 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && mask == 0
         && matches!(r.blocks[entry].ops.last(), Some(Op::Call(c)) if c.cont.is_some()
              && matches!(r.blocks[entry].ops[c.exit.pc as usize], Op::Const(t) if t != r.pc))
+        // In a private copy, use the same wrapping i32 displacements
+        // as the caller. Widening before the offset hides matching stores.
+        && !leaves.iter().any(|l| l.pc == r.pc)
         && ranges::stack_frame(&r.blocks[entry])
     {
         return Some(entry);
@@ -3937,6 +3951,10 @@ fn emit_with<'a>(
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
+    let frames = match mode {
+        EntryMode::Fixed(plan, _) => ranges::frames(r, plan.entry, &loops),
+        _ => Vec::new(),
+    };
     let divided = match mode {
         EntryMode::Windows | EntryMode::Exact if tc.is_some() => division::loop_copy(r),
         _ => None,
@@ -3982,6 +4000,25 @@ fn emit_with<'a>(
             && !ops
                 .iter()
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
+        // A periodic handoff looks costly to LLVM, even in an otherwise
+        // register-only loop. Pair iterations to expose short recurrences.
+        // Each original handoff test still runs at its original position.
+        let unroll_spin = tc.is_some()
+            && ops.len() <= 128
+            && matches!(ops.first(), Some(Op::Spin(false)))
+            && ops[1..].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Const(_)
+                        | Op::Param(_)
+                        | Op::Bin(..)
+                        | Op::Eqz(_)
+                        | Op::Popcnt(_)
+                        | Op::Select(..)
+                        | Op::BrIf(_, Target::Block(_))
+                        | Op::Br(Target::Block(_))
+                )
+            });
         let mut lx = Lx {
             integer_leaf,
             divisor_source: divided
@@ -4008,13 +4045,14 @@ fn emit_with<'a>(
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
-            unroll_packed,
+            unroll_pairs: unroll_packed || unroll_spin,
             move_loop,
             tail,
             self_loop,
             div_merges: &mut div_merges,
             linear_bases: 0,
             loops: &loops,
+            frame: frames.get(bi).copied().flatten(),
             native_sse,
             // Extra return blocks have a synthetic predecessor. Commit
             // every register there and let LLVM remove redundant stores.
@@ -4035,6 +4073,9 @@ fn emit_with<'a>(
             vmask,
             fcwnote,
             fast: 0..0,
+            transfer: None,
+            preserve_accesses: false,
+            spill_slow: false,
             slow,
             scratch,
         };

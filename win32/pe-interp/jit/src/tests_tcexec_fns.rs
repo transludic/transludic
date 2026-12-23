@@ -1177,6 +1177,29 @@ fn tc_spin() {
             }),
         ),
         mk(
+            "odd register loop, then a memory loop crossing a handoff",
+            false,
+            2,
+            b(|a| {
+                let mut first = a.create_label();
+                let mut second = a.create_label();
+                a.mov(ecx, 8191)?;
+                a.set_label(&mut first)?;
+                a.xor(edx, edx)?;
+                a.cmp(eax, 1)?;
+                a.setne(dl)?;
+                a.mov(eax, edx)?;
+                a.dec(ecx)?;
+                a.jnz(first)?;
+                a.mov(ecx, 2)?;
+                a.set_label(&mut second)?;
+                a.add(dword_ptr(edi), eax)?;
+                a.dec(ecx)?;
+                a.jnz(second)?;
+                a.ret()
+            }),
+        ),
+        mk(
             "4095 rounds, none",
             false,
             0,
@@ -1191,7 +1214,10 @@ fn tc_spin() {
             }),
         ),
     ];
-    check("tc_spin", v, 4);
+    check_ir("tc_spin", v, 4, &Hooks::none(), false, |ll| {
+        // Only the register loop can expose a recurrence to pair.
+        assert_eq!(ll.matches("!llvm.loop !6").count(), 1);
+    });
 }
 
 /// The integer-operand x87 forms (fiadd .. fidivr, ficom, ficomp; m16int and m32int) on the
@@ -7313,6 +7339,205 @@ fn tc_x87_leaf_top() {
                 bad.is_empty(),
                 "{mode:?} {pc:x} {cw:x} {stop:x} {redirect}: {bad:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn tc_spilled_count() {
+    let make = |extra_store: bool| {
+        b(move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.mov(dword_ptr(esp - 20), edi)?;
+            a.mov(dword_ptr(esp - 16), 6)?;
+            a.test(ecx, ecx)?;
+            a.jz(again)?;
+            a.mov(dword_ptr(esp - 16), ecx)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esp - 20))?;
+            a.mov(edx, dword_ptr(esp - 12))?;
+            a.xor(dl, byte_ptr(esi))?;
+            a.mov(byte_ptr(eax), dl)?;
+            if extra_store {
+                a.mov(byte_ptr(DATA + 200), dl)?;
+            }
+            a.inc(esi)?;
+            a.inc(eax)?;
+            a.mov(ecx, dword_ptr(esp - 16))?;
+            a.dec(ecx)?;
+            a.test(ecx, ecx)?;
+            a.mov(dword_ptr(esp - 20), eax)?;
+            a.mov(dword_ptr(esp - 16), ecx)?;
+            a.jg(again)?;
+            a.fstp(qword_ptr(DATA + 128))?;
+            a.ret()
+        })
+    };
+    let cases = vec![
+        fun("guarded", make(false), vec![]),
+        fun("other store", make(true), vec![]),
+    ];
+    check_ir(
+        "tc_spilled_count",
+        cases,
+        24,
+        &Hooks {
+            prep: &|k, ctx| {
+                let i = k / 2;
+                let top = if i == 1 { STACK + 16 } else { STACK };
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.esp = top;
+                ctx.memory.write::<u32>(top, DONE);
+                ctx.memory.write::<u32>(top - 12, 3);
+                for j in 0..16u32 {
+                    ctx.memory.write::<u8>(DATA + j, (j + 2) as u8);
+                }
+                // Vary the actual trip count, page of the spill words,
+                // and byte streams touching both ends of the guarded range.
+                ctx.cpu.regs.ecx = match i {
+                    2 => 1,
+                    3 => 5,
+                    4 => 9,
+                    _ => 0,
+                };
+                ctx.cpu.regs.esi = match i {
+                    5 => top - 16,
+                    6 => top - 23,
+                    _ => DATA,
+                };
+                ctx.cpu.regs.edi = match i {
+                    7 => top - 16,
+                    8 => top - 12,
+                    9 => top - 26,
+                    10 => top - 25,
+                    11 => DATA + 1,
+                    _ => DATA + 64,
+                };
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(
+                ll.lines()
+                    .filter(|s| s.contains("_spill") && s.contains("mode = load atomic"))
+                    .count(),
+                1
+            );
+            assert!(ll.contains("store volatile i8"));
+        },
+    );
+}
+
+#[test]
+fn tc_inline_stack_arguments() {
+    let _serial = crate::tests_exec::serial();
+    const WRAP: u32 = CODE + SPAN;
+    const INNER: u32 = WRAP + SPAN;
+    let caller = b(|a| {
+        for _ in 0..2 {
+            a.push(ebx)?;
+            a.push(ecx)?;
+            a.push(edx)?;
+            a.push(esi)?;
+            // The forwarding estimate must not substitute an earlier push.
+            a.mov(dword_ptr(esp + 4), ebx)?;
+            a.stc()?;
+            a.call(WRAP as u64)?;
+            a.add(esp, 16)?;
+        }
+        a.ret()
+    });
+    let wrapper = b(|a| {
+        for _ in 0..4 {
+            a.mov(eax, dword_ptr(esp + 16))?;
+            a.push(eax)?;
+        }
+        a.stc()?;
+        a.call(INNER as u64)?;
+        a.add(esp, 16)?;
+        a.ret()
+    });
+    let inner = b(|a| {
+        let mut done = a.create_label();
+        a.mov(eax, dword_ptr(esp + 4))?;
+        for off in [8, 12, 16] {
+            a.add(eax, dword_ptr(esp + off))?;
+        }
+        a.mov(dword_ptr(DATA), eax)?;
+        a.test(edi, edi)?;
+        a.jz(done)?;
+        a.mov(dword_ptr(esp + ebp), edi)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (WRAP, &wrapper), (INNER, &inner)] {
+        for (i, byte) in assemble(body, pc, "tc_inline_stack_arguments")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + i as u32, byte);
+        }
+    }
+    let root = lower_leaf(CODE, caller);
+    let mut wrapper = lower_leaf(WRAP, wrapper);
+    let child = lower_leaf(INNER, inner);
+    let emit = |w: &ir::Region| {
+        llvm::module_tc_linked(
+            &root,
+            &[(WRAP, w), (INNER, &child)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&wrapper);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i64 @t_1400("));
+    wrapper.split = true;
+    assert!(!emit(&wrapper).contains("define internal i64 @t_1200("));
+    // Run the inner callee in the interpreter via the ordinary direct
+    // entry, retaining both caller-side depth checks in the generated IR.
+    let stubs = stubs(&[INNER].into())
+        + r#"
+define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
+  %ret = call i32 @tcc_1400(ptr %st, i32 %pc)
+  %wide = zext i32 %ret to i64
+  %r = or i64 %wide, 17179869184
+  ret i64 %r
+}
+"#;
+    let Some(m) = load(&ll, &stubs, "tc_inline_stack_arguments", &[CODE]) else {
+        return;
+    };
+    for (limit, to, offset, stop) in [
+        (5, 0, 0, DONE),
+        (4, 0, 0, INNER),
+        (3, 0, 0, WRAP),
+        (5, DATA, 0, DATA),
+        (5, DATA, 20, DATA),
+    ] {
+        unsafe { *m.limit = limit };
+        for k in 0..16 {
+            let reset = |ctx: &mut Context| {
+                init(ctx, k);
+                ctx.cpu.regs.edi = to;
+                ctx.cpu.regs.ebp = offset;
+                ctx.depth = 3;
+                ctx.unwinding = false;
+            };
+            reset(&mut ctx);
+            let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            let got = out(&ctx, ret);
+            assert_eq!((ret, ctx.depth, ctx.unwinding), (stop, 3, stop != DONE));
+            reset(&mut ctx);
+            let ret = interp_until(&mut ctx, CODE, 1000, Some(stop)).unwrap();
+            let bad = diff(&got, &out(&ctx, ret), !0);
+            assert!(bad.is_empty(), "{limit} {offset} {k}: {bad:?}");
         }
     }
 }

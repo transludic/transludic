@@ -244,7 +244,7 @@ pub fn HeapCreate(
         prot,
     )
     .with_create_flags(flOptions & 0x1 != 0); // HEAP_NO_SERIALIZE
-    kernel32::lock().heaps.insert(addr, heap);
+    kernel32::lock().heaps.insert(heap);
     let mut gen_exc = GENERATE_EXCEPTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -284,7 +284,7 @@ pub(crate) fn heap_reservation(initial: u32, maximum: u32) -> Option<u32> {
 pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32) -> u32 {
     let list: Vec<u32> = {
         let state = kernel32::lock();
-        let mut others: Vec<u32> = state.heaps.keys().copied().collect();
+        let mut others: Vec<u32> = state.heaps.values().map(|h| h.addr).collect();
         others.sort_unstable();
         std::iter::once(state.process_heap.addr)
             .chain(others)
@@ -306,7 +306,7 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 #[win32_derive::dllexport]
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
-    if let Some(heap) = state.heaps.remove(&hHeap) {
+    if let Some(heap) = state.heaps.remove(hHeap) {
         drop(state);
         // VirtualQuery no longer reports HeapCreate's reservation, nor the segments it grew.
         super::vprot::released(hHeap);
@@ -531,7 +531,7 @@ impl kernel32::State {
         if hHeap == self.process_heap.addr {
             return Some(&self.process_heap);
         }
-        self.heaps.get(&hHeap)
+        self.heaps.get(hHeap)
     }
 }
 

@@ -559,6 +559,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     tops[entry] = Some(0);
     let mut back_edge = false;
     let mut x87_loop = false;
+    let mut multiblock_loop = false;
     let mut recursive = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
@@ -651,6 +652,23 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 let to = to as usize;
                 back_edge |= to <= i;
                 x87_loop |= to == i && ops[..j].iter().any(|op| matches!(op, Op::X87(_)));
+                // Setup and teardown calls can outnumber all the x87
+                // windows in a short loop. Estimate the cost in the
+                // backedge span instead. This only selects candidates.
+                // The normal TOP proof and every call guard still apply.
+                if !multiblock_loop && to < i && r.blocks.len() <= 32 {
+                    let span = &r.blocks[to..=i];
+                    multiblock_loop = span
+                        .iter()
+                        .filter(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+                        .count()
+                        <= 1
+                        && span
+                            .iter()
+                            .filter(|b| b.ops.iter().any(|op| matches!(op, Op::X87(_))))
+                            .count()
+                            >= 3;
+                }
                 if tops[to].is_none() {
                     tops[to] = Some(top);
                     todo.push(to);
@@ -673,6 +691,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // In a short loop with about one window per call, setup and cleanup
     // calls can outnumber those in the loop. Bound the extra cold copy.
     let dense_loop = (calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls)
+        || (calls <= 16 && multiblock_loop)
         || (calls <= 6 && r.blocks.len() <= 24 && windows >= calls)
         || (predicted == calls && calls <= 8 && windows >= calls && r.blocks.len() <= 96);
     // An unrolled loop can call a helper before every comparison. A
@@ -820,6 +839,9 @@ pub(super) struct Stack {
 enum Slot {
     Clean,
     Dirty,
+    // A converted integer is finite. FST can use its f64 bits without
+    // a signaling-NaN check until another operation replaces the slot.
+    Integer,
     // An FLD m64, or arithmetic replacing it, whose bits have yet to be
     // observed. Ordinary LLVM arithmetic may propagate a signaling NaN
     // unchanged (e.g. x * 1). Keep this obligation through the whole chain.
@@ -853,9 +875,9 @@ impl Stack {
             .insert(self.delta + k as i32, (value, Slot::Dirty));
     }
 
-    fn push(&mut self, value: String) {
+    fn push(&mut self, value: String, state: Slot) {
         self.delta -= 1;
-        self.set(0, value);
+        self.slots.insert(self.delta, (value, state));
     }
 
     fn flush(self, lx: &mut Lx, top: Option<&str>, initial: i32) {
@@ -907,6 +929,9 @@ impl Lx<'_> {
             ("%vst", None, 8 + plan.tops[source])
         };
         self.check_displacements();
+        if plan.resume.is_empty() && self.spill_loop().is_some() {
+            return;
+        }
         let ops = &self.r.blocks[self.bi].ops;
         let mut errors = ops.iter().filter_map(|op| match op {
             Op::DivError { bad, .. } => Some(*bad),
@@ -1000,14 +1025,27 @@ impl Lx<'_> {
     pub(super) fn balanced_loop(&mut self) -> Option<()> {
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
-        let [
-            body @ ..,
-            Op::BrIf(cond, Target::Block(back)),
-            Op::Br(Target::Block(exit)),
-        ] = ops.as_slice()
-        else {
+        let [before_exit @ .., Op::Br(Target::Block(exit))] = ops.as_slice() else {
             return None;
         };
+        // A fall-through edge may compute its own flag mask. Keep that
+        // work on the exit and out of the loop-carried values.
+        let branch = before_exit
+            .iter()
+            .rposition(|op| matches!(op, Op::BrIf(..)))?;
+        let Op::BrIf(_, Target::Block(back)) = &before_exit[branch] else {
+            return None;
+        };
+        let body = &before_exit[..branch];
+        let tail = branch + 1..before_exit.len();
+        if !ops[tail.clone()].iter().all(|op| {
+            matches!(
+                op,
+                Op::Const(_) | Op::Param(_) | Op::Bin(Bin::And | Bin::Or, ..)
+            )
+        }) {
+            return None;
+        }
         if back.to as usize != bi
             || back.poll.is_some()
             || exit.to == back.to
@@ -1028,6 +1066,7 @@ impl Lx<'_> {
                             X87::LoadF64(_)
                                 | X87::StoreF64(_)
                                 | X87::PushF32(_)
+                                | X87::PushI32(_)
                                 | X87::St0F32
                                 | X87::PushF64(..)
                                 | X87::PushSt(_)
@@ -1045,14 +1084,61 @@ impl Lx<'_> {
             return None;
         }
         let w = Window::new(ops, 0..body.len())?;
-        if w.delta != 0 || !w.needs_control(ops) {
+        // FILD dword is exact in f64, regardless of the guest precision.
+        // Keeping the integer producer and both exits in the same loop
+        // also lets LLVM discard the flags that neither edge needs.
+        let integer = body.iter().any(|op| matches!(op, Op::X87(X87::PushI32(_))));
+        let transfer = !integer && !w.needs_control(ops);
+        // A second loop copy pays off for short rotations with live
+        // slots. Exclude arithmetic helpers and pure push/pop sequences.
+        if w.delta != 0
+            || (transfer
+                && (w.upper == 8
+                    || body.len() > 96
+                    || body
+                        .iter()
+                        .any(|op| matches!(op, Op::X87(X87::Un(_) | X87::Rt(_) | X87::Patan)))))
+        {
             return None;
         }
         let id = self.fresh("x87loop");
         let top = self.window_guard(&w, &id);
         self.ops(0..ops.len(), None);
 
-        let mut stack = self.window_stack(&id, &top);
+        // A transfer can map the same guest slot to itself across a
+        // backedge. Only let LLVM cache that value during serial guest
+        // execution. Keep the TOP proof and stack PHIs in both copies.
+        if transfer {
+            self.label(format!("{id}fast"));
+            let _ = writeln!(
+                self.body,
+                "  %{id}parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %{id}turns = icmp eq i8 %{id}parallel, 0
+  br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
+            );
+            self.transfer = Some("shared");
+            self.balanced_body(&format!("{id}shared"), &top, &w, branch, true);
+            self.transfer = Some("serial");
+            self.balanced_body(&format!("{id}serial"), &top, &w, branch, false);
+            self.transfer = None;
+        } else {
+            self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
+        }
+        Some(())
+    }
+
+    fn balanced_body(&mut self, id: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
+        let bi = self.bi;
+        let ops = &self.r.blocks[bi].ops;
+        let [
+            Op::BrIf(cond, Target::Block(back)),
+            ..,
+            Op::Br(Target::Block(exit)),
+        ] = &ops[branch..]
+        else {
+            unreachable!()
+        };
+        let mut stack = self.window_stack(id, top);
         // The TOP guard proves these incoming slots are occupied. They
         // may carry results between iterations as well as constants.
         let mut initial = Vec::new();
@@ -1063,7 +1149,7 @@ impl Lx<'_> {
                 .insert(k, (format!("%{id}live{k}"), Slot::Clean));
         }
         self.fast = 0..ops.len();
-        if self.local_ranges(&id, *cond, back).is_none() {
+        if self.transfer.is_some() || self.local_ranges(id, *cond, back).is_none() {
             let _ = writeln!(self.body, "  br label %{id}body");
         }
         self.label(format!("{id}body"));
@@ -1071,7 +1157,8 @@ impl Lx<'_> {
             let next = self.val(v);
             let _ = writeln!(
                 self.body,
-                "  %b{bi}_p{k}fast = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
+                "  %b{bi}_p{k}{} = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]",
+                self.transfer.unwrap_or("fast")
             );
         }
         let live_phis = self.body.len();
@@ -1084,7 +1171,9 @@ impl Lx<'_> {
                 );
             }
         }
-        self.ops(0..body.len(), Some(&mut stack));
+        self.preserve_accesses = preserve;
+        self.ops(0..branch, Some(&mut stack));
+        self.preserve_accesses = false;
         let mut phis = String::new();
         for (k, first) in initial.iter().enumerate() {
             let next = stack.get(self, k as u32);
@@ -1105,10 +1194,10 @@ impl Lx<'_> {
         self.label(format!("{id}done"));
         // Every iteration writes the same slots, and no intervening
         // helper observes them. Commit even the stale slots on exit.
-        stack.flush(self, Some(&top), 0);
+        stack.flush(self, Some(top), 0);
+        self.ops(branch + 1..ops.len() - 1, None);
         self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
         self.fast = 0..0;
-        Some(())
     }
 
     pub(super) fn windowed_block(&mut self, floating: Option<&recurrence::FloatPlan>) {
@@ -1526,12 +1615,42 @@ entry:
         format!("{me}quiet")
     }
 
+    /// FSCALE multiplies ST(0) by 2^trunc(ST(1)). For a normal
+    /// factor its bits are exactly the biased exponent. Keep both
+    /// NaN inputs and exceptional factors in the shared runtime helper.
+    fn fast_scale(&mut self, me: &str, x: &str, y: &str) {
+        let [normal, slow, done] = ["normal", "scale", "scaled"].map(|s| self.fresh(s));
+        let _ = writeln!(
+            self.body,
+            "  {me}lo = fcmp ogt double {y}, -1023.0
+  {me}hi = fcmp olt double {y}, 1024.0
+  {me}range = and i1 {me}lo, {me}hi
+  {me}ordered = fcmp ord double {x}, {x}
+  {me}ok = and i1 {me}range, {me}ordered
+  br i1 {me}ok, label %{normal}, label %{slow}, !prof !5
+{normal}:
+  {me}exp = fptosi double {y} to i64
+  {me}biased = add i64 {me}exp, 1023
+  {me}bits = shl i64 {me}biased, 52
+  {me}scale = bitcast i64 {me}bits to double
+  {me}product = fmul double {x}, {me}scale
+  br label %{done}
+{slow}:
+  {me}helper = call double @tcir_fscale(double {x}, double {y})
+  br label %{done}"
+        );
+        self.label(done);
+        let _ = writeln!(
+            self.body,
+            "  {me}r = phi double [ {me}product, %{normal} ], [ {me}helper, %{slow} ]"
+        );
+    }
+
     pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str, i: usize) {
         match x {
             X87::LoadF64(a) => {
                 let v = self.fast_src(st, FSrc::Mem64(a), me, i);
-                st.delta -= 1;
-                st.slots.insert(st.delta, (v, Slot::QuietOnRead));
+                st.push(v, Slot::QuietOnRead);
             }
             X87::PushF32(a) | X87::PushI32(a) | X87::PushF64(a, _) | X87::PushSt(a) => {
                 let src = match x {
@@ -1541,12 +1660,17 @@ entry:
                     _ => FSrc::St(a),
                 };
                 let v = self.fast_src(st, src, me, i);
-                st.push(v);
+                let state = if matches!(src, FSrc::I32(_)) {
+                    Slot::Integer
+                } else {
+                    Slot::Dirty
+                };
+                st.push(v, state);
             }
             X87::PushI64(lo, hi) => {
                 self.x87_src(FSrc::F64(lo, hi), me);
                 let _ = writeln!(self.body, "  {me}d = sitofp i64 {me}y to double");
-                st.push(format!("{me}d"));
+                st.push(format!("{me}d"), Slot::Integer);
             }
             X87::SetSt(k) => {
                 let v = st.get(self, 0);
@@ -1560,7 +1684,11 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let (v, state) = st.operand(self, 0);
-                let v = self.quiet64(me, &v);
+                let v = if state == Slot::Integer {
+                    v
+                } else {
+                    self.quiet64(me, &v)
+                };
                 if state == Slot::QuietOnRead {
                     st.set(0, v.clone());
                 }
@@ -1697,6 +1825,12 @@ entry:
                     self.body,
                     "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}ult, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
                 );
+            }
+            X87::Rt(X87Rt::Scale) => {
+                let x = st.get(self, 0);
+                let y = st.get(self, 1);
+                self.fast_scale(me, &x, &y);
+                st.set(0, format!("{me}r"));
             }
             X87::Rt(f) => {
                 let (name, dst) = numeric_helper(f);

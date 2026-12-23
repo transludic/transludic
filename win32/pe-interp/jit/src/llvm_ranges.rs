@@ -29,11 +29,20 @@ pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
     }
 }
 
+const MIN_ACCESSES: usize = 5;
+
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
-    repeated_ranges(b, 5)
+    repeated_ranges(b, MIN_ACCESSES)
 }
 
 fn repeated_ranges(b: &Block, minimum: usize) -> BTreeMap<u32, (i32, i32, usize)> {
+    let mut ranges = all_ranges(b);
+    // Amortise the check over several distinct accesses.
+    ranges.retain(|_, (lo, hi, count)| *count >= minimum && *lo < *hi);
+    ranges
+}
+
+fn all_ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
     let mut ranges = BTreeMap::new();
     for op in &b.ops {
         let a = match *op {
@@ -54,8 +63,6 @@ fn repeated_ranges(b: &Block, minimum: usize) -> BTreeMap<u32, (i32, i32, usize)
             *count += 1;
         }
     }
-    // Amortise the check over several distinct accesses.
-    ranges.retain(|_, (lo, hi, count)| *count >= minimum && *lo < *hi);
     ranges
 }
 
@@ -64,6 +71,105 @@ fn repeated_ranges(b: &Block, minimum: usize) -> BTreeMap<u32, (i32, i32, usize)
 pub(super) fn stack_frame(b: &Block) -> bool {
     let ranges = ranges(b);
     ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Frame {
+    Check { lo: i32, hi: i32 },
+    Offset { root: usize, delta: i32 },
+}
+
+/// Share one ESP check among blocks with the same stack frame. Only a
+/// guarded Fixed function has a single primary entry. Every continuation
+/// starts over, even if another predecessor reaches it with a known ESP.
+pub(super) fn frames(r: &Region, entry: usize, loops: &[Option<Loop>]) -> Vec<Option<Frame>> {
+    const ESP: usize = 6;
+    if r.blocks.len() < 2 {
+        return Vec::new();
+    }
+    let bounds: Vec<_> = r
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if loops[i].is_some() || !r.entries.contains(&(b.pc, i as B)) {
+                return None;
+            }
+            // An isolated access can share another block's guard.
+            let &(lo, hi, n) = all_ranges(b).get(&(ESP as u32))?;
+            Some((lo.min(0), hi.max(0), n >= MIN_ACCESSES && lo < hi))
+        })
+        .collect();
+    if !bounds.iter().flatten().any(|&(_, _, guarded)| guarded) {
+        return Vec::new();
+    }
+    // A block starts unvisited. Its first incoming edge can provide a
+    // proof. Disagreement permanently drops it, in which case the block
+    // can still start a new frame with its own check.
+    let mut input = vec![None::<Option<(usize, i32)>>; r.blocks.len()];
+    let mut work = vec![(entry, None)];
+    while let Some((i, incoming)) = work.pop() {
+        let known = match input[i] {
+            None => incoming,
+            Some(old) if old.is_none() || old == incoming => continue,
+            _ => None,
+        };
+        input[i] = Some(known);
+        let base = known.or_else(|| bounds[i].map(|_| (i, 0i32)));
+        let ops = &r.blocks[i].ops;
+        for op in ops {
+            match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+                    let next = base.and_then(|(root, offset)| {
+                        let (k, step) = displacement(ops, e.args[ESP])?;
+                        (k as usize == ESP).then_some((root, offset.wrapping_add(step)))
+                    });
+                    work.push((e.to as usize, next));
+                }
+                Op::Call(c) => {
+                    if let Some(to) = c.cont {
+                        work.push((to as usize, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // A smaller block can start a frame when a descendant's existing
+    // guard can be moved up to cover earlier stack traffic. Require
+    // at least one existing guard in the group.
+    let mut guarded = vec![false; r.blocks.len()];
+    for (i, state) in input.iter().enumerate() {
+        if let Some((lo, hi, true)) = bounds[i] {
+            let (root, delta) = state.flatten().unwrap_or((i, 0));
+            if delta.checked_add(lo).is_some() && delta.checked_add(hi).is_some() {
+                guarded[root] = true;
+            }
+        }
+    }
+    let mut frames = vec![None; r.blocks.len()];
+    for (i, state) in input.into_iter().enumerate() {
+        let (Some(Some((root, delta))), Some((lo, hi, _))) = (state, bounds[i]) else {
+            continue;
+        };
+        if !guarded[root] {
+            continue;
+        }
+        let (Some(begin), Some(end)) = (delta.checked_add(lo), delta.checked_add(hi)) else {
+            continue;
+        };
+        let (start, last, _) = bounds[root].unwrap();
+        let Frame::Check { lo, hi } = frames[root].get_or_insert(Frame::Check {
+            lo: start,
+            hi: last,
+        }) else {
+            unreachable!()
+        };
+        *lo = (*lo).min(begin);
+        *hi = (*hi).max(end);
+        frames[i] = Some(Frame::Offset { root, delta });
+    }
+    frames
 }
 
 /// A counted self loop whose existing wrap checks can share one bound.
@@ -510,7 +616,7 @@ impl Lx<'_> {
     /// Preserve the original accesses through LLVM's own LICM, DSE and
     /// vectorization as well. CPU-private state needs no such restriction.
     pub(super) fn guest_volatile(&self) -> &'static str {
-        if self.ordinary_source().is_some() {
+        if self.preserve_accesses || self.spill_slow || self.ordinary_source().is_some() {
             "volatile "
         } else {
             ""
@@ -669,7 +775,21 @@ impl Lx<'_> {
             }
             return;
         }
-        let ranges = ranges(b);
+        let mut ranges = ranges(b);
+        match self.frame {
+            Some(Frame::Check { lo, hi }) => {
+                ranges.insert(6, (lo, hi, 0));
+            }
+            Some(Frame::Offset { root, delta }) => {
+                ranges.remove(&6);
+                self.linear_bases |= 1 << 6;
+                let _ = writeln!(
+                    self.body,
+                    "  %b{bi}_base6 = getelementptr i8, ptr %b{root}_base6, i64 {delta}"
+                );
+            }
+            None => {}
+        }
         if ranges.is_empty() {
             return;
         }
