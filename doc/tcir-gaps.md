@@ -145,6 +145,11 @@ For flops-1 through flops-6 and both matrix programs, rebuilding the generated m
 * **C and C++ matrix**. The guest dot products at 401000 and 4010d0 respectively are inlined into tc callers 401080 and 401940. Rust's direct bodies both carry two multiplies and six loads per conditional branch. At the first snapshot, tc carries one multiply and three loads per branch. The new callee uses an immediate guest argument as a length hint, checks the true count, the two address ranges and the scheduler mode, and supplies LLVM with a constant trip count and linear addresses. On the successful path the compiler emits ten straight-line products in C and thirty in C++. Neither path needs an inner loop branch. Each indirect guest access is still present.
 * **Large-ray, guest 4012a0**. Rust carries the addition through a PHI to `llvm.sqrt.f64`. tc rechecked TOP and the precision setting, then reloaded the value from the x87 array. A guard shared across the leaf now feeds the sum to the square root in SSA. The fast body shrank from 1,498 to 779 bytes. The alternative rounding modes still have the original implementation.
 * **OOPack, guest 401010**. Rust selects eight scalar maxima and branches on the final comparison. tc selected nine maxima and nine extra multiplies to quiet NaNs. Removing the extra multiplies alone did not reduce cycles. Building an independent ordered maximum and merging it into the live accumulator reduced the length of the dependency chain. Repeated values, signed zeros and unordered inputs require a strict comparison. The reported isolated change uses the earlier control. A later run at `bd54f5901` showed a separate regression in 401200 and 4013e0, where moving quieting to the only addition in the loop puts it on the next iteration's critical path. Keeping the quiet operation on the independent product recovered 26% on the X1. Unrolling eight iterations reduced instructions by another 23% but cycles by only 1.8%. The resulting program still took 11.2% more cycles than main Rust.
+* **OOPack, guest 401120**. Rust unrolled the fixed inner dot product and vectorized across columns after checking for overlap. In tc, loop rotation interfered with full unrolling of that inner loop. Marking the nested fixed trip count and suppressing rotation only in affected modules produced 50 ADDPD instructions in the hot body. Together with the ordered SSE2 addition this took the ratio to main Rust to 0.91799 AM / GM. Moving invariant FNSTSW work out of the maximum reduction and shortening the dependency in the unrolled tail brought the program to 0.85051 AM and 0.85049 GM over nine warm pairs.
+* **flops-2, guest 401000, follow-up**. Rust block 154 unrolls the addition and subtraction chain twice. The tc addition chain in block 5 originally had ten extra scalar multiplies. Guarding the addend allows ordered SSE2 additions on the common path while the two-NaN case retains x87 payload and sign selection. A related duplicate of ST(0) in block 7 can consume the already quiet sum. The program measured 0.72567 AM and 0.72548 GM against main Rust over eleven warm pairs.
+* **C++ moments, guests 401e80, 4019e0 and 401450**. The append loop used 40 instructions against 29 in main Rust. Carrying the values through the guard removed five stack reloads and brought it to 33. Independent sums reduced a second loop from 24 to 19 instructions, matching Rust. Reusing the original predicate for reversed comparisons reduced status word assembly. These changes still leave the program at 1.04871 AM and 1.04868 GM against main Rust.
+* **Seidel-2D, guest 401110**. Both Rust block 134 and tc block 6 did 32 additions and four multiplies. tc also quieted four intermediate values that had already passed through a store and were about to feed FADDP. Reusing the quiet value removed those four extra operations. The paired cycle AM / GM was 0.84127 / 0.84127 against the previous tc code and 1.02294 / 1.02294 against main Rust over 15 warm runs.
+* **ADI, guest 401100**. The main Rust loops in blocks 329 and 772 fold their scaled coefficients into the recurrence. In tc block 7, four unrolled iterations included eight extra multiplies to quiet spilled coefficients. Reusing the quiet result of the scale after division reduced cycles to 0.93025 AM and 0.93024 GM against the earlier tc build. It still costs 1.01119 AM / GM against main Rust over 15 warm pairs.
 
 * **Quake assembly, guest 4327bb**. Rust performs ordinary nearest arithmetic. tc's directed 53-bit body also calculates the rounding error and conditionally adjusts the result. Some multiplies use an out-of-line FMA on the generic target. At guest 432354, directed arithmetic runs inside an outlined window. These differences affect both speed and rendering, so a faster comparison against Rust cannot establish correctness.
 
@@ -172,6 +177,18 @@ These [X1 comparisons](tcir-gaps/opt-pairs.tsv) change only the listed modules a
 | Shootout-C++__matrix | 0.9993 / 0.9993 | 1.0043 / 1.0043 | 1.0034 / 1.0034 | 0.7704 / 0.7703 | 0.7708 / 0.7708 |
 | Shootout__matrix | 1.0001 / 1.0001 | 0.9900 / 0.9900 | 0.9903 / 0.9903 | 0.8094 / 0.8094 | 0.8010 / 0.8010 |
 | Mean | 1.0001 / 1.0001 | 0.9992 / 0.9992 | 0.9993 / 0.9993 | 0.8486 / 0.8404 | 0.8474 / 0.8389 |
+
+The engine experiment rebuilds every guest module with identical inputs to opt and llc. Quake III includes 1,468 q3b modules and 1,138 qagamex86 modules. All three variants ran on the same X1 core. The first round was discarded. See [per-run counters](tcir-gaps/experiments.tsv) for cycles, retired instructions, blocked store forwards and L1 instruction-cache misses.
+
+| Engine | Experiment | Warm rounds | O3 / O2 cycles AM / GM | O2 / main Rust cycles AM / GM |
+|---|---|---:|---:|---:|
+| Quake III, 20,000 frames | q3all54 | 6 | 1.00231 / 1.00230 | 0.96209 / 0.96208 |
+| Quake C | oqc54 | 7 | 0.99538 / 0.99536 | 0.67072 / 0.67071 |
+| Doom 3 SIMD | od354 | 3 | 0.99817 / 0.99816 | 0.37251 / 0.37251 |
+| Quake assembly, diagnostic | oasm54 | 7 | 0.99735 / 0.99734 | 1.85654 / 1.85649 |
+
+Across the three matching engines, the O3 / O2 cycle AM was 0.99862 and GM was 0.99860, with equal weight per engine. The largest change in either direction was under 0.5%. Quake III O2 still had 27.75 million blocked store forwards versus 2.11 million for main Rust and 1.545 billion L1 instruction-cache misses versus 1.163 billion. Those counters warrant investigation even though the complete replay finished in fewer cycles. They cannot be added together to estimate time saved.
+
 
 ## Controlled changes since integration
 
@@ -229,6 +246,32 @@ These [suite pairs](tcir-gaps/suite-pairs.tsv) and [engine pairs](tcir-gaps/expe
 | 08e941206 | Misc-C++__oopack_v1p8 | main Rust | 9 | 1.11199 / 1.11199 | 0.0009 | 367.36 / 330.27 |
 | 5c6ee9ca5 on 5f995bb04 | Misc-C++__Large-ray | 5f995bb04 | 7 | 0.95021 / 0.95018 | 0.0078 | 2225.93 / 2338.82 |
 | 5c6ee9ca5 on 5f995bb04 | Misc-C++__Large-ray | main Rust | 7 | 1.07899 / 1.07883 | 0.0189 | 2231.34 / 2058.45 |
+| 53f3743c7 | Shootout-C++__moments | bd54f5901 | 17 | 0.95900 / 0.95898 | 0.0059 | 21.44 / 22.37 |
+| 53f3743c7 | Shootout-C++__moments | main Rust | 17 | 1.17480 / 1.17472 | 0.0137 | 21.43 / 18.29 |
+| c4d3fde2e | Shootout-C++__moments | 53f3743c7 | 17 | 0.93671 / 0.93670 | 0.0049 | 20.12 / 21.46 |
+| c4d3fde2e | Shootout-C++__moments | main Rust | 17 | 1.10003 / 1.10001 | 0.0063 | 20.06 / 18.23 |
+| a0315a6a8 | Adobe-C++__functionobjects | c4d3fde2e | 11 | 1.00035 / 1.00035 | 0.0021 | 1859.38 / 1858.35 |
+| a0315a6a8 | Misc-C++__stepanov_container | c4d3fde2e | 11 | 1.00084 / 1.00082 | 0.0052 | 20734.47 / 20764.52 |
+| a0315a6a8 | Shootout-C++__moments | c4d3fde2e | 11 | 0.95111 / 0.95106 | 0.0097 | 19.09 / 20.07 |
+| a0315a6a8 | Adobe-C++__functionobjects | main Rust | 11 | 0.95894 / 0.95894 | 0.0026 | 1859.90 / 1938.44 |
+| a0315a6a8 | Misc-C++__stepanov_container | main Rust | 11 | 1.04490 / 1.04489 | 0.0031 | 20720.78 / 19831.47 |
+| a0315a6a8 | Shootout-C++__moments | main Rust | 11 | 1.04871 / 1.04868 | 0.0078 | 19.23 / 18.25 |
+| 7d36ca63a | Misc__flops-2 | bd54f5901 | 11 | 0.74406 / 0.74389 | 0.0161 | 68.00 / 92.82 |
+| 7d36ca63a | Misc__flops-2 | main Rust | 11 | 0.82603 / 0.82583 | 0.0181 | 70.94 / 84.33 |
+| 35fa06d01 | Misc__flops-2 | 7d36ca63a | 11 | 0.88979 / 0.88942 | 0.0256 | 60.40 / 68.39 |
+| 35fa06d01 | Misc__flops-2 | main Rust | 11 | 0.72567 / 0.72548 | 0.0166 | 60.39 / 84.36 |
+| 36e374e83 | Misc-C++__oopack_v1p8 | 08e941206 | 9 | 0.96326 / 0.96326 | 0.0010 | 353.97 / 367.38 |
+| 36e374e83 | Misc-C++__oopack_v1p8 | main Rust | 9 | 1.07074 / 1.07074 | 0.0022 | 353.89 / 330.29 |
+| 58391469e | Misc-C++__oopack_v1p8 | 36e374e83 | 9 | 0.85660 / 0.85660 | 0.0007 | 303.47 / 354.23 |
+| 58391469e | Misc-C++__oopack_v1p8 | main Rust | 9 | 0.91799 / 0.91799 | 0.0010 | 303.20 / 330.30 |
+| 35a28dabc on 08e941206 | Misc-C++__oopack_v1p8 | 08e941206 | 9 | 0.96375 / 0.96375 | 0.0012 | 354.10 / 367.43 |
+| e170daffc | Misc-C++__oopack_v1p8 | 35a28dabc | 9 | 0.97251 / 0.97250 | 0.0009 | 281.65 / 289.48 |
+| e170daffc | Misc-C++__oopack_v1p8 | main Rust | 9 | 0.85051 / 0.85049 | 0.0062 | 281.66 / 330.40 |
+| 6b9705dc7 | Misc-C++__Large-ray | cf22882a4 | 9 | 0.96738 / 0.96723 | 0.0166 | 1958.79 / 2016.33 |
+| eb78ee0e8 | Polybench__seidel-2d | bd54f5901 | 15 | 0.84127 / 0.84127 | 0.0011 | 21.65 / 25.74 |
+| eb78ee0e8 | Polybench__seidel-2d | main Rust | 15 | 1.02294 / 1.02294 | 0.0015 | 21.66 / 21.18 |
+| b6f405930 | Polybench__adi | bd54f5901 | 15 | 0.93025 / 0.93024 | 0.0029 | 13.86 / 14.90 |
+| b6f405930 | Polybench__adi | main Rust | 15 | 1.01119 / 1.01119 | 0.0019 | 13.90 / 13.73 |
 | ESP check | Misc__flops-5 | prior IR | 8 | 0.98584 / 0.98534 | 0.0308 | 73.76 / 73.98 |
 | ESP check | Misc__flops-6 | prior IR | 8 | 1.01814 / 1.01813 | 0.0054 | 69.44 / 67.92 |
 | ESP check | Misc__flops-1 | prior IR | 11 | 0.93557 / 0.93557 | 0.0015 | 54.24 / 57.98 |
@@ -247,6 +290,13 @@ These [suite pairs](tcir-gaps/suite-pairs.tsv) and [engine pairs](tcir-gaps/expe
 | pack two GPRs | q3 | e1503babc | 5 | 1.00105 / 1.00104 | 0.0047 | 52180.08 / 52212.34 |
 | bd54f5901 O3 | qbench_asm | bd54f5901 O2 | 7 | 0.99735 / 0.99734 | 0.0058 | 6057.57 / 6045.33 |
 | bd54f5901 O3 | qbench | bd54f5901 O2 | 7 | 0.99538 / 0.99536 | 0.0051 | 3235.08 / 3255.16 |
+| bd54f5901 O3 | q3 | bd54f5901 O2 | 6 | 1.00231 / 1.00230 | 0.0034 | 51813.93 / 51711.05 |
+| bd54f5901 O3 | d3simd | bd54f5901 O2 | 3 | 0.99817 / 0.99816 | 0.0022 | 81344.46 / 81370.91 |
+| bd54f5901 O2 | q3 | main Rust | 6 | 0.96209 / 0.96208 | 0.0023 | 51711.05 / 53764.47 |
+| bd54f5901 O2 | d3simd | main Rust | 3 | 0.37251 / 0.37251 | 0.0012 | 81370.91 / 217987.34 |
+| bd54f5901 O2 | qbench | main Rust | 7 | 0.67072 / 0.67071 | 0.0030 | 3255.16 / 4845.81 |
+| 50fffc6ca | qbench_asm | bd54f5901 | 8 | 0.98586 / 0.98585 | 0.0046 | 5972.63 / 6050.16 |
+| 50fffc6ca | qbench | bd54f5901 | 8 | 0.99981 / 0.99980 | 0.0030 | 3228.26 / 3230.48 |
 | bfd14a9bd | q3 | prior IR | 5 | 0.99797 / 0.99797 | 0.0021 | 51963.01 / 52045.11 |
 
 ## Earlier controlled changes

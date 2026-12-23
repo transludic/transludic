@@ -60,12 +60,25 @@ fn outcome(ops: &[Op], cmp: usize, value: V, status: u32) -> Option<Bits> {
             Op::Bin(op, x, y) => get(x).binary(op, get(y)),
             Op::Eqz(x) => get(x).binary(Bin::Eq, Bits::exact(0)),
             Op::Popcnt(x) => Bits::exact(get(x).value()?.count_ones()),
-            Op::Param(_) | Op::Const(_) | Op::LoadState(_) | Op::X87(X87::Pop) => Bits::default(),
+            // FSTP ST(i) after FNSTSW can drop another temporary before
+            // TEST AH. The stack assignment and pop leave the FCC intact.
+            Op::Param(_) | Op::Const(_) | Op::LoadState(_) | Op::X87(X87::Pop | X87::SetSt(_)) => {
+                Bits::default()
+            }
             _ => return None,
         };
         values.push(result);
     }
     values.get((value as usize).checked_sub(cmp)?).copied()
+}
+
+/// Prove that a boolean survives packing into and extracting from flags.
+/// Leave all other inputs unconstrained for each of the two values.
+pub(super) fn passes_bit(ops: &[Op], cmp: usize, value: V) -> bool {
+    cmp <= value as usize
+        && [0, 1].into_iter().all(|bit| {
+            outcome(&ops[..=value as usize], cmp, value, bit).and_then(Bits::value) == Some(bit)
+        })
 }
 
 fn comparison(ops: &[Op]) -> Option<(usize, [u32; 4])> {
