@@ -113,6 +113,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("range", "_serial", "_ordinary"),
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
+                        ("fild", "read", "rest"),
                         ("copy", "read", "done"),
                         ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),

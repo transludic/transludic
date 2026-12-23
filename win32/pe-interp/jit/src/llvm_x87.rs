@@ -8,6 +8,8 @@ use std::ops::Range;
 
 #[path = "llvm_x87_bytes.rs"]
 mod bytes;
+#[path = "llvm_x87_fill.rs"]
+mod fill;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
 
@@ -2203,16 +2205,26 @@ impl Lx<'_> {
         }
         self.fast = 0..ops.len();
         let check_ranges = self.fast_suffix.is_none() || !self.paired_words.is_empty();
+        let mut prefix = None;
         if !check_ranges || self.local_ranges(id, guard, *cond, back).is_none() {
+            if preserve && self.fast_suffix.is_none() && initial.is_empty() {
+                prefix = fill::emit(self, id, &ops[..branch], *cond, back);
+            }
             let _ = writeln!(self.body, "  br label %{id}body");
         }
+        let entry = if prefix.is_some() { "rest" } else { "fast" };
         self.label(format!("{id}body"));
         let suffix = self.fast_suffix.unwrap_or("fast");
         for (k, &v) in back.args.iter().enumerate() {
             let next = self.val(v);
+            let first = if prefix == Some(k as u32) {
+                format!("%{id}pos")
+            } else {
+                format!("%b{bi}_p{k}")
+            };
             let _ = writeln!(
                 self.body,
-                "  %b{bi}_p{k}{suffix} = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
+                "  %b{bi}_p{k}{suffix} = phi i32 [ {first}, %{id}{entry} ], [ {next}, %{id}back ]"
             );
         }
         let live_phis = self.body.len();

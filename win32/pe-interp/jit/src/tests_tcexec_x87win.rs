@@ -3360,6 +3360,78 @@ fn tc_balanced_x87_slot_rotation() {
 }
 
 #[test]
+fn tc_balanced_x87_integer_fill() {
+    // The counter value and the first FILD input are independent on entry.
+    // Exercise all four tail lengths, including one complete scalar group.
+    for (limit, spill, pack) in [
+        (32, 4, true),
+        (33, 12, true),
+        (34, 8, true),
+        (35, 4, true),
+        (35, 16, false), // first output overwrites the counter cell
+        (35, 13, false), // one byte overlaps
+        (5, 4, false),
+        (36, 8, true), // wrapping effective addresses
+    ] {
+        let offset = if limit == 36 { 0x0100_0000 } else { 0 };
+        let (name, body) = case("FILD counter to float array", move |a| {
+            let mut again = a.create_label();
+            a.fldcw(word_ptr(esi + offset))?;
+            a.set_label(&mut again)?;
+            a.fild(dword_ptr(esi + (offset + spill)))?;
+            a.inc(eax)?;
+            a.cmp(eax, limit)?;
+            a.mov(dword_ptr(esi + (offset + spill)), eax)?;
+            a.fstp(dword_ptr(esi + eax * 4 + (offset + 12)))?;
+            a.jl(again)?;
+            a.cmp(ebx, 1)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_balanced_x87_integer_fill",
+            vec![fun(&name, body, vec![])],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // check_ir alternates serial and parallel guests. Enter
+                    // from the middle, wrap through zero, miss alignment,
+                    // or force the original TOP or rounding fallback.
+                    let mode = k / 8;
+                    let data = DATA + u32::from(mode == 1);
+                    ctx.cpu.regs.esi = data.wrapping_sub(offset as u32);
+                    ctx.cpu.regs.eax = match mode {
+                        2 => 2,
+                        3 => u32::MAX,
+                        _ => 0,
+                    };
+                    ctx.cpu.fpu.st_top = if mode == 4 { 0 } else { 8 };
+                    ctx.memory
+                        .write::<u16>(data, if mode == 5 { 0x0e7f } else { 0x027f });
+                    ctx.memory.write::<i32>(
+                        data + spill as u32,
+                        [i32::MIN, i32::MAX, 16_777_217, -16_777_219][k / 2 % 4],
+                    );
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("sitofp <4 x i32>"), pack, "{ll}");
+                if pack {
+                    let mode = crate::tests_tcexec_parallel::sites(ll);
+                    assert_eq!(mode.iter().filter(|s| s.kind == "fild").count(), 1);
+                    assert!(ll.contains("store volatile <4 x float>"));
+                    let (_, fallback) = ll.split_once("rest:\n").unwrap();
+                    let (scalar, _) = fallback.split_once("done:\n").unwrap();
+                    assert_eq!(scalar.matches("load volatile i32").count(), 1);
+                    assert_eq!(scalar.matches("store volatile i32").count(), 2);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_balanced_x87_integer_transfers() {
     for carry in [false, true] {
         let (name, body) = case("FILD stores with live or masked IMUL flags", move |a| {
