@@ -47,6 +47,8 @@ mod ranges;
 mod recurrence;
 #[path = "llvm_reduce.rs"]
 mod reduce;
+#[path = "llvm_repeat.rs"]
+mod repeat;
 #[path = "llvm_scan.rs"]
 mod scan;
 #[path = "llvm_spill.rs"]
@@ -228,6 +230,7 @@ struct Lx<'a> {
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
     extremum: Option<predicate::Extremum>,
+    repeat: Option<repeat::Repeat>,
     loop_eax: Option<(usize, V)>,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -1389,6 +1392,9 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "  ret i32 {pc}");
     }
     fn edge(&mut self, to: B, mut args: Vec<String>) {
+        if let Some(repeat) = self.repeat {
+            repeat.guard(self, to, &mut args);
+        }
         if let Some(plan) = self.tail.filter(|p| p.block == to) {
             plan.prepare(self, &mut args);
         }
@@ -4866,6 +4872,16 @@ windows:"#,
     let native_branch_sqrt =
         native_sse && matches!(mode, EntryMode::Fixed(..)) && x87win::branch_sqrt(r);
     let r = ordinary.as_ref().unwrap_or(r);
+    let plain_stack = match mode {
+        EntryMode::Fixed(plan, _)
+            if ordinary.is_none()
+                && loops.iter().all(Option::is_none)
+                && frames.iter().all(Option::is_none) =>
+        {
+            Some(plan)
+        }
+        _ => None,
+    };
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
     // Repeated two-limb divides can fault, so they need the actual CPU
@@ -4933,6 +4949,7 @@ windows:"#,
             carry_returns: links.carry_returns,
             guarded_return,
             private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),
             loop_eax: match mode {
                 EntryMode::Fixed(plan, _) => plan.loop_eax(r, bi),
                 _ => None,

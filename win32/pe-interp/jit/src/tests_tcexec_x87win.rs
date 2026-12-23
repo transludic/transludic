@@ -3857,6 +3857,110 @@ fn tc_balanced_x87_scale() {
 }
 
 #[test]
+fn tc_x87_repeated_countdown() {
+    for shape in 0..14 {
+        let (name, body) = case("repeat a nested accumulation", move |a| {
+            let mut outer = a.create_label();
+            let mut inner = a.create_label();
+            a.fld(qword_ptr(esi))?;
+            if shape == 7 {
+                // An edge straight to the inner loop bypasses the reset.
+                a.test(edx, 1)?;
+                a.jz(outer)?;
+                a.mov(ecx, 1)?;
+                a.fld(st0)?;
+                a.jmp(inner)?;
+            }
+            a.set_label(&mut outer)?;
+            if shape == 3 {
+                a.fld(qword_ptr(edi))?;
+                a.fstp(st0)?;
+            }
+            a.fst(qword_ptr(esp - 24))?;
+            a.mov(ecx, 3)?;
+            a.fld(qword_ptr(esp - 24))?;
+            match shape {
+                1 => a.add(ebp, 1)?, // eligible, but the dynamic check must fail
+                5 => a.mov(edx, ebx)?,
+                6 => a.fnstsw(ax)?,
+                _ => (),
+            }
+            a.set_label(&mut inner)?;
+            a.fadd(qword_ptr(edi))?;
+            a.fst(qword_ptr(esp - if shape == 2 { 21 } else { 24 }))?;
+            if shape == 4 {
+                a.fst(st1)?;
+            }
+            if shape == 11 {
+                a.fcom(qword_ptr(esi))?;
+                a.fnstsw(ax)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(inner)?;
+            a.fstp(st0)?;
+            if shape == 10 {
+                a.sub(ebx, 2)?;
+            } else {
+                a.dec(ebx)?;
+            }
+            a.jnz(outer)?;
+            if shape == 13 {
+                a.sete(cl)?;
+            }
+            a.fstp(qword_ptr(esi + 8))?;
+            a.cmp(edx, 1)?;
+            a.ret()
+        });
+        let mut f = fun(&name, body, vec![]);
+        if shape == 9 {
+            f.enter = 1;
+        }
+        if shape == 12 {
+            f.spin = Some((false, 0));
+        }
+        check_ir(
+            "tc_x87_repeated_countdown",
+            vec![f],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let seed = [
+                        0.5,
+                        -0.0,
+                        f64::from_bits(1),
+                        f64::from_bits(0x7ff8_0123_4567_89ab),
+                    ][k / 2 % 4];
+                    let regs = &mut ctx.cpu.regs;
+                    regs.ebx = [1, 2, 7, 11][k / 6 % 4] * if shape == 10 { 2 } else { 1 };
+                    ctx.memory.write::<f64>(regs.esi, seed);
+                    ctx.memory.write::<f64>(regs.edi, 0.125);
+                    // Read the same word, a partial overlap, or disjoint data.
+                    if k / 2 % 3 != 0 {
+                        regs.edi = regs.esp - 24 + u32::from(k / 2 % 3 == 2);
+                    }
+                    let fp = &mut ctx.cpu.fpu;
+                    fp.st_top = if shape == 9 || k >= 40 { 7 } else { 8 };
+                    fp.st[7] = seed;
+                    fp.control = if (32..40).contains(&k) {
+                        0x0e7f
+                    } else {
+                        0x027f
+                    };
+                },
+                ..Hooks::none()
+            },
+            shape == 8,
+            |ll| {
+                let seen = crate::tests_tcexec_parallel::sites(ll)
+                    .iter()
+                    .any(|s| s.kind == "repeat");
+                assert_eq!(seen, matches!(shape, 0 | 1 | 9 | 11), "shape {shape}");
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_balanced_x87_fixed_point() {
     for shape in 0..10 {
         let (name, body) = case("numeric countdown with two live x87 slots", move |a| {

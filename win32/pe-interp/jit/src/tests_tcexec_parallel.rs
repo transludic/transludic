@@ -132,6 +132,13 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                 }
                 let (def, rhs) = l.split_once(" = ").unwrap_or((l, ""));
                 if rhs.starts_with(&format!("select i1 {v}, i32 ")) {
+                    if mode.contains("_repeat") {
+                        assert!(
+                            rhs.starts_with(&format!("select i1 {v}, i32 1, i32 %")),
+                            "{l}"
+                        );
+                        break ("repeat", String::new(), String::new());
+                    }
                     assert!(rhs.ends_with(", i32 0"), "parallel guests skip words: {l}");
                     break ("words", String::new(), String::new());
                 }
