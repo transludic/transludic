@@ -2012,6 +2012,66 @@ fn tc_x87_native_paired_outputs() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_indexed_row_updates() {
+    for native in [false, true] {
+        let (name, body) = case("update an indexed f64 row in order", |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            for i in 0..4 {
+                a.fld(qword_ptr(esi + 8 * i))?;
+                a.fmul(qword_ptr(edx))?;
+                a.fadd(qword_ptr(edi + ebx))?;
+                a.fstp(qword_ptr(edi + ebx))?;
+                a.add(edi, 8)?;
+            }
+            a.add(esi, 32)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let values = [
+            1.25,
+            -0.0,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0042),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_indexed_row_updates",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let variant = k / values.len();
+                    let base = DATA + (k % 2) as u32;
+                    // A store may overwrite the next input or the multiplier.
+                    let dest = base + [96, 8, 64][variant % 3];
+                    ctx.cpu.regs.esi = base;
+                    ctx.cpu.regs.edx = base + 64;
+                    ctx.cpu.regs.edi = u32::MAX - 23;
+                    ctx.cpu.regs.ebx = dest + 24;
+                    ctx.cpu.regs.ecx = 2;
+                    ctx.cpu.fpu.st_top = [8, 3, 8, 8][variant / 3];
+                    ctx.cpu.fpu.control = [0x027f, 0x027f, 0x007f, 0x0e7f][variant / 3];
+                    for i in 0..20 {
+                        ctx.memory.write::<f64>(base + i * 8, i as f64 - 4.5);
+                    }
+                    ctx.memory.write::<f64>(dest, values[k % values.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("asm \"addsd $2, $0\", \"=x,0,*m\""), native);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_mixed_updates() {
     use crate::tests_tcexec_fns::check_target;
 

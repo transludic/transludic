@@ -3699,7 +3699,7 @@ pub fn module_tc_linked(
                 || r.blocks.iter().enumerate().any(|(i, b)| {
                     x87win::store_chain(&b.ops, i)
                         || x87win::scaled_updates(&b.ops, i)
-                        || balanced && x87win::paired_outputs(&b.ops, i)
+                        || x87win::paired_outputs(&b.ops, i, balanced)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
                         || !nested && reduce::dot_tail(&b.ops, i).is_some()

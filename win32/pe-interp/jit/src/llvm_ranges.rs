@@ -926,6 +926,14 @@ pub(super) struct Loop {
 }
 
 impl Loop {
+    /// An instruction that reads the guest operand directly must not
+    /// bypass a promoted slot or remove a load used by a later operation.
+    pub(super) fn plain_reads(&self) -> bool {
+        matches!(self.version, Version::Original)
+            && self.scalar.is_none()
+            && self.forwarded.is_empty()
+    }
+
     pub(super) fn counted_dot(&self) -> bool {
         matches!(self.bounds, Bounds::Counted(_))
     }

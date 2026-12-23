@@ -353,7 +353,7 @@ pub(super) fn scaled_updates(ops: &[Op], bi: usize) -> bool {
 // Butterfly updates store both differences and sums. A separate
 // quieting multiply for each store doubles the number of multiplies.
 // Select only the lowering, preserving every intervening memory access.
-pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
+pub(super) fn paired_outputs(ops: &[Op], bi: usize, butterfly: bool) -> bool {
     if !ops
         .iter()
         .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
@@ -375,7 +375,7 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
         }
     }
     if differences != 0 || sums < 3 {
-        return sums >= 2 && differences >= 2;
+        return butterfly && sums >= 2 && differences >= 2;
     }
     // A second common shape is a row of destination += x * y.
     // The final ADDSD already quiets the result. Keep both loads of
@@ -395,8 +395,13 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
         else {
             return false;
         };
-        if !ranges::displacement(ops, add)
-            .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
+        // A register-indexed accumulator can have distinct SSA names
+        // for the two evaluations of the same effective address.
+        let indexed = matches!((&ops[add as usize], &ops[store as usize]),
+            (Op::Bin(Bin::Add, a, b), Op::Bin(Bin::Add, c, d)) if a == c && b == d);
+        if !indexed
+            && !ranges::displacement(ops, add)
+                .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
         {
             return false;
         }
@@ -2194,8 +2199,7 @@ impl Lx<'_> {
         // Retain the same paired SSE2 stores a balanced loop used
         // before its containing function gained a fixed stack.
         self.native_pairs = self.native_sse
-            && !plan.divide_prefix.is_empty()
-            && paired_outputs(&self.r.blocks[bi].ops, bi);
+            && paired_outputs(&self.r.blocks[bi].ops, bi, !plan.divide_prefix.is_empty());
         self.fixed_ops(plan, directed, 0);
         self.native_pairs = false;
     }
@@ -2555,7 +2559,7 @@ impl Lx<'_> {
             }
         }
         self.preserve_accesses = preserve;
-        self.native_pairs = self.native_sse && paired_outputs(ops, bi);
+        self.native_pairs = self.native_sse && paired_outputs(ops, bi, true);
         self.ops(0..branch, Some(&mut stack));
         self.native_pairs = false;
         self.preserve_accesses = false;
@@ -3726,15 +3730,18 @@ entry:
                 } else {
                     None
                 };
-                // A balanced window without a range plan can consume the
-                // original memory operand directly. Keep its wrapping
-                // address and alignment. No volatile access, saved pair,
-                // forwarded SSA value or preloaded input can be skipped.
+                // A range check may change the address calculation while
+                // leaving the actual reads in place. Keep the same guest
+                // pointer and alignment, including for wrapped indices.
                 let paired = self.native_pairs
                     && op == FOp::Add
                     && matches!(src, FSrc::Mem64(_))
                     && st.inputs.is_none()
-                    && self.loops.get(self.bi).is_none_or(Option::is_none)
+                    && self
+                        .loops
+                        .get(self.bi)
+                        .and_then(Option::as_ref)
+                        .is_none_or(ranges::Loop::plain_reads)
                     && self.paired_words.is_empty()
                     && self.guest_volatile().is_empty()
                     && matches!(
