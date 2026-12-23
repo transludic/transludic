@@ -13,7 +13,7 @@ use crate::tests_tcexec_fns::{CODE, Fun, SPAN, check, fun};
 
 /// The patched instructions, after the 5-byte call at CODE: (bytes, the offset of the constant
 /// the callee patches, which is a displacement (else the immediate), its size).
-const SECTION: [(&[u8], u32, bool, usize); 19] = [
+const SECTION: [(&[u8], u32, bool, usize); 21] = [
     // mov eax, [DATA+0x80] (moffs): DATA + (8k & 0x78).
     (&[0xa1, 0x80, 0x00, 0x0c, 0x00], 1, true, 4),
     // add eax, 0x12345678: edx.
@@ -53,6 +53,12 @@ const SECTION: [(&[u8], u32, bool, usize); 19] = [
     // shl eax, 1: k, so 0 (no flag changes: shld's and rcr's stay) in the first run. The last
     // to set flags.
     (&[0xc1, 0xe0, 0x01], 2, false, 1),
+    // lea ebp, [edx+ebp]: the next row loads edx, which until here is all that shows what
+    // shld and rcr dx left.
+    (&[0x8d, 0x2c, 0x2a], 0, false, 0),
+    // mov edx, [DATA+0x80] (modrm 00/101, Quake's `mov edx, [12345678h]` at 432a18, issue
+    // 2481): DATA + (8k & 0x78). Neither sets flags, so the shl above stays the last.
+    (&[0x8b, 0x15, 0x80, 0x00, 0x0c, 0x00], 2, true, 4),
     // pop esi; ret
     (&[0x5e, 0xc3], 0, false, 0),
 ];
@@ -64,8 +70,9 @@ fn at(n: usize) -> i32 {
 }
 
 /// Every patched constant, as the callee writes it, changes the function's results in some
-/// run (16 runs: k = 0..15): a displacement, a moffs, imm8 (sign-extended or not), imm16,
-/// imm32, and the counts of shl (0 in the first run), shld, rol and rcr.
+/// run (16 runs: k = 0..15): a displacement (with a base register and alone), a moffs, imm8
+/// (sign-extended or not), imm16, imm32, and the counts of shl (0 in the first run), shld, rol
+/// and rcr.
 #[test]
 fn tc_patched_operands() {
     // The table's offsets are where iced (as tc's smc_offsets) puts the constants.
@@ -123,6 +130,11 @@ fn tc_patched_operands() {
         a.lea(ecx, ptr(ebx * 2 + 3))?;
         a.mov(byte_ptr(at(13)), cl)?;
         a.mov(word_ptr(at(14)), dx)?;
+        a.mov(ecx, ebx)?;
+        a.shl(ecx, 3)?;
+        a.and(ecx, 0x78)?;
+        a.add(ecx, DATA as i32)?;
+        a.mov(dword_ptr(at(19)), ecx)?;
         a.mov(byte_ptr(at(17)), bl)?;
         a.ret()
     });
