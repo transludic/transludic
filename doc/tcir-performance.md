@@ -1,5 +1,9 @@
 # Measuring tc LLVM against Rust and native code
 
+For newer results, see the [weighted cycle rankings](tcir-gaps.md),
+[Quake III calling-convention experiments](tcir-direct-calls.md) and
+[audit of conditional and archived optimizations](tcir-optimization-audit.md).
+
 The [MIR and LLVM follow-up](tcir-mir.md) isolates the cost of Rust inlining,
 x87 stack handling and flag packing in selected hot functions. The full
 survey below predates those experiments.
