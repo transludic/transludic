@@ -5391,7 +5391,9 @@ windows:"#,
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
     let remainder = match mode {
         EntryMode::Fixed(plan, _) if loops.iter().flatten().any(ranges::Loop::counted_dot) => {
+            // Every arm would check the entry of a planned loop after it.
             plan.dot_remainder(r)
+                .filter(|suffix| loops[suffix.end()].is_none())
         }
         _ => None,
     };

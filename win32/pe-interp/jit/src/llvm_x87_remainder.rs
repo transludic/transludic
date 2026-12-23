@@ -153,6 +153,11 @@ impl Fixed {
 }
 
 impl Remainder {
+    /// The block after the last term.
+    pub(in super::super) fn end(&self) -> usize {
+        self.dispatch + 1 + self.count
+    }
+
     /// Put each suffix in a single block so SLP sees adjacent products.
     /// At most eight terms. Each term restores TOP and passes every
     /// parameter unchanged, with no poll or other exit between terms.
@@ -160,7 +165,7 @@ impl Remainder {
     pub(in super::super) fn expand(&self, r: &Region) -> Region {
         let mut copy = r.clone();
         let first = self.dispatch + 1;
-        let end = first + self.count;
+        let end = self.end();
         for i in first..end - 1 {
             let ops = &mut copy.blocks[i].ops;
             let Some(Op::Br(Target::Block(mut e))) = ops.pop() else {
