@@ -1127,6 +1127,29 @@ fn tc_spin() {
             }),
         ),
         mk(
+            "odd register loop, then a memory loop crossing a handoff",
+            false,
+            2,
+            b(|a| {
+                let mut first = a.create_label();
+                let mut second = a.create_label();
+                a.mov(ecx, 8191)?;
+                a.set_label(&mut first)?;
+                a.xor(edx, edx)?;
+                a.cmp(eax, 1)?;
+                a.setne(dl)?;
+                a.mov(eax, edx)?;
+                a.dec(ecx)?;
+                a.jnz(first)?;
+                a.mov(ecx, 2)?;
+                a.set_label(&mut second)?;
+                a.add(dword_ptr(edi), eax)?;
+                a.dec(ecx)?;
+                a.jnz(second)?;
+                a.ret()
+            }),
+        ),
+        mk(
             "4095 rounds, none",
             false,
             0,
@@ -1141,7 +1164,10 @@ fn tc_spin() {
             }),
         ),
     ];
-    check("tc_spin", v, 4);
+    check_ir("tc_spin", v, 4, &Hooks::none(), false, |ll| {
+        // Only the register loop can expose a recurrence to pair.
+        assert_eq!(ll.matches("!llvm.loop !6").count(), 1);
+    });
 }
 
 /// The integer-operand x87 forms (fiadd .. fidivr, ficom, ficomp; m16int and m32int) on the

@@ -205,8 +205,8 @@ struct Lx<'a> {
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
     copy_flags: Option<V>,
-    /// The primary entry exposes the loop's initial induction variables.
-    unroll_packed: bool,
+    /// Pair trips of short packed and register-only self loops.
+    unroll_pairs: bool,
     /// Header and latch of an if-convertible primary loop.
     move_loop: Option<(B, B)>,
     /// Only set on a primary path with exactly one proven self call.
@@ -1329,7 +1329,7 @@ impl Lx<'_> {
         if let Some(plan) = self.tail.filter(|p| p.block == to) {
             plan.prepare(self, &mut args);
         }
-        let hint = if self.unroll_packed && to as usize == self.bi {
+        let hint = if self.unroll_pairs && to as usize == self.bi {
             ", !llvm.loop !6"
         } else if self.move_loop == Some((to, self.bi as B)) {
             ", !llvm.loop !12"
@@ -3972,6 +3972,25 @@ fn emit_with<'a>(
             && !ops
                 .iter()
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
+        // A periodic handoff looks costly to LLVM, even in an otherwise
+        // register-only loop. Pair iterations to expose short recurrences.
+        // Each original handoff test still runs at its original position.
+        let unroll_spin = tc.is_some()
+            && ops.len() <= 128
+            && matches!(ops.first(), Some(Op::Spin(false)))
+            && ops[1..].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Const(_)
+                        | Op::Param(_)
+                        | Op::Bin(..)
+                        | Op::Eqz(_)
+                        | Op::Popcnt(_)
+                        | Op::Select(..)
+                        | Op::BrIf(_, Target::Block(_))
+                        | Op::Br(Target::Block(_))
+                )
+            });
         let mut lx = Lx {
             integer_leaf,
             divisor_source: divided
@@ -3998,7 +4017,7 @@ fn emit_with<'a>(
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
-            unroll_packed,
+            unroll_pairs: unroll_packed || unroll_spin,
             move_loop,
             tail,
             self_loop,
