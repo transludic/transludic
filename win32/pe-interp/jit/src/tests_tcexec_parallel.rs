@@ -358,17 +358,26 @@ mod page {
         check_ir(
             "byte_pair_compare_stops_before_guard_page",
             vec![byte_pair_compare(0)],
-            4,
+            24,
             &Hooks {
                 prep: &|k, ctx| {
                     let base = ctx.memory.base_ptr() as usize;
                     let guard = (base + PAGE as usize) & !4095;
                     let end = (guard - base) as u32 - 1;
-                    let (x, y) = if k < 2 { (end, DATA) } else { (DATA, end) };
+                    // Stop before, during, or after one or two vector probes.
+                    let n = [0, 1, 2, 17, 18, 36][k / 4];
+                    let (x, y) = if k % 4 < 2 {
+                        (end - n, DATA)
+                    } else {
+                        (DATA, end - n)
+                    };
                     ctx.cpu.regs.edi = x;
                     ctx.cpu.regs.esi = y;
-                    ctx.memory.write::<u8>(x, 0);
-                    ctx.memory.write::<u8>(y, 0);
+                    for i in 0..=n {
+                        let byte = u8::from(i != n);
+                        ctx.memory.write::<u8>(x + i, byte);
+                        ctx.memory.write::<u8>(y + i, byte);
+                    }
                     assert_eq!(unsafe { mprotect(guard as *mut _, 4096, 0) }, 0);
                 },
                 ..Hooks::none()
