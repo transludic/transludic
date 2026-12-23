@@ -120,6 +120,12 @@ impl ChildImage {
         }
         let mut peb = vec![0u8; PAGE as usize];
         put(&mut peb, PEB_IMAGE_BASE, &l.image_base.to_le_bytes());
+        // The fields the kernel sets from its own state before the child runs, as this
+        // process's PEB has them (session.rs peb_seed).
+        // Wine: dlls/ntdll/unix/env.c init_peb (a new process's, before its loader runs)
+        for (off, bytes) in super::session::peb_seed() {
+            put(&mut peb, off as usize, &bytes);
+        }
         // SECTION_IMAGE_INFORMATION (winternl.h): TransferAddress, ZeroBits, MaximumStackSize,
         // CommittedStackSize, SubSystemType, Minor/MajorSubsystemVersion, Major/Minor
         // OperatingSystemVersion, ImageCharacteristics, DllCharacteristics, Machine,
@@ -169,7 +175,7 @@ impl ChildImage {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "A CREATE_SUSPENDED child's address space before it runs: its exe image and a PEB page holding only ImageBaseAddress (no process parameters, Ldr...); ntdll, its TEB, stack and KUSER_SHARED_DATA read as free memory; the exe is read at the first query, not at CreateProcess"
+            "A CREATE_SUSPENDED child's address space before it runs: its exe image and a PEB page holding only ImageBaseAddress, SessionId, CriticalSectionTimeout and the heap sizes (no process parameters, Ldr, OS version...); ntdll, its TEB, stack and KUSER_SHARED_DATA read as free memory; the exe is read at the first query, not at CreateProcess"
         );
         Some(ChildImage {
             base: l.image_base,

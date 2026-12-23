@@ -6,6 +6,9 @@
 //! - fadd .. fdivr m64 and fsqrt round by PC (24 or 53 bits) and RC (X87::Arith and
 //!   X87::Un(Sqrt): wasm.rs x87_pc, the host's x87_add .. x87_sqrt off the plain path),
 //!   results past a double's range overflowing by RC as fst m64 stores them (issue 2551);
+//!
+//!   each in a region compiled for the control word it runs under (ir::X87Mode, issue 2620) and
+//!   in one compiled for any (X87Mode::Generic);
 //! - the LLVM back end's fst m32 (llvm.rs X87::St0F32), built and run (issue 2552);
 //! - fldcw's notice of what the model approximates (runtime note_control) fires under the JIT
 //!   for PC = 24 and not for 0x027f (issue 2552).
@@ -13,8 +16,13 @@
 use iced_x86::code_asm::*;
 use runtime::Flags;
 
+#[cfg(target_arch = "x86_64")]
+use runtime::interp_api::Flow;
+
 use crate::tests_exec::{CODE, DATA, DONE, STACK, case, put, test_ctx};
-use crate::{Ent, Jit, front};
+#[cfg(target_arch = "x86_64")]
+use crate::tests_x87p::{compile_for, exec_to_done};
+use crate::{Jit, front};
 
 const SRCS: [u64; 14] = [
     0x3ff0_0000_1000_0000, // 1 + 2^-24: a tie
@@ -57,6 +65,8 @@ fn hw(cw: u16, src: u64) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn fst_m32_rounds_by_rc() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let name = "fld m64; fstp m32";
     let f = case(name, |a| {
@@ -73,26 +83,17 @@ fn fst_m32_rounds_by_rc() {
         let plain = |a: u32| (CODE..CODE + crate::tests_exec::SPAN).contains(&a);
         let fm = front::form(CODE, &read, &plain).expect("region");
         assert_eq!(front::lower(&fm).1.fallbacks, 0, "falls back");
-        let mut j = if canon {
-            Jit::new_in(&ctx, crate::tests_exec::canon_engine())
-        } else {
-            Jit::new(&ctx)
-        }
-        .expect("a state slot");
-        j.sync = true;
-        j.pending = vec![CODE];
-        while !j.pending.is_empty() {
-            j.compile_batch(&ctx);
-            j.collect(true);
-        }
-        let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
-            panic!("not compiled");
-        };
         for rc in 0..4u16 {
             let cw = 0x027f | rc << 10;
+            // For this control word, and for any.
+            let mut js: Vec<(Jit, usize)> = [Some(cw), None]
+                .into_iter()
+                .map(|c| compile_for(&ctx, canon, CODE, c))
+                .collect();
             for &src in &SRCS {
                 let want = hw(cw, src);
-                for interp in [false, true] {
+                for how in 0..3 {
+                    let interp = how == 2;
                     if interp && canon {
                         continue;
                     }
@@ -118,20 +119,23 @@ fn fst_m32_rounds_by_rc() {
                             let _ = runtime::interp_api::step_instr(&mut ctx, &d);
                         }
                     } else {
-                        let _ = j.exec(&mut ctx, i);
+                        let (j, i) = js.get_mut(how).expect("a region per kind");
+                        let x = j.exec(&mut ctx, *i).0;
+                        assert!(matches!(x.flow, Flow::Ret(DONE)), "a mode exit");
                     }
                     let got = ctx.memory.read::<u32>(DATA + 8);
                     n += 1;
                     if got != want {
                         bad.push(format!(
-                            "{} rc {rc} {src:#018x}: {got:#010x}, hw {want:#010x}",
+                            "{}{} rc {rc} {src:#018x}: {got:#010x}, hw {want:#010x}",
                             if interp {
                                 "interp"
                             } else if canon {
                                 "jit canon"
                             } else {
                                 "jit"
-                            }
+                            },
+                            if how == 1 { " generic" } else { "" }
                         ));
                     }
                 }
@@ -144,7 +148,7 @@ fn fst_m32_rounds_by_rc() {
 
 /// fld m64 [a]; `op` m64 [b] (or fsqrt); fstp m64: the ops the arithmetic test runs.
 #[derive(Clone, Copy, Debug)]
-enum AOp {
+pub(crate) enum AOp {
     Add,
     Sub,
     SubR,
@@ -156,7 +160,7 @@ enum AOp {
 
 /// `op` on the host's x87 under control word `cw`: fld qword [a]; op qword [b]; fstp qword.
 #[cfg(target_arch = "x86_64")]
-fn hw_arith(cw: u16, op: AOp, a: u64, b: u64) -> u64 {
+pub(crate) fn hw_arith(cw: u16, op: AOp, a: u64, b: u64) -> u64 {
     use std::arch::asm;
     let (x, y, mut d, mut old) = (a, b, 0u64, 0u16);
     let (p, q, r, c, o): (*const u64, *const u64, *mut u64, *const u16, *mut u16) =
@@ -214,6 +218,8 @@ const PAIRS: [(u64, u64); 13] = [
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn arith_m64_rounds_by_pc_and_rc() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let mut bad = Vec::new();
     let mut n = 0;
@@ -249,28 +255,19 @@ fn arith_m64_rounds_by_pc_and_rc() {
             let plain = |a: u32| (CODE..CODE + crate::tests_exec::SPAN).contains(&a);
             let fm = front::form(CODE, &read, &plain).expect("region");
             assert_eq!(front::lower(&fm).1.fallbacks, 0, "{name}: falls back");
-            let mut j = if canon {
-                Jit::new_in(&ctx, crate::tests_exec::canon_engine())
-            } else {
-                Jit::new(&ctx)
-            }
-            .expect("a state slot");
-            j.sync = true;
-            j.pending = vec![CODE];
-            while !j.pending.is_empty() {
-                j.compile_batch(&ctx);
-                j.collect(true);
-            }
-            let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
-                panic!("{name}: not compiled");
-            };
             // PC 24 and 53 bits (PC 64 is computed at 53: fpu_pc.rs), each RC; 0x027f is plain.
             for pc in [0u16, 2] {
                 for rc in 0..4u16 {
                     let cw = 0x007f | pc << 8 | rc << 10;
+                    // For this control word, and for any.
+                    let mut js: Vec<(Jit, usize)> = [Some(cw), None]
+                        .into_iter()
+                        .map(|c| compile_for(&ctx, canon, CODE, c))
+                        .collect();
                     for &(x, y) in &PAIRS {
                         let want = hw_arith(cw, op, x, y);
-                        for interp in [false, true] {
+                        for how in 0..3 {
+                            let interp = how == 2;
                             if interp && canon {
                                 continue;
                             }
@@ -298,20 +295,23 @@ fn arith_m64_rounds_by_pc_and_rc() {
                                     let _ = runtime::interp_api::step_instr(&mut ctx, &ins);
                                 }
                             } else {
-                                let _ = j.exec(&mut ctx, i);
+                                let (j, i) = js.get_mut(how).expect("a region per kind");
+                                let e = j.exec(&mut ctx, *i).0;
+                                assert!(matches!(e.flow, Flow::Ret(DONE)), "a mode exit");
                             }
                             let got = ctx.memory.read::<u64>(DATA + 16);
                             n += 1;
                             if got != want {
                                 bad.push(format!(
-                                    "{} {op:?} cw {cw:#06x} {x:#018x} {y:#018x}: {got:#018x}, hw {want:#018x}",
+                                    "{}{} {op:?} cw {cw:#06x} {x:#018x} {y:#018x}: {got:#018x}, hw {want:#018x}",
                                     if interp {
                                         "interp"
                                     } else if canon {
                                         "jit canon"
                                     } else {
                                         "jit"
-                                    }
+                                    },
+                                    if how == 1 { " generic" } else { "" }
                                 ));
                             }
                         }
@@ -324,23 +324,45 @@ fn arith_m64_rounds_by_pc_and_rc() {
     assert!(bad.is_empty(), "{} wrong: {}", bad.len(), bad.join("; "));
 }
 
-/// The notices given (area: what), recorded by `record` while a test has set it.
-static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The notices given (the thread, "area: what"), recorded by `record` once a test has set it.
+/// The other tests' regions run on their own threads and give their own notices (the default
+/// control word 0x037f gives the 64-bit one), so a test reads only its own thread's (`mine`).
+static NOTES: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn record(_kind: &'static str, area: &'static str, what: &str) {
     NOTES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(format!("{area}: {what}"));
+        .push((std::thread::current().id(), format!("{area}: {what}")));
+}
+
+/// The notices this thread has been given since `NOTES` was last cleared.
+fn mine() -> Vec<String> {
+    let me = std::thread::current().id();
+    NOTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(t, _)| *t == me)
+        .map(|(_, w)| w.clone())
+        .collect()
 }
 
 /// fldcw under the JIT reports what the x87 model approximates as the interpreter's
 /// FPU::set_control does (runtime note_control; deusex-web issue 2552): the region loads a
 /// control word, runs an x87 op and loads 0x027f back, so its exit leaves the one it started
-/// with and only the one recorded at fldcw (ir::S_FCWNOTE) can give the notice. PC = 24
-/// (0x007f) gives it; 0x027f (53 bits, nearest) doesn't.
+/// with. A region compiled while the notice is still to give leaves after a fldcw that loads
+/// such a control word (front::EXIT_NOTE), and the host gives it there. PC = 24 (0x007f) gives
+/// exactly that notice; 0x027f (53 bits, nearest) gives no x87 notice at all, also right
+/// after a PC = 24 run.
+/// Deterministic under a parallel run: only this thread's notices are read, and the tests
+/// that load PC = 24 (this file's) hold `serial`.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn fldcw_notice_fires_under_the_jit() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let name = "fldcw; fld m64; fstp m64; fldcw";
     let f = case(name, |a| {
@@ -359,24 +381,11 @@ fn fldcw_notice_fires_under_the_jit() {
         let plain = |a: u32| (CODE..CODE + crate::tests_exec::SPAN).contains(&a);
         let fm = front::form(CODE, &read, &plain).expect("region");
         assert_eq!(front::lower(&fm).1.fallbacks, 0, "falls back");
-        let mut j = if canon {
-            Jit::new_in(&ctx, crate::tests_exec::canon_engine())
-        } else {
-            Jit::new(&ctx)
-        }
-        .expect("a state slot");
-        j.sync = true;
-        j.pending = vec![CODE];
-        while !j.pending.is_empty() {
-            j.compile_batch(&ctx);
-            j.collect(true);
-        }
-        let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
-            panic!("not compiled");
-        };
         for (cw, fires) in [(0x027fu16, false), (0x007f, true), (0x027f, false)] {
             runtime::x87_notice_reset();
             NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            // Compiled with the notices still to give (runtime x87_noted).
+            let (mut j, i) = compile_for(&ctx, canon, CODE, Some(0x027f));
             let r = &mut ctx.cpu.regs;
             (r.esi, r.esp) = (DATA, STACK);
             ctx.cpu.flags = Flags::from_bits_retain(0x2);
@@ -386,25 +395,32 @@ fn fldcw_notice_fires_under_the_jit() {
             ctx.memory.write::<u16>(DATA, cw);
             ctx.memory.write::<u16>(DATA + 2, 0x027f);
             ctx.memory.write::<u64>(DATA + 8, 1.5f64.to_bits());
-            let _ = j.exec(&mut ctx, i);
-            assert_eq!(ctx.cpu.fpu.control, 0x027f, "the control word at the exit");
+            let x = exec_to_done(&mut ctx, &mut j, i);
+            assert_eq!(
+                !matches!(x.flow, Flow::Ret(DONE)),
+                fires,
+                "canon {canon}, fldcw {cw:#06x}: left for the notice"
+            );
+            assert_eq!(ctx.cpu.fpu.control, 0x027f, "the control word at the end");
             assert_eq!(
                 ctx.memory.read::<u64>(DATA + 16),
                 1.5f64.to_bits(),
                 "fstp m64"
             );
-            let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let notes = mine();
+            let x87: Vec<&String> = notes.iter().filter(|w| w.starts_with("x87: ")).collect();
             let tag = format!("{cw:#06x}");
-            let got = notes
-                .iter()
-                .any(|w| w.starts_with("x87: ") && w.contains(&tag));
-            assert_eq!(got, fires, "canon {canon}, fldcw {tag}: notices {notes:?}");
             if fires {
                 assert!(
-                    notes
-                        .iter()
-                        .any(|w| w.contains("precision control 24 bits")),
-                    "{notes:?}"
+                    x87.len() == 1
+                        && x87[0].contains("precision control 24 bits")
+                        && x87[0].contains(&tag),
+                    "canon {canon}, fldcw {tag}: want the one 24-bit notice, got {notes:?}"
+                );
+            } else {
+                assert!(
+                    x87.is_empty(),
+                    "canon {canon}, fldcw {tag}: want no x87 notice, got {notes:?}"
                 );
             }
             n += 1;
@@ -423,6 +439,8 @@ fn fldcw_notice_fires_under_the_jit() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn fst_m32_llvm_rounds_by_rc() {
+    // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
+    let _pc = crate::tests_exec::pc_scope(true);
     use crate::ir::{S_FCW, S_FTOP, STATE_SIZE};
     use crate::llvm;
     use std::process::Command;

@@ -113,11 +113,10 @@ fn vm_child() {
     init_state(0, 0..0);
     mappings().alloc("test: page 0".into(), 0x1000);
     lock().init_process(&mut ctx);
-    std::thread::sleep(std::time::Duration::from_secs(60));
-    std::process::exit(3);
+    super::xproc::wait_for_parent_exit();
 }
 
-fn vm_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Command> {
+pub(super) fn vm_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Command> {
     let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
     cmd.args([
         "--exact",
@@ -249,7 +248,7 @@ fn suspended_child_virtual_alloc_ex() {
                 STATUS_MEMORY_NOT_ALLOCATED
             );
             assert!(TerminateProcess(&mut ctx, hp, 0));
-            assert_eq!(WaitForSingleObject(&mut ctx, h(hp), 10_000), 0);
+            assert_eq!(WaitForSingleObject(&mut ctx, h(hp), u32::MAX), 0);
             let _ = std::fs::remove_dir_all(&dir);
         },
     );

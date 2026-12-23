@@ -59,7 +59,7 @@ fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
 }
 
 /// `interp`, stopping before `stop` (returns it) if it gets there first.
-fn interp_until(
+pub(crate) fn interp_until(
     ctx: &mut Context,
     mut pc: u32,
     limit: usize,
@@ -110,7 +110,7 @@ unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
 /// The function's blocks as tc's partition gives them: starts at the entry, each branch target
 /// inside it and after each jcc/jmp/ret; a block runs on past calls.
 /// `extra`: more leaders (a jump table's targets).
-fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)> {
+pub(crate) fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)> {
     let mut all = Vec::new();
     let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
     while d.can_decode() {
@@ -184,6 +184,10 @@ pub(crate) struct Fun {
     /// compare before each of these addresses, and how many of the runs must leave there
     /// (EXIT_GUARD), in the state the interpreter reaches it in; the other runs return.
     pub site: Option<(Vec<(u32, Vec<front::ByteCheck>)>, usize)>,
+    /// Enter at this block start (its index among the function's blocks) instead of the
+    /// function's own address, the compiled function and the interpreter alike: tc's dispatch
+    /// enters a function at any block (front::tcfn::lower's entries).
+    pub enter: usize,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -204,6 +208,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         count: None,
         writable: false,
         site: None,
+        enter: 0,
     }
 }
 
@@ -217,7 +222,7 @@ fn record(_kind: &'static str, area: &'static str, what: &str) {
         .push(format!("{area}: {what}"));
 }
 
-fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
+pub(crate) fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
     assemble_labels(f, at, what, None).0
 }
 
@@ -247,16 +252,24 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 }
 
 /// The compiled module, loaded: each function's t_X.
-struct Loaded {
-    fns: Vec<TFn>,
+pub(crate) struct Loaded {
+    pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     spins: *mut u32,
-    /// Private to this module so tests can simulate an interrupt safely.
-    limit: *mut u32,
+    /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
+    pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
     parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
+    /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
+    /// reads itself): `check_hooked` sets it to the runtime's before each run.
+    pub(crate) pc_force: *mut u16,
+    /// The stubs' count of calls to each of `EXTERNS`, in its order.
+    pub(crate) calls: Vec<*mut u32>,
+    /// The function each of `EXTERNS`' stubs calls (`tcx_p_<name>`), in its order: `load` sets
+    /// it to the runtime's own (`extern_fns`); a test may point one elsewhere.
+    pub(crate) ptrs: Vec<*mut usize>,
 }
 
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
@@ -269,7 +282,7 @@ fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
 }
 
 /// opt + llc each module, cc -shared, dlopen; None when the tools are missing.
-fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
+pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     load_modules(&[ll, stubs], name, entries)
 }
 
@@ -303,7 +316,7 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
         let obj = dir.join(format!("m{k}.o"));
         let r = run_cmd(
             std::process::Command::new(&opt)
-                .args(["-O2", "-o"])
+                .args([crate::tests_tcexec_opt::opt_passes(), "-o"])
                 .arg(&bc)
                 .arg(&src),
             "opt",
@@ -342,11 +355,13 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
     let slot = unsafe { dlsym(h, cb.as_ptr()) } as *mut usize;
     assert!(!slot.is_null(), "{name}: no tcx_cb");
     unsafe { *slot = callee as *const () as usize };
+    let mut ptrs = Vec::new();
     for ((name, ..), f) in EXTERNS.iter().zip(extern_fns()) {
         let n = CString::new(format!("tcx_p_{name}")).unwrap();
         let p = unsafe { dlsym(h, n.as_ptr()) } as *mut usize;
         assert!(!p.is_null(), "{name}: no tcx_p_{name}");
         unsafe { *p = f };
+        ptrs.push(p);
     }
     let fns = entries
         .iter()
@@ -365,6 +380,18 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
     let cname = CString::new("tcir_count").unwrap();
     let count = unsafe { dlsym(h, cname.as_ptr()) } as *mut [u64; 4];
     assert!(!count.is_null(), "{name}: no tcir_count");
+    let fname = CString::new("tcir_x87_pc_force").unwrap();
+    let pc_force = unsafe { dlsym(h, fname.as_ptr()) } as *mut u16;
+    assert!(!pc_force.is_null(), "{name}: no tcir_x87_pc_force");
+    let calls = EXTERNS
+        .iter()
+        .map(|(x, ..)| {
+            let n = CString::new(format!("tcx_n_{x}")).unwrap();
+            let p = unsafe { dlsym(h, n.as_ptr()) } as *mut u32;
+            assert!(!p.is_null(), "{name}: no tcx_n_{x}");
+            p
+        })
+        .collect();
     let limit = unsafe { dlsym(h, c"tcx_limit".as_ptr()) } as *mut u32;
     assert!(!limit.is_null(), "{name}: no tcx_limit");
     let parallel = unsafe { dlsym(h, c"tcx_parallel".as_ptr()) } as *mut u8;
@@ -374,6 +401,9 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
         fns,
         spins,
         count,
+        pc_force,
+        calls,
+        ptrs,
         limit,
     })
 }
@@ -381,7 +411,7 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
 /// The runtime externs compiled code calls (llvm.rs HEADER): name, return type, parameter
 /// types. The stubs call each through a pointer (`tcx_p_<name>`) that `load` sets to the
 /// runtime's own function (`extern_fns`).
-const EXTERNS: &[(&str, &str, &[&str])] = &[
+pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_recursion_room", "i32", &["ptr"]),
     ("tcir_call_skipped", "i32", &["ptr", "i32", "i32", "ptr"]),
     ("tcir_call_nested", "i32", &["ptr", "i32", "i32", "ptr"]),
@@ -458,8 +488,10 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
 }
 
 /// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
-/// test points at `callee`), and the runtime's tcir_xmm_off and tcir_fpu_cw_off.
-fn stubs(callees: &BTreeSet<u32>) -> String {
+/// test points at `callee`), the runtime's tcir_xmm_off and tcir_fpu_cw_off, and
+/// tcir_x87_pc_force (the runtime's at load; `Loaded::pc_force`). Each extern's stub counts its
+/// calls (`tcx_n_<name>`, `Loaded::calls`).
+pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
     let mut s = String::from(
         "@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n@tcir_count = global [5 x i64] zeroinitializer\n",
     );
@@ -473,7 +505,8 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_stride
     );
     s += &format!(
-        "@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        "@tcir_x87_pc_force = global i16 {}\n@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        runtime::x87_pc_force(),
         runtime::tcir::tcir_depth_off
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
@@ -488,7 +521,7 @@ fn stubs(callees: &BTreeSet<u32>) -> String {
             _ => ("%r = ", format!("ret {ret} %r")),
         };
         s += &format!(
-            "@tcx_p_{name} = global ptr null\ndefine {ret} @{name}({decl}) {{\n  %p = load ptr, ptr @tcx_p_{name}\n  {call}call {ret} %p({decl})\n  {back}\n}}\n"
+            "@tcx_p_{name} = global ptr null\n@tcx_n_{name} = global i32 0\ndefine {ret} @{name}({decl}) {{\n  %n = load i32, ptr @tcx_n_{name}\n  %n1 = add i32 %n, 1\n  store i32 %n1, ptr @tcx_n_{name}\n  %p = load ptr, ptr @tcx_p_{name}\n  {call}call {ret} %p({decl})\n  {back}\n}}\n"
         );
     }
     let names = callees
@@ -547,7 +580,7 @@ const WVALS: [u32; 16] = [
 /// The state a run starts from (`k`: the variant): GPRs (esi, edi at DATA), the x87 stack at
 /// depth k % 4 (top 8 - depth) with DVALS, the control word's rounding mode by k / 4 % 4, the
 /// condition codes, xmm0-7, and the data window.
-fn init(ctx: &mut Context, k: usize) {
+pub(crate) fn init(ctx: &mut Context, k: usize) {
     // Everything a run can change, the parts set below included: a register left out would
     // carry the compiled run's value into the interpreter's (fs did).
     ctx.cpu = CPU::default();
@@ -653,7 +686,7 @@ pub(crate) struct Out {
     pub(crate) mem: Vec<u8>,
 }
 
-fn out(ctx: &Context, ret: u32) -> Out {
+pub(crate) fn out(ctx: &Context, ret: u32) -> Out {
     let g = &ctx.cpu.regs;
     let f = &ctx.cpu.fpu;
     let mut mem = Vec::new();
@@ -677,7 +710,7 @@ fn out(ctx: &Context, ret: u32) -> Out {
 }
 
 /// What differs between the compiled run (`c`) and the interpreter's (`i`).
-fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
+pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
@@ -871,6 +904,11 @@ pub(crate) fn check_target(
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let mut ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
+    // Every precision-control test in every module a test compiles reads the runtime's PC force
+    // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
+    crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
+    // Every test of the scheduler's mode sends parallel guests to the copy that keeps each access.
+    crate::tests_tcexec_parallel::sites(&ll);
     inspect(&mut ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
@@ -879,7 +917,19 @@ pub(crate) fn check_target(
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for ((f, starts), (&e, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+    for ((f, starts), (&at, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+        let e = *starts
+            .iter()
+            .nth(f.enter)
+            .unwrap_or_else(|| panic!("{}: no block {}", f.name, f.enter));
+        // Block 0, and only block 0, is the function's start.
+        assert_eq!(
+            f.enter == 0,
+            e == at,
+            "{}: block {} at {e:#x}, the start {at:#x}",
+            f.name,
+            f.enter
+        );
         let mut left = 0;
         for k in 0..runs {
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
@@ -897,6 +947,8 @@ pub(crate) fn check_target(
             }
             runtime::take_failure();
             unsafe { *m.count = [0; 4] };
+            // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
+            unsafe { *m.pc_force = runtime::x87_pc_force() };
             STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
@@ -1028,7 +1080,7 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_default()
 }
 
-fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
+pub(crate) fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
     case("", f).1
 }
 
@@ -2570,7 +2622,14 @@ fn tc_rotate() {
 
 #[test]
 fn jit_rotate() {
-    crate::tests_exec::check(rotate_cases(), true);
+    // xchg with memory is tc only (jit_supported, issue 2880: its implied lock): a JIT region
+    // runs it through the interpreter, so that case is checked with its fallbacks.
+    let (xchg, rest): (Vec<_>, Vec<_>) = rotate_cases()
+        .into_iter()
+        .partition(|(n, _)| n.starts_with("xchg [esp]"));
+    assert_eq!(xchg.len(), 1);
+    crate::tests_exec::check(rest, true);
+    crate::tests_exec::check(xchg, false);
 }
 
 fn imul1_cases() -> Vec<(String, Asm)> {
@@ -2979,6 +3038,7 @@ fn tc_jump_table() {
         count: None,
         writable: false,
         site: None,
+        enter: 0,
     }];
     check("tc_jump_table", cases, 32);
 }
@@ -4120,6 +4180,8 @@ fn tc_overlapping_jump_tables() {
 
 #[test]
 fn tc_x87_recurrence() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let cases = (0..3)
         .map(|variant| {
             let body = b(move |a| {
@@ -4183,7 +4245,7 @@ fn tc_x87_recurrence() {
     );
 }
 
-fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
+pub(crate) fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
     lower_leaf_code(pc, &assemble(&body, pc, "tc_inline_leaf"))
 }
 
@@ -4514,6 +4576,7 @@ fn tc_inline_leaf() {
                 (0x027f, 8, 1),
                 (0x037f, 8, 1),
                 (0x0e7f, 8, 1),
+                (0x007f, 8, 1),
                 (0x027f, 7, 1),
                 (0x027f, 8, 0),
             ] {
@@ -7996,6 +8059,7 @@ fn tc_spilled_count() {
                 1
             );
             assert!(ll.contains("store volatile i8"));
+            assert_eq!(crate::tests_tcexec_parallel::copies(ll, "spill"), 1);
         },
     );
 }

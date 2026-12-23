@@ -14,11 +14,12 @@
 //! `(kind << 32) | pc`. The entry switches to the block `Region::entries` names for it. A call
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
-//! **Vector state** uses locals (%vs) for xmm, mm, x87 TOP, condition codes and control word.
-//! Mixed x87/SSE callers address XMM registers in the CPU instead of spilling every lane.
-//! The x87 register slots (%vst) usually point directly into the CPU. Fixed-depth loops
-//! use a local array instead so LLVM can promote individual slots across blocks. Local
-//! fields are copied in at entry and after each call, out before calls and exits (vec_copy).
+//! **Vector state** uses locals: %vx for xmm, %vs for mm, x87 TOP, condition codes and control
+//! word. An outlined x87 window addresses xmm in the CPU, where its caller puts the registers it
+//! uses around the call (TC_DIRECT_XMM). The x87 register slots (%vst) point into the CPU, but for
+//! an entry that proved a fixed local depth (TC_DEPTH): that uses a local array, so LLVM can
+//! promote individual slots across blocks. Local fields are copied in at entry and after each
+//! call, out before calls and exits (vec_copy).
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -52,7 +53,7 @@ mod spill;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\n@tcir_x87_pc_force = external global i16\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 // LLVM may choose any NaN. Only a NaN result needs the x86 payload
@@ -320,7 +321,10 @@ impl Lx<'_> {
             RtF32::Rcp => ("tcir_rcpss", "tcir_rcp_tab"),
             RtF32::Rsqrt => ("tcir_rsqrtss", "tcir_rsqrt_tab"),
         };
-        let _ = writeln!(self.body, "  {me}e0 = lshr i32 {x}, 23\n  {me}e = and i32 {me}e0, 255");
+        let _ = writeln!(
+            self.body,
+            "  {me}e0 = lshr i32 {x}, 23\n  {me}e = and i32 {me}e0, 255"
+        );
         match f {
             // Exponents 1 to 252, either sign: index mantissa >> 12, exponent 253 - e.
             RtF32::Rcp => {
@@ -1213,15 +1217,18 @@ impl Lx<'_> {
     /// in a tc function the double `{me}rq` (rounded to nearest, 53 bits) becomes `{me}rf`,
     /// replaced by the runtime's x87_add .. x87_sqrt of `a` and `b` (`tcir_x87`, the helpers
     /// Rust mode's codegen/fpu.rs calls) when the control word isn't plain (runtime
-    /// x87_cw_plain: (cw & 0xf00) - 0x100 >= 0x300 unsigned); off the common path. A NaN result
-    /// is fixed to x86's bits after this, as on the fast path. Not tc: `{me}rf` is the op's.
+    /// x87_cw_plain: ((cw | x87_pc_force) & 0xf00) - 0x100 >= 0x300 unsigned); off the common
+    /// path. The force is read at run time (`@tcir_x87_pc_force`, runtime fpu_pc.rs PC_FORCE:
+    /// 0x200 while PC = 24 is ignored, the default; 0 with THESEUS_X87_PC=1), so PC = 24 takes
+    /// the inline path by default, as in Rust mode. A NaN result is fixed to x86's bits after
+    /// this, as on the fast path. Not tc: `{me}rf` is the op's.
     fn x87_pc(&mut self, me: &str, op: i32, a: &str, b: &str) {
         let cw = self.load_state(S_FCW);
         let (slow, join) = (self.fresh("x87s"), self.fresh("x87j"));
         let from = self.cur.clone();
         let _ = writeln!(
             self.body,
-            "  {me}x87m = and i32 {cw}, 3840\n  {me}x87s = sub i32 {me}x87m, 256\n  {me}x87n = icmp uge i32 {me}x87s, 768\n  br i1 {me}x87n, label %{slow}, label %{join}"
+            "  {me}x87f = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}x87g = zext i16 {me}x87f to i32\n  {me}x87o = or i32 {cw}, {me}x87g\n  {me}x87m = and i32 {me}x87o, 3840\n  {me}x87s = sub i32 {me}x87m, 256\n  {me}x87n = icmp uge i32 {me}x87s, 768\n  br i1 {me}x87n, label %{slow}, label %{join}"
         );
         self.label(slow.clone());
         let _ = writeln!(
@@ -1520,6 +1527,19 @@ impl Lx<'_> {
                     }
                     let s = self.val(*x);
                     self.store_state(*off, &s);
+                }
+                Op::InRanges(x, ranges) => {
+                    // Same wrapping comparisons as the short form in front::code_hit.
+                    let x = self.val(*x);
+                    let mut any = "false".to_string();
+                    for (i, &(lo, n)) in ranges.iter().enumerate() {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}d{i} = sub i32 {x}, {lo}\n  {me}c{i} = icmp ult i32 {me}d{i}, {n}\n  {me}a{i} = or i1 {any}, {me}c{i}"
+                        );
+                        any = format!("{me}a{i}");
+                    }
+                    let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                 }
                 Op::Bin(bo, x, y) => {
                     if self.integer_leaf
@@ -2058,10 +2078,15 @@ impl Lx<'_> {
                     let a = self.val(*a);
                     let tag = &me[1..];
                     // irsimd: fxsave and fxrstor's image holds the MMX and xmm registers too.
-                    let x87 = if matches!(k, FpuImage::FxSave | FpuImage::FxRstor) {
-                        self.vmask
-                    } else {
-                        self.vmask & (TC_X87 | TC_DEPTH_MASK)
+                    // fnsave/fsave read the MMX registers (an empty slot's register is the
+                    // aliasing mm, runtime fpu.rs image_reg) and frstor writes all eight
+                    // (load_stack): the mm locals (bits 8-15) go and come back (issue 2881).
+                    let x87 = match k {
+                        FpuImage::FxSave | FpuImage::FxRstor => self.vmask,
+                        FpuImage::Save(_) | FpuImage::Rstor(_) => {
+                            self.vmask & (TC_X87 | TC_DEPTH_MASK | 0xff00)
+                        }
+                        _ => self.vmask & (TC_X87 | TC_DEPTH_MASK),
                     };
                     vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
                     let _ = writeln!(
@@ -2500,7 +2525,8 @@ impl Lx<'_> {
         match c.cont {
             Some(cont) => {
                 // A fixed plan rechecks TOP after every guest call.
-                // Only arithmetic also depends on the control word.
+                // Only arithmetic also depends on the control word, tested with the
+                // runtime's PC force ORed in, as the entry's hoisted guard.
                 if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0 {
                     let top = self.load_state(S_FTOP);
                     let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
@@ -2511,7 +2537,7 @@ impl Lx<'_> {
                     let guard = if let Some(cw) = cw {
                         let _ = writeln!(
                             self.body,
-                            "  {me}pc_rc = and i32 {cw}, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}{check}, {me}plain"
+                            "  {me}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}pg = zext i16 {me}pf to i32\n  {me}cwf = or i32 {cw}, {me}pg\n  {me}pc_rc = and i32 {me}cwf, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}{check}, {me}plain"
                         );
                         "fixed"
                     } else {
@@ -4031,6 +4057,8 @@ fn emit_with<'a>(
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if let EntryMode::Fixed(plan, _) = mode {
+        // The loop's windows' guard, hoisted: the control word with the runtime's PC force ORed
+        // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
         let pc = r.pc as i32;
         let guard = plan.guard();
@@ -4038,7 +4066,7 @@ fn emit_with<'a>(
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
             format!(
-                "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pc_rc = and i32 %cw, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain"
+                "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain"
             )
         };
         let mut directed = String::new();
@@ -4046,10 +4074,11 @@ fn emit_with<'a>(
             // The control-free comparison and transfer entries do not
             // define the %cw and %initial operands consumed below.
             assert!(!plan.comparison && !plan.transfer_call);
-            // PC=00 and RC=10 (ceil) or 11 (chop).
+            // PC=00 and RC=10 (ceil) or 11 (chop), PC read with the runtime's force ORed in
+            // (`%cwf` above): by default PC = 24 is ignored and the single-precision copy never runs.
             let _ = writeln!(
                 directed,
-                "  %mode = and i32 %cw, 2816\n  %directed = icmp eq i32 %mode, 2048\n  %valid = and i1 %initial, %directed\n  br i1 %valid, label %single, label %windows\nsingle:\n  %result = tail call i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %result\nwindows:",
+                "  %mode = and i32 %cwf, 2816\n  %directed = icmp eq i32 %mode, 2048\n  %valid = and i1 %initial, %directed\n  br i1 %valid, label %single, label %windows\nsingle:\n  %result = tail call i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %result\nwindows:",
                 r.pc
             );
         }

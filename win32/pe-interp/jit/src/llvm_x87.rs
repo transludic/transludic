@@ -156,6 +156,7 @@ pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::Load128(v)
         | Op::Load64(v)
         | Op::PackedLane { of: v, .. }
+        | Op::InRanges(v, _)
         | Op::Load { addr: v, .. } => use_v(*v),
         Op::Bin(_, a, b)
         | Op::Swap {
@@ -1380,13 +1381,15 @@ impl Lx<'_> {
     }
 
     // A second fast path inside the outlined copy. Keep it out of the
-    // ordinary PC=53 path, including its control-word test.
+    // ordinary PC=53 path, including its control-word test. PC = 24 is read with the runtime's
+    // PC force ORed in (`@tcir_x87_pc_force`, as the window guard and llvm.rs x87_pc): by
+    // default PC = 24 is ignored, so the mode is never 24-bit and the general copy runs.
     fn directed_window(&mut self, w: &Window, outputs: &[V]) {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
             self.body,
-            "  %mode = and i32 {cw}, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
+            "  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %dpg = zext i16 %dpf to i32\n  %dcwf = or i32 {cw}, %dpg\n  %mode = and i32 %dcwf, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
             w.lower,
             w.upper - w.lower
         );
@@ -1540,10 +1543,13 @@ impl Lx<'_> {
             "  %{id}off = sub i32 {top}, {lo}\n  %{id}range = icmp ule i32 %{id}off, {span}"
         );
         let guard = if let Some(cw) = control {
-            // PC=10 or 11 and RC=00. PC=01 is reserved: leave it to the exact copy.
+            // PC=10 or 11 and RC=00, with the runtime's PC force ORed in first (fpu_pc.rs
+            // PC_FORCE, `@tcir_x87_pc_force`: 0x200 unless THESEUS_X87_PC=1), as llvm.rs x87_pc
+            // and Rust mode's x87_cw_plain: PC = 24 is plain by default. PC=01 is reserved:
+            // leave it to the exact copy (unless forced).
             let _ = writeln!(
                 self.body,
-                "  %{id}cw = and i32 {cw}, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain"
+                "  %{id}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %{id}pg = zext i16 %{id}pf to i32\n  %{id}cwf = or i32 {cw}, %{id}pg\n  %{id}cw = and i32 %{id}cwf, 3584\n  %{id}plain = icmp eq i32 %{id}cw, 512\n  %{id}ok = and i1 %{id}range, %{id}plain"
             );
             "ok"
         } else {

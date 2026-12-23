@@ -46,6 +46,30 @@ pub const EXIT_POLL: u32 = 5;
 /// the rest of its block (runtime interp.rs `same_from`).
 pub const EXIT_SMC: u32 = 6;
 
+/// Exit kind of a fldcw that loaded a control word whose notice (runtime note_control: PC 24 or
+/// 64 bits) wasn't given when the region was compiled (`X87Cfg::unnoted`): the region leaves at
+/// the next instruction, the host gives the notice and compiles the head again, without the
+/// check (deusex-web issue 2552). As interpreted, the notice fires at the fldcw.
+pub const EXIT_NOTE: u32 = 7;
+
+/// Exit kind of a region whose control word isn't of its mode (ir::X87Mode): at its entry
+/// (nothing run) or before an op that rounds by it or its block's last instruction, after
+/// something that may have changed it (fldcw, a fallback, an Op::Ext). The interpreter carries
+/// on there; the host compiles the head again for the control word it is entered with, or for
+/// any (Generic) after two such exits (deusex-web issue 2620).
+pub const EXIT_MODE: u32 = 8;
+
+/// How a region's x87 ops that round by the control word are lowered (`lower_cfg`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct X87Cfg {
+    /// The control word its head was entered with: the region's ir::X87Mode (`X87Mode::of`),
+    /// if it has such ops. None: Generic.
+    pub cw: Option<u16>,
+    /// The notices not given yet (runtime note_control's bits, 1: PC 24, 2: PC 64 or reserved,
+    /// `3 & !runtime::x87_noted()`): a fldcw that loads such a control word leaves (EXIT_NOTE).
+    pub unnoted: u8,
+}
+
 /// The flags the IR models (iced's bit numbering), for liveness.
 const TRACKED: u32 =
     RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::CF | RflagsBits::PF;
@@ -228,6 +252,18 @@ impl Formed {
             })
             .collect();
         self
+    }
+
+    /// Each block's address, instruction count and inline frame (0: the region's own level).
+    pub fn block_list(&self) -> Vec<(u32, u32, u32)> {
+        self.blocks
+            .iter()
+            .map(|b| {
+                // A block's instructions are instrs[from..to]: `to` is never below `from`.
+                debug_assert!(b.to >= b.from, "block {:#x} ends before it starts", b.pc);
+                (b.pc, b.to.saturating_sub(b.from) as u32, b.frame)
+            })
+            .collect()
     }
 }
 
@@ -508,8 +544,11 @@ fn liveness(f: &Formed) -> Vec<u32> {
             }
             u |= i.rflags_read() & TRACKED & !d;
             // A divide error leaves at the div (Op::Div) with the flags it came in with (the
-            // exception's context has them).
-            if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
+            // exception's context has them). aam 0 too (Op::DivError; Intel SDM vol. 2A AAM:
+            // #DE with an immediate of 0; issue 2882).
+            if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+                || (i.mnemonic() == Mnemonic::Aam && i.immediate8() == 0)
+            {
                 u |= TRACKED & !d;
             }
             // (A rep form defines nothing: it may run no iteration. flags_defined.)
@@ -742,6 +781,14 @@ struct Fe<'a> {
     xmm: [Option<V>; 64],
     /// The vector registers the lowered code used (bit r: register r, as `xmm`).
     xmm_used: u32,
+    /// The region's x87 mode (ir::X87Mode): not Generic, the block checks it (`mode_guard`).
+    mode: X87Mode,
+    /// The control word may have changed since the block's start or its last check (a fldcw, a
+    /// fallback): checked before the next op that rounds by it or the block's last instruction.
+    dirty: bool,
+    unnoted: u8,
+    /// The control word the current instruction's fldcw loaded, for `note_exit`.
+    fcw: Option<V>,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -1051,6 +1098,34 @@ impl Fe<'_> {
         }
     }
 
+    /// Can a self-loop pass its original flags word on another iteration?
+    /// Liveness accounts for x86 flag reads, but a store can also leave with
+    /// EXIT_SMC. Only allow register moves, plain loads and address arithmetic
+    /// before the first full overwrite. None can leave with the incoming flags.
+    fn reuse_entry_flags(&self) -> bool {
+        use Mnemonic::*;
+        // Host steps can replace the whole word. Of the instructions we lower,
+        // only CLD and STD change a bit outside the tracked five.
+        if self.from_state {
+            return false;
+        }
+        let b = &self.f.blocks[self.bi];
+        let body = &self.f.instrs[b.from..b.to];
+        if body.iter().any(|i| matches!(i.mnemonic(), Cld | Std)) {
+            return false;
+        }
+        for i in body {
+            if i.op0_kind() != OpKind::Register {
+                return false;
+            }
+            if !matches!(i.mnemonic(), Mov | Movzx | Movsx | Lea) {
+                return flags_defined(i, self.f.imm_patched(i)) == TRACKED
+                    && i.rflags_read() & TRACKED == 0;
+            }
+        }
+        false
+    }
+
     /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`). A jump
     /// (`kind` EXIT_JUMP) back to `at` or before polls (see EXIT_POLL).
     fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
@@ -1061,9 +1136,15 @@ impl Fe<'_> {
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
                 let live = self.live.get(to).copied().unwrap_or(TRACKED);
+                let mut args = self.state(live);
+                // The poll just cached the full flags in old_flags(). Keep
+                // that snapshot for the poll, off the ordinary loop path.
+                if live == 0 && to == self.bi && poll.is_some() && self.reuse_entry_flags() {
+                    args[P_FLAGS as usize] = self.param(P_FLAGS);
+                }
                 Target::Block(Edge {
                     to: to as B,
-                    args: self.state(live),
+                    args,
                     count,
                     poll,
                 })
@@ -1464,7 +1545,13 @@ impl Fe<'_> {
                     let ok = self.binc(Bin::Eq, done, 1);
                     let want = self.c(pc);
                     let same = self.bin(Bin::Eq, r, want);
-                    let go = self.bin(Bin::And, ok, same);
+                    let mut go = self.bin(Bin::And, ok, same);
+                    // The builtin may have changed the control word: back into the region
+                    // only under its mode (else the host's next entry checks it).
+                    if let Some(bad) = self.mode_bad() {
+                        let fits = self.emit(Op::Eqz(bad));
+                        go = self.bin(Bin::And, go, fits);
+                    }
                     let tg = self.target(pc, cf, EXIT_RET, at, n);
                     self.emit(Op::BrIf(go, tg));
                 }
@@ -1764,16 +1851,23 @@ impl Fe<'_> {
     fn code_hit(&mut self, addr: V, size: u8) -> Option<V> {
         let f = self.f;
         let k = (size.max(1) - 1) as u32;
+        // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
+        let mut ranges = f
+            .ranges
+            .iter()
+            .map(|&(a, len)| (a.wrapping_sub(k), len.wrapping_add(k)));
+        if let Some(x) = self.const_of(addr) {
+            return ranges
+                .any(|(lo, span)| x.wrapping_sub(lo) < span)
+                .then(|| self.c(1));
+        }
+        // A short straight-line check is cheap. For longer lists give wasm one
+        // predicate per store, including each prospective call push.
+        if ranges.len() >= 4 {
+            return Some(self.emit(Op::InRanges(addr, ranges.collect())));
+        }
         let mut hit: Option<V> = None;
-        for &(a, len) in &f.ranges {
-            // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
-            let (lo, span) = (a.wrapping_sub(k), len.wrapping_add(k));
-            if let Some(x) = self.const_of(addr) {
-                if x.wrapping_sub(lo) < span {
-                    return Some(self.c(1));
-                }
-                continue;
-            }
+        for (lo, span) in ranges {
             let t = self.binc(Bin::Sub, addr, lo);
             let h = self.binc(Bin::LtU, t, span);
             hit = Some(match hit {
@@ -1802,6 +1896,68 @@ impl Fe<'_> {
         let t = self.c(i.next_ip32());
         let x = self.exit(EXIT_SMC, i.ip32(), n, t, frame, 0);
         self.emit(Op::BrIf(h, Target::Out(x)));
+    }
+
+    /// Leave (EXIT_MODE) to guest `pc`, `count` instructions into the block (the last run at
+    /// `at`), if the control word in the state struct isn't of the region's mode; nothing for a
+    /// Generic region. The block's control word is then known again (`dirty`).
+    fn mode_guard(&mut self, at: u32, count: u32, pc: u32) {
+        self.dirty = false;
+        let Some(bad) = self.mode_bad() else { return };
+        let frame = self.frame;
+        let t = self.c(pc);
+        let x = self.exit(EXIT_MODE, at, count, t, frame, 0);
+        self.emit(Op::BrIf(bad, Target::Out(x)));
+    }
+
+    /// Whether the control word in the state struct isn't of the region's mode (ir::X87Mode::fits),
+    /// as a value (non-zero: it isn't); None for a Generic region.
+    fn mode_bad(&mut self) -> Option<V> {
+        if self.mode == X87Mode::Generic {
+            return None;
+        }
+        let cw = self.emit(Op::LoadState(S_FCW));
+        Some(match self.mode {
+            // (cw & 0xf00) - 0x100 >= 0x300 unsigned: RC isn't nearest, or PC is 24 bits (read
+            // as 53 while PC = 24 is ignored: runtime x87_pc_force).
+            X87Mode::Plain => {
+                let force = runtime::x87_pc_force();
+                let cw = if force == 0 {
+                    cw
+                } else {
+                    self.binc(Bin::Or, cw, force as u32)
+                };
+                let c = self.binc(Bin::And, cw, 0xf00);
+                let d = self.binc(Bin::Sub, c, 0x100);
+                self.binc(Bin::GeU, d, 0x300)
+            }
+            X87Mode::Pc24 => self.binc(Bin::And, cw, 0xf00),
+            _ => self.binc(Bin::And, cw, 0xc00),
+        })
+    }
+
+    /// After instruction `i` (the block's `n`th): if its fldcw loaded a control word whose
+    /// notice wasn't given when the region was compiled (`unnoted`), leave at the next
+    /// instruction (EXIT_NOTE): the host gives it there (runtime note_control).
+    fn note_exit(&mut self, i: &Instruction, n: u32) {
+        let Some(v) = self.fcw.take() else { return };
+        // PC (bits 8-9): 0 is note_control's bit 1, 1 and 3 its bit 2, 2 (53 bits) none.
+        let hit = match self.unnoted & 3 {
+            0 => return,
+            1 => {
+                let p = self.binc(Bin::And, v, 0x300);
+                self.emit(Op::Eqz(p))
+            }
+            2 => self.binc(Bin::And, v, 0x100),
+            _ => {
+                let p = self.binc(Bin::And, v, 0x300);
+                self.binc(Bin::Ne, p, 0x200)
+            }
+        };
+        let frame = self.frame;
+        let t = self.c(i.next_ip32());
+        let x = self.exit(EXIT_NOTE, i.ip32(), n, t, frame, 0);
+        self.emit(Op::BrIf(hit, Target::Out(x)));
     }
 
     // ---- XMM registers: 32-bit lanes in the state struct (ir::S_XMM).
@@ -2503,6 +2659,13 @@ impl Fe<'_> {
     /// host call.
     fn set_fcw(&mut self, v: V) {
         self.emit(Op::StoreState(S_FCW, v));
+        self.dirty = true;
+        self.fcw = Some(v);
+        // The JIT gives the notice by leaving (`note_exit`, EXIT_NOTE); tc's whole functions
+        // record it for their exit instead (ir::S_FCWNOTE).
+        if !self.f.tc {
+            return;
+        }
         let m = self.c(0x300);
         let pc = self.bin(Bin::And, v, m);
         let p53 = self.c(0x200);
@@ -2955,6 +3118,13 @@ impl Fe<'_> {
                 let a0 = a(self, 0);
                 self.emit(Op::FpuImage(k, a0));
                 self.mem.clear();
+                // frstor rewrites the eight MMX registers from the image's (runtime fpu.rs
+                // load_stack): what the front end holds of them (lanes 32-63) goes (issue 2881).
+                if matches!(k, FpuImage::Rstor(_)) {
+                    for l in &mut self.xmm[32..] {
+                        *l = None;
+                    }
+                }
             }
             // irsimd: fxsave, fxrstor: the 512-byte image through the same helper (runtime
             // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7; MXCSR stored as 0x1f80, and
@@ -3507,8 +3677,9 @@ impl Fe<'_> {
                 Pxor_mm_mmm64 | Pxor_xmm_xmmm128 | Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128 => {
                     Some(Packed::Xor)
                 }
-                Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128
-                | Andnpd_xmm_xmmm128 => Some(Packed::AndN),
+                Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128 | Andnpd_xmm_xmmm128 => {
+                    Some(Packed::AndN)
+                }
                 Pmullw_mm_mmm64 | Pmullw_xmm_xmmm128 => Some(Packed::MulLW),
                 Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128 => Some(Packed::MulHW),
                 Pmulhuw_mm_mmm64 | Pmulhuw_xmm_xmmm128 => Some(Packed::MulHUW),
@@ -3516,9 +3687,8 @@ impl Fe<'_> {
                 Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
                 _ => None,
             };
-            let op = op.filter(|o| {
-                d != s || matches!(o, Packed::MulLW | Packed::MulHW | Packed::MulHUW)
-            });
+            let op = op
+                .filter(|o| d != s || matches!(o, Packed::MulLW | Packed::MulHW | Packed::MulHUW));
             if let Some(op) = op {
                 let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
                 let of = self.emit(Op::Packed {
@@ -4230,9 +4400,7 @@ impl Fe<'_> {
                 // without wrapping, so a + k < 0 is a < -k, which no -k but the most negative
                 // value's wraps. LLVM is left with ZF | (a & r) < 0 otherwise.
                 (Fk::Add, C::l | C::ge | C::le | C::g)
-                    if self
-                        .const_of(p.b)
-                        .is_some_and(|k| (k << sh) != 0x8000_0000) =>
+                    if self.const_of(p.b).is_some_and(|k| (k << sh) != 0x8000_0000) =>
                 {
                     let k = ((self.const_of(p.b).unwrap() << sh) as i32) >> sh;
                     let a = sext(self, p.a);
@@ -5114,11 +5282,13 @@ impl Fe<'_> {
                 self.write(i, 0, size, addr, v);
             }
             // Registers or memory with a register (runtime interp_isa.rs Xchg: operand 0 is
-            // written first). The memory form's implied lock has no other agent to order
-            // against: threads take turns (winapi gil.rs).
-            // With memory under TC_ATOMICS: the atomic swap Rust mode does (gen_locked).
-            // xchg with memory is locked on x86: under TC_ATOMICS the atomic swap Rust mode
-            // emits (codegen/mod.rs, ctx.memory.atomic_swap; issue 2529).
+            // written first). xchg with memory is locked on x86 (Intel SDM vol. 2D XCHG: the
+            // processor's locking protocol applies whatever LOCK's presence). Under TC_ATOMICS:
+            // the atomic swap Rust mode emits (codegen/mod.rs, ctx.memory.atomic_swap; issue
+            // 2529). Without it, tc's plain read and write are only safe because tc's threads
+            // take turns (winapi gil.rs). The memory form is tc only: the JIT has no atomic swap
+            // and may run beside other guest threads (THESEUS_THREADS=parallel), so
+            // jit_supported leaves it to the interpreter's locked step (issue 2880).
             Xchg if self.f.atomics && addr.is_some() => {
                 let r = if i.op0_kind() == OpKind::Register {
                     0
@@ -5288,11 +5458,18 @@ impl Fe<'_> {
             Sfence | Lfence | Emms => {}
             Mfence => {
                 if self.f.atomics {
+                    // A load after the fence reads memory, not a store from before it: another
+                    // thread's store may have come between (tests_tso_fence.rs).
+                    self.mem.clear();
                     self.emit(Op::Fence);
                 }
             }
             // eax's leaf picks a row of Rust mode's table; the flags stay.
             Cpuid => {
+                // It serialises (SDM vol. 3A 9.3): as after mfence, a load after it reads memory.
+                if self.f.atomics {
+                    self.mem.clear();
+                }
                 let sse = self.f.cpuid.unwrap_or(false);
                 let leaf = self.reg32(Register::EAX);
                 let rows: Vec<(V, [u32; 4])> = runtime::cpuid_leaves(sse)
@@ -5597,9 +5774,51 @@ const PUSHAD: [Register; 8] = [
     Register::EDI,
 ];
 
-/// Lower a formed region to the IR.
+/// Lower a formed region to the IR, its x87 ops for any control word (ir::X87Mode::Generic).
 pub fn lower(f: &Formed) -> (Region, Stats) {
+    lower_cfg(f, X87Cfg::default())
+}
+
+/// Whether lowered instruction `i` rounds by the control word: x87 arithmetic and fsqrt (PC and
+/// RC), fst m32 (RC). ir::X87::Arith, X87::Un(FUn::Sqrt), X87::St0F32 (`Fe::x87`).
+fn rounds(i: &Instruction) -> bool {
+    fop(i.mnemonic()).is_some() || st_rounds(i)
+}
+
+/// fsqrt or fst m32 (`rounds`).
+fn st_rounds(i: &Instruction) -> bool {
+    matches!(i.code(), Code::Fsqrt | Code::Fst_m32fp | Code::Fstp_m32fp)
+}
+
+/// The region's x87 mode under `x` (ir::X87Mode::of), from the lowered instructions that round
+/// by the control word: Generic when there are none.
+fn x87_mode(f: &Formed, x: X87Cfg) -> X87Mode {
+    let Some(cw) = x.cw else {
+        return X87Mode::Generic;
+    };
+    let mut any = false;
+    let mut arith = false;
+    for b in &f.blocks {
+        for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
+            if supported(i) && rounds(i) {
+                any = true;
+                arith |= !matches!(i.code(), Code::Fst_m32fp | Code::Fstp_m32fp);
+            }
+        }
+    }
+    if any {
+        X87Mode::of(cw, arith)
+    } else {
+        X87Mode::Generic
+    }
+}
+
+/// Lower a formed region to the IR, its x87 ops that round by the control word for `x`'s
+/// (ir::X87Mode; deusex-web issue 2620), checked at the entry (wasm.rs) and after whatever may
+/// change it (`Fe::mode_guard`).
+pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let live = liveness(f);
+    let mode = x87_mode(f, x);
     let mut r = Region {
         pc: f.pc,
         split: f.siblings.is_some(),
@@ -5607,6 +5826,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         slots: 0,
         frames: f.frames.clone(),
         entries: Vec::new(),
+        x87: mode,
     };
     let mut st = Stats::default();
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -5623,6 +5843,10 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             stores: Vec::new(),
             xmm: [None; 64],
             xmm_used: 0,
+            mode,
+            dirty: false,
+            unnoted: x.unnoted,
+            fcw: None,
             f,
             live: &live,
             bi,
@@ -5640,6 +5864,12 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         };
         // The counted build: the straight run's Op::Count (its index) and its counts so far.
         let mut run: Option<(usize, [u32; 2])> = None;
+        // The instruction before the `k`th's (the block's pc for the first).
+        let before = |k: usize| {
+            k.checked_sub(1)
+                .and_then(|p| body.get(p))
+                .map_or(b.pc, |p| p.ip32())
+        };
         for (k, i) in body.iter().enumerate() {
             // Before the instruction's own count: what the guard hands to the interpreter,
             // the interpreter counts.
@@ -5668,13 +5898,18 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
                 jit_supported(i)
             };
             if ok {
+                if fe.dirty && rounds(i) {
+                    fe.mode_guard(before(k), k as u32, i.ip32());
+                }
                 st.lowered += 1;
                 fe.n = k as u32;
                 fe.lower(i);
                 fe.smc_exit(i, k as u32 + 1);
+                fe.note_exit(i, k as u32 + 1);
             } else {
                 st.fallbacks += 1;
                 fe.fallback((b.from + k) as u32, k as u32 + 1);
+                fe.dirty = true;
             }
             if let Some((at, mut n)) = run {
                 let ops = fe.ops.get(from..).unwrap_or(&[]);
@@ -5697,6 +5932,14 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         if !matches!(b.end, End::Stop(_) | End::Gap(_)) {
             st.instrs += 1;
             st.lowered += 1;
+            // Its successors in the region start under the region's mode (a block starts clean);
+            // leaving the region, the next entry checks it.
+            if fe.dirty
+                && !f.succ(bi).0.is_empty()
+                && let Some(last) = instrs.last()
+            {
+                fe.mode_guard(before(body.len()), body.len() as u32, last.ip32());
+            }
         }
         fe.terminate(b.end, instrs.last(), instrs.len() as u32);
         st.xmm |= fe.xmm_used;
@@ -5878,6 +6121,11 @@ pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
         // irops: tc only (Op::Locked; rol/ror by cl, which no JIT test runs yet).
         && !i.has_lock_prefix()
+        // xchg with memory: locked without the prefix (SDM XCHG). The JIT's lowering is a
+        // plain read and write, not atomic beside parallel guest threads, so the interpreter's
+        // locked step runs it (interp_isa.rs lockish; issue 2880).
+        && !(i.mnemonic() == Mnemonic::Xchg
+            && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory))
         && !(matches!(i.mnemonic(), Mnemonic::Rol | Mnemonic::Ror)
             && i.op1_kind() == OpKind::Register)
         && !matches!(
@@ -5897,6 +6145,11 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Rdtsc
                 | Mnemonic::Pushfd
                 | Mnemonic::Popfd
+                // pause: tc only. tc's hand-over is its loop head's spin check (Op::Spin, tc
+                // only) and the lowering of pause itself does nothing; a JIT region falls back
+                // on it, so the interpreter's pause hands the turn over (runtime spin_wait), as
+                // before tc IR lowered it (tests_codewrite codewrite_other_thread_at_hand_over).
+                | Mnemonic::Pause
                 // irops
                 | Mnemonic::Xadd
                 | Mnemonic::Cmpxchg
@@ -6046,11 +6299,12 @@ pub fn supported(i: &Instruction) -> bool {
         return false;
     }
     // irops: lock only on the read-modify-writes to memory that lower as Op::Locked (Rust
-    // mode's gen_locked forms; the others stay refused).
+    // mode's gen_locked forms; the others stay refused), and on xchg with memory, which is
+    // locked without it: the same lowering.
     if i.has_lock_prefix()
         && !(matches!(
             i.mnemonic(),
-            Add | Sub | And | Or | Xor | Inc | Dec | Xadd | Cmpxchg | Cmpxchg8b
+            Add | Sub | And | Or | Xor | Inc | Dec | Xadd | Cmpxchg | Cmpxchg8b | Xchg
         ) && i.op0_kind() == OpKind::Memory)
     {
         return false;

@@ -1,0 +1,10 @@
+AArch64 IRIW+xchgs
+"IRIW, writes by xchg; mapping a64-interp-tso: interpreter on M1 with runtime/tso-atomic"
+{ 0:X1=x; 1:X1=y; 2:X1=x; 2:X2=y; 3:X1=y; 3:X2=x; }
+ P0               | P1               | P2             | P3             ;
+ MOV W5,#1        | MOV W5,#1        | LDAPR W20,[X1] | LDAPR W20,[X1] ;
+ LDAR W6,[X1]     | LDAR W6,[X1]     | LDAPR W21,[X2] | LDAPR W21,[X2] ;
+ MOV W7,W6        | MOV W7,W6        |                |                ;
+ CASAL W7,W5,[X1] | CASAL W7,W5,[X1] |                |                ;
+ SUB W9,W7,W6     | SUB W9,W7,W6     |                |                ;
+exists (2:X20=1 /\ 2:X21=0 /\ 3:X20=1 /\ 3:X21=0 /\ 0:X9=0 /\ 1:X9=0)

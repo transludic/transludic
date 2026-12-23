@@ -35,6 +35,36 @@ thread_local! {
     static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The orderings of the host fences guest fence instructions have run on this thread, in
+    /// order (issues 2439, 2646): tests_mfence checks the Mfence arm's without needing the host to
+    /// show a reordering, which a loaded machine may not do. Per thread, so other tests can't move
+    /// it. Noted only while a test has set it to Some (issue 2669): the litmus leaves it None, so
+    /// its mfence half runs no Vec push (and no regrowth copy) between the guest store and load
+    /// that its lfence half doesn't, only this check.
+    pub(crate) static HOST_FENCES: std::cell::RefCell<Option<Vec<std::sync::atomic::Ordering>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A guest fence's host fence, noted under cfg(test) in HOST_FENCES while a test asks
+/// (issues 2646, 2675) with the ordering it runs with. Noting and fencing in one place means a
+/// fence the arm drops or weakens is never noted. What a recorder still can't see, and only
+/// tests_mfence's release litmus checks, is this function noting a fence it doesn't then run
+/// with that ordering: a deleted fence call, a compiler-only fence, a weaker ordering, or a
+/// delay in place of the fence (compiler fence plus PAUSE), which the litmus catches in most
+/// runs but not all (1 of 5 passed in review a9476ff3: the delay lets the store drain).
+#[inline(always)]
+fn host_fence(order: std::sync::atomic::Ordering) {
+    #[cfg(test)]
+    HOST_FENCES.with(|f| {
+        if let Some(noted) = f.borrow_mut().as_mut() {
+            noted.push(order);
+        }
+    });
+    std::sync::atomic::fence(order);
+}
+
 /// An instruction the interpreter doesn't implement: report it (THESEUS_FAIL kind
 /// `interp-unimplemented`) and stop, naming it.
 #[cold]
@@ -825,19 +855,37 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         // selector's dword. Flat code segments only: in a flat DOS program every selector is
         // flat and the popped one is ignored (tc func.rs); elsewhere a selector other than cs
         // is a failure (`retf_far`).
+        //
+        // 2875: with a 66 prefix (66 CB / 66 CA iw, iced Retfw/Retfw_imm16) the operand size
+        // is 16. Intel SDM vol. 2B RET, far return, OperandSize = 16: EIP <- Pop() AND
+        // 0000FFFFH; CS <- Pop() (16-bit); then ESP <- ESP + SRC (imm16). So eip is the
+        // zero-extended IP, the selector is the word after it, and the pops take 4 bytes.
         Retf => {
+            let o16 = matches!(
+                i.code(),
+                iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16
+            );
             let esp = ctx.cpu.regs.esp;
-            let sel = ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16;
+            let sel = if o16 {
+                ctx.memory.read::<u16>(esp.wrapping_add(2))
+            } else {
+                ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16
+            };
             if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
                 retf_far(ctx, i, sel);
             }
-            let t = ctx.pop32();
+            let t = if o16 {
+                ctx.pop16_flat() as u32
+            } else {
+                ctx.pop32()
+            };
             let n = if i.op_count() == 1 {
                 i.immediate16() as u32
             } else {
                 0
             };
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4).wrapping_add(n);
+            let cs_slot = if o16 { 2 } else { 4 };
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(cs_slot).wrapping_add(n);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
@@ -1443,7 +1491,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
         // runs between them.
         Mfence if crate::interrupt::atomic_locked() => {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
+            host_fence(std::sync::atomic::Ordering::SeqCst)
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}

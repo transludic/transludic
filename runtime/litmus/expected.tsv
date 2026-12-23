@@ -1,0 +1,172 @@
+# mapping	test	herd7 verdict	issue (an outcome x86 forbids that the mapping allows; run.sh)
+a64-interp	2+2W	allowed	2847
+a64-interp	2+2W+mfences	forbidden
+a64-interp	2+2W+xchgs	forbidden
+a64-interp	IRIW	allowed	2847
+a64-interp	IRIW+mfences	forbidden
+a64-interp	IRIW+xchgs	allowed	2847
+a64-interp	LB	allowed	2847
+a64-interp	LB+mfences	forbidden
+a64-interp	LB+xchgs	forbidden
+a64-interp	MP	allowed	2847
+a64-interp	MP+cas_ld	allowed	2847
+a64-interp	MP+mfences	forbidden
+a64-interp	MP+xchg	allowed	2847
+a64-interp	SB	allowed
+a64-interp	SB+cas_lds	forbidden
+a64-interp	SB+cas_lds-fail	forbidden
+a64-interp	SB+lockadds	forbidden
+a64-interp	SB+mfences	forbidden
+a64-interp	SB+xchgs	forbidden
+a64-interp-tso	2+2W	forbidden
+a64-interp-tso	2+2W+mfences	forbidden
+a64-interp-tso	2+2W+xchgs	forbidden
+a64-interp-tso	IRIW	forbidden
+a64-interp-tso	IRIW+mfences	forbidden
+a64-interp-tso	IRIW+xchgs	forbidden
+a64-interp-tso	LB	forbidden
+a64-interp-tso	LB+mfences	forbidden
+a64-interp-tso	LB+xchgs	forbidden
+a64-interp-tso	MP	forbidden
+a64-interp-tso	MP+cas_ld	forbidden
+a64-interp-tso	MP+mfences	forbidden
+a64-interp-tso	MP+xchg	forbidden
+a64-interp-tso	SB	allowed
+a64-interp-tso	SB+cas_lds	forbidden
+a64-interp-tso	SB+cas_lds-fail	forbidden
+a64-interp-tso	SB+lockadds	forbidden
+a64-interp-tso	SB+mfences	forbidden
+a64-interp-tso	SB+xchgs	forbidden
+a64-tc	2+2W	allowed	2847
+a64-tc	2+2W+mfences	forbidden
+a64-tc	2+2W+xchgs	forbidden
+a64-tc	IRIW	allowed	2847
+a64-tc	IRIW+mfences	forbidden
+a64-tc	IRIW+xchgs	allowed	2847
+a64-tc	LB	allowed	2847
+a64-tc	LB+mfences	forbidden
+a64-tc	LB+xchgs	forbidden
+a64-tc	MP	allowed	2847
+a64-tc	MP+cas_ld	allowed	2847
+a64-tc	MP+mfences	forbidden
+a64-tc	MP+xchg	allowed	2847
+a64-tc	SB	allowed
+a64-tc	SB+cas_lds	forbidden
+a64-tc	SB+cas_lds-fail	forbidden
+a64-tc	SB+lockadds	forbidden
+a64-tc	SB+mfences	forbidden
+a64-tc	SB+xchgs	forbidden
+a64-tc-tso	2+2W	forbidden
+a64-tc-tso	2+2W+mfences	forbidden
+a64-tc-tso	2+2W+xchgs	forbidden
+a64-tc-tso	IRIW	forbidden
+a64-tc-tso	IRIW+mfences	forbidden
+a64-tc-tso	IRIW+xchgs	forbidden
+a64-tc-tso	LB	forbidden
+a64-tc-tso	LB+mfences	forbidden
+a64-tc-tso	LB+xchgs	forbidden
+a64-tc-tso	MP	forbidden
+a64-tc-tso	MP+cas_ld	forbidden
+a64-tc-tso	MP+mfences	forbidden
+a64-tc-tso	MP+xchg	forbidden
+a64-tc-tso	SB	allowed
+a64-tc-tso	SB+cas_lds	forbidden
+a64-tc-tso	SB+cas_lds-fail	forbidden
+a64-tc-tso	SB+lockadds	forbidden
+a64-tc-tso	SB+mfences	forbidden
+a64-tc-tso	SB+xchgs	forbidden
+c11	2+2W	allowed
+c11	2+2W+mfences	forbidden
+c11	2+2W+xchgs	allowed
+c11	IRIW	allowed
+c11	IRIW+mfences	forbidden
+c11	IRIW+xchgs	allowed
+c11	LB	forbidden
+c11	LB+mfences	forbidden
+c11	LB+xchgs	forbidden
+c11	MP	allowed
+c11	MP+cas_ld	allowed
+c11	MP+mfences	forbidden
+c11	MP+xchg	allowed
+c11	SB	allowed
+c11	SB+cas_lds	allowed
+c11	SB+cas_lds-fail	allowed
+c11	SB+lockadds	allowed
+c11	SB+mfences	forbidden
+c11	SB+xchgs	allowed
+c11-tso	2+2W	allowed
+c11-tso	2+2W+mfences	forbidden
+c11-tso	2+2W+xchgs	allowed
+c11-tso	IRIW	allowed
+c11-tso	IRIW+mfences	forbidden
+c11-tso	IRIW+xchgs	allowed
+c11-tso	LB	forbidden
+c11-tso	LB+mfences	forbidden
+c11-tso	LB+xchgs	forbidden
+c11-tso	MP	forbidden
+c11-tso	MP+cas_ld	forbidden
+c11-tso	MP+mfences	forbidden
+c11-tso	MP+xchg	forbidden
+c11-tso	SB	allowed
+c11-tso	SB+cas_lds	allowed
+c11-tso	SB+cas_lds-fail	allowed
+c11-tso	SB+lockadds	allowed
+c11-tso	SB+mfences	forbidden
+c11-tso	SB+xchgs	allowed
+wasm-arm-llsc	2+2W	allowed	2847
+wasm-arm-llsc	2+2W+mfences	forbidden
+wasm-arm-llsc	2+2W+xchgs	forbidden
+wasm-arm-llsc	IRIW	allowed	2847
+wasm-arm-llsc	IRIW+mfences	forbidden
+wasm-arm-llsc	IRIW+xchgs	allowed	2847
+wasm-arm-llsc	LB	allowed	2847
+wasm-arm-llsc	LB+mfences	forbidden
+wasm-arm-llsc	LB+xchgs	forbidden
+wasm-arm-llsc	MP	allowed	2847
+wasm-arm-llsc	MP+cas_ld	allowed	2847
+wasm-arm-llsc	MP+mfences	forbidden
+wasm-arm-llsc	MP+xchg	allowed	2847
+wasm-arm-llsc	SB	allowed
+wasm-arm-llsc	SB+cas_lds	forbidden
+wasm-arm-llsc	SB+cas_lds-fail	forbidden
+wasm-arm-llsc	SB+lockadds	allowed	2848
+wasm-arm-llsc	SB+mfences	forbidden
+wasm-arm-llsc	SB+xchgs	allowed	2848
+wasm-arm-tso	2+2W	forbidden
+wasm-arm-tso	2+2W+mfences	forbidden
+wasm-arm-tso	2+2W+xchgs	forbidden
+wasm-arm-tso	IRIW	forbidden
+wasm-arm-tso	IRIW+mfences	forbidden
+wasm-arm-tso	IRIW+xchgs	forbidden
+wasm-arm-tso	LB	forbidden
+wasm-arm-tso	LB+mfences	forbidden
+wasm-arm-tso	LB+xchgs	forbidden
+wasm-arm-tso	MP	forbidden
+wasm-arm-tso	MP+cas_ld	forbidden
+wasm-arm-tso	MP+mfences	forbidden
+wasm-arm-tso	MP+xchg	forbidden
+wasm-arm-tso	SB	forbidden
+wasm-arm-tso	SB+cas_lds	forbidden
+wasm-arm-tso	SB+cas_lds-fail	forbidden
+wasm-arm-tso	SB+lockadds	forbidden
+wasm-arm-tso	SB+mfences	forbidden
+wasm-arm-tso	SB+xchgs	forbidden
+x86	2+2W	forbidden
+x86	2+2W+mfences	forbidden
+x86	2+2W+xchgs	forbidden
+x86	IRIW	forbidden
+x86	IRIW+mfences	forbidden
+x86	IRIW+xchgs	forbidden
+x86	LB	forbidden
+x86	LB+mfences	forbidden
+x86	LB+xchgs	forbidden
+x86	MP	forbidden
+x86	MP+cas_ld	forbidden
+x86	MP+mfences	forbidden
+x86	MP+xchg	forbidden
+x86	SB	allowed
+x86	SB+cas_lds	forbidden
+x86	SB+cas_lds-fail	forbidden
+x86	SB+lockadds	forbidden
+x86	SB+mfences	forbidden
+x86	SB+xchgs	forbidden

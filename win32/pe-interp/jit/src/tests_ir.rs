@@ -1,6 +1,6 @@
 //! Each IR op through both back ends: the region verifies, its wasm validates, and its LLVM IR
 //! compiles through rustc's own opt and llc (rustup's llvm-tools; skipped with a note when the
-//! toolchain doesn't have them). Nothing runs: these keep wasm-only assumptions out of the IR.
+//! toolchain doesn't have them). The span test also exercises the generated code against the interpreter.
 
 use crate::ir::*;
 use crate::{front, llvm, wasm};
@@ -53,13 +53,16 @@ fn llc(ll: &str, name: &str) {
 
 pub(crate) fn both(r: &Region, name: &str) {
     verify(r).unwrap_or_else(|e| panic!("{name}: {e}"));
-    for log_stores in [false, true] {
-        let bytes = wasm::emit_module(
+    for (log_stores, code_map) in [(false, None), (true, None), (false, Some(0xFFE0_0000))] {
+        let (bytes, _) = wasm::emit_module(
             &[r],
             &wasm::Options {
                 guest_off: 0,
                 shared: false,
                 log_stores,
+                names: log_stores,
+                code_map,
+                chain: None,
             },
         );
         let engine = wasmtime::Engine::default();
@@ -90,6 +93,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         slots,
         frames: vec![vec![]],
         entries: Vec::new(),
+        x87: X87Mode::Generic,
         split: false,
     }
 }
@@ -405,6 +409,7 @@ fn op_brif_br_poll() {
         slots: 0,
         frames: vec![vec![]],
         entries: Vec::new(),
+        x87: X87Mode::Generic,
         split: false,
     };
     both(&r, "brif_br_poll");
@@ -462,6 +467,7 @@ fn op_call() {
             slots: 0,
             frames: vec![vec![]],
             entries: Vec::new(),
+            x87: X87Mode::Generic,
             split: false,
         }
     };
@@ -1032,4 +1038,126 @@ fn front_wide_region_is_formed() {
     let bytes: u32 = f.ranges.iter().map(|r| r.1).sum();
     assert!(f.instrs.len() > front::MAX_INSTRS + front::MAX_INSTRS_PER_BLOCK);
     assert!(bytes > ((front::MAX_INSTRS + front::MAX_INSTRS_PER_BLOCK) * 15) as u32);
+}
+
+/// Four disjoint ranges. A store must leave at the next instruction iff it
+/// overlaps actual code. A call that would push into code exits *before* the push.
+#[test]
+fn smc_span_guard() {
+    use crate::tests_exec::{DATA, DONE, STACK, serial, test_ctx};
+    use crate::{Ent, Jit, diff_run};
+    use runtime::interp_api::Flow;
+    use wasm_encoder::{BlockType, Encode, Instruction as I, ValType};
+
+    let _lock = serial();
+    const PC: u32 = 0x2000; // the first overlapping dword can start on the previous page
+    let mut ctx = test_ctx(20);
+    for (ins, width) in [
+        (&[0x88, 0x07][..], 1),    // mov [edi], al
+        (&[0x66, 0x89, 0x07], 2),  // mov [edi], ax
+        (&[0x89, 0x07], 4),        // mov [edi], eax
+        (&[0x0f, 0x7f, 0x07], 8),  // movq [edi], mm0
+        (&[0x0f, 0x11, 0x07], 16), // movups [edi], xmm0
+        (&[0xe8, 11, 0, 0, 0], 4), // call PC+16
+    ] {
+        let call = ins[0] == 0xe8;
+        let n = ins.len();
+        let mut code = [0xcc; 64];
+        code[..n].copy_from_slice(ins);
+        if call {
+            code[n] = 0xc3; // ret after the callee returns
+        } else {
+            code[n..n + 2].copy_from_slice(&[0xeb, (16 - n - 2) as u8]);
+        }
+        code[16..18].copy_from_slice(&[0xeb, 14]); // jmp PC+32
+        code[32..34].copy_from_slice(&[0xeb, 14]); // jmp PC+48
+        code[48] = 0xc3;
+        ctx.memory.write(PC, code);
+        let f = front::form(PC, &|a| ctx.memory.read(a), &|a| (PC..PC + 64).contains(&a)).unwrap();
+        let (r, st) = front::lower(&f);
+        assert_eq!(st.fallbacks, 0);
+        both(&r, "smc_span");
+        // Assert the fast path as well as the result. MOVQ and MOVUPS
+        // each check the full write once, including bytes in the last lane.
+        let (wasm, _) = wasm::emit_module(
+            &[&r],
+            &wasm::Options {
+                guest_off: 0,
+                shared: false,
+                log_stores: false,
+                names: false,
+                code_map: Some(0xffe0_0000),
+                chain: None,
+            },
+        );
+        let k = width - 1;
+        let mut guard = Vec::new();
+        for op in [
+            I::I32Const(PC as i32 - k),
+            I::I32Sub,
+            I::I32Const(49 + k),
+            I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+        ] {
+            op.encode(&mut guard);
+        }
+        assert_eq!(
+            wasm.windows(guard.len()).filter(|b| *b == guard).count(),
+            1,
+            "span guard for {ins:x?}"
+        );
+
+        let mut j = Jit::new(&ctx).unwrap();
+        j.sync = true;
+        j.log_stores = true;
+        j.pending = vec![PC];
+        j.compile_batch(&ctx);
+        let Ent::Done(i) = j.map[&PC] else {
+            panic!("not compiled")
+        };
+        let first_end = n as i32 + if call { 1 } else { 2 };
+        for off in (-width..=50).chain([DATA as i32 - PC as i32]) {
+            let addr = PC.wrapping_add_signed(off);
+            ctx.memory.write(PC, code);
+            ctx.cpu.regs.edi = addr;
+            ctx.cpu.regs.eax = 0x9090_9090;
+            ctx.cpu64.xmm[0] = u128::MAX;
+            ctx.cpu.regs.esp = if call { addr + 4 } else { STACK };
+            ctx.memory.write(STACK, DONE);
+            let ((x, _), bad) = diff_run(&mut j, &mut ctx, i);
+            assert!(bad.is_empty(), "{ins:x?} at {off}: {bad:?}");
+            let hit = (off..off + width)
+                .any(|b| (0..first_end).contains(&b) || matches!(b, 16 | 17 | 32 | 33 | 48));
+            if hit {
+                assert_eq!((x.instrs, x.next), (1, PC + n as u32));
+                if call {
+                    assert!(matches!(x.flow, Flow::Call(t) if t == PC + 16));
+                    assert_eq!(ctx.cpu.regs.esp, addr + 4);
+                } else {
+                    assert!(matches!(x.flow, Flow::Next));
+                }
+            } else {
+                assert!(matches!(x.flow, Flow::Ret(_)), "gap or outside at {off}");
+            }
+        }
+    }
+}
+
+/// The span in front of the exact tests holds every address they accept; a range that wraps
+/// through zero gives no span (its hits lie on both sides of any interval), nor does one ending at
+/// 2^32 (its end is not a u32): the exact tests alone are right for both.
+#[test]
+fn smc_span_bounds() {
+    assert_eq!(
+        wasm::span(&[(0x2030, 4), (0x1ffd, 7), (0x2010, 5)]),
+        Some((0x1ffd, 0x2034))
+    );
+    assert_eq!(
+        wasm::span(&[(0xffff_fff0, 15)]),
+        Some((0xffff_fff0, u32::MAX))
+    );
+    for wraps in [(0xffff_fffd, 7), (0xffff_fff0, 16)] {
+        assert_eq!(wasm::span(&[(0x2000, 4), wraps]), None);
+        assert_eq!(wasm::span(&[wraps, (0x2000, 4)]), None);
+    }
 }

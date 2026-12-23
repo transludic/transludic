@@ -58,6 +58,10 @@ pub struct Config {
     pub version: String,
 }
 
+/// opt's passes for x86-64. The jit crate's execution tests (tests_tcexec_opt.rs) read this
+/// line, so they run the code that ships: keep it a one-line constant.
+const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
+
 impl Config {
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
@@ -91,7 +95,7 @@ impl Config {
         // flag calculations on just the edge that needs them. Fold back
         // the empty splits. Keep this to the target measured so far.
         let pipeline = if target.starts_with("x86_64-") {
-            "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)"
+            X86_64_PASSES
         } else {
             "-O2"
         };

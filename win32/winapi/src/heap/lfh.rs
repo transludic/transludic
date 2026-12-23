@@ -441,10 +441,14 @@ mod tests {
             }
             let a = h.alloc(&mut mem, size);
             assert!(h.in_lfh_group(a));
+            let mut last = a;
             for _ in 1..=GROUP_SLOTS {
-                h.alloc(&mut mem, size);
+                last = h.alloc(&mut mem, size);
             }
+            // (The second group's: opened after the first one's, it still comes second.)
+            assert_ne!(h.lfh_find(a).map(|f| f.0), h.lfh_find(last).map(|f| f.0));
             h.free(&mut mem, a);
+            h.free(&mut mem, last);
             first.push((size, a));
         }
         for (size, a) in first {

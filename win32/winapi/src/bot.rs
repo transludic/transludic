@@ -660,12 +660,51 @@ impl Bot {
 /// From program::run, after the modules registered their coverage and before the program's
 /// code runs: connect and wait for the first step.
 pub fn init() {
-    let Some(path) = envvar::var("THESEUS_BOT").ok().filter(|p| !p.is_empty()) else {
+    let path = envvar::var("THESEUS_BOT").ok().filter(|p| !p.is_empty());
+    if !deterministic_init(path.is_some()) {
+        return;
+    }
+    let Some(path) = path else {
         return;
     };
-    if !host::vclock::on() {
-        log::warn!("THESEUS_BOT without THESEUS_VCLOCK=1: time runs at wall-clock speed");
+    ON.store(true, Ordering::Relaxed);
+    // The first process ends with the controller (its parent). Forked copies don't: their
+    // parent is the copy they were forked from, which ends whenever the explorer is done with
+    // it; they end at their connection's end of file, or by the controller.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    let mut bot = Bot::new(path, "root");
+    bot.serve();
+    *BOT.lock().unwrap() = Some(bot);
+}
+
+/// `THESEUS_DETERMINISTIC=1` (and always with THESEUS_BOT): the bots' deterministic turns
+/// without the bot. Guest threads take turns in a fixed order (gil.rs `parked`) and hand over
+/// only at points the guest's own work decides: its blocking calls and yields, the
+/// interpreter's and JIT's back-edge spin checks (runtime interp.rs SPIN_EVERY), and coverage
+/// counts builds' instruction quantum. Code translated without TC_COVERAGE=counts has no
+/// quantum: it hands over only at its calls, so a loop of it that makes none never lets
+/// another thread run (deusex-web issue 2614). With THESEUS_VCLOCK=1 a run is then a function
+/// of its input (THESEUS_INPUT), so two runs or two builds can be compared frame by frame
+/// (deusex-web issue 2480). Returns whether it is on; logs its state once.
+fn deterministic_init(bot: bool) -> bool {
+    let asked = crate::gil::deterministic_asked();
+    if !bot && !asked {
+        log::info!("deterministic turns off (THESEUS_DETERMINISTIC unset or 0)");
+        return false;
     }
+    let why = if bot {
+        "THESEUS_BOT"
+    } else {
+        "THESEUS_DETERMINISTIC=1"
+    };
+    if !host::vclock::on() {
+        log::warn!("{why} without THESEUS_VCLOCK=1: time runs at wall-clock speed");
+    }
+    log::warn!(
+        "deterministic turns on ({why}): hand-overs at blocking calls, yields, the interpreter's \
+         and JIT's back-edge spin checks and TC_COVERAGE=counts code's quantum; code translated \
+         without counts hands over only at its calls (no time slice)"
+    );
     crate::tfork::enable();
     crate::gil::first_thread();
     // A virtual CPU: every PREEMPT_BLOCKS instructions of guest code (coverage counts builds) the
@@ -682,14 +721,7 @@ pub fn init() {
         host::vclock::advance(std::time::Duration::from_nanos(PREEMPT_NS));
         crate::gil::preempt();
     });
-    ON.store(true, Ordering::Relaxed);
-    // The first process ends with the controller (its parent). Forked copies don't: their
-    // parent is the copy they were forked from, which ends whenever the explorer is done with
-    // it; they end at their connection's end of file, or by the controller.
-    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    let mut bot = Bot::new(path, "root");
-    bot.serve();
-    *BOT.lock().unwrap() = Some(bot);
+    true
 }
 
 /// Whether the frame being presented is wanted (`frame` will be given its pixels): the step's
@@ -1066,5 +1098,98 @@ mod tests {
             assert!(report.contains("\"type\":\"step\""), "{report}");
             assert!(report.contains("\"stall\":true"), "{report}");
         });
+    }
+
+    /// Without THESEUS_DETERMINISTIC (or a bot) turns stay host-scheduled: `init`, as
+    /// program::run calls it, turns nothing on.
+    #[test]
+    fn deterministic_turns_off_by_default() {
+        in_own_process("bot::tests::deterministic_turns_off_by_default", || {
+            unsafe {
+                envvar::remove_var("THESEUS_BOT");
+                envvar::remove_var("THESEUS_DETERMINISTIC");
+            }
+            super::init();
+            assert!(!crate::gil::deterministic());
+            unsafe { envvar::set_var("THESEUS_DETERMINISTIC", "0") };
+            super::init();
+            assert!(!crate::gil::deterministic());
+            assert!(!super::on());
+        });
+    }
+
+    /// THESEUS_DETERMINISTIC=1 without a bot (issue 2480): the threads take turns in ticket
+    /// order (gil.rs: a FIFO ticket lock, every hand-over queues the thread behind those
+    /// waiting) at each hand-over, whatever the host does between them. Here the first thread
+    /// hands over with a blocking call, A with a yield (Sleep(0)), B with the spin hook (the
+    /// interpreter's back-edge check, runtime interp.rs SPIN_EVERY). A and B were created in
+    /// that order, but A's host thread starts late, so B's asks for the turn first: host order
+    /// B A (as host-scheduled turns would run them), creation order A B. By the definition the
+    /// log is M A B repeated, in every round and every run. The switch is turned on as
+    /// program::run does, through `init` without THESEUS_BOT. The sleeps only vary the host's
+    /// timing; nothing is asserted about time. A deadlock ends at in_own_process's watchdog
+    /// (THESEUS_OWN_PROCESS_TIMEOUT).
+    #[test]
+    fn deterministic_switch_fixes_the_turn_order() {
+        in_own_process(
+            "bot::tests::deterministic_switch_fixes_the_turn_order",
+            || {
+                unsafe {
+                    envvar::remove_var("THESEUS_BOT");
+                    envvar::set_var("THESEUS_DETERMINISTIC", "1");
+                    envvar::set_var("THESEUS_VCLOCK", "1");
+                }
+                super::init();
+                assert!(
+                    crate::gil::deterministic(),
+                    "init turns the switch on without a bot"
+                );
+                assert!(!super::on(), "no bot without THESEUS_BOT");
+                const N: usize = 12;
+                let jitter = |who: usize, i: usize| {
+                    let us = ((who * 7 + i * 13) % 5) as u64 * 300;
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                };
+                for round in 0..2 {
+                    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+                    let left = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2));
+                    let (ta, tb) = (crate::gil::thread_created(), crate::gil::thread_created());
+                    let mut threads = Vec::new();
+                    for (who, ticket, name) in [(1, ta, b'A'), (2, tb, b'B')] {
+                        let (log, left) = (log.clone(), left.clone());
+                        threads.push(std::thread::spawn(move || {
+                            if who == 1 {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            crate::gil::thread_body(ticket, || {
+                                for i in 0..N {
+                                    jitter(who, i);
+                                    log.lock().unwrap().push(name);
+                                    if who == 1 {
+                                        crate::gil::yield_now();
+                                    } else {
+                                        crate::gil::spin();
+                                    }
+                                }
+                                left.fetch_sub(1, Ordering::SeqCst);
+                            })
+                        }));
+                    }
+                    for i in 0..N {
+                        jitter(0, i);
+                        log.lock().unwrap().push(b'M');
+                        crate::gil::blocking(|| ());
+                    }
+                    while left.load(Ordering::SeqCst) != 0 {
+                        crate::gil::yield_now();
+                    }
+                    for t in threads {
+                        t.join().unwrap();
+                    }
+                    let got = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+                    assert_eq!(got, "MAB".repeat(N), "round {round}");
+                }
+            },
+        );
     }
 }

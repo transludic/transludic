@@ -190,6 +190,31 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
     r
 }
 
+/// A second name `to` for the file `from` (a hard link: one file, so what is written through
+/// either name is read through the other). Err(Unsupported) where the store can't give a file
+/// two names: the browser's (`mem`: the page keeps one copy per path) and THESEUS_FS_OVERLAY's
+/// in-memory files; the caller reports the refusal (kernel32 CreateHardLink).
+pub fn hard_link(from: &Path, to: &Path) -> Result<()> {
+    let r = imp::hard_link(from, to);
+    changed();
+    r
+}
+
+/// Whether `a` and `b` are two names of one existing file (a hard link's, `hard_link`), by the
+/// host's file identity. False when either is missing, and where the store has no second names
+/// (the browser's, THESEUS_FS_OVERLAY's in-memory files): there a file is its path.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        imp::same_file(a, b)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 pub fn set_current_dir(path: &Path) -> Result<()> {
     let r = imp::set_current_dir(path);
     changed();
@@ -279,6 +304,14 @@ mod tests_pos;
 #[cfg(test)]
 #[path = "fs_tests_versions.rs"]
 mod tests_versions;
+
+#[cfg(test)]
+#[path = "fs_tests_link.rs"]
+mod tests_link;
+
+#[cfg(test)]
+#[path = "fs_tests_same_file.rs"]
+mod tests_same_file;
 
 #[cfg(not(target_family = "wasm"))]
 mod imp {
@@ -672,6 +705,39 @@ mod imp {
             return Ok(());
         }
         std::fs::copy(from, to).map(|_| ())
+    }
+
+    pub fn hard_link(from: &Path, to: &Path) -> Result<()> {
+        if overlay_on() {
+            // The overlay's files are per-path buffers, copied up from the disk on a write: a
+            // disk link would bypass it, a shared buffer would miss handles opened before.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "THESEUS_FS_OVERLAY: no hard links",
+            ));
+        }
+        std::fs::hard_link(from, to)
+    }
+
+    /// `same_file`: the host's device and inode numbers (unix); never on the overlay, whose
+    /// files are per path and can't be linked (`hard_link`), nor on a host without them.
+    pub fn same_file(a: &Path, b: &Path) -> bool {
+        if overlay_on() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata(a), std::fs::metadata(b)) {
+                (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (a, b);
+            false
+        }
     }
 }
 
@@ -1521,6 +1587,14 @@ mod mem {
         let content = persist(&to, &data);
         fs().as_mut().unwrap().files.insert(to, content);
         Ok(())
+    }
+
+    /// No second names: the page keeps one copy of a file per path (`persist`).
+    pub fn hard_link(_from: &Path, _to: &Path) -> Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the browser's file store has no hard links",
+        ))
     }
 
     pub fn current_dir() -> Result<PathBuf> {

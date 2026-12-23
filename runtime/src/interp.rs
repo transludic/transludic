@@ -382,6 +382,11 @@ pub fn set_entry_hook(f: EntryHookFn) {
     ENTRY_HOOK.store(f as *mut (), Ordering::Relaxed);
 }
 
+/// Whether an entry hook is set.
+pub fn entry_hooked() -> bool {
+    !ENTRY_HOOK.load(Ordering::Relaxed).is_null()
+}
+
 /// Every address entered so far (process-wide), and how many.
 static ENTERED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
@@ -1221,6 +1226,9 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             }
             continue;
         }
+        // An interpreted block may write anything (code_epoch); none of its stores can reach
+        // a JIT region entered before it ends, so moving the epoch first is as good.
+        crate::code_epoch::bump(crate::code_epoch::Site::Interp);
         let blk = match last.take() {
             Some(b) => successor(ctx, &b, pc),
             None => block(ctx, pc),
@@ -1317,6 +1325,8 @@ mod tests_divide_sizes;
 #[cfg(test)]
 mod tests_dos_vif;
 #[cfg(test)]
+mod tests_epoch;
+#[cfg(test)]
 mod tests_exit_flags;
 #[cfg(test)]
 mod tests_hook_heads;
@@ -1336,6 +1346,8 @@ mod tests_real;
 mod tests_real_hlt;
 #[cfg(test)]
 mod tests_regs;
+#[cfg(test)]
+mod tests_retfw;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]

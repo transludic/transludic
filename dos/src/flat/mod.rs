@@ -321,6 +321,12 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
     // real-mode program: deusex-web issue 1691).
     state().hw.counter_cursor =
         host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
+    // THESEUS_X87_PC=1: x87 precision control (PC = 24) honoured; unset, it is ignored and
+    // reported once (runtime fpu_pc.rs). Here for the same reason, so that a real-mode program
+    // takes it too (deusex-web issue 2792). Only ever turned on: the process starts with it off.
+    if host::env_var("THESEUS_X87_PC").as_deref() == Some("1") {
+        runtime::set_x87_pc(true);
+    }
     // The IVT points each real-mode vector at an iret of its own in the BIOS area (F000:FE00h
     // + n). In a flat program no real-mode code runs, but DPMI 0301h/0302h calls to these
     // addresses run the vector's service (dpmi.rs real_mode_call); in a real-mode program

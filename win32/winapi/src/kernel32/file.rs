@@ -893,6 +893,7 @@ pub(crate) fn nt_create_file(
     // FILE_OVERWRITE truncates whatever the access (open_fd opens the host file with
     // FILE_WRITE_DATA added; CreateFile's TRUNCATE_EXISTING wants GENERIC_WRITE itself). The
     // handle keeps only the access asked for there; here it can write too.
+    let asked = access;
     let access = if matches!(disp, D::TRUNCATE_EXISTING) {
         if access & WRITE_ACCESS == 0 {
             crate::faked::faked!(
@@ -912,6 +913,8 @@ pub(crate) fn nt_create_file(
     if h.is_invalid() {
         return (error_to_status(error), 0, 0);
     }
+    // The handle's access and mode are the NT open's (NtQueryInformationFile).
+    super::ntquery_file::note_nt_open(h.to_raw(), asked, options);
     let info = match (disposition, exists) {
         (0, true) => SUPERSEDED,
         (4 | 5, true) => OVERWRITTEN,
@@ -1289,7 +1292,7 @@ pub(super) fn create_file(
             // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
-            let handle = add_file_handle(file, &path, dwDesiredAccess);
+            let handle = add_file_handle(file, &path, dwDesiredAccess, dwFlagsAndAttributes);
             if dwFlagsAndAttributes & 0x4000_0000 != 0 {
                 // FILE_FLAG_OVERLAPPED: BindIoCompletionCallback takes only these (issue 1571).
                 super::iocb::note_overlapped(handle.to_raw());
@@ -1355,8 +1358,14 @@ pub(super) fn create_file(
     }
 }
 
-/// A handle to host file `file`, opened at `path` with `access` (handle_path, FILE_ACCESS).
-fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) -> crate::HANDLE {
+/// A handle to host file `file`, opened at `path` with `access` and `flags` (handle_path,
+/// FILE_ACCESS; the access and mode NtQueryInformationFile reports: ntquery_file.rs).
+fn add_file_handle(
+    file: host::fs::File,
+    path: &std::path::Path,
+    access: u32,
+    flags: u32,
+) -> crate::HANDLE {
     let handle = lock().objects.add(Object::File(file));
     FILE_PATHS
         .lock()
@@ -1368,6 +1377,7 @@ fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) ->
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
         .insert(handle.to_raw(), access);
+    super::ntquery_file::note_create_file(handle.to_raw(), access, flags);
     handle
 }
 
@@ -1435,7 +1445,7 @@ fn open_directory(
         Some((dir, Ok(file))) => {
             let opened_always = matches!(disposition, CreationDisposition::OPEN_ALWAYS);
             super::set_last_error(if opened_always { 183 } else { 0 });
-            add_file_handle(file, dir, access)
+            add_file_handle(file, dir, access, flags)
         }
         other => {
             if let Some((dir, Err(e))) = other {
@@ -2085,8 +2095,8 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if always_open(raw) {
         return true;
     }
-    if super::console::close_buffer(raw) {
-        return true; // a CreateConsoleScreenBuffer handle
+    if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+        return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
     // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).
@@ -2119,6 +2129,7 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     }
     if lock().objects.get(hObject).is_none() {
         super::share::forget(hObject.to_raw());
+        super::ntquery_file::forget(hObject.to_raw());
         // Outstanding directory change requests complete first: their completion packet or
         // BindIoCompletionCallback call needs the port/callback binding iocb::forget drops.
         super::dirchanges::forget(ctx, hObject.to_raw());
@@ -2176,24 +2187,51 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     }
 }
 
-// Wine: dlls/kernelbase/file.c GetFileType
+// provenance: wine-informed dlls/kernelbase/file.c GetFileType
+/// GetFileType. STD_INPUT/OUTPUT/ERROR_HANDLE (-10, -11, -12) stand for the standard handle
+/// they name. The console's handles (the standard ones and CreateConsoleScreenBuffer's) are
+/// FILE_TYPE_CHAR, a file FILE_TYPE_DISK, a pipe end FILE_TYPE_PIPE. A mailslot is
+/// FILE_TYPE_UNKNOWN with last error NO_ERROR. Any other handle (a mapping, mutex, thread or
+/// process, the -1/-2 pseudo-handles, NULL, a closed or never-opened number) is
+/// FILE_TYPE_UNKNOWN with ERROR_INVALID_HANDLE (issue 2735).
+// Wine: dlls/kernelbase/file.c GetFileType (3324-3327: the STD_* values through GetStdHandle;
+// NtQueryVolumeInformationFile(FileFsDeviceInformation) fails for a handle that isn't a file's,
+// STATUS_INVALID_HANDLE or STATUS_OBJECT_TYPE_MISMATCH, both ERROR_INVALID_HANDLE; console
+// devices FILE_TYPE_CHAR, named pipes FILE_TYPE_PIPE, the rest FILE_TYPE_DISK). Windows'
+// answers from kernel32 tests file.c test_GetFileType 3285-3372: a file mapping is UNKNOWN with
+// ERROR_INVALID_HANDLE (3323-3345, todo_wine) and a mailslot UNKNOWN with NO_ERROR (3347-3353,
+// todo_wine): Microsoft's behaviour is followed where Wine's differs.
 #[win32_derive::dllexport]
 pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
-    let FILE_TYPE_DISK = 0x1;
-    let FILE_TYPE_CHAR = 0x2;
-    let FILE_TYPE_UNKNOWN = 0x8;
-    match hFile {
-        STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE => return FILE_TYPE_CHAR,
+    const FILE_TYPE_UNKNOWN: u32 = 0x0;
+    const FILE_TYPE_DISK: u32 = 0x1;
+    const FILE_TYPE_CHAR: u32 = 0x2;
+    const FILE_TYPE_PIPE: u32 = 0x3;
+    let hFile = match std_slot(hFile) {
+        Some(i) => STD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .copied()
+            .unwrap_or(0),
+        None => hFile,
+    };
+    if matches!(hFile, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
+        || super::console::is_created_buffer(hFile)
+    {
+        return FILE_TYPE_CHAR;
+    }
+    match lock().objects.get(crate::HANDLE::from_raw(hFile)) {
+        Some(Object::File(_)) => return FILE_TYPE_DISK,
+        Some(Object::Pipe(_)) => return FILE_TYPE_PIPE,
+        Some(Object::Mailslot(_)) => {
+            super::set_last_error(0); // NO_ERROR
+            return FILE_TYPE_UNKNOWN;
+        }
         _ => {}
     }
-    if let Some(Object::File(_)) = lock().objects.get(crate::HANDLE::from_raw(hFile)) {
-        return FILE_TYPE_DISK;
-    }
-    if super::pipe::is_pipe(crate::HANDLE::from_raw(hFile)) {
-        return 0x3; // FILE_TYPE_PIPE
-    }
-
-    log::error!("GetFileType({hFile:?}) unknown handle");
+    log::warn!("GetFileType({hFile:#x}): not a file, pipe or console handle");
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
     FILE_TYPE_UNKNOWN
 }
 

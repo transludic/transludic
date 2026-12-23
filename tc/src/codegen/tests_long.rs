@@ -3,7 +3,7 @@
 //! the locals with no 16-register spill/reload around it. Instructions implemented as Context
 //! methods (string ops, cpuid) keep the sync.
 
-use super::tests_sse::instr_text_in;
+use super::tests_sse::{function_text_in, instr_text_in};
 
 /// No full sync around the 64-bit instruction `code`: no register spill or reload, no flags
 /// round trip, and no register or flags access left on ctx. Returns its text.
@@ -71,6 +71,26 @@ fn context_methods_keep_the_sync() {
         assert!(
             t.contains("regs.spill64(&mut ctx.cpu64.regs)")
                 && t.contains("regs.reload64(&ctx.cpu64.regs)"),
+            "{code:02x?}:\n{t}"
+        );
+    }
+}
+
+#[test]
+fn retf_in_64_bit_code_stays_on_regs64() {
+    // 2876: in 64-bit code, retf (CB) and retf imm16 (CA iw) decode as Retfd/Retfd_imm16 (o32,
+    // the 64-bit default operand size for a far return). As a block's terminator they must not
+    // take the Win32 far-return arm (func.rs, FlowControl::Return): Regs64 has no esp or cs
+    // field and pop32 takes Regs, so that text doesn't compile in a 64-bit module's crate. They
+    // stay a translation gap. (The retf alone, so it is the terminator: instr_text_in's
+    // trailing ret would make it a mid-block instruction.)
+    for code in [&[0xcb][..], &[0xca, 0x08, 0x00]] {
+        let t = function_text_in(64, code);
+        assert!(
+            t.contains("unsupported terminator in function mode")
+                && !t.contains("regs.esp")
+                && !t.contains("pop32(&mut regs")
+                && !t.contains("regs.cs"),
             "{code:02x?}:\n{t}"
         );
     }

@@ -140,8 +140,9 @@ fn console_more_as_wine() {
             (rd(ctx, n), super::super::GetLastError(ctx)),
             (0, ERROR_INVALID_HANDLE)
         );
+        // ReadConsoleInputW on a screen buffer: refused the same way.
         ctx.memory.write::<u32>(n, 7);
-        assert!(!ReadConsoleInputW(ctx, stdin, text, 1, n));
+        assert!(!ReadConsoleInputW(ctx, out, text, 1, n));
         assert_eq!(
             (rd(ctx, n), super::super::GetLastError(ctx)),
             (0, ERROR_INVALID_HANDLE)

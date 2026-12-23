@@ -40,6 +40,14 @@ fn tc_x87_window_guards() {
             assert!(hot.contains("@llvm.roundeven.f64(double %"));
             assert!(!hot.contains("call double @llvm.trunc.f64"));
             assert!(ll.contains("call double @llvm.trunc.f64"));
+            // The window's own control word test (llvm_x87.rs window_guard); that it has the PC
+            // force in is pc_tests' check, in every module.
+            assert!(
+                hot.lines().any(|l| l.contains("_x87")
+                    && l.contains("cw = and i32 ")
+                    && l.ends_with("cwf, 3584")),
+                "{hot}"
+            );
         },
     );
 }
@@ -175,6 +183,8 @@ fn tc_x87_window_return_pending() {
 
 #[test]
 fn tc_x87_window_transfers() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case(
         "transfers and comparisons ignore precision and rounding",
         |a| {
@@ -764,6 +774,8 @@ fn tc_x87_window_loop_with_setup_calls() {
 
 #[test]
 fn tc_x87_window_after_call() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("guard loop state after a call", |a| {
         let mut again = a.create_label();
         // More than four calls with fewer than two windows per call.
@@ -1099,6 +1111,8 @@ fn tc_x87_window_scalar_addresses() {
 
 #[test]
 fn tc_x87_window_chop() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case(
         "PC=24 directed rounding, products and sums of singles",
         |a| {
@@ -1214,6 +1228,8 @@ fn tc_x87_window_single_bounds() {
 
 #[test]
 fn tc_x87_window_chop_live() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("PC=24, values left on the stack across fldcw", |a| {
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
@@ -1261,6 +1277,8 @@ fn tc_x87_window_chop_live() {
 
 #[test]
 fn tc_x87_window_directed_integer() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("PC=24, signed integer inputs", |a| {
         a.fild(dword_ptr(esi))?;
         a.fmul(dword_ptr(esi + 4))?;
@@ -1865,6 +1883,7 @@ fn tc_balanced_x87_slot_rotation() {
             assert!(ll.contains("seriallive0 = phi double"));
             assert_eq!(ll.matches("load volatile double").count(), 3);
             assert_eq!(ll.matches("store volatile double").count(), 4);
+            assert_eq!(crate::tests_tcexec_parallel::copies(ll, "x87"), 1);
         },
     );
 }

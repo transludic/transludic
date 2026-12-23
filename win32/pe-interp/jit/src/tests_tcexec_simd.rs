@@ -942,7 +942,10 @@ fn tc_simd_cvt_native() {
                 // The packed forms: the instructions on x86-64, four lanes of the same
                 // steps elsewhere.
                 assert_eq!(ll.contains("@llvm.x86.sse2.cvtps2dq(<4 x float> %"), native);
-                assert_eq!(ll.contains("@llvm.x86.sse2.cvttps2dq(<4 x float> %"), native);
+                assert_eq!(
+                    ll.contains("@llvm.x86.sse2.cvttps2dq(<4 x float> %"),
+                    native
+                );
                 assert_eq!(ll.contains("@llvm.roundeven.v4f64(<4 x double> %"), !native);
             },
         );
@@ -1051,10 +1054,16 @@ fn cmp_min_cases() -> Vec<(String, Asm)> {
             a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
         }
         // +0 and -0 lane against lane, both ways; a NaN against a number, both ways.
-        for (k, v) in [0u32, 0x8000_0000, 0x7fc0_0001, 0x3f80_0000].iter().enumerate() {
+        for (k, v) in [0u32, 0x8000_0000, 0x7fc0_0001, 0x3f80_0000]
+            .iter()
+            .enumerate()
+        {
             a.mov(dword_ptr(edi + 0x60 + 4 * k as u32), *v)?;
         }
-        for (k, v) in [0x8000_0000u32, 0, 0x4000_0000, 0xffc0_0003].iter().enumerate() {
+        for (k, v) in [0x8000_0000u32, 0, 0x4000_0000, 0xffc0_0003]
+            .iter()
+            .enumerate()
+        {
             a.mov(dword_ptr(edi + 0x70 + 4 * k as u32), *v)?;
         }
         Ok(())
@@ -1106,11 +1115,17 @@ fn cmp_min_cases() -> Vec<(String, Asm)> {
         }));
     }
     v.push(case("cvtdq2ps", |a| {
-        for (k, v) in [0x7fff_ffffu32, 0x8000_0000, 0x0100_0001, 0xfeff_ffff].iter().enumerate() {
+        for (k, v) in [0x7fff_ffffu32, 0x8000_0000, 0x0100_0001, 0xfeff_ffff]
+            .iter()
+            .enumerate()
+        {
             a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
         }
         // Ties at 2^24 + 1 and 2^25 + 3, a negative one, 2^31 - 65.
-        for (k, v) in [0x0100_0001u32, 0x0200_0003, 0xfeff_ffff, 0x7fff_ffbf].iter().enumerate() {
+        for (k, v) in [0x0100_0001u32, 0x0200_0003, 0xfeff_ffff, 0x7fff_ffbf]
+            .iter()
+            .enumerate()
+        {
             a.mov(dword_ptr(edi + 0x50 + 4 * k as u32), *v)?;
         }
         a.cvtdq2ps(xmm0, xmmword_ptr(edi + 0x40))?;
@@ -1209,10 +1224,16 @@ fn tc_simd_packed_unpack() {
 /// differ (0x8000, 0xffff, 0x7fff against each other).
 fn mulw_cases() -> Vec<(String, Asm)> {
     fn put(a: &mut CodeAssembler) -> Result<(), IcedError> {
-        for (k, v) in [0x8000_7fffu32, 0xffff_8000, 0x7fff_ffff, 0x0001_8001].iter().enumerate() {
+        for (k, v) in [0x8000_7fffu32, 0xffff_8000, 0x7fff_ffff, 0x0001_8001]
+            .iter()
+            .enumerate()
+        {
             a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
         }
-        for (k, v) in [0xffff_8000u32, 0x8000_8000, 0x7fff_0002, 0xfffe_ffff].iter().enumerate() {
+        for (k, v) in [0xffff_8000u32, 0x8000_8000, 0x7fff_0002, 0xfffe_ffff]
+            .iter()
+            .enumerate()
+        {
             a.mov(dword_ptr(edi + 0x50 + 4 * k as u32), *v)?;
         }
         Ok(())
@@ -1287,7 +1308,9 @@ fn rt_f32_cases() -> Vec<(String, Asm)> {
     let mut vals = Vec::new();
     for sign in [0u32, 0x8000_0000] {
         for exp in [0u32, 1, 2, 126, 127, 128, 252, 253, 254, 255] {
-            for mant in [0u32, 0xfff, 0x1000, 0x1fff, 0x2000, 0x40_0000, 0x7f_f000, 0x7f_ffff] {
+            for mant in [
+                0u32, 0xfff, 0x1000, 0x1fff, 0x2000, 0x40_0000, 0x7f_f000, 0x7f_ffff,
+            ] {
                 vals.push(sign | exp << 23 | mant);
             }
         }

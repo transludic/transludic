@@ -179,13 +179,12 @@ fn create_poly_polygon_rgn_far_apart_is_quick() {
                 &[(0, a), (10, a), (0, a + 10), (0, b), (10, b), (0, b + 10)],
                 &[3, 3],
             );
-            let t = std::time::Instant::now();
+            // CPU time, not wall time: the walk this guards against is work on this thread,
+            // and a loaded machine stretches the wall clock alone (issue 2569).
+            let cpu = crate::test_util::thread_cpu_time();
             let h = gdi32::CreatePolyPolygonRgn(ctx, PTS, COUNTS, 2, 1);
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(2),
-                "{:?}",
-                t.elapsed()
-            );
+            let cpu = crate::test_util::thread_cpu_time() - cpu;
+            assert!(cpu < std::time::Duration::from_secs(2), "{cpu:?} CPU");
             assert!(!h.is_null());
             assert_eq!(
                 gdi32::GetRgnBox(ctx, h, Ptr::new(OUT)),

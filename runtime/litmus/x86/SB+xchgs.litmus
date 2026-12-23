@@ -1,0 +1,8 @@
+X86_64 SB+xchgs
+"Dekker with the flag stored by xchg (InterlockedExchange); mapping x86: the guest: x86-TSO"
+{ }
+ P0             | P1             ;
+ movl $1,%ecx   | movl $1,%ecx   ;
+ xchgl %ecx,(x) | xchgl %ecx,(y) ;
+ movl (y),%ebx  | movl (x),%ebx  ;
+exists (0:rbx=0 /\ 1:rbx=0)

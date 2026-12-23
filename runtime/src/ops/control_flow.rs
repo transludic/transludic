@@ -44,6 +44,8 @@ impl Context {
     }
 
     pub fn call_builtin(&mut self, from: u32, func: ContFn) {
+        // Whatever it wrote, once it returns (code_epoch).
+        let _epoch = crate::code_epoch::BumpOnDrop(crate::code_epoch::Site::Builtin);
         // A replay corpus's capture or replay (winapi replay.rs) records or stubs the call.
         let hook = BUILTIN_HOOK.load(std::sync::atomic::Ordering::Relaxed);
         if !hook.is_null() {
@@ -64,6 +66,7 @@ impl Context {
     /// address and takes its arguments from registers and the stack above it.
     #[cfg(feature = "x64")]
     pub fn call_builtin64(&mut self, from: u32, func: ContFn) {
+        let _epoch = crate::code_epoch::BumpOnDrop(crate::code_epoch::Site::Builtin);
         self.push64(RETURN_FROM_X86_ADDR32 as u64);
         self.cpu.regs.eip_context = from;
         func(self); // pops the above return address

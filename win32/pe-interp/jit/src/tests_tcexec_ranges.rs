@@ -2,6 +2,7 @@
 
 use crate::tests_exec::case;
 use crate::tests_tcexec_fns::{DATA, Fun, Hooks, check_ir, check_target, fun};
+use crate::tests_tcexec_parallel::{copies, sites};
 use iced_x86::code_asm::*;
 
 #[test]
@@ -304,7 +305,7 @@ fn counted_loop_memory_overlap() {
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert!(hot.contains("mul i64 %range"));
-                assert_eq!(hot.contains("@tcir_parallel"), stride > 0);
+                assert_eq!(copies(hot, "range"), usize::from(stride > 0));
                 assert_eq!(
                     hot.matches("src = load volatile double").count(),
                     if stride > 0 { 6 } else { 0 }
@@ -507,7 +508,7 @@ fn paired_word_scan() {
                     vector,
                     "{name}: {signed} {inclusive}"
                 );
-                assert_eq!(ll.contains("load atomic i8, ptr @tcir_parallel"), vector);
+                assert_eq!(sites(ll).iter().any(|s| s.kind == "words"), vector);
                 assert_eq!(ll.contains("call i32 @llvm.cttz.i32"), vector);
             },
         );
@@ -811,7 +812,7 @@ fn counted_loop_invariant_spill() {
                 assert_eq!(hot.contains("_apart = icmp uge"), guarded);
                 // Even without spill reuse, the second [eax+8] load was
                 // forwarded on the serial path.
-                assert!(hot.contains("@tcir_parallel"));
+                assert_eq!(copies(hot, "range"), 1);
                 assert_eq!(hot.matches("src = load volatile double").count(), 5);
                 assert_eq!(
                     hot.matches("src = load double").count(),
@@ -886,10 +887,7 @@ fn counted_x87_scalar_load() {
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("_held = load"), !moving && !clobber);
-                assert_eq!(
-                    hot.contains("load atomic i8, ptr @tcir_parallel"),
-                    !moving && !clobber
-                );
+                assert_eq!(copies(hot, "range"), usize::from(!moving && !clobber));
             },
         );
     }
@@ -960,7 +958,7 @@ fn counted_x87_scalar_store() {
             },
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
-                assert_eq!(hot.contains("@tcir_parallel"), !reread);
+                assert_eq!(copies(hot, "range"), usize::from(!reread));
                 assert!(!hot.contains("_held = load"));
                 let stores = hot
                     .lines()

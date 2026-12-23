@@ -69,6 +69,11 @@ fn purecall_runs_the_handler_then_exits() {
             "--nocapture",
         ])
         .env(VAR, "1")
+        // A child of its own: kernel32::init_state's guard (issue 2678) allows it there.
+        .env(
+            "THESEUS_OWN_PROCESS_TEST",
+            "msvcrt::batch9_tests::purecall_runs_the_handler_then_exits",
+        )
         .env("THESEUS_HEADLESS", "1")
         .output()
         .unwrap();

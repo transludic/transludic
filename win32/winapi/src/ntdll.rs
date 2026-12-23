@@ -60,7 +60,9 @@ pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
         log::info!("handle {raw:#x}: a pseudo, standard or token handle, open without an object");
         return true;
     }
-    raw == ctx.thread_handle || crate::kernel32::lock().objects.get(handle).is_some()
+    raw == ctx.thread_handle
+        || crate::kernel32::lock().objects.get(handle).is_some()
+        || crate::kernel32::selfproc::is_open(raw)
 }
 
 /// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
@@ -598,6 +600,21 @@ pub fn NtCreateFile(
     status
 }
 
+/// NtQueryInformationFile: an open file's information class into `buffer`, Status and
+/// Information in `io` (kernel32/ntquery_file.rs).
+// Wine: dlls/ntdll/unix/file.c NtQueryInformationFile
+#[win32_derive::dllexport]
+pub fn NtQueryInformationFile(
+    ctx: &mut Context,
+    handle: u32,
+    io: u32,
+    buffer: u32,
+    length: u32,
+    class: u32,
+) -> u32 {
+    crate::kernel32::nt_query_information_file(ctx, handle, io, buffer, length, class)
+}
+
 /// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
 /// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
@@ -646,6 +663,43 @@ pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
     STATUS_SUCCESS
 }
 
+/// RtlGetCurrentPeb: the process's PEB, TEB->Peb of the calling thread (kernel32 tests
+/// console.c reads ProcessParameters->ConsoleHandle and ConsoleFlags through it, 4585, 781).
+// provenance: wine-informed dlls/ntdll/process.c RtlGetCurrentPeb
+// Wine: dlls/ntdll/process.c RtlGetCurrentPeb (NtCurrentTeb()->Peb)
+#[win32_derive::dllexport]
+pub fn RtlGetCurrentPeb(ctx: &mut Context) -> u32 {
+    // TEB->Peb (offset 0x30 of the 32-bit TEB fs points at).
+    let fs = ctx.cpu.regs.fs_base;
+    crate::guest::bytes(&ctx.memory, fs.wrapping_add(0x30), 4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// RtlImageNtHeader: the NT headers of the image at `hModule` (its DOS header's e_lfanew), or
+/// NULL when there is no "MZ" there or no "PE\0\0" at e_lfanew, or the memory isn't readable.
+// provenance: wine-informed dlls/ntdll/loader.c RtlImageNtHeader
+// Wine: dlls/ntdll/loader.c RtlImageNtHeader (IMAGE_DOS_SIGNATURE, then IMAGE_NT_SIGNATURE at
+// e_lfanew; a page fault reading either is NULL)
+#[win32_derive::dllexport]
+pub fn RtlImageNtHeader(ctx: &mut Context, hModule: u32) -> u32 {
+    let read = |at: u32, len: usize| crate::guest::bytes(&ctx.memory, at, len);
+    if read(hModule, 2) != Some(b"MZ".as_slice()) {
+        return 0;
+    }
+    let Some(lfanew) = read(hModule.wrapping_add(0x3c), 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return 0;
+    };
+    let nt = hModule.wrapping_add(lfanew);
+    if read(nt, 4) != Some(b"PE\0\0".as_slice()) {
+        return 0;
+    }
+    nt
+}
+
 #[cfg(test)]
 #[path = "ntdll_sysinfo_tests.rs"]
 mod sysinfo_tests;
@@ -653,6 +707,10 @@ mod sysinfo_tests;
 #[cfg(test)]
 #[path = "ntdll_file_tests.rs"]
 mod file_tests;
+
+#[cfg(test)]
+#[path = "ntdll_rtlpeb_tests.rs"]
+mod rtlpeb_tests;
 
 /// The system memory figures as page counts, for NtQuerySystemInformation and
 /// NtQueryInformationProcess: kernel32's memory_status (GlobalMemoryStatusEx's made-up sizes,
@@ -778,7 +836,7 @@ fn write_u32s(ctx: &mut Context, ptr: u32, vals: impl IntoIterator<Item = u32>) 
 pub fn NtUnmapViewOfSection(ctx: &mut Context, process: HANDLE, addr: u32) -> u32 {
     const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
     let h = process.to_raw();
-    if h == crate::kernel32::CURRENT_PROCESS_HANDLE {
+    if crate::kernel32::selfproc::is_current(h) {
         let err = crate::kernel32::last_error();
         let ok = crate::kernel32::UnmapViewOfFile(ctx, addr);
         crate::kernel32::set_last_error(err);
@@ -871,7 +929,7 @@ pub fn NtQueryInformationProcess(
     size: u32,
     ret_len: u32,
 ) -> u32 {
-    let current = handle.to_raw() == crate::kernel32::CURRENT_PROCESS_HANDLE;
+    let current = crate::kernel32::selfproc::is_current(handle.to_raw());
     let (status, len) = if class == 3 && current {
         if size < 44 {
             (STATUS_INFO_LENGTH_MISMATCH, 48)
@@ -920,10 +978,15 @@ pub fn NtQueryInformationProcess(
         .flatten()
     {
         r
+    } else if let Some(r) = (class == 24)
+        .then(|| crate::kernel32::query_session(ctx, handle.to_raw(), info, size))
+        .flatten()
+    {
+        r // ProcessSessionInformation (kernel32/session.rs)
     } else {
         crate::faked::faked!(
             "ntdll",
-            "NtQueryInformationProcess: only ProcessVmCounters of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
+            "NtQueryInformationProcess: only ProcessVmCounters and ProcessSessionInformation of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
         );
         (STATUS_INVALID_INFO_CLASS, 0)
     };

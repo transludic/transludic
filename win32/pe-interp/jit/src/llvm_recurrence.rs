@@ -971,6 +971,8 @@ impl FloatPlan {
     // addresses. The second completely replaces the first and descends
     // one level further. Its final leaf sets C0 and AX and every return
     // preserves them. Run the original outer epilogue to set the flags.
+    // The control word's test ORs in the runtime's PC force (`@tcir_x87_pc_force`), as every
+    // other x87 guard: PC = 24 is ignored by default.
     pub(super) fn emit(&self, lx: &mut Lx<'_>) {
         let top = lx.load_state(S_FTOP);
         let cw = lx.load_state(S_FCW);
@@ -987,7 +989,10 @@ impl FloatPlan {
             lx.body,
             r#"  %primary = icmp eq i32 %pc_in, {pc}
   %empty = icmp eq i32 {top}, 8
-  %mode = and i32 {cw}, 3584
+  %rpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2
+  %rpg = zext i16 %rpf to i32
+  %rcwf = or i32 {cw}, %rpg
+  %mode = and i32 %rcwf, 3584
   %nearest = icmp eq i32 %mode, 512
   %plain = and i1 %empty, %nearest
   %start = and i1 %primary, %plain

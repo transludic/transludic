@@ -158,9 +158,7 @@ fn serving_child() {
     }
     let mut ctx = process_context();
     super::xproc::serve_parent(&mut ctx);
-    // The parent's TerminateProcess ends it; bounded in case the parent is gone.
-    std::thread::sleep(std::time::Duration::from_secs(60));
-    std::process::exit(3);
+    super::xproc::wait_for_parent_exit();
 }
 
 /// This test binary again, as `serving_child`.
@@ -235,7 +233,7 @@ fn child_allocates_and_frees_for_its_parent() {
             );
             assert!(TerminateProcess(&mut ctx, hp, 0));
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), u32::MAX),
                 0
             );
             assert_eq!(
@@ -537,7 +535,7 @@ mod gui {
 /// answers 0x401 with msg + wParam + lParam; on 0x402 sends 0x600 to the parent's window and
 /// answers its result + 1; posts 0x501 back for a posted 0x500, sends 0x601 for a posted 0x502,
 /// posts 0x504 back for 0x503 (SendNotifyMessage); on 0x404 sends 0x602 to the parent's window
-/// until it answers nonzero (5 s at most) and answers that; and a GetMessageA/DispatchMessageA
+/// until it answers nonzero and answers that; and a GetMessageA/DispatchMessageA
 /// loop.
 #[test]
 fn gui_child() {
@@ -545,12 +543,9 @@ fn gui_child() {
         return;
     }
     use crate::user32::*;
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        std::process::exit(3);
-    });
     let mut ctx = gui::context();
     super::xproc::serve_parent(&mut ctx);
+    std::thread::spawn(|| super::xproc::wait_for_parent_exit());
     let parents = HWND::from_raw(gui::PARENTS);
     gui::wndproc(move |ctx, [_, m, w, l]| match m {
         0x401 => Some(m + w + l),
@@ -563,18 +558,13 @@ fn gui_child() {
             SendMessageA(ctx, parents, 0x601, w, l);
             Some(0)
         }
-        0x404 => {
-            // Asks the parent's window (0x602) every 20 ms, for up to 5 s, until it answers.
-            let mut r = 0;
-            for _ in 0..250 {
-                r = SendMessageA(ctx, parents, 0x602, 0, 0);
-                if r != 0 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+        0x404 => loop {
+            let r = SendMessageA(ctx, parents, 0x602, 0, 0);
+            if r != 0 {
+                break Some(r);
             }
-            Some(r)
-        }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        },
         _ => None,
     });
     let me = gui::window(&mut ctx);
@@ -599,7 +589,8 @@ fn gui_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Com
 
 /// Runs `f(ctx, child's window)` in a process of its own with a window of its own (the
 /// parent's, gui::PARENTS) whose procedure is `proc`, and a gui_child, once the child's window
-/// answers; bounded (a deadlock fails the test instead of hanging).
+/// answers. The own-process watchdog bounds deadlocks. The child exits if the
+/// parent goes away, even on a test failure.
 #[cfg(unix)]
 fn with_gui_child(
     test: &str,
@@ -608,11 +599,6 @@ fn with_gui_child(
 ) {
     use crate::user32::*;
     in_own_process(test, || {
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            eprintln!("deadlocked");
-            std::process::exit(3);
-        });
         let mut ctx = gui::context();
         let ctx = &mut ctx;
         gui::wndproc(proc);
@@ -621,18 +607,17 @@ fn with_gui_child(
         let (hp, pid) = gui::create_child(ctx);
         let theirs = super::xproc::hwnd_floor_of(pid) + 4;
         let child = HWND::from_raw(theirs);
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while SendMessageA(ctx, child, 0x401, 2, 3) != 0x406 {
             assert!(
-                std::time::Instant::now() < end,
-                "the child's window never came"
+                super::xproc::linked(),
+                "the child exited before its window appeared"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         f(ctx, theirs);
         assert!(TerminateProcess(ctx, hp, 0));
         assert_eq!(
-            WaitForSingleObject(ctx, crate::HANDLE::from_raw(hp), 10_000),
+            WaitForSingleObject(ctx, crate::HANDLE::from_raw(hp), u32::MAX),
             0
         );
     });
@@ -741,7 +726,7 @@ fn waits_end_for_another_process_messages() {
             let child = HWND::from_raw(theirs);
             assert!(PostMessageA(ctx, child, 0x500, 1, 0));
             assert_eq!(
-                MsgWaitForMultipleObjects(ctx, 0, Ptr::new(0), false, 10_000, QS_POSTMESSAGE),
+                MsgWaitForMultipleObjects(ctx, 0, Ptr::new(0), false, u32::MAX, QS_POSTMESSAGE),
                 0
             );
             assert_ne!(GetQueueStatus(ctx, QS_POSTMESSAGE) >> 16, 0);
@@ -749,7 +734,7 @@ fn waits_end_for_another_process_messages() {
 
             assert!(PostMessageA(ctx, child, 0x502, 9, 0));
             assert_eq!(
-                MsgWaitForMultipleObjects(ctx, 0, Ptr::new(0), false, 10_000, QS_SENDMESSAGE),
+                MsgWaitForMultipleObjects(ctx, 0, Ptr::new(0), false, u32::MAX, QS_SENDMESSAGE),
                 0
             );
             assert_eq!(
@@ -963,7 +948,7 @@ fn a_cross_thread_send_wait_runs_another_process_sends() {
 /// The other way round (finding 6): while the main thread's SendMessageA waits for the child's
 /// window, a worker's SendMessageA to the main thread's window runs (Wine: wait_message_reply's
 /// process_sent_messages). The child's 0x404 asks our window (0x602) until the worker's 0x701
-/// has run here: without it, it answers 0 after 5 s.
+/// has run here.
 #[cfg(unix)]
 #[test]
 fn another_process_send_wait_runs_this_process_sends() {

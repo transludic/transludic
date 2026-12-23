@@ -130,6 +130,15 @@ pub fn start_ns() -> Option<u64> {
 }
 
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
+    // kernel32's state and the process heap are process-wide: a unit test that resets them in
+    // the shared test process races the other tests (issue 2678). Such a test runs its body
+    // through test_util::in_own_process.
+    #[cfg(test)]
+    assert!(
+        crate::test_util::is_own_process_child(),
+        "kernel32::init_state in the shared test process: wrap the test in \
+         test_util::in_own_process (issue 2678)"
+    );
     super::hlocal::reset(); // (a new process heap: no moveable blocks)
     super::extra::reset_ctrl_handlers(); // (a new process: no console control handlers)
     let mut state = STATE.lock().unwrap();

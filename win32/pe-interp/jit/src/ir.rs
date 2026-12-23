@@ -24,6 +24,7 @@ pub type B = u32;
 /// Block parameters: eax ecx edx ebx esi edi esp ebp (the state struct's first eight words, as
 /// runtime::Regs lays them out), then the flags word.
 pub const NP: usize = 9;
+pub const P_ESP: u32 = 6;
 pub const P_FLAGS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,12 +109,13 @@ pub const EXIT_CALL: u32 = 3;
 /// The `ret` at `at` returned to `pc` (already popped).
 pub const EXIT_RET: u32 = 4;
 /// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
-/// (5 and 6 are front.rs's EXIT_POLL and EXIT_SMC.)
-pub const EXIT_ENTRY: u32 = 7;
+/// (5 to 8 are front.rs's EXIT_POLL, EXIT_SMC, EXIT_NOTE and EXIT_MODE, which the JIT's regions
+/// use; tc's kinds are numbered apart from them.)
+pub const EXIT_ENTRY: u32 = 12;
 /// tc's flavour only: a call returned to `pc`, not its return address, or a divide error's
 /// handler goes on at `pc` (Op::DivError); out as EXIT_RET would (`pc` is where to go on), the
 /// runtime marking the unwind (runtime tcir.rs, issue 2433).
-pub const EXIT_UNWIND: u32 = 8;
+pub const EXIT_UNWIND: u32 = 13;
 /// tc: the instruction at `pc` starts a block of the function and the compiled code doesn't run
 /// it (a trap): the runtime runs it in the interpreter, as Rust mode's translation gap does, and
 /// goes on where that ends. (EXIT_NEXT there would dispatch straight back into the function.)
@@ -189,6 +191,9 @@ pub enum Op {
     LoadState(u32),
     StoreState(u32, V),
     Bin(Bin, V, V),
+    /// True if the value is in any of the (start, length) intervals, modulo 2^32.
+    /// Keep the tests together so a back end can skip them all on a span miss.
+    InRanges(V, Box<[(u32, u32)]>),
     Eqz(V),
     Popcnt(V),
     /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
@@ -534,8 +539,9 @@ pub enum X87 {
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
     /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
     /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs calls
-    /// the host's when the control word isn't plain, as does tc). In exact mode a NaN
+    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
+    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
+    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
     /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
     /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
     /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
@@ -786,6 +792,56 @@ pub struct Region {
     /// with that block's parameters from the state struct; an entry pc not listed leaves with
     /// `EXIT_ENTRY`.
     pub entries: Vec<(u32, B)>,
+    /// The control words its x87 ops are emitted for (front.rs lower_cfg).
+    pub x87: X87Mode,
+}
+
+/// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,
+/// fst m32) are emitted for (deusex-web issues 2463, 2620): the mode of the control word its
+/// head was entered with. A region of another mode than Generic leaves (front::EXIT_MODE) at
+/// its entry and wherever the control word may have changed (after fldcw, a fallback or an
+/// Op::Ext), before its next such op or its block's last instruction, when the control word
+/// isn't of its mode; the host then compiles the head again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum X87Mode {
+    /// Any control word: each op tests it, and takes the host's (runtime fpu_pc.rs) unless it is
+    /// plain. Regions with no such op are Generic too, with no test.
+    #[default]
+    Generic,
+    /// RC nearest, PC 53 or 64 bits (or the reserved value): the f64 ops as they are (runtime
+    /// x87_cw_plain: (cw & 0xf00) - 0x100 < 0x300 unsigned).
+    Plain,
+    /// RC nearest, PC 24 bits (Direct3D's control word without FPU_PRESERVE): the f64 result
+    /// rounded to 24 bits by its bits, or the host's where that could differ (wasm.rs pc24).
+    Pc24,
+    /// RC nearest, any PC: for regions whose only such op is fst m32 (RC alone).
+    Near,
+}
+
+impl X87Mode {
+    /// The mode a region compiled under control word `cw` gets: `arith` if it has X87::Arith or
+    /// fsqrt (PC and RC), else it has only fst m32 (RC). With PC = 24 ignored (the default,
+    /// runtime x87_pc_force) a control word is read as PC = 53: never Pc24.
+    pub fn of(cw: u16, arith: bool) -> X87Mode {
+        let c = (cw | runtime::x87_pc_force()) & 0xf00;
+        match (c & 0xc00 != 0, arith, c == 0) {
+            (true, _, _) => X87Mode::Generic,
+            (false, false, _) => X87Mode::Near,
+            (false, true, true) => X87Mode::Pc24,
+            (false, true, false) => X87Mode::Plain,
+        }
+    }
+
+    /// Whether control word `cw` is of this mode.
+    pub fn fits(self, cw: u16) -> bool {
+        let c = (cw | runtime::x87_pc_force()) & 0xf00;
+        match self {
+            X87Mode::Generic => true,
+            X87Mode::Plain => c.wrapping_sub(0x100) < 0x300,
+            X87Mode::Pc24 => c == 0,
+            X87Mode::Near => c & 0xc00 == 0,
+        }
+    }
 }
 
 impl Op {
@@ -879,6 +935,26 @@ pub const S_NEXT: u32 = 72;
 pub const S_POLL: u32 = 76;
 /// `Op::Ext`: the address the builtin returned to.
 pub const S_RES: u32 = 80;
+/// Nonzero once the region stored into a page of compiled code (wasm.rs, Options::code_map):
+/// the host moves runtime::code_epoch on and clears it (lib.rs `exec`).
+pub const S_CW: u32 = 84;
+/// Chaining (chain.rs). The code epoch (8 bytes, runtime::code_epoch) a chain compares its
+/// targets' last checks with: the host sets it before a region runs, and again after each call
+/// out of one.
+pub const S_EPOCH: u32 = 88;
+/// The vector registers the state struct holds (front.rs Stats::xmm).
+pub const S_HAVE: u32 = 96;
+/// The transfers left before the chain comes back to the host (0: none is made).
+pub const S_LEFT: u32 = 100;
+/// The chain's open calls: their return addresses are S_RETS[..S_SP], outermost first.
+pub const S_SP: u32 = 104;
+/// The running region's index (lib.rs Jit::regions), which each region stores as it starts.
+pub const S_CUR: u32 = 108;
+/// The x87 operation the host runs for a region (wasm.rs X87_EXT): its operands' bits (f64), and
+/// the result in S_X87A. After the chain's words: none of the state struct's fields overlap
+/// (tests_state_layout.rs).
+pub const S_X87A: u32 = 112;
+pub const S_X87B: u32 = 120;
 /// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
 /// the registers such a region uses in and out around it (front.rs Stats::xmm).
 pub const S_XMM: u32 = 128;
@@ -894,11 +970,15 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// The last control word fldcw loaded in the region whose PC isn't 53 bits, | 0x10000 (0: none),
-/// for the host's notice at the exit (lib.rs xmm_out -> runtime note_control, as the
-/// interpreter's FPU::set_control; deusex-web issue 2552). The host clears it.
+/// tc only: the last control word fldcw loaded in the function whose PC isn't 53 bits, |
+/// 0x10000 (0: none), for the notice at the exit (llvm.rs `fcw_note` -> runtime note_control,
+/// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
+/// fldcw instead (front.rs EXIT_NOTE).
 pub const S_FCWNOTE: u32 = 396;
-pub const STATE_SIZE: u32 = 400;
+/// The return addresses of a chain's open calls (S_SP).
+pub const S_RETS: u32 = 400;
+pub const RETS: u32 = 16;
+pub const STATE_SIZE: u32 = S_RETS + 4 * RETS;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
 /// are 8-15.
@@ -1046,6 +1126,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 // irsimd:
                 | Op::F32Sqrt(x)
                 | Op::Ldmxcsr(x) => ok_v(*x, i),
+                Op::InRanges(x, ranges) => ok_v(*x, i) && !ranges.is_empty(),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),

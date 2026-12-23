@@ -1,0 +1,8 @@
+AArch64 IRIW+xchgs
+"IRIW, writes by xchg; mapping wasm-arm-llsc: wasm (tc/interp/JIT) on an ARM engine lowering RMWs to ldaxr/stlxr (assumed)"
+{ 0:X1=x; 1:X1=y; 2:X1=x; 2:X2=y; 3:X1=y; 3:X2=x; }
+ P0               | P1               | P2           | P3           ;
+ MOV W5,#1        | MOV W5,#1        | LDR W20,[X1] | LDR W20,[X1] ;
+ LDAXR W6,[X1]    | LDAXR W6,[X1]    | LDR W21,[X2] | LDR W21,[X2] ;
+ STLXR W8,W5,[X1] | STLXR W8,W5,[X1] |              |              ;
+exists (2:X20=1 /\ 2:X21=0 /\ 3:X20=1 /\ 3:X21=0 /\ 0:X8=0 /\ 1:X8=0)

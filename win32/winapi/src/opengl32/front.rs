@@ -856,17 +856,29 @@ pub fn swap_buffers(ctx: &mut Context) {
     follow_window_size();
 }
 
-/// In the browser, the page shows the frame (render.rs, remote.rs).
-#[cfg(target_family = "wasm")]
-fn present(_ctx: &mut Context) {
-    with(|g| g.r.present());
-    // Shown in the page's canvas: it counts as a presented frame (user32 present_shown).
-    crate::user32::present_shown();
+/// In the browser, the page shows the frame (render.rs, remote.rs): shown in the page's canvas,
+/// it counts as a presented frame (user32 present_shown). With no current context nothing was
+/// presented, and nothing counts (issue 2557).
+fn present(ctx: &mut Context) {
+    if crate::user32::shown_by_page() {
+        let presented = with(|_g| {
+            #[cfg(target_family = "wasm")]
+            _g.r.present();
+            true
+        });
+        if presented {
+            crate::user32::present_shown();
+        }
+        return;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    present_late(ctx);
+    let _ = ctx;
 }
 
 /// Natively, the window shows the frame before this one, read back without waiting.
 #[cfg(not(target_family = "wasm"))]
-fn present(ctx: &mut Context) {
+fn present_late(ctx: &mut Context) {
     use super::render::Late;
     let wanted = crate::user32::frame_pixels_wanted();
     let frame = GL.with_borrow_mut(|g| {

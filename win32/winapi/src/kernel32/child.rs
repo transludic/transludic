@@ -369,6 +369,11 @@ pub(crate) struct Request {
     pub environment: Option<Vec<(String, String)>>,
     pub flags: u32,
     pub startf_usestdhandles: bool,
+    /// The child's startup information (startinfo.rs VAR).
+    pub startup_info: String,
+    /// The error STARTUPINFOEX's attribute list fails the call with (attrlist::check_extended),
+    /// reported once the image is found.
+    pub extended: Option<u32>,
 }
 
 pub(crate) struct Started {
@@ -427,6 +432,11 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         }
         None => super::cwd::current_dir_win(),
     };
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW looks the image up and checks
+    // the current directory before create_nt_process opens the parent attribute's process.
+    if let Some(code) = req.extended {
+        return Err(code);
+    }
     let Some(mut cmd) = spawner(host_exe.as_deref()) else {
         return Err(ERROR_FILE_NOT_FOUND);
     };
@@ -451,6 +461,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     if let Some(v) = super::console_inherit::for_child(req.flags) {
         cmd.env(super::console_inherit::VAR, v);
     }
+    cmd.env(super::startinfo::VAR, &req.startup_info);
     if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
         crate::faked::faked!(
             kind: "differs",
@@ -553,6 +564,14 @@ pub(crate) fn init_ids(own: u32) {
     );
 }
 
+/// Whether `pid` is an id this process's CreateProcess handed a child (init_ids' base, then
+/// steps of 8), running or gone.
+pub(crate) fn is_child_process_id(pid: u32) -> bool {
+    let next = NEXT_ID.load(std::sync::atomic::Ordering::Relaxed);
+    let base = super::extra::current_process_id().wrapping_add(0x100);
+    next != 0 && pid >= base && pid < next && pid.wrapping_sub(base) & 7 == 0
+}
+
 /// The child's guest environment: the parent's (its THESEUS_ENV_ variables and what the program
 /// set or deleted), or exactly `block`'s variables (lpEnvironment).
 fn pass_environment(cmd: &mut std::process::Command, block: Option<&[(String, String)]>) {
@@ -623,6 +642,21 @@ pub(crate) fn suspended_child<R>(
         Some(image) => Ok(f(image, pid)),
         None => Err(Target::Started),
     }
+}
+
+/// Run `f` on the image of the CREATE_SUSPENDED child whose first thread is handle `h`, before
+/// that thread has run; None for any other handle, a started child, or one with no image.
+pub(crate) fn suspended_thread<R>(
+    h: u32,
+    f: impl FnOnce(&super::child_image::ChildImage) -> R,
+) -> Option<R> {
+    let state = child_of(h, true)?;
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.pending.is_none() {
+        return None;
+    }
+    s.ensure_image();
+    s.image.as_ref().map(f)
 }
 
 /// Start `cmd` as child process `pid`, with the channel for requests into it (xproc.rs:

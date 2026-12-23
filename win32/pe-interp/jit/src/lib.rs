@@ -7,7 +7,13 @@
 //! THESEUS_JIT_HOT (default HOT_DEFAULT, 1000) is the compile threshold, THESEUS_JIT_BATCH (default 8) the
 //! regions per module, THESEUS_JIT_POLL (default 64) the back edges a region takes before it
 //! lets the host poll. THESEUS_JIT_PERFMAP=1 writes /tmp/perf-<pid>.map (feature `perfmap`).
-//! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first.
+//! Its symbols end in `r_<head pc>`.
+//! THESEUS_JIT_CHAIN=1 (the default) lets a region go on in the next one without coming back to
+//! the host (chain.rs); 0 compiles none of that, 2 compiles it but never takes it (to measure
+//! what it costs a region).
+//! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first, the retired ones
+//! (stale, or their thread gone: the guest's main thread is by then) too, marked `retired`.
+//! THESEUS_JIT_COMPLOG=<file> logs each region as it is published (`complog_line`).
 //!
 //! Compiles run in the background: a batch is formed, lowered and emitted on the guest thread
 //! (with its code bytes captured), and `Module::new` runs on THESEUS_JIT_THREADS (default 1)
@@ -22,15 +28,22 @@
 //! Natively the wasm memory *is* the guest memory: wasmtime takes the runtime's 4 GiB
 //! allocation (plus its 64 KiB tail as the guard) through a MemoryCreator, so guest accesses
 //! compile to a plain load/store off the base with no bounds check. Each thread's CPU state
-//! struct is a 128-byte slot in the guest's top 64 KiB (0xFFFF0000-, never user memory on
+//! struct is a slot (ir::STATE_SIZE) in the guest's top 64 KiB (0xFFFF0000-, never user memory on
 //! Windows), copied from and back to the Context around each region.
 
+mod chain;
 pub mod front;
 pub mod ir;
 pub mod llvm;
 pub mod wasm;
 
 mod diffwin;
+#[cfg(test)]
+mod tests_chain;
+#[cfg(test)]
+mod tests_chain_x87exit;
+#[cfg(test)]
+mod tests_codewrite;
 #[cfg(test)]
 mod tests_defaults;
 #[cfg(test)]
@@ -52,15 +65,33 @@ mod tests_lowered2;
 #[cfg(test)]
 mod tests_lowered3;
 #[cfg(test)]
+mod tests_pc_scope;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
 #[cfg(test)]
+mod tests_state_layout;
+#[cfg(test)]
+mod tests_storegroups;
+#[cfg(test)]
 mod tests_tcexec;
+#[cfg(test)]
+mod tests_tcexec_aam;
+#[cfg(test)]
+mod tests_tcexec_dirty;
+#[cfg(test)]
+mod tests_tcexec_entries;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
+mod tests_tcexec_fnsave_mmx;
+#[cfg(test)]
+mod tests_tcexec_fscale;
+#[cfg(test)]
 mod tests_tcexec_gate;
+#[cfg(test)]
+mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]
@@ -68,7 +99,15 @@ mod tests_tcexec_ops;
 #[cfg(test)]
 mod tests_tcexec_ops2;
 #[cfg(test)]
+mod tests_tcexec_ops2_forget;
+#[cfg(test)]
+mod tests_tcexec_opt;
+#[cfg(test)]
+mod tests_tcexec_parallel;
+#[cfg(test)]
 mod tests_tcexec_patch;
+#[cfg(test)]
+mod tests_tcexec_patch_flags;
 #[cfg(test)]
 mod tests_tcexec_ranges;
 #[cfg(test)]
@@ -78,26 +117,55 @@ mod tests_tcexec_simd;
 #[cfg(test)]
 mod tests_tcexec_site;
 #[cfg(test)]
+mod tests_tcexec_spintrips;
+#[cfg(test)]
+mod tests_tcexec_trapcount;
+#[cfg(test)]
+mod tests_tcexec_wrapper;
+#[cfg(test)]
 mod tests_tcexec_x87pc;
+#[cfg(test)]
+mod tests_tcexec_x87pcdefault;
+#[cfg(test)]
+mod tests_tcexec_x87pcfixed;
+#[cfg(test)]
+mod tests_tcexec_x87pcvec;
+#[cfg(test)]
+mod tests_tcexec_x87pcwin;
 #[cfg(test)]
 mod tests_tcexec_x87win;
 #[cfg(test)]
+mod tests_tcexec_x87win3;
+#[cfg(test)]
+mod tests_tso_fence;
+#[cfg(test)]
 mod tests_x87;
+#[cfg(test)]
+mod tests_x87blockend;
+#[cfg(test)]
+mod tests_x87default;
+#[cfg(test)]
+mod tests_x87mode;
 #[cfg(test)]
 mod tests_x87nan;
 #[cfg(test)]
+mod tests_x87p;
+#[cfg(test)]
 mod tests_x87pc;
+#[cfg(test)]
+mod tests_xchg_lock;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 use iced_x86::{Instruction, InstructionInfoFactory, OpAccess, Register};
 use runtime::Context;
 use runtime::interp_api::{
-    BlockExit, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume, resumed,
+    BlockExit, Flow, Predecoded, accepts, back_edges, edges_to_spin, entry_hooked, resume, resumed,
     set_block_hook, set_thread_exit_hook, step_instr, translated_at,
 };
 use wasmtime::{
@@ -132,6 +200,8 @@ struct Slots {
 
 // ir::S_FS is Regs::fs_base's own offset (tc's state struct is the CPU itself).
 const _: () = assert!(std::mem::offset_of!(runtime::Regs, fs_base) == ir::S_FS as usize);
+// Block parameter P_ESP is Regs' esp (chain.rs pushes a call's return address).
+const _: () = assert!(std::mem::offset_of!(runtime::Regs, esp) == 4 * ir::P_ESP as usize);
 
 impl Slots {
     const fn new() -> Slots {
@@ -168,6 +238,8 @@ const FLUSH_DEAD: u32 = 64;
 
 /// One compiled region, for the report and the dump.
 struct Rec {
+    /// Its number in publish order, over all threads (the compile log's and the dump's `id`).
+    id: u64,
     pc: u32,
     blocks: u32,
     instrs_static: u32,
@@ -180,6 +252,8 @@ struct Rec {
 /// two Arcs they were two cache misses there.
 #[derive(Default)]
 struct Counts {
+    /// Entries from the host (those from chains are in CHAINED only: THESEUS_JIT_DUMP, which
+    /// lists the regions, doesn't chain).
     execs: AtomicU64,
     instrs: AtomicU64,
 }
@@ -201,10 +275,22 @@ static RETIRED: Mutex<(u64, u64, front::Stats, u64, u64)> = Mutex::new((
     0,
 ));
 static SMC_EXITS: AtomicU64 = AtomicU64::new(0);
+/// Exits for a control word not of the region's mode (front::EXIT_MODE), heads compiled for any
+/// control word after FLIPS of them, and exits for a fldcw's notice (front::EXIT_NOTE).
+static MODE_EXITS: AtomicU64 = AtomicU64::new(0);
+static MODE_GENERIC: AtomicU64 = AtomicU64::new(0);
+static NOTE_EXITS: AtomicU64 = AtomicU64::new(0);
+/// A head whose regions left this often for the control word's mode (front::EXIT_MODE) is
+/// compiled for any control word (ir::X87Mode::Generic): code entered under both modes in turn.
+const FLIPS: u8 = 2;
 static NEVER_STALE: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static COMPILE_FAILS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_DECLINES: AtomicU64 = AtomicU64::new(0);
+
+/// With THESEUS_JIT_DUMP, the retired regions' records, for the dump (issue 2633).
+static RETIRED_RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
+static KEEP_RETIRED: AtomicBool = AtomicBool::new(false);
 
 /// Take the record whose counts are `counts` out of RECS, its numbers into RETIRED.
 fn retire_rec(counts: &Arc<Counts>) {
@@ -224,7 +310,64 @@ fn retire_rec(counts: &Arc<Counts>) {
     t.2.xmm |= r.stats.xmm;
     t.3 += r.counts.execs.load(Relaxed);
     t.4 += r.counts.instrs.load(Relaxed);
+    drop(t);
+    if KEEP_RETIRED.load(Relaxed) {
+        RETIRED_RECS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(r);
+    }
 }
+
+/// THESEUS_JIT_COMPLOG's file, and the time its times count from.
+struct CompLog {
+    file: Mutex<std::fs::File>,
+    start: Instant,
+}
+
+impl CompLog {
+    fn create(path: &std::ffi::OsStr) -> std::io::Result<CompLog> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        let start = Instant::now();
+        let unix = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        writeln!(
+            file,
+            "# start_unix={:.6}\n#id\tasked_ms\tstarted_ms\tpublished_ms\tthread\tslot\tbatch\tin_batch\tmodule_ns\thead\twas_covered\twasm_bytes\tinstrs\tblocks(pc:instrs:frame)\tdropped",
+            unix.as_secs_f64()
+        )?;
+        Ok(CompLog {
+            file: Mutex::new(file),
+            start,
+        })
+    }
+
+    fn write(&self, s: &str) {
+        use std::io::Write;
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = f.write_all(s.as_bytes()) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("jit: THESEUS_JIT_COMPLOG: {e}"));
+        }
+    }
+
+    fn ms(&self, t: Instant) -> f64 {
+        t.saturating_duration_since(self.start).as_secs_f64() * 1e3
+    }
+}
+
+/// None unless THESEUS_JIT_COMPLOG names a file that can be written.
+fn complog() -> Option<&'static CompLog> {
+    static LOG: OnceLock<Option<CompLog>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = envvar::var_os("THESEUS_JIT_COMPLOG")?;
+        CompLog::create(&path)
+            .inspect_err(|e| eprintln!("jit: THESEUS_JIT_COMPLOG: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
 static COMPILES: AtomicU64 = AtomicU64::new(0);
 static MODULES: AtomicU64 = AtomicU64::new(0);
 static NS_LOWER: AtomicU64 = AtomicU64::new(0);
@@ -247,6 +390,39 @@ static EXT_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// here (the builtin is wrongly listed) and the region leaves as for any changed code.
 static EXT_VERIFY: AtomicU32 = AtomicU32::new(0);
 static EXT_NOWRITE_BAD: AtomicU64 = AtomicU64::new(0);
+/// THESEUS_JIT_CODE_EPOCH: 1 (the default) skips a region's code check at an entry when
+/// runtime::code_epoch hasn't moved since its last check (issue 2419); 2 checks anyway and
+/// reports a change the epoch missed (EPOCH_MISSES); 0 checks at every entry.
+static EPOCH_MODE: AtomicU32 = AtomicU32::new(1);
+/// THESEUS_JIT_CHAIN: 1 (the default) chains regions (chain.rs), 0 doesn't, 2 compiles them as
+/// for a chain but starts none.
+static CHAIN: AtomicU32 = AtomicU32::new(1);
+/// A chain's transfers before it comes back to the host, which bounds how long an interrupt
+/// another thread requests waits (runtime interrupt.rs): the poll countdown only bounds loops.
+const CHAIN_MAX: u32 = 256;
+/// Region entries from chains, and regions without a link (both of its places were taken).
+static CHAINED: AtomicU64 = AtomicU64::new(0);
+/// `prepare` calls: chained entries whose code was to be checked or registers loaded.
+static PREPARES: AtomicU64 = AtomicU64::new(0);
+static UNLINKED: AtomicU64 = AtomicU64::new(0);
+/// Region entries whose code check was skipped (the epoch hadn't moved; counted only under
+/// THESEUS_JIT_STATS or THESEUS_JIT_CODE_EPOCH=2, `epoch_skipped`) and made.
+static EPOCH_SKIPS: AtomicU64 = AtomicU64::new(0);
+static EPOCH_CHECKS: AtomicU64 = AtomicU64::new(0);
+/// Entry code checks (`entry_code_ok`, `epoch_skipped`) that found the region's code changed:
+/// the changes a skip could have missed. 0 makes a THESEUS_JIT_CODE_EPOCH=2 run's "0 missed"
+/// say nothing (issue 2721).
+static ENTRY_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// THESEUS_JIT_CODE_EPOCH=2: skipped checks whose code had changed (a write path that doesn't
+/// move the epoch).
+static EPOCH_MISSES: AtomicU64 = AtomicU64::new(0);
+/// The code-page map's guest address (Options::code_map): a byte per 4 KiB page, 1 for each
+/// page holding a published region's code and the page before it (a store of up to 4 bytes
+/// starting there may run into it). Past GUEST_SIZE (at most 3 GB) and below the state slots,
+/// opened with them; marks are never cleared (a retired region's page only costs a bump).
+/// Its low 20 bits are 0: wasm.rs ORs a store's page number (20 bits) into it.
+const CODE_MAP: u32 = 0xFFE0_0000;
+const _: () = assert!(CODE_MAP & 0xF_FFFF == 0 && CODE_MAP + (1 << 20) <= SLOT_BASE);
 /// Builtins (addresses) that write no guest memory but their return slot and run no guest code
 /// (winapi::NO_GUEST_WRITE, resolved by the host): `set_no_write`.
 static NO_WRITE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -291,6 +467,12 @@ static Q_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static COVERED: AtomicU64 = AtomicU64::new(0);
 static COVERED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static STATS: AtomicU32 = AtomicU32::new(0);
+/// Name the regions' functions by their head pc (THESEUS_JIT_PERFMAP: the map's symbols).
+static NAMES: AtomicBool = AtomicBool::new(false);
+/// Heads not compiled because a region of the batch being formed holds them (`contained`): the
+/// batch's own heads, and those still waiting (issue 2742).
+static DROPPED_SIBLINGS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_WAITING: AtomicU64 = AtomicU64::new(0);
 /// THESEUS_JIT_STATS=1: exits at the region's own level by flow (next, jump, call, ret), and
 /// those whose target is itself a compiled region (what linking regions would keep in wasm).
 static EXITS_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -328,6 +510,20 @@ pub fn install() {
         u32::from(env_u32("THESEUS_JIT_EXT_VERIFY").unwrap_or(0) != 0),
         Relaxed,
     );
+    KEEP_RETIRED.store(envvar::var_os("THESEUS_JIT_DUMP").is_some(), Relaxed);
+    // Set, and not empty or 0 (as THESEUS_JIT_PERFMAP's own reader in pe-interp takes it).
+    let perfmap = envvar::var_os("THESEUS_JIT_PERFMAP");
+    NAMES.store(perfmap.is_some_and(|v| !v.is_empty() && v != "0"), Relaxed);
+    complog();
+    if let Some(v) = env_u32("THESEUS_JIT_CODE_EPOCH") {
+        EPOCH_MODE.store(v.min(2), Relaxed);
+    }
+    if let Some(v) = env_u32("THESEUS_JIT_CHAIN") {
+        CHAIN.store(v.min(2), Relaxed);
+    }
+    if STATS.load(Relaxed) != 0 {
+        runtime::code_epoch::count(true);
+    }
     MODE.store(mode, Relaxed);
     if mode == 2 {
         diffwin::configure();
@@ -367,7 +563,7 @@ unsafe impl MemoryCreator for Creator {
     fn new_memory(
         &self,
         _ty: MemoryType,
-        _minimum: usize,
+        minimum: usize,
         _maximum: Option<usize>,
         reserved: Option<usize>,
         guard: usize,
@@ -377,6 +573,11 @@ unsafe impl MemoryCreator for Creator {
             return Err(format!(
                 "guest memory: reservation {reserved:?} guard {guard}"
             ));
+        }
+        // chain.rs's link table; every other memory is the guest's, all 4 GiB of it.
+        if minimum == chain::LINK_BYTES {
+            let m = chain::OwnMem::new(minimum, reserved.unwrap_or(1 << 32), guard)?;
+            return Ok(Box::new(m));
         }
         Ok(Box::new(GuestMem(BASE.load(Relaxed))))
     }
@@ -446,25 +647,35 @@ type Window = [u8; 16];
 struct HostData {
     ctx: *mut Context,
     slot: *mut u8,
-    /// The running region's (fallbacks step its instructions and check its code). Set by
-    /// `exec` for the call: valid while the region runs, as the Jit is borrowed then and nothing
-    /// retires a region (null before the first). A pointer, not an Arc clone: the clone and the
-    /// old one's drop (two locked ops) were 40% of `exec` on HBM.
-    run: *const Run,
+    /// Jit::regions, of which the running one is at S_CUR (`running`: fallbacks step its
+    /// instructions and check its code). Set by `exec` for the call: valid while regions run, as
+    /// the Jit is borrowed then and nothing publishes or retires one (empty before the first).
+    regions: *const [Option<Compiled>],
+    /// The poll countdown (S_POLL) the thread's back-edge count is up to date with: `exec`'s
+    /// start value, less the edges counted since (`count_chained`).
+    polled: u32,
+    /// S_LEFT at the last time the transfers were counted (`exec`, `stop_chain`), and the
+    /// transfers counted by then.
+    left: u32,
+    hops: u32,
     /// Builtins that ran guest code while an `ext` ran them (the JIT was busy, so that code
     /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
     calls_back: std::collections::HashSet<u32>,
     /// `ext`'s targets, direct-mapped by address: what `ext_kind` found (EXT_*).
     ext_cache: [(u32, u8); EXT_CACHE],
     stop: Option<(u32, u32, Flow)>,
-    /// The running region's vector registers (XMM and MMX) (front::Stats::xmm), which live in the state struct
-    /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
+    /// The vector registers (XMM and MMX) of the region `exec` entered (front::Stats::xmm), and
+    /// those `prepare` added for others of the chain (ir::S_HAVE is the same), which live in the
+    /// state struct while it runs: `fallback` and `ext` copy them out to ctx and back around the
+    /// host's step.
     /// The x87 stack too (front::X87_USED).
     xmm: u32,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
     info: InstructionInfoFactory,
     limits: wasmtime::StoreLimits,
+    /// Jit::elide: a fallback that may have written a code page moves the code epoch.
+    elide: bool,
 }
 
 /// What a running region's host calls need.
@@ -504,13 +715,18 @@ impl Run {
 
 struct Compiled {
     pc: u32,
+    /// Its place in the link table (chain.rs); None if it has none.
+    link: Option<u32>,
     func: TypedFunc<i32, i32>,
     run: Arc<Run>,
     /// `run.code` in one allocation (`flat_code`) for `same_code` at each entry: there the
     /// hops to the Run, its code vector and each range's bytes were cache misses (a third of
     /// same_code on HBM, 125 cycles per entry).
     check: Box<[u8]>,
-    frames: Vec<Vec<u32>>,
+    /// The code epoch at its last code check that matched (0: none yet).
+    valid_at: Cell<u64>,
+    /// Per frame (ir::Region::frames), shared with the exits that leave from it (`hook`).
+    frames: Vec<Rc<[u32]>>,
     replayable: bool,
     /// front::Stats::xmm.
     xmm: u32,
@@ -545,14 +761,72 @@ struct Ready {
     code: Vec<(u32, Box<[u8]>)>,
     /// Its blocks' addresses but its own: heads it covers (`Ent::Covered`).
     covers: Vec<u32>,
+    /// Its index in `Jit::regions`, reserved for it when it was formed (it is compiled into its
+    /// code, ir::S_CUR).
+    index: usize,
+    /// For the compile log (empty without it): its blocks, and whether its head was ever
+    /// `Ent::Covered` on this thread.
+    block_list: Vec<(u32, u32, u32)>,
+    was_covered: bool,
+    /// Whether its head was dropped from a batch before (`ever_dropped`; 0: no).
+    dropped: u32,
+    /// Its function's wasm bytes.
+    wasm_bytes: u32,
+}
+
+/// Which of a batch's formed heads need no region of their own: `blocks[i]` are the blocks (in
+/// inline copies too) the region of `heads[i]` runs, and a head is contained if a region that is
+/// kept runs a block there. Heads that get hot together are mostly blocks of one another: on HBM
+/// half the compiled bytes were regions such heads never entered (issue 2742).
+///
+/// The regions holding the most of the other heads are kept first, then the one asked for first
+/// (`heads`' order: in a loop, the head entered first). A head is only ever contained by a region
+/// already kept, so of heads that hold each other one stays, and a head whose only holder is
+/// itself contained elsewhere stays too.
+fn contained(heads: &[u32], blocks: &[HashSet<u32>]) -> Vec<bool> {
+    let holds = |b: &HashSet<u32>, own: u32| {
+        heads
+            .iter()
+            .filter(|&&h| h != own && b.contains(&h))
+            .count()
+    };
+    let mut order: Vec<(usize, u32, &HashSet<u32>)> = heads
+        .iter()
+        .zip(blocks)
+        .enumerate()
+        .map(|(i, (&h, b))| (i, h, b))
+        .collect();
+    // Stable: ties stay in the heads' order.
+    order.sort_by_key(|&(_, h, b)| std::cmp::Reverse(holds(b, h)));
+    let mut kept: Vec<&HashSet<u32>> = Vec::new();
+    let mut out = vec![false; heads.len()];
+    for (i, h, b) in order {
+        if kept.iter().any(|k| k.contains(&h)) {
+            if let Some(o) = out.get_mut(i) {
+                *o = true;
+            }
+        } else {
+            kept.push(b);
+        }
+    }
+    out
 }
 
 /// One module's regions, in export order, and when it was requested.
 struct Batch {
     regions: Vec<Ready>,
-    /// The heads made `Ent::Covered` while it is in flight.
+    /// The heads made `Ent::Covered` until it is published: those its regions hold that would
+    /// have been compiled with it or after it (`contained`), and the other blocks they start at.
     covered: Vec<u32>,
+    /// How many of `covered`, from the start, `drop_contained` dropped (the rest are `covers`).
+    dropped: usize,
+    /// The dropped heads that were waiting for a later batch, with their count then: they wait
+    /// again if the queue refuses this one.
+    waiting: Vec<(u32, u32)>,
     asked: Instant,
+    /// When its `Module::new` started, and how long that took.
+    started: Instant,
+    module_ns: u64,
 }
 
 // ---- The compile queue.
@@ -567,6 +841,8 @@ struct Job {
 struct Built {
     id: u64,
     module: wasmtime::Result<Module>,
+    started: Instant,
+    module_ns: u64,
 }
 
 /// The queue in front of the compile threads, which are started on first use: bounded at
@@ -591,9 +867,15 @@ fn queue() -> &'static mpsc::SyncSender<Job> {
                         Q_LEN.fetch_sub(1, Relaxed);
                         let t = Instant::now();
                         let module = Module::new(engine(), &job.bytes);
-                        NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                        let ns = t.elapsed().as_nanos() as u64;
+                        NS_MODULE.fetch_add(ns, Relaxed);
                         // The guest thread may have gone: its module is dropped.
-                        let _ = job.reply.send(Built { id: job.id, module });
+                        let _ = job.reply.send(Built {
+                            id: job.id,
+                            module,
+                            started: t,
+                            module_ns: ns,
+                        });
                     }
                 })
                 .expect("JIT compile thread");
@@ -618,7 +900,6 @@ struct Jit {
     mem: Memory,
     fallback: Func,
     ext: Func,
-    x87: Func,
     log: Func,
     slot_addr: u32,
     /// Its state slot (`SLOTS`), given back on drop.
@@ -631,6 +912,14 @@ struct Jit {
     free: Vec<usize>,
     /// Stale entries per head (MAX_STALE makes it Never).
     stale: HashMap<u32, u32>,
+    /// Mode exits per head (front::EXIT_MODE; FLIPS makes it Generic).
+    flips: HashMap<u32, u8>,
+    /// The control word each pending head was entered with when it went pending: its region's
+    /// x87 mode (front::X87Cfg).
+    pend_cw: HashMap<u32, u16>,
+    /// Regions left for the control word from an inline frame (`cw_exit`): retired once `hook`
+    /// has their frames.
+    doomed: Vec<usize>,
     /// The modules with live regions: module, live region count.
     mods: HashMap<u64, (Module, u32)>,
     next_mod: u64,
@@ -641,20 +930,63 @@ struct Jit {
     pending: Vec<u32>,
     /// Compile in place (THESEUS_JIT_SYNC=1; the tests set it) instead of on the queue.
     sync: bool,
+    /// Another queue than `queue()` (the tests').
+    tx: Option<mpsc::SyncSender<Job>>,
     /// Batches on the queue, by request id; their modules come back on `built`.
     inflight: HashMap<u64, Batch>,
     next_id: u64,
     built: (mpsc::Sender<Built>, mpsc::Receiver<Built>),
     /// Compile with the difftest's store log (THESEUS_JIT=2; the tests set it).
     log_stores: bool,
+    /// The compile log (`complog`; the tests set their own), and with it the heads that were
+    /// ever `Ent::Covered` here.
+    log_to: Option<&'static CompLog>,
+    ever_covered: HashSet<u32>,
+    /// With the log, the heads `drop_contained` dropped: 1 as a sibling, 2 while waiting.
+    ever_dropped: HashMap<u32, u32>,
     /// The back edges the last `exec` counted (`back_edges`), for the difftest.
     back: u32,
+    /// Skip code checks the code epoch makes needless (`EPOCH_MODE`, `epoch_ok`), with JIT
+    /// stores into code pages flagged (CODE_MAP).
+    elide: bool,
+    /// The guest memory's base (CODE_MAP's marks).
+    base: usize,
+    /// THESEUS_JIT_CODE_EPOCH=2: a skipped code check is made anyway (`epoch_skipped`).
+    verify: bool,
+    /// A skipped code check goes through `epoch_skipped`: verified, or counted
+    /// (THESEUS_JIT_STATS). Otherwise a skip is only `entry_code_ok`'s compare.
+    skip_slow: bool,
+    /// The store's link table and chain helpers (chain.rs), if regions are compiled to chain.
+    links: Option<chain::Links>,
+    /// `hook` starts chains (THESEUS_JIT_CHAIN=1).
+    chain: bool,
+    /// The code epoch the last `exec` started at (tests_chain).
+    #[cfg(test)]
+    entered_at: u64,
+    /// The calls the last `exec` left open, outermost first: their return addresses.
+    open: Open,
+}
+
+/// A chain's open calls (ir::S_RETS), copied out of the state struct.
+#[derive(Clone, Copy, Default)]
+struct Open {
+    n: usize,
+    rets: [u32; ir::RETS as usize],
+}
+
+impl Open {
+    fn rets(&self) -> &[u32] {
+        self.rets.get(..self.n).unwrap_or_default()
+    }
 }
 
 thread_local! {
     static JIT: RefCell<Option<Jit>> = const { RefCell::new(None) };
     /// No state slot was free for this thread: it interprets for good.
     static OFF: Cell<bool> = const { Cell::new(false) };
+    /// Compile every region's x87 ops for any control word (ir::X87Mode::Generic), not for the
+    /// one its head was entered with: THESEUS_JIT_X87_GENERIC=1, and the tests.
+    static FORCE_GENERIC: Cell<bool> = Cell::new(std::env::var_os("THESEUS_JIT_X87_GENERIC").is_some_and(|v| v == "1"));
     /// The state slot of the Jit in JIT, readable while a region runs (the Jit is borrowed
     /// then), so `thread_gone` can give it back from inside one.
     static SLOT: Cell<Option<u32>> = const { Cell::new(None) };
@@ -690,8 +1022,41 @@ fn thread_gone() {
     });
 }
 
+/// Region `r`'s line in the compile log (columns: `CompLog::create`): `times` are when its batch
+/// was asked for, started compiling and was published (ms); `of` its thread's state slot, its
+/// batch's number on that thread, the regions in the batch and the batch's `Module::new` ns.
+fn complog_line(id: u64, times: [f64; 3], of: (u32, u64, usize, u64), r: &Ready) -> String {
+    let [asked, started, published] = times;
+    let (slot, batch, in_batch, ns) = of;
+    let thread = std::thread::current();
+    let blocks: Vec<String> = r
+        .block_list
+        .iter()
+        .map(|(pc, n, frame)| format!("{pc:x}:{n}:{frame}"))
+        .collect();
+    format!(
+        "{id}\t{asked:.3}\t{started:.3}\t{published:.3}\t{}\t{slot}\t{batch}\t{in_batch}\t{ns}\t{:x}\t{}\t{}\t{}\t{}\t{}\n",
+        thread.name().unwrap_or("?"),
+        r.pc,
+        u32::from(r.was_covered),
+        r.wasm_bytes,
+        r.instrs.len(),
+        blocks.join(","),
+        r.dropped
+    )
+}
+
 impl Drop for Jit {
     fn drop(&mut self) {
+        if let Some(log) = self.log_to
+            && !self.inflight.is_empty()
+        {
+            log.write(&format!(
+                "# slot {} gone with {} batches in flight\n",
+                self.slot,
+                self.inflight.len()
+            ));
+        }
         for r in self.regions.iter().flatten() {
             retire_rec(&r.counts);
         }
@@ -707,14 +1072,17 @@ impl Drop for Jit {
     }
 }
 
-/// A store for the slot at `slot`, with its guest memory, fallback, ext, x87 and store-log imports.
-fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func, Func) {
+/// A store for the slot at `slot`, with its guest memory, fallback and store-log imports.
+fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
     let mut store = Store::new(
         engine,
         HostData {
             ctx: std::ptr::null_mut(),
             slot,
-            run: std::ptr::null(),
+            regions: &[],
+            polled: 0,
+            left: 0,
+            hops: 0,
             calls_back: Default::default(),
             ext_cache: [(0, EXT_EMPTY); EXT_CACHE],
             stop: None,
@@ -726,6 +1094,7 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
                 .memories(1 << 20)
                 .tables(1 << 20)
                 .build(),
+            elide: false,
         },
     );
     // One instance per module: past wasmtime's default limit (10,000 per store).
@@ -733,21 +1102,28 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
     let mem = guest_memory(&mut store);
     let fallback = Func::wrap(&mut store, fallback);
     let ext = Func::wrap(&mut store, ext);
-    let x87 = Func::wrap(&mut store, x87_host);
     let log = Func::wrap(&mut store, log_store);
-    (store, mem, fallback, ext, x87, log)
+    (store, mem, fallback, ext, log)
 }
 
-/// The wasm's "env" "x87" (wasm.rs X87_*): an x87 add, subtract, multiply, divide (a op b) or
-/// square root (of a) on doubles' bits under control word `cw`, by its precision and rounding
-/// control as the interpreter's (runtime fpu_pc.rs, deusex-web issue 2463). The JIT calls it
-/// only when `cw` isn't plain (x87_cw_plain); a NaN result is the caller's to fix.
-fn x87_host(op: i32, cw: i32, a: i64, b: i64) -> i64 {
-    let (cw, a, b) = (
-        cw as u16,
-        f64::from_bits(a as u64),
-        f64::from_bits(b as u64),
-    );
+/// "env" "ext" at wasm.rs X87_EXT + `op` (wasm.rs X87_*): an x87 add, subtract, multiply, divide
+/// (a op b) or square root (of a) on the doubles' bits in state struct `slot` (ir::S_X87A,
+/// S_X87B) under its control word (ir::S_FCW), by its precision and rounding control as the
+/// interpreter's (runtime fpu_pc.rs, deusex-web issue 2463), the result's bits to S_X87A. The JIT
+/// calls it only when the control word isn't plain (x87_cw_plain), or rounding to 24 bits by bits
+/// can't tell (wasm.rs pc24); a NaN result is the caller's to fix. Not cold: a region for any
+/// control word (ir::X87Mode::Generic) calls it for each such operation.
+#[inline(never)]
+fn x87_host(slot: *mut u8, op: i32) {
+    // SAFETY: `slot` is the store's state struct (STATE_SIZE bytes), which the region running
+    // this call writes the operands to.
+    let (cw, a, b) = unsafe {
+        (
+            (slot.add(ir::S_FCW as usize) as *const u32).read_unaligned() as u16,
+            f64::from_bits((slot.add(ir::S_X87A as usize) as *const u64).read_unaligned()),
+            f64::from_bits((slot.add(ir::S_X87B as usize) as *const u64).read_unaligned()),
+        )
+    };
     let r = match op {
         wasm::X87_ADD => runtime::x87_add(cw, a, b),
         wasm::X87_SUB => runtime::x87_sub(cw, a, b),
@@ -755,7 +1131,8 @@ fn x87_host(op: i32, cw: i32, a: i64, b: i64) -> i64 {
         wasm::X87_DIV => runtime::x87_div(cw, a, b),
         _ => runtime::x87_sqrt(cw, a),
     };
-    r.to_bits() as i64
+    // SAFETY: as above.
+    unsafe { (slot.add(ir::S_X87A as usize) as *mut u64).write_unaligned(r.to_bits()) }
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
@@ -803,6 +1180,111 @@ fn code_same(ctx: &Context, code: &[(u32, Box<[u8]>)]) -> bool {
 
 /// Whether `i`'s memory write meets `code`, from the registers before it runs: None when that
 /// isn't simple (string ops, stack ops, no single explicit memory operand).
+/// Mark the pages of `code` (and the page before each range) in the code-page map (CODE_MAP).
+fn mark_code_pages(base: usize, code: &[(u32, Box<[u8]>)]) {
+    for (a, b) in code {
+        let last = a.wrapping_add((b.len() as u32).max(1) - 1) >> 12;
+        let first = (a >> 12).saturating_sub(1);
+        for p in first..=last.max(first) {
+            // SAFETY: CODE_MAP's 1 MiB is in the guest allocation, opened by `Jit::new_in`.
+            unsafe { *((base + CODE_MAP as usize + p as usize) as *mut u8) = 1 };
+        }
+    }
+}
+
+/// A region entry whose code check the code epoch skipped, under THESEUS_JIT_STATS (counted)
+/// or THESEUS_JIT_CODE_EPOCH=2 (`verify`: checked anyway; a change found is one a write path
+/// made without moving the epoch). Out of line: by default a skip costs only the compare.
+#[cold]
+#[inline(never)]
+fn epoch_skipped(ctx: &Context, r: &Compiled, verify: bool) -> bool {
+    bump(&EPOCH_SKIPS);
+    if verify && !flat_same(ctx, &r.check) {
+        bump(&ENTRY_CHANGES);
+        if EPOCH_MISSES.fetch_add(1, Relaxed) < 8 {
+            eprintln!(
+                "jit: region {:#x}'s code changed with the code epoch unmoved (a write path that doesn't move it)",
+                r.pc
+            );
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether the code-page map marks a page from `lo`'s to `hi`'s (inclusive; wrapped: all).
+fn code_pages_hit(base: *const u8, lo: u32, hi: u32) -> bool {
+    if hi < lo {
+        return true;
+    }
+    // SAFETY: as in mark_code_pages.
+    (lo >> 12..=hi >> 12).any(|p| unsafe { *base.add(CODE_MAP as usize + p as usize) } != 0)
+}
+
+/// What fallback `i` may write, from the registers before it runs (for `wrote_code_pages`
+/// after): its memory operand's bytes (None: not known), and esp and edi before.
+struct WriteSpan {
+    mem: Option<(u32, u32)>,
+    esp: u32,
+    edi: u32,
+    known: bool,
+}
+
+fn write_span(ctx: &Context, i: &Instruction) -> WriteSpan {
+    let r = &ctx.cpu.regs;
+    let mut s = WriteSpan {
+        mem: None,
+        esp: r.esp,
+        edi: r.edi,
+        known: true,
+    };
+    if i.is_string_instruction() {
+        return s;
+    }
+    let Some(n) = (0..i.op_count()).find(|&n| i.op_kind(n) == iced_x86::OpKind::Memory) else {
+        // No explicit memory operand: a write is to the stack, else not known (maskmovq).
+        s.known = i.stack_pointer_increment() != 0;
+        return s;
+    };
+    let Some(a) = i.virtual_address(n, 0, |g, _, _| reg_value(r, g)) else {
+        s.known = false;
+        return s;
+    };
+    let size = (i.memory_size().size() as u32).max(1);
+    let a = write_addr(r, i, a as u32, size);
+    s.mem = Some((a, a.wrapping_add(size - 1)));
+    s
+}
+
+/// Whether fallback `i`, `span` taken before it ran, may have written a page of compiled code:
+/// its operand's bytes, the stack between esp before and after (pushes, call, enter), the
+/// bytes between edi before and after (string ops, with an element either side).
+fn wrote_code_pages(ctx: &Context, i: &Instruction, span: &WriteSpan) -> bool {
+    if !span.known {
+        return true;
+    }
+    let base = ctx.memory.as_ptr();
+    let r = &ctx.cpu.regs;
+    if let Some((lo, hi)) = span.mem
+        && code_pages_hit(base, lo, hi)
+    {
+        return true;
+    }
+    if r.esp != span.esp {
+        let (lo, hi) = (r.esp.min(span.esp), r.esp.max(span.esp));
+        if code_pages_hit(base, lo, hi) {
+            return true;
+        }
+    }
+    if i.is_string_instruction() {
+        let (lo, hi) = (r.edi.min(span.edi), r.edi.max(span.edi));
+        if code_pages_hit(base, lo.saturating_sub(16), hi.saturating_add(16)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn write_hits(ctx: &Context, i: &Instruction, code: &[(u32, Box<[u8]>)]) -> Option<bool> {
     if i.is_string_instruction() || i.stack_pointer_increment() != 0 || bit_string(i) {
         return None;
@@ -904,6 +1386,8 @@ impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
 
 /// A formed region and its code ranges' bytes.
 type FormedCode = (front::Formed, Vec<(u32, Box<[u8]>)>);
+/// `FormedCode` with its head.
+type FormedHead = (u32, front::Formed, Vec<(u32, Box<[u8]>)>);
 
 /// Form the region at `pc` from guest code read through `fetch` (64-byte chunks) in the `end`
 /// bytes of guest memory: the region and its code ranges' bytes, both from one snapshot
@@ -1063,6 +1547,14 @@ fn log_writes(
     }
 }
 
+/// The link table for `store`; None, logged, if it can't be made (its regions then don't chain).
+fn chain_links(store: &mut Store<HostData>, mem: Memory) -> Option<chain::Links> {
+    let prepare = Func::wrap(&mut *store, prepare);
+    chain::Links::new(store, mem, prepare, CODE_MAP)
+        .inspect_err(|e| eprintln!("jit: no chaining on this thread: {e:?}"))
+        .ok()
+}
+
 impl Jit {
     /// None if no state slot is free.
     fn new(ctx: &Context) -> Option<Jit> {
@@ -1085,20 +1577,42 @@ impl Jit {
             let from = (base + SLOT_BASE as usize) & !0xfff;
             let r = unsafe { mprotect(from as *mut u8, (1 << 16) + 0x1000, 3) };
             assert!(r == 0, "JIT: mprotect of the state slots failed");
+            // And the code-page map, 1 MiB below them.
+            let from = (base + CODE_MAP as usize) & !0xfff;
+            let r = unsafe { mprotect(from as *mut u8, (1 << 20) + 0x1000, 3) };
+            assert!(r == 0, "JIT: mprotect of the code-page map failed");
         });
         let k = SLOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .alloc(MAX_SLOTS)?;
         let slot_addr = SLOT_BASE + k * ir::STATE_SIZE;
-        let (store, mem, fallback, ext, x87, log) =
+        // A slot given back may hold its last thread's flag.
+        unsafe { ((base + (slot_addr + ir::S_CW) as usize) as *mut u32).write(0) };
+        let (mut store, mem, fallback, ext, log) =
             new_store(engine, (base + slot_addr as usize) as *mut u8);
+        // Not under the difftest (it undoes stores behind the epoch's back), with guest
+        // threads in parallel (the epoch isn't ordered between them), with translated
+        // code (its stores move nothing) or folded guest memory (CODE_MAP's pages).
+        let elide = EPOCH_MODE.load(Relaxed) != 0
+            && MODE.load(Relaxed) != 2
+            && !runtime::interrupt::atomic_locked()
+            && ctx.funcs.is_empty()
+            && runtime::FOLD_MASK == u32::MAX;
+        let mode = CHAIN.load(Relaxed);
+        // A chain relies on the code epoch. Not where every entry is to be seen by the host:
+        // checked again (THESEUS_JIT_CODE_EPOCH=2) or counted by region (THESEUS_JIT_DUMP).
+        let links =
+            if elide && mode != 0 && EPOCH_MODE.load(Relaxed) == 1 && !KEEP_RETIRED.load(Relaxed) {
+                chain_links(&mut store, mem)
+            } else {
+                None
+            };
         Some(Jit {
             store,
             mem,
             fallback,
             ext,
-            x87,
             log,
             slot_addr,
             slot: k,
@@ -1107,17 +1621,33 @@ impl Jit {
             regions: Vec::new(),
             free: Vec::new(),
             stale: HashMap::new(),
+            flips: HashMap::new(),
+            pend_cw: HashMap::new(),
+            doomed: Vec::new(),
             mods: HashMap::new(),
             next_mod: 0,
             insts: 0,
             flush_at: FLUSH_DEAD,
             pending: Vec::new(),
             sync: SYNC.load(Relaxed) != 0,
+            tx: None,
             inflight: HashMap::new(),
             next_id: 0,
             built: mpsc::channel(),
             log_stores: MODE.load(Relaxed) == 2,
+            log_to: complog(),
+            ever_covered: HashSet::new(),
+            ever_dropped: HashMap::new(),
             back: 0,
+            elide,
+            base,
+            verify: EPOCH_MODE.load(Relaxed) == 2,
+            skip_slow: EPOCH_MODE.load(Relaxed) == 2 || STATS.load(Relaxed) != 0,
+            chain: links.is_some() && mode == 1,
+            links,
+            #[cfg(test)]
+            entered_at: 0,
+            open: Open::default(),
         })
     }
 
@@ -1129,13 +1659,15 @@ impl Jit {
             Q_FULL.fetch_add(1, Relaxed);
             return;
         }
-        let Some((batch, bytes)) = self.form_batch(ctx) else {
+        let Some((mut batch, bytes)) = self.form_batch(ctx) else {
             return;
         };
         if self.sync {
             let t = Instant::now();
             let module = Module::new(self.store.engine(), &bytes);
-            NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            batch.started = t;
+            batch.module_ns = t.elapsed().as_nanos() as u64;
+            NS_MODULE.fetch_add(batch.module_ns, Relaxed);
             self.publish(batch, module);
             return;
         }
@@ -1146,13 +1678,25 @@ impl Jit {
             reply: self.built.0.clone(),
         };
         Q_LEN.fetch_add(1, Relaxed);
-        if queue().try_send(job).is_err() {
+        if self
+            .tx
+            .as_ref()
+            .unwrap_or_else(|| queue())
+            .try_send(job)
+            .is_err()
+        {
             // Full after all (another guest thread's request): never wait. The heads are
             // interpreted and ask again after HOT entries.
             Q_LEN.fetch_sub(1, Relaxed);
             Q_FULL.fetch_add(1, Relaxed);
             for r in &batch.regions {
                 self.map.insert(r.pc, Ent::Count(0));
+                self.free.push(r.index);
+            }
+            self.uncover(&batch.covered);
+            for &(h, n) in &batch.waiting {
+                self.map.insert(h, Ent::Pending(n));
+                self.pending.push(h);
             }
             return;
         }
@@ -1161,7 +1705,6 @@ impl Jit {
         for r in &batch.regions {
             self.map.insert(r.pc, Ent::InFlight(0));
         }
-        let mut batch = batch;
         for r in &batch.regions {
             for &h in &r.covers {
                 let e = self.map.entry(h).or_insert(Ent::Count(0));
@@ -1171,8 +1714,65 @@ impl Jit {
                 }
             }
         }
-        COVERED.fetch_add(batch.covered.len() as u64, Relaxed);
+        // The dropped heads are DROPPED_*'s, not these.
+        let covers = batch.covered.get(batch.dropped..).unwrap_or_default();
+        COVERED.fetch_add(covers.len() as u64, Relaxed);
+        if self.log_to.is_some() {
+            self.ever_covered.extend(covers);
+        }
         self.inflight.insert(id, batch);
+    }
+
+    /// Drop the formed regions whose heads the others hold (`contained`), and the heads still
+    /// waiting for a later batch that the kept ones hold. They are `Covered` until the batch is
+    /// published, and count again from then: returns them. The batch isn't filled up again.
+    fn drop_contained(&mut self, formed: &mut Vec<FormedHead>) -> (Vec<u32>, Vec<(u32, u32)>) {
+        let heads: Vec<u32> = formed.iter().map(|r| r.0).collect();
+        // A block that decoded to nothing (its first instruction is no region's) runs nothing.
+        let blocks: Vec<HashSet<u32>> = formed
+            .iter()
+            .map(|(_, f, _)| {
+                let ran = f.block_list().into_iter().filter(|b| b.1 > 0);
+                ran.map(|b| b.0).collect()
+            })
+            .collect();
+        let out = contained(&heads, &blocks);
+        let mut o = out.iter();
+        formed.retain(|_| !o.next().is_some_and(|&o| o));
+        let mut gone: Vec<u32> = Vec::new();
+        let mut kept: HashSet<u32> = HashSet::new();
+        for ((&h, b), &o) in heads.iter().zip(&blocks).zip(&out) {
+            if o {
+                gone.push(h);
+            } else {
+                kept.extend(b);
+            }
+        }
+        let siblings = gone.len();
+        let mut waiting = Vec::new();
+        let map = &self.map;
+        self.pending.retain(|h| {
+            let hold = kept.contains(h);
+            if hold {
+                gone.push(*h);
+                let n = match map.get(h) {
+                    Some(&Ent::Pending(n)) => n,
+                    _ => 0,
+                };
+                waiting.push((*h, n));
+            }
+            !hold
+        });
+        DROPPED_SIBLINGS.fetch_add(siblings as u64, Relaxed);
+        DROPPED_WAITING.fetch_add((gone.len() - siblings) as u64, Relaxed);
+        for (k, &h) in gone.iter().enumerate() {
+            self.map.insert(h, Ent::Covered(0));
+            if self.log_to.is_some() {
+                self.ever_dropped
+                    .insert(h, if k < siblings { 1 } else { 2 });
+            }
+        }
+        (gone, waiting)
     }
 
     /// Form, lower and emit the pending heads: the batch and its wasm, or None if no head
@@ -1184,15 +1784,38 @@ impl Jit {
         let heads: Vec<u32> = self.pending.drain(..take).collect();
         let fetch = |a: u32| ctx.memory.read::<[u8; 64]>(a);
         let plain = |a: u32| accepts(ctx, a) && !translated_at(ctx, a);
+        let unnoted = 3 & !runtime::x87_noted();
+        // The control word each head was entered with (the thread's now for a head made pending
+        // without an entry: the tests'); any after FLIPS mode exits.
+        let cws: HashMap<u32, u16> = heads
+            .iter()
+            .map(|&pc| {
+                let cw = self.pend_cw.remove(&pc).unwrap_or(ctx.cpu.fpu.control);
+                (pc, cw)
+            })
+            .collect();
+        let mut formed = Vec::new();
+        for &pc in &heads {
+            match form_region(pc, fetch, ctx.memory.bytes.len(), &plain) {
+                Some((f, code)) => formed.push((pc, f, code)),
+                None => {
+                    self.map.insert(pc, Ent::Never);
+                    self.fast[fast_slot(pc)] = (pc, u32::MAX);
+                }
+            }
+        }
+        let (covered, waiting) = self.drop_contained(&mut formed);
+        let dropped = covered.len();
         let mut irs = Vec::new();
         let mut regions = Vec::new();
-        for &pc in &heads {
-            let Some((f, code)) = form_region(pc, fetch, ctx.memory.bytes.len(), &plain) else {
-                self.map.insert(pc, Ent::Never);
-                self.fast[fast_slot(pc)] = (pc, u32::MAX);
-                continue;
+        for (pc, f, code) in formed {
+            let cw = cws.get(&pc).copied().unwrap_or(ctx.cpu.fpu.control);
+            let generic = self.flips.get(&pc).is_some_and(|&n| n >= FLIPS) || FORCE_GENERIC.get();
+            let x = front::X87Cfg {
+                cw: (!generic).then_some(cw),
+                unnoted,
             };
-            let (r, stats) = front::lower(&f);
+            let (r, stats) = front::lower_cfg(&f, x);
             debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
             let mut covers: Vec<u32> = r
                 .blocks
@@ -1202,7 +1825,17 @@ impl Jit {
                 .collect();
             covers.sort_unstable();
             covers.dedup();
+            let logged = self.log_to.is_some();
+            let index = self.free.pop().unwrap_or_else(|| {
+                self.regions.push(None);
+                self.regions.len() - 1
+            });
             regions.push(Ready {
+                index,
+                block_list: if logged { f.block_list() } else { Vec::new() },
+                was_covered: logged && self.ever_covered.contains(&pc),
+                dropped: self.ever_dropped.get(&pc).copied().unwrap_or(0),
+                wasm_bytes: 0,
                 covers,
                 pc: r.pc,
                 blocks: r.blocks.len() as u32,
@@ -1220,61 +1853,85 @@ impl Jit {
             guest_off: 0,
             shared: false,
             log_stores: self.log_stores,
+            names: NAMES.load(Relaxed),
+            code_map: self.elide.then_some(CODE_MAP),
+            // (`elide` can be turned off after `new_in`, by the tests: then there is no map.)
+            chain: (self.elide && self.links.is_some() && !self.log_stores)
+                .then(|| regions.iter().map(|r| r.index as u32).collect()),
         };
         let refs: Vec<&ir::Region> = irs.iter().collect();
-        let bytes = wasm::emit_module(&refs, &opts);
+        let (bytes, sizes) = wasm::emit_module(&refs, &opts);
+        for (r, n) in regions.iter_mut().zip(sizes) {
+            r.wasm_bytes = n;
+        }
         NS_LOWER.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         WASM_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+        let now = Instant::now();
         let batch = Batch {
             regions,
-            covered: Vec::new(),
-            asked: Instant::now(),
+            covered,
+            dropped,
+            waiting,
+            asked: now,
+            started: now,
+            module_ns: 0,
         };
         Some((batch, bytes))
+    }
+
+    /// The heads a batch covered count again (from 0): a region of their own may still pay.
+    fn uncover(&mut self, covered: &[u32]) {
+        for h in covered {
+            if let Some(e @ Ent::Covered(_)) = self.map.get_mut(h) {
+                *e = Ent::Count(0);
+            }
+        }
     }
 
     /// Instantiate `module` (built from `batch`) in this thread's store and make its regions
     /// the heads' entries. A module that failed to build or instantiate makes its heads Never.
     fn publish(&mut self, batch: Batch, module: wasmtime::Result<Module>) {
         let t = Instant::now();
-        // The heads it covered count again (from 0): a region of their own may still pay.
-        for h in &batch.covered {
-            if let Some(e @ Ent::Covered(_)) = self.map.get_mut(h) {
-                *e = Ent::Count(0);
-            }
-        }
+        self.uncover(&batch.covered);
         let module = match module {
             Ok(m) => m,
-            Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "Module::new", &e),
+            Err(e) => return self.fail(&batch.regions, "Module::new", &e),
         };
-        let mut imports = vec![
-            Extern::Memory(self.mem),
-            Extern::Func(self.fallback),
-            Extern::Func(self.ext),
-            Extern::Func(self.x87),
-        ];
-        if self.log_stores {
-            imports.push(Extern::Func(self.log));
-        }
+        let imports = region_imports(
+            &module,
+            self.mem,
+            [self.fallback, self.ext, self.log],
+            self.links.as_ref(),
+        );
         let inst = match Instance::new(&mut self.store, &module, &imports) {
             Ok(i) => i,
-            Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "instantiate", &e),
+            Err(e) => return self.fail(&batch.regions, "instantiate", &e),
         };
         self.insts += 1;
         let id = self.next_mod;
         self.next_mod += 1;
         let mut live = 0;
+        let mut lines = String::new();
+        let (asked, started, module_ns) = (batch.asked, batch.started, batch.module_ns);
+        let in_batch = batch.regions.len();
         let mut info = InstructionInfoFactory::new();
         for (k, r) in batch.regions.into_iter().enumerate() {
             let func = match inst.get_typed_func::<i32, i32>(&mut self.store, &format!("r{k}")) {
                 Ok(f) => f,
                 Err(e) => {
-                    self.fail([r.pc].into_iter(), "export", &e);
+                    self.fail(&[r], "export", &e);
                     continue;
                 }
             };
             let counts = Arc::new(Counts::default());
+            let rec_id = COMPILES.fetch_add(1, Relaxed);
+            if let Some(log) = self.log_to {
+                let times = [asked, started, t].map(|x| log.ms(x));
+                let of = (self.slot, id, in_batch, module_ns);
+                lines += &complog_line(rec_id, times, of, &r);
+            }
             RECS.lock().unwrap_or_else(|e| e.into_inner()).push(Rec {
+                id: rec_id,
                 pc: r.pc,
                 blocks: r.blocks,
                 instrs_static: r.instrs.len() as u32,
@@ -1282,33 +1939,44 @@ impl Jit {
                 counts: counts.clone(),
             });
             let replayable = r.instrs.iter().all(replayable);
+            if self.elide {
+                mark_code_pages(self.base, &r.code);
+            }
             let writes = r.instrs.iter().map(|i| may_write(&mut info, i)).collect();
+            let link = match &self.links {
+                Some(l) => {
+                    let link = l.insert(&mut self.store, r.pc, r.index, r.stats.xmm, *func.func());
+                    if link.is_none() {
+                        UNLINKED.fetch_add(1, Relaxed);
+                    }
+                    link
+                }
+                None => None,
+            };
             let c = Compiled {
                 pc: r.pc,
+                link,
                 func,
                 check: flat_code(&r.code),
+                valid_at: Cell::new(0),
                 run: Arc::new(Run::new(r.instrs, r.code, writes)),
-                frames: r.frames,
+                frames: r.frames.into_iter().map(Rc::from).collect(),
                 replayable,
                 xmm: r.stats.xmm,
                 counts,
                 module: id,
                 export: k as u32,
             };
-            let i = match self.free.pop() {
-                Some(i) => {
-                    self.regions[i] = Some(c);
-                    i
-                }
-                None => {
-                    self.regions.push(Some(c));
-                    self.regions.len() - 1
-                }
-            };
+            let i = r.index;
+            self.regions[i] = Some(c);
             self.map.insert(r.pc, Ent::Done(i));
             self.fast[fast_slot(r.pc)] = (r.pc, i as u32 + 1);
-            COMPILES.fetch_add(1, Relaxed);
             live += 1;
+        }
+        if let Some(log) = self.log_to
+            && !lines.is_empty()
+        {
+            log.write(&lines);
         }
         if live > 0 {
             self.mods.insert(id, (module, live));
@@ -1318,8 +1986,9 @@ impl Jit {
     }
 
     /// Heads whose module failed (`what`): Never, interpreted for good; logged.
-    fn fail(&mut self, heads: impl Iterator<Item = u32>, what: &str, e: &wasmtime::Error) {
-        let heads: Vec<u32> = heads.collect();
+    fn fail(&mut self, regions: &[Ready], what: &str, e: &wasmtime::Error) {
+        let heads: Vec<u32> = regions.iter().map(|r| r.pc).collect();
+        self.free.extend(regions.iter().map(|r| r.index));
         for &pc in &heads {
             self.map.insert(pc, Ent::Never);
             self.fast[fast_slot(pc)] = (pc, u32::MAX);
@@ -1337,6 +2006,9 @@ impl Jit {
             return;
         };
         self.free.push(i);
+        if let (Some(l), Some(k)) = (&self.links, r.link) {
+            l.remove(&mut self.store, k);
+        }
         retire_rec(&r.counts);
         if let Some(m) = self.mods.get_mut(&r.module) {
             m.1 = m.1.saturating_sub(1);
@@ -1353,19 +2025,15 @@ impl Jit {
     /// with its store): the live regions' functions are taken from those.
     fn flush(&mut self) {
         FLUSHES.fetch_add(1, Relaxed);
-        let (mut store, mem, fallback, ext, x87, log) =
+        let (mut store, mem, fallback, ext, log) =
             new_store(&self.store.engine().clone(), self.store.data().slot);
-        let mut imports = vec![
-            Extern::Memory(mem),
-            Extern::Func(fallback),
-            Extern::Func(ext),
-            Extern::Func(x87),
-        ];
-        if self.log_stores {
-            imports.push(Extern::Func(log));
-        }
+        let links = match self.links {
+            Some(_) => chain_links(&mut store, mem),
+            None => None,
+        };
         let mut insts = HashMap::new();
         for (&id, (module, _)) in &self.mods {
+            let imports = region_imports(module, mem, [fallback, ext, log], links.as_ref());
             if let Ok(inst) = Instance::new(&mut store, module, &imports) {
                 insts.insert(id, inst);
             }
@@ -1377,17 +2045,27 @@ impl Jit {
                 inst.get_typed_func::<i32, i32>(&mut store, &format!("r{}", r.export))
                     .ok()
             });
+            r.link = None;
             match func {
-                Some(f) => r.func = f,
+                Some(f) => {
+                    if let Some(l) = &links {
+                        r.link = l.insert(&mut store, r.pc, i, r.xmm, *f.func());
+                        if let Some(k) = r.link {
+                            l.set_valid(k, r.valid_at.get());
+                        }
+                    }
+                    r.func = f;
+                }
                 None => lost.push(i),
             }
         }
         self.insts = insts.len() as u32;
+        self.chain &= links.is_some();
+        self.links = links;
         self.store = store;
         self.mem = mem;
         self.fallback = fallback;
         self.ext = ext;
-        self.x87 = x87;
         self.log = log;
         // A module that didn't instantiate again (not expected): its heads are interpreted.
         for i in lost {
@@ -1411,9 +2089,11 @@ impl Jit {
                 self.built.1.try_recv().ok()
             };
             let Some(b) = b else { return };
-            let Some(batch) = self.inflight.remove(&b.id) else {
+            let Some(mut batch) = self.inflight.remove(&b.id) else {
                 continue;
             };
+            batch.started = b.started;
+            batch.module_ns = b.module_ns;
             NS_WAIT.fetch_add(batch.asked.elapsed().as_nanos() as u64, Relaxed);
             Q_DONE.fetch_add(1, Relaxed);
             self.publish(batch, b.module);
@@ -1450,6 +2130,7 @@ impl Jit {
                 }
                 *e = Ent::Pending(0);
                 self.pending.push(pc);
+                self.pend_cw.insert(pc, ctx.cpu.fpu.control);
                 self.pending.len() >= BATCH.load(Relaxed) as usize
             }
             Ent::Pending(n) => {
@@ -1486,8 +2167,93 @@ impl Jit {
             .is_some_and(|r| flat_same(ctx, &r.check))
     }
 
-    /// Run region `i` on ctx: the exit, and the inline frame it left from.
+    /// Region `i` left for the control word (front::EXIT_MODE, EXIT_NOTE) at guest `res`, the
+    /// instruction before at `at`, from inline frame `frame`: the interpreter carries on there.
+    /// The region is dropped (from an inline frame once `hook` has its frames: `doomed`), and
+    /// its head compiled again after HOT more entries: for the control word it is then entered
+    /// with, or (after FLIPS mode exits) for any; after a notice exit, without the fldcw's
+    /// check, the notice now given (runtime note_control, as FPU::set_control gives it).
+    #[cold]
+    #[inline(never)]
+    fn cw_exit(
+        &mut self,
+        i: usize,
+        kind: u32,
+        at: u32,
+        res: u32,
+        frame: u32,
+        cw: u16,
+    ) -> (u32, u32, Flow) {
+        let Some(pc) = self.regions.get(i).and_then(Option::as_ref).map(|r| r.pc) else {
+            return (at, res, Flow::Next);
+        };
+        if kind == front::EXIT_NOTE {
+            NOTE_EXITS.fetch_add(1, Relaxed);
+            runtime::note_control(cw);
+        } else {
+            MODE_EXITS.fetch_add(1, Relaxed);
+            let n = self.flips.entry(pc).or_insert(0);
+            *n = n.saturating_add(1);
+            if *n == FLIPS {
+                MODE_GENERIC.fetch_add(1, Relaxed);
+            }
+        }
+        // Never entered again: not through the map or the fast slots (its index may be reused).
+        self.map.insert(pc, Ent::Count(0));
+        if let Some(e) = self.fast.get_mut(fast_slot(pc))
+            && *e == (pc, i as u32 + 1)
+        {
+            *e = (0, 0);
+        }
+        if frame == 0 {
+            self.retire(i);
+        } else {
+            self.doomed.push(i);
+        }
+        (at, res, Flow::Next)
+    }
+
+    /// `same_code` at a region entry: skipped when the code epoch hasn't moved since the
+    /// region's last check matched (`elide`; runtime code_epoch lists what moves it).
+    #[inline]
+    fn entry_code_ok(&mut self, ctx: &Context, i: usize) -> bool {
+        // With threads in parallel nothing moves the epoch (runtime code_epoch): every entry is
+        // checked and none recorded. On at load, before any Jit (`elide` is then off); later
+        // only in tests, and turning it on or off moves the epoch.
+        if !self.elide || runtime::interrupt::atomic_locked() {
+            return self.same_code(ctx, i);
+        }
+        let Some(r) = self.regions.get_mut(i).and_then(Option::as_mut) else {
+            return false;
+        };
+        let g = runtime::code_epoch::get();
+        if r.valid_at.get() == g {
+            return !self.skip_slow || epoch_skipped(ctx, r, self.verify);
+        }
+        bump(&EPOCH_CHECKS);
+        let same = flat_same(ctx, &r.check);
+        if same {
+            r.valid_at.set(g);
+            if let (Some(l), Some(k)) = (&self.links, r.link) {
+                l.set_valid(k, g);
+            }
+        } else {
+            bump(&ENTRY_CHANGES);
+        }
+        same
+    }
+
+    /// Run region `i` on ctx, and no other: the exit, and the inline frame it left from.
     fn exec(&mut self, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
+        let (x, _, frame) = self.exec_chain(ctx, i, 0);
+        (x, frame)
+    }
+
+    /// Run region `i` on ctx, and up to `left` more that its exits lead to (chain.rs): the exit
+    /// of the last one, which region that is, and the inline frame it left from. The calls the
+    /// chain left open are in `open`.
+    #[inline]
+    fn exec_chain(&mut self, ctx: &mut Context, i: usize, left: u32) -> (BlockExit, usize, u32) {
         let slot = self.store.data().slot;
         unsafe {
             std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
@@ -1498,30 +2264,61 @@ impl Jit {
         // thread's back-edge count reaches a spin wait's sooner, so the region's poll exit is
         // that edge and `body` hands the turn over there, as the interpreter does (issue 2209).
         let poll = POLL.load(Relaxed).max(1).min(edges_to_spin());
-        unsafe { (slot.add(ir::S_POLL as usize) as *mut u32).write(poll) };
         let r = self.regions[i].as_ref().expect("JIT: a live region");
+        let epoch = runtime::code_epoch::get();
+        #[cfg(test)]
+        {
+            self.entered_at = epoch;
+        }
+        unsafe {
+            let wr = |o: u32, v: u32| (slot.add(o as usize) as *mut u32).write(v);
+            wr(ir::S_POLL, poll);
+            wr(ir::S_COUNT, 0);
+            wr(ir::S_CUR, i as u32);
+            wr(ir::S_HAVE, r.xmm);
+            wr(ir::S_LEFT, left);
+            wr(ir::S_SP, 0);
+            (slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(epoch);
+        }
         xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
         d.ctx = ctx;
         d.xmm = r.xmm;
-        d.run = Arc::as_ptr(&r.run);
+        d.regions = &raw const self.regions[..];
+        (d.polled, d.left, d.hops) = (poll, left, 0);
         d.stop = None;
+        d.elide = self.elide;
         // Back to the region before (0) when the call returns or unwinds.
         let region = runtime::jit_region::enter(r.pc);
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
             Ok(x) => x as u32,
-            Err(e) => panic!("JIT region {:#x}: {e:?}", r.pc),
+            Err(e) => {
+                // The region it stopped in, and the registers that one was entered with, which
+                // are in the state struct (a chain's transfers are not in ctx).
+                let cur = unsafe { (slot.add(ir::S_CUR as usize) as *const u32).read() };
+                let pc = self
+                    .regions
+                    .get(cur as usize)
+                    .and_then(Option::as_ref)
+                    .map_or(r.pc, |c| c.pc);
+                runtime::jit_region::set(pc);
+                unsafe { regs_out(slot, ctx) };
+                panic!("JIT region {pc:#x}: {e:?}")
+            }
         };
         drop(region);
-        unsafe {
-            std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
-            ctx.cpu.flags = runtime::Flags::from_bits_retain(
-                (slot.add(ir::S_FLAGS as usize) as *const u32).read(),
-            );
-        }
-        let xmm = self.store.data().xmm;
+        unsafe { regs_out(slot, ctx) };
+        let d = self.store.data();
+        let (xmm, polled, mut hops) = (d.xmm, d.polled, d.hops);
+        let left = d.left;
         xmm_out(slot, ctx, xmm);
         let rd = |o: u32| unsafe { (slot.add(o as usize) as *const u32).read() };
+        // A store into a page of compiled code (wasm.rs): another region's code, or this
+        // one's, may have changed.
+        if rd(ir::S_CW) != 0 {
+            unsafe { (slot.add(ir::S_CW as usize) as *mut u32).write(0) };
+            runtime::code_epoch::bump(runtime::code_epoch::Site::JitStore);
+        }
         let (kind, at, count, frame, next) = (
             rd(ir::S_KIND),
             rd(ir::S_AT),
@@ -1533,7 +2330,7 @@ impl Jit {
         // EXIT_POLL). A poll's own edge is left to `body`, which counts it as the interpreter
         // would, hands the turn over if it is a spin wait's (see `poll` above) and may serve an
         // interrupt there; the others cross no spin wait's edge.
-        let mut taken = poll.saturating_sub(rd(ir::S_POLL));
+        let mut taken = polled.saturating_sub(rd(ir::S_POLL));
         if kind == front::EXIT_POLL {
             taken = taken.saturating_sub(1);
         }
@@ -1541,6 +2338,17 @@ impl Jit {
             back_edges(taken);
         }
         self.back = taken;
+        self.open.n = rd(ir::S_SP).min(ir::RETS) as usize;
+        for (k, r) in self.open.rets.iter_mut().take(self.open.n).enumerate() {
+            *r = rd(ir::S_RETS + 4 * k as u32);
+        }
+        hops += left.saturating_sub(rd(ir::S_LEFT));
+        if hops != 0 {
+            CHAINED.fetch_add(hops as u64, Relaxed);
+        }
+        // The region it left: the one entered, or the last of the chain.
+        let cur = rd(ir::S_CUR) as usize;
+        // The chain's instructions go to its first region.
         let c = &r.counts;
         c.execs.store(c.execs.load(Relaxed) + 1, Relaxed);
         c.instrs
@@ -1558,8 +2366,18 @@ impl Jit {
                 SMC_EXITS.fetch_add(1, Relaxed);
                 (at, res, Flow::Next)
             }
-            ir::EXIT_CALL => (at, next, Flow::Call(res)),
+            ir::EXIT_CALL => {
+                // `body` pushes the return address (runtime interp.rs hook_exit).
+                let sp = ctx.cpu.regs.esp.wrapping_sub(4);
+                if self.elide && code_pages_hit(ctx.memory.as_ptr(), sp, sp.wrapping_add(3)) {
+                    runtime::code_epoch::bump(runtime::code_epoch::Site::JitPush);
+                }
+                (at, next, Flow::Call(res))
+            }
             ir::EXIT_RET => (at, 0, Flow::Ret(res)),
+            front::EXIT_MODE | front::EXIT_NOTE => {
+                self.cw_exit(cur, kind, at, res, frame, ctx.cpu.fpu.control)
+            }
             _ => self.store.data_mut().stop.take().expect("fallback stop"),
         };
         let x = BlockExit {
@@ -1568,8 +2386,124 @@ impl Jit {
             flow,
             instrs: count,
         };
-        (x, frame)
+        (x, cur, frame)
     }
+}
+
+/// The general registers and the flags from the state struct back to ctx.
+///
+/// # Safety
+/// `slot` is a state slot.
+#[inline(always)]
+unsafe fn regs_out(slot: *const u8, ctx: &mut Context) {
+    unsafe {
+        std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
+        ctx.cpu.flags =
+            runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
+    }
+}
+
+/// The running region (ir::S_CUR), for a host call it makes.
+fn running(d: &HostData) -> &Compiled {
+    // SAFETY: the slot is this store's; `regions` is set by `exec`, which is running one of them.
+    let (cur, regions) = unsafe {
+        (
+            (d.slot.add(ir::S_CUR as usize) as *const u32).read(),
+            &*d.regions,
+        )
+    };
+    regions
+        .get(cur as usize)
+        .and_then(Option::as_ref)
+        .expect("JIT: a running region")
+}
+
+/// Before the host runs something for a region: count the back edges the chain took on the way
+/// to it, as each region's exit to the host does (`exec`), so that guest code or a spin wait the
+/// host runs now finds the count the interpreter would have.
+#[inline]
+fn count_chained(d: &mut HostData) {
+    let now = unsafe { (d.slot.add(ir::S_POLL as usize) as *const u32).read() };
+    if now < d.polled {
+        back_edges(d.polled - now);
+        d.polled = now;
+    }
+}
+
+/// After it (`edges`: edges_to_spin before): the chain goes on under the epoch as it is now (a
+/// builtin has moved it, so `prepare` sees an interrupt that one left pending); or not at all if
+/// guest code the host ran counted back edges (the countdown no longer ends at the next spin
+/// wait), or with threads now in parallel.
+#[inline]
+fn stop_chain(d: &mut HostData, edges: u32) {
+    unsafe {
+        (d.slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(runtime::code_epoch::get());
+        if edges_to_spin() != edges || runtime::interrupt::atomic_locked() {
+            let at = d.slot.add(ir::S_LEFT as usize) as *mut u32;
+            d.hops += d.left.saturating_sub(at.read());
+            d.left = 0;
+            at.write(0);
+        }
+    }
+}
+
+/// The chain helpers' import (chain.rs): a region (`index`: its link's E_INDEX) is to be entered
+/// from a chain, but its code wasn't checked at the epoch the chain goes by, or it uses vector
+/// registers the state struct doesn't hold. Does what `hook` does at an entry for both: 1, or 0
+/// (having changed nothing the chain goes by) if the region is to be entered from the host, which
+/// finds the code changed again and drops the region, or finds the interrupt.
+fn prepare(mut caller: Caller<'_, HostData>, index: i32) -> i32 {
+    bump(&PREPARES);
+    let d = caller.data_mut();
+    // SAFETY: as in `running`: `exec` is running one of them, on this ctx.
+    let (ctx, regions) = unsafe { (&*d.ctx, &*d.regions) };
+    // The region's index plus 1: a free link's 0 finds none.
+    let i = (index as u32 as usize).wrapping_sub(1);
+    let Some(r) = regions.get(i).and_then(Option::as_ref) else {
+        return 0;
+    };
+    if runtime::max_depth() == 0 {
+        return 0;
+    }
+    // The epoch first, as in `entry_code_ok`: a write after the comparison has moved it on.
+    let g = runtime::code_epoch::get();
+    if r.valid_at.get() != g {
+        bump(&EPOCH_CHECKS);
+        if !flat_same(ctx, &r.check) {
+            return 0;
+        }
+        r.valid_at.set(g);
+    }
+    // ctx has the registers the state struct doesn't: no region of the chain used them.
+    let more = r.xmm & !d.xmm;
+    xmm_in(ctx, d.slot, more);
+    d.xmm |= more;
+    unsafe {
+        (d.slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(g);
+        (d.slot.add(ir::S_HAVE as usize) as *mut u32).write(d.xmm);
+    }
+    1
+}
+
+/// What a region's module imports, in order (wasm.rs `emit_module`): the store log only for the
+/// difftest's, the chain helpers only for one compiled to chain.
+fn region_imports(
+    module: &Module,
+    mem: Memory,
+    [fallback, ext, log]: [Func; 3],
+    links: Option<&chain::Links>,
+) -> Vec<Extern> {
+    let mut v = vec![
+        Extern::Memory(mem),
+        Extern::Func(fallback),
+        Extern::Func(ext),
+    ];
+    match module.imports().len() {
+        3 => {}
+        4 => v.push(Extern::Func(log)),
+        _ => v.extend(links.iter().flat_map(|l| l.funcs).map(Extern::Func)),
+    }
+    v
 }
 
 /// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
@@ -1587,13 +2521,23 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
             }
         }
     }
-    for r in (0..8).filter(|r| mask & 1 << r != 0) {
-        let v = ctx.cpu64.xmm[r].to_le_bytes();
-        unsafe {
-            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
-            std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
+    // Test a whole bank before scanning its lanes or building the MMX array.
+    if mask & 0xff != 0 {
+        #[cfg(test)]
+        tests_exec::bank_scan(0);
+        for r in (0..8).filter(|r| mask & 1 << r != 0) {
+            let v = ctx.cpu64.xmm[r].to_le_bytes();
+            unsafe {
+                let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+                std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
+            }
         }
     }
+    if mask & 0xff00 == 0 {
+        return;
+    }
+    #[cfg(test)]
+    tests_exec::bank_scan(1);
     let mm = mm_regs(&ctx.cpu.mmx);
     for r in (0..8).filter(|r| mask & 1 << (8 + r) != 0) {
         let v = mm[r].to_le_bytes();
@@ -1604,23 +2548,14 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
     }
 }
 
-/// The vector registers in `mask` from the state struct back to ctx. The control word goes
-/// through FPU::set_control, and so does the last one the region's fldcw loaded with PC other
-/// than 53 bits (ir::S_FCWNOTE), so the notice of what the x87 model approximates fires under
-/// the JIT as in the interpreter (runtime note_control; deusex-web issue 2552): a test of the
-/// control word, and one of the slot, per exit.
-fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
+/// The vector registers in `mask` from the state struct back to ctx.
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
     if mask & front::X87_USED != 0 {
         let fpu = &mut ctx.cpu.fpu;
         unsafe {
             // The region keeps it in 0..=8 (ir::X87).
             fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
-            let note = slot.add(ir::S_FCWNOTE as usize) as *mut u32;
-            if note.read() != 0 {
-                runtime::note_control(note.read() as u16);
-                note.write(0);
-            }
-            fpu.set_control((slot.add(ir::S_FCW as usize) as *const u32).read() as u16);
+            fpu.control = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
             fpu.cc = (slot.add(ir::S_FCC as usize) as *const u32).read() as u16;
             for (k, v) in fpu.st.iter_mut().enumerate() {
                 *v = f64::from_bits(
@@ -1629,14 +2564,24 @@ fn xmm_out(slot: *mut u8, ctx: &mut Context, mask: u32) {
             }
         }
     }
-    for r in (0..8).filter(|r| mask & 1 << r != 0) {
-        let mut v = [0u8; 16];
-        unsafe {
-            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
-            std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 16);
+    // Test a whole bank before scanning its lanes or building the MMX array.
+    if mask & 0xff != 0 {
+        #[cfg(test)]
+        tests_exec::bank_scan(2);
+        for r in (0..8).filter(|r| mask & 1 << r != 0) {
+            let mut v = [0u8; 16];
+            unsafe {
+                let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+                std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 16);
+            }
+            ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
         }
-        ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
     }
+    if mask & 0xff00 == 0 {
+        return;
+    }
+    #[cfg(test)]
+    tests_exec::bank_scan(3);
     let m = &mut ctx.cpu.mmx;
     let regs = [
         &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
@@ -1669,14 +2614,13 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
     let slot = d.slot;
-    unsafe {
-        std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
-        ctx.cpu.flags =
-            runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
-    }
+    unsafe { regs_out(slot, ctx) };
     xmm_out(slot, ctx, d.xmm);
-    // SAFETY: set by `exec`, which is running this region (HostData::run).
-    let run = unsafe { &*d.run };
+    let run: *const Run = Arc::as_ptr(&running(d).run);
+    // SAFETY: the running region's, which nothing retires meanwhile (HostData::regions).
+    let run = unsafe { &*run };
+    count_chained(d);
+    let edges = edges_to_spin();
     let Some(ins) = run.instrs.get(k as usize).copied() else {
         panic!("JIT: fallback {k} out of range");
     };
@@ -1688,18 +2632,27 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     }
     // Whether it may write the region's code, from the registers before it runs: Some(false)
     // decided (its one memory operand is outside), else the code is compared after.
-    let near = if run.writes.get(k as usize).copied().unwrap_or(true) {
+    let writes = run.writes.get(k as usize).copied().unwrap_or(true);
+    let near = if writes {
         write_hits(ctx, &ins, &run.code)
     } else {
         Some(false)
     };
+    let span = (writes && d.elide).then(|| write_span(ctx, &ins));
     let flow = run.step(ctx, k as usize, &ins);
+    // Into a page of compiled code: the code epoch moves (runtime code_epoch).
+    if let Some(s) = span
+        && wrote_code_pages(ctx, &ins, &s)
+    {
+        runtime::code_epoch::bump(runtime::code_epoch::Site::JitFallback);
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
     }
     xmm_in(ctx, slot, d.xmm);
+    stop_chain(d, edges);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
     let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &run.code);
     match flow {
@@ -1724,9 +2677,13 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
 /// else (guest code, translated code), under the difftest (which replays regions and can't
 /// undo a builtin) and for a builtin that ran guest code before (`calls_back`); 1 once run,
 /// with the state and the address returned to (S_RES) in the state struct; 2 if the region's
-/// code changed while it ran (the region then leaves).
+/// code changed while it ran (the region then leaves). At wasm.rs X87_EXT + op: x87_host, 0.
 fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     let t = target as u32;
+    if let Some(op) = t.checked_sub(wasm::X87_EXT) {
+        x87_host(caller.data().slot, op as i32);
+        return 0;
+    }
     // Not the region's code: a FAIL raised in the builtin isn't tagged with its entry registers.
     let _host = runtime::jit_region::enter(0);
     if MODE.load(Relaxed) == 2 {
@@ -1739,12 +2696,10 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         return 0;
     }
     let slot = d.slot;
-    unsafe {
-        std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
-        ctx.cpu.flags =
-            runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
-    }
+    unsafe { regs_out(slot, ctx) };
     xmm_out(slot, ctx, d.xmm);
+    count_chained(d);
+    let edges = edges_to_spin();
     // The return slot the builtin's call rewrites (runtime run_builtin pops it, call_builtin
     // pushes its marker there).
     let ret_slot = ctx.cpu.regs.esp;
@@ -1765,21 +2720,21 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);
+    stop_chain(d, edges);
     bump(&EXT_RUNS);
     // A builtin that writes no guest memory leaves the code as it was, unless guest code ran
     // under it, another guest thread ran meanwhile, or the code holds its return slot.
     let skip = kind == EXT_NO_WRITE
         && !ran_guest
         && runtime::yields() == yields
-        // SAFETY: set by `exec`, which is running this region (HostData::run).
-        && !unsafe { &*d.run }.code.iter().any(|(a, b)| {
+        && !running(d).run.code.iter().any(|(a, b)| {
             ret_slot < a.wrapping_add(b.len() as u32) && *a < ret_slot.wrapping_add(4)
         });
     if skip && EXT_VERIFY.load(Relaxed) == 0 {
         bump(&EXT_SKIPS);
         return 1;
     }
-    if code_same(ctx, &unsafe { &*d.run }.code) {
+    if code_same(ctx, &running(d).run.code) {
         1
     } else {
         if skip {
@@ -1877,7 +2832,7 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
     if MODE.load(Relaxed) == 2 && !diffwin::open() {
         return None;
     }
-    let (x, frames) = JIT.with(|j| {
+    let (x, frames, open) = JIT.with(|j| {
         // An interrupt is pending: interpret, so it is served where the interpreter serves it
         // (its next back edge or call). A region runs at most POLL back edges before it
         // leaves, so this bounds the wait across region calls too.
@@ -1911,7 +2866,7 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
         // Self-modifying code: the region's bytes are compared at each entry (issue 2134's
         // rule). Changed, the region is dropped, and the head is compiled again after HOT
         // more entries, at most MAX_STALE times; then it is interpreted for good.
-        if !j.same_code(ctx, i) {
+        if !j.entry_code_ok(ctx, i) {
             STALE.fetch_add(1, Relaxed);
             j.retire(i);
             let n = j.stale.entry(pc).or_insert(0);
@@ -1926,10 +2881,23 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             }
             return None;
         }
-        let (x, frame) = if MODE.load(Relaxed) == 2 {
-            difftest(j, ctx, i)
+        let (x, last, frame) = if MODE.load(Relaxed) == 2 {
+            let (x, frame) = difftest(j, ctx, i);
+            (x, i, frame)
         } else {
-            j.exec(ctx, i)
+            // An entry hook (winapi's differential tests) is to see each call.
+            //
+            // The calls a chain leaves open aren't in ctx.depth, and `finish` runs them on in an
+            // interpreter level of its own (one at a time) that isn't checked against the bound
+            // on nested host calls, as `run` checks a call's. So no chain starts unless the most
+            // calls it could leave open would have fitted, had each been a host call; one level
+            // would do, but then a call could be made that the interpreter would have refused.
+            let room = ctx.depth.saturating_add(ir::RETS + chain::PUSH_MAX as u32);
+            let chain = j.chain
+                && room < runtime::max_depth()
+                && !runtime::interrupt::atomic_locked()
+                && !entry_hooked();
+            j.exec_chain(ctx, i, if chain { CHAIN_MAX } else { 0 })
         };
         if frame == 0 && STATS.load(Relaxed) != 0 {
             let (k, t) = match x.flow {
@@ -1948,20 +2916,31 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             }
         }
         let frames = if frame == 0 {
-            Vec::new()
+            None
         } else {
             FRAME_EXITS.fetch_add(1, Relaxed);
-            j.regions[i]
-                .as_ref()
-                .and_then(|r| r.frames.get(frame as usize).cloned())
-                .unwrap_or_default()
+            let v = j
+                .regions
+                .get(last)
+                .and_then(Option::as_ref)
+                .and_then(|r| r.frames.get(frame as usize).cloned());
+            for k in std::mem::take(&mut j.doomed) {
+                j.retire(k);
+            }
+            v
         };
-        Some((x, frames))
+        let open = (j.open.n != 0).then_some(j.open);
+        Some((x, frames, open))
     })?;
-    if frames.is_empty() {
-        return Some(x);
-    }
-    Some(finish(ctx, x, &frames))
+    // The calls run inline around the exit, then the chain's.
+    let x = match frames {
+        Some(f) if !f.is_empty() => finish(ctx, x, &f),
+        _ => x,
+    };
+    Some(match open {
+        Some(o) => finish(ctx, x, o.rets()),
+        None => x,
+    })
 }
 
 // ---- Difftest.
@@ -2086,6 +3065,12 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     // spin wait held back runs after the comparison.
     let _spins = runtime::interrupt::defer_spins();
     let (cpu0, xmm0) = (ctx.cpu.clone(), ctx.cpu64.xmm);
+    // The region's head (the exec may retire it: Jit::cw_exit).
+    let head = j
+        .regions
+        .get(i)
+        .and_then(Option::as_ref)
+        .map_or(0, |r| r.pc);
     // 1. The JIT, its stores (and its fallbacks' writes) logged.
     j.store.data_mut().log = Some(Vec::new());
     let (x, frame) = j.exec(ctx, i);
@@ -2107,8 +3092,9 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     // 3. The interpreter, for as many instructions.
     let mut info = InstructionInfoFactory::new();
     let mut ilog: Vec<(u32, Window)> = Vec::new();
-    let mut pc = j.regions[i].as_ref().map_or(0, |r| r.pc);
-    let mut last: Option<(u32, Flow)> = None;
+    let mut pc = head;
+    // Left at the entry (Jit::cw_exit), the region ran nothing: the interpreter starts there.
+    let mut last: Option<(u32, Flow)> = (x.instrs == 0).then_some((head, Flow::Next));
     let mut diverged = None;
     // The back edges `body` would have counted before the exit (the exit's own is `body`'s).
     let mut back = 0u32;
@@ -2235,7 +3221,9 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
 
 // ---- Report.
 
-extern "C" fn report() {
+/// The region entries so far, from the host and from chains, and the guest instructions run in
+/// regions: the live ones' and the retired ones'.
+fn executions() -> (u64, u64) {
     let recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
     let ret = *RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let (mut execs, mut instrs) = (ret.3, ret.4);
@@ -2243,6 +3231,13 @@ extern "C" fn report() {
         execs += r.counts.execs.load(Relaxed);
         instrs += r.counts.instrs.load(Relaxed);
     }
+    (execs + CHAINED.load(Relaxed), instrs)
+}
+
+extern "C" fn report() {
+    let (execs, instrs) = executions();
+    let recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
+    let ret = *RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let n = COMPILES.load(Relaxed).max(1);
     let (lo, mo, ins) = (
         NS_LOWER.load(Relaxed),
@@ -2287,6 +3282,12 @@ extern "C" fn report() {
         eprintln!("{w}");
     }
     eprintln!(
+        "jit: {} exits for the x87 control word's mode ({} heads then compiled for any), {} for a fldcw's notice",
+        MODE_EXITS.load(Relaxed),
+        MODE_GENERIC.load(Relaxed),
+        NOTE_EXITS.load(Relaxed),
+    );
+    eprintln!(
         "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot, {} ended inside a region",
         SMC_EXITS.load(Relaxed),
         ret.0,
@@ -2305,6 +3306,49 @@ extern "C" fn report() {
         EXT_NOWRITE_BAD.load(Relaxed),
         EXT_LOOKUPS.load(Relaxed),
         BUSY.load(Relaxed)
+    );
+    let bumps = runtime::code_epoch::counts();
+    let by_site: Vec<String> = runtime::code_epoch::SITES
+        .iter()
+        .zip(bumps)
+        .map(|(s, n)| format!("{s} {n}"))
+        .collect();
+    let counted = STATS.load(Relaxed) != 0 || EPOCH_MODE.load(Relaxed) == 2;
+    let changes = ENTRY_CHANGES.load(Relaxed);
+    eprintln!(
+        "jit: code epoch: {} entry code checks skipped{}, {} made, {} changes it missed of {} code changes seen at entry{}; moved by {}",
+        EPOCH_SKIPS.load(Relaxed),
+        if counted {
+            ""
+        } else {
+            " (counted only under THESEUS_JIT_STATS=1)"
+        },
+        EPOCH_CHECKS.load(Relaxed),
+        EPOCH_MISSES.load(Relaxed),
+        changes,
+        if changes == 0 {
+            " (none: 0 missed proves nothing)"
+        } else {
+            ""
+        },
+        by_site.join(", ")
+    );
+    eprintln!(
+        "jit: code-page map checks compiled: {} for one store each, {} for groups of {} stores (wasm.rs store_groups)",
+        wasm::STORE_CHECKS.load(Relaxed),
+        wasm::GROUP_CHECKS.load(Relaxed),
+        wasm::GROUPED_STORES.load(Relaxed)
+    );
+    eprintln!(
+        "jit: chaining ({}): {} region entries from another region without the host, {} checks or register loads for them, {} regions without a link",
+        match CHAIN.load(Relaxed) {
+            0 => "off",
+            1 => "on",
+            _ => "compiled, not taken",
+        },
+        CHAINED.load(Relaxed),
+        PREPARES.load(Relaxed),
+        UNLINKED.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
         .filter_map(|m| Some((FALLBACK_BY.get(m as usize)?.load(Relaxed), m)))
@@ -2351,13 +3395,28 @@ extern "C" fn report() {
         COVERED.load(Relaxed),
         COVERED_ENTRIES.load(Relaxed)
     );
+    eprintln!(
+        "jit: heads not compiled, held by a region of the batch being formed: {} of its own, {} still waiting",
+        DROPPED_SIBLINGS.load(Relaxed),
+        DROPPED_WAITING.load(Relaxed)
+    );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
-        let mut v: Vec<&Rec> = recs.iter().collect();
-        v.sort_by_key(|r| std::cmp::Reverse(r.counts.instrs.load(Relaxed)));
-        let mut s = String::new();
-        for r in v {
-            s += &format!(
-                "{:#x} execs={} instrs={} blocks={} n={} lowered={} fallbacks={} ops={}\n",
+        let retired = RETIRED_RECS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = std::fs::write(&path, dump(&recs, &retired)) {
+            eprintln!("jit: THESEUS_JIT_DUMP {path:?}: {e}");
+        }
+    }
+}
+
+/// THESEUS_JIT_DUMP's lines: a region each, by guest instructions run.
+fn dump(live: &[Rec], retired: &[Rec]) -> String {
+    let mut v: Vec<(&Rec, &str)> = live.iter().map(|r| (r, "")).collect();
+    v.extend(retired.iter().map(|r| (r, " retired")));
+    v.sort_by_key(|(r, _)| std::cmp::Reverse(r.counts.instrs.load(Relaxed)));
+    v.iter()
+        .map(|(r, note)| {
+            format!(
+                "{:#x} execs={} instrs={} blocks={} n={} lowered={} fallbacks={} ops={} id={}{note}\n",
                 r.pc,
                 r.counts.execs.load(Relaxed),
                 r.counts.instrs.load(Relaxed),
@@ -2366,8 +3425,8 @@ extern "C" fn report() {
                 r.stats.lowered,
                 r.stats.fallbacks,
                 r.stats.ops,
-            );
-        }
-        let _ = std::fs::write(path, s);
-    }
+                r.id,
+            )
+        })
+        .collect()
 }

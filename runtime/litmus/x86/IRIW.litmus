@@ -1,0 +1,7 @@
+X86_64 IRIW
+"independent reads of independent writes; mapping x86: the guest: x86-TSO"
+{ }
+ P0          | P1          | P2            | P3            ;
+ movl $1,(x) | movl $1,(y) | movl (x),%ebx | movl (y),%ebx ;
+             |             | movl (y),%esi | movl (x),%esi ;
+exists (2:rbx=1 /\ 2:rsi=0 /\ 3:rbx=1 /\ 3:rsi=0)

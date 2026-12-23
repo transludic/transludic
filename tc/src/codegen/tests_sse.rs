@@ -14,13 +14,22 @@ fn function_text(code: &[u8]) -> String {
 }
 
 /// The function-mode text of `code` (one block at 0x1000) in a `bits`-bit Windows module, --sse.
-fn function_text_in(bits: u32, code: &[u8]) -> String {
-    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut state = State {
-        module: Module::Windows(WindowsModule {
+pub(super) fn function_text_in(bits: u32, code: &[u8]) -> String {
+    function_text_of(
+        WindowsModule {
             bits,
             ..Default::default()
-        }),
+        },
+        code,
+    )
+}
+
+/// As `function_text_in`, in `module`.
+pub(super) fn function_text_of(module: WindowsModule, code: &[u8]) -> String {
+    let bits = module.bits;
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut state = State {
+        module: Module::Windows(module),
         ..Default::default()
     };
     let instrs: Vec<Instr> =

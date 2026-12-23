@@ -18,6 +18,7 @@ const ts = async (name, fix = (c) => c) => {
   writeFileSync(join(dir, `${name}.js`), fix(code));
 };
 await ts("gpuloss");
+await ts("runningtime"); // gpuloss.ts: the page's running time (RunningTime, afterRunning)
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
@@ -32,6 +33,8 @@ function env({ running = true, reloads = [] } = {}) {
     log: (s) => e.logs.push(s),
     reload: (notice, params) => e.reloaded.push({ notice, params }),
     now: () => e.t,
+    hideCount: 0, // runningtime.ts hideCounter: a test's hides by hand
+    hides: () => e.hideCount,
     setInterval: (f, ms) => { const id = e.next++; e.timers.set(id, { f, ms, due: e.t + ms }); return id; },
     clearInterval: (id) => e.timers.delete(id),
     reloads: { get: () => e.stored, set: (t) => (e.stored = t) },
@@ -94,7 +97,7 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e.reloaded, [], "hidden time doesn't count");
   e.setRunning(true);
   // A freeze: the clock jumps a minute between two checks (timers don't catch up: one fires);
-  // at most MAX_STEP_MS of it counts.
+  // at most STEP_MS of it counts (runningtime.ts RunningTime).
   e.t += 60_000;
   for (const tm of e.timers.values()) tm.due = e.t;
   await e.advance(100);
@@ -296,7 +299,7 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   });
   assert.equal((await verifyWebGpu(gpuDev(() => Promise.resolve(), [51, 102, 153, 255]))).ok, true);
   assert.equal((await verifyWebGpu(gpuDev(() => Promise.resolve(), [0, 0, 0, 0]))).ok, false);
-  assert.equal((await verifyWebGpu(gpuDev(() => new Promise(() => {}), [51, 102, 153, 255]), 50)).ok, false, "no read-back in time");
+  // (No read-back in time: section 9, on a clock moved by hand.)
 
   const added = [];
   const doc = {
@@ -323,22 +326,51 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.deepEqual(e3.reloaded[0]?.params, { d3d9: "gl" });
 }
 
-// 4d. watchRestore: a context lost and not back within its time is the last resort; one that comes
-// back isn't.
+// 4d. watchRestore: a context lost and not back within its time (the page's running time) is the
+// last resort; one that comes back isn't, nor one that comes back as the page shows or wakes.
 {
   const fake = () => { const h = {}; return { h, addEventListener: (k, f) => ((h[k] ??= []).push(f)) }; };
-  const a = fake();
+  const fire = (c, k) => c.h[k].forEach((f) => f({}));
+  const a = fake(), ea = env();
   let timedOut = 0;
-  watchRestore(a, "WebGL context", 20, () => timedOut++);
-  a.h.webglcontextlost.forEach((f) => f({}));
-  await new Promise((r) => setTimeout(r, 50));
+  watchRestore(a, "WebGL context", 1000, () => timedOut++, ea);
+  fire(a, "webglcontextlost");
+  await ea.advance(750);
+  assert.equal(timedOut, 0);
+  await ea.advance(250);
   assert.equal(timedOut, 1, "not restored: the last resort");
-  const b = fake();
-  watchRestore(b, "WebGL context", 20, () => timedOut++);
-  b.h.webglcontextlost.forEach((f) => f({}));
-  b.h.webglcontextrestored.forEach((f) => f({}));
-  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(ea.timers.size, 0);
+  const b = fake(), eb = env();
+  watchRestore(b, "WebGL context", 1000, () => timedOut++, eb);
+  fire(b, "webglcontextlost");
+  await eb.advance(500);
+  fire(b, "webglcontextrestored");
+  assert.equal(eb.timers.size, 0, "restored: the wait stops");
+  await eb.advance(5000);
   assert.equal(timedOut, 1, "restored in time: nothing");
+  // Lost in the background (hidden), then a freeze: back as the page wakes, no reload.
+  const c = fake(), ec = env({ running: false });
+  watchRestore(c, "WebGL context", 1000, () => timedOut++, ec);
+  fire(c, "webglcontextlost");
+  await ec.advance(60_000);
+  ec.setRunning(true);
+  ec.t += 300_000;
+  for (const tm of ec.timers.values()) tm.due = Math.max(tm.due, ec.t);
+  await ec.advance(100);
+  fire(c, "webglcontextrestored");
+  await ec.advance(5000);
+  assert.equal(timedOut, 1, "hidden and frozen time isn't the restore's");
+  // Lost twice: one wait, from the second loss.
+  const d = fake(), ed = env();
+  watchRestore(d, "WebGL context", 1000, () => timedOut++, ed);
+  fire(d, "webglcontextlost");
+  await ed.advance(750);
+  fire(d, "webglcontextlost");
+  assert.equal(ed.timers.size, 1);
+  await ed.advance(750);
+  assert.equal(timedOut, 1, "timed from the second loss");
+  await ed.advance(250);
+  assert.equal(timedOut, 2);
 }
 
 // 5. webgl.ts: a context lost and restored without a journal (a d3d9 program: CoreProfile turns
@@ -436,6 +468,213 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   const webgl = await lossLoop(150, "WebGL context", null);
   assert.equal(webgl.e.reloaded.length, 0, "a loss with no fallback never reloads on the loss cap\n" + webgl.e.logs.join("\n"));
   assert.equal(webgl.made, GpuLoss.MAX_LOSSES + 1, "each WebGL context loss recovers in place");
+}
+
+// 9. The page's running time (runningtime.ts, its own test runningtime_test.mjs; deusex-web issue
+// 2619): a wait that decides for good counts only the time the page ran, so a page frozen (its
+// browser process suspended) or hidden while it waits doesn't use it up, and the answer it gets when
+// it wakes decides.
+const { STEP_MS } = await import(join(dir, "runningtime.js"));
+// The page frozen for `ms`: its clock jumps, and each due timer fires once when it wakes (a browser
+// doesn't catch up an interval's missed ticks).
+const freezeFor = (e, ms) => {
+  e.t += ms;
+  for (const tm of e.timers.values()) tm.due = Math.max(tm.due, e.t);
+};
+{
+  // verifyWebGpu: the read-back within 5000 ms of the page's running time.
+  const OK = [51, 102, 153, 255];
+  const dev = (map) => ({
+    lost: new Promise(() => {}),
+    createTexture: () => ({ createView: () => ({}), destroy() {} }),
+    createBuffer: () => ({ mapAsync: map, getMappedRange: () => new Uint8Array(OK).buffer, unmap() {}, destroy() {} }),
+    createCommandEncoder: () => ({ beginRenderPass: () => ({ end() {} }), copyTextureToBuffer() {}, finish: () => ({}) }),
+    queue: { submit() {} },
+  });
+  // A check whose read-back answers when the test says (`answer`); `verdict` once it decides.
+  const check = (e) => {
+    const c = { verdict: undefined };
+    c.done = verifyWebGpu(dev(() => new Promise((r) => (c.answer = r))), 5000, e).then((v) => (c.verdict = v));
+    return c;
+  };
+  {
+    // Issue 2619 (crysweb18 a2): the page asked for the read-back, then froze for 357 s; the answer
+    // came as it woke. WebGPU draws.
+    const e = env(), c = check(e);
+    await e.advance(500);
+    freezeFor(e, 357_000);
+    await e.advance(500);
+    assert.equal(c.verdict, undefined, "a freeze isn't running time");
+    c.answer();
+    await c.done;
+    assert.equal(c.verdict.ok, true, c.verdict.why);
+    assert.equal(e.timers.size, 0, "the wait's check stops with the answer");
+  }
+  {
+    // A late answer still decides: 4500 ms of running time, a freeze, then the read-back.
+    const e = env(), c = check(e);
+    await e.advance(4500);
+    freezeFor(e, 60_000);
+    await e.advance(0);
+    assert.equal(c.verdict, undefined);
+    c.answer();
+    await c.done;
+    assert.equal(c.verdict.ok, true, c.verdict.why);
+  }
+  {
+    // Hidden from the start: no time counts until the page shows; then 5000 ms of it, and no more
+    // (the step across the show counts nothing: runningtime.ts counts a step run at both checks).
+    const e = env({ running: false }), c = check(e);
+    await e.advance(60_000);
+    assert.equal(c.verdict, undefined, "hidden time doesn't count");
+    e.setRunning(true);
+    await e.advance(5000);
+    assert.equal(c.verdict, undefined, "4750 ms counted: the step across the show isn't");
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict?.ok, false, "no read-back in 5000 ms of running time");
+    assert.match(c.verdict.why, /no read-back in 5000 ms of the page's running time \(65250 ms in all\)/);
+    assert.equal(e.timers.size, 0);
+  }
+  {
+    // A freeze in the budget's last STEP_MS, the read-back answered as the page wakes, after the due
+    // check (deusex-web issue 2667, the review's probe: a freeze at 4750 ms gave "no read-back"). The
+    // wake's check doesn't decide (runningtime.ts: the jump counts at the next check); the answer does.
+    const e = env(), c = check(e);
+    await e.advance(4750);
+    freezeFor(e, 60_000);
+    await e.advance(0);
+    assert.equal(c.verdict, undefined, "the wake's check doesn't decide");
+    c.answer();
+    await c.done;
+    assert.equal(c.verdict.ok, true, c.verdict.why);
+  }
+  {
+    // With no answer, the next check decides.
+    const e = env(), c = check(e);
+    await e.advance(4750);
+    freezeFor(e, 60_000);
+    await e.advance(0);
+    assert.equal(c.verdict, undefined);
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict?.ok, false, "no read-back");
+  }
+  {
+    // Its wait counts the page's hides (issue 2667, R10): a hide no check saw (Safari runs no timers
+    // in a hidden tab) and the step across it counts nothing: it decides a step late.
+    const e = env(), c = check(e);
+    await e.advance(4750);
+    e.hideCount++;
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict, undefined, "the step across the hide counts nothing");
+    await e.advance(STEP_MS);
+    assert.equal(c.verdict?.ok, false, "5000 ms of running time");
+    assert.match(c.verdict.why, /\(5250 ms in all\)/);
+  }
+}
+{
+  // The wait for the program's Reset counts running time as runningtime.ts does (issue 2667, R9):
+  // the step across a hide no check saw, and the step across a show, count nothing.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const done = g.lost("WebGPU device", async () => true);
+  await flush();
+  Atomics.add(w, 0, GpuLoss.RESET_POLLS * 2 * POLL); // polling, no Reset
+  await e.advance(GpuLoss.RESET_MS - 200);
+  e.hideCount++; // hidden and shown again, no check between
+  freezeFor(e, 60_000);
+  await e.advance(0);
+  assert.deepEqual(e.reloaded, [], "the step across an unseen hide counts nothing");
+  e.setRunning(false); // hidden, its checks throttled to one a second
+  freezeFor(e, 1000);
+  await e.advance(0);
+  freezeFor(e, 1000);
+  await e.advance(0);
+  e.setRunning(true);
+  freezeFor(e, 1000);
+  await e.advance(0);
+  assert.deepEqual(e.reloaded, [], "nor the step across the show");
+  await e.advance(100);
+  assert.deepEqual(e.reloaded, [], "RESET_MS - 100 ms counted");
+  await e.advance(100);
+  assert.equal(e.reloaded.length, 1, "RESET_MS of running time, polling, no Reset: reloaded");
+  await done;
+}
+{
+  // The program's Reset as the page wakes from a freeze in the wait's last check: the wake's check
+  // doesn't decide (the jump counts at the next), so the Reset is used in place (issue 2667).
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  const done = g.lost("WebGPU device", async () => true);
+  await flush();
+  Atomics.add(w, 0, GpuLoss.RESET_POLLS * 2 * POLL);
+  await e.advance(GpuLoss.RESET_MS - 100);
+  freezeFor(e, 60_000);
+  await e.advance(0);
+  assert.deepEqual(e.reloaded, [], "the wake's check doesn't decide");
+  Atomics.store(w, 0, DEVICE_OK); // the program's Reset, as it wakes
+  await e.advance(100);
+  await done;
+  assert.equal(g.outcome, "in-place");
+  assert.deepEqual(e.reloaded, []);
+}
+{
+  // GpuLoss: a new device that comes as the page wakes from a freeze is used; the wall clock's
+  // RECREATE_MS (passed in the freeze) doesn't reload onto the fallback.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  let answer;
+  const done = g.lost("WebGPU device", () => new Promise((r) => (answer = r)), { d3d9: "gl" });
+  await e.advance(1000);
+  freezeFor(e, 60_000);
+  await e.advance(100);
+  assert.deepEqual(e.reloaded, [], "a freeze isn't the recreate's running time");
+  answer(true);
+  await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  Atomics.store(w, 0, DEVICE_OK);
+  await e.advance(200);
+  await done;
+  assert.equal(g.outcome, "in-place");
+  assert.deepEqual(e.reloaded, []);
+  assert.equal(e.timers.size, 0, "the recreate's wait stopped with the answer");
+  // Hidden while recreating: waited for; once shown, RECREATE_MS of running time, then the fallback.
+  const e2 = env({ running: false }), g2 = new GpuLoss(e2);
+  g2.attach(word());
+  const done2 = g2.lost("WebGPU device", () => new Promise(() => {}), { d3d9: "gl" });
+  await e2.advance(GpuLoss.RECREATE_MS * 2);
+  assert.deepEqual(e2.reloaded, [], "hidden time isn't the recreate's");
+  e2.setRunning(true);
+  await e2.advance(GpuLoss.RECREATE_MS);
+  assert.deepEqual(e2.reloaded, [], "the step across the show isn't running time (runningtime.ts)");
+  await e2.advance(STEP_MS);
+  await done2;
+  assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
+}
+{
+  // The recreate wait and watchRestore count the page's hides too (issue 2676): the step across a
+  // hide no check saw counts nothing, so each decides a step late.
+  const e = env(), g = new GpuLoss(e);
+  g.attach(word());
+  const done = g.lost("WebGPU device", () => new Promise(() => {}), { d3d9: "gl" });
+  await e.advance(GpuLoss.RECREATE_MS - STEP_MS);
+  e.hideCount++; // hidden and shown again, no check between
+  await e.advance(STEP_MS);
+  assert.deepEqual(e.reloaded, [], "the recreate's step across an unseen hide counts nothing");
+  await e.advance(STEP_MS);
+  await done;
+  assert.deepEqual(e.reloaded[0]?.params, { d3d9: "gl" }, "RECREATE_MS of running time: the fallback");
+  const c = { h: {} };
+  c.addEventListener = (k, f) => ((c.h[k] ??= []).push(f));
+  const ec = env();
+  let timedOut = 0;
+  watchRestore(c, "WebGL context", 1000, () => timedOut++, ec);
+  c.h.webglcontextlost.forEach((f) => f({}));
+  await ec.advance(1000 - STEP_MS);
+  ec.hideCount++;
+  await ec.advance(STEP_MS);
+  assert.equal(timedOut, 0, "the restore's step across an unseen hide counts nothing");
+  await ec.advance(STEP_MS);
+  assert.equal(timedOut, 1, "1000 ms of running time: the last resort");
 }
 
 console.log("gpuloss_test: ok");

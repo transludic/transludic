@@ -132,6 +132,14 @@ pub(crate) fn reset_ctrl_handlers() {
         .clear();
 }
 
+/// The handlers, most recent last (console_ctrl.rs runs them).
+pub(super) fn ctrl_handlers() -> Vec<u32> {
+    CTRL_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 // provenance: wine-informed dlls/kernelbase/console.c SetConsoleCtrlHandler
 /// SetConsoleCtrlHandler (issue 2247):
 /// - NULL: Ctrl+C ignored (`add`) or handled again, bit 0 of the PEB's
@@ -140,8 +148,8 @@ pub(crate) fn reset_ctrl_handlers() {
 ///   removed; removing one that isn't there is FALSE, ERROR_INVALID_PARAMETER (kernel32 tests
 ///   console.c 761-762, 791-792).
 ///
-/// The handlers are never called (faked!): no Ctrl+C, Ctrl+Break or close event reaches a
-/// process here.
+/// GenerateConsoleCtrlEvent (console_ctrl.rs) calls them; nothing else does (faked!): close,
+/// logoff and shutdown events, and Ctrl+C or Ctrl+Break typed or written as console input.
 // Wine: dlls/kernelbase/console.c SetConsoleCtrlHandler (the list is searched from its most
 // recent entry)
 #[win32_derive::dllexport]
@@ -167,7 +175,7 @@ pub fn SetConsoleCtrlHandler(ctx: &mut Context, HandlerRoutine: u32, Add: bool) 
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "SetConsoleCtrlHandler: the handler is kept but never called (no console control events)"
+            "SetConsoleCtrlHandler: only GenerateConsoleCtrlEvent reaches the handler (close, logoff and shutdown events, and Ctrl+C or Ctrl+Break typed as input, never do)"
         );
         handlers.push(HandlerRoutine);
         return true;
@@ -811,8 +819,17 @@ pub fn GetVolumeInformationA(
         _ => root,
     };
     let (label, serial, max_len, flags, fs) = match super::file::cdrom() {
-        Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
-        _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),
+        Some(cd) if is_cdrom(root) => {
+            let serial = super::byhandle_info::VOLUME_SERIAL_CD;
+            (cd.label.as_str(), serial, 110, 0x8_0004, "CDFS")
+        }
+        _ => (
+            "",
+            super::byhandle_info::VOLUME_SERIAL_C,
+            255,
+            0x0000_00ff,
+            "NTFS",
+        ),
     };
     for (p, v) in [
         (lpVolumeSerialNumber, serial),
@@ -1303,6 +1320,14 @@ pub fn ReadProcessMemory(
         set_last_error(ERROR_NOACCESS);
         return false;
     }
+    // Wine: server/process.c DECL_HANDLER(read_process_memory) (PROCESS_VM_READ)
+    if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_READ) {
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
+            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        }
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     match super::child::suspended_read(hProcess, lpBaseAddress, nSize) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
@@ -1571,21 +1596,17 @@ pub fn DebugBreak(_ctx: &mut Context) -> u32 {
     0
 }
 
-/// There is no console input: no events.
-// Wine: dlls/kernelbase/console.c ReadConsoleInputA
+/// ReadConsoleInputA: the queued records, removed (console_input.rs).
+// Wine: dlls/kernelbase/console.c ReadConsoleInputA (ReadConsoleInputExA, flags 0)
 #[win32_derive::dllexport]
 pub fn ReadConsoleInputA(
     ctx: &mut Context,
-    _hConsoleInput: u32,
-    _lpBuffer: u32,
-    _nLength: u32,
+    hConsoleInput: u32,
+    lpBuffer: u32,
+    nLength: u32,
     lpNumberOfEventsRead: u32,
 ) -> bool {
-    if lpNumberOfEventsRead != 0 {
-        ctx.memory.write::<u32>(lpNumberOfEventsRead, 0);
-    }
-    super::set_last_error(6); // ERROR_INVALID_HANDLE (Wine 12, no console)
-    false
+    super::console_input::read_input_a(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
 /// The program ends with a message (logged, as a crash is reported).

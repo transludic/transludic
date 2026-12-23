@@ -43,7 +43,13 @@ pub fn VirtualQueryEx(
         crate::kernel32::set_last_error(ERROR_BAD_LENGTH);
         return 0;
     }
-    if hProcess == super::CURRENT_PROCESS_HANDLE {
+    if super::selfproc::is_current(hProcess) {
+        // Wine: server/thread.c queue_apc (APC_VIRTUAL_QUERY needs
+        // PROCESS_QUERY_LIMITED_INFORMATION, which QUERY_INFORMATION brings)
+        if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_QUERY_LIMITED_INFORMATION) {
+            crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
         return VirtualQuery(ctx, lpAddress, lpBuffer, dwLength);
     }
     match super::child::suspended_query(hProcess, lpAddress) {

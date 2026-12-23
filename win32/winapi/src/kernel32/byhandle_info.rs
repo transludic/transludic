@@ -63,7 +63,16 @@ enum Query {
     Name,
     AttributeTag,
     Id,
-    Dir { kind: DirKind, restart: bool },
+    Dir {
+        kind: DirKind,
+        restart: bool,
+    },
+    /// A class Wine's NtQueryInformationFile has no answer for (STATUS_NOT_IMPLEMENTED,
+    /// ERROR_INVALID_FUNCTION), after its size and handle checks; `min` is the NT class's
+    /// info_sizes entry (0: none, the server's get_file_info checks only the handle).
+    NotImplemented {
+        min: u32,
+    },
 }
 
 impl Query {
@@ -81,6 +90,7 @@ impl Query {
                 DirKind::IdBoth => 112,
                 DirKind::Full => 72,
             },
+            Query::NotImplemented { min } => min,
         }
     }
 }
@@ -103,16 +113,15 @@ fn classify(class: u32) -> Result<Query, u32> {
             restart: class == 15,
         },
         18 => Query::Id,
-        // FileStreamInfo, FileCompressionInfo, FileAlignmentInfo: Wine's NtQueryInformationFile
-        // has no case for them (its default and the server's get_file_info answer
-        // STATUS_NOT_IMPLEMENTED), which RtlNtStatusToDosError makes ERROR_INVALID_FUNCTION
-        // (dlls/ntdll/error.h). As Wine; Windows answers them.
-        7 | 8 | 17 => {
-            log::warn!(
-                "GetFileInformationByHandleEx class {class}: not implemented (as Wine): ERROR_INVALID_FUNCTION"
-            );
-            return Err(ERROR_INVALID_FUNCTION);
-        }
+        // FileStreamInfo, FileCompressionInfo, FileAlignmentInfo: kernelbase asks
+        // NtQueryInformationFile for FileStreamInformation (22), FileCompressionInformation (28)
+        // and FileAlignmentInformation (17), which checks the size (info_sizes: 30, none, 4)
+        // and the handle, then has no case for them (its default and the server's
+        // get_file_info answer STATUS_NOT_IMPLEMENTED, which RtlNtStatusToDosError makes
+        // ERROR_INVALID_FUNCTION: dlls/ntdll/error.h). As Wine; Windows answers them.
+        7 => Query::NotImplemented { min: 30 },
+        8 => Query::NotImplemented { min: 0 },
+        17 => Query::NotImplemented { min: 4 },
         // FileIdExtdDirectoryInfo(+Restart): kernelbase asks NtQueryDirectoryFile for
         // FileIdExtdDirectoryInformation, which its switch doesn't take:
         // STATUS_INVALID_INFO_CLASS, ERROR_INVALID_PARAMETER. As Wine; Windows answers them.
@@ -160,6 +169,14 @@ fn query_inner(ctx: &mut Context, handle: u32, class: u32, buf: u32, size: u32) 
     if size < q.min_size() {
         return Err(ERROR_BAD_LENGTH);
     }
+    if let Query::NotImplemented { .. } = q {
+        // Wine's path never looks at the buffer for these.
+        file_handle_path(handle)?;
+        log::warn!(
+            "GetFileInformationByHandleEx class {class}: not implemented (as Wine): ERROR_INVALID_FUNCTION"
+        );
+        return Err(ERROR_INVALID_FUNCTION);
+    }
     // A NULL buffer: NtQueryDirectoryFile's STATUS_ACCESS_VIOLATION (file.c 4685); the NT
     // kernel's probe of a user buffer fails any range outside the process's memory the same way,
     // so this is no fault and no fake.
@@ -169,18 +186,25 @@ fn query_inner(ctx: &mut Context, handle: u32, class: u32, buf: u32, size: u32) 
     let path = file_handle_path(handle)?;
     match q {
         Query::Dir { kind, restart } => {
-            let Some(dir) = path.filter(|p| host::fs::is_dir(p)) else {
-                // Wine: NtQueryDirectoryFile, a handle that isn't a directory's:
-                // STATUS_INVALID_PARAMETER.
-                return Err(ERROR_INVALID_PARAMETER);
-            };
-            // FILE_LIST_DIRECTORY is FILE_READ_DATA's bit (Wine: server_get_unix_fd with
-            // FILE_LIST_DIRECTORY): a handle without it is ERROR_ACCESS_DENIED.
+            // Wine: NtQueryDirectoryFile asks server_get_unix_fd for FILE_LIST_DIRECTORY (FILE_READ_DATA's
+            // bit) first: a handle without it is ERROR_ACCESS_DENIED, even a file's ...
             if !super::file::file_access_allows(handle, false) {
                 return Err(super::last_error());
             }
+            // ... then a handle that isn't a directory's is STATUS_INVALID_PARAMETER (one only
+            // the overlay has is a directory).
+            let Some(dir) = path.filter(|p| super::file::is_merged_dir(p)) else {
+                return Err(ERROR_INVALID_PARAMETER);
+            };
             let out = guest_buffer(ctx, buf, size)?;
             query_dir(handle, &dir, kind, restart, out)
+        }
+        Query::Name => {
+            let out = guest_buffer(ctx, buf, size)?;
+            match put_name_info(out, path.as_deref())? {
+                NameCopied { cut: true, .. } => Err(ERROR_MORE_DATA),
+                NameCopied { cut: false, .. } => Ok(()),
+            }
         }
         _ => {
             let info = FileFacts::of(handle, path.as_deref());
@@ -188,14 +212,11 @@ fn query_inner(ctx: &mut Context, handle: u32, class: u32, buf: u32, size: u32) 
             match q {
                 Query::Basic => put_basic(out, &info),
                 Query::Standard => put_standard(out, &info),
-                Query::AttributeTag => {
-                    // FILE_ATTRIBUTE_TAG_INFORMATION: no reparse points here (tag 0).
-                    put_u32(out, 0, info.attributes)?;
-                    put_u32(out, 4, 0)
-                }
+                Query::AttributeTag => put_attribute_tag(out, &info),
                 Query::Id => put_id(out, &info, path.as_deref()),
-                Query::Name => put_name(out, path.as_deref()),
-                Query::Dir { .. } => Err(ERROR_INVALID_PARAMETER),
+                Query::Name | Query::Dir { .. } | Query::NotImplemented { .. } => {
+                    Err(ERROR_INVALID_PARAMETER)
+                }
             }
         }
     }
@@ -234,21 +255,23 @@ fn file_handle_path(handle: u32) -> Result<Option<PathBuf>, u32> {
     Ok(super::file::handle_path(handle))
 }
 
-/// What the information classes report about an open file or directory.
-struct FileFacts {
-    is_dir: bool,
+/// What the information classes report about an open file or directory (also
+/// NtQueryInformationFile's: ntquery_file.rs).
+pub(super) struct FileFacts {
+    /// A directory, also one only the THESEUS_OVERLAY has (file.rs is_merged_dir).
+    pub(super) is_dir: bool,
     /// Creation, last access, last write (ftime.rs, as GetFileTime gives them).
-    times: [u64; 3],
-    attributes: u32,
+    pub(super) times: [u64; 3],
+    pub(super) attributes: u32,
     /// EndOfFile (0 for a directory).
-    len: u64,
+    pub(super) len: u64,
     /// GetVolumeInformation's serial number for the file's drive.
-    volume_serial: u32,
+    pub(super) volume_serial: u32,
 }
 
 impl FileFacts {
-    fn of(handle: u32, path: Option<&Path>) -> FileFacts {
-        let is_dir = path.is_some_and(host::fs::is_dir);
+    pub(super) fn of(handle: u32, path: Option<&Path>) -> FileFacts {
+        let is_dir = path.is_some_and(super::file::is_merged_dir);
         let len = if is_dir { 0 } else { open_file_len(handle) };
         FileFacts {
             is_dir,
@@ -279,7 +302,12 @@ fn open_file_len(handle: u32) -> u64 {
 
 /// A file's allocation size: Wine reports st_blocks * 512, which a 4 KiB-block host file system
 /// rounds up to 4 KiB (NTFS's default cluster too); the host layer has no block counts.
-fn allocation(len: u64) -> u64 {
+pub(super) fn allocation(len: u64) -> u64 {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "AllocationSize (file information classes) is EndOfFile rounded up to 4 KiB: the host layer has no block counts (sparse or compressed files differ)"
+    );
     len.checked_add(4095)
         .map_or(u64::MAX & !4095, |v| v & !4095)
 }
@@ -287,7 +315,7 @@ fn allocation(len: u64) -> u64 {
 /// The FileId of the file at host path `path`: Wine reports the inode (st_ino), which the host
 /// layer doesn't have (nor does the web build's file store), so it is a hash of the path:
 /// stable for the run, distinct per file, never 0 and never 0xffffffff in its low half.
-fn file_id(path: &Path) -> u64 {
+pub(super) fn file_id(path: &Path) -> u64 {
     crate::faked::faked!(
         kind: "differs",
         "kernel32",
@@ -305,17 +333,25 @@ fn file_id(path: &Path) -> u64 {
     h.max(1)
 }
 
-/// GetVolumeInformation's serial number for the drive `path` is on (kernel32/extra.rs
-/// GetVolumeInformationA: the CD-ROM's, else C:'s).
-fn volume_serial(path: Option<&Path>) -> u32 {
+/// GetVolumeInformation's serial numbers (kernel32/extra.rs GetVolumeInformationA): C:'s, and
+/// the THESEUS_CDROM drive's.
+pub(super) const VOLUME_SERIAL_C: u32 = 0x1234_5678;
+pub(super) const VOLUME_SERIAL_CD: u32 = 0x1996_1108;
+
+/// GetVolumeInformation's serial number for the drive `path` is on: the CD-ROM's, else C:'s.
+pub(super) fn volume_serial(path: Option<&Path>) -> u32 {
     let on_cd =
         super::file::cd_root_real().is_some_and(|cd| path.is_some_and(|p| p.starts_with(&cd)));
-    if on_cd { 0x1996_1108 } else { 0x1234_5678 }
+    if on_cd {
+        VOLUME_SERIAL_CD
+    } else {
+        VOLUME_SERIAL_C
+    }
 }
 
 /// `bytes` at `offset` of `out`; ERROR_NOACCESS (never a panic) past its end, which the
 /// min_size checks rule out.
-fn put(out: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), u32> {
+pub(super) fn put(out: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), u32> {
     let end = offset.checked_add(bytes.len()).ok_or(ERROR_NOACCESS)?;
     let dst = out.get_mut(offset..end).ok_or(ERROR_NOACCESS)?;
     for (d, s) in dst.iter_mut().zip(bytes) {
@@ -324,19 +360,24 @@ fn put(out: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-fn put_u32(out: &mut [u8], offset: usize, v: u32) -> Result<(), u32> {
+pub(super) fn put_u32(out: &mut [u8], offset: usize, v: u32) -> Result<(), u32> {
     put(out, offset, &v.to_le_bytes())
 }
 
-fn put_u64(out: &mut [u8], offset: usize, v: u64) -> Result<(), u32> {
+pub(super) fn put_u64(out: &mut [u8], offset: usize, v: u64) -> Result<(), u32> {
     put(out, offset, &v.to_le_bytes())
 }
 
 /// The four times at `offset` in FILE_BASIC_INFORMATION's (and the directory structures')
 /// order: creation, last access, last write, change. Wine: fill_file_info's get_file_times
 /// (ctime as ChangeTime); winapi keeps no change time, and a write changes both, so it is the
-/// last write time.
-fn put_times(out: &mut [u8], offset: usize, times: [u64; 3]) -> Result<(), u32> {
+/// last write time (an attribute or rename change doesn't move it).
+pub(super) fn put_times(out: &mut [u8], offset: usize, times: [u64; 3]) -> Result<(), u32> {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "ChangeTime (file information classes) is the last write time: winapi keeps no change time"
+    );
     let [creation, access, write] = times;
     for (i, t) in [creation, access, write, write].into_iter().enumerate() {
         put_u64(out, offset.saturating_add(i.saturating_mul(8)), t)?;
@@ -345,7 +386,7 @@ fn put_times(out: &mut [u8], offset: usize, times: [u64; 3]) -> Result<(), u32> 
 }
 
 /// FILE_BASIC_INFORMATION (40 bytes). Wine: fill_file_info FileBasicInformation.
-fn put_basic(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
+pub(super) fn put_basic(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
     put(out, 0, &[0; 40])?;
     put_times(out, 0, info.times)?;
     put_u32(out, 32, info.attributes)
@@ -354,8 +395,15 @@ fn put_basic(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
 /// FILE_STANDARD_INFORMATION (24 bytes). Wine: fill_file_info FileStandardInformation (a
 /// directory: sizes 0, one link) and NtQueryInformationFile (DeletePending FALSE, its FIXME:
 /// winapi doesn't track delete-on-close either). One link: the host layer reports no link
-/// counts, and the files programs make have one.
-fn put_standard(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
+/// counts, and the files programs make have one (CreateHardLink's don't: hardlink.rs).
+pub(super) fn put_standard(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
+    if !info.is_dir {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "NumberOfLinks (FileStandardInformation) is always 1: the host layer reports no link counts"
+        );
+    }
     put(out, 0, &[0; 24])?;
     let (alloc, eof) = if info.is_dir {
         (0, 0)
@@ -370,17 +418,33 @@ fn put_standard(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
 
 /// FILE_ID_INFORMATION (24 bytes): the volume's serial number and the 128-bit FileId (Wine:
 /// NtQueryInformationFile FileIdInformation, the inode in the low 64 bits).
-fn put_id(out: &mut [u8], info: &FileFacts, path: Option<&Path>) -> Result<(), u32> {
+pub(super) fn put_id(out: &mut [u8], info: &FileFacts, path: Option<&Path>) -> Result<(), u32> {
     put_u64(out, 0, u64::from(info.volume_serial))?;
     put_u64(out, 8, path.map(file_id).unwrap_or(1))?;
     put_u64(out, 16, 0)
 }
 
-/// FILE_NAME_INFORMATION: the path without its drive ("\TEMP\abc1.tmp"), FileNameLength in
-/// bytes. A buffer too small for the whole name gets FileNameLength and as many of the name's
-/// bytes as fit: STATUS_BUFFER_OVERFLOW, FALSE and ERROR_MORE_DATA (Wine:
-/// dlls/ntdll/unix/file.c server_get_name_info; ntdll tests file.c 3896-3906).
-fn put_name(out: &mut [u8], path: Option<&Path>) -> Result<(), u32> {
+/// FILE_ATTRIBUTE_TAG_INFORMATION (8 bytes): no reparse points here (tag 0).
+pub(super) fn put_attribute_tag(out: &mut [u8], info: &FileFacts) -> Result<(), u32> {
+    put_u32(out, 0, info.attributes)?;
+    put_u32(out, 4, 0)
+}
+
+/// How much of the name put_name_info wrote.
+pub(super) struct NameCopied {
+    /// Bytes of FileName written.
+    pub(super) bytes: usize,
+    /// The name didn't fit: STATUS_BUFFER_OVERFLOW.
+    pub(super) cut: bool,
+}
+
+/// FILE_NAME_INFORMATION at the start of `out`: the path without its drive
+/// ("\TEMP\abc1.tmp"), FileNameLength in bytes, the name unterminated. A buffer too small for
+/// the whole name gets FileNameLength and as many of the name's bytes as fit, nothing after
+/// them: STATUS_BUFFER_OVERFLOW, which GetFileInformationByHandleEx makes FALSE and
+/// ERROR_MORE_DATA (Wine: dlls/ntdll/unix/file.c server_get_name_info; ntdll tests file.c
+/// 3896-3911).
+pub(super) fn put_name_info(out: &mut [u8], path: Option<&Path>) -> Result<NameCopied, u32> {
     let name: Vec<u8> = guest_name(path)
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -390,10 +454,10 @@ fn put_name(out: &mut [u8], path: Option<&Path>) -> Result<(), u32> {
     let room = out.len().saturating_sub(4);
     let n = name.len().min(room);
     put(out, 4, name.get(..n).unwrap_or(&[]))?;
-    if n < name.len() {
-        return Err(ERROR_MORE_DATA);
-    }
-    Ok(())
+    Ok(NameCopied {
+        bytes: n,
+        cut: n < name.len(),
+    })
 }
 
 /// The Windows path of host path `path` below its drive's root, as FileNameInformation gives it
@@ -442,9 +506,9 @@ struct DirItem {
 }
 
 /// A directory handle's enumeration: the snapshot and the next entry to return. Once every entry
-/// is returned the snapshot is dropped and `done` stays, so later queries keep answering
-/// ERROR_NO_MORE_FILES until a Restart class (as Wine's cached dir_data, whose pos stays at its
-/// count).
+/// is returned the snapshot is dropped (`items` empty, `pos` 0), so later queries keep
+/// answering ERROR_NO_MORE_FILES until a Restart class (as Wine's cached dir_data, whose pos
+/// stays at its count).
 struct Cursor {
     dir: PathBuf,
     items: Vec<DirItem>,
