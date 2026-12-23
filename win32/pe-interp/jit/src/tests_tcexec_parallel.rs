@@ -86,19 +86,32 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
-                    if matches!(mode, "%ext_parallel" | "%dot_parallel") {
+                    if matches!(
+                        mode,
+                        "%ext_parallel" | "%dot_parallel" | "%aligned_parallel"
+                    ) {
                         assert!(
                             serial
                                 .strip_prefix('b')
                                 .is_some_and(|s| s.parse::<usize>().is_ok())
                         );
                         assert_eq!(parallel, "other");
-                        let kind = if mode == "%ext_parallel" {
+                        let kind = if mode == "%aligned_parallel" {
+                            "aligned"
+                        } else if mode == "%ext_parallel" {
                             "extrema"
                         } else {
                             "dot"
                         };
                         break (kind, serial.to_string(), parallel.to_string());
+                    }
+                    if let Some(id) = v
+                        .strip_prefix('%')
+                        .and_then(|v| v.strip_suffix("fastbytes"))
+                    {
+                        assert_eq!(serial, format!("{id}fast"));
+                        assert_eq!(parallel, format!("{id}slow"));
+                        break ("bytes", serial.to_string(), parallel.to_string());
                     }
                     // The names the emitters give the two copies.
                     let kind = [
@@ -106,6 +119,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
                         ("copy", "read", "done"),
+                        ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
                         ("product", "linear", "ordered"),
@@ -218,6 +232,45 @@ mod page {
         ) -> *mut c_void;
         fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
         fn munmap(a: *mut c_void, len: usize) -> c_int;
+    }
+
+    #[test]
+    fn word_scan_stops_before_guard_page() {
+        const PAGE: u32 = 0x20_0000;
+        let (name, code) = case("word scan near a page boundary", |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, esi)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(ecx))?;
+            a.add(ecx, 4)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.xor(ebx, ebx)?;
+            a.ret()
+        });
+        check_ir(
+            "word_scan_stops_before_guard_page",
+            vec![fun(&name, code, vec![])],
+            2,
+            &Hooks {
+                prep: &|_, ctx| {
+                    let end = ctx.memory.base_ptr() as usize + PAGE as usize;
+                    let host = end & !4095;
+                    assert!(end - host <= 16);
+                    // One scalar word, a complete vector, then four scalar
+                    // words. A second vector would touch the guard page.
+                    let first = PAGE - 68;
+                    for i in 0..13 {
+                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 12));
+                    }
+                    ctx.cpu.regs.esi = first;
+                    assert_eq!(unsafe { mprotect(host as *mut _, 4096, 0) }, 0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "wordscan")),
+        );
     }
 
     /// The words scan (llvm_scan.rs pair_prefix) reads ahead only within the first input's guest

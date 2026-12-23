@@ -17,12 +17,13 @@ thread_local! {
 /// a crate built for this processor gets.
 pub(crate) fn tool_args(ll: &str) -> (Vec<String>, Vec<String>) {
     if FUSED.get().is_none() {
-        let llc = ["-O2", "-filetype=obj", "-relocation-model=pic"];
+        let llc = crate::tests_tcexec_opt::llc_args(ll);
+        let llc = llc.chain(["-filetype=obj", "-relocation-model=pic"]);
         return (
             crate::tests_tcexec_opt::opt_args(ll)
                 .map(str::to_owned)
                 .collect(),
-            llc.map(str::to_owned).to_vec(),
+            llc.map(str::to_owned).collect(),
         );
     }
     let base = Config::for_target("x86_64-unknown-linux-gnu", "avx,fma", String::new());

@@ -38,22 +38,149 @@ pub(super) fn resumed_registers(block: &Block, index: usize) -> u32 {
     clean
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Checked {
+    Copy(usize),
+    Input(u32),
+}
+
+/// A full-width positive multiplier costs a register on x86-64. Amortize
+/// it only across repeated IDIVs where rounding up at the shorter shift
+/// does not give the required error bound.
+pub(super) fn repeated_divisor(r: &Region) -> Option<u32> {
+    let mut prev = None;
+    for b in &r.blocks {
+        for op in &b.ops {
+            let Op::Div {
+                signed: true,
+                part: DivPart::Rem,
+                d,
+                ..
+            } = *op
+            else {
+                continue;
+            };
+            let Op::Const(d @ 3..=0x7fff_ffff) = b.ops[d as usize] else {
+                continue;
+            };
+            let high = 1u64 << d.ilog2();
+            let den = u64::from(d);
+            if d.is_power_of_two() || den - ((high << 31) % den) <= high {
+                continue;
+            }
+            if prev.replace(d) == Some(d) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+/// Recognize a signed remainder carried through a multiply and add. Once
+/// the remainder is nonnegative the next dividend fits 0..=INT_MAX, so
+/// the sign test stays predictable. The first iteration and side entries
+/// may still start with arbitrary bits.
+fn carried_remainder(ops: &[Op], bi: usize, v: V, lo: V, d: V) -> Option<u32> {
+    let Op::Const(den @ 3..=0x7fff_ffff) = ops[d as usize] else {
+        return None;
+    };
+    let Op::Bin(Bin::Add, product, offset) = ops[lo as usize] else {
+        return None;
+    };
+    let Op::Bin(Bin::Mul, input, scale) = ops[product as usize] else {
+        return None;
+    };
+    let (Op::Param(k), Op::Const(a), Op::Const(b)) = (
+        &ops[input as usize],
+        &ops[scale as usize],
+        &ops[offset as usize],
+    ) else {
+        return None;
+    };
+    if den.is_power_of_two() || u64::from(den - 1) * u64::from(*a) + u64::from(*b) > i32::MAX as u64
+    {
+        return None;
+    }
+    ops.iter().any(|op| {
+        matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi && e.args[*k as usize] == v)
+    }).then_some(den)
+}
+
 impl Lx<'_> {
+    /// For positive non-powers of two, m = ceil(2^p / d) is strictly
+    /// between 2^31 and 2^32. Its product with any signed dword fits i64.
+    /// The quotient error is strictly below 2^31 / 2^p < 1/d, so it
+    /// cannot cross an integer except at an exact negative multiple.
+    /// Arithmetic shift rounds down, and adding the input sign bit
+    /// therefore gives truncation toward zero even for exact multiples.
+    fn constant_div32(&mut self, me: &str, part: DivPart, x: &str, d: u32) {
+        if part == DivPart::Ok {
+            let _ = writeln!(self.body, "  {me} = add i32 0, 1");
+            return;
+        }
+        let shift = 32 + d.ilog2();
+        let m = (1u64 << shift).div_ceil(u64::from(d));
+        let _ = writeln!(
+            self.body,
+            "  {me}x = sext i32 {x} to i64
+  {me}prod = mul nsw i64 {me}x, {m}
+  {me}high = ashr i64 {me}prod, {shift}
+  {me}base = trunc i64 {me}high to i32
+  {me}sign = lshr i32 {x}, 31"
+        );
+        if part == DivPart::Quot {
+            let _ = writeln!(self.body, "  {me} = add i32 {me}base, {me}sign");
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}quot = add i32 {me}base, {me}sign
+  {me}scaled = mul i32 {me}quot, -{d}
+  {me} = add i32 {me}scaled, {x}"
+            );
+        }
+    }
+
     /// CDQ sign-extends the low half. The only quotient overflow is
     /// INT_MIN / -1. Never feed that pair or zero to sdiv or srem:
     /// on the exceptional path keep the old wrapped quotient and zero
     /// remainder. LLVM can share the guard with the DivError branch.
-    pub(super) fn signed_div32(&mut self, me: &str, part: DivPart, lo: V, d: V) {
+    pub(super) fn signed_div32(&mut self, me: &str, v: V, part: DivPart, lo: V, d: V) {
         let x = self.val(lo);
         if let Some(source) = self.divisor_source {
-            // Use exactly the SSA value tested on entry to the copy.
-            let d = self.val_at(source, d);
+            // Use exactly the SSA value tested on the dominating edge.
+            let d = match source {
+                Checked::Copy(block) => self.val_at(block, d),
+                Checked::Input(k) => format!("%b{}_p{k}", self.bi),
+            };
             let op = match part {
                 DivPart::Quot => "sdiv",
                 DivPart::Rem => "srem",
-                DivPart::Ok => unreachable!("loop_copy replaced the fault predicate"),
+                DivPart::Ok => {
+                    let _ = writeln!(self.body, "  {me} = add i32 0, 1");
+                    return;
+                }
             };
             let _ = writeln!(self.body, "  {me} = {op} i32 {x}, {d}");
+            return;
+        }
+        if let Some(den) = self.repeated_divisor
+            && matches!(self.r.blocks[self.bi].ops[d as usize], Op::Const(n) if n == den)
+        {
+            self.constant_div32(me, part, &x, den);
+            return;
+        }
+        if part == DivPart::Rem
+            && let Some(den) = carried_remainder(&self.r.blocks[self.bi].ops, self.bi, v, lo, d)
+        {
+            // Both operations are defined for a positive denominator.
+            // Test the actual wrapping result, including on the first trip.
+            let _ = writeln!(
+                self.body,
+                "  {me}sign = icmp sge i32 {x}, 0
+  {me}pos = urem i32 {x}, {den}
+  {me}neg = srem i32 {x}, {den}
+  {me} = select i1 {me}sign, i32 {me}pos, i32 {me}neg"
+            );
             return;
         }
         let d = self.val(d);
@@ -297,6 +424,9 @@ impl Lx<'_> {
         let low = self.val(b.q);
         let rem = self.val(b.rem);
         let (hi, lo, d) = (self.val(a.low), self.val(b.low), self.val(a.divisor));
+        // The successful first check proves a nonzero u32 divisor.
+        // With a zero high limb the quotient and remainder also fit in
+        // u32. Keep each pair together so one native DIV produces both.
         let _ = writeln!(
             self.body,
             "  %{name}h = zext i32 {hi} to i64
@@ -304,8 +434,26 @@ impl Lx<'_> {
   %{name}l = zext i32 {lo} to i64
   %{name}x = or i64 %{name}s, %{name}l
   %{name}d = zext i32 {d} to i64
-  %{name}q = udiv i64 %{name}x, %{name}d
-  %{name}r = urem i64 %{name}x, %{name}d
+  %{name}small = icmp ule i64 %{name}x, 4294967295
+  br i1 %{name}small, label %{name}short, label %{name}divide
+{name}short:
+  %{name}n = trunc i64 %{name}x to i32
+  %{name}d32 = trunc i64 %{name}d to i32
+  %{name}q32 = udiv i32 %{name}n, %{name}d32
+  %{name}r32 = urem i32 %{name}n, %{name}d32
+  %{name}shortq = zext i32 %{name}q32 to i64
+  %{name}shortr = zext i32 %{name}r32 to i64
+  br label %{name}done
+{name}divide:
+  %{name}bigq = udiv i64 %{name}x, %{name}d
+  %{name}bigr = urem i64 %{name}x, %{name}d
+  br label %{name}done"
+        );
+        self.label(format!("{name}done"));
+        let _ = writeln!(
+            self.body,
+            "  %{name}q = phi i64 [ %{name}shortq, %{name}short ], [ %{name}bigq, %{name}divide ]
+  %{name}r = phi i64 [ %{name}shortr, %{name}short ], [ %{name}bigr, %{name}divide ]
   %{name}up = lshr i64 %{name}q, 32
   %{name}high = trunc i64 %{name}up to i32
   {ok} = add i32 0, 1
@@ -373,6 +521,67 @@ impl Lx<'_> {
         self.ops(a.fault..ops.len(), None);
         Some(())
     }
+}
+
+/// All divide errors in a mixed x87 self-loop can be excluded together
+/// when their predicates test CDQ/IDIV with the same incoming register.
+/// Follow only success arms whose earlier errors have already been proved
+/// impossible. A guest load is never a substitute for the register.
+pub(super) fn x87_divisor(r: &Region, i: usize) -> Option<u32> {
+    let b = &r.blocks[i];
+    let ops = &b.ops;
+    if r.split
+        || r.slots != 0
+        || !r.entries.contains(&(b.pc, i as B))
+        || !ops.iter().any(|op| matches!(op, Op::X87(_)))
+        || !ops
+            .iter()
+            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == i))
+    {
+        return None;
+    }
+    let mut divisor = None;
+    let mut flags = Vec::new();
+    for op in ops {
+        match *op {
+            Op::Div {
+                signed, hi, lo, d, ..
+            } => {
+                let Op::Bin(Bin::ShrS, x, n) = ops[hi as usize] else {
+                    return None;
+                };
+                let Op::Param(k) = ops[normal(ops, d, &flags) as usize] else {
+                    return None;
+                };
+                if !signed
+                    || x != lo
+                    || !matches!(ops[n as usize], Op::Const(31))
+                    || *divisor.get_or_insert(k) != k
+                {
+                    return None;
+                }
+            }
+            Op::DivError { bad, op, .. } => {
+                let Op::Eqz(ok) = ops[bad as usize] else {
+                    return None;
+                };
+                if op != 0x104
+                    || !matches!(
+                        ops[ok as usize],
+                        Op::Div {
+                            part: DivPart::Ok,
+                            ..
+                        }
+                    )
+                {
+                    return None;
+                }
+                flags.push(bad);
+            }
+            _ => {}
+        }
+    }
+    divisor
 }
 
 /// A read-only self-loop can keep its divide-error edges outside the

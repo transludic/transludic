@@ -1,3 +1,24 @@
+/// A level's text, width and style are constant. ColoredString decides
+/// whether to emit ANSI escapes each time it is displayed, so a change
+/// to the terminal color override still takes effect immediately.
+#[cfg(not(target_family = "wasm"))]
+fn label(level: log::Level) -> &'static colored::ColoredString {
+    use colored::{ColoredString, Colorize};
+    use log::Level::*;
+    use std::sync::LazyLock;
+
+    static LABELS: LazyLock<[ColoredString; 5]> = LazyLock::new(|| {
+        [
+            format!("{Error:<5}").red(),
+            format!("{Warn:<5}").yellow(),
+            format!("{Info:<5}").cyan(),
+            format!("{Debug:<5}").purple(),
+            format!("{Trace:<5}").normal(),
+        ]
+    });
+    &LABELS[level as usize - 1]
+}
+
 struct Logger {}
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -14,15 +35,7 @@ impl log::Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        use colored::Colorize;
-        use log::Level::*;
-        let level = match record.level() {
-            Error => format!("{:<5}", record.level()).red(),
-            Warn => format!("{:<5}", record.level()).yellow(),
-            Info => format!("{:<5}", record.level()).cyan(),
-            Debug => format!("{:<5}", record.level()).purple(),
-            Trace => format!("{:<5}", record.level()).normal(),
-        };
+        let level = label(record.level());
         println!(
             "{} {}:{} {}",
             level,
@@ -57,4 +70,27 @@ static LOGGER: Logger = Logger {};
 pub fn init() {
     log::set_logger(&LOGGER).unwrap();
     log::set_max_level(log::LevelFilter::Debug);
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn cached_labels_follow_color_override() {
+    use colored::{Colorize, control};
+    use log::Level::*;
+
+    for enable in [false, true, false] {
+        control::set_override(enable);
+        for level in [Error, Warn, Info, Debug, Trace] {
+            let text = format!("{level:<5}");
+            let expected = match level {
+                Error => text.red(),
+                Warn => text.yellow(),
+                Info => text.cyan(),
+                Debug => text.purple(),
+                Trace => text.normal(),
+            };
+            assert_eq!(expected.to_string(), label(level).to_string());
+        }
+    }
+    control::unset_override();
 }

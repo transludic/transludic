@@ -1,0 +1,117 @@
+reference	view	family	slower	AM_share_pct	log_share_pct	AM_penalty	GM_factor	largest
+rust	ranked	Quake assembly	1	65.49168392	60.49685447	0.05700065624	1.042125713	qbench_asm
+rust	ranked	Array and matrix loops	25	25.10601162	28.38342586	0.02185100538	1.019547851	Misc-C++__oopack_v1p8
+rust	ranked	Floating point and math	6	4.055060558	4.792497661	0.003529320046	1.003274127	Shootout-C++__moments
+rust	ranked	Copy-heavy ray tracer	1	2.291704049	2.560364822	0.001994583539	1.001747852	Misc-C++__Large-ray
+rust	ranked	Containers, strings and allocation	4	1.772625105	2.173055459	0.001542803425	1.001483257	Shootout-C++__strcat
+rust	ranked	Other	6	1.282914756	1.593801723	0.001116584253	1.001087662	Misc__ReedSolomon
+rust	all_positive	Quake assembly	1	60.95129421	55.7391496	0.05025501645	1.037049266	qbench_asm
+rust	all_positive	Array and matrix loops	29	29.11645045	32.633593	0.02400683554	1.021527508	Misc-C++__oopack_v1p8
+rust	all_positive	Floating point and math	6	3.773932419	4.415597247	0.003111649034	1.002886098	Shootout-C++__moments
+rust	all_positive	Other	7	2.375764475	2.850494218	0.001958844095	1.001862172	Misc__revertBits
+rust	all_positive	Copy-heavy ray tracer	1	2.132825412	2.359007903	0.00175853815	1.001540847	Misc-C++__Large-ray
+rust	all_positive	Containers, strings and allocation	4	1.649733032	2.002158036	0.001360223138	1.001307609	Shootout-C++__strcat
+rust	whole	Quake assembly	1	69.44230514	64.58889918	0.05021716196	1.037028035	qbench_asm
+rust	whole	Array and matrix loops	30	20.93855584	23.90194884	0.0151417043	1.013546027	Misc-C++__oopack_v1p8
+rust	whole	Floating point and math	6	3.924653868	4.717401138	0.002838111127	1.002659091	Shootout-C++__moments
+rust	whole	Copy-heavy ray tracer	1	2.428654041	2.731995487	0.001756279736	1.001539103	Misc-C++__Large-ray
+rust	whole	Containers, strings and allocation	3	1.797383159	2.21952327	0.00129977657	1.001250215	Shootout-C++__strcat
+rust	whole	Other	7	1.468447948	1.840232086	0.001061907267	1.001036457	Misc__ReedSolomon
+rust	matched	Array and matrix loops	25	72.75351123	71.85105257	0.02342302016	1.020968817	Misc-C++__oopack_v1p8
+rust	matched	Floating point and math	6	11.7509662	12.13193936	0.003783227963	1.003510089	Shootout-C++__moments
+rust	matched	Copy-heavy ray tracer	1	6.64101964	6.48142012	0.002138078758	1.001873715	Misc-C++__Large-ray
+rust	matched	Containers, strings and allocation	4	5.136805576	5.500968164	0.001653796477	1.001590051	Shootout-C++__strcat
+rust	matched	Other	6	3.71769736	4.034619781	0.001196914056	1.001165957	Misc__ReedSolomon
+rust	matched_positive	Array and matrix loops	29	74.56444423	73.73015363	0.02551669941	1.022896826	Misc-C++__oopack_v1p8
+rust	matched_positive	Floating point and math	6	9.664679899	9.976304582	0.003307350231	1.003067892	Shootout-C++__moments
+rust	matched_positive	Other	7	6.084105548	6.440215657	0.002082041837	1.001979406	Misc__revertBits
+rust	matched_positive	Copy-heavy ray tracer	1	5.461961847	5.329784407	0.001869138033	1.001637834	Misc-C++__Large-ray
+rust	matched_positive	Containers, strings and allocation	4	4.224808477	4.523541724	0.001445771763	1.001389905	Shootout-C++__strcat
+vc71	ranked	Quake assembly	1	35.92415618	26.44114838	0.1828092924	1.092537141	qbench_asm
+vc71	ranked	Array and matrix loops	28	11.65918328	14.61717548	0.05933074766	1.050142599	Polybench__gramschmidt
+vc71	ranked	Calls, recursion and dispatch	13	9.576794883	10.53333348	0.04873397965	1.035885595	Stanford__Perm
+vc71	ranked	Containers, strings and allocation	11	9.445087365	10.35668142	0.04806375213	1.035273276	Shootout-C++__strcat
+vc71	ranked	Quake III	1	9.390145269	10.79694219	0.04778416517	1.036800001	q3
+vc71	ranked	Floating point and math	8	7.587272494	7.303937346	0.03860978416	1.024748705	Misc__perlin
+vc71	ranked	Quake C	1	6.18158072	7.716019345	0.03145656064	1.026163119	qbench
+vc71	ranked	Doom 3 SIMD	1	5.711541071	7.222429463	0.02906464321	1.024469171	d3simd
+vc71	ranked	Copy-heavy ray tracer	1	1.821375794	1.743362776	0.009268538373	1.005852365	Misc-C++__Large-ray
+vc71	ranked	Dhrystone	2	1.66193277	1.797656542	0.00845717161	1.006035175	Dhrystone__fldry
+vc71	ranked	Other	7	1.040930172	1.471313581	0.005297040445	1.004936862	CoyoteBench__lpbench
+vc71	all_positive	Other	13	35.38971085	16.7918803	0.2676371546	1.067122304	Misc__revertBits
+vc71	all_positive	Quake assembly	1	21.42269586	20.27297257	0.1620106304	1.081591406	qbench_asm
+vc71	all_positive	Array and matrix loops	36	11.21628916	17.34263319	0.08482396845	1.069398542	Polybench__durbin
+vc71	all_positive	Containers, strings and allocation	12	6.966752657	9.469485109	0.05268655249	1.037315577	Shootout-C++__spellcheck
+vc71	all_positive	Calls, recursion and dispatch	13	5.710941771	8.076123536	0.04318939514	1.03173873	Stanford__Perm
+vc71	all_positive	Quake III	1	5.599636779	8.278237754	0.04234764338	1.032545817	q3
+vc71	all_positive	Floating point and math	8	4.524527458	5.600079064	0.03421705422	1.021902385	Misc__perlin
+vc71	all_positive	Quake C	1	3.686269568	5.916030812	0.02787767051	1.023152298	qbench
+vc71	all_positive	Doom 3 SIMD	1	3.405970252	5.537585293	0.02575788739	1.021655339	d3simd
+vc71	all_positive	Copy-heavy ray tracer	1	1.086143248	1.336672115	0.008214034007	1.005184804	Misc-C++__Large-ray
+vc71	all_positive	Dhrystone	2	0.9910623954	1.378300263	0.007494978433	1.005346706	Dhrystone__fldry
+vc71	whole	Quake assembly	1	41.20741998	31.07457233	0.1585255773	1.080129208	qbench_asm
+vc71	whole	Quake III	1	10.8681394	12.7502042	0.04180989914	1.032132408	q3
+vc71	whole	Containers, strings and allocation	8	8.496111321	9.664877377	0.03268467068	1.02426347	Shootout-C++__lists
+vc71	whole	Calls, recursion and dispatch	12	8.284955326	9.867607564	0.03187235033	1.024778675	Shootout__methcall
+vc71	whole	Quake C	1	7.052353803	9.003039133	0.02713051335	1.022583323	qbench
+vc71	whole	Floating point and math	5	7.050919805	6.631065048	0.02712499673	1.016584418	Misc__perlin
+vc71	whole	Doom 3 SIMD	1	6.612178766	8.530326898	0.02543715322	1.021384979	d3simd
+vc71	whole	Array and matrix loops	9	5.887685172	7.454673767	0.02265001524	1.018663389	Adobe-C++__loop_unroll
+vc71	whole	Copy-heavy ray tracer	1	2.072920661	2.035841881	0.007974557607	1.005062691	Misc-C++__Large-ray
+vc71	whole	Dhrystone	2	1.732461329	1.924126979	0.006664805331	1.004784217	Dhrystone__fldry
+vc71	whole	Other	5	0.7348544314	1.063664831	0.002826996279	1.002641911	BenchmarkGame__fannkuch
+vc71	matched	Array and matrix loops	28	18.19591063	19.8714025	0.06363007721	1.05387234	Polybench__gramschmidt
+vc71	matched	Calls, recursion and dispatch	13	14.94603007	14.31960022	0.05226542745	1.038535494	Stanford__Perm
+vc71	matched	Containers, strings and allocation	11	14.74048066	14.07944958	0.05154663272	1.037877138	Shootout-C++__strcat
+vc71	matched	Quake III	1	14.65473525	14.67796458	0.05124678583	1.039518702	q3
+vc71	matched	Floating point and math	8	11.84108088	9.929379245	0.0414075946	1.026565709	Misc__perlin
+vc71	matched	Quake C	1	9.647287264	10.48958647	0.03373602156	1.028085382	qbench
+vc71	matched	Doom 3 SIMD	1	8.913719635	9.818572889	0.03117077677	1.026265391	d3simd
+vc71	matched	Copy-heavy ray tracer	1	2.842531109	2.37002446	0.009940171588	1.006277778	Misc-C++__Large-ray
+vc71	matched	Dhrystone	2	2.593696269	2.44383443	0.009070010133	1.00647392	Dhrystone__fldry
+vc71	matched	Other	7	1.624528231	2.000185632	0.005680883956	1.005295551	CoyoteBench__lpbench
+vc71	matched_positive	Other	13	45.03808222	21.06171626	0.2846841071	1.071547136	Misc__revertBits
+vc71	matched_positive	Array and matrix loops	36	14.27420969	21.75251448	0.09022676899	1.073978562	Polybench__durbin
+vc71	matched_positive	Containers, strings and allocation	12	8.866113102	11.87738389	0.05604238385	1.039738996	Shootout-C++__spellcheck
+vc71	matched_positive	Calls, recursion and dispatch	13	7.26792785	10.12971861	0.04594031203	1.033794096	Stanford__Perm
+vc71	matched_positive	Quake III	1	7.126277543	10.38322639	0.04504494551	1.034654322	q3
+vc71	matched_positive	Floating point and math	8	5.758058905	7.024066046	0.03639648443	1.023313582	Misc__perlin
+vc71	matched_positive	Quake C	1	4.691265002	7.420357942	0.02965331831	1.024644995	qbench
+vc71	matched_positive	Doom 3 SIMD	1	4.334547093	6.945681372	0.02739851716	1.02305044	d3simd
+vc71	matched_positive	Copy-heavy ray tracer	1	1.382260768	1.676560833	0.008737220886	1.005515956	Misc-C++__Large-ray
+vc71	matched_positive	Dhrystone	2	1.261257823	1.728774178	0.007972365594	1.005688228	Dhrystone__fldry
+clang	ranked	Dhrystone	2	29.25268662	9.253260223	0.4946371682	1.063129143	Dhrystone__fldry
+clang	ranked	Array and matrix loops	29	26.42303687	36.17214671	0.4467902831	1.270363705	Stanford__FloatMM
+clang	ranked	Floating point and math	18	16.0294116	18.93209933	0.2710432332	1.133430252	Misc__perlin
+clang	ranked	Containers, strings and allocation	11	15.85330265	16.49228003	0.2680653859	1.115282347	Shootout-C++__lists
+clang	ranked	Calls, recursion and dispatch	14	6.557499518	10.95596891	0.1108815417	1.075172541	Stanford__Towers
+clang	ranked	Other	10	3.017141806	5.56645332	0.05101721078	1.03751233	CoyoteBench__huffbench
+clang	ranked	Copy-heavy ray tracer	1	2.866920934	2.627791473	0.04847710813	1.017536612	Misc-C++__Large-ray
+clang	all_positive	Array and matrix loops	42	36.80372147	47.05332094	0.5854625294	1.360015808	Stanford__FloatMM
+clang	all_positive	Dhrystone	2	24.82715137	7.479403126	0.3949428553	1.050092605	Dhrystone__fldry
+clang	all_positive	Containers, strings and allocation	12	13.83249899	14.01123818	0.2200432326	1.095887236	Shootout-C++__lists
+clang	all_positive	Floating point and math	18	13.60437875	15.30280133	0.2164143645	1.105176157	Misc__perlin
+clang	all_positive	Calls, recursion and dispatch	14	5.565438664	8.85570125	0.08853332401	1.059579941	Stanford__Towers
+clang	all_positive	Other	11	2.933616132	5.173493342	0.04666708291	1.034387118	CoyoteBench__huffbench
+clang	all_positive	Copy-heavy ray tracer	1	2.43319463	2.124041828	0.03870652819	1.013977528	Misc-C++__Large-ray
+clang	whole	Array and matrix loops	44	43.13315653	48.33682394	0.9322299038	1.497230118	Polybench__jacobi-1d
+clang	whole	Dhrystone	2	18.08474353	5.837492999	0.3908626235	1.049951098	Dhrystone__fldry
+clang	whole	Containers, strings and allocation	16	13.21710458	13.86292097	0.2856591338	1.122722605	Shootout-C++__lists
+clang	whole	Floating point and math	19	10.39728352	12.40210266	0.2247147993	1.109110862	Misc__perlin
+clang	whole	Other	18	9.183792991	10.85041438	0.1984878257	1.094833101	Shootout__hello
+clang	whole	Calls, recursion and dispatch	14	4.192409267	7.04763719	0.09060986031	1.060614442	Stanford__Towers
+clang	whole	Copy-heavy ray tracer	1	1.791509588	1.662607863	0.03871960564	1.01397974	Misc-C++__Large-ray
+clang	matched	Dhrystone	2	36.5408446	12.0236319	0.5924142829	1.076072172	Dhrystone__fldry
+clang	matched	Containers, strings and allocation	11	19.80307231	21.42997165	0.3210550552	1.139597785	Shootout-C++__lists
+clang	matched	Array and matrix loops	20	19.63512958	29.18212596	0.3183323029	1.19476123	Adobe-C++__loop_unroll
+clang	matched	Floating point and math	12	8.479639341	12.48059546	0.1374751874	1.079074792	Stanford__Oscar
+clang	matched	Calls, recursion and dispatch	14	8.191267145	14.23612155	0.132799986	1.090688144	Stanford__Towers
+clang	matched	Other	10	3.76884733	7.233016697	0.06110200825	1.045092489	CoyoteBench__huffbench
+clang	matched	Copy-heavy ray tracer	1	3.581199692	3.414536781	0.05805979229	1.021039386	Misc-C++__Large-ray
+clang	matched_positive	Dhrystone	2	32.39125245	10.10847635	0.4806380031	1.061288819	Dhrystone__fldry
+clang	matched_positive	Array and matrix loops	28	27.78222212	38.63132849	0.4122468492	1.25524247	Adobe-C++__loop_unroll
+clang	matched_positive	Containers, strings and allocation	12	18.04685362	18.93630647	0.2677884624	1.117877749	Shootout-C++__lists
+clang	matched_positive	Floating point and math	12	7.516688286	10.49265356	0.1115364728	1.063690808	Stanford__Oscar
+clang	matched_positive	Calls, recursion and dispatch	14	7.261063745	11.96855486	0.1077433849	1.072969243	Stanford__Towers
+clang	matched_positive	Other	11	3.827402479	6.992019846	0.05679295939	1.042003217	CoyoteBench__huffbench
+clang	matched_positive	Copy-heavy ray tracer	1	3.174517299	2.870660428	0.0471051145	1.017036089	Misc-C++__Large-ray

@@ -221,6 +221,38 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
 }
 
 #[test]
+fn machine_passes_only_change_native_x86_llc() {
+    for (mark, flag) in [
+        (
+            "!tc.load.branch.chain = !{}",
+            "-tail-dup-placement-threshold=4",
+        ),
+        (
+            "br label %b1, !llvm.loop !10, !tc.move.reduction !{}",
+            "-x86-cmov-converter=false",
+        ),
+    ] {
+        let mark = mark.as_bytes();
+        for mut base in [cfg(), cfg().native_sse()] {
+            assert!(base.for_module(b"br label %next", false).is_none());
+            let tuned = base.for_module(mark, false).unwrap();
+            assert_eq!(tuned.opt_args, base.opt_args);
+            assert_eq!(tuned.llc_args.last().unwrap(), flag);
+            assert_ne!(
+                object_key(&base.key(), mark),
+                object_key(&tuned.key(), mark)
+            );
+            base.enable_thinlto();
+            assert!(base.for_module(mark, false).is_none());
+        }
+        for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+            let other = Config::for_target(target, "", String::new());
+            assert!(other.for_module(mark, false).is_none());
+        }
+    }
+}
+
+#[test]
 fn unswitch_only_scoped_frames_and_key_the_pass() {
     let ir = b"br i1 %b4_separate, label %b6_scoped, label %b6_ordered, !prof !5";
     let pass = "-enable-nontrivial-unswitch";
@@ -803,5 +835,44 @@ fn retain_the_dot_seed_only_in_marked_modules() {
     for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(ir, false).is_none());
+    }
+}
+
+#[test]
+fn late_strength_reduction_is_scoped_and_keyed() {
+    let product = "  %z = mul i32 %x, %y\n";
+    let sparse = product.repeat(15);
+    let split = format!("{sparse}b2:\n{product}");
+    let constant = format!("{sparse}  %z = mul i32 %x, 7\n");
+    let dense = product.repeat(16);
+    for mut base in [cfg(), cfg().native_sse()] {
+        for thin in [false, true] {
+            if thin {
+                base.enable_thinlto();
+            }
+            for text in [&sparse, &split, &constant] {
+                assert!(base.for_module(text.as_bytes(), false).is_none());
+            }
+            let tuned = base.for_module(dense.as_bytes(), false).unwrap();
+            assert!(tuned.opt_args[0].ends_with(",slsr)"));
+            assert_eq!(tuned.opt_args[1..], base.opt_args[1..]);
+            assert_eq!(tuned.llc_args, base.llc_args);
+            assert_ne!(
+                object_key(&base.key(), dense.as_bytes()),
+                object_key(&tuned.key(), dense.as_bytes())
+            );
+            let scoped = format!("{dense}br i1 %serial, label %b2_scoped, label %b2_ordered");
+            let both = base.for_module(scoped.as_bytes(), false).unwrap();
+            assert_eq!(both.opt_args[0], tuned.opt_args[0]);
+            assert!(
+                both.opt_args
+                    .iter()
+                    .any(|a| a == "-enable-nontrivial-unswitch")
+            );
+        }
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(dense.as_bytes(), false).is_none());
     }
 }

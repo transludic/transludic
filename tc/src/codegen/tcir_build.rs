@@ -61,6 +61,32 @@ pub struct Config {
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
 
+/// Late straight-line strength reduction can share address products
+/// after the main pipeline has simplified guest register arithmetic.
+/// Reserve it for blocks with many variable strides. Running it on
+/// sparse products can increase register pressure in unrelated loops.
+pub fn product_pipeline(ir: &str) -> Option<&'static str> {
+    const MIN_PRODUCTS: usize = 16;
+    let mul = " = mul i32 %";
+    ir.match_indices(mul).nth(MIN_PRODUCTS - 1)?;
+    let mut products = 0;
+    for line in ir.lines() {
+        if !line.starts_with(' ') {
+            products = 0;
+        } else if let Some((_, operands)) = line.split_once(mul)
+            && operands.contains(", %")
+        {
+            products += 1;
+            if products == MIN_PRODUCTS {
+                return Some(
+                    "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg,slsr)",
+                );
+            }
+        }
+    }
+    None
+}
+
 /// A Fixed frame guard selects scoped or ordered memory accesses. Move
 /// its invariant branch outside the loop so that LICM can promote the
 /// scoped accumulators separately from the volatile ordered accesses.
@@ -76,6 +102,22 @@ pub fn frame_pass(ir: &str) -> Option<&'static str> {
 pub fn dot_pass(ir: &str) -> Option<&'static str> {
     ir.contains("!tc.nested.dot ")
         .then_some("-rotation-max-header-size=0")
+}
+
+/// A join containing a store, load, comparison and branch fits LLVM's
+/// aggressive placement limit. Duplicating that short tail removes a
+/// jump per test, at the cost of a little more code on the other arm.
+pub fn placement_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.load.branch.chain ")
+        .then_some("-tail-dup-placement-threshold=4")
+}
+
+/// Unrolling a conditional reduction makes a long chain of CMOVs. The
+/// x86 backend otherwise turns each select back into a data-dependent
+/// branch, including for min/max intrinsics formed during optimization.
+pub fn reduction_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.move.reduction ")
+        .then_some("-x86-cmov-converter=false")
 }
 
 impl Config {
@@ -158,15 +200,27 @@ impl Config {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
+        let pipeline = product_pipeline(text);
         let passes = [frame_pass(text), dot_pass(text)];
+        let machine = if self.llc_args.is_empty() {
+            [None, None]
+        } else {
+            [placement_pass(text), reduction_pass(text)]
+        };
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if passes.iter().all(Option::is_none) && !residuals {
+        if pipeline.is_none() && passes.iter().chain(&machine).all(Option::is_none) && !residuals {
             return None;
         }
         let mut cfg = self.clone();
+        if let Some(pipeline) = pipeline {
+            cfg.opt_args[0] = pipeline.to_owned();
+        }
         for flag in passes.into_iter().flatten() {
             cfg.opt_args.push(flag.into());
+        }
+        for flag in machine.into_iter().flatten() {
+            cfg.llc_args.push(flag.into());
         }
         if !residuals {
             return Some(cfg);

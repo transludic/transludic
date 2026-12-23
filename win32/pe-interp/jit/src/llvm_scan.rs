@@ -1,6 +1,9 @@
-//! Recognize zero-terminated byte scans and pairs of word scans. Only accelerate
-//! edges entering a scan or a copy. A side entry still runs the scalar loop.
+//! Recognize zero-terminated scans, pairs of word scans, and byte copies.
+//! Only accelerate edges with a checked prefix. Keep scalar side entries.
 use super::*;
+
+#[path = "llvm_bounded_copy.rs"]
+mod bounded;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
@@ -102,14 +105,152 @@ fn scan(block: &Block, to: B) -> Option<(u32, Option<u32>)> {
     Some((ptr, copy))
 }
 
+/// Vectorize a word-at-a-time sentinel test. Every skipped iteration
+/// overwrites the scratch registers using only its own input word, so a
+/// scalar iteration at the first candidate restores all observable state.
+fn word_test(block: &Block, to: B, t: &str) -> Option<(usize, String)> {
+    let [
+        body @ ..,
+        Op::BrIf(cond, Target::Block(back)),
+        Op::Br(Target::Block(exit)),
+    ] = &block.ops[..]
+    else {
+        return None;
+    };
+    if back.to != to
+        || exit.to == to
+        || back.poll.is_some()
+        || exit.poll.is_some()
+        || back.args != exit.args
+        || body.len() > 48
+    {
+        return None;
+    }
+    let test = match body[*cond as usize] {
+        Op::Eqz(v) => v,
+        Op::Bin(Bin::Eq, v, z) if matches!(body[z as usize], Op::Const(0)) => v,
+        _ => return None,
+    };
+    let (load, addr) = body.iter().enumerate().find_map(|(i, op)| match op {
+        Op::Load { addr, size: 4, .. } => Some((i, *addr)),
+        _ => None,
+    })?;
+    let Op::Param(k) = body[addr as usize] else {
+        return None;
+    };
+    let ptr = k as usize;
+    let step = back.args[ptr];
+    let Op::Bin(Bin::Add, x, y) = body[step as usize] else {
+        return None;
+    };
+    if !matches!(body[x as usize], Op::Param(r) if r == k)
+        || !matches!(body[y as usize], Op::Const(4))
+    {
+        return None;
+    }
+    // Give vector names only to expressions of constants and the one
+    // load. No instruction may observe a previous iteration's scratch.
+    let mut values = vec![None; body.len()];
+    let mut code = String::new();
+    for (i, op) in body.iter().enumerate() {
+        if i as V == *cond || i as V == step {
+            continue;
+        }
+        let val = match *op {
+            Op::Param(_) => continue,
+            Op::Const(c) => format!("splat (i32 {})", c as i32),
+            Op::Load { .. } if i == load => format!("{t}words"),
+            Op::Bin(op, a, b) => {
+                let name = match op {
+                    Bin::And => "and",
+                    Bin::Or => "or",
+                    Bin::Xor => "xor",
+                    Bin::Sub => "sub",
+                    Bin::Add => "add",
+                    _ => return None,
+                };
+                let (a, b) = (values[a as usize].as_ref()?, values[b as usize].as_ref()?);
+                let dst = format!("{t}v{i}");
+                let _ = writeln!(code, "  {dst} = {name} <8 x i32> {a}, {b}");
+                dst
+            }
+            _ => return None,
+        };
+        values[i] = Some(val);
+    }
+    for (k, &v) in back.args.iter().enumerate() {
+        if k != ptr
+            && values[v as usize].is_none()
+            && !matches!(body[v as usize], Op::Param(r) if r as usize == k)
+        {
+            return None;
+        }
+    }
+    let bits = values[test as usize].as_ref()?;
+    let _ = writeln!(
+        code,
+        "  {t}clear = icmp eq <8 x i32> {bits}, zeroinitializer"
+    );
+    Some((ptr, code))
+}
+
 impl Lx<'_> {
+    fn word_prefix(&mut self, to: B, args: &mut [String]) {
+        let tag = format!("{}_wordscan", self.cur);
+        let t = format!("%{tag}");
+        let Some((ptr, test)) = word_test(&self.r.blocks[self.bi], to, &t) else {
+            return;
+        };
+        let p = &args[ptr];
+        let start = &self.cur;
+        // Probe at most once per aligned group. Short strings and
+        // scalar tails normally miss this gate. Leave the final group
+        // of a guest page scalar, including a possible guard boundary
+        // when the guest allocation starts just inside a host page.
+        let _ = writeln!(
+            self.body,
+            r#"  {t}align = and i32 {p}, 31
+  {t}ready = icmp eq i32 {t}align, 0
+  br i1 {t}ready, label {t}check, label {t}done
+{tag}check:
+  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}serial = icmp eq i8 {t}mode, 0
+  br i1 {t}serial, label {t}, label {t}done
+{tag}:
+  {t}at = phi i32 [ {p}, {t}check ], [ {t}next, {t}read ]
+  {t}off = and i32 {t}at, 4095
+  {t}safe = icmp ule i32 {t}off, 4032
+  br i1 {t}safe, label {t}read, label {t}stop
+{tag}read:
+  {t}addr = zext i32 {t}at to i64
+  {t}p = getelementptr i8, ptr %mem, i64 {t}addr
+  {t}words = load <8 x i32>, ptr {t}p, align 1, !tbaa !4
+{test}  {t}bits = bitcast <8 x i1> {t}clear to i8
+  {t}all = icmp eq i8 {t}bits, -1
+  {t}next = add i32 {t}at, 32
+  br i1 {t}all, label {t}, label {t}stop
+{tag}stop:
+  br label {t}done
+{tag}done:
+  {t}resume = phi i32 [ {t}at, {t}stop ], [ {p}, {t}check ], [ {p}, %{start} ]"#
+        );
+        args[ptr] = format!("{t}resume");
+        self.cur = format!("{tag}done");
+    }
+
     pub(super) fn scan_prefix(&mut self, to: B, args: &mut [String]) {
-        if self.tc.is_none() || to as usize == self.bi {
+        if self.tc.is_none() {
+            return;
+        }
+        if to as usize == self.bi {
+            self.word_prefix(to, args);
             return;
         }
         let Some((ptr, copy)) = scan(&self.r.blocks[to as usize], to) else {
             if let Some(p) = pair(self.r, self.bi as B, to) {
                 self.pair_prefix(p, args);
+            } else {
+                bounded::prefix(self, to, args);
             }
             return;
         };
