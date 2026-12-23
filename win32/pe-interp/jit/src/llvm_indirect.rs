@@ -521,7 +521,7 @@ impl Lx<'_> {
 
     // A dispatch miss can observe and change the complete Context. Move
     // all private guest state to the CPU before it and reload on return.
-    fn dispatch_state(&mut self, into: bool, tag: &str) {
+    pub(super) fn dispatch_state(&mut self, into: bool, tag: &str) {
         self.private_regs = !into;
         let args: Vec<_> = (0..NP as u32)
             .map(|k| self.load_state(param_off(k)))

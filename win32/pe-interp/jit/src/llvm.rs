@@ -2340,7 +2340,10 @@ impl Lx<'_> {
             && inline.is_some_and(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let defer = self.vmask != 0 && (integer || callback || arithmetic || fast.is_some());
-        let forward = (self.can_forward && integer) || callback || arithmetic;
+        let conditional = self.vmask == 0
+            && c.cont.is_some()
+            && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
+        let forward = (self.can_forward && (integer || conditional)) || callback || arithmetic;
         if forward {
             self.private_regs = true;
             for (k, &v) in c.exit.state.iter().enumerate() {
@@ -2427,10 +2430,19 @@ impl Lx<'_> {
                 None => "tcir_dispatch".to_string(),
             };
             if nested {
+                // The slow call must see a real Context, including the
+                // pushed return address. Copy back even on redirects.
+                let private = self.private_regs;
+                if private {
+                    self.dispatch_state(false, "nested_out");
+                }
                 let _ = writeln!(
                     self.body,
                     "  {me}r = call i32 @tcir_call_nested(ptr %st, i32 {t}, i32 {next}, ptr @{callee})"
                 );
+                if private {
+                    self.dispatch_state(true, "nested_in");
+                }
             } else if self.tail.is_some() {
                 let _ = writeln!(
                     self.body,
@@ -3819,6 +3831,12 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
+    let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let (params, regs) = if guarded_regs {
+        ("ptr %st, ptr %leaf_regs", "%leaf_regs")
+    } else {
+        ("ptr %st", "%st")
+    };
     let mut eargs = Vec::new();
     for k in 0..NP as u32 {
         if let Some(sig) = values {
@@ -3832,7 +3850,7 @@ fn emit_with<'a>(
         let off = param_off(k);
         let _ = writeln!(
             entry,
-            "  %e_p{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
         );
         eargs.push(format!("%e{k}"));
     }
@@ -4140,7 +4158,7 @@ fn emit_with<'a>(
                 .and_then(|(source, copy)| (bi + 1 == copy.blocks.len()).then_some(*source)),
             reusable: &reusable,
             copy_flags: None,
-            private_regs: false,
+            private_regs: guarded_regs,
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             summaries: links.summaries,
@@ -4276,12 +4294,12 @@ fn emit_with<'a>(
                 ("", "")
             };
             format!(
-                "define {link}i64 @t_{0:x}(ptr %st, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
+                "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
                 r.pc
             )
         }
         (true, _) if leaves.iter().any(|l| l.pc == r.pc) => format!(
-            "define internal i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) alwaysinline {{",
+            "define internal i64 @t_{:x}({params}, ptr %mem, i32 %pc_in) alwaysinline {{",
             r.pc
         ),
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),

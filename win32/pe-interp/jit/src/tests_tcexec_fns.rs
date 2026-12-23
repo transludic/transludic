@@ -5238,6 +5238,11 @@ fn tc_inline_leaf_vectors() {
 
 #[test]
 fn tc_inline_guarded_call_entry() {
+    check_guarded_entry(false);
+    check_guarded_entry(true);
+}
+
+fn check_guarded_entry(vector: bool) {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CHILD: u32 = HELPER + SPAN;
@@ -5245,12 +5250,15 @@ fn tc_inline_guarded_call_entry() {
     let caller = install_leaf(
         &mut ctx,
         CODE,
-        b(|a| {
+        b(move |a| {
             let mut again = a.create_label();
             a.set_label(&mut again)?;
             a.call(HELPER as u64)?;
             a.dec(ecx)?;
             a.jnz(again)?;
+            if vector {
+                a.pxor(xmm0, xmm1)?;
+            }
             a.ret()
         }),
     );
@@ -5288,8 +5296,13 @@ fn tc_inline_guarded_call_entry() {
         false,
         &Default::default(),
     );
-    assert!(ll.contains("define internal i64 @t_1000_windows("));
     assert!(ll.contains("define internal i64 @t_1200("));
+    if vector {
+        assert!(ll.contains("call i64 @t_1200(ptr %st, ptr %st,"));
+    } else {
+        assert!(ll.contains("define internal i64 @t_1000_windows("));
+        assert!(ll.contains("call i64 @t_1200(ptr %st, ptr %leaf_regs,"));
+    }
     assert!(ll.contains("call i32 @tcir_call_nested(ptr %st,"));
     let Some(m) = load(
         &ll,

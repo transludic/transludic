@@ -457,6 +457,13 @@ pub(super) fn independent(r: &Region, allow_strings: bool) -> bool {
     })
 }
 
+/// A guarded integer helper can use a separate register frame if its
+/// only possible Context observer is the nested call. Do not change the
+/// signature of a clone with a separate alternate-entry implementation.
+pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
+    guarded(r) && primary_entry(r, leaves).is_none()
+}
+
 /// A private frame lets SROA forward a pure leaf's outputs to the
 /// continuation. Transfer-loop callbacks also have room for x87 state.
 /// Exclude callers with implicit register observers.
@@ -466,7 +473,10 @@ pub(super) fn forwardable(r: &Region, leaves: &[&Region], with_x87: bool) -> Vec
     }
     leaves
         .iter()
-        .filter(|l| (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && eligible(l))
+        .filter(|l| {
+            (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && eligible(l)
+                || vec_mask(r) == 0 && guarded_regs(l, leaves)
+        })
         .map(|l| l.pc)
         .collect()
 }
@@ -533,9 +543,18 @@ impl Lx<'_> {
                 "  {me}deeper = add i32 {me}depth, 1\n  store i32 {me}deeper, ptr {me}dp, align 4, !tbaa !9"
             );
         }
+        let args = if self
+            .leaves
+            .iter()
+            .any(|r| r.pc == pc && guarded_regs(r, self.leaves))
+        {
+            format!("ptr %st, ptr {regs}")
+        } else {
+            format!("ptr {regs}")
+        };
         let call = match expected {
-            Some(ret) => format!("@t_{pc:x}_ret(ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})"),
-            None => format!("@t_{pc:x}(ptr {regs}, ptr %mem, i32 {pc})"),
+            Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
+            None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
         };
         // Copy all physical slots (including stale ones) only on the
         // resolved edge. Inlining removes untouched slots when TOP is known.
