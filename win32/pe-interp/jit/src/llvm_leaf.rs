@@ -517,14 +517,40 @@ pub(super) fn select<'a>(
 /// calling its helper. Its following reloads see that commit, even when
 /// a preceding call has kept its outputs in SSA.
 pub(super) fn independent(r: &Region, allow_strings: bool) -> bool {
+    independent_with(r, allow_strings, false)
+}
+
+fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool {
     r.blocks.iter().all(|b| {
         let mut committed = false;
-        b.ops.iter().all(|op| match op {
+        let mut fault = None;
+        let mut uses = Vec::new();
+        b.ops.iter().enumerate().all(|(i, op)| match op {
             Op::RepStr { .. } if allow_strings => {
                 committed = true;
                 true
             }
-            Op::LoadState(off) if *off <= S_FLAGS => committed,
+            // A divide handler sees all registers, committed on
+            // its exceptional edge. A reload is safe only if the
+            // same fault condition guards its sole use. Otherwise
+            // a normal divide could expose the stale runtime CPU.
+            Op::DivError { bad, .. } if allow_divide => {
+                fault = Some(*bad);
+                if uses.is_empty() {
+                    uses.resize(b.ops.len(), 0usize);
+                    for op in &b.ops {
+                        x87win::inputs(op, |v| uses[v as usize] += 1);
+                    }
+                }
+                true
+            }
+            Op::LoadState(off) if *off <= S_FLAGS => {
+                committed
+                    || fault.is_some()
+                        && uses[i] == 1
+                        && matches!(b.ops.get(i + 1), Some(Op::Select(c, v, _))
+                        if Some(*c) == fault && *v as usize == i)
+            }
             Op::StoreState(off, _) if *off <= S_FLAGS => false,
             Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => false,
             _ => !op.is_helper(),
@@ -542,8 +568,16 @@ pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
 /// A private frame lets SROA forward a pure leaf's outputs to the
 /// continuation. Transfer-loop callbacks also have room for x87 state.
 /// Exclude callers with implicit register observers.
-pub(super) fn forwardable(r: &Region, leaves: &[&Region], with_x87: bool) -> Vec<u32> {
-    if leaves.is_empty() || leaves.iter().any(|l| l.pc == r.pc) || !independent(r, false) {
+pub(super) fn forwardable(
+    r: &Region,
+    leaves: &[&Region],
+    with_x87: bool,
+    allow_divide: bool,
+) -> Vec<u32> {
+    if leaves.is_empty()
+        || leaves.iter().any(|l| l.pc == r.pc)
+        || !independent_with(r, false, allow_divide)
+    {
         return Vec::new();
     }
     leaves
@@ -569,12 +603,19 @@ impl Lx<'_> {
         // The depth and interrupt bound are disjoint from guest bytes and
         // CPU registers. A volatile monotonic load keeps one interrupt check
         // per call, including on shared-memory targets.
+        if self.self_loop.is_some() {
+            let _ = writeln!(self.body, "  {me}depth = load i32, ptr %active, align 4");
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}offset = load i64, ptr @tcir_depth_off
+  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
+  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9"
+            );
+        }
         let _ = writeln!(
             self.body,
-            "  {me}offset = load i64, ptr @tcir_depth_off
-  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
-  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
-  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+            "  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
@@ -977,9 +1018,9 @@ impl Lx<'_> {
             && self.integer_leaf
             && self.r.blocks.len() >= 3
             && returns_flags(target);
-        // Forward callbacks need incoming flags only on a depth failure
-        // or a miss in the dispatch cache.
-        let forward = to > self.bi && self.flag_callbacks.get(to) == Some(&true);
+        // A forward call can need incoming flags only on a depth
+        // failure or a miss in the dispatch cache.
+        let forward = to > self.bi && self.late_call_flags.get(to) == Some(&true);
         if to >= self.bi && !returning && !forward {
             return;
         }

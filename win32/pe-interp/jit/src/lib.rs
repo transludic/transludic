@@ -81,7 +81,11 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_dirty;
 #[cfg(test)]
+mod tests_tcexec_divleaf;
+#[cfg(test)]
 mod tests_tcexec_entries;
+#[cfg(test)]
+mod tests_tcexec_fma;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
@@ -126,6 +130,8 @@ mod tests_tcexec_spintrips;
 mod tests_tcexec_trapcount;
 #[cfg(test)]
 mod tests_tcexec_wrapper;
+#[cfg(test)]
+mod tests_tcexec_x87deferred;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]

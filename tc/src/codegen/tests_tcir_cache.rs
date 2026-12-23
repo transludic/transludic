@@ -184,6 +184,74 @@ fn cargo_features_select_and_key_x86_64_objects() {
 }
 
 #[test]
+fn hardware_fma_requires_target_support_and_an_exact_residual() {
+    use super::tcir_build::target_fma;
+    let x86 = "x86_64-unknown-linux-gnu";
+    assert!(target_fma(x86, "sse2,fma,avx"));
+    for other in ["", "avx2,fma", "avx,fma4", "sse2,avx"] {
+        assert!(!target_fma(x86, other));
+    }
+    assert!(!target_fma("aarch64-apple-darwin", "avx,fma"));
+    let call = b"call double @llvm.fma.f64(double %a, double %b, double %neg)";
+    for mut base in [
+        cfg(),
+        Config::for_target(x86, "sse4.1", cfg().version).native_sse(),
+    ] {
+        assert!(base.for_module(b"fmul double %a, %b", true).is_none());
+        let tuned = base.for_module(call, true).unwrap();
+        assert_ne!(base.key(), tuned.key());
+        for args in [&tuned.opt_args, &tuned.llc_args] {
+            let attrs = args
+                .iter()
+                .filter(|s| s.starts_with("-mattr="))
+                .collect::<Vec<_>>();
+            assert_eq!(attrs.len(), 1);
+            assert!(attrs[0].ends_with("+fma"));
+            assert_eq!(
+                attrs[0].contains("sse4.1"),
+                base.opt_args.iter().any(|s| s.contains("sse4.1"))
+            );
+        }
+        base.enable_thinlto();
+        let thin = base.for_module(call, true).unwrap();
+        assert!(thin.llc_args.is_empty());
+        assert_ne!(base.key(), thin.key());
+        assert!(thin.opt_args.iter().any(|s| s.ends_with("+fma")));
+    }
+}
+
+#[test]
+fn unswitch_only_scoped_frames_and_key_the_pass() {
+    let ir = b"br i1 %b4_separate, label %b6_scoped, label %b6_ordered, !prof !5";
+    let pass = "-enable-nontrivial-unswitch";
+    for mut base in [cfg(), cfg().native_sse()] {
+        for thin in [false, true] {
+            if thin {
+                base.enable_thinlto();
+            }
+            let ordinary = b"br i1 %guard, label %range7_serial, label %range7_ordinary";
+            assert!(base.for_module(ordinary, false).is_none());
+            let tuned = base.for_module(ir, false).unwrap();
+            assert_eq!(tuned.opt_args.last().unwrap(), pass);
+            assert_eq!(tuned.llc_args, base.llc_args);
+            assert_ne!(object_key(&tuned.key(), ir), object_key(&base.key(), ir));
+
+            // The module can require both FMA residuals and unswitching.
+            let both = [ir.as_slice(), b"\ncall double @llvm.fma.f64("].concat();
+            assert_eq!(base.for_module(&both, false).unwrap().key(), tuned.key());
+            let fused = base.for_module(&both, true).unwrap();
+            assert!(fused.opt_args.iter().any(|a| a == pass));
+            assert!(fused.opt_args.iter().any(|a| a.ends_with("+fma")));
+            assert_ne!(tuned.key(), fused.key());
+        }
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(ir, false).is_none());
+    }
+}
+
+#[test]
 fn thinlto_keys_the_prelink_bitcode() {
     let native = cfg();
     let mut thin = native.clone();
@@ -235,7 +303,13 @@ fn thinlto_switches_cache_and_links_a_pie() {
         r#"
 declare i64 @t_1000(ptr, ptr, i32)
 @data = private constant i32 42
-define ptr @address() { ret ptr @data }
+define ptr @address() {
+  br i1 true, label %b1_scoped, label %b1_ordered
+b1_scoped:
+  ret ptr @data
+b1_ordered:
+  ret ptr null
+}
 define i64 @invoke(ptr %st, ptr %mem) {
   %r = call i64 @t_1000(ptr %st, ptr %mem, i32 4096)
   ret i64 %r
@@ -693,4 +767,41 @@ fn stack_callback_hints() {
     entries[2] = region(0x3000, &[0xff, 0x94, 0x24, 0x20, 1, 0, 0, 0xc3]);
     let plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
     assert_eq!(plan.targets(), [0x1000].into());
+}
+
+#[test]
+fn retain_the_dot_seed_only_in_marked_modules() {
+    let flag = "-rotation-max-header-size=0";
+    let ordinary = b"br label %b2, !llvm.loop !16";
+    let ir = b"br label %b2, !llvm.loop !16, !tc.nested.dot !18";
+    for mut base in [cfg(), cfg().native_sse()] {
+        for thin in [false, true] {
+            if thin {
+                base.enable_thinlto();
+            }
+            assert!(base.for_module(ordinary, false).is_none());
+            let tuned = base.for_module(ir, false).unwrap();
+            assert!(tuned.opt_args.iter().any(|a| a == flag));
+            assert_eq!(base.llc_args, tuned.llc_args);
+            assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
+            let both = [
+                ir.as_slice(),
+                b"\nbr i1 %s, label %b2_scoped, label %b2_ordered",
+            ]
+            .concat();
+            let scoped = base.for_module(&both, false).unwrap();
+            assert!(scoped.opt_args.iter().any(|a| a == flag));
+            assert!(
+                scoped
+                    .opt_args
+                    .iter()
+                    .any(|a| a == "-enable-nontrivial-unswitch")
+            );
+            assert_ne!(scoped.key(), tuned.key());
+        }
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(ir, false).is_none());
+    }
 }

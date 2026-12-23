@@ -276,7 +276,8 @@ fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
         let o = dir.join(format!("{stem}.o"));
         run(
             std::process::Command::new(tool("opt"))
-                .args([crate::tests_tcexec_opt::opt_passes(), "-o"])
+                .args(crate::tests_tcexec_opt::opt_args(&text))
+                .arg("-o")
                 .arg(&bc)
                 .arg(&src),
             &format!("opt {stem}.ll"),

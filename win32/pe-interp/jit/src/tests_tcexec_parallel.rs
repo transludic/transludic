@@ -32,7 +32,12 @@ impl Site<'_> {
             .filter_map(|l| l.split(',').next())
             .find(|n| n.bytes().all(|c| c.is_ascii_digit()))
             .unwrap_or_else(|| panic!("{at} enters no block\n{}", self.func));
-        let (_, rest) = self.func.split_once(&format!("\nb{to}:\n")).unwrap();
+        self.from(&format!("b{to}"))
+    }
+
+    /// The text from label `at` to the next block.
+    fn from(&self, at: &str) -> &str {
+        let (_, rest) = self.func.split_once(&format!("\n{at}:\n")).unwrap();
         let next = |l: &str| {
             l.strip_prefix('b')
                 .and_then(|l| l.strip_suffix(':'))
@@ -81,11 +86,29 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
+                    if matches!(mode, "%ext_parallel" | "%dot_parallel") {
+                        assert!(
+                            serial
+                                .strip_prefix('b')
+                                .is_some_and(|s| s.parse::<usize>().is_ok())
+                        );
+                        assert_eq!(parallel, "other");
+                        let kind = if mode == "%ext_parallel" {
+                            "extrema"
+                        } else {
+                            "dot"
+                        };
+                        break (kind, serial.to_string(), parallel.to_string());
+                    }
                     // The names the emitters give the two copies.
                     let kind = [
                         ("range", "_serial", "_ordinary"),
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
+                        ("copy", "read", "done"),
+                        ("window", "cached", "ordered"),
+                        ("frame", "_scoped", "_ordered"),
+                        ("product", "linear", "ordered"),
                     ]
                     .into_iter()
                     .find(|(_, s, p)| {
@@ -120,8 +143,13 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
 /// How many mode tests of `kind` the module has, each with volatile guest accesses in the
 /// parallel copy, every scalar one, and fewer in the serial one.
 pub(crate) fn copies(ll: &str, kind: &str) -> usize {
-    let sites: Vec<_> = sites(ll).into_iter().filter(|s| s.kind == kind).collect();
-    for s in &sites {
+    accesses(ll, kind).len()
+}
+
+/// `copies`' checks; the guest loads and stores in each parallel copy.
+pub(crate) fn accesses(ll: &str, kind: &str) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for s in sites(ll).into_iter().filter(|s| s.kind == kind) {
         let (serial, parallel) = match kind {
             "range" => (s.block(&s.serial), s.block(&s.parallel)),
             "spill" => {
@@ -131,19 +159,32 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
                     s.between(&s.parallel, &fast),
                 )
             }
+            "window" => {
+                let end = s.serial.strip_suffix("cached").unwrap().to_string() + "end";
+                (
+                    s.between(&s.serial, &end),
+                    s.between(&s.parallel, &s.serial),
+                )
+            }
+            "product" => {
+                let copy = |l: &str| s.between(l, &format!("{l}done"));
+                (copy(&s.serial), copy(&s.parallel))
+            }
             "x87" => {
                 let copy =
                     |l: &str| s.between(l, &(l.strip_suffix("fast").unwrap().to_string() + "done"));
                 (copy(&s.serial), copy(&s.parallel))
             }
+            "frame" => (s.from(&s.serial), s.between(&s.parallel, &s.serial)),
             _ => panic!("{kind} has no copies"),
         };
-        for access in ["load ", "store "] {
+        let [loads, stores] = ["load ", "store "].map(|access| {
             let guest = |l: &&str| l.contains(access) && l.contains("!tbaa !4");
-            for l in parallel.lines().filter(guest) {
-                assert!(l.contains(" volatile "), "{kind}, the parallel copy: {l}");
-            }
-        }
+            let of = parallel.lines().filter(guest);
+            of.inspect(|l| assert!(l.contains(" volatile "), "{kind}, the parallel copy: {l}"))
+                .count()
+        });
+        found.push((loads, stores));
         // An x87 loop may keep some accesses volatile for reasons of its own.
         let kept = |t: &str| t.matches(" volatile ").count();
         assert!(
@@ -151,27 +192,45 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
             "{kind}\nserial:\n{serial}\nparallel:\n{parallel}"
         );
     }
-    sites.len()
+    found
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod page {
+    use std::collections::BTreeSet;
+    use std::ffi::{c_int, c_void};
+
     use iced_x86::code_asm::*;
+    use runtime::{CPU, Context, Memory};
 
     use crate::tests_exec::case;
-    use crate::tests_tcexec_fns::{DATA, Hooks, check_ir, fun};
+    use crate::tests_tcexec_fns::{CODE, DATA, DONE, STACK, load, lower_leaf, stubs};
+    use crate::{ir, llvm};
 
     unsafe extern "C" {
-        fn mprotect(a: *mut std::ffi::c_void, len: usize, prot: std::ffi::c_int)
-        -> std::ffi::c_int;
+        fn mmap(
+            a: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            at: i64,
+        ) -> *mut c_void;
+        fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(a: *mut c_void, len: usize) -> c_int;
     }
 
     /// The words scan (llvm_scan.rs pair_prefix) reads ahead only within the first input's guest
     /// page: the page after the match may be unreadable, where the guest's own loop never gets.
+    /// The guest's memory here is a mapping of its own, so that each of its pages is a host page
+    /// wherever it lands: `Memory`'s starts where the allocator puts it (deusex-web issue 2936).
     #[test]
     fn a_words_scan_stays_in_its_page() {
-        // Past the 1 MiB the harness resets between runs, so the page can stay unreadable.
-        const PAGE: u32 = 0x20_0000;
+        /// The end of the readable guest pages.
+        const END: u32 = 0x10_0000;
+        const PAGE: usize = 4096;
+        const READ_WRITE: c_int = 1 | 2;
+        const PRIVATE_ANONYMOUS: c_int = 2 | 0x20;
         let (name, code) = case("a match just before an unreadable page", |a| {
             let mut head = a.create_label();
             let mut latch = a.create_label();
@@ -194,41 +253,65 @@ mod page {
             a.xor(ebx, ebx)?;
             a.ret()
         });
-        check_ir(
-            "a_words_scan_stays_in_its_page",
-            vec![fun(&name, code, vec![])],
-            2,
-            &Hooks {
-                prep: &|_, ctx| {
-                    // The host page that holds the guest page's end. The guest's memory starts 16
-                    // bytes into a host page (malloc's header), so that host page starts 16 bytes
-                    // before the end: the words below stop short of it.
-                    let end = ctx.memory.base_ptr() as usize + PAGE as usize;
-                    let host = end & !4095;
-                    assert!(end - host <= 16, "the guest starts {} in", end - host);
-                    // 24 words to the page's end: one vector, then the scalar loop, which stops at
-                    // the match in word 19. A second vector would read the unreadable page.
-                    let first = PAGE - 24 * 4;
-                    for i in 0..20 {
-                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 19));
-                        ctx.memory.write::<u32>(DATA + 4 * i, u32::from(i == 19));
-                    }
-                    ctx.cpu.regs.eax = 0;
-                    ctx.cpu.regs.ebx = 1000;
-                    ctx.cpu.regs.esi = first;
-                    ctx.cpu.regs.edi = DATA;
-                    assert_eq!(unsafe { mprotect(host as *mut _, 4096, 0) }, 0, "mprotect");
-                },
-                oracle: &|_, _, c, _| {
-                    if c.regs[0] == 19 {
-                        vec![]
-                    } else {
-                        vec![format!("eax {}, want the match at 19", c.regs[0])]
-                    }
-                },
-            },
-            false,
-            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "words"), "{ll}"),
-        );
+        let region = lower_leaf(CODE, code);
+        let ll = llvm::module_tc(&[&region], &|_| None);
+        assert!(super::sites(&ll).iter().any(|s| s.kind == "words"), "{ll}");
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "words_scan_page",
+            &[region.pc],
+        ) else {
+            return;
+        };
+        let len = END as usize + PAGE;
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                READ_WRITE,
+                PRIVATE_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base as isize, -1, "mmap");
+        let end = unsafe { base.byte_add(END as usize) };
+        assert_eq!(end as usize & (PAGE - 1), 0);
+        assert_eq!(unsafe { mprotect(end, PAGE, 0) }, 0, "mprotect");
+        let write = |at: u32, v: u32| {
+            assert!(at <= END - 4);
+            unsafe {
+                base.byte_add(at as usize)
+                    .cast::<u32>()
+                    .write_unaligned(v.to_le())
+            };
+        };
+        // 24 words to the page's end: one vector, then the scalar loop, which stops at the match
+        // in word 19. A second vector would read the unreadable page.
+        let first = END - 24 * 4;
+        for i in 0..20 {
+            write(first + 4 * i, u32::from(i == 19));
+            write(DATA + 4 * i, u32::from(i == 19));
+        }
+        write(STACK, DONE);
+        // Only its registers are used: the guest's memory is the mapping.
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for parallel in [0, 1] {
+            unsafe { *m.parallel = parallel };
+            ctx.cpu = CPU::default();
+            let r = &mut ctx.cpu.regs;
+            (r.eax, r.ebx, r.esi, r.edi, r.esp) = (0, 1000, first, DATA, STACK);
+            let st = unsafe {
+                (&raw mut ctx)
+                    .cast::<u8>()
+                    .add(std::mem::offset_of!(Context, cpu))
+            };
+            let x = unsafe { (m.fns[0])(st, base.cast(), CODE) };
+            assert_eq!(((x >> 32) as u32, x as u32), (ir::EXIT_RET, DONE), "{name}");
+            let r = &ctx.cpu.regs;
+            assert_eq!((r.eax, r.ebx), (19, 0), "{name}, parallel {parallel}");
+        }
+        assert_eq!(unsafe { munmap(base, len) }, 0, "munmap");
     }
 }

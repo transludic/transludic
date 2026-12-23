@@ -1,10 +1,6 @@
-//! tc IR mode's precision control default (deusex-web issue 2463: PC = 24 is opt-in,
-//! THESEUS_X87_PC=1) on the fixed entry's PC = 24 directed copy (codex/tcir-native 9371a4e2e:
-//! llvm.rs EntryMode::Fixed's `%mode = and i32 %cwf, 2816` test, which sends a short read-only
-//! leaf under PC = 24 with RC up or chop to `t_<pc>_pc24`, its whole body at single precision).
-//! The test reads PC with the runtime's force ORed in, so by default a guest that sets PC = 24
-//! gets the 53-bit result from the general windows, and with PC = 24 on it gets the 24-bit one
-//! from the copy. One compiled function, run under both forces: the force is read at run time.
+//! The fixed entry selects one of two directed copies using the guest control
+//! word and the runtime PC force. Run the same compiled function with both
+//! settings and check that ordinary 53-bit operations avoid tcir_x87.
 //!
 //! The runtime's own force is on (PC = 24) in this process, as in every jit test. For the default
 //! runs the stubs' `tcir_x87` is pointed at the helper as it runs by default (`x87_default`: the
@@ -88,6 +84,7 @@ fn tc_x87_pc_fixed_directed_default() {
     let pc24 = format!("define internal i64 @t_{CODE:x}_pc24(");
     assert!(ll.contains(&pc24), "the fixed entry's PC = 24 copy\n{ll}");
     assert!(ll.contains("and i32 %cwf, 2816"), "its PC test\n{ll}");
+    assert!(ll.contains(&format!("define internal i64 @t_{CODE:x}_pc53(")));
     crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
     let Some(m) = load(
         &ll,
@@ -125,7 +122,12 @@ fn tc_x87_pc_fixed_directed_default() {
                 let stp = unsafe {
                     (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
                 };
+                let calls = unsafe { *m.calls[x87] };
                 let x = unsafe { (m.fns[0])(stp, mem, CODE) };
+                // The PC=24 copy still retries exact quotients on a boundary.
+                if force != 0 {
+                    assert_eq!(unsafe { *m.calls[x87] }, calls, "{what}: used helper");
+                }
                 assert_eq!(
                     ((x >> 32) as u32, x as u32),
                     (ir::EXIT_RET, DONE),

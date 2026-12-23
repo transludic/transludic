@@ -1349,6 +1349,8 @@ mod tests_regs;
 #[cfg(test)]
 mod tests_retfw;
 #[cfg(test)]
+mod tests_retfw_tc;
+#[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;

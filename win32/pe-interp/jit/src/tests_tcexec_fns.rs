@@ -314,9 +314,11 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
         let obj = dir.join(format!("m{k}.o"));
+        let (opt_args, llc_args) = crate::tests_tcexec_fma::tool_args(text);
         let r = run_cmd(
             std::process::Command::new(&opt)
-                .args([crate::tests_tcexec_opt::opt_passes(), "-o"])
+                .args(opt_args)
+                .arg("-o")
                 .arg(&bc)
                 .arg(&src),
             "opt",
@@ -324,7 +326,8 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         .and_then(|_| {
             run_cmd(
                 std::process::Command::new(&llc)
-                    .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                    .args(llc_args)
+                    .arg("-o")
                     .arg(&obj)
                     .arg(&bc),
                 "llc",
@@ -333,6 +336,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         if let Err(e) = r {
             panic!("{name}: {e}\n{text}");
         }
+        crate::tests_tcexec_fma::check_object(text, &obj);
         objs.push(obj);
     }
     let so = dir.join("t.so");
@@ -433,6 +437,10 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_rep_movs", "void", &["ptr", "i32", "i32"]),
     ("tcir_movsd_bulk", "i32", &["ptr", "i32"]),
     ("tcir_movsd_done", "void", &["ptr"]),
+    ("tcir_movsd_4", "void", &["ptr"]),
+    ("tcir_movsd_8", "void", &["ptr"]),
+    ("tcir_movsd_12", "void", &["ptr"]),
+    ("tcir_movsd_16", "void", &["ptr"]),
     ("tcir_rep_stos", "void", &["ptr", "i32"]),
     ("tcir_cmpxchg", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
     ("tcir_cmpxchg8b", "i64", &["ptr", "i32", "i64", "i64"]),
@@ -474,6 +482,10 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_rep_movs as *const () as usize,
         t::tcir_movsd_bulk as *const () as usize,
         t::tcir_movsd_done as *const () as usize,
+        t::tcir_movsd_4 as *const () as usize,
+        t::tcir_movsd_8 as *const () as usize,
+        t::tcir_movsd_12 as *const () as usize,
+        t::tcir_movsd_16 as *const () as usize,
         t::tcir_rep_stos as *const () as usize,
         t::tcir_cmpxchg as *const () as usize,
         t::tcir_cmpxchg8b as *const () as usize,
@@ -1993,6 +2005,58 @@ fn tc_divide_sign_extension() {
             );
         });
         assert!(calls > 0, "zero divisor did not reach the handler");
+    }
+}
+
+#[test]
+fn tc_divide_preserved_registers() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    for pending in [false, true] {
+        let body = b(move |a| {
+            if pending {
+                // The incoming EBX differs from the CPU even though the
+                // divide block itself passes it through unchanged.
+                let mut divide = a.create_label();
+                a.inc(ebx)?;
+                a.test(edi, edi)?;
+                a.jz(divide)?;
+                a.inc(ebx)?;
+                a.set_label(&mut divide)?;
+            }
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.adc(eax, ebx)?;
+            a.ret()
+        });
+        // The handler increments EBX and toggles CF before resuming.
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                "tc_divide_preserved_registers",
+                vec![fun("terminal divide", body, vec![])],
+                12,
+                &Hooks {
+                    prep: &|i, ctx| {
+                        ctx.cpu.regs.eax = i32::MIN as u32;
+                        ctx.cpu.regs.ecx = [0, u32::MAX, 3][i % 3];
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| {
+                    assert!(ll.contains("call i32 @tcir_divide_error"));
+                    let ebx_writes = ll
+                        .lines()
+                        .zip(ll.lines().skip(1))
+                        .filter(|(ptr, op)| {
+                            ptr.ends_with("getelementptr inbounds i8, ptr %st, i64 12")
+                                && op.trim_start().starts_with("store i32")
+                        })
+                        .count();
+                    assert_eq!(ebx_writes != 0, pending);
+                },
+            );
+        });
+        assert!(calls > 0);
     }
 }
 
@@ -3842,6 +3906,116 @@ fn tc_single_site_recursion() {
     }
 }
 
+/// Folding a recursive call must keep the direct helper's depth check.
+/// A helper that skips its own caller can resume an older activation.
+#[test]
+fn tc_recursive_leaf_redirect() {
+    const HELPER: u32 = CODE + SPAN;
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        let mut entry = a.create_label();
+        let mut base = a.create_label();
+        a.set_label(&mut entry)?;
+        // Exercise a decision tree beyond the usual 24-block
+        // primary-entry threshold. Keep each branch small enough
+        // to stay within the operation budget.
+        a.test(ecx, ecx)?;
+        for _ in 0..22 {
+            a.jecxz(base)?;
+        }
+        a.test(ecx, ecx)?;
+        a.jz(base)?;
+        a.dec(ecx)?;
+        a.call(entry)?;
+        a.adc(eax, 2)?;
+        a.ret()?;
+        a.set_label(&mut base)?;
+        a.stc()?;
+        a.call(HELPER as u64)?;
+        a.adc(eax, 1)?;
+        a.ret()
+    });
+    let helper = b(|a| {
+        let mut normal = a.create_label();
+        a.test(edx, edx)?;
+        a.jz(normal)?;
+        a.add(esp, 4)?;
+        a.mov(dword_ptr(esp), edx)?;
+        a.set_label(&mut normal)?;
+        a.stc()?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
+        for (k, byte) in assemble(body, pc, "tc_recursive_leaf_redirect")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    let regions = [lower_leaf(CODE, caller), lower_leaf(HELPER, helper)];
+    let r = &regions[0];
+    assert!((25..=32).contains(&r.blocks.len()));
+    let next = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last()? {
+            ir::Op::Call(c) if matches!(b.ops[c.exit.pc as usize], ir::Op::Const(CODE)) => {
+                Some(c.exit.next)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let links = llvm::Indirect::new(&regions, &[], |_| true);
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let ll = llvm::module_tc_linked(r, &by_pc, &resolve, false, &links).0;
+    assert!(ll.contains("%active = alloca") && ll.contains("ancestor = icmp eq i32"));
+    let missing = llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &links).0;
+    assert!(!missing.contains("%active = alloca"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_recursive_leaf_redirect",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for n in [1u32, 4, 16] {
+        for (redirect, target) in [(0, DONE), (next, DONE), (DATA, DATA), (0, HELPER)] {
+            let reset = |ctx: &mut Context| {
+                init(ctx, 0);
+                ctx.depth = 3;
+                ctx.unwinding = false;
+                ctx.cpu.regs.ecx = n;
+                ctx.cpu.regs.edx = redirect;
+            };
+            reset(&mut ctx);
+            unsafe {
+                *m.limit = if target == HELPER {
+                    ctx.depth + n
+                } else {
+                    u32::MAX
+                }
+            };
+            let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            assert_eq!(
+                (pc, ctx.depth, ctx.unwinding),
+                (target, 3, redirect != 0 || target == HELPER)
+            );
+            let got = out(&ctx, pc);
+            reset(&mut ctx);
+            let ret = interp_until(&mut ctx, CODE, 10_000, Some(target)).unwrap();
+            let bad = diff(&got, &out(&ctx, ret), !0);
+            assert!(
+                bad.is_empty(),
+                "n={n}, redirect={redirect:x}, target={target:x}, {bad:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn tc_recursive_continuations_vs_interpreter() {
     let _serial = crate::tests_exec::serial();
@@ -4566,7 +4740,8 @@ fn tc_inline_leaf() {
             // Specialize the scratch PC to 11 even for a caller whose PC is
             // 10. Both satisfy the f64 guard. The scratch word must never
             // replace the caller's actual precision on return.
-            let specialized = ll.replace("fpmask, 512", "fpmask, 768");
+            let packed = |cw: u32| format!("fpmask, {}", cw << 16);
+            let specialized = ll.replace(&packed(0x0200), &packed(0x0300));
             assert_ne!(specialized, ll);
             let ll = specialized;
             let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_math", &[CODE]) else {
@@ -4933,6 +5108,84 @@ fn tc_inline_leaf_feeds_loop() {
             ctx.cpu.regs.ecx = 3;
             ctx.cpu.regs.edx = 2;
             ctx.cpu.regs.ebx = other;
+        }));
+    }
+}
+
+#[test]
+fn tc_inline_leaf_pending_stores() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebp, 1234)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.adc(ebp, 3)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.inc(edx)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.add(eax, ecx)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, leaf];
+    let by_pc = [(LEAF, &regions[1])].into();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit = |links| {
+        llvm::module_tc_linked(
+            &regions[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            links,
+        )
+        .0
+    };
+    let ll = emit(&plan);
+    let (caller, _) = ll.split_once("define internal i64 @t_1200").unwrap();
+    assert!(caller.contains("ptr %leaf_regs, ptr %mem"));
+    // No ESI/EDI writes even on the redirected return or depth gate.
+    // The unplanned path writes the entire private register file.
+    let plain = emit(&Default::default());
+    let plain = plain.split("define internal").next().unwrap();
+    for off in [16, 20] {
+        let access = format!("getelementptr inbounds i8, ptr %st, i64 {off}\n");
+        assert_eq!(caller.matches(&access).count(), 1, "{caller}");
+        assert!(plain.matches(&access).count() > 1);
+    }
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_leaf_pending_stores",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, other, target) in [(3, 0, DONE), (3, DONE - 4, DONE - 4), (2, 0, LEAF)] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.eax = u32::MAX;
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.ebx = other;
+            ctx.cpu.regs.esi = 0xdead_beef;
+            ctx.cpu.regs.edi = 0xbaad_f00d;
         }));
     }
 }
@@ -7855,14 +8108,32 @@ fn tc_signed_after_add_constant() {
 
 #[test]
 fn tc_x87_leaf_top() {
+    check_x87_leaf_top(false);
+}
+
+#[test]
+fn tc_x87_leaf_divide() {
+    check_x87_leaf_top(true);
+}
+
+fn check_x87_leaf_top(arithmetic: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let caller = b(|a| {
+    let caller = b(move |a| {
         let mut again = a.create_label();
         let mut next = a.create_label();
         a.fld1()?;
         a.set_label(&mut again)?;
+        if arithmetic {
+            // The return address push overwrites this operand. A
+            // blocked call must still compare the original value.
+            let mut safe = a.create_label();
+            a.cmp(ebx, dword_ptr(esp - 4))?;
+            a.jb(safe)?;
+            a.mov(ebx, edi)?;
+            a.set_label(&mut safe)?;
+        }
         a.fld1()?;
         a.call(HELPER as u64)?;
         // Between the first call and the next x87 operation, both
@@ -7881,12 +8152,23 @@ fn tc_x87_leaf_top() {
         a.fstp(qword_ptr(DATA + 16))?;
         a.ret()
     });
-    let helper = b(|a| {
+    let helper = b(move |a| {
         let mut pop = a.create_label();
+        if arithmetic {
+            // Touch a stale slot below the caller's maximum depth
+            // before returning an integer result in a register.
+            a.fld(st0)?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fistp(qword_ptr(DATA + 32))?;
+            a.mov(eax, dword_ptr(DATA + 32))?;
+        }
         a.fcom(qword_ptr(DATA))?;
         a.test(edi, edi)?;
         a.jnz(pop)?;
         a.mov(dword_ptr(esp), DONE)?;
+        if arithmetic {
+            a.fchs()?;
+        }
         a.set_label(&mut pop)?;
         a.fstp(qword_ptr(DATA + 24))?;
         a.ret()
@@ -7906,6 +8188,10 @@ fn tc_x87_leaf_top() {
     let emit =
         |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &links).0;
     let ll = emit(&regions[0]);
+    // Every control word test ORs in the runtime's PC force, also the one after a private call:
+    // with arithmetic there are the entry's and at least one after a call.
+    let (_, windows) = crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
+    assert!(!arithmetic || windows >= 2, "{windows} tests\n{ll}");
     assert_eq!(
         ll.lines()
             .filter(|s| s.contains("result_top = icmp eq") && s.ends_with(", 7"))
@@ -7913,6 +8199,8 @@ fn tc_x87_leaf_top() {
         2
     );
     assert!(ll.contains("div_resume"));
+    let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
+    assert_eq!(ll.matches(&private).count(), if arithmetic { 2 } else { 0 });
     // A divide block must be straight-line integer code ending at
     // a valid entry. Keep the unrelated call continuations intact.
     let mut missing = regions[0].clone();
@@ -7927,6 +8215,28 @@ fn tc_x87_leaf_top() {
     let to = edge.to;
     missing.entries.retain(|&(_, id)| id != to);
     assert!(!emit(&missing).contains("div_resume"));
+    if arithmetic {
+        assert!(ll.contains("!range !{i16 0, i16 1, i16 512, i16 513}"));
+        assert!(ll.contains("_cold0_late") && ll.contains("_saved = phi i32"));
+        // A raw saved register can be stale after a private call.
+        // A second use outside the guarded select rejects forwarding.
+        let mut observer = regions[0].clone();
+        let b = observer
+            .blocks
+            .iter_mut()
+            .find(|b| b.ops.iter().any(|op| matches!(op, ir::Op::DivError { .. })))
+            .unwrap();
+        let reload = b
+            .ops
+            .iter()
+            .position(|op| matches!(op, ir::Op::LoadState(_)))
+            .unwrap();
+        let Some(ir::Op::Br(ir::Target::Block(e))) = b.ops.last_mut() else {
+            unreachable!()
+        };
+        e.args[0] = reload as ir::V;
+        assert!(!emit(&observer).contains(&private));
+    }
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_leaf_top", &[CODE]) else {
         return;
     };
@@ -7940,7 +8250,13 @@ fn tc_x87_leaf_top() {
         (DivMode::Default, 0, 3, false, HELPER, 0),
     ] {
         unsafe { *m.limit = limit };
-        for (pc, cw) in [(CODE, 0x027f), (side, 0x027f), (CODE, 0x0f7f)] {
+        for (pc, cw) in [
+            (CODE, 0x027f),
+            (side, 0x027f),
+            (CODE, 0x0f7f),
+            (CODE, 0x007f),
+            (CODE, 0x037f),
+        ] {
             let reset = |ctx: &mut Context| {
                 init(ctx, 0);
                 ctx.cpu.fpu.control = cw;
@@ -7949,6 +8265,11 @@ fn tc_x87_leaf_top() {
                 }
                 ctx.depth = 3;
                 ctx.unwinding = false;
+                if arithmetic {
+                    // The common input lies between the return PC and
+                    // the old stack word. Exercise the other edge too.
+                    ctx.cpu.regs.ebx = if cw == 0x037f { u32::MAX } else { 0x0100_0000 };
+                }
                 ctx.cpu.regs.edi = u32::from(!redirect);
                 ctx.cpu.regs.ebp = d;
                 ctx.cpu.regs.ecx = 2;

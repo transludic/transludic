@@ -1,33 +1,31 @@
-//! The `opt` argument the execution tests compile with: what the generated crate's build.rs
-//! (tc/src/codegen/tcir_build.rs) uses on this host, read from its source so that the two can't
-//! drift apart.
+//! Use the generated crate's x86-64 passes in the execution tests too.
 
-const BUILD: &str = include_str!("../../../../tc/src/codegen/tcir_build.rs");
+#[path = "../../../../tc/src/codegen/tcir_build.rs"]
+pub(crate) mod build;
 
-/// The string of `const X86_64_PASSES`, the passes x86-64 builds run.
-fn x86_64_passes() -> &'static str {
-    let (_, rest) = BUILD
-        .split_once("const X86_64_PASSES: &str =")
-        .expect("tcir_build.rs: X86_64_PASSES");
-    let text = rest.split(';').next().unwrap().trim();
-    text.strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .expect("X86_64_PASSES: one string literal")
-}
-
-pub(crate) fn opt_passes() -> &'static str {
-    if cfg!(target_arch = "x86_64") {
-        x86_64_passes()
+pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
+    let (pipeline, extra) = if cfg!(target_arch = "x86_64") {
+        (
+            build::X86_64_PASSES,
+            [build::frame_pass(ll), build::dot_pass(ll)],
+        )
     } else {
-        "-O2"
-    }
+        ("-O2", [None, None])
+    };
+    std::iter::once(pipeline).chain(extra.into_iter().flatten())
 }
 
-/// The shipped passes are O2's and more, and tcir_build.rs passes the constant to opt.
 #[test]
 fn the_execution_tests_run_the_shipped_passes() {
-    let p = x86_64_passes();
-    assert!(p.starts_with("-passes=default<O2>,"), "{p}");
-    assert_eq!(BUILD.matches("default<O2>").count(), 1);
-    assert!(BUILD.contains("{\n            X86_64_PASSES\n        } else {"));
+    let ll = "br i1 %serial, label %b2_scoped, label %b2_ordered, !tc.nested.dot !18";
+    let base = build::Config::for_target("x86_64-unknown-linux-gnu", "", String::new());
+    assert!(base.opt_args[0].starts_with("-passes=default<O2>,"));
+    if cfg!(target_arch = "x86_64") {
+        let cfg = base.for_module(ll.as_bytes(), false).unwrap();
+        let flags = cfg.opt_args.iter().filter(|s| !s.starts_with("-mtriple="));
+        assert!(opt_args(ll).eq(flags.map(String::as_str)));
+        assert!(opt_args("").eq([build::X86_64_PASSES]));
+    } else {
+        assert!(opt_args(ll).eq(["-O2"]));
+    }
 }

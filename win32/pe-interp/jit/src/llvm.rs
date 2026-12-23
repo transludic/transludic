@@ -15,8 +15,9 @@
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
 //! **Vector state** uses locals: %vx for xmm, %vs for mm, x87 TOP, condition codes and control
-//! word. An outlined x87 window addresses xmm in the CPU, where its caller puts the registers it
-//! uses around the call (TC_DIRECT_XMM). The x87 register slots (%vst) point into the CPU, but for
+//! word. An outlined x87 window uses the CPU's XMM slots, with the caller copying the live
+//! locals around the call. Acyclic routines with disjoint scalar paths can use the CPU's slots
+//! throughout (TC_DIRECT_XMM). The x87 register slots (%vst) point into the CPU, but for
 //! an entry that proved a fixed local depth (TC_DEPTH): that uses a local array, so LLVM can
 //! promote individual slots across blocks. Local fields are copied in at entry and after each
 //! call, out before calls and exits (vec_copy).
@@ -160,6 +161,7 @@ enum IntInput<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
+    caller: Option<&'a Region>,
     sites: Option<&'a indirect::Sites<'a>>,
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
@@ -181,10 +183,12 @@ struct Lx<'a> {
     cold_flags: Vec<usize>,
     /// Loop latch for each call in a chain of private integer callbacks.
     private_callbacks: &'a [Option<B>],
-    flag_callbacks: &'a [bool],
+    late_call_flags: &'a [bool],
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
+    /// Terminal divide registers selected from the CPU on resume.
+    resumed: u32,
     /// Use the private register frame during one inlined leaf call.
     private_regs: bool,
     can_forward: bool,
@@ -192,6 +196,9 @@ struct Lx<'a> {
     forward_arithmetic: bool,
     native_sse: bool,
     native_stores: bool,
+    native_sqrt: usize,
+    native_branch_sqrt: bool,
+    native_sums: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
     /// The original loop block dominates its nonfaulting copy.
@@ -212,13 +219,16 @@ struct Lx<'a> {
     private_return: bool,
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
+    extremum: Option<predicate::Extremum>,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
     copy_flags: Option<V>,
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
+    nested_dot: bool,
     move_loop: Option<MoveLoop>,
+    grow: Option<B>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
     self_loop: Option<recurrence::SelfLoop>,
@@ -228,6 +238,7 @@ struct Lx<'a> {
     linear_bases: u32,
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
+    stack_scope: Option<ranges::StackScope>,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -240,8 +251,8 @@ struct Lx<'a> {
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
-    /// Separate SSA names for the serial and parallel x87 loops.
-    loop_copy: Option<&'static str>,
+    /// Distinct SSA names for x87 loop and directed rounding copies.
+    fast_suffix: Option<&'static str>,
     /// (x87 read, low dword, high dword) in the serial copy only.
     paired_words: Vec<(usize, V, V)>,
     /// Keep the original guest accesses on a loop with no scheduler check.
@@ -290,7 +301,7 @@ impl Lx<'_> {
             Some(Op::Const(c)) => format!("{}", *c as i32),
             // A whole-block fast loop has its own backedge and PHIs.
             Some(Op::Param(k)) if bi == self.bi && self.fast.len() == ops.len() => {
-                format!("%b{bi}_p{k}{}", self.loop_copy.unwrap_or("fast"))
+                format!("%b{bi}_p{k}{}", self.fast_suffix.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
@@ -298,7 +309,7 @@ impl Lx<'_> {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
             _ if bi == self.bi && self.fast.contains(&(v as usize)) => {
-                format!("%b{bi}_v{v}{}", self.loop_copy.unwrap_or("fast"))
+                format!("%b{bi}_v{v}{}", self.fast_suffix.unwrap_or("fast"))
             }
             _ => format!("%b{bi}_v{v}"),
         }
@@ -1259,7 +1270,7 @@ impl Lx<'_> {
             // need not have written its incoming value to the CPU.
             sig.outputs & !sig.local()
         } else {
-            self.dirty | changed_args(&self.r.blocks[self.bi], state)
+            self.dirty | (changed_args(&self.r.blocks[self.bi], state) & !self.resumed)
         } & mask;
         for (k, &v) in state.iter().enumerate() {
             if writes & (1 << k) != 0 {
@@ -1356,7 +1367,19 @@ impl Lx<'_> {
         if let Some(plan) = self.tail.filter(|p| p.block == to) {
             plan.prepare(self, &mut args);
         }
-        let hint = if self.unroll_pairs && to as usize == self.bi {
+        // A pair exposes independent reads without a long scalar tail
+        // for a dot product or many copies of a conditional exchange.
+        let pair = if to as usize == self.bi {
+            self.unroll_pairs
+                || self.tc.is_some() && reduce::load_product(&self.r.blocks[self.bi], to)
+        } else {
+            self.tc.is_some()
+                && (to as usize) < self.bi
+                && reduce::conditional_pair(self.r, self.bi, to)
+        };
+        let hint = if self.nested_dot && to as usize == self.bi {
+            ", !llvm.loop !16, !tc.nested.dot !18"
+        } else if pair {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
             && (plan.head, plan.latch) == (to, self.bi as B)
@@ -1371,6 +1394,7 @@ impl Lx<'_> {
                 .loops
                 .get(self.bi)
                 .is_some_and(|plan| plan.as_ref().is_some_and(|p| p.unroll_bytes))
+                || !self.fixed_tops.is_empty() && reduce::x87_dot(&self.r.blocks[self.bi].ops, to)
                 // In a private byte scan the next address is independent
                 // of the carried multiply. Keep the test after each load.
                 || self.integer_leaf
@@ -1415,7 +1439,12 @@ impl Lx<'_> {
 
     fn branch_if(&mut self, cond: &str, t: &Target) {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
-        let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}");
+        let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
+            ", !prof !18"
+        } else {
+            ""
+        };
+        let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}{hint}");
         self.label(yes);
         self.target(t);
         self.label(no);
@@ -1458,6 +1487,13 @@ impl Lx<'_> {
     /// generic targets that lower memmove to scalar copies. Commit state
     /// first so a fault handler sees the pre-instruction CPU.
     fn small_movsd(&mut self, state: &[V; NP], count: u32, me: &str) {
+        // A whole number of 16-byte vectors has a dedicated runtime
+        // entry with a constant extent and no size dispatch.
+        if matches!(count, 4 | 8 | 12 | 16) {
+            self.declare(format!("declare void @tcir_movsd_{count}(ptr)"));
+            let _ = writeln!(self.body, "  call void @tcir_movsd_{count}(ptr %st)");
+            return;
+        }
         let src = self.val(state[4]);
         let dst = self.val(state[5]);
         let fast = self.fresh("copy");
@@ -1564,12 +1600,22 @@ impl Lx<'_> {
                     {
                         continue;
                     }
+                    // FNSTSW only replaces AX. Using the invariant high
+                    // word lets LLVM sink status packing past the loop.
+                    let high_eax = *bo == Bin::And
+                        && self.extremum.is_some_and(|plan| plan.high_eax)
+                        && matches!(b.ops[*x as usize], Op::Param(0))
+                        && matches!(b.ops[*y as usize], Op::Const(0xffff_0000));
                     let y = if *bo == Bin::Or && stack.is_some() && self.fast.is_empty() {
                         self.flag_update(v, *x, *y).unwrap_or_else(|| self.val(*y))
                     } else {
                         self.val(*y)
                     };
-                    let x = self.val(*x);
+                    let x = if high_eax {
+                        "%e0".to_owned()
+                    } else {
+                        self.val(*x)
+                    };
                     let cmp = match bo {
                         Bin::Eq => Some("eq"),
                         Bin::Ne => Some("ne"),
@@ -1937,9 +1983,10 @@ impl Lx<'_> {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    let alias = self.stack_alias(*addr);
                     let _ = writeln!(
                         self.body,
-                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4"
+                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{alias}"
                     );
                     if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
@@ -1953,15 +2000,16 @@ impl Lx<'_> {
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    let alias = self.stack_alias(*addr);
                     if *size == 4 {
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4"
+                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{alias}"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4"
+                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{alias}"
                         );
                     }
                 }
@@ -2122,10 +2170,7 @@ impl Lx<'_> {
                     );
                     self.label(de);
                     self.invalidate_indirect();
-                    for (j, &x) in state.iter().enumerate() {
-                        let s = self.val(x);
-                        self.store_state(param_off(j as u32), &s);
-                    }
+                    self.commit_state(state);
                     // A notice an fldcw before it owes goes first, as before a call.
                     self.fcw_note();
                     let tag = &me[1..];
@@ -2321,13 +2366,15 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
-        if let Some(plan) = self.self_loop {
-            return plan.descend(self, c, me);
-        }
         let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
         };
+        if let Some(plan) = self.self_loop
+            && target == Some(self.r.pc)
+        {
+            return plan.descend(self, c, me);
+        }
         // The guarded helper skips a frame, so its nested call must
         // materialize that depth. A wrapper chain counts each frame on
         // entry and can use the next inlined target directly.
@@ -2374,7 +2421,9 @@ impl Lx<'_> {
             && self.tail.is_none();
         let arithmetic = self.forward_arithmetic
             && c.cont.is_some()
-            && inline.is_some_and(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
+            && inline.is_some_and(|l| {
+                leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+            });
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let defer = self.vmask != 0 && (integer || callback || arithmetic || fast.is_some());
         let conditional = self.vmask == 0
@@ -2428,14 +2477,7 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, leaf.pc);
-            self.call_primary(
-                me,
-                leaf.pc,
-                c,
-                returns || leaf::guarded(leaf),
-                expected,
-                0,
-            );
+            self.call_primary(me, leaf.pc, c, returns || leaf::guarded(leaf), expected, 0);
         } else if let Some(r) = primary {
             self.invalidate_indirect();
             let expected = self.dead_return(c, r.pc);
@@ -2516,6 +2558,9 @@ impl Lx<'_> {
                 false,
                 &format!("{}vo", &me[1..]),
             );
+        }
+        if let Some(plan) = self.self_loop {
+            plan.leaf_redirect(self, me);
         }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
@@ -2947,9 +2992,8 @@ const TC_DEPTH: u32 = 18;
 const TC_DEPTH_MASK: u32 = 15 << TC_DEPTH;
 /// Fixed slots in the CPU for calls surrounded by transfers and comparisons.
 const TC_TOP_ONLY: u32 = 1 << 22;
-/// Set while emitting an outlined x87 window that uses XMM registers: it
-/// addresses the CPU's slots (`%xmmb`), which its caller fills before the
-/// call and reads back after it.
+/// Use the CPU's XMM slots (`%xmmb`) directly. An outlined window can
+/// borrow them from a caller with locals, or a whole routine can use them.
 const TC_DIRECT_XMM: u32 = 1 << 23;
 
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
@@ -3053,24 +3097,23 @@ fn copy_cc_cw(out: &mut String, mask: u32, into: bool, tag: &str, private: bool)
   {x}lo = and i32 {x}a, 65535
   {x}b = load i32, ptr {x}cw, align 4, !tbaa !2"
         );
-        // The fixed arithmetic caller checked these bits on entry and
-        // after every call. Expose that fact to its inlined leaf.
-        let cw = if private && mask & TC_CHECK_CW != 0 {
+        // Specialize the checked bits after packing. LLVM loses the
+        // upper bound on FCC through long runs of loop PHIs. Keeping
+        // the mask here lets it fold the inlined leaf's second guard.
+        let _ = writeln!(out, "  {x}hi = shl i32 {x}b, 16");
+        if private && mask & TC_CHECK_CW != 0 {
+            let keep = !(0x0e00i32 << 16);
+            let nearest = 0x0200i32 << 16;
             let _ = writeln!(
                 out,
-                "  {x}mask = and i32 {x}b, -3585
-  {x}checked = or i32 {x}mask, 512"
+                "  {x}packed = or i32 {x}hi, {x}lo
+  {x}mask = and i32 {x}packed, {keep}
+  {x} = or i32 {x}mask, {nearest}"
             );
-            "checked"
         } else {
-            "b"
-        };
-        let _ = writeln!(
-            out,
-            "  {x}hi = shl i32 {x}{cw}, 16
-  {x} = or i32 {x}hi, {x}lo
-  store i32 {x}, ptr {pair}, align 4, !tbaa !2"
-        );
+            let _ = writeln!(out, "  {x} = or i32 {x}hi, {x}lo");
+        }
+        let _ = writeln!(out, "  store i32 {x}, ptr {pair}, align 4, !tbaa !2");
     }
 }
 
@@ -3225,6 +3268,7 @@ pub fn module_tc_linked(
         }
     }
     let links = Links {
+        caller: (!counted).then_some(r),
         sites,
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
@@ -3261,18 +3305,20 @@ pub fn module_tc_linked(
             )
         });
     // Reserve an additional native module for repeated intermediate
-    // stores. One independent store rarely pays for suppressing SLP.
+    // stores or memory operations on a square-root path.
     let chain = !exact
-        && regions
-            .iter()
-            .flat_map(|r| &r.blocks)
-            .any(|b| x87win::store_chain(&b.ops));
-    let native = (fist
-        || cvt
-        || chain
-        || ll.contains("@tcir_result32(")
-        || ll.contains("@tcir_result4("))
-    .then(|| emit(true));
+        && regions.iter().any(|r| {
+            x87win::branch_sqrt(r)
+                || r.blocks.iter().enumerate().any(|(i, b)| {
+                    x87win::store_chain(&b.ops)
+                        || x87win::sqrt_prefix(&b.ops, i) != 0
+                        || x87win::sum_loop(&b.ops, i)
+                        || x87win::parallel_sums(&b.ops, i)
+                })
+        });
+    let native =
+        (fist || cvt || chain || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
+            .then(|| emit(true));
     (ll, native)
 }
 
@@ -3333,7 +3379,7 @@ fn module_tc_inner(
                 leaves,
                 links,
             );
-            EntryMode::OtherEntry
+            EntryMode::OtherEntry { preserve: false }
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
         } else if let Some(plan) = x87win::fixed_stack(r, leaves) {
@@ -3352,18 +3398,22 @@ fn module_tc_inner(
                 links,
             );
             if plan.directed {
-                emit_with(
-                    &mut s,
-                    r,
-                    Some(resolve),
-                    &mut decls,
-                    EntryMode::Directed(&plan),
-                    native_sse,
-                    leaves,
-                    links,
-                );
+                for precision in [x87win::Precision::Double, x87win::Precision::Single] {
+                    emit_with(
+                        &mut s,
+                        r,
+                        Some(resolve),
+                        &mut decls,
+                        EntryMode::Directed(&plan, precision),
+                        native_sse,
+                        leaves,
+                        links,
+                    );
+                }
             }
-            EntryMode::OtherEntry
+            EntryMode::OtherEntry {
+                preserve: plan.serial_only(),
+            }
         } else {
             EntryMode::Windows
         };
@@ -3462,6 +3512,12 @@ fn module_tc_inner(
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
     }
+    if s.contains("!llvm.loop !16") {
+        s += "!16 = distinct !{!16, !17}\n!17 = !{!\"llvm.loop.unroll.full\"}\n";
+    }
+    if s.contains("!tc.nested.dot ") {
+        s += "!18 = !{}\n";
+    }
     if s.contains("!llvm.loop !10") {
         s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
     }
@@ -3478,6 +3534,9 @@ fn module_tc_inner(
     }
     if s.contains("call i32 @tcir_call_skipped(") {
         s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
+    }
+    if s.contains("@llvm.experimental.noalias.scope.decl") {
+        s += "declare void @llvm.experimental.noalias.scope.decl(metadata)\n";
     }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
@@ -3496,11 +3555,90 @@ fn module_tc_inner(
         x87_nan(&mut s, "%n", "%a", "%b");
         s += "  ret i64 %nnan\n}\n";
     }
+    if s.contains("!prof !18") {
+        s += "!18 = !{!\"branch_weights\", i32 1, i32 16}\n";
+    }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
     s += FOOTER;
     s
+}
+
+/// A dynamic array append often branches twice to the grow-and-insert
+/// helper, first for a null data pointer and then for a full buffer. The
+/// in-place arm stores one element, then writes the advanced cursor. Keep
+/// the loop's working registers live on that arm. The hint affects cost
+/// estimates only, so both tests and the full call path remain intact.
+fn append_guards(r: &Region) -> HashMap<usize, B> {
+    let mut guards = HashMap::new();
+    for (i, first) in r.blocks.iter().enumerate() {
+        let [
+            ..,
+            Op::BrIf(test, Target::Block(grow)),
+            Op::Br(Target::Block(check)),
+        ] = &first.ops[..]
+        else {
+            continue;
+        };
+        let null = match first.ops[*test as usize] {
+            Op::Eqz(_) => true,
+            Op::Bin(Bin::Eq, _, v) => matches!(first.ops[v as usize], Op::Const(0)),
+            _ => false,
+        };
+        if !null {
+            continue;
+        }
+        let call = &r.blocks[grow.to as usize].ops;
+        let second = &r.blocks[check.to as usize].ops;
+        let [
+            ..,
+            Op::BrIf(full, Target::Block(slow)),
+            Op::Br(Target::Block(inline)),
+        ] = &second[..]
+        else {
+            continue;
+        };
+        if slow.to != grow.to || !matches!(second[*full as usize], Op::Bin(Bin::GeU, ..)) {
+            continue;
+        }
+        let body = &r.blocks[inline.to as usize].ops;
+        if let Some(Op::Call(c)) = call.last()
+            && matches!(call[c.exit.pc as usize], Op::Const(_))
+            && let Some(cont) = c.cont
+            && let Some(Op::Br(Target::Block(join))) = body.last()
+            && let Some(Op::Br(Target::Block(next))) = r.blocks[cont as usize].ops.last()
+            && join.to == next.to
+            && r.blocks[join.to as usize]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::BrIf(_, Target::Block(back)) if back.to as usize <= i))
+            && advances_cursor(body)
+        {
+            guards.insert(i, grow.to);
+            guards.insert(check.to as usize, grow.to);
+        }
+    }
+    guards
+}
+
+fn advances_cursor(ops: &[Op]) -> bool {
+    let mut cursor = None;
+    for op in ops {
+        let (addr, width) = match *op {
+            Op::Store { size: 4, val, .. }
+                if cursor.is_some() && ranges::displacement(ops, val) == cursor =>
+            {
+                return true;
+            }
+            Op::Store { size, addr, .. } => (addr, i32::from(size)),
+            Op::X87(X87::StoreF64(addr)) => (addr, 8),
+            _ => continue,
+        };
+        cursor =
+            ranges::displacement(ops, addr).map(|(reg, offset)| (reg, offset.wrapping_add(width)));
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -3616,6 +3754,16 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     {
         return Some(entry);
     }
+    // As with a chain of conditional moves, allow a few extra blocks
+    // when the entire decision tree folds into a register-carrying loop.
+    let recursion_limit = if r.blocks.len() > 24 { 1024 } else { 2048 };
+    if !r.split
+        && mask == 0
+        && ops <= recursion_limit
+        && recurrence::self_loop(r, entry, leaves).is_some()
+    {
+        return Some(entry);
+    }
     if r.blocks.len() > 24 {
         return None;
     }
@@ -3687,12 +3835,6 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
             }
         }
     }
-    // Recursion can carry registers around a backedge even in a larger
-    // decision tree. Outside the usual short-function budget, clone only
-    // when the entire body qualifies.
-    if calls != 0 && !short && !r.split && mask == 0 && recurrence::self_loop(r, entry).is_some() {
-        return Some(entry);
-    }
     // A guarded helper has its own slow call. A byte scan may similarly
     // feed an outer search loop. Keep the resume inputs out of both
     // loops when the only call is one of these inlined helpers.
@@ -3710,11 +3852,13 @@ enum EntryMode<'a> {
     Windows,
     /// Original blocks use the x87 plan. Added epilogues are pure integer code.
     Fixed(&'a x87win::Fixed, usize),
-    Directed(&'a x87win::Fixed),
+    Directed(&'a x87win::Fixed, x87win::Precision),
     Primary(usize),
     Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
-    OtherEntry,
+    OtherEntry {
+        preserve: bool,
+    },
 }
 
 /// Parameters passed through in the same slot retain their incoming
@@ -3729,6 +3873,12 @@ fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
     changed
 }
 
+#[derive(Clone, Copy, Default)]
+struct RegisterWrites {
+    pending: u32,
+    resumed: u32,
+}
+
 /// External entries and ordinary call continuations load from the CPU.
 /// Internal edges and private leaf continuations can carry unsaved values.
 /// Invalidate a whole block if it can modify the CPU behind our back.
@@ -3737,17 +3887,18 @@ fn dirty_params(
     forwarded: &[u32],
     callbacks: bool,
     calls: &[Option<abi::Site>],
-) -> Vec<u32> {
-    let mut dirty = vec![0; r.blocks.len()];
+    summaries: Option<&HashMap<u32, abi::Summary>>,
+) -> Vec<RegisterWrites> {
+    let mut writes = vec![RegisterWrites::default(); r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
     let mut work = Vec::new();
     for (i, block) in r.blocks.iter().enumerate() {
-        for op in &block.ops {
+        for (index, op) in block.ops.iter().enumerate() {
             match op {
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
                     let to = e.to as usize;
                     edges[i].push(to);
-                    dirty[to] |= changed_args(block, &e.args);
+                    writes[to].pending |= changed_args(block, &e.args);
                 }
                 Op::Call(c) if calls.get(i).is_some_and(Option::is_some) => {
                     let sig = calls[i].unwrap().signature;
@@ -3755,38 +3906,136 @@ fn dirty_params(
                     // A typed return carries the caller's pending writes,
                     // a new result register and the computed outgoing ESP.
                     edges[i].push(to);
-                    dirty[to] |= changed_args(block, &c.exit.state) | sig.local();
+                    writes[to].pending |= changed_args(block, &c.exit.state) | sig.local();
                 }
                 Op::Call(c) if !forwarded.is_empty() => {
-                    if let Some(to) = c.cont
-                        && match block.ops[c.exit.pc as usize] {
-                            Op::Const(pc) => forwarded.contains(&pc),
-                            _ => callbacks,
+                    let Some(to) = c.cont.map(|to| to as usize) else {
+                        continue;
+                    };
+                    match block.ops[c.exit.pc as usize] {
+                        Op::Const(pc) if forwarded.contains(&pc) => {
+                            // A private leaf leaves its outputs in SSA. Propagate
+                            // pending caller writes, including through loops.
+                            // As on the unwind edge, only a proven untouched
+                            // GPR can stay clean. CALL changes ESP and flags.
+                            if let Some(s) = summaries.and_then(|m| m.get(&pc)) {
+                                edges[i].push(to);
+                                writes[to].pending |=
+                                    changed_args(block, &c.exit.state) | !s.preserved();
+                            } else {
+                                writes[to].pending = u32::MAX;
+                            }
                         }
-                    {
-                        // The call continuation receives values still in SSA.
-                        dirty[to as usize] = u32::MAX;
+                        Op::Const(_) => {}
+                        _ if callbacks => writes[to].pending = u32::MAX,
+                        _ => {}
                     }
                 }
                 Op::StoreState(off, _) if (0..NP as u32).any(|k| param_off(k) == *off) => {
-                    dirty[i] = u32::MAX;
+                    writes[i].pending = u32::MAX;
                 }
-                Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => dirty[i] = u32::MAX,
-                _ if op.is_helper() => dirty[i] = u32::MAX,
+                Op::DivError { .. } if writes[i].pending != u32::MAX => {
+                    writes[i].resumed = division::resumed_registers(block, index);
+                    writes[i].pending |= !writes[i].resumed;
+                }
+                Op::Fallback { .. } | Op::Ext { .. } => writes[i].pending = u32::MAX,
+                _ if op.is_helper() => writes[i].pending = u32::MAX,
                 _ => {}
             }
         }
     }
-    work.extend((0..dirty.len()).rev().filter(|&i| dirty[i] != 0));
+    work.extend((0..writes.len()).rev().filter(|&i| writes[i].pending != 0));
     while let Some(i) = work.pop() {
         for &to in &edges[i] {
-            if dirty[i] & !dirty[to] != 0 {
-                dirty[to] |= dirty[i];
+            if writes[i].pending & !writes[to].pending != 0 {
+                writes[to].pending |= writes[i].pending;
                 work.push(to);
             }
         }
     }
-    dirty
+    writes
+}
+
+struct XmmPaths {
+    live: Vec<u32>,
+    acyclic: bool,
+}
+
+/// A mixed scalar/SIMD function can choose between disjoint implementations.
+/// Keep each local XMM register only along paths that reach an access or
+/// could still carry its value. A call on a clean path into a shared join
+/// must also reload the CPU's value: a different incoming edge can make
+/// that join write the local copy back.
+fn xmm_paths(r: &Region) -> XmmPaths {
+    let mut next = vec![Vec::new(); r.blocks.len()];
+    let mut prev = next.clone();
+    let mut mask = Vec::with_capacity(r.blocks.len());
+    for (i, b) in r.blocks.iter().enumerate() {
+        mask.push(ops_mask(b.ops.iter()) & 0xff);
+        for op in &b.ops {
+            let Some(to) = (match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => Some(e.to),
+                Op::Call(c) => c.cont,
+                _ => None,
+            }) else {
+                continue;
+            };
+            let to = to as usize;
+            next[i].push(to);
+            prev[to].push(i);
+        }
+    }
+    for edges in [&next, &prev] {
+        let mut work: Vec<_> = (0..mask.len()).filter(|&i| mask[i] != 0).collect();
+        while let Some(i) = work.pop() {
+            for &to in &edges[i] {
+                if mask[i] & !mask[to] != 0 {
+                    mask[to] |= mask[i];
+                    work.push(to);
+                }
+            }
+        }
+    }
+    // A backwards branch to a shared exit need not be a loop.
+    let mut degree: Vec<_> = prev.iter().map(Vec::len).collect();
+    let mut ready: Vec<_> = (0..degree.len()).filter(|&i| degree[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        for &to in &next[i] {
+            degree[to] -= 1;
+            if degree[to] == 0 {
+                ready.push(to);
+            }
+        }
+    }
+    XmmPaths {
+        live: mask,
+        acyclic: degree.iter().all(|&n| n == 0),
+    }
+}
+
+/// Only a call that receives the flag parameter unchanged can
+/// reconstruct it exclusively on the depth or dispatch failure.
+fn call_flag_only(ops: &[Op], c: &Call) -> bool {
+    if !matches!(
+        ops[c.exit.state[P_FLAGS as usize] as usize],
+        Op::Param(P_FLAGS)
+    ) {
+        return false;
+    }
+    // An earlier branch can feed another delayed flag PHI directly
+    // from this block's incoming flag word.
+    let mut uses = 0;
+    for op in ops {
+        if matches!(op, Op::BrIf(..) | Op::Br(_)) {
+            return false;
+        }
+        x87win::inputs(op, |v| {
+            if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
+                uses += 1;
+            }
+        });
+    }
+    uses == 1
 }
 
 fn emit_with<'a>(
@@ -3813,12 +4062,12 @@ fn emit_with<'a>(
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
         || links.carry_returns.contains(&r.pc))
-        && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
+        && !matches!(mode, EntryMode::Directed(..) | EntryMode::OtherEntry { .. });
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
     let sites = sites.filter(|s| {
         !leaves.iter().any(|l| l.pc == r.pc)
-            && (!matches!(mode, EntryMode::OtherEntry)
+            && (!matches!(mode, EntryMode::OtherEntry { .. })
                 || s.values()
                     .flatten()
                     .all(|l| leaf::eligible(l) || leaf::guarded(l)))
@@ -3828,13 +4077,19 @@ fn emit_with<'a>(
         && vec_mask(r) == TC_X87;
     // Like comparison callbacks, a direct arithmetic leaf can use
     // private registers. Require a fixed caller with a CW guard.
-    let arithmetic = sites.is_none()
+    let fixed_caller = sites.is_none()
         && matches!(mode, EntryMode::Fixed(plan, _) if !plan.relative() && !plan.transfer_call)
+        && vec_mask(r) == TC_X87;
+    let popping = fixed_caller
         && leaves
             .iter()
-            .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l))
-        && vec_mask(r) == TC_X87;
-    let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic);
+            .any(|l| leaf::eligible(l) && x87win::popping_leaf(l));
+    let arithmetic = popping
+        || fixed_caller
+            && leaves
+                .iter()
+                .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
+    let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic, popping);
     let arithmetic = arithmetic && !forwarded.is_empty();
     let callbacks = transfer
         && !forwarded.is_empty()
@@ -3844,38 +4099,18 @@ fn emit_with<'a>(
     // in this caller may need to run a nested call on the real Context.
     let integer_sites = sites.filter(|_| vec_mask(r) == 0);
     let mut private_callbacks = Vec::new();
-    let mut flag_callbacks = Vec::new();
+    let mut late_call_flags = Vec::new();
     if let Some(sites) = integer_sites {
         private_callbacks.resize(r.blocks.len(), None);
-        flag_callbacks.resize(r.blocks.len(), false);
+        late_call_flags.resize(r.blocks.len(), false);
         let mut next_call = vec![None; r.blocks.len()];
         for (&bi, bodies) in sites {
             if let Some(Op::Call(c)) = r.blocks[bi].ops.last()
                 && let Some(next) = c.cont
                 && next as usize > bi
-                && matches!(
-                    r.blocks[bi].ops[c.exit.state[P_FLAGS as usize] as usize],
-                    Op::Param(P_FLAGS)
-                )
             {
-                // A sole use in CALL lets the two kinds of cold exit
-                // each materialize the flags without a dominating copy.
-                let ops = &r.blocks[bi].ops;
-                // An earlier branch can feed another delayed flag PHI
-                // directly from this block's incoming flag word.
-                if ops.iter().any(|op| matches!(op, Op::BrIf(..) | Op::Br(_))) {
-                    continue;
-                }
-                let mut uses = 0;
-                for op in ops {
-                    x87win::inputs(op, |v| {
-                        if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
-                            uses += 1;
-                        }
-                    });
-                }
-                flag_callbacks[bi] = uses == 1;
-                if uses == 1 && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
+                late_call_flags[bi] = call_flag_only(&r.blocks[bi].ops, c);
+                if late_call_flags[bi] && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
                     next_call[bi] = Some(next as usize);
                 }
             }
@@ -3901,6 +4136,21 @@ fn emit_with<'a>(
                 }
             }
         }
+    } else if arithmetic {
+        // A fixed x87 loop also has cold flag consumers. A direct
+        // call to a private leaf needs the flags only on rejection.
+        late_call_flags = r
+            .blocks
+            .iter()
+            .map(|b| {
+                let Some(Op::Call(c)) = b.ops.last() else {
+                    return false;
+                };
+                c.cont.is_some()
+                    && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if forwarded.contains(&t))
+                    && call_flag_only(&b.ops, c)
+            })
+            .collect();
     }
     if callbacks || arithmetic {
         // Match the runtime layout for the complete x87 state. TOP is
@@ -3920,7 +4170,9 @@ fn emit_with<'a>(
         );
     }
     let reusable = match sites {
-        Some(sites) if !matches!(mode, EntryMode::OtherEntry) => indirect::reusable(r, sites),
+        Some(sites) if !matches!(mode, EntryMode::OtherEntry { .. }) => {
+            indirect::reusable(r, sites)
+        }
         _ => Vec::new(),
     };
     if !reusable.is_empty() {
@@ -3967,11 +4219,16 @@ fn emit_with<'a>(
         );
     }
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan) = mode
+    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan, _) = mode
         && !plan.relative()
     {
         vmask |= if plan.transfer_call {
             TC_TOP_ONLY
+        } else if arithmetic && popping {
+            // The callee consumes a live operand and can use a deeper
+            // temporary. Keep all eight slots local, even stale slots
+            // inspected by a divide handler or a redirected return.
+            TC_CHECK_CW | (8 << TC_DEPTH)
         } else if arithmetic {
             // The leaf can touch slots below the caller's local depth,
             // including stale popped values. Use the complete CPU stack.
@@ -3980,6 +4237,21 @@ fn emit_with<'a>(
             TC_CHECK_CW | (plan.local_depth() << TC_DEPTH)
         };
     }
+    let xmm = (vmask & TC_X87 != 0
+        && vmask & 0xff != 0
+        && matches!(
+            mode,
+            EntryMode::Windows | EntryMode::OtherEntry { .. } | EntryMode::Exact
+        ))
+    .then(|| xmm_paths(r));
+    let split_xmm = r.entries.len() > 1
+        && r.entries[0] == (r.pc, 0)
+        && !matches!(mode, EntryMode::OtherEntry { .. })
+        && xmm.as_ref().is_some_and(|paths| paths.live.contains(&0));
+    // Acyclic helpers can take the scalar path without loading any XMM
+    // register. Keep the private allocation on loops so LLVM can promote
+    // their arithmetic across repeated guest memory operations.
+    let direct_xmm = split_xmm && xmm.as_ref().is_some_and(|paths| paths.acyclic);
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
@@ -3998,9 +4270,14 @@ fn emit_with<'a>(
             let _ = writeln!(entry, "  %vst = alloca [64 x i8], align 8");
         }
         if vmask & 0xff != 0 {
+            if direct_xmm {
+                vmask = (vmask & !0xff) | TC_DIRECT_XMM;
+            } else {
+                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
+            }
             let _ = writeln!(
                 entry,
-                "  %vx = alloca [128 x i8], align 16\n  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
             );
         }
         if vmask & TC_MM != 0 {
@@ -4046,7 +4323,7 @@ fn emit_with<'a>(
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
-    } else if let EntryMode::Directed(plan) = mode {
+    } else if let EntryMode::Directed(plan, _) = mode {
         let b = plan.entry;
         // Only the guarded primary entry reaches this copy. A failed math
         // check discards its locals and restarts the original function.
@@ -4065,8 +4342,16 @@ fn emit_with<'a>(
         let control = if plan.comparison || plan.transfer_call {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
+            // The runtime's PC_FORCE is 0 or 0x200 (fpu_pc.rs).
+            // It cannot change RC. An inline leaf whose scratch CW
+            // already sets bit 9 can therefore drop its cold call.
+            let range = if plan.relative() && leaves.iter().any(|l| l.pc == r.pc) {
+                ", !range !{i16 0, i16 1, i16 512, i16 513}"
+            } else {
+                ""
+            };
             format!(
-                "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain"
+                "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2{range}\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain"
             )
         };
         let mut directed = String::new();
@@ -4074,11 +4359,25 @@ fn emit_with<'a>(
             // The control-free comparison and transfer entries do not
             // define the %cw and %initial operands consumed below.
             assert!(!plan.comparison && !plan.transfer_call);
-            // PC=00 and RC=10 (ceil) or 11 (chop), PC read with the runtime's force ORed in
-            // (`%cwf` above): by default PC = 24 is ignored and the single-precision copy never runs.
+            // Test both precision and direction after applying the runtime force.
+            // Keep reserved PC=01 and any side entry on the ordinary window path.
             let _ = writeln!(
                 directed,
-                "  %mode = and i32 %cwf, 2816\n  %directed = icmp eq i32 %mode, 2048\n  %valid = and i1 %initial, %directed\n  br i1 %valid, label %single, label %windows\nsingle:\n  %result = tail call i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %result\nwindows:",
+                r#"  %mode = and i32 %cwf, 2816
+  %wide = icmp uge i32 %mode, 2560
+  %use53 = and i1 %initial, %wide
+  br i1 %use53, label %double, label %try24
+double:
+  %result53 = tail call i64 @t_{0:x}_pc53(ptr %st, ptr %mem, i32 %pc_in)
+  ret i64 %result53
+try24:
+  %directed = icmp eq i32 %mode, 2048
+  %valid = and i1 %initial, %directed
+  br i1 %valid, label %single, label %windows
+single:
+  %result = tail call i64 @t_{0:x}_pc24(ptr %st, ptr %mem, i32 %pc_in)
+  ret i64 %result
+windows:"#,
                 r.pc
             );
         }
@@ -4092,8 +4391,26 @@ fn emit_with<'a>(
         let _ = writeln!(entry, "  br label %b0");
         incoming.entry(0).or_default().push(("entry".into(), eargs));
     } else {
-        let cases: Vec<String> = r
-            .entries
+        // Separate the normal call from the resume switch in mixed
+        // routines with independent scalar and SIMD paths. The common
+        // entry can then bypass the switch's XMM and GPR shuffles.
+        let mut entries = r.entries.as_slice();
+        let dispatch = if split_xmm {
+            let _ = writeln!(
+                entry,
+                "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b0, label %resume, !prof !5\nresume:",
+                r.pc as i32
+            );
+            incoming
+                .entry(0)
+                .or_default()
+                .push(("entry".into(), eargs.clone()));
+            entries = &entries[1..];
+            "resume"
+        } else {
+            "entry"
+        };
+        let cases: Vec<String> = entries
             .iter()
             .map(|&(pc, b)| format!("i32 {}, label %b{b}", pc as i32))
             .collect();
@@ -4102,11 +4419,11 @@ fn emit_with<'a>(
             "  switch i32 %pc_in, label %noentry [ {} ]",
             cases.join(" ")
         );
-        for &(_, b) in &r.entries {
+        for &(_, b) in entries {
             incoming
                 .entry(b as usize)
                 .or_default()
-                .push(("entry".into(), eargs.clone()));
+                .push((dispatch.into(), eargs.clone()));
         }
         // An entry none of the blocks is.
         let _ = writeln!(entry, "noentry:");
@@ -4146,7 +4463,7 @@ fn emit_with<'a>(
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
         {
-            recurrence::self_loop(r, i)
+            recurrence::self_loop(r, i, leaves)
                 .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
         }
         _ => None,
@@ -4158,14 +4475,14 @@ fn emit_with<'a>(
         None
     };
     let (loops, ordinary) = match mode {
-        EntryMode::Fixed(plan, _) => ranges::loops(r, plan.entry),
+        EntryMode::Fixed(plan, _) => ranges::loops(r, plan.entry, decls),
         _ => (Vec::new(), None),
     };
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
     let frames = match mode {
-        EntryMode::Fixed(plan, _) => ranges::frames(r, plan.entry, &loops),
+        EntryMode::Fixed(plan, _) => ranges::frames(r, plan.entry, &loops, decls),
         _ => Vec::new(),
     };
     let divided = match mode {
@@ -4193,12 +4510,13 @@ fn emit_with<'a>(
     } else {
         Vec::new()
     };
-    let dirty = tc.filter(|_| self_loop.is_none()).map(|_| {
+    let writes = tc.filter(|_| self_loop.is_none()).map(|_| {
         dirty_params(
             r,
             &forwarded,
             callbacks || private_callbacks.iter().any(Option::is_some),
             &calls,
+            links.summaries,
         )
     });
     let copy = match mode {
@@ -4209,15 +4527,23 @@ fn emit_with<'a>(
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
     };
+    let append = match mode {
+        EntryMode::Fixed(..) | EntryMode::Primary(_) => append_guards(r),
+        _ => HashMap::new(),
+    };
     let mut late = HashMap::new();
     let mut div_merges = std::collections::BTreeSet::new();
     // Cloned integer returns end here. Later copies of loop blocks
     // must still use the fixed stack of their original block.
     let epilogue_end = r.blocks.len();
+    let native_branch_sqrt =
+        native_sse && matches!(mode, EntryMode::Fixed(..)) && x87win::branch_sqrt(r);
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
+    let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
     for bi in 0..r.blocks.len() {
+        let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
         let copied_return = copy
             .as_ref()
             .and_then(|(source, _)| (*source == bi).then_some(original_count as B));
@@ -4253,6 +4579,16 @@ fn emit_with<'a>(
                         | Op::Br(Target::Block(_))
                 )
             });
+        // Extra return blocks have a synthetic predecessor. Commit
+        // every register there and let LLVM remove redundant stores.
+        let write = writes
+            .as_ref()
+            .and_then(|w| w.get(bi))
+            .copied()
+            .unwrap_or(RegisterWrites {
+                pending: u32::MAX,
+                resumed: 0,
+            });
         let mut lx = Lx {
             integer_leaf,
             divisor_source: divided
@@ -4270,6 +4606,10 @@ fn emit_with<'a>(
             carry_returns: links.carry_returns,
             guarded_return,
             private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            extremum: match mode {
+                EntryMode::Fixed(plan, _) => plan.extrema.get(bi).copied().flatten(),
+                _ => None,
+            },
             fixed_tops: match mode {
                 EntryMode::Fixed(plan, _) => &plan.tops,
                 _ => &[],
@@ -4277,28 +4617,33 @@ fn emit_with<'a>(
             forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
-            flag_callbacks: &flag_callbacks,
+            late_call_flags: &late_call_flags,
             forward_arithmetic: arithmetic,
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
+            nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
+            grow: append.get(&bi).copied(),
             tail,
             self_loop,
             div_merges: &mut div_merges,
             linear_bases: 0,
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
+            stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
+            native_sums: native_sse && x87win::parallel_sums(ops, bi),
             native_stores: native_sse && x87win::store_chain(ops),
-            // Extra return blocks have a synthetic predecessor. Commit
-            // every register there and let LLVM remove redundant stores.
-            dirty: dirty
-                .as_ref()
-                .and_then(|d| d.get(bi))
-                .copied()
-                .unwrap_or(u32::MAX),
+            native_branch_sqrt,
+            native_sqrt: if native_sse {
+                x87win::sqrt_prefix(ops, bi)
+            } else {
+                0
+            },
+            dirty: write.pending,
+            resumed: write.resumed,
             r,
             bi,
             body: String::new(),
@@ -4311,9 +4656,10 @@ fn emit_with<'a>(
             vmask,
             fcwnote,
             fast: 0..0,
-            loop_copy: None,
+            fast_suffix: None,
             paired_words: Vec::new(),
-            preserve_accesses: false,
+            preserve_accesses: matches!(mode, EntryMode::OtherEntry { preserve: true })
+                || tc.is_some() && reduce::fill(&r.blocks[bi], bi as B).is_some(),
             spill_slow: false,
             slow,
             scratch,
@@ -4341,10 +4687,12 @@ fn emit_with<'a>(
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
             EntryMode::Fixed(..) if lx.private_return => lx.ops(0..ops.len(), None),
-            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, false),
-            EntryMode::Directed(plan) => lx.fixed_block(plan, true),
+            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, None),
+            EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
+            EntryMode::Exact
+                if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
             EntryMode::Windows if lx.balanced_loop().is_some() => {}
-            EntryMode::Windows | EntryMode::OtherEntry
+            EntryMode::Windows | EntryMode::OtherEntry { .. }
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
@@ -4379,13 +4727,14 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
-    let head = match (tc.is_some(), r.entries.is_empty()) {
+    let head = match (tc.is_some(), &mode) {
         (true, _) if values.is_some() => values.unwrap().head(true),
-        (true, _) if matches!(mode, EntryMode::Directed(_)) => format!(
-            "define internal i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in) {{",
-            r.pc
+        (true, EntryMode::Directed(_, precision)) => format!(
+            "define internal i64 @t_{:x}_pc{}(ptr %st, ptr %mem, i32 %pc_in) {{",
+            r.pc,
+            precision.bits()
         ),
-        (true, _) if matches!(mode, EntryMode::OtherEntry) => format!(
+        (true, EntryMode::OtherEntry { .. }) => format!(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
@@ -4405,11 +4754,11 @@ fn emit_with<'a>(
             r.pc
         ),
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
-        (false, true) => format!(
+        (false, _) if r.entries.is_empty() => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",
             r.pc
         ),
-        (false, false) => format!(
+        (false, _) => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem, i32 %pc_in) nounwind {{",
             r.pc
         ),

@@ -4,7 +4,7 @@
 // rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
-// also enable SSE4 rounding and integer bit operations in translated functions.
+// also enable SSE4 rounding, integer bit operations and hardware FMA for x87 residuals.
 //
 // TCIR_THINLTO=1 on x86_64-unknown-linux-gnu caches per-module bitcode and runs
 // a native ThinLTO partial link over this PE before archiving. Rust's own LTO
@@ -58,9 +58,25 @@ pub struct Config {
     pub version: String,
 }
 
-/// opt's passes for x86-64. The jit crate's execution tests (tests_tcexec_opt.rs) read this
-/// line, so they run the code that ships: keep it a one-line constant.
-const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
+/// The JIT execution tests also use these x86-64 opt arguments.
+pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
+
+/// A Fixed frame guard selects scoped or ordered memory accesses. Move
+/// its invariant branch outside the loop so that LICM can promote the
+/// scoped accumulators separately from the volatile ordered accesses.
+/// Limit this extra loop cloning to modules with that branch.
+pub fn frame_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("_scoped, label %b")
+        .then_some("-enable-nontrivial-unswitch")
+}
+
+/// Rotating the outer loop puts the seed load on the back edge and
+/// introduces a loop-carried phi. Keep the load in the body so LLVM
+/// can vectorize across independent results after the dot fully unrolls.
+pub fn dot_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.nested.dot ")
+        .then_some("-rotation-max-header-size=0")
+}
 
 impl Config {
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
@@ -135,6 +151,40 @@ impl Config {
         cfg
     }
 
+    /// Tune only modules containing the relevant operations. All options
+    /// participate in the configuration key, including for cached bitcode.
+    pub fn for_module(&self, ir: &[u8], fma: bool) -> Option<Self> {
+        if self.opt_args[0] != X86_64_PASSES {
+            return None;
+        }
+        let text = std::str::from_utf8(ir).ok()?;
+        let passes = [frame_pass(text), dot_pass(text)];
+        // Emit fused residuals only when the target supports FMA and AVX.
+        let residuals = fma && text.contains("@llvm.fma.f64(");
+        if passes.iter().all(Option::is_none) && !residuals {
+            return None;
+        }
+        let mut cfg = self.clone();
+        for flag in passes.into_iter().flatten() {
+            cfg.opt_args.push(flag.into());
+        }
+        if !residuals {
+            return Some(cfg);
+        }
+        for args in [&mut cfg.opt_args, &mut cfg.llc_args] {
+            // ThinLTO has no llc invocation.
+            if args.is_empty() {
+                continue;
+            }
+            if let Some(flag) = args.iter_mut().find(|a| a.starts_with("-mattr=")) {
+                flag.push_str(",+fma");
+            } else {
+                args.push("-mattr=+fma".into());
+            }
+        }
+        Some(cfg)
+    }
+
     pub fn enable_thinlto(&mut self) {
         self.opt_args.push("-module-summary".into());
         self.opt_args.push("-module-hash".into());
@@ -154,6 +204,13 @@ impl Config {
             self.version.as_bytes(),
         ])
     }
+}
+
+pub fn target_fma(target: &str, features: &str) -> bool {
+    target.starts_with("x86_64-")
+        && ["avx", "fma"]
+            .iter()
+            .all(|&name| features.split(',').any(|f| f == name))
 }
 
 /// The cache key of the object compiled from module text `ll` under configuration key `config`.
@@ -434,11 +491,10 @@ fn main() {
         }
     };
     let lls = module_sources(&dir, &target);
-    let mut cfg = Config::for_target(
-        &target,
-        &std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
-        version(&bin.join("opt")),
-    );
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let x86_64 = target.starts_with("x86_64-");
+    let fma = target_fma(&target, &features);
+    let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
     if thin {
         cfg.enable_thinlto();
     } else {
@@ -475,11 +531,19 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let input = (thin || cache.is_some()).then(|| {
+                    let input = (thin || cache.is_some() || x86_64).then(|| {
                         let text =
                             std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
                         if thin { thin_module(ll, text) } else { text }
                     });
+                    let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir, fma));
+                    let tuned_key;
+                    let (cfg, ckey) = if let Some(ref tuned) = tuned {
+                        tuned_key = tuned.key();
+                        (tuned, &tuned_key)
+                    } else {
+                        (cfg, ckey)
+                    };
                     let key = input
                         .as_ref()
                         .filter(|_| cache.is_some())
