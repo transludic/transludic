@@ -312,7 +312,7 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
         let obj = dir.join(format!("m{k}.o"));
         let r = run_cmd(
             std::process::Command::new(&opt)
-                .args(["-O2", "-o"])
+                .args([crate::tests_tcexec_opt::opt_passes(), "-o"])
                 .arg(&bc)
                 .arg(&src),
             "opt",
