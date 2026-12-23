@@ -2609,7 +2609,10 @@ impl Lx<'_> {
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
         if receive && !defer {
-            vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
+            // A CPU-only integer caller has no local mask. Its active
+            // continuation still needs the callee's x87 state.
+            let mask = if send { self.vmask } else { TC_X87 };
+            vec_copy(&mut self.body, mask, true, &format!("{}vi", &me[1..]));
         }
         match c.cont {
             Some(cont) => {
@@ -4436,6 +4439,25 @@ fn emit_with<'a>(
                     matches!(op, Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)))
                 })
         });
+    // An integer primary can reach floating-point blocks only through
+    // calls if its whole branch-connected component is integer-only.
+    // Restore the callee's state on those returns and initialize all
+    // locals on trampoline resumes. Skip divide loops whose blocks can
+    // be cloned after this point.
+    let x87_components = (!block_x87
+        && vmask == TC_X87
+        && !fcwnote
+        && !r.split
+        && matches!(mode, EntryMode::Windows | EntryMode::Exact)
+        && r.entries.len() >= 24
+        && r.entries[0] == (r.pc, 0)
+        && !r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::DivError { .. })))
+    .then(|| x87win::call_state(r, true))
+    .filter(|local| !local[0]);
     if vmask != 0 {
         let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
         if vmask & TC_X87 != 0 && vmask & TC_DEPTH_MASK == 0 {
@@ -4475,7 +4497,7 @@ fn emit_with<'a>(
                 "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
             );
         }
-        if !block_x87 {
+        if !block_x87 && x87_components.is_none() {
             vec_copy(&mut entry, vmask, true, "vin");
         }
         // None recorded yet (the JIT's host clears its slot's at each exit).
@@ -4575,7 +4597,7 @@ windows:"#,
         // the actual switch. Leave the full search to trampoline resumes.
         // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
-        let dispatch = if split_xmm || big_switch {
+        let dispatch = if split_xmm || big_switch || x87_components.is_some() {
             let _ = writeln!(
                 entry,
                 "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b0, label %resume, !prof !5\nresume:",
@@ -4585,6 +4607,9 @@ windows:"#,
                 .entry(0)
                 .or_default()
                 .push(("entry".into(), eargs.clone()));
+            if x87_components.is_some() {
+                vec_copy(&mut entry, vmask, true, "vin");
+            }
             entries = &entries[1..];
             "resume"
         } else {
@@ -4735,13 +4760,14 @@ windows:"#,
     // integer stretches. Fixed and private plans keep their own protocol.
     let x87_live = (vmask == TC_X87
         && !block_x87
+        && x87_components.is_none()
         && !fcwnote
         && matches!(
             mode,
             EntryMode::Windows | EntryMode::Exact | EntryMode::OtherEntry { .. }
         )
         && leaves.iter().any(|leaf| division::inline_pair(leaf)))
-    .then(|| x87win::call_state(r));
+    .then(|| x87win::call_state(r, false));
     let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
     for bi in 0..r.blocks.len() {
         let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
@@ -4855,7 +4881,7 @@ windows:"#,
             tc,
             decls: std::mem::take(decls),
             vmask,
-            x87_live: x87_live.as_deref(),
+            x87_live: x87_components.as_deref().or(x87_live.as_deref()),
             block_x87,
             fcwnote,
             fast: 0..0,
@@ -4867,6 +4893,9 @@ windows:"#,
             slow,
             scratch,
         };
+        if x87_components.as_ref().is_some_and(|local| !local[bi]) {
+            lx.vmask = 0;
+        }
         if block_x87 {
             lx.vmask = ops_mask(ops.iter());
             if lx.vmask != 0 {

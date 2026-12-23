@@ -3288,6 +3288,96 @@ fn tc_jump_table() {
     check("tc_jump_table", cases, 32);
 }
 
+/// Integer arms can leave x87 in the CPU until a call returns into a
+/// floating-point block. Resuming there must load the same local state.
+#[test]
+fn tc_call_split_x87() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let callee = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            a.fldz()?;
+            a.fcom_2(st0, st1)?;
+            let mut done = a.create_label();
+            a.test(ebp, ebp)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut done = a.create_label();
+            for i in 0..24 {
+                a.cmp(ecx, i)?;
+                a.je(done)?;
+            }
+            a.call(LEAF as u64)?;
+            a.fstp(qword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.fld1()?;
+            a.call(LEAF as u64)?;
+            a.adc(edi, 1)?;
+            a.ret()?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let resume = caller
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let ir::Op::Call(c) = block.ops.last()? else {
+                return None;
+            };
+            Some(c.exit.next)
+        })
+        .unwrap();
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &callee)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    let entry = ll.split_once("define i64 @t_1000(").unwrap().1;
+    let (primary, other) = entry.split_once("resume:").unwrap();
+    assert!(!primary.contains("%vin_fp"));
+    let (load, _) = other.split_once("switch i32 %pc_in").unwrap();
+    assert!(load.contains("%vin_fpcc ="));
+    let Some(m) = load_modules(
+        &[
+            &ll,
+            &llvm::module_tc(&[&callee], &|_| None),
+            &stubs(&BTreeSet::new()),
+        ],
+        "tc_call_split_x87",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (entry, limit, index, redirect, target) in [
+        (CODE, 3, 23, 0, DONE),
+        (CODE, 3, 24, 0, DONE),
+        (resume, 3, 0, 0, DONE),
+        (CODE, 3, 24, DONE - 4, DONE - 4),
+        (CODE, 2, 24, 0, LEAF),
+        (CODE, 0, 24, 0, LEAF),
+    ] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.ecx = index;
+            ctx.cpu.regs.ebp = redirect;
+        }));
+    }
+}
+
 /// The CPU owns the x87 state on integer switch arms. An arm that
 /// pushes before a CALL must commit even when blocked, and the caller's
 /// continuation must pick up the callee's new TOP and condition codes.

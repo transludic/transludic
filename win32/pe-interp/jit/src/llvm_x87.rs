@@ -605,8 +605,9 @@ fn terminal_arithmetic(ops: &[Op]) -> Option<(Window, &Exit, &[Op])> {
 /// in both directions so every predecessor and successor agrees where it
 /// lives, including backedges and secondary entries. A component containing
 /// only integer computations and calls can leave the state in the CPU.
-/// Mark all other operations, including exits and fault paths, as local.
-pub(super) fn call_state(r: &Region) -> Vec<bool> {
+/// Ordinary exits also require locals unless the emitter suppresses
+/// their stores on CPU-only paths. Always use locals on fault paths.
+pub(super) fn call_state(r: &Region, allow_out: bool) -> Vec<bool> {
     let mut branches = vec![Vec::new(); r.blocks.len()];
     let mut local = vec![false; r.blocks.len()];
     for (i, b) in r.blocks.iter().enumerate() {
@@ -618,6 +619,7 @@ pub(super) fn call_state(r: &Region) -> Vec<bool> {
                     branches[i].push(to);
                     branches[to].push(i);
                 }
+                Op::Br(Target::Out(_)) | Op::BrIf(_, Target::Out(_)) if allow_out => {}
                 Op::Param(_)
                 | Op::Const(_)
                 | Op::Bin(..)
