@@ -2607,7 +2607,7 @@ fn counted_dot_inherited_base() {
         check_ir(
             "counted_dot_inherited_base",
             vec![f],
-            48,
+            72,
             &Hooks {
                 prep: &|k, ctx| {
                     let shifted = call || change && k % 2 == 1;
@@ -2617,15 +2617,18 @@ fn counted_dot_inherited_base() {
                     ctx.cpu.regs.eax = (k % 2) as u32;
                     ctx.cpu.regs.esi = DATA;
                     ctx.cpu.regs.edx = DATA + 160;
-                    // Place the counter below, in either stream, or above.
-                    let cell = DATA + [8, 16, 181, 328][k / 6 % 4];
+                    // Also exercise an overlap of just one byte and
+                    // equality at the exclusive end of the later stream.
+                    let trips = [1, 2, 4][k / 2 % 3];
+                    let end = 160 + 16 + 32 * trips;
+                    let cell = DATA + [8, 16, 181, 328, end - 1, end][k / 6 % 6];
                     ctx.cpu.regs.ebp =
                         (cell + 36 - 4 * u32::from(shifted)).wrapping_sub(bias as u32);
                     for i in 0..80 {
                         ctx.memory
                             .write::<f32>(DATA + i * 4, i as f32 * 0.0625 - 1.25);
                     }
-                    ctx.memory.write::<u32>(cell - 8, [1, 2, 4][k / 2 % 3]);
+                    ctx.memory.write::<u32>(cell - 8, trips);
                 },
                 ..Hooks::none()
             },
@@ -2636,6 +2639,8 @@ fn counted_dot_inherited_base() {
                 let disp = bias - 44;
                 let shared = format!("getelementptr i8, ptr %b0_base7, i64 {disp}\n");
                 assert_eq!(hot.contains(&shared), !change && !call);
+                assert_eq!(hot.contains("streambelow = icmp ule i64"), !change && !call);
+                assert_eq!(hot.contains("streamproved = phi i1"), !change && !call);
                 if !change && !call && bias == 0 {
                     assert!(hot.contains("%b0_base7low = add i32 %b0_p7, -44"));
                 }
