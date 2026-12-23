@@ -444,13 +444,14 @@ pub(super) fn select<'a>(
             continue;
         }
         // A single call site inside a loop can execute many times. Keep
-        // the clone budget small and require a terminal arithmetic window
-        // whose exact path stays in its own cold function.
+        // the clone budget small and require a terminal window whose
+        // exact path stays in its own cold function. Byte stores carry
+        // many temporary register and flag operations that fold away.
         let math_loop = !exact
             && n == 1
             && looped
             && caller.blocks.len() <= 48
-            && cost <= 96
+            && (cost <= 96 || r.blocks.len() == 1 && x87win::byte_transfer(&r.blocks[0].ops))
             && x87win::arithmetic_leaf(r);
         let single = chain && r.blocks.len() == 1;
         // A small scan can feed another loop (e.g. hash then probe).

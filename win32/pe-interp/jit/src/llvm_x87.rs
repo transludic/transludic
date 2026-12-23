@@ -515,22 +515,43 @@ struct Window {
     outputs: Vec<V>,
 }
 
+/// A balanced x87 copy with many narrow stores can otherwise spill
+/// all the integer inputs across its outlined fallback. Keep that frame
+/// cold by using the terminal return path for a bounded leaf.
+pub(super) fn byte_transfer(ops: &[Op]) -> bool {
+    if ops.len() > 512
+        || ops
+            .iter()
+            .filter(|op| matches!(op, Op::Store { size: 1, .. }))
+            .nth(7)
+            .is_none()
+    {
+        return false;
+    }
+    let mut fp = ops.iter().filter(|op| matches!(op, Op::X87(_)));
+    matches!(fp.next(), Some(Op::X87(X87::LoadF64(_))))
+        && matches!(fp.next(), Some(Op::X87(X87::StoreF64(_))))
+        && matches!(fp.next(), Some(Op::X87(X87::Pop)))
+        && fp.next().is_none()
+}
+
 fn terminal_arithmetic(ops: &[Op]) -> Option<(Window, &Exit, &[Op])> {
     let (Op::Br(Target::Out(exit)), prefix) = ops.split_last()? else {
         return None;
     };
     // Materializing the block parameters on the cold edge must
     // not affect an explicit load of the original CPU slots. Reserve
-    // the second return sequence for substantial arithmetic windows.
+    // the second return sequence for substantial windows.
     if exit.kind != EXIT_RET
         || prefix.iter().any(|op| {
             barrier(op) || matches!(op, Op::Count(_) | Op::LoadState(_) | Op::StoreState(..))
         })
-        || prefix
+        || (prefix
             .iter()
             .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
             .nth(2)
             .is_none()
+            && !byte_transfer(ops))
     {
         return None;
     }

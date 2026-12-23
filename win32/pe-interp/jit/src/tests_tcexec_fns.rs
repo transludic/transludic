@@ -4791,6 +4791,97 @@ fn check_recursive_loop_helper(checks: i32) {
 }
 
 #[test]
+fn tc_inline_byte_transfer() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let caller = b(|a| {
+        let mut again = a.create_label();
+        a.set_label(&mut again)?;
+        a.push(dword_ptr(esi + 4))?;
+        a.push(dword_ptr(esi))?;
+        a.call(LEAF as u64)?;
+        a.add(esp, 8)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let leaf = |stores: i32| {
+        b(move |a| {
+            a.fld(qword_ptr(esp + 4))?;
+            a.fstp(qword_ptr(esp + 4))?;
+            for i in 0..stores {
+                a.mov(dl, byte_ptr(esp + 11 - i))?;
+                a.xor(dl, 0x5a)?;
+                a.mov(byte_ptr(edi + ebx + i), dl)?;
+            }
+            a.ret()
+        })
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (LEAF, &leaf(8))] {
+        for (k, byte) in assemble(body, pc, "tc_inline_byte_transfer")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    let caller = lower_leaf(CODE, caller);
+    let emit = |n, exact| {
+        let r = lower_leaf(LEAF, leaf(n));
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &r)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            exact,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(8, false);
+    assert!(ll.contains("define internal i64 @t_1200"));
+    assert!(ll.contains("tail call i64 @x87_return_1200"));
+    assert!(!emit(7, false).contains("@x87_return_1200"));
+    assert!(!emit(8, true).contains("@x87_return_1200"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_byte_transfer",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for parallel in [0, 1] {
+        unsafe { *m.parallel = parallel };
+        for top in [8, 1, 0] {
+            for dst in [DATA + 0x100, STACK - 8] {
+                for bits in [(-0.0f64).to_bits(), 0x7ff0_0123_4567_89ab] {
+                    let reset = |ctx: &mut Context| {
+                        init(ctx, 0);
+                        ctx.cpu.fpu.st_top = top;
+                        ctx.cpu.fpu.control = 0x0f7f;
+                        ctx.cpu.regs.ecx = 2;
+                        ctx.cpu.regs.edi = dst + 8;
+                        ctx.cpu.regs.ebx = (-8i32) as u32;
+                        ctx.memory.write::<u64>(DATA, bits);
+                    };
+                    reset(&mut ctx);
+                    assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
+                    let got = out(&ctx, DONE);
+                    reset(&mut ctx);
+                    assert_eq!(
+                        interp_until(&mut ctx, CODE, 1000, Some(DONE)).unwrap(),
+                        DONE
+                    );
+                    let bad = diff(&got, &out(&ctx, DONE), !0);
+                    assert!(bad.is_empty(), "{parallel} {top} {dst:x} {bits:x}: {bad:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_inline_leaf() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;
