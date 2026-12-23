@@ -2713,8 +2713,8 @@ fn tc_x87_directed_exact_sums() {
             shape == 4,
             |ll| {
                 // In shape 3 the first four adds precede the split at
-                // FST. Splitting after just two in shape 5 is too short.
-                let eligible = matches!(shape, 0 | 1 | 3 | 6..=10);
+                // FST. Shape 5 checks three live sums after the split.
+                let eligible = matches!(shape, 0 | 1 | 3 | 5..=10);
                 assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
                 if eligible {
                     assert_eq!(
@@ -2742,6 +2742,60 @@ fn tc_x87_directed_exact_sums() {
                     assert!(!fast.contains("@tcir_residual_mul("));
                 }
             },
+        );
+    }
+}
+
+#[test]
+fn tc_x87_directed_live_sums() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let cases = [
+        (1.5, 0.25),
+        (1.0, -2f32.powi(-55)),
+        (1.0, -2f32.powi(-53)),
+        (f64::MIN_POSITIVE, 0.0),
+        (f64::from_bits(1), -0.0),
+        (-0.0, 0.0),
+        (f64::MAX, 0.0),
+        (f64::MAX, -f32::MAX),
+        (f64::INFINITY, -1.0),
+        (f64::from_bits(0x7ff0_0000_0000_0001), 1.0),
+        (1.0, f32::from_bits(0x7f80_0001)),
+    ];
+    let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
+    for exact in [false, true] {
+        let (name, body) = case("check live x87 inputs before rounding a group", |a| {
+            a.fadd(dword_ptr(esi))?;
+            a.fxch(st0, st1)?;
+            a.fsubr(dword_ptr(esi + 4))?;
+            a.fxch(st0, st2)?;
+            a.fadd_2(st0, st1)?;
+            a.fstp(dword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_directed_live_sums",
+            vec![fun(&name, body, vec![])],
+            cases.len() * modes.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (x, y) = cases[k / 4 % cases.len()];
+                    let top = if k & 1 == 0 { 5 } else { 3 };
+                    ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.fpu.st[top] = x;
+                    ctx.cpu.fpu.st[top + 1] = -x;
+                    // Keep identical NaN signs and payloads if both sources
+                    // of the last add are NaNs. Either operand may propagate.
+                    ctx.cpu.fpu.st[top + 2] = if k & 2 == 0 || x.is_nan() { x } else { -x };
+                    ctx.memory.write::<f32>(DATA, y);
+                    ctx.memory.write::<f32>(DATA + 4, -y);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            |ll| assert_eq!(ll.contains("_correct_sums"), !exact),
         );
     }
 }

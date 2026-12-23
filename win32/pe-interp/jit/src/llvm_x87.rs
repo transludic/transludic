@@ -2789,8 +2789,7 @@ precision:
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
         if precision == Precision::DoubleChop
-            && w.upper == 8
-            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone())
+            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone(), w.upper < 8)
         {
             stack.sums = Some(Vec::new());
             self.ops(w.range.start..end, Some(&mut stack));
@@ -3905,9 +3904,7 @@ entry:
                 let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
                     let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
-                    if let Some(sums) = &mut st.sums
-                        && let Some(bounds) = bounds
-                    {
+                    if let Some(sums) = &mut st.sums {
                         let factor = match (op, raw_f32) {
                             (FOp::Mul, (true, false)) => Some(b.clone()),
                             (FOp::Mul, (false, true)) => Some(a.clone()),
@@ -3923,7 +3920,10 @@ entry:
                         });
                         st.slots.insert(
                             st.delta + d as i32,
-                            (format!("{me}r"), Slot::Single(bounds.0)),
+                            (
+                                format!("{me}r"),
+                                bounds.map_or(Slot::Dirty, |(n, _)| Slot::Single(n)),
+                            ),
                         );
                         return;
                     }

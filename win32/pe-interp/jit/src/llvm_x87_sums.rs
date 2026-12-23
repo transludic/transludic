@@ -8,12 +8,13 @@ pub(super) struct Sum {
     pub a: String,
     pub b: String,
     pub op: FOp,
-    pub bounds: (u8, bool),
+    pub bounds: Option<(u8, bool)>,
 }
 
-/// Stop before the first observation, including FST and FCOM. The
-/// existing width check handles wider stack inputs during emission.
-pub(super) fn end(ops: &[Op], range: Range<usize>) -> Option<usize> {
+/// Stop before the first observation, including FST and FCOM. A live
+/// input can be any f64. It costs a range check on each correction,
+/// so even a group of three sums can pay for the shared check.
+pub(super) fn end(ops: &[Op], range: Range<usize>, live: bool) -> Option<usize> {
     let add = |op: &Op| matches!(op, Op::X87(X87::Arith(FOp::Add | FOp::Sub | FOp::SubR, ..)));
     let end = range.start + ops[range.clone()].iter().rposition(add)? + 1;
     let mut count = 0;
@@ -37,21 +38,22 @@ pub(super) fn end(ops: &[Op], range: Range<usize>) -> Option<usize> {
             _ => return None,
         }
     }
-    ((4..=8).contains(&count) && products + count <= 16).then_some(end)
+    let min = if live { 3 } else { 4 };
+    ((min..=8).contains(&count) && products + count <= 16).then_some(end)
 }
 
 impl Stack {
     // A raw f32 or i32 factor cannot depend on a pending sum. All
-    // arithmetic results have width at least two. Require one raw f32
-    // so a 29-bit check on the other factor suffices.
+    // arithmetic results have a grid bound of at least two units or
+    // are unbounded. Require one raw f32 so a 29-bit check on the
+    // other factor suffices.
     pub(super) fn before_arith(&mut self, lx: &mut Lx, op: FOp, d: u32, src: FSrc) {
         if self.sums.is_some()
-            && (self.single_result(op, d, src).is_none()
-                || op == FOp::Mul
-                    && !matches!(
-                        (self.single(FSrc::St(d)), self.single(src)),
-                        (Some(0 | 1), Some(0)) | (Some(0), Some(1))
-                    ))
+            && op == FOp::Mul
+            && !matches!(
+                (self.single(FSrc::St(d)), self.single(src)),
+                (Some(0 | 1), Some(0)) | (Some(0), Some(1))
+            )
         {
             self.finish_sums(lx);
         }
@@ -74,7 +76,7 @@ impl Stack {
         // directed correction below if the combined guard fails.
         let check = |lx: &mut Lx| {
             for p in &products {
-                debug_assert_eq!(p.bounds, (2, true));
+                debug_assert_eq!(p.bounds, Some((2, true)));
                 lx.check_bounded_result(&p.me);
             }
         };
@@ -155,7 +157,7 @@ impl Stack {
                 *op,
                 a,
                 b,
-                Some(*bounds),
+                *bounds,
                 Precision::DoubleChop,
                 (false, false),
             );
@@ -180,12 +182,13 @@ impl Stack {
 }
 
 impl Sum {
-    // For a bounded sum, one of the two FastTwoSum subtractions
-    // recovers an operand minus the exact rounding error. If both
-    // inverses match, the error is zero. Ordered equality rejects
-    // NaNs and infinities (at least one inverse would be inf-inf).
-    // Equality treats +/-0 alike, but the result is the actual
-    // nearest sum with its sign preserved, as in directed_result.
+    // If r-a == b and r-b == a, add_slow's TwoSum computes bb == b
+    // and both terms in its residual vanish. This also works for
+    // incoming f64 values with no grid bound. For subtraction use
+    // -b in place of b. Ordered equality rejects nonfinite operands
+    // (at least one inverse would be inf-inf or NaN) and finite
+    // overflow. Zero signs in the residual do not matter for chop.
+    // Keep the actual nearest sum with its sign preserved.
     fn exact(lx: &mut Lx, sums: &[Self]) -> String {
         // Group adjacent checks by operation. The sums themselves stay
         // in guest order. Reducing two independent lanes as we go avoids
