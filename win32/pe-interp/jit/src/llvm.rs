@@ -43,6 +43,8 @@ mod recurrence;
 mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_spill.rs"]
+mod spill;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -230,6 +232,7 @@ struct Lx<'a> {
     fast: std::ops::Range<usize>,
     /// Keep the original guest accesses on a loop with no scheduler check.
     preserve_accesses: bool,
+    spill_slow: bool,
     slow: String,
     /// Shared return buffer for the outlined copies' integer live-outs, in i32s.
     scratch: usize,
@@ -275,6 +278,7 @@ impl Lx<'_> {
             Some(Op::Param(k)) if bi == self.bi && self.fast.len() == ops.len() => {
                 format!("%b{bi}_p{k}fast")
             }
+            Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
@@ -4016,6 +4020,7 @@ fn emit_with<'a>(
             fcwnote,
             fast: 0..0,
             preserve_accesses: false,
+            spill_slow: false,
             slow,
             scratch,
         };

@@ -7255,3 +7255,91 @@ fn tc_x87_leaf_top() {
         }
     }
 }
+
+#[test]
+fn tc_spilled_count() {
+    let make = |extra_store: bool| {
+        b(move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.mov(dword_ptr(esp - 20), edi)?;
+            a.mov(dword_ptr(esp - 16), 6)?;
+            a.test(ecx, ecx)?;
+            a.jz(again)?;
+            a.mov(dword_ptr(esp - 16), ecx)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esp - 20))?;
+            a.mov(edx, dword_ptr(esp - 12))?;
+            a.xor(dl, byte_ptr(esi))?;
+            a.mov(byte_ptr(eax), dl)?;
+            if extra_store {
+                a.mov(byte_ptr(DATA + 200), dl)?;
+            }
+            a.inc(esi)?;
+            a.inc(eax)?;
+            a.mov(ecx, dword_ptr(esp - 16))?;
+            a.dec(ecx)?;
+            a.test(ecx, ecx)?;
+            a.mov(dword_ptr(esp - 20), eax)?;
+            a.mov(dword_ptr(esp - 16), ecx)?;
+            a.jg(again)?;
+            a.fstp(qword_ptr(DATA + 128))?;
+            a.ret()
+        })
+    };
+    let cases = vec![
+        fun("guarded", make(false), vec![]),
+        fun("other store", make(true), vec![]),
+    ];
+    check_ir(
+        "tc_spilled_count",
+        cases,
+        24,
+        &Hooks {
+            prep: &|k, ctx| {
+                let i = k / 2;
+                let top = if i == 1 { STACK + 16 } else { STACK };
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.esp = top;
+                ctx.memory.write::<u32>(top, DONE);
+                ctx.memory.write::<u32>(top - 12, 3);
+                for j in 0..16u32 {
+                    ctx.memory.write::<u8>(DATA + j, (j + 2) as u8);
+                }
+                // Vary the actual trip count, page of the spill words,
+                // and byte streams touching both ends of the guarded range.
+                ctx.cpu.regs.ecx = match i {
+                    2 => 1,
+                    3 => 5,
+                    4 => 9,
+                    _ => 0,
+                };
+                ctx.cpu.regs.esi = match i {
+                    5 => top - 16,
+                    6 => top - 23,
+                    _ => DATA,
+                };
+                ctx.cpu.regs.edi = match i {
+                    7 => top - 16,
+                    8 => top - 12,
+                    9 => top - 26,
+                    10 => top - 25,
+                    11 => DATA + 1,
+                    _ => DATA + 64,
+                };
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(
+                ll.lines()
+                    .filter(|s| s.contains("_spill") && s.contains("mode = load atomic"))
+                    .count(),
+                1
+            );
+            assert!(ll.contains("store volatile i8"));
+        },
+    );
+}

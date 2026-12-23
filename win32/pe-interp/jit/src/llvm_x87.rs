@@ -925,6 +925,9 @@ impl Lx<'_> {
             ("%vst", None, 8 + plan.tops[source])
         };
         self.check_displacements();
+        if plan.resume.is_empty() && self.spill_loop().is_some() {
+            return;
+        }
         let ops = &self.r.blocks[self.bi].ops;
         let mut errors = ops.iter().filter_map(|op| match op {
             Op::DivError { bad, .. } => Some(*bad),
