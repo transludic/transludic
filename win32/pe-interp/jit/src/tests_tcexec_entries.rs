@@ -1,0 +1,65 @@
+//! A tc function entered at a block other than its own start (deusex-web issue 2805). tc's
+//! dispatch enters a function at any block (front::tcfn::lower's entries); a function with a
+//! specialized primary entry (llvm.rs `primary_entry`, EntryMode::Primary: small packed loops,
+//! direct recursion) takes only its own address inline and tail-calls the general copy
+//! (`t_<pc>_windows`, the switch over every entry) for any other. Each case here is entered at
+//! a loop head and after the loop, run whole against the interpreter from the same block
+//! (tests_tcexec_fns' harness, `Fun::enter`); the module must have the primary guard, so the
+//! other entries go through that tail call.
+
+use iced_x86::code_asm::*;
+
+use crate::tests_exec::Asm;
+use crate::tests_tcexec_fns::{Fun, Hooks, check_ir, fun};
+
+fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), iced_x86::IcedError> + 'static) -> Asm {
+    Box::new(f)
+}
+
+/// A packed loop (a primary entry): block 0 sets the trip count, block 1 is the loop head,
+/// block 2 returns. Entered at the head, the trip count is the run's ecx (1 to 5), not 3.
+fn packed_loop() -> Asm {
+    b(|a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3)?;
+        a.set_label(&mut top)?;
+        a.addps(xmm0, xmmword_ptr(esi))?;
+        a.mulps(xmm1, xmm0)?;
+        a.add(esi, 16)?;
+        a.add(edx, ecx)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.movaps(xmmword_ptr(edi), xmm1)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn tc_entry_not_primary() {
+    let cases = (0..3)
+        .map(|enter| Fun {
+            enter,
+            ..fun(
+                &format!("packed loop entered at block {enter}"),
+                packed_loop(),
+                vec![],
+            )
+        })
+        .collect();
+    check_ir(
+        "tc_entry_not_primary",
+        cases,
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            // Each case's function: the primary guard, and the general copy it tail-calls.
+            assert_eq!(
+                ll.matches("%primary = icmp eq i32 %pc_in").count(),
+                3,
+                "{ll}"
+            );
+            assert_eq!(ll.matches("tail call i64 @t_").count(), 3, "{ll}");
+        },
+    );
+}

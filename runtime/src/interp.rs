@@ -245,6 +245,13 @@ pub fn add_code_range(lo: u32, hi: u32, image: bool) {
     }
 }
 
+/// Whether `pc` is code made at run time (outside every module's executable sections), which tc
+/// can't translate. False while no module has registered its sections.
+pub(crate) fn run_time_code(pc: u32) -> bool {
+    let images = IMAGE_RANGES.lock().unwrap();
+    !images.is_empty() && !images.iter().any(|&(lo, hi)| (lo..hi).contains(&pc))
+}
+
 fn in_code_page(pc: u32) -> bool {
     let page = pc >> 12;
     CODE_PAGES[(page / 64) as usize].load(Ordering::Relaxed) & (1 << (page % 64)) != 0
@@ -672,6 +679,34 @@ fn cache_budget_stats(budget: usize) -> (usize, u64) {
     (CACHE_BYTES.get(), FLUSHES.get())
 }
 
+/// tc IR's trap helper (tcir.rs `tcir_trap`): the interpreter's step at `pc`. An instruction
+/// it has no arm for here (int3, int1, ud2, hlt; int n outside a DOS program) gets the same
+/// report (THESEUS_FAIL kind `interp-unimplemented`) and the same panic, from the same function
+/// (interp_isa.rs `unimplemented`); one it runs (retf to another code segment) is run, and
+/// where to go on returned. int n in a DOS program is left for a translation gap to run.
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
+    use crate::tcir::TrapGo;
+    use iced_x86::Mnemonic;
+    let (i, _) = decode_at(ctx, pc);
+    match i.mnemonic() {
+        Mnemonic::Int if crate::dos::installed() => TrapGo::Gap,
+        Mnemonic::Int | Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt => {
+            isa::unimplemented(ctx, &i, "")
+        }
+        // Counted as a helper's instruction (ircount), not a step: tcir_trap runs it at Rust
+        // mode's parity.
+        _ => match {
+            crate::ircount::add(crate::ircount::HELPER, 1);
+            isa::step(ctx, &i)
+        } {
+            Flow::Next => TrapGo::Jump(i.next_ip32()),
+            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
+            Flow::Ret(t) => TrapGo::Ret(t),
+        },
+    }
+}
+
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
     let bytes = ctx.memory.read::<[u8; 15]>(pc);
     let mut d = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE);
@@ -912,6 +947,7 @@ pub fn set_block_hook(f: BlockHookFn) {
 
 /// One instruction's semantics, as the interpreter runs it (the JIT's fallback).
 pub fn step_instr(ctx: &mut Context, i: &Instruction) -> Flow {
+    crate::ircount::step(Some(i.ip32()));
     isa::step(ctx, i)
 }
 
@@ -1295,7 +1331,11 @@ mod tests_exit_flags;
 #[cfg(test)]
 mod tests_hook_heads;
 #[cfg(test)]
+mod tests_ircount;
+#[cfg(test)]
 mod tests_locked;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_maskmov;
 #[cfg(test)]
 mod tests_mfence;
 #[cfg(test)]
@@ -1307,6 +1347,14 @@ mod tests_real_hlt;
 #[cfg(test)]
 mod tests_regs;
 #[cfg(test)]
+mod tests_retfw;
+#[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(test)]
+mod tests_x87pc;
+#[cfg(test)]
+mod tests_x87pc_vectors;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_xadd;

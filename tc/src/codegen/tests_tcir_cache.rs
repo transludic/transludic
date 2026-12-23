@@ -1,0 +1,321 @@
+//! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
+//! own function, and the key (tcir_build.rs, the generated build.rs) covers every input.
+
+use std::time::{Duration, SystemTime};
+
+use super::tcir::modules;
+use super::tcir_build::{Cache, Config, hash128, object_key};
+use crate::{front, ir};
+
+/// One tc function per (entry, bytes): a single block.
+fn region(pc: u32, bytes: &[u8]) -> ir::Region {
+    let mut d = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0);
+    let mut v = Vec::new();
+    while d.can_decode() {
+        v.push(d.decode());
+    }
+    let blocks = [(pc, &v[..])];
+    let f = front::tcfn::form(pc, &blocks).expect("formed");
+    front::tcfn::lower(&f).0
+}
+
+// 0x1000: mov eax, 1 / ret      0x2000: call 0x1000 / ret      0x3000: add eax, ebx / ret
+fn a() -> ir::Region {
+    region(0x1000, &[0xb8, 1, 0, 0, 0, 0xc3])
+}
+fn b() -> ir::Region {
+    // call rel32 to 0x1000 from 0x2005: 0x1000 - 0x2005 = -0x1005.
+    region(0x2000, &[0xe8, 0xfb, 0xef, 0xff, 0xff, 0xc3])
+}
+fn c() -> ir::Region {
+    region(0x3000, &[0x01, 0xd8, 0xc3])
+}
+
+fn resolve(t: u32) -> Option<String> {
+    (t == 0x1000).then(|| "tcc_1000".to_string())
+}
+
+fn texts(rs: &[ir::Region]) -> std::collections::BTreeMap<String, String> {
+    modules(rs, &resolve).collect()
+}
+
+/// A module with an IR function asks the runtime whether it may have one (ir_mode.rs: the
+/// features such functions would ignore), once; one without doesn't.
+#[test]
+fn ir_modules_check_the_runtime_features() {
+    let d = std::env::temp_dir().join(format!("tc-ir-mode-check-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (state, _) = super::tests_tcdos::instrs32(&[]);
+    let part = super::func::Partition {
+        jump_targets: Default::default(),
+        funcs: Vec::new(),
+        owner: Default::default(),
+        emitted_blocks: 0,
+        split: Default::default(),
+    };
+    for (regions, n) in [(vec![], 0), (vec![a(), c()], 1)] {
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        let ir = super::tcir::Ir {
+            regions,
+            ..Default::default()
+        };
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+        let checks = cg.buf.matches("runtime::ir_mode_check!();\n").count();
+        assert_eq!(checks, n, "{}", cg.buf);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn x87_mode_preserves_unrelated_modules() {
+    for r in [a(), b(), c()] {
+        let text = |exact| crate::llvm::module_tc_x87(&[&r], &resolve, exact);
+        assert_eq!(text(false), text(true));
+        assert!(!text(false).contains("branch_weights"));
+    }
+}
+
+#[test]
+fn modules_one_per_function_by_entry() {
+    let m = texts(&[a(), b(), c()]);
+    assert_eq!(
+        m.keys().cloned().collect::<Vec<_>>(),
+        ["t_1000.ll", "t_2000.ll", "t_3000.ll"]
+    );
+    assert!(
+        m["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"),
+        "{}",
+        m["t_2000.ll"]
+    );
+    assert!(!m["t_3000.ll"].contains("tcc_1000"));
+    for (n, t) in &m {
+        assert_eq!(
+            t.matches("\ndefine ").count(),
+            1,
+            "{n}: one function per module"
+        );
+    }
+}
+
+/// Reordering the functions or adding one changes no other function's module, so no other key.
+#[test]
+fn modules_stable_under_reorder_and_add() {
+    let ab = texts(&[a(), b()]);
+    let ba = texts(&[b(), a()]);
+    let abc = texts(&[c(), a(), b()]);
+    assert_eq!(ab, ba);
+    for (n, t) in &ab {
+        assert_eq!(&abc[n], t, "{n} changed when 0x3000 was added");
+    }
+}
+
+fn cfg() -> Config {
+    Config::for_target(
+        "x86_64-unknown-linux-gnu",
+        "",
+        "LLVM version 21.1.8-rust-1.94.1-stable\n".into(),
+    )
+}
+
+#[test]
+fn x86_byte_load_workaround_is_target_specific() {
+    let flag = "-fixup-byte-word-insts=false";
+    for (target, x86) in [
+        ("x86_64-unknown-linux-gnu", true),
+        ("i686-pc-windows-msvc", true),
+        ("aarch64-apple-darwin", false),
+        ("wasm32-unknown-unknown", false),
+    ] {
+        let cfg = Config::for_target(target, "", String::new());
+        assert!(cfg.opt_args.iter().all(|s| s != flag));
+        assert_eq!(cfg.llc_args.iter().any(|s| s == flag), x86, "{target}");
+        assert_eq!(cfg.native_sse().llc_args, cfg.llc_args);
+    }
+}
+
+#[test]
+fn cargo_features_select_and_key_x86_64_objects() {
+    let target = "x86_64-unknown-linux-gnu";
+    let build = |features| Config::for_target(target, features, cfg().version);
+    let baseline = build("fxsr,sse,sse2");
+    assert_eq!(baseline.key(), cfg().key());
+    assert!(!baseline.llc_args.iter().any(|s| s.starts_with("-mattr=")));
+
+    let features = "sse,sse2,ssse3,sse3,bmi1,bmi2,lzcnt,popcnt,sse4.2,sse4.1,avx2,fma";
+    let tuned = build(features);
+    let flag = "-mattr=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt";
+    assert!(tuned.opt_args.iter().any(|s| s == flag));
+    assert!(tuned.llc_args.iter().any(|s| s == flag));
+    assert_ne!(baseline.key(), tuned.key());
+    assert_ne!(baseline.native_sse().key(), tuned.native_sse().key());
+    let reordered = build("sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt");
+    assert_eq!(tuned.key(), reordered.key());
+
+    for target in ["wasm32-unknown-unknown", "aarch64-apple-darwin"] {
+        let other = |features| Config::for_target(target, features, String::new()).key();
+        assert_eq!(other(features), other(""));
+    }
+}
+
+#[test]
+fn hash_is_fixed_and_length_prefixed() {
+    // A golden value: the key must not drift between builds of build.rs (SipHash-2-4 is specified).
+    assert_eq!(hash128(&[b"abc"]), hash128(&[b"abc"]));
+    assert_eq!(hash128(&[b"abc"]).len(), 32);
+    assert_eq!(hash128(&[b"abc"]), "10332531109e9a6081cc612ccf2ea377");
+    assert_ne!(hash128(&[b"ab", b"c"]), hash128(&[b"a", b"bc"]));
+}
+
+/// Every input of the object changes the key: the module bytes, the opt and llc arguments
+/// (triple, features) and the tool version.
+#[test]
+fn key_covers_every_input() {
+    let ll = texts(&[a()])["t_1000.ll"].clone();
+    let base = object_key(&cfg().key(), ll.as_bytes());
+    assert_eq!(base, object_key(&cfg().key(), ll.as_bytes()));
+    assert_ne!(
+        base,
+        object_key(&cfg().key(), ll.replace("i32 1", "i32 2").as_bytes())
+    );
+    let mut o = cfg();
+    o.opt_args[0] = "-O3".into();
+    let mut l = cfg();
+    l.llc_args.push("-mattr=+avx2".into());
+    let mut w = cfg();
+    w.llc_args[2] = "-mtriple=wasm32-unknown-unknown".into();
+    let mut v = cfg();
+    v.version = "LLVM version 22.1.0\n".into();
+    // An argument moved from opt to llc is a different configuration too.
+    let mut m = cfg();
+    m.llc_args.push(m.opt_args.pop().unwrap());
+    for (what, c) in [
+        ("opt", o),
+        ("native SSE", cfg().native_sse()),
+        ("llc", l),
+        ("triple", w),
+        ("version", v),
+        ("split", m),
+    ] {
+        assert_ne!(base, object_key(&c.key(), ll.as_bytes()), "{what}");
+    }
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("tc-tcir-cache-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn age(p: &std::path::Path, secs: u64) {
+    let f = std::fs::File::open(p).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[test]
+fn cache_put_get() {
+    let d = scratch("pg");
+    let cache = Cache {
+        dir: d.join("c"),
+        max_bytes: 1 << 20,
+    };
+    let obj = d.join("a.o");
+    std::fs::write(&obj, b"object a").unwrap();
+    let k = "0123456789abcdef0123456789abcdef";
+    let out = d.join("out.o");
+    assert!(!cache.get(k, &out), "empty cache");
+    assert!(cache.put(k, &obj));
+    assert_eq!(
+        cache.path(k),
+        d.join("c/01/0123456789abcdef0123456789abcdef.o")
+    );
+    age(&cache.path(k), 7200);
+    assert!(cache.get(k, &out));
+    assert_eq!(std::fs::read(&out).unwrap(), b"object a");
+    // A hit marks the entry used.
+    let t = std::fs::metadata(cache.path(k))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(SystemTime::now().duration_since(t).unwrap() < Duration::from_secs(600));
+    // A second hit at the same path replaces the old link instead of writing through it.
+    let k2 = "fedcba9876543210fedcba9876543210";
+    std::fs::write(&obj, b"object b").unwrap();
+    assert!(cache.put(k2, &obj));
+    assert!(cache.get(k2, &out));
+    assert_eq!(std::fs::read(&out).unwrap(), b"object b");
+    assert_eq!(std::fs::read(cache.path(k)).unwrap(), b"object a");
+    // No temp files left behind.
+    let left: Vec<_> = std::fs::read_dir(d.join("c/01"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cache_evicts_least_recently_used() {
+    let d = scratch("ev");
+    let cache = Cache {
+        dir: d.join("c"),
+        max_bytes: 3000,
+    };
+    let obj = d.join("x.o");
+    std::fs::write(&obj, vec![0u8; 1000]).unwrap();
+    let keys: Vec<String> = (0..5)
+        .map(|i| format!("{i:02x}{}", "0".repeat(30)))
+        .collect();
+    for (i, k) in keys.iter().enumerate() {
+        assert!(cache.put(k, &obj));
+        // keys[0] is the oldest, keys[4] the newest; keys[4] was used just now.
+        if i < 4 {
+            age(&cache.path(k), 10_000 - 1000 * i as u64);
+        }
+    }
+    let tmp = d.join("c/00/.tmp-1-0-dead");
+    std::fs::write(&tmp, b"x").unwrap();
+    age(&tmp, 7200);
+    // 5000 bytes over a 3000 cap: down to 2700 or less, oldest first, the fresh one kept.
+    assert_eq!(cache.evict(Duration::from_secs(3600)), (3, 3000));
+    let have: Vec<bool> = keys.iter().map(|k| cache.path(k).exists()).collect();
+    assert_eq!(have, [false, false, false, true, true]);
+    assert!(!tmp.exists(), "a dead build's temp file goes");
+    // Under the cap: nothing more.
+    assert_eq!(cache.evict(Duration::from_secs(3600)), (0, 0));
+    // Fresh entries are never evicted, even over the cap.
+    let small = Cache {
+        dir: d.join("c"),
+        max_bytes: 100,
+    };
+    age(&cache.path(&keys[3]), 0);
+    assert_eq!(small.evict(Duration::from_secs(3600)), (0, 0));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn sse_variant_selected_by_build_target() {
+    use super::tcir_build::module_sources;
+    let d = scratch("sse");
+    let addps = region(0x4000, &[0x0f, 0x58, 0xc1, 0xc3]);
+    let m = texts(&[a(), addps]);
+    assert_eq!(m.len(), 3);
+    assert!(m["t_4000.ll"].contains("@tcir_result4("));
+    assert!(m["t_4000.ll-x86_64"].contains("asm \"addps"));
+    for (n, ll) in &m {
+        std::fs::write(d.join(n), ll).unwrap();
+    }
+    for (target, name) in [
+        ("x86_64-unknown-linux-gnu", "t_4000.ll-x86_64"),
+        ("aarch64-apple-darwin", "t_4000.ll"),
+        ("wasm32-unknown-unknown", "t_4000.ll"),
+    ] {
+        assert_eq!(
+            module_sources(&d, target),
+            [d.join("t_1000.ll"), d.join(name)]
+        );
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}

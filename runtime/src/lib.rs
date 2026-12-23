@@ -8,12 +8,16 @@ mod exe;
 mod fault;
 mod flags;
 mod fpu;
+mod fpu_pc;
 mod hooks;
 #[cfg(feature = "interp")]
 mod interp;
 #[cfg(not(feature = "interp"))]
 #[path = "interp_off.rs"]
 mod interp;
+mod ir_mode;
+/// Executed guest instructions by how they ran (TC_IR_COUNT builds, THESEUS_IRCOUNT).
+pub mod ircount;
 mod machine;
 mod mapping;
 mod memory;
@@ -23,7 +27,23 @@ mod rcp_tables;
 mod registers;
 mod segofs;
 mod sse;
+/// tc IR mode's glue. Its compiled functions add guest addresses to `mem` unfolded, so it isn't
+/// built with `guest-fold` (an IR-mode crate then fails to compile instead of running unfolded),
+/// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub mod tcir;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_fpu_native;
 pub mod vga_planar;
+// Used by the interpreter and tcir; unused only in a build with neither.
+#[cfg_attr(
+    all(
+        not(feature = "interp"),
+        any(feature = "guest-fold", feature = "null_page_check")
+    ),
+    allow(dead_code)
+)]
+mod x87_fns;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
     CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure, set_cov_quantum,
@@ -95,7 +115,14 @@ pub use exe::{register_data_import, take_data_imports};
 pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
-    FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
+    FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
+    ldmxcsr, set_faked,
+};
+pub use fpu_pc::{
+    NoticeFn, X87PcScope, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw,
+    set_x87_notice, set_x87_pc, sqrt_slow, x87_add, x87_add_p, x87_cw_plain, x87_div, x87_div_p,
+    x87_mul, x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_pc_scope,
+    x87_sqrt, x87_sqrt_p, x87_sub, x87_sub_p, x87_to_f32, x87_to_f32_p,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};

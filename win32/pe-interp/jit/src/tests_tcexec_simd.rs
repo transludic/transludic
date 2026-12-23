@@ -1,0 +1,661 @@
+//! irsimd: tc IR's lowerings of the SSE, MMX and x87 classes tc_supported (tc/src/codegen/tcir.rs)
+//! didn't admit: each run whole against the interpreter (tests_tcexec_fns' harness), over the
+//! harness's sixteen starting states (singles: signs, zeros, infinity, a QNaN, a denormal, 1.0
+//! ..; the x87 stack 0-3 deep with DVALS, so fxam sees an empty stack and a double subnormal,
+//! fprem underflowing operands). The interpreter's semantics are the hardware's: runtime
+//! tests_fpu_native.rs (fprem, fprem1, fxam against this host's x87) and tests_simd_native below
+//! (sqrt and division against this host's SSE).
+
+use iced_x86::IcedError;
+use iced_x86::code_asm::*;
+
+use crate::tests_exec::{Asm, case};
+use crate::tests_tcexec_fns::{check, fun};
+
+/// Singles the harness's data lacks: SNaNs (positive, negative), a negative QNaN, -1, -0, the
+/// smallest denormal, +inf, -inf.
+const SPECIAL32: [u32; 8] = [
+    0x7f80_0005,
+    0xff90_0000,
+    0xffc0_0002,
+    0xbf80_0000,
+    0x8000_0000,
+    0x0000_0001,
+    0x7f80_0000,
+    0xff80_0000,
+];
+
+/// Doubles for fxam and fprem the harness's DVALS lack: NaNs (an SNaN: fld m64 quiets it),
+/// negative zero's partner -inf, the smallest subnormal, the largest finite, an exact multiple.
+const SPECIAL64: [u64; 8] = [
+    0x7ff8_0000_0000_0001,
+    0xfff4_0000_dead_beef,
+    0x0000_0000_0000_0001,
+    0x7fef_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    0x4022_0000_0000_0000,
+    0x4008_0000_0000_0000,
+    0xc01c_0000_0000_0000,
+];
+
+/// Store SPECIAL64 at edi + 0x80.. (mov dword pairs).
+fn put64(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    for (k, v) in SPECIAL64.iter().enumerate() {
+        let at = 0x80 + 8 * k as u32;
+        a.mov(dword_ptr(edi + at), *v as u32)?;
+        a.mov(dword_ptr(edi + at + 4), (*v >> 32) as u32)?;
+    }
+    Ok(())
+}
+
+fn run(name: &str, cases: Vec<(String, Asm)>, runs: usize) {
+    let v = cases
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check(name, v, runs);
+}
+
+/// sqrtss, sqrtps, divss, divps: register and memory sources, a destination that is also the
+/// source, results to memory and left in the registers.
+fn sqrt_div_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("sqrtss xmm, xmm", |a| {
+            a.sqrtss(xmm0, xmm1)?;
+            a.sqrtss(xmm2, xmm2)?;
+            a.sqrtss(xmm3, xmm4)?;
+            a.ret()
+        }),
+        case("sqrtss xmm, m32", |a| {
+            a.sqrtss(xmm0, dword_ptr(esi))?;
+            a.sqrtss(xmm1, dword_ptr(esi + 4))?;
+            a.sqrtss(xmm2, dword_ptr(esi + 12))?;
+            a.sqrtss(xmm3, dword_ptr(esi + 28))?;
+            a.movss(dword_ptr(edi), xmm0)?;
+            a.ret()
+        }),
+        case("sqrtps xmm, xmm", |a| {
+            a.sqrtps(xmm0, xmm1)?;
+            a.sqrtps(xmm2, xmm2)?;
+            a.sqrtps(xmm5, xmm7)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.ret()
+        }),
+        case("sqrtps xmm, m128", |a| {
+            a.sqrtps(xmm0, xmmword_ptr(esi))?;
+            a.sqrtps(xmm1, xmmword_ptr(esi + 16))?;
+            a.sqrtps(xmm2, xmmword_ptr(esi + 0x30))?;
+            a.ret()
+        }),
+        case("divss xmm, xmm", |a| {
+            a.divss(xmm0, xmm1)?;
+            a.divss(xmm2, xmm2)?;
+            a.divss(xmm3, xmm6)?;
+            a.ret()
+        }),
+        case("divss xmm, m32", |a| {
+            a.divss(xmm0, dword_ptr(esi))?;
+            a.divss(xmm1, dword_ptr(esi + 8))?;
+            a.divss(xmm4, dword_ptr(esi + 20))?;
+            a.ret()
+        }),
+        case("divps xmm, xmm", |a| {
+            a.divps(xmm0, xmm1)?;
+            a.divps(xmm2, xmm2)?;
+            a.divps(xmm7, xmm3)?;
+            a.movups(xmmword_ptr(edi + 16), xmm7)?;
+            a.ret()
+        }),
+        case("divps xmm, m128", |a| {
+            a.divps(xmm0, xmmword_ptr(esi))?;
+            a.divps(xmm3, xmmword_ptr(esi + 0x20))?;
+            a.ret()
+        }),
+        // SNaNs and QNaNs of both signs, -1, -0, a denormal, infinities (the harness's data
+        // has no SNaN): quieting, the default NaN, -0's sqrt.
+        case("sqrt and div of specials", |a| {
+            for (k, v) in SPECIAL32.iter().enumerate() {
+                a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *v)?;
+            }
+            a.sqrtps(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.sqrtps(xmm1, xmmword_ptr(edi + 0x50))?;
+            a.movups(xmm2, xmmword_ptr(edi + 0x50))?;
+            a.divps(xmm2, xmmword_ptr(edi + 0x40))?;
+            a.movups(xmm3, xmmword_ptr(edi + 0x40))?;
+            a.divps(xmm3, xmm3)?;
+            for k in 0..8u32 {
+                a.sqrtss(xmm4, dword_ptr(edi + 0x40 + 4 * k))?;
+                a.movss(dword_ptr(edi + 4 * k), xmm4)?;
+                a.movss(xmm5, dword_ptr(edi + 0x40 + 4 * k))?;
+                a.divss(xmm5, dword_ptr(edi + 0x40 + 4 * ((k + 3) % 8)))?;
+                a.movss(dword_ptr(edi + 0x20 + 4 * k), xmm5)?;
+            }
+            a.ret()
+        }),
+        // Lanes the front end holds (xget) across the op: a sum over the results.
+        case("sqrtps then addps, divss then movss", |a| {
+            a.movups(xmm0, xmmword_ptr(esi + 0x40))?;
+            a.sqrtps(xmm1, xmm0)?;
+            a.addps(xmm1, xmm0)?;
+            a.divss(xmm1, xmm0)?;
+            a.movss(dword_ptr(edi + 4), xmm1)?;
+            a.movups(xmmword_ptr(edi + 0x20), xmm1)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_sqrt_div() {
+    run("tc_simd_sqrt_div", sqrt_div_cases(), 16);
+}
+
+/// fxam on the stack as the run starts (empty, or DVALS: zeros, infinities, 1e-310, NaN-free),
+/// after pushes of special doubles from memory, and after a pop back to empty; fnstsw shows
+/// the codes with the top.
+fn xam_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("fxam st(0) as entered", |a| {
+            a.fxam()?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        case("fxam of loaded doubles", |a| {
+            for k in 0..8u32 {
+                a.fld(qword_ptr(esi + 0x80 + 8 * k))?;
+                a.fxam()?;
+                a.fnstsw(word_ptr(edi + 2 * k))?;
+                a.fstp(st0)?;
+            }
+            a.ret()
+        }),
+        case("fxam of singles and integers", |a| {
+            for k in 0..6u32 {
+                a.fld(dword_ptr(esi + 4 * k))?;
+                a.fxam()?;
+                a.fnstsw(word_ptr(edi + 2 * k))?;
+                a.fchs()?;
+                a.fxam()?;
+                a.fnstsw(word_ptr(edi + 0x20 + 2 * k))?;
+                a.fstp(st0)?;
+            }
+            a.ret()
+        }),
+        case("fxam of NaNs, subnormal, max, -0", |a| {
+            put64(a)?;
+            for k in 0..8u32 {
+                a.fld(qword_ptr(edi + 0x80 + 8 * k))?;
+                a.fxam()?;
+                a.fnstsw(word_ptr(edi + 2 * k))?;
+                a.fstp(st0)?;
+            }
+            a.ret()
+        }),
+        case("fxam after pops", |a| {
+            a.fld1()?;
+            a.fldz()?;
+            a.fchs()?;
+            a.fstp(st0)?;
+            a.fstp(st0)?;
+            a.fxam()?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        // fxam's codes feed a branch (fnstsw; sahf; jcc), as CRT classification code does.
+        case("fxam then sahf branch", |a| {
+            let mut nan = a.create_label();
+            let mut done = a.create_label();
+            a.fxam()?;
+            a.fnstsw(ax)?;
+            a.sahf()?;
+            a.jp(nan)?;
+            a.mov(ecx, 1)?;
+            a.jmp(done)?;
+            a.set_label(&mut nan)?;
+            a.mov(ecx, 2)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_fxam() {
+    run("tc_simd_fxam", xam_cases(), 16);
+}
+
+/// fprem and fprem1 on the stack as entered (0-3 deep: underflowing operands read st[7]), on
+/// pairs of DVALS from memory (zeros, infinities, 1e-310 against 1e300: partial remainders),
+/// and the CRT's fmod loop (fprem until C2 clears).
+fn prem_cases() -> Vec<(String, Asm)> {
+    let mut v = vec![
+        case("fprem as entered", |a| {
+            a.fprem()?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        case("fprem1 as entered", |a| {
+            a.fprem1()?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+    ];
+    for (n, one) in [("fprem", false), ("fprem1", true)] {
+        v.push(case(&format!("{n} of memory pairs"), move |a| {
+            for k in 0..7u32 {
+                a.fld(qword_ptr(esi + 0x80 + 8 * k + 8))?;
+                a.fld(qword_ptr(esi + 0x80 + 8 * k))?;
+                if one {
+                    a.fprem1()?;
+                } else {
+                    a.fprem()?;
+                }
+                a.fnstsw(word_ptr(edi + 2 * k))?;
+                a.fstp(qword_ptr(edi + 0x20 + 8 * k))?;
+                a.fstp(st0)?;
+            }
+            a.ret()
+        }));
+        v.push(case(&format!("{n} loop to completion"), move |a| {
+            let mut again = a.create_label();
+            a.fld(qword_ptr(esi + 0x88))?;
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.set_label(&mut again)?;
+            if one {
+                a.fprem1()?;
+            } else {
+                a.fprem()?;
+            }
+            a.fnstsw(ax)?;
+            a.sahf()?;
+            a.jp(again)?;
+            a.fstp(qword_ptr(edi))?;
+            a.fstp(st0)?;
+            a.ret()
+        }));
+    }
+    for (n, one) in [("fprem", false), ("fprem1", true)] {
+        v.push(case(&format!("{n} of NaNs and specials"), move |a| {
+            put64(a)?;
+            for k in 0..8u32 {
+                a.fld(qword_ptr(edi + 0x80 + 8 * ((k + 5) % 8)))?;
+                a.fld(qword_ptr(edi + 0x80 + 8 * k))?;
+                if one {
+                    a.fprem1()?;
+                } else {
+                    a.fprem()?;
+                }
+                a.fnstsw(word_ptr(edi + 2 * k))?;
+                a.fstp(qword_ptr(edi + 0x20 + 8 * k))?;
+                a.fstp(st0)?;
+            }
+            a.ret()
+        }));
+    }
+    // 1e300 by 3 (partial: C2 set) and on to the end, then 2^64 by 3 (quotient bits past 2^53).
+    v.push(case("fprem partial then complete", |a| {
+        let mut again = a.create_label();
+        a.mov(dword_ptr(edi + 0x40), 0x4008_0000)?;
+        a.mov(dword_ptr(edi + 0x3c), 0)?;
+        a.fld(qword_ptr(edi + 0x3c))?;
+        a.mov(dword_ptr(edi + 0x40), 0x7e37_e43c)?;
+        a.mov(dword_ptr(edi + 0x3c), 0x8800_759cu32)?;
+        a.fld(qword_ptr(edi + 0x3c))?;
+        a.set_label(&mut again)?;
+        a.inc(ecx)?;
+        a.fprem()?;
+        a.fnstsw(ax)?;
+        a.mov(word_ptr(edi + 0x48), ax)?;
+        a.sahf()?;
+        a.jp(again)?;
+        a.fstp(qword_ptr(edi))?;
+        a.mov(dword_ptr(edi + 0x40), 0x43f0_0000)?;
+        a.mov(dword_ptr(edi + 0x3c), 0)?;
+        a.fld(qword_ptr(edi + 0x3c))?;
+        a.fprem()?;
+        a.fnstsw(word_ptr(edi + 8))?;
+        a.fstp(qword_ptr(edi + 0x10))?;
+        a.fstp(st0)?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_fprem() {
+    run("tc_simd_fprem", prem_cases(), 16);
+}
+
+/// The interpreter's sqrtps, divps, sqrtss and divss (xmm0, xmm1) against this host's SSE (the
+/// hardware oracle; the default MXCSR: nearest, no FTZ/DAZ): specials (signed zeros, infinities,
+/// QNaNs and SNaNs of both signs, denormals, the largest finite) in every lane pairing, then
+/// random singles. (fprem, fprem1, fxam: runtime tests_fpu_native.rs.)
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn simd_native() {
+    use std::arch::asm;
+    let special: [u32; 16] = [
+        0x0000_0000,
+        0x8000_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0001,
+        0xffc0_0002,
+        0x7f80_0005,
+        0xff90_0000,
+        0x0000_0001,
+        0x807f_ffff,
+        0x7f7f_ffff,
+        0x4049_0fdb,
+        0x4080_0000,
+        0xc0a0_0000,
+    ];
+    let mut s = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s as u32
+    };
+    let pack = |l: [u32; 4]| l.iter().rev().fold(0u128, |v, &x| v << 32 | x as u128);
+    let mut pairs = Vec::new();
+    for (i, &x) in special.iter().enumerate() {
+        for k in 0..16 {
+            let y = |j: usize| special[(k + 5 * j) % 16];
+            let xs = [
+                x,
+                special[(i + 1) % 16],
+                special[(i + 7) % 16],
+                x ^ 0x8000_0000,
+            ];
+            pairs.push((pack(xs), pack([y(0), y(1), y(2), y(3)])));
+        }
+    }
+    for _ in 0..3000 {
+        pairs.push((
+            pack([rnd(), rnd(), rnd(), rnd()]),
+            pack([rnd(), rnd(), rnd(), rnd()]),
+        ));
+    }
+    // sqrtps xmm0, xmm1; divps; sqrtss; divss.
+    let codes: [(&str, &[u8]); 4] = [
+        ("sqrtps", &[0x0f, 0x51, 0xc1]),
+        ("divps", &[0x0f, 0x5e, 0xc1]),
+        ("sqrtss", &[0xf3, 0x0f, 0x51, 0xc1]),
+        ("divss", &[0xf3, 0x0f, 0x5e, 0xc1]),
+    ];
+    let mut bad = Vec::new();
+    for &(x, y) in &pairs {
+        let mut host = [x; 4];
+        // SAFETY: SSE is baseline on x86_64; the pointers are live locals, unaligned moves.
+        unsafe {
+            asm!(
+                "movdqu xmm1, [{q}]",
+                "movdqu xmm0, [{p}]",
+                "sqrtps xmm0, xmm1",
+                "movdqu [{p}], xmm0",
+                "movdqu xmm0, [{p} + 16]",
+                "divps xmm0, xmm1",
+                "movdqu [{p} + 16], xmm0",
+                "movdqu xmm0, [{p} + 32]",
+                "sqrtss xmm0, xmm1",
+                "movdqu [{p} + 32], xmm0",
+                "movdqu xmm0, [{p} + 48]",
+                "divss xmm0, xmm1",
+                "movdqu [{p} + 48], xmm0",
+                p = in(reg) host.as_mut_ptr(),
+                q = in(reg) &y,
+                out("xmm0") _,
+                out("xmm1") _,
+            );
+        }
+        for (&(op, code), &want) in codes.iter().zip(&host) {
+            let got = interp_one(code, x, y);
+            if got != want && bad.len() < 16 {
+                bad.push(format!(
+                    "{op} x {x:032x} y {y:032x}: interp {got:032x} host {want:032x}"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The interpreter's xmm0 after one instruction (`code`) with xmm0 = x, xmm1 = y.
+#[cfg(target_arch = "x86_64")]
+fn interp_one(code: &[u8], x: u128, y: u128) -> u128 {
+    use iced_x86::{Decoder, DecoderOptions};
+    use runtime::interp_api::step_instr;
+    use runtime::{CPU, Context, Memory};
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 16), &[], &[]);
+    ctx.cpu64.xmm[0] = x;
+    ctx.cpu64.xmm[1] = y;
+    let ins = Decoder::with_ip(32, code, 0x1000, DecoderOptions::NONE).decode();
+    step_instr(&mut ctx, &ins);
+    ctx.cpu64.xmm[0]
+}
+
+// ---- Group 2: the rest of x87.
+
+/// fcomi, fucomi, fcomip, fucomip on the stack as entered (0-3 deep: st[7] past the end) and on
+/// loaded specials (NaN: unordered), the flags read by setcc and a branch.
+fn comi_cases() -> Vec<(String, Asm)> {
+    let mut v = Vec::new();
+    for (n, k) in [("fcomi", 0u8), ("fucomi", 1), ("fcomip", 2), ("fucomip", 3)] {
+        v.push(case(&format!("{n} as entered"), move |a| {
+            match k {
+                0 => a.fcomi(st0, st1)?,
+                1 => a.fucomi(st0, st2)?,
+                2 => a.fcomip(st0, st1)?,
+                _ => a.fucomip(st0, st3)?,
+            }
+            a.setb(al)?;
+            a.sete(ah)?;
+            a.setp(cl)?;
+            a.ret()
+        }));
+        v.push(case(&format!("{n} of specials"), move |a| {
+            put64(a)?;
+            for j in 0..8u32 {
+                a.fld(qword_ptr(edi + 0x80 + 8 * ((j + 3) % 8)))?;
+                a.fld(qword_ptr(edi + 0x80 + 8 * j))?;
+                match k {
+                    0 => a.fcomi(st0, st1)?,
+                    1 => a.fucomi(st0, st1)?,
+                    2 => a.fcomip(st0, st1)?,
+                    _ => a.fucomip(st0, st1)?,
+                }
+                a.pushfd()?;
+                a.pop(eax)?;
+                a.mov(dword_ptr(edi + 4 * j), eax)?;
+                a.fstp(st0)?;
+                if k < 2 {
+                    a.fstp(st0)?;
+                }
+            }
+            a.ret()
+        }));
+    }
+    v.push(case("fcomip then ja/jp", |a| {
+        let mut above = a.create_label();
+        let mut done = a.create_label();
+        a.fld(qword_ptr(esi + 0x88))?;
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fcomip(st0, st1)?;
+        a.jp(done)?;
+        a.ja(above)?;
+        a.mov(ecx, 3)?;
+        a.jmp(done)?;
+        a.set_label(&mut above)?;
+        a.mov(ecx, 4)?;
+        a.set_label(&mut done)?;
+        a.fstp(st0)?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_fcomi() {
+    run("tc_simd_fcomi", comi_cases(), 16);
+}
+
+/// Every fcmovcc under flags from sahf (the data's bytes: CF, PF, ZF, SF in combination) and
+/// from fucomi, st(i) within the stack and past its end.
+fn cmov_cases() -> Vec<(String, Asm)> {
+    let mut v = Vec::new();
+    for k in 0..8u8 {
+        v.push(case(&format!("fcmov {k} after sahf"), move |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fld(qword_ptr(esi + 0x88))?;
+            for j in 0..4u32 {
+                a.mov(ah, byte_ptr(esi + 4 * j + 1))?;
+                a.sahf()?;
+                match k {
+                    0 => a.fcmovb(st0, st1)?,
+                    1 => a.fcmovnb(st0, st1)?,
+                    2 => a.fcmove(st0, st1)?,
+                    3 => a.fcmovne(st0, st1)?,
+                    4 => a.fcmovbe(st0, st2)?,
+                    5 => a.fcmovnbe(st0, st2)?,
+                    6 => a.fcmovu(st0, st3)?,
+                    _ => a.fcmovnu(st0, st7)?,
+                }
+                a.fst(qword_ptr(edi + 8 * j))?;
+                a.fxch(st0, st1)?;
+            }
+            a.ret()
+        }));
+    }
+    v.push(case("fucomi then fcmovnbe (max) and fcmovu", |a| {
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fld(qword_ptr(esi + 0x90))?;
+        a.fucomi(st0, st1)?;
+        a.fcmovnbe(st0, st1)?;
+        a.fcmovu(st0, st1)?;
+        a.fstp(qword_ptr(edi))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    }));
+    v
+}
+
+#[test]
+fn tc_simd_fcmov() {
+    run("tc_simd_fcmov", cmov_cases(), 16);
+}
+
+/// fninit (the stack as entered, then pushes after it), ffree st(0) with and without the
+/// fincstp that completes the idiom, ffree st(i) (nothing), fisttp to m16/m32/m64 under every
+/// RC (the harness varies it) of DVALS (halves, int16/int32 edges, infinities, 1e300).
+fn misc_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("fninit as entered", |a| {
+            a.fninit()?;
+            a.fnstsw(ax)?;
+            a.fnstcw(word_ptr(edi))?;
+            a.ret()
+        }),
+        case("fninit then pushes", |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fninit()?;
+            a.fld1()?;
+            a.fld(qword_ptr(esi + 0x88))?;
+            a.fadd_2(st0, st1)?;
+            a.fistp(dword_ptr(edi))?;
+            a.fnstsw(word_ptr(edi + 4))?;
+            a.ret()
+        }),
+        case("ffree st(0); fincstp", |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fld(qword_ptr(esi + 0x88))?;
+            a.ffree(st0)?;
+            a.fincstp()?;
+            a.fstp(qword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        case("ffree st(0), ffree st(2)", |a| {
+            a.ffree(st2)?;
+            a.ffree(st0)?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+        case("fisttp m16, m32, m64", |a| {
+            for j in 0..8u32 {
+                a.fld(qword_ptr(esi + 0x80 + 8 * j))?;
+                a.fld(st0)?;
+                a.fld(st0)?;
+                a.fisttp(word_ptr(edi + 2 * j))?;
+                a.fisttp(dword_ptr(edi + 0x10 + 4 * j))?;
+                a.fisttp(qword_ptr(edi + 0x30 + 8 * j))?;
+            }
+            a.fnstcw(word_ptr(edi + 0x70))?;
+            a.ret()
+        }),
+        case("fisttp of halves and edges", |a| {
+            for (j, v) in [
+                0x4004_0000_0000_0000u64,
+                0xc004_0000_0000_0000,
+                0x40df_ffe0_0000_0000,
+                0x40e0_0000_0000_0000,
+                0x41df_ffff_ffe0_0000,
+                0xc1e0_0000_0010_0000,
+                0x43e0_0000_0000_0000,
+                0xfff8_0000_0000_0000,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let at = 0x80 + 8 * j as u32;
+                a.mov(dword_ptr(edi + at), *v as u32)?;
+                a.mov(dword_ptr(edi + at + 4), (*v >> 32) as u32)?;
+                a.fld(qword_ptr(edi + at))?;
+                a.fld(st0)?;
+                a.fld(st0)?;
+                a.fisttp(word_ptr(edi + 2 * j as u32))?;
+                a.fisttp(dword_ptr(edi + 0x10 + 4 * j as u32))?;
+                a.fisttp(qword_ptr(edi + 0x30 + 8 * j as u32))?;
+            }
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_x87_misc() {
+    run("tc_simd_x87_misc", misc_cases(), 16);
+}
+
+/// fxsave of the state as entered (the x87 stack, xmm0-7, MMX), then changes and fxrstor back,
+/// with xmm values the front end held across both.
+fn fx_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("fxsave", |a| {
+            a.addps(xmm1, xmm2)?;
+            a.fld1()?;
+            a.fxsave(ptr(esi))?;
+            a.ret()
+        }),
+        case("fxsave, change, fxrstor", |a| {
+            a.movups(xmm3, xmm0)?;
+            a.fxsave(ptr(esi))?;
+            a.addps(xmm0, xmm1)?;
+            a.movaps(xmm2, xmm0)?;
+            a.fld1()?;
+            a.fldz()?;
+            a.fxrstor(ptr(esi))?;
+            a.addps(xmm3, xmm0)?;
+            a.movups(xmmword_ptr(esi + 0x1f0), xmm2)?;
+            a.fnstsw(ax)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_fxsave() {
+    run("tc_simd_fxsave", fx_cases(), 16);
+}

@@ -1,0 +1,1112 @@
+//! tc IR mode (deusex-web traces/jit-NOTES.md, "tc IR v1"): whole functions lowered into the
+//! JIT's region IR (front.rs `tcfn`) and compiled by its LLVM back end (llvm.rs `module_tc`)
+//! instead of emitted as Rust text. The rest stay Rust mode; both share `FuncFn`.
+//!
+//! `TC_IR=all` or `TC_IR=<file>` (function entries in hex, one per line, `#` comments) picks
+//! the functions to try; `TC_IR_SKIP=<file>` drops entries (bisecting against Rust mode). v1 is
+//! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
+//! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
+//! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
+//! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
+//! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+
+use anyhow::Result;
+use iced_x86::{FlowControl, Mnemonic};
+
+use super::CodeGen;
+use super::func::{self, Func, Partition};
+use crate::{Block, IP, front, ir, llvm, write_if_changed};
+
+/// The functions TC_IR / TC_IR_SKIP pick.
+pub struct Selection {
+    all: bool,
+    list: HashSet<u32>,
+    skip: HashSet<u32>,
+}
+
+impl Selection {
+    pub fn wants(&self, entry: u32) -> bool {
+        (self.all || self.list.contains(&entry)) && !self.skip.contains(&entry)
+    }
+}
+
+fn read_list(path: &str) -> HashSet<u32> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"));
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let h = l.trim_start_matches("0x");
+            u32::from_str_radix(h, 16).unwrap_or_else(|e| panic!("TC_IR list {path}: {l}: {e}"))
+        })
+        .collect()
+}
+
+/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
+/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
+/// IR code adds guest addresses to `mem` unfolded; issue 2425).
+#[derive(Clone, Copy, Default)]
+pub(super) struct IrBlockers {
+    pub long: bool,
+    pub flat_dos: bool,
+    pub coverage: bool,
+    pub call_profile: bool,
+    pub trace: bool,
+    pub fold_low: bool,
+}
+
+/// Whether a module may lower functions to IR.
+pub(super) fn ir_allowed(b: IrBlockers) -> bool {
+    !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
+}
+
+/// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
+/// (`var`: the environment).
+fn unchecked(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let on: Vec<&str> = ["TC_ABI", "TC_REGMASK", "TC_CMP"]
+        .into_iter()
+        .filter(|k| var(k).as_deref() == Some("check"))
+        .collect();
+    (!on.is_empty()).then(|| {
+        format!(
+            "tc IR: {}=check: the functions compiled through the IR aren't checked, only the Rust ones",
+            on.join("=check, ")
+        )
+    })
+}
+
+/// TC_IR's selection, or None (Rust mode only).
+pub fn selection() -> Option<&'static Selection> {
+    static SEL: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
+    SEL.get_or_init(|| {
+        let v = std::env::var("TC_IR").ok().filter(|v| !v.is_empty())?;
+        let skip = std::env::var("TC_IR_SKIP")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|p| read_list(&p))
+            .unwrap_or_default();
+        Some(if v == "all" {
+            Selection {
+                all: true,
+                list: HashSet::new(),
+                skip,
+            }
+        } else {
+            Selection {
+                all: false,
+                list: read_list(&v),
+                skip,
+            }
+        })
+    })
+    .as_ref()
+}
+
+/// One module's IR functions and the report.
+#[derive(Default)]
+pub struct Ir {
+    pub regions: Vec<ir::Region>,
+    /// entry, blocks, instructions
+    pub lowered: Vec<(u32, usize, usize)>,
+    /// entry, why, the instruction (address, mnemonic)
+    pub unlowered: Vec<(u32, &'static str, Option<(u32, Mnemonic)>)>,
+    /// For the unlowered ones the front end refused: every refused mnemonic (distinct, sorted).
+    pub blockers: HashMap<u32, Vec<String>>,
+}
+
+/// The instructions tc lowers to the IR (with front::supported(), the front end's gate, which the
+/// JIT shares): only mnemonics a tc-mode executed test runs (theseus-jit tests_tcexec*.rs: the
+/// compiled function against the interpreter). A form the JIT lowers is tc's only once such a
+/// test covers it; until then the function stays Rust ("no tc test"), so a new JIT lowering
+/// never reaches tc untested (issue 2592: the JIT's scalar doubles did, on the JIT's state
+/// layout). ir_tc_allowlist (codegen tests.rs) fails on a mnemonic front::supported() admits
+/// that is neither here nor in JIT_ONLY.
+pub(super) fn tc_supported(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Aaa | Aad
+            | Aam
+            | Aas
+            | Adc
+            | Add
+            | Addpd
+            | Addps
+            | Addsd
+            | Addss
+            | Addsubpd
+            | Addsubps
+            | And
+            | Andnpd
+            | Andnps
+            | Andpd
+            | Andps
+            | Bsf
+            | Bsr
+            | Bt
+            | Btc
+            | Btr
+            | Bts
+            | Call
+            | Cbw
+            | Cdq
+            | Clc
+            | Cld
+            | Cli
+            | Cmc
+            | Cmova
+            | Cmovae
+            | Cmovb
+            | Cmovbe
+            | Cmove
+            | Cmovg
+            | Cmovge
+            | Cmovl
+            | Cmovle
+            | Cmovne
+            | Cmovno
+            | Cmovnp
+            | Cmovns
+            | Cmovo
+            | Cmovp
+            | Cmovs
+            | Cmp
+            | Cmppd
+            | Cmpps
+            | Cmpsb
+            | Cmpsd
+            | Cmpss
+            | Cmpsw
+            | Cmpxchg
+            | Cmpxchg8b
+            | Comisd
+            | Comiss
+            | Cpuid
+            | Cvtdq2pd
+            | Cvtdq2ps
+            | Cvtpd2dq
+            | Cvtpd2ps
+            | Cvtpi2ps
+            | Cvtps2dq
+            | Cvtps2pd
+            | Cvtps2pi
+            | Cvtsd2si
+            | Cvtsd2ss
+            | Cvtsi2sd
+            | Cvtsi2ss
+            | Cvtss2sd
+            | Cvtss2si
+            | Cvttpd2dq
+            | Cvttps2dq
+            | Cvttps2pi
+            | Cvttsd2si
+            | Cvttss2si
+            | Cwd
+            | Cwde
+            | Daa
+            | Das
+            | Dec
+            | Div
+            | Divpd
+            | Divps
+            | Divsd
+            | Divss
+            | Emms
+            | Enter
+            | F2xm1
+            | Fabs
+            | Fadd
+            | Faddp
+            | Fchs
+            | Fcmovb
+            | Fcmovbe
+            | Fcmove
+            | Fcmovnb
+            | Fcmovnbe
+            | Fcmovne
+            | Fcmovnu
+            | Fcmovu
+            | Fcom
+            | Fcomi
+            | Fcomip
+            | Fcomp
+            | Fcompp
+            | Fcos
+            | Fdiv
+            | Fdivp
+            | Fdivr
+            | Fdivrp
+            | Ffree
+            | Fiadd
+            | Ficom
+            | Ficomp
+            | Fidiv
+            | Fidivr
+            | Fild
+            | Fimul
+            | Fincstp
+            | Fist
+            | Fistp
+            | Fisttp
+            | Fisub
+            | Fisubr
+            | Fld
+            | Fld1
+            | Fldcw
+            | Fldenv
+            | Fldl2e
+            | Fldl2t
+            | Fldlg2
+            | Fldln2
+            | Fldpi
+            | Fldz
+            | Fmul
+            | Fmulp
+            | Fnclex
+            | Fninit
+            | Fnop
+            | Fnsave
+            | Fnstcw
+            | Fnstenv
+            | Fnstsw
+            | Fpatan
+            | Fprem
+            | Fprem1
+            | Fptan
+            | Frndint
+            | Frstor
+            | Fsave
+            | Fscale
+            | Fsin
+            | Fsincos
+            | Fsqrt
+            | Fst
+            | Fstenv
+            | Fstp
+            | Fsub
+            | Fsubp
+            | Fsubr
+            | Fsubrp
+            | Ftst
+            | Fucom
+            | Fucomi
+            | Fucomip
+            | Fucomp
+            | Fucompp
+            | Fxam
+            | Fxch
+            | Fxrstor
+            | Fxsave
+            | Fyl2x
+            | Fyl2xp1
+            | Haddpd
+            | Haddps
+            | Hsubpd
+            | Hsubps
+            | Idiv
+            | Imul
+            | In
+            | Inc
+            | Int
+            | Int3
+            | Ja
+            | Jb
+            | Jbe
+            | Je
+            | Jecxz
+            | Jmp
+            | Jne
+            | Lahf
+            | Lddqu
+            | Ldmxcsr
+            | Lds
+            | Lea
+            | Leave
+            | Les
+            | Lfence
+            | Lfs
+            | Lgs
+            | Lodsb
+            | Lodsd
+            | Lodsw
+            | Loop
+            | Loope
+            | Loopne
+            | Lss
+            | Maskmovdqu
+            | Maskmovq
+            | Maxpd
+            | Maxps
+            | Maxsd
+            | Maxss
+            | Mfence
+            | Minpd
+            | Minps
+            | Minsd
+            | Minss
+            | Mov
+            | Movapd
+            | Movaps
+            | Movd
+            | Movddup
+            | Movdq2q
+            | Movdqa
+            | Movdqu
+            | Movhlps
+            | Movhpd
+            | Movhps
+            | Movlhps
+            | Movlpd
+            | Movlps
+            | Movmskpd
+            | Movmskps
+            | Movntdq
+            | Movntpd
+            | Movntps
+            | Movntq
+            | Movq
+            | Movq2dq
+            | Movsb
+            | Movsd
+            | Movshdup
+            | Movsldup
+            | Movss
+            | Movsw
+            | Movsx
+            | Movupd
+            | Movups
+            | Movzx
+            | Mul
+            | Mulpd
+            | Mulps
+            | Mulsd
+            | Mulss
+            | Neg
+            | Nop
+            | Not
+            | Or
+            | Out
+            | Orpd
+            | Orps
+            | Packssdw
+            | Packsswb
+            | Packuswb
+            | Paddb
+            | Paddd
+            | Paddq
+            | Paddsb
+            | Paddsw
+            | Paddusb
+            | Paddusw
+            | Paddw
+            | Pand
+            | Pandn
+            | Pause
+            | Pavgb
+            | Pavgw
+            | Pcmpeqb
+            | Pcmpeqd
+            | Pcmpeqw
+            | Pcmpgtb
+            | Pcmpgtd
+            | Pcmpgtw
+            | Pextrw
+            | Pinsrw
+            | Pmaddwd
+            | Pmaxsw
+            | Pmaxub
+            | Pminsw
+            | Pminub
+            | Pmovmskb
+            | Pmulhuw
+            | Pmulhw
+            | Pmullw
+            | Pmuludq
+            | Pop
+            | Popad
+            | Popfd
+            | Por
+            | Prefetchnta
+            | Prefetcht0
+            | Prefetcht1
+            | Prefetcht2
+            | Psadbw
+            | Pshufd
+            | Pshufhw
+            | Pshuflw
+            | Pshufw
+            | Pslld
+            | Pslldq
+            | Psllq
+            | Psllw
+            | Psrad
+            | Psraw
+            | Psrld
+            | Psrldq
+            | Psrlq
+            | Psrlw
+            | Psubb
+            | Psubd
+            | Psubq
+            | Psubsb
+            | Psubsw
+            | Psubusb
+            | Psubusw
+            | Psubw
+            | Punpckhbw
+            | Punpckhdq
+            | Punpckhqdq
+            | Punpckhwd
+            | Punpcklbw
+            | Punpckldq
+            | Punpcklqdq
+            | Punpcklwd
+            | Push
+            | Pushad
+            | Pushfd
+            | Pxor
+            | Rcpps
+            | Rcpss
+            | Rcr
+            | Rdtsc
+            | Ret
+            | Retf
+            | Rol
+            | Ror
+            | Rsqrtps
+            | Rsqrtss
+            | Sahf
+            | Sal
+            | Sar
+            | Sbb
+            | Scasb
+            | Scasd
+            | Scasw
+            | Seta
+            | Setae
+            | Setb
+            | Setbe
+            | Sete
+            | Setg
+            | Setge
+            | Setl
+            | Setle
+            | Setne
+            | Setno
+            | Setnp
+            | Setns
+            | Seto
+            | Setp
+            | Sets
+            | Sfence
+            | Shl
+            | Shld
+            | Shr
+            | Shrd
+            | Shufpd
+            | Shufps
+            | Sqrtpd
+            | Sqrtps
+            | Sqrtsd
+            | Sqrtss
+            | Stc
+            | Std
+            | Sti
+            | Stmxcsr
+            | Stosb
+            | Stosd
+            | Stosw
+            | Sub
+            | Subpd
+            | Subps
+            | Subsd
+            | Subss
+            | Test
+            | Tzcnt
+            | Ucomisd
+            | Ucomiss
+            | Ud2
+            | Unpckhpd
+            | Unpckhps
+            | Unpcklpd
+            | Unpcklps
+            | Wait
+            | Xadd
+            | Xchg
+            | Xlatb
+            | Xor
+            | Xorpd
+            | Xorps
+            // irx87 (2444): the remaining x87 and MMX/SSE2 forms (tests_tcexec_native
+            // tc_native_x87_more, tc_native_cvtpi_pd; tests_tcexec tc_movnti).
+            | Movnti
+            | Fstpnce
+            | Ffreep
+            | Fneni
+            | Fndisi
+            | Fdecstp
+            | Fxtract
+            | Fbld
+            | Fbstp
+            | Cvtpi2pd
+            | Cvtpd2pi
+            | Cvttpd2pi
+    )
+}
+
+/// Mnemonics front::supported() admits that tc refuses (the JIT lowers them; tc mode has no
+/// test of them): a function with one stays Rust.
+pub(super) const JIT_ONLY: &[Mnemonic] = &[];
+
+/// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
+/// front end only as the latter: the interrupt flag, the ports, and a far return's selector
+/// (ignored in a flat DOS module).
+pub(super) fn dos_only(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
+    )
+}
+
+/// The addresses `r` has a self-modified code guard at (EXIT_GUARD), in order.
+pub(super) fn guard_addrs(r: &ir::Region) -> std::collections::BTreeSet<u32> {
+    let ops = r.blocks.iter().flat_map(|b| &b.ops);
+    ops.filter_map(|op| match op {
+        ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e))
+            if e.kind == ir::EXIT_GUARD =>
+        {
+            Some(e.at)
+        }
+        _ => None,
+    })
+    .collect()
+}
+
+/// The first exit of `r` that would have the interpreter run this function's own code where
+/// Rust mode runs it compiled (none, if the IR is at parity): an EXIT_NEXT or EXIT_JUMP to an
+/// instruction inside one of its blocks (`code`: the function's blocks), where dispatch finds
+/// no function and interprets, any EXIT_GAP (the interpreter running on; traps leave with
+/// EXIT_TRAP, the interpreter's step in place), an EXIT_GUARD anywhere but at a site Rust mode
+/// checks too (`checked`), or an EXIT_TRAP anywhere but a trap or retf. The exit's instruction and its mnemonic.
+pub(super) fn interp_exit(
+    r: &ir::Region,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+    checked: &HashSet<u32>,
+) -> Option<(u32, Mnemonic)> {
+    let mut mid = HashSet::new();
+    let mut traps = HashSet::new();
+    let mut mnem = HashMap::new();
+    for (b, is) in code {
+        for i in is {
+            mnem.insert(i.ip32(), i.mnemonic());
+            if i.ip32() != *b {
+                mid.insert(i.ip32());
+            }
+            if front::tcfn::is_trap(i) || i.mnemonic() == Mnemonic::Retf {
+                traps.insert(i.ip32());
+            }
+        }
+    }
+    for b in &r.blocks {
+        for op in &b.ops {
+            let e = match op {
+                ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e)) => e,
+                _ => continue,
+            };
+            let pc = match b.ops.get(e.pc as usize) {
+                Some(ir::Op::Const(k)) => Some(*k),
+                _ => None,
+            };
+            let bad = match (e.kind, pc) {
+                (ir::EXIT_GAP, _) => true,
+                (ir::EXIT_GUARD, p) => !p.is_some_and(|p| checked.contains(&p)),
+                (ir::EXIT_TRAP, p) => !p.is_some_and(|p| traps.contains(&p)),
+                (ir::EXIT_NEXT | ir::EXIT_JUMP, Some(p)) => mid.contains(&p),
+                _ => false,
+            };
+            if bad {
+                let m = mnem.get(&e.at).copied().unwrap_or(Mnemonic::INVALID);
+                return Some((e.at, m));
+            }
+        }
+    }
+    None
+}
+
+/// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, which
+/// Rust mode's goto returns to the trampoline instead of entering (func.rs goto); the IR leaves
+/// there with EXIT_RET (front::Formed::with_siblings). None: `entry` isn't a chunk.
+pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<HashSet<u32>> {
+    let &whole = part.split.get(&entry)?;
+    Some(
+        part.owner
+            .iter()
+            .filter(|&(_, o)| *o != entry && part.split.get(o) == Some(&whole))
+            .map(|(&b, _)| b)
+            .collect(),
+    )
+}
+
+/// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
+/// untranslated (no tc --sse in 32-bit code). x87, MMX (Rust mode's codegen/mmx.rs, always)
+/// and translated SSE are lowered (llvm.rs vec_copy: a tc function's locals).
+fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
+    (0..i.op_count()).any(|k| {
+        i.op_kind(k) == iced_x86::OpKind::Register && i.op_register(k).is_xmm() && !super::sse()
+    })
+}
+
+impl CodeGen<'_> {
+    /// Lower `f` whole, or say why not.
+    pub(super) fn try_ir(
+        &self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> std::result::Result<ir::Region, (&'static str, Option<(u32, Mnemonic)>)> {
+        let siblings = chunk_siblings(f.entry, part);
+        if func::is_hooked(f.entry) {
+            return Err(("hooked", None));
+        }
+        let mut code: Vec<(u32, &[crate::Instr])> = Vec::new();
+        for &b in &f.blocks {
+            let Some(is) = blocks.get(&b).and_then(func::instrs) else {
+                return Err(("builtin block", None));
+            };
+            if is.iter().any(|i| !matches!(i.ip, IP::Flat(_))) {
+                return Err(("segmented code", None));
+            }
+            code.push((b, is));
+        }
+        // Jump tables: the front end branches to their known targets (front::Formed::jumps).
+        let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        // The spin checks, where Rust mode has them (gen_func_block_code): none in a flat DOS
+        // module; a read-only self-loop's every time round, then func::spin_heads'.
+        let dos = self.module.is_flat_dos();
+        let mut spins: HashMap<u32, bool> = if func::spin_checks() && !dos {
+            func::spin_heads(f, part, blocks)
+        } else {
+            HashMap::new()
+        };
+        let mut checks: HashMap<u32, Vec<front::ByteCheck>> = HashMap::new();
+        for &(b, is) in &code {
+            // Code the program rewrites (smc.rs): where Rust mode compares a site's bytes, so
+            // does the IR (front::Formed::with_checks), other bytes running in the interpreter.
+            // A site with variants Rust mode translates stays Rust.
+            for (k, i) in is.iter().enumerate() {
+                use super::smc::SiteEmit;
+                let (SiteEmit::Check(site) | SiteEmit::Full(site, _)) = self.smc_emit(is, k) else {
+                    continue;
+                };
+                if site.variants.len() > 1 {
+                    return Err(("smc site", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+                }
+                let c = self.smc_byte_checks(site, i.iced.ip32());
+                if !c.is_empty() {
+                    checks.insert(i.iced.ip32(), c);
+                }
+            }
+            if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
+                return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+            }
+            if let Some(i) = is
+                .iter()
+                .find(|i| front::supported(&i.iced) && !tc_supported(i.iced.mnemonic()))
+            {
+                let m = i.iced.mnemonic();
+                let why = if JIT_ONLY.contains(&m) {
+                    "jit only"
+                } else {
+                    "no tc test"
+                };
+                return Err((why, Some((i.ip.to_addr(), m))));
+            }
+            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
+            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
+            // front end's are the Windows ones.
+            if let Some(i) = is.iter().find(|i| dos && dos_only(i.iced.mnemonic())) {
+                return Err((
+                    "dos pushfd/popfd, port I/O, cli/sti, retf",
+                    Some((i.ip.to_addr(), i.iced.mnemonic())),
+                ));
+            }
+            let Some(last) = is.last() else { continue };
+            if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
+                jumps.insert(last.ip.to_addr(), ts.clone());
+            }
+            // Rust mode's spin_wait() self-loop (gen_func_block_code).
+            if !dos
+                && last.iced.flow_control() == FlowControl::ConditionalBranch
+                && func::near_target(&last.iced) == Some(b)
+                && last.iced.next_ip32() != b
+                && super::frame::is_spin_wait(is[..is.len() - 1].iter().map(|i| &i.iced))
+            {
+                spins.insert(b, true);
+            }
+        }
+        if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
+            return Err(("loop barrier", None));
+        }
+        // Rust mode reads a patchable instruction's displacement and immediate from the code
+        // bytes at run time (smc_offsets: a writable section's, detect_smc's patched ones); so
+        // does the IR (front::Formed::with_patched).
+        let mut patched = HashMap::new();
+        for (_, is) in &code {
+            for i in is.iter() {
+                let Some(co) = self.smc_offsets(&i.iced) else {
+                    continue;
+                };
+                patched.insert(i.iced.ip32(), front::Patched::of(&co));
+            }
+        }
+        let iced: Vec<(u32, Vec<iced_x86::Instruction>)> = code
+            .iter()
+            .map(|(b, is)| (*b, is.iter().map(|i| i.iced).collect()))
+            .collect();
+        let refs: Vec<(u32, &[iced_x86::Instruction])> =
+            iced.iter().map(|(b, v)| (*b, &v[..])).collect();
+        let formed = front::tcfn::form(f.entry, &refs)
+            .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
+            .with_jumps(jumps)
+            .with_spins(spins)
+            .with_atomics(self.atomics_on())
+            .with_patched(patched)
+            .with_checks(checks.clone())
+            .with_count(super::func::count_on());
+        let formed = match siblings {
+            Some(s) => formed.with_siblings(s),
+            None => formed,
+        };
+        // Rust mode's cpuid (misc.rs); 64-bit code's stays a fallback (cpuid64).
+        let formed = if super::long_mode() {
+            formed
+        } else {
+            formed.with_cpuid(super::sse())
+        };
+        let (r, st) = front::tcfn::lower(&formed);
+        if st.fallbacks != 0 {
+            // The first instruction lowering left to the interpreter, for the report.
+            let at = r
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .find_map(|op| match op {
+                    ir::Op::Fallback { k, .. } => formed.instrs.get(*k as usize),
+                    _ => None,
+                });
+            return Err(("fallback", at.map(|i| (i.ip32(), i.mnemonic()))));
+        }
+        llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
+        ir::verify(&r).map_err(|_| ("verify", None))?;
+        // Every site guarded: a block's last instruction (a jump, call, ret or rep string
+        // instruction) has no guard in the IR, and the function stays Rust.
+        let guarded = guard_addrs(&r);
+        for (_, is) in &iced {
+            if let Some(i) = is
+                .iter()
+                .find(|i| checks.contains_key(&i.ip32()) && !guarded.contains(&i.ip32()))
+            {
+                return Err(("smc site", Some((i.ip32(), i.mnemonic()))));
+            }
+        }
+        let checked: HashSet<u32> = checks.keys().copied().collect();
+        if let Some((at, m)) = interp_exit(&r, &iced, &checked) {
+            return Err(("interpreter exit", Some((at, m))));
+        }
+        Ok(r)
+    }
+
+    /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
+    pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>) -> Vec<String> {
+        let code: Vec<(u32, Vec<iced_x86::Instruction>)> = f
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                let is = blocks.get(b).and_then(func::instrs)?;
+                Some((*b, is.iter().map(|i| i.iced).collect()))
+            })
+            .collect();
+        let refs: Vec<(u32, &[iced_x86::Instruction])> =
+            code.iter().map(|(b, v)| (*b, &v[..])).collect();
+        let mut v: Vec<String> = front::tcfn::blockers(&refs)
+            .into_iter()
+            .map(|(_, m)| format!("{m:?}"))
+            .collect();
+        for (_, is) in &code {
+            v.extend(
+                is.iter()
+                    .filter(|i| vector_unsupported(i))
+                    .map(|i| format!("mmx/sse:{:?}", i.mnemonic())),
+            );
+        }
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// f_X for an IR function: Rust mode's depth check (gen_wrapper), then the compiled code.
+    /// A chunk of a split function passes the whole function's entry to `enter`: only there do
+    /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
+    /// mode's chunks take from the Context).
+    pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition) {
+        let name = Self::func_name(f.entry);
+        let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+        self.line(format!(
+            "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
+             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
+             if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
+             let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
+            e = f.entry
+        ));
+    }
+
+    /// After the functions: the C entries IR code calls, `ir/*.ll`, the reports and build.rs.
+    pub(super) fn finish_ir(&mut self, outdir: &str, ir: &Ir, part: &Partition) -> Result<()> {
+        let dir = format!("{outdir}/ir");
+        if ir.regions.is_empty() {
+            clear_ir(outdir);
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir)?;
+        let cold = &self.cold;
+        let called = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let resolve = |t: u32| -> Option<String> {
+            let &o = part.owner.get(&t)?;
+            if cold.contains(&o) {
+                return None;
+            }
+            called.borrow_mut().insert(o);
+            Some(format!("tcc_{o:x}"))
+        };
+        // One module per function, named by its entry: build.rs caches each object under a hash
+        // of its module, so a translator change that touches a few functions recompiles only those.
+        let mut names = HashSet::new();
+        for (name, ll) in modules(&ir.regions, &resolve) {
+            write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
+            names.insert(name);
+        }
+        // Stale modules: functions no longer lowered, and the per-part era's part_NNN.ll.
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64")) && !names.contains(&n) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        // A compile error with a runtime whose features IR functions would ignore.
+        self.line("runtime::ir_mode_check!();");
+        if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
+            log::warn!("{w}");
+        }
+        for o in called.into_inner() {
+            let name = Self::func_name(o);
+            self.line(format!(
+                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
+                 unsafe {{ runtime::tcir::shim(st, entry, {name}) }} }}"
+            ));
+        }
+        let mut lowered = String::from("# entry blocks instrs (tc IR mode)\n");
+        for (e, b, n) in &ir.lowered {
+            let _ = writeln!(lowered, "{e:x} {b} {n}");
+        }
+        write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
+        let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
+        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut mn: BTreeMap<String, usize> = BTreeMap::new();
+        // Functions only one refused mnemonic keeps out (what lowering it would gain).
+        let mut sole: BTreeMap<&str, usize> = BTreeMap::new();
+        for (e, w, at) in &ir.unlowered {
+            *why.entry(w).or_default() += 1;
+            let all = ir.blockers.get(e).map_or(String::new(), |b| {
+                if let [one] = &b[..] {
+                    *sole.entry(one).or_default() += 1;
+                }
+                format!(" all={}", b.join(","))
+            });
+            match at {
+                Some((a, m)) => {
+                    *mn.entry(format!("{w} {m:?}")).or_default() += 1;
+                    let _ = writeln!(unl, "{e:x} {w} {a:x} {m:?}{all}");
+                }
+                None => {
+                    let _ = writeln!(unl, "{e:x} {w} - -{all}");
+                }
+            }
+        }
+        write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
+        let mut top: Vec<(usize, String)> = mn.into_iter().map(|(k, v)| (v, k)).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        log::info!(
+            "tc IR: {} of {} functions lowered; stayed Rust: {:?}; top: {:?}",
+            ir.lowered.len(),
+            ir.lowered.len() + ir.unlowered.len(),
+            why,
+            &top[..top.len().min(12)]
+        );
+        // The columns: inline, through Rust mode's runtime helpers (of those, the functions
+        // with a divide error delivered in place, Context::divide_error, and with a trap, the
+        // interpreter step's report in place, tcir_trap), with an interpreter
+        // step where Rust mode has a translation gap (a function counts in the last that
+        // applies).
+        let (mut helper, mut divide, mut trap, mut step) = (0, 0, 0, 0);
+        for r in &ir.regions {
+            let h = r.helper_ops();
+            if h.steps > 0 {
+                step += 1;
+            } else if h.helpers > 0 {
+                helper += 1;
+                divide += (h.divide > 0) as usize;
+                trap += (h.traps > 0) as usize;
+            }
+        }
+        log::info!(
+            "tc IR: columns: lowered {} (inline {}, helper-call {} (divide-error {}, trap {}), step {}), not lowered {}",
+            ir.lowered.len(),
+            ir.lowered.len() - helper - step,
+            helper,
+            divide,
+            trap,
+            step,
+            ir.unlowered.len()
+        );
+        // The guards on their own line: a lowered function may still run rewritten code in the
+        // interpreter (runtime ircount's `guard` line counts how often).
+        let guards: Vec<(u32, u32)> = ir
+            .regions
+            .iter()
+            .flat_map(|r| guard_addrs(r).into_iter().map(|a| (r.pc, a)))
+            .collect();
+        log::info!(
+            "tc IR: self-modified code guards: {} in {} functions (function/address): {}",
+            guards.len(),
+            guards.iter().map(|g| g.0).collect::<HashSet<u32>>().len(),
+            guards
+                .iter()
+                .take(40)
+                .map(|(f, a)| format!("{f:x}/{a:x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mut sole: Vec<(usize, &str)> = sole.into_iter().map(|(k, v)| (v, k)).collect();
+        sole.sort_unstable_by(|a, b| b.cmp(a));
+        log::info!(
+            "tc IR: sole blockers (functions one mnemonic keeps out): {:?}",
+            &sole[..sole.len().min(20)]
+        );
+        write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// `<crate>/ir/t_<entry>.ll` for each lowered function: a module of its own, so its text (the
+/// cache key's input) depends only on that function and the callees it names.
+/// Lazy: a big game's modules are GBs of text.
+pub(crate) fn modules<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
+    // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
+    let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
+    regions.iter().flat_map(move |r| {
+        let ll = llvm::module_tc_x87(&[r], resolve, exact);
+        // The ordinary .ll stays portable. Only emit an x86-64 variant for
+        // SSE payload repairs or integer stores inside x87 windows.
+        let fist = !exact
+            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                use ir::X87::*;
+                matches!(op, ir::Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
+            });
+        let native = (fist || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
+            .then(|| {
+                (
+                    format!("t_{:x}.ll-x86_64", r.pc),
+                    llvm::module_tc_target(&[r], resolve, exact, true),
+                )
+            });
+        std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
+    })
+}
+
+/// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
+const BUILD_RS: &str = include_str!("tcir_build.rs");
+
+/// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
+/// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.
+pub(super) fn clear_ir(outdir: &str) {
+    let _ = std::fs::remove_dir_all(format!("{outdir}/ir"));
+    let b = format!("{outdir}/build.rs");
+    if std::fs::read_to_string(&b).is_ok_and(|t| t.starts_with(BUILD_RS_MARK)) {
+        let _ = std::fs::remove_file(b);
+    }
+}
+
+/// How the build.rs tc writes starts (clear_ir removes only that one).
+const BUILD_RS_MARK: &str = "// Written by tc (IR mode)";
+
+#[cfg(test)]
+mod tests {
+    /// The Rust-only self-checks are named in one warning; their other settings aren't.
+    #[test]
+    fn unchecked_diagnostics() {
+        let with = |vars: &[(&str, &str)]| {
+            super::unchecked(|k| {
+                let v = vars.iter().find(|(n, _)| *n == k)?;
+                Some(v.1.to_string())
+            })
+        };
+        assert_eq!(with(&[]), None);
+        assert_eq!(with(&[("TC_REGMASK", "0"), ("TC_ABI", "trust")]), None);
+        for k in ["TC_ABI", "TC_REGMASK", "TC_CMP"] {
+            let w = with(&[(k, "check")]).unwrap();
+            assert!(w.contains(&format!("{k}=check: ")), "{w}");
+        }
+        let w = with(&[("TC_CMP", "check"), ("TC_ABI", "check")]).unwrap();
+        assert!(w.contains("TC_ABI=check, TC_CMP=check: "), "{w}");
+    }
+
+    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
+    #[test]
+    fn ir_blockers() {
+        use super::{IrBlockers, ir_allowed};
+        assert!(ir_allowed(IrBlockers::default()));
+        let each: [fn(&mut IrBlockers); 6] = [
+            |b| b.long = true,
+            |b| b.flat_dos = true,
+            |b| b.coverage = true,
+            |b| b.call_profile = true,
+            |b| b.trace = true,
+            |b| b.fold_low = true,
+        ];
+        for (k, set) in each.iter().enumerate() {
+            let mut b = IrBlockers::default();
+            set(&mut b);
+            assert!(!ir_allowed(b), "blocker {k}");
+        }
+    }
+
+    /// F3: a Rust-mode run (or one with nothing lowered) removes an earlier IR run's `ir/` and
+    /// tc's build.rs, and keeps a build.rs tc didn't write.
+    #[test]
+    fn clear_ir_removes_stale_ir_only() {
+        let d = std::env::temp_dir().join(format!("tc-clear-ir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("ir")).unwrap();
+        std::fs::write(d.join("ir/part_000.ll"), "define").unwrap();
+        std::fs::write(d.join("build.rs"), super::BUILD_RS).unwrap();
+        let out = d.to_str().unwrap();
+        super::clear_ir(out);
+        assert!(!d.join("ir").exists());
+        assert!(!d.join("build.rs").exists());
+        std::fs::write(d.join("build.rs"), "fn main() {}\n").unwrap();
+        super::clear_ir(out);
+        assert!(d.join("build.rs").exists(), "not tc's: kept");
+        assert!(super::BUILD_RS.starts_with(super::BUILD_RS_MARK));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

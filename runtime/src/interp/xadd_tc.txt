@@ -1,0 +1,152 @@
+pub fn plain_0(ctx: &mut Context) {
+// 00001000 xadd [ecx],ecx
+let (old, other) = (ctx.memory.read::<u32>(ctx.cpu.regs.ecx), ctx.cpu.regs.ecx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u32>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.ecx = old;
+}
+pub fn lock_0(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],ecx
+let (old, other) = (ctx.memory.read::<u32>(ctx.cpu.regs.ecx), ctx.cpu.regs.ecx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u32>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.ecx = old;
+}
+pub fn atomic_0(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],ecx
+{ let __s: u32 = ctx.cpu.regs.ecx; let __old = ctx.memory.atomic_fetch_add::<u32>(ctx.cpu.regs.ecx, __s); add(__old, __s, &mut ctx.cpu.flags); ctx.cpu.regs.ecx = __old; }
+}
+pub fn plain_1(ctx: &mut Context) {
+// 00001000 xadd [eax+ecx*4],ecx
+let (old, other) = (ctx.memory.read::<u32>(ctx.cpu.regs.eax.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4))), ctx.cpu.regs.ecx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u32>(ctx.cpu.regs.eax.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4)), sum);
+ctx.cpu.regs.ecx = old;
+}
+pub fn lock_1(ctx: &mut Context) {
+// 00001000 lock xadd [eax+ecx*4],ecx
+let (old, other) = (ctx.memory.read::<u32>(ctx.cpu.regs.eax.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4))), ctx.cpu.regs.ecx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u32>(ctx.cpu.regs.eax.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4)), sum);
+ctx.cpu.regs.ecx = old;
+}
+pub fn atomic_1(ctx: &mut Context) {
+// 00001000 lock xadd [eax+ecx*4],ecx
+{ let __s: u32 = ctx.cpu.regs.ecx; let __old = ctx.memory.atomic_fetch_add::<u32>(ctx.cpu.regs.eax.wrapping_add(ctx.cpu.regs.ecx.wrapping_mul(4)), __s); add(__old, __s, &mut ctx.cpu.flags); ctx.cpu.regs.ecx = __old; }
+}
+pub fn plain_2(ctx: &mut Context) {
+// 00001000 xadd [ecx],cl
+let (old, other) = (ctx.memory.read::<u8>(ctx.cpu.regs.ecx), ctx.cpu.regs.get_cl());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u8>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.set_cl(old);
+}
+pub fn lock_2(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],cl
+let (old, other) = (ctx.memory.read::<u8>(ctx.cpu.regs.ecx), ctx.cpu.regs.get_cl());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u8>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.set_cl(old);
+}
+pub fn atomic_2(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],cl
+{ let __s: u8 = ctx.cpu.regs.get_cl(); let __old = ctx.memory.atomic_fetch_add::<u8>(ctx.cpu.regs.ecx, __s); add(__old, __s, &mut ctx.cpu.flags); ctx.cpu.regs.set_cl(__old); }
+}
+pub fn plain_3(ctx: &mut Context) {
+// 00001000 xadd [ecx],ch
+let (old, other) = (ctx.memory.read::<u8>(ctx.cpu.regs.ecx), ctx.cpu.regs.get_ch());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u8>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.set_ch(old);
+}
+pub fn lock_3(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],ch
+let (old, other) = (ctx.memory.read::<u8>(ctx.cpu.regs.ecx), ctx.cpu.regs.get_ch());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u8>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.set_ch(old);
+}
+pub fn atomic_3(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],ch
+{ let __s: u8 = ctx.cpu.regs.get_ch(); let __old = ctx.memory.atomic_fetch_add::<u8>(ctx.cpu.regs.ecx, __s); add(__old, __s, &mut ctx.cpu.flags); ctx.cpu.regs.set_ch(__old); }
+}
+pub fn plain_4(ctx: &mut Context) {
+// 00001000 xadd [ecx],cx
+let (old, other) = (ctx.memory.read::<u16>(ctx.cpu.regs.ecx), ctx.cpu.regs.get_cx());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u16>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.set_cx(old);
+}
+pub fn lock_4(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],cx
+let (old, other) = (ctx.memory.read::<u16>(ctx.cpu.regs.ecx), ctx.cpu.regs.get_cx());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u16>(ctx.cpu.regs.ecx, sum);
+ctx.cpu.regs.set_cx(old);
+}
+pub fn atomic_4(ctx: &mut Context) {
+// 00001000 lock xadd [ecx],cx
+{ let __s: u16 = ctx.cpu.regs.get_cx(); let __old = ctx.memory.atomic_fetch_add::<u16>(ctx.cpu.regs.ecx, __s); add(__old, __s, &mut ctx.cpu.flags); ctx.cpu.regs.set_cx(__old); }
+}
+pub fn plain_5(ctx: &mut Context) {
+// 00001000 xadd [ebx],ecx
+let (old, other) = (ctx.memory.read::<u32>(ctx.cpu.regs.ebx), ctx.cpu.regs.ecx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u32>(ctx.cpu.regs.ebx, sum);
+ctx.cpu.regs.ecx = old;
+}
+pub fn lock_5(ctx: &mut Context) {
+// 00001000 lock xadd [ebx],ecx
+let (old, other) = (ctx.memory.read::<u32>(ctx.cpu.regs.ebx), ctx.cpu.regs.ecx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.memory.write::<u32>(ctx.cpu.regs.ebx, sum);
+ctx.cpu.regs.ecx = old;
+}
+pub fn atomic_5(ctx: &mut Context) {
+// 00001000 lock xadd [ebx],ecx
+{ let __s: u32 = ctx.cpu.regs.ecx; let __old = ctx.memory.atomic_fetch_add::<u32>(ctx.cpu.regs.ebx, __s); add(__old, __s, &mut ctx.cpu.flags); ctx.cpu.regs.ecx = __old; }
+}
+pub fn plain_6(ctx: &mut Context) {
+// 00001000 xadd eax,eax
+let (old, other) = (ctx.cpu.regs.eax, ctx.cpu.regs.eax);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.cpu.regs.eax = old;
+ctx.cpu.regs.eax = sum;
+}
+pub fn plain_7(ctx: &mut Context) {
+// 00001000 xadd ecx,edx
+let (old, other) = (ctx.cpu.regs.ecx, ctx.cpu.regs.edx);
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.cpu.regs.edx = old;
+ctx.cpu.regs.ecx = sum;
+}
+pub fn plain_8(ctx: &mut Context) {
+// 00001000 xadd al,ah
+let (old, other) = (ctx.cpu.regs.get_al(), ctx.cpu.regs.get_ah());
+let sum = add(old, other, &mut ctx.cpu.flags);
+ctx.cpu.regs.set_ah(old);
+ctx.cpu.regs.set_al(sum);
+}
+pub const ALL: &[(usize, &str, fn(&mut Context))] = &[
+    (0, "plain", plain_0),
+    (0, "lock", lock_0),
+    (0, "atomic", atomic_0),
+    (1, "plain", plain_1),
+    (1, "lock", lock_1),
+    (1, "atomic", atomic_1),
+    (2, "plain", plain_2),
+    (2, "lock", lock_2),
+    (2, "atomic", atomic_2),
+    (3, "plain", plain_3),
+    (3, "lock", lock_3),
+    (3, "atomic", atomic_3),
+    (4, "plain", plain_4),
+    (4, "lock", lock_4),
+    (4, "atomic", atomic_4),
+    (5, "plain", plain_5),
+    (5, "lock", lock_5),
+    (5, "atomic", atomic_5),
+    (6, "plain", plain_6),
+    (7, "plain", plain_7),
+    (8, "plain", plain_8),
+];

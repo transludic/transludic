@@ -7,16 +7,35 @@ use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 /// A flat DOS module with code at 1000h..2000h: the writer at 1000h (`stores`), then each
 /// (address, bytes) of `blocks` as a block of its own.
 pub(super) fn state(stores: &[u8], blocks: &[(u32, &[u8])]) -> State {
+    state_with(stores, blocks, &[])
+}
+
+/// `state`, with data at 2000h..3000h (the image 1000h..3000h) holding each (address, bytes)
+/// of `data`.
+pub(super) fn state_with(stores: &[u8], blocks: &[(u32, &[u8])], data: &[(u32, &[u8])]) -> State {
+    let (image_base, image_size) = if data.is_empty() {
+        (0, 0)
+    } else {
+        (0x1000, 0x2000)
+    };
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             flat_dos: true,
             code_memory: 0x1000..0x2000,
+            image_base,
+            image_size,
             ..Default::default()
         }),
         ..Default::default()
     };
     state.mem.reserve("code".into(), 0x1000, 0x1000);
+    if !data.is_empty() {
+        state.mem.reserve("data".into(), 0x2000, 0x1000);
+    }
+    for (addr, bytes) in data {
+        state.mem.write_bytes(*addr, bytes);
+    }
     let mut all = vec![(0x1000u32, stores)];
     all.extend_from_slice(blocks);
     for (addr, bytes) in all {
@@ -310,4 +329,253 @@ fn memory_operand_variant_is_translated() {
     let text = block_text(&s, 0x1820);
     assert!(text.contains("} else if "), "{text}");
     assert!(text.contains("ctx.cpu.regs.get_cl()"), "{text}");
+}
+
+/// Quake's R_Surf8Patch (issue 2573) stores the colormap into the `mov al, [ecx+12345678h]`
+/// of its block loops through a table of operand addresses in data (`LPatchTable8: dd
+/// LBPatch0-4, ...`; `mov edx, [ebx]; mov [edx], eax`). A word outside code holding the
+/// address of a found instruction's displacement makes that displacement read from memory;
+/// without one, or when the address is also an instruction start (another decode), it stays
+/// baked.
+#[test]
+fn patch_table_operand_is_read() {
+    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
+    // mov al, [ecx+12345678h]; mov al, [ecx+12345678h]; ret: displacements at 1842h and 1848h.
+    let span: &[u8] = &[
+        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
+    ];
+    let reads = [
+        "ctx.memory.read::<u32>(0x1842)",
+        "ctx.memory.read::<u32>(0x1848)",
+    ];
+    let s = state(writer, &[(0x1840, span)]);
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
+    let table: Vec<u8> = [0x1842u32, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &table)]);
+    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| text.contains(r)), "{text}");
+    assert!(!text.contains("0x12345678"), "{text}");
+    // 1842h also starts a decode (`js`): a pointer to code, not to an operand; that leaves the
+    // 1848h word alone, so neither counts.
+    let s = state_with(
+        writer,
+        &[(0x1840, span), (0x1842, &[0x78, 0x56])],
+        &[(0x2010, &table)],
+    );
+    let text = block_text(&s, 0x1840);
+    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
+}
+
+/// The neighbour rule's price (patch_table_targets): a lone word holding an operand's address
+/// (a table of one) is taken for chance and not marked, while two such words in a row are. A
+/// change to either half is a deliberate change of the rule.
+#[test]
+fn patch_table_lone_pointer_is_missed() {
+    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
+    let span: &[u8] = &[
+        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
+    ];
+    let first = "ctx.memory.read::<u32>(0x1842)";
+    let second = "ctx.memory.read::<u32>(0x1848)";
+    let lone = 0x1842u32.to_le_bytes();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &lone)]);
+    let text = block_text(&s, 0x1840);
+    assert!(!text.contains(first) && !text.contains(second), "{text}");
+    // Words apart (a gap word between them) are two lone words.
+    let apart: Vec<u8> = [0x1842u32, 0, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &apart)]);
+    let text = block_text(&s, 0x1840);
+    assert!(!text.contains(first) && !text.contains(second), "{text}");
+    let pair: Vec<u8> = [0x1842u32, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &pair)]);
+    let text = block_text(&s, 0x1840);
+    assert!(text.contains(first) && text.contains(second), "{text}");
+}
+
+/// An operand only a patch table marks (issue 2573; `patch_table_operand_is_read`'s span) is
+/// read from the code bytes in the IR too, and baked without the table.
+#[test]
+fn patch_table_operand_is_read_in_ir() {
+    use crate::ir::Op;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
+    let span: &[u8] = &[
+        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
+    ];
+    let table: Vec<u8> = [0x1842u32, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: vec![super::func::Func {
+            entry: 0x1840,
+            blocks: BTreeSet::from([0x1840]),
+        }],
+        owner: BTreeMap::from([(0x1840, 0x1840)]),
+        emitted_blocks: 1,
+        split: HashMap::new(),
+    };
+    // The constants, and the loads from constant addresses.
+    let ops = |s: &State| {
+        let cg = super::CodeGen::new(s, false, false, false);
+        let r = cg
+            .try_ir(&part.funcs[0], &part, &s.blocks)
+            .expect("lowered");
+        let mut loads = Vec::new();
+        let mut consts = BTreeSet::new();
+        for b in &r.blocks {
+            for op in &b.ops {
+                match op {
+                    Op::Const(k) => {
+                        consts.insert(*k);
+                    }
+                    Op::Load { size, addr, .. } => {
+                        if let Some(Op::Const(a)) = b.ops.get(*addr as usize) {
+                            loads.push((*a, *size));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (loads, consts.contains(&0x1234_5678))
+    };
+    let with = state_with(writer, &[(0x1840, span)], &[(0x2010, &table)]);
+    assert_eq!(ops(&with), (vec![(0x1842, 4), (0x1848, 4)], false));
+    let without = state_with(writer, &[(0x1840, span)], &[(0x2010, &[0; 8])]);
+    assert_eq!(ops(&without), (vec![], true));
+}
+
+/// `s`'s function of the one block at `entry`, lowered to the IR.
+fn lower_ir(s: &State, entry: u32) -> Result<crate::ir::Region, &'static str> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: vec![super::func::Func {
+            entry,
+            blocks: BTreeSet::from([entry]),
+        }],
+        owner: BTreeMap::from([(entry, entry)]),
+        emitted_blocks: 1,
+        split: HashMap::new(),
+    };
+    super::CodeGen::new(s, false, false, false)
+        .try_ir(&part.funcs[0], &part, &s.blocks)
+        .map_err(|e| e.0)
+}
+
+/// Instructions the program rewrites, in the IR: a guard compares the bytes that decide them
+/// (codegen smc_byte_checks, as smc_cond does for Rust mode) and leaves for the interpreter on
+/// others (jit ir::EXIT_GUARD). What Rust mode runs a variant for stays Rust.
+#[test]
+fn rewritten_site_in_ir() {
+    use crate::front::ByteCheck;
+    let c = |addr, size, mask, val| ByteCheck {
+        addr,
+        size,
+        mask,
+        val,
+    };
+    let guards = |s: &State, e: u32| {
+        lower_ir(s, e).map(|r| {
+            super::tcir::guard_addrs(&r)
+                .into_iter()
+                .collect::<Vec<u32>>()
+        })
+    };
+    // mov [1801h], al: the ModRM of `add ebx, 12345678h`, whose operand isn't compared.
+    let s = state(
+        &[0xa2, 0x01, 0x18, 0x00, 0x00, 0xc3],
+        &[(
+            0x1800,
+            &[0x81, 0xc3, 0x78, 0x56, 0x34, 0x12, 0x01, 0xc8, 0xc3],
+        )],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    assert_eq!(s.smc_sites[0].variants.len(), 1, "{:x?}", s.smc_sites);
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1800),
+        vec![c(0x1800, 4, 0xffff, 0xc381)]
+    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
+    // mov [1802h], eax over `lea eax, [ecx+edx+5]; mov ecx, eax; inc edx`, from 1801h: a site
+    // for each instruction it reaches (smc_sites merges overlapping spans, not adjacent ones),
+    // each compared without its displacement (1804h).
+    let s = state(
+        &[0xa3, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[
+            (
+                0x1800,
+                &[0x41, 0x8d, 0x44, 0x11, 0x05, 0x8b, 0xc8, 0x42, 0xc3],
+            ),
+            (0x1805, &[0x8b, 0xc8, 0x42, 0xc3]),
+        ],
+    );
+    let spans: Vec<(u32, u32)> = s.smc_sites.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(spans, vec![(0x1801, 0x1805), (0x1805, 0x1807)]);
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1801),
+        vec![c(0x1801, 4, 0x00ff_ffff, 0x0011_448d)]
+    );
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[1], 0x1805),
+        vec![c(0x1805, 2, 0xffff, 0xc88b)]
+    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1801, 0x1805]));
+    assert_eq!(guards(&s, 0x1805), Ok(vec![0x1805]));
+    // One site over both (a constant store's variant grows a site so): 6 bytes in two compares;
+    // entered inside, the instructions from there on.
+    let both = crate::SmcSite {
+        start: 0x1801,
+        end: 0x1807,
+        variants: vec![vec![0x8d, 0x44, 0x11, 0x05, 0x8b, 0xc8]],
+    };
+    assert_eq!(
+        cg.smc_byte_checks(&both, 0x1801),
+        vec![
+            c(0x1801, 4, 0x00ff_ffff, 0x0011_448d),
+            c(0x1805, 2, 0xffff, 0xc88b),
+        ]
+    );
+    assert_eq!(
+        cg.smc_byte_checks(&both, 0x1805),
+        vec![c(0x1805, 2, 0xffff, 0xc88b)]
+    );
+    let odd = crate::SmcSite {
+        start: 0x1800,
+        end: 0x1803,
+        variants: vec![vec![0x90, 0x01, 0xc8]],
+    };
+    assert_eq!(
+        cg.smc_byte_checks(&odd, 0x1800),
+        vec![c(0x1800, 2, 0xffff, 0x0190), c(0x1802, 1, 0xff, 0xc8)]
+    );
+    // A constant store: Rust mode has the variant's translation; the function stays Rust.
+    let s = state(
+        &[0xc6, 0x05, 0x00, 0x18, 0x00, 0x00, 0x29, 0xc3], // mov byte [1800h], 29h
+        &[(0x1800, &[0x01, 0xc8, 0xc3])],
+    );
+    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+    // A rewritten terminator (ret): no guard for it in the IR.
+    let s = state(
+        &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x01, 0xc8, 0xc3])],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    assert_eq!(guards(&s, 0x1800), Err("smc site"));
 }

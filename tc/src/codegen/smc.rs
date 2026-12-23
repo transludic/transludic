@@ -179,6 +179,44 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// `smc_check_cond` for the IR (jit front::Formed::with_checks): the bytes of `site`'s
+    /// original from `ip` on that decide its instructions.
+    pub(super) fn smc_byte_checks(&self, site: &SmcSite, ip: u32) -> Vec<crate::front::ByteCheck> {
+        let Some(bytes) = site.variants.first() else {
+            return Vec::new();
+        };
+        let fixed = crate::smc_fixed_bytes(bytes, site.start, self.module.bitness());
+        let mut out = Vec::new();
+        let mut at = ip;
+        let mut rest: Vec<(u8, bool)> = bytes.iter().copied().zip(fixed).collect();
+        let mut rest = rest.split_off(((ip - site.start) as usize).min(bytes.len()));
+        while !rest.is_empty() {
+            // A 3-byte rest is two checks: no byte past the site is read.
+            let n = match rest.len() {
+                1 => 1,
+                2 | 3 => 2,
+                _ => 4,
+            };
+            let (mut mask, mut val) = (0u32, 0u32);
+            for (k, (b, f)) in rest.drain(..n).enumerate() {
+                if f {
+                    mask |= 0xff << (8 * k);
+                    val |= (b as u32) << (8 * k);
+                }
+            }
+            if mask != 0 {
+                out.push(crate::front::ByteCheck {
+                    addr: at,
+                    size: n as u8,
+                    mask,
+                    val,
+                });
+            }
+            at += n as u32;
+        }
+        out
+    }
+
     /// A variant's instructions, if it can be translated (see `variant_ok`).
     fn smc_variant(&self, site: &SmcSite, bytes: &[u8], like: &Instr) -> Option<Vec<Instr>> {
         let d = iced_x86::Decoder::with_ip(

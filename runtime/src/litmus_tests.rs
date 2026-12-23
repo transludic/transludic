@@ -116,15 +116,22 @@ const ROWS: &[(&str, &str, &str)] = &[
         "match ctx.memory.atomic_cas::<{t}>(__a, __old, __new) {{ Ok(_) => break,",
         "tc other locked ops: CAS loop",
     ),
+    // The JIT's refusals (front.rs jit_supported; tests_xchg_lock.rs checks what it answers):
+    // these run in the interpreter's arms above.
     (
         "win32/pe-interp/jit/src/front.rs",
-        "if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {\n        return false;",
+        "\n        && !i.has_lock_prefix()\n",
         "JIT: locked ops to the interpreter",
     ),
     (
         "win32/pe-interp/jit/src/front.rs",
-        "Xchg => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register,",
+        "\n        && !(i.mnemonic() == Mnemonic::Xchg\n            && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory))\n",
         "JIT: xchg with memory to the interpreter",
+    ),
+    (
+        "win32/pe-interp/jit/src/front.rs",
+        "\n                | Mnemonic::Mfence\n",
+        "JIT: mfence to the interpreter",
     ),
     (
         "win32/pe-interp/jit/src/wasm.rs",
@@ -136,6 +143,68 @@ const ROWS: &[(&str, &str, &str)] = &[
         "_ => I::I32Store(a),",
         "JIT plain store: i32.store",
     ),
+    // tc's IR mode (jit front.rs and llvm.rs, runtime tcir.rs): the same mapping as Rust mode,
+    // by calls to helpers that run the same primitives of memory.rs.
+    (
+        "win32/pe-interp/jit/src/front.rs",
+        "self.mem.clear();\n                    self.emit(Op::Fence);",
+        "tc IR mfence: a fence, with no store forwarded past it",
+    ),
+    (
+        "win32/pe-interp/jit/src/llvm.rs",
+        "Op::Fence => {\n                    let _ = writeln!(self.body, \"  fence seq_cst\");",
+        "tc IR mfence: dmb ish",
+    ),
+    (
+        "win32/pe-interp/jit/src/llvm.rs",
+        "{me} = call i32 @tcir_xchg(ptr %st,",
+        "tc IR xchg: tcir_xchg",
+    ),
+    (
+        "runtime/src/tcir.rs",
+        "_ => m.atomic_swap::<u32>(addr, val),",
+        "tc IR xchg: atomic_swap",
+    ),
+    (
+        "win32/pe-interp/jit/src/llvm.rs",
+        "{me} = call i32 @tcir_cmpxchg(ptr %st,",
+        "tc IR lock cmpxchg: tcir_cmpxchg",
+    ),
+    (
+        "runtime/src/tcir.rs",
+        "_ => m.atomic_cmpxchg::<u32>(addr, expect, new),",
+        "tc IR lock cmpxchg: atomic_cmpxchg",
+    ),
+    (
+        "win32/pe-interp/jit/src/llvm.rs",
+        "{me}t = call i64 @tcir_cmpxchg8b(ptr %st,",
+        "tc IR lock cmpxchg8b: tcir_cmpxchg8b",
+    ),
+    (
+        "runtime/src/tcir.rs",
+        ".atomic_cmpxchg::<u64>(addr, expect, new)",
+        "tc IR lock cmpxchg8b: atomic_cmpxchg",
+    ),
+    (
+        "win32/pe-interp/jit/src/llvm.rs",
+        "{me} = call i32 @tcir_locked(ptr %st,",
+        "tc IR other locked ops and lock xadd: tcir_locked",
+    ),
+    (
+        "runtime/src/tcir.rs",
+        "_ => locked_rmw::<u32>(m, addr, f),",
+        "tc IR other locked ops: locked_rmw",
+    ),
+    (
+        "runtime/src/tcir.rs",
+        "let mut old = m.atomic_load::<T>(addr);",
+        "tc IR other locked ops: atomic_load",
+    ),
+    (
+        "runtime/src/tcir.rs",
+        "match m.atomic_cas::<T>(addr, old, f(old)) {\n            Ok(_) => return old,",
+        "tc IR other locked ops: CAS loop",
+    ),
 ];
 
 #[test]
@@ -146,13 +215,6 @@ fn litmus_mapping_matches_the_code() {
         if !src.contains(text) {
             gone.push(format!("{file}: {row}: {text:?}"));
         }
-    }
-    // The JIT lowers mfence nowhere: it is not in front.rs's supported list, so the
-    // interpreter's arm (above) runs it.
-    let front = std::fs::read_to_string(root().join("win32/pe-interp/jit/src/front.rs"))
-        .unwrap_or_default();
-    if front.contains("Mfence") {
-        gone.push("win32/pe-interp/jit/src/front.rs: JIT mfence: now lowered by the JIT".into());
     }
     assert!(
         gone.is_empty(),

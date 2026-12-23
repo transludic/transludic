@@ -18,6 +18,11 @@ mod smc;
 mod sse;
 mod string;
 mod structure;
+mod tcir;
+/// The generated build.rs (tcir.rs writes it verbatim), compiled here for its tests.
+#[cfg(test)]
+#[path = "tcir_build.rs"]
+mod tcir_build;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -53,7 +58,22 @@ mod tests_sse;
 #[cfg(test)]
 mod tests_tcdos;
 #[cfg(test)]
+mod tests_tcir;
+#[cfg(test)]
+mod tests_tcir_cache;
+#[cfg(test)]
 mod tests_wordframe;
+#[cfg(test)]
+mod tests_x87cw;
+#[cfg(test)]
+mod tests_x87cw_paths;
+#[cfg(test)]
+mod tests_x87p;
+#[cfg(test)]
+mod tests_x87pc;
+#[cfg(test)]
+mod tests_xadd;
+mod x87cw;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -364,8 +384,10 @@ impl<'a> CodeGen<'a> {
         }
         if instr.memory_index() != None {
             if instr.memory_index_scale() != 1 {
+                // Wrapping, as the address arithmetic around it (an index of 2^30 or more
+                // times 4 overflowed a debug build: xadd_tc.txt).
                 expr.push(format!(
-                    "({}*{})",
+                    "{}.wrapping_mul({})",
                     get_reg(instr.memory_index()),
                     instr.memory_index_scale()
                 ));
@@ -820,6 +842,9 @@ pub struct CodeGen<'a> {
     /// Function mode: per function, the registers it (or its callees) may change (regmask.rs);
     /// empty when register masks are off.
     reg_writes: HashMap<u32, u8>,
+    /// Function mode: the functions that return with the x87 control word they were called
+    /// with (x87cw.rs): no `x87p` refresh after a call to one.
+    cw_keeps: std::collections::HashSet<u32>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -914,6 +939,7 @@ impl<'a> CodeGen<'a> {
             fold_low: !long && std::env::var("TC_FOLD_LOW").as_deref() == Ok("1"),
             ebp_frame: Default::default(),
             reg_writes: Default::default(),
+            cw_keeps: Default::default(),
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1561,6 +1587,12 @@ regs.esp = {stack_pointer:#x};
             part.emitted_blocks
         );
         let ret_depths = func::ret_depths(&part, blocks);
+        self.cw_keeps = x87cw::keeps(&part, blocks, self.module.is_flat_dos());
+        log::info!(
+            "x87cw: {} of {} functions keep the control word",
+            self.cw_keeps.len(),
+            part.funcs.len()
+        );
         if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
             log::warn!("funcs.map: {e}");
         }
@@ -1621,13 +1653,59 @@ regs.esp = {stack_pointer:#x};
         let mut cold_text = String::new();
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
+        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
+        // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
+        let ir_sel = tcir::selection().filter(|_| {
+            tcir::ir_allowed(tcir::IrBlockers {
+                long: long_mode(),
+                flat_dos: self.module.is_flat_dos(),
+                coverage: coverage::on(),
+                call_profile: func::call_profile_on(),
+                trace: self.trace,
+                fold_low: self.fold_low,
+            })
+        });
+        let mut ir = tcir::Ir::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.
         for f in &part.funcs {
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
-            static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
-            *self.struct_stats.entry(self.struct_last).or_default() += 1;
+            let lowered = match ir_sel {
+                Some(sel) if sel.wants(f.entry) && !self.cur_cold.get() => {
+                    match self.try_ir(f, &part, blocks) {
+                        Ok(r) => Some(r),
+                        Err((why, at)) => {
+                            if matches!(
+                                why,
+                                "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
+                            ) {
+                                ir.blockers.insert(f.entry, Self::ir_blockers(f, blocks));
+                            }
+                            ir.unlowered.push((f.entry, why, at));
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(r) = lowered {
+                let n = r.blocks.len();
+                let instrs = f
+                    .blocks
+                    .iter()
+                    .filter_map(|b| blocks.get(b).and_then(func::instrs))
+                    .map(|i| i.len())
+                    .sum();
+                ir.lowered.push((f.entry, n, instrs));
+                ir.regions.push(r);
+                self.gen_ir_wrapper(f, &part);
+                // Under their own key, not the last Rust function's (issue 2435).
+                *self.struct_stats.entry("ir").or_default() += 1;
+            } else {
+                static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
+                *self.struct_stats.entry(self.struct_last).or_default() += 1;
+            }
             if self.cur_cold.get() {
                 cold_text.push_str(&self.buf.split_off(start));
                 cold_boundaries.push(cold_text.len());
@@ -1636,6 +1714,12 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
+        if ir_sel.is_some() {
+            self.finish_ir(outdir, &ir, &part)?;
+            boundaries.push(self.buf.len());
+        } else {
+            tcir::clear_ir(outdir);
+        }
         if !self.cold.is_empty() {
             log::info!(
                 "keep: {} direct references from hot to cold code dispatched",

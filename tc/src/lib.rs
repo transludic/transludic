@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::memory::Memory;
 
@@ -6,8 +6,20 @@ mod codegen;
 pub mod com;
 pub mod dosreport;
 pub mod exe;
+// The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
+// than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
+// replaces these once the JIT lanes settle; the JIT lanes own the files.
+#[path = "../../win32/pe-interp/jit/src/front.rs"]
+#[allow(dead_code, clippy::all)]
+mod front;
 mod gather;
+#[path = "../../win32/pe-interp/jit/src/ir.rs"]
+#[allow(dead_code, clippy::all)]
+mod ir;
 pub mod layout;
+#[path = "../../win32/pe-interp/jit/src/llvm.rs"]
+#[allow(dead_code, clippy::all)]
+mod llvm;
 mod memory;
 pub mod stubreport;
 pub use codegen::{RUSTFMT, SSE32};
@@ -838,6 +850,40 @@ impl State {
         }
         instrs.sort();
         instrs.dedup();
+        // Patch tables (issue 2573): Quake's R_Surf8Patch writes the colormap into its block
+        // loops through a table of operand addresses (`LPatchTable8: dd LBPatch0-4, ...`;
+        // `mov edx, [ebx]; mov [edx], eax`), which none of the store scans above can follow.
+        let image = m.image_base as usize
+            ..(m.image_base as usize + m.image_size as usize).min(self.mem.bytes.len());
+        let table = patch_table_targets(
+            &bytes,
+            code.start,
+            &instrs,
+            self.mem.bytes.get(image.clone()).unwrap_or(&[]),
+            image.start as u32,
+            if m.bits == 64 { 64 } else { 32 },
+        );
+        // Each instruction only the table marks reads its operands from memory from now on
+        // (a data word that merely equals an operand's address costs that read, nothing else).
+        let other: HashSet<(u32, u32)> = targets
+            .iter()
+            .flat_map(|&(at, size, _)| overlapped(&instrs, at, size))
+            .collect();
+        let only: HashSet<(u32, u32)> = table
+            .iter()
+            .flat_map(|&(at, size, _)| overlapped(&instrs, at, size))
+            .filter(|r| !other.contains(r))
+            .collect();
+        let mut listed: Vec<u32> = only.iter().map(|&(start, _)| start).collect();
+        listed.sort();
+        let listed: Vec<String> = listed.iter().take(64).map(|a| format!("{a:x}")).collect();
+        log::info!(
+            "smc: {} patch-table entries, {} instructions no other scan marks: {}",
+            table.len(),
+            only.len(),
+            listed.join(" ")
+        );
+        targets.extend(table);
         let hits: Vec<(u32, u32)> = targets.iter().map(|&(at, size, _)| (at, size)).collect();
         self.smc_sites = smc_sites(
             &bytes,
@@ -1064,6 +1110,72 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
         }
     }
     fixed
+}
+
+/// The patch-table entries in `data` (at `data_base`; the code range in it skipped) as
+/// (operand address, operand size, entry address): each 4-aligned word that holds the address
+/// of a 32-bit displacement or immediate of one of `instrs` (decoded from `code`, at
+/// `code_base`). Pointers to code (jump tables, vtables, callbacks) hold instruction starts, so
+/// a word holding the address of an operand inside an instruction is a table the program
+/// patches that operand through. An address that is also an instruction start (another decode
+/// at an overlapping offset) doesn't count. A table lists several operands, so only runs of two
+/// or more consecutive matching words count: a lone word that equals an operand's address is
+/// chance (THIEF.EXE has 32 such words, text and tables in .data, none next to another;
+/// qbench_asm's 48 entries are consecutive). A false match would only make an instruction read
+/// its operands from memory. The price, on purpose: a table of one, an isolated pointer to a
+/// patched operand, is missed (tests_smc.rs patch_table_lone_pointer_is_missed pins this); such
+/// an operand needs a store scan above or a run's dump (--smc-sites-file).
+fn patch_table_targets(
+    code: &[u8],
+    code_base: u32,
+    instrs: &[(u32, u32)],
+    data: &[u8],
+    data_base: u32,
+    bits: u32,
+) -> Vec<(u32, u32, u32)> {
+    let code_end = code_base.saturating_add(code.len() as u32);
+    let starts: HashSet<u32> = instrs.iter().map(|&(s, _)| s).collect();
+    let mut operands: HashMap<u32, u32> = HashMap::new();
+    for &(start, end) in instrs {
+        let (Some(from), Some(to)) = (start.checked_sub(code_base), end.checked_sub(code_base))
+        else {
+            continue;
+        };
+        let Some(b) = code.get(from as usize..to as usize) else {
+            continue;
+        };
+        let mut d =
+            iced_x86::Decoder::with_ip(bits, b, start as u64, iced_x86::DecoderOptions::NONE);
+        let x = d.decode();
+        let co = d.get_constant_offsets(&x);
+        if co.has_displacement() && co.displacement_size() == 4 {
+            operands.insert(start + co.displacement_offset() as u32, 4);
+        }
+        if co.has_immediate() && co.immediate_size() == 4 {
+            operands.insert(start + co.immediate_offset() as u32, 4);
+        }
+    }
+    operands.retain(|at, _| !starts.contains(at));
+    let mut out = Vec::new();
+    for (k, w) in data.chunks_exact(4).enumerate() {
+        let at = data_base.wrapping_add((k as u32).wrapping_mul(4));
+        if (code_base..code_end).contains(&at) {
+            continue;
+        }
+        let Ok(w) = <[u8; 4]>::try_from(w) else {
+            continue;
+        };
+        let v = u32::from_le_bytes(w);
+        if let Some(&size) = operands.get(&v) {
+            out.push((v, size, at));
+        }
+    }
+    // Entries come in address order: keep those with a matching neighbour word.
+    let ats: HashSet<u32> = out.iter().map(|&(_, _, at)| at).collect();
+    out.retain(|&(_, _, at)| {
+        ats.contains(&at.wrapping_sub(4)) || ats.contains(&at.wrapping_add(4))
+    });
+    out
 }
 
 /// Whether `x` is a direct near or far branch (iced reports its target as an immediate).

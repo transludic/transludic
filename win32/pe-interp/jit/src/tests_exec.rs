@@ -27,12 +27,252 @@ pub(crate) const DONE: u32 = 0xE_E000;
 
 pub(crate) type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
 
-/// The JIT's statics (the engine's memory base, the code ranges): one test at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
+/// The test thread holding SERIAL (the JIT's statics: the engine's memory base, the code
+/// ranges): one test at a time.
+static SERIAL_HOLDER: Holder = Mutex::new(None);
 
-/// One JIT test at a time (tests_ext and tests_flags too).
-pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+/// The longest one holder may keep SERIAL while others wait: far longer than any one test
+/// holds it, so it only runs out when a live holder never released it (it hangs).
+const SERIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// A `lock_bounded` lock: its holder, None while free. A guard leaked instead of dropped
+/// leaves its holder here.
+pub(crate) type Holder = Mutex<Option<Taker>>;
+
+/// Who took a `lock_bounded` lock (thread name and id), when, and whether that thread is
+/// still running.
+#[derive(Clone)]
+pub(crate) struct Taker {
+    who: String,
+    id: std::thread::ThreadId,
+    at: std::time::Instant,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Cleared when its thread exits (thread-local destructors run after a panic too).
+struct Alive(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static ALIVE: Alive = Alive(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+}
+
+/// One JIT test at a time (tests_ext and tests_flags too). A guard skipped instead of dropped
+/// (a non-local exit past its frame: a panic unwinding through compiled code) must not fail
+/// every later test: the lock is taken over once its holder's thread has exited, and the wait
+/// on a live holder is bounded and names it.
+/// Within a `pc_scope` (which holds SERIAL) it is that scope's, and the guard frees nothing. A
+/// holder that exited in a `pc_scope` without dropping it left the x87 PC force it set: it is
+/// put back first.
+pub(crate) fn serial() -> Bounded<'static> {
+    if PC_SERIAL.with(std::cell::Cell::get) {
+        return Bounded {
+            holder: &SERIAL_HOLDER,
+            id: std::thread::current().id(),
+            nested: true,
+        };
+    }
+    let b = lock_bounded(&SERIAL_HOLDER, SERIAL_WAIT);
+    if let Some(prev) = PC_PREV.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        eprintln!(
+            "test lock: x87 PC force {:#x} left by a holder that exited in a pc_scope: put back \
+             to {prev:#x}",
+            runtime::x87_pc_force()
+        );
+        runtime::set_x87_pc(prev == 0);
+    }
+    b
+}
+
+thread_local! {
+    /// Set while this thread is in a `pc_scope`: its serial() calls are nested in the scope's.
+    static PC_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The x87 PC force (runtime x87_pc_force) a live `pc_scope` replaced, until it drops; one left
+/// here by a holder that exited without dropping it is put back by the next serial().
+static PC_PREV: Mutex<Option<u16>> = Mutex::new(None);
+
+/// The process-wide x87 PC force (runtime set_x87_pc: on, PC = 24 honoured; off, the default)
+/// for a test, with SERIAL held from before the force changes until after it is put back, so no
+/// other JIT test (they hold SERIAL) runs under it. Take it first: the test's own serial()
+/// calls, and its helpers', are nested in it. jit tests use this, never runtime::x87_pc_scope
+/// (that mutex taken before SERIAL would invert the order; tests_pc_scope.rs checks).
+pub(crate) fn pc_scope(on: bool) -> PcScope {
+    assert!(
+        !PC_SERIAL.with(std::cell::Cell::get),
+        "pc_scope taken again on this thread"
+    );
+    let me = std::thread::current().id();
+    let mine = SERIAL_HOLDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|t| t.id == me);
+    let serial = (!mine).then(serial);
+    let prev = runtime::x87_pc_force();
+    *PC_PREV.lock().unwrap_or_else(|e| e.into_inner()) = Some(prev);
+    PC_SERIAL.with(|p| p.set(true));
+    runtime::set_x87_pc(on);
+    PcScope { _serial: serial }
+}
+
+/// A `pc_scope`: dropping it puts the force back, then frees SERIAL (if it took it).
+pub(crate) struct PcScope {
+    _serial: Option<Bounded<'static>>,
+}
+
+impl Drop for PcScope {
+    fn drop(&mut self) {
+        if let Some(prev) = PC_PREV.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            runtime::set_x87_pc(prev == 0);
+        }
+        PC_SERIAL.with(|p| p.set(false));
+    }
+}
+
+/// A `lock_bounded` lock held: dropping it frees the lock if this thread still holds it (not a
+/// guard nested in a `pc_scope`'s).
+pub(crate) struct Bounded<'a> {
+    holder: &'a Holder,
+    id: std::thread::ThreadId,
+    nested: bool,
+}
+
+impl Drop for Bounded<'_> {
+    fn drop(&mut self) {
+        if self.nested {
+            return;
+        }
+        let mut h = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if h.as_ref().is_some_and(|t| t.id == self.id) {
+            *h = None;
+        }
+    }
+}
+
+/// The lock `holder` taken (poison ignored) for this thread until the guard drops; taken over
+/// from a holder whose thread has exited without dropping its guard. Panics naming the holder
+/// if, while this thread waits, one live holder has kept it for `limit`, and at once if this
+/// thread holds it already (it would wait on itself).
+pub(crate) fn lock_bounded(holder: &Holder, limit: std::time::Duration) -> Bounded<'_> {
+    let me = std::thread::current();
+    loop {
+        let mut h = holder.lock().unwrap_or_else(|e| e.into_inner());
+        let free = match &*h {
+            None => true,
+            Some(t) if !t.alive.load(std::sync::atomic::Ordering::SeqCst) => {
+                eprintln!(
+                    "test lock: {} exited holding it (its guard skipped by a non-local exit); \
+                     taken over by {}",
+                    t.who,
+                    me.name().unwrap_or("unnamed")
+                );
+                true
+            }
+            Some(t) if t.id == std::thread::current().id() => {
+                panic!(
+                    "test lock taken again by {}, which holds it: it would wait on itself",
+                    t.who
+                )
+            }
+            Some(t) if t.at.elapsed() >= limit => panic!(
+                "test lock held for {limit:?}, last taken by {}: it hangs (its thread is still \
+                 running)",
+                t.who
+            ),
+            Some(_) => false,
+        };
+        if free {
+            *h = Some(Taker {
+                who: me.name().unwrap_or("unnamed").to_string(),
+                id: me.id(),
+                at: std::time::Instant::now(),
+                alive: ALIVE.with(|a| a.0.clone()),
+            });
+            return Bounded {
+                holder,
+                id: me.id(),
+                nested: false,
+            };
+        }
+        drop(h);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A guard leaked by a thread that has exited (a panic through compiled code skipping its
+/// drop) is taken over by the next taker instead of failing every later test.
+#[test]
+fn lock_bounded_takes_over_from_a_leaker() {
+    static H: Holder = Mutex::new(None);
+    let limit = std::time::Duration::from_secs(600);
+    std::thread::Builder::new()
+        .name("leaker".into())
+        .spawn(move || std::mem::forget(lock_bounded(&H, limit)))
+        .unwrap()
+        .join()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let g = lock_bounded(&H, limit);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "waited on a dead holder"
+    );
+    let who = H.lock().unwrap().as_ref().map(|t| t.who.clone());
+    assert_eq!(who.as_deref(), std::thread::current().name());
+    drop(g);
+    assert!(H.lock().unwrap().is_none(), "the guard frees the lock");
+}
+
+/// A live holder that keeps the lock past the limit fails the waiter, naming the holder,
+/// instead of hanging the suite (the 8.5 h div-suite hang).
+#[test]
+fn lock_bounded_names_a_hanging_holder() {
+    static H: Holder = Mutex::new(None);
+    let limit = std::time::Duration::from_millis(300);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::Builder::new()
+        .name("hanger".into())
+        .spawn(move || {
+            let _g = lock_bounded(&H, limit);
+            held_tx.send(()).unwrap();
+            let _ = rx.recv();
+        })
+        .unwrap();
+    held_rx.recv().unwrap();
+    let e = std::panic::catch_unwind(|| drop(lock_bounded(&H, limit)))
+        .expect_err("the held lock times out");
+    tx.send(()).unwrap();
+    t.join().unwrap();
+    let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("last taken by hanger"), "{msg}");
+}
+
+/// A thread that takes the lock it already holds fails at once instead of waiting on itself;
+/// taking it again after dropping it is fine.
+#[test]
+fn lock_bounded_refuses_reentry() {
+    static H: Holder = Mutex::new(None);
+    let limit = std::time::Duration::from_secs(600);
+    let e = std::thread::Builder::new()
+        .name("reentrant".into())
+        .spawn(move || {
+            drop(lock_bounded(&H, limit));
+            let _held = lock_bounded(&H, limit);
+            drop(lock_bounded(&H, limit));
+        })
+        .unwrap()
+        .join()
+        .expect_err("the second take fails");
+    let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("taken again by reentrant"), "{msg}");
 }
 
 /// Starting values of interest for the operands.
@@ -144,7 +384,7 @@ fn check_mode(
     cases: Vec<(String, Asm)>,
     lowered: bool,
     sync: bool,
-    _serial: &std::sync::MutexGuard<'static, ()>,
+    _serial: &Bounded<'static>,
 ) -> Jit {
     let n = cases.len() as u32;
     let mut ctx = test_ctx(n);
@@ -1014,7 +1254,7 @@ fn misc_ops() {
 #[test]
 fn leave_66() {
     let d = iced_x86::Decoder::new(32, &[0x66, 0xc9], 0).decode();
-    assert!(!front::supported(&d), "66 leave lowered");
+    assert!(!front::jit_supported(&d), "66 leave lowered");
     let v = vec![case("leave with a 66 prefix", |a| {
         a.mov(ebp, esp)?;
         a.sub(esp, 8i32)?;
@@ -1050,7 +1290,7 @@ fn queue_case() -> (String, Asm) {
 /// often it is entered; once its module is back, a lookup publishes it.
 #[test]
 fn queue_dedupe_and_publish() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
@@ -1089,7 +1329,7 @@ fn queue_dedupe_and_publish() {
 /// module is published it counts from 0 again.
 #[test]
 fn queue_covered_heads_wait() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let f = case("jmp into a loop", |a| {
         let mut l = a.create_label();
@@ -1214,7 +1454,7 @@ fn wait_for_batch(j: &mut Jit, heads: &[u32]) {
 /// its own.
 #[test]
 fn queue_drops_a_contained_sibling() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let inner = put_loop(&mut ctx, CODE);
     let hot = crate::HOT.load(Relaxed);
@@ -1254,7 +1494,7 @@ fn queue_drops_a_contained_sibling() {
 /// A head that is only run inside an inline copy (a callee) is contained too, as `covers` has it.
 #[test]
 fn queue_drops_an_inlined_callee() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     // The call is 5 bytes, the ret 1: the callee at CODE + 6.
     let f = case("call a leaf", |a| {
@@ -1278,7 +1518,7 @@ fn queue_drops_an_inlined_callee() {
 /// dropped as well; one that no region holds keeps waiting.
 #[test]
 fn queue_drops_a_contained_waiting_head() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let n = crate::BATCH.load(Relaxed);
     let mut heads: Vec<u32> = (0..n).map(|k| CODE + k * SPAN).collect();
@@ -1304,7 +1544,7 @@ fn queue_drops_a_contained_waiting_head() {
 /// with its count, and the batch's own heads count again.
 #[test]
 fn queue_full_waiting_head_waits_again() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let n = crate::BATCH.load(Relaxed);
     let mut heads: Vec<u32> = (0..n).map(|k| CODE + k * SPAN).collect();
@@ -1328,7 +1568,7 @@ fn queue_full_waiting_head_waits_again() {
 /// Covered for good.
 #[test]
 fn queue_full_or_failed_uncovers() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let inner = put_loop(&mut ctx, CODE);
     let mut j = Jit::new(&ctx).expect("a state slot");
@@ -1353,7 +1593,7 @@ fn queue_full_or_failed_uncovers() {
 /// module is back) makes the published region stale, so `same_code` refuses it at entry.
 #[test]
 fn queue_stale_after_capture() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
@@ -1442,7 +1682,7 @@ fn smc_fallback_movsb() {
 /// of the fallback's path keeps reaching it (fistp was such a one until it was lowered).
 fn assert_fallback(bytes: &[u8]) {
     let i = iced_x86::Decoder::with_ip(32, bytes, 0, iced_x86::DecoderOptions::NONE).decode();
-    assert!(!front::supported(&i), "{:?} is lowered", i.code());
+    assert!(!front::jit_supported(&i), "{:?} is lowered", i.code());
 }
 
 /// A fallback with one memory operand (fisttp, decided from its address) writes into the
@@ -1483,7 +1723,7 @@ fn ret_elsewhere() {
 /// head's, makes the region stale.
 #[test]
 fn same_code_every_range() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     put(
         &mut ctx,
@@ -1554,7 +1794,7 @@ fn with_jit<R>(f: impl FnOnce(&Jit) -> R) -> R {
 /// for good.
 #[test]
 fn hook_stale_retire_and_cap() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
@@ -1595,7 +1835,7 @@ fn hook_stale_retire_and_cap() {
 /// batch), and the dump keeps a retired region, by the same id. The perf map's name is the head.
 #[test]
 fn complog_dump_and_names() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let path = std::env::temp_dir().join(format!("jit-complog-{}", std::process::id()));
     let log: &'static CompLog = Box::leak(Box::new(
         CompLog::create(path.as_os_str()).expect("the log"),
@@ -1648,7 +1888,7 @@ fn complog_dump_and_names() {
 /// A pending interrupt: `hook` declines, so the interpreter serves it where it would.
 #[test]
 fn hook_declines_while_interrupt_pending() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
@@ -1679,7 +1919,7 @@ fn slots_alloc_release() {
 /// `thread_gone` (ExitThread: the thread never unwinds) drops this thread's.
 #[test]
 fn slots_come_back() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let ctx = test_ctx(1);
     for k in 0..MAX_SLOTS + 8 {
         let j = Jit::new(&ctx);
@@ -1702,7 +1942,7 @@ fn slots_come_back() {
 /// Jit's own drop later (a test thread does unwind) doesn't give it back a second time.
 #[test]
 fn slot_back_from_inside_a_region() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let ctx = test_ctx(1);
     hook_jit(&ctx, 64);
     let k = SLOT.get().expect("the hook Jit's slot");
@@ -1730,7 +1970,7 @@ fn slot_back_from_inside_a_region() {
 /// A module that fails to build or to instantiate: its heads are interpreted, no panic.
 #[test]
 fn compile_failure_interprets() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
@@ -1951,7 +2191,7 @@ fn r2_smc_stosd_gap() {
 /// still runs on the new store.
 #[test]
 fn r2_flush_keeps_live() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(2);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
@@ -2000,7 +2240,7 @@ fn r2_smc_bts_bitstring() {
     );
     // Not through diff_run: its write log names iced's operand address, not the bit
     // string's dword, so the replay would run on unrestored code.
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     put(&mut ctx, CODE, &name, &f);
     let mut j = Jit::new(&ctx).expect("a state slot");
@@ -2442,7 +2682,7 @@ pub(crate) fn canon_engine() -> &'static wasmtime::Engine {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn sse_hardware() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut vals = FVALS.to_vec();
     vals.extend([
         0x7fbf_ffff,
@@ -2630,13 +2870,8 @@ fn fallback_predecode_hinted() {
             (M::Cmpsd, SSE),
         ],
         &[(M::Bsr, MISC), (M::Bsf, MISC)],
-        &[
-            (M::Movsb, STRING),
-            (M::Stosb, STRING),
-            (M::Movsd, STRING),
-            (M::Cmpsd, STRING),
-            (M::Cmpsd, STRING),
-        ],
+        // The plain string forms are lowered (Fe::string_step); the JIT leaves the rep forms.
+        &[(M::Cmpsd, STRING)],
         &[(M::Xadd, MISC), (M::Cmpxchg, MISC), (M::Bswap, MISC)],
         // fld1 and fsqrt are lowered (X87::Un, fldz/fld1).
         &[(M::Fprem, FPU)],
@@ -2711,7 +2946,7 @@ fn fallback_predecode_hinted() {
         assert!(!pre.is_empty(), "{name}: no fallback predecoded");
         for (ins, _) in &pre {
             assert!(
-                !front::supported(ins),
+                !front::jit_supported(ins),
                 "{name}: {:?} predecoded but lowered",
                 ins.code()
             );
@@ -2726,7 +2961,7 @@ fn fallback_predecode_hinted() {
 /// instruction (a predecode kept by address would run bsf again).
 #[test]
 fn fallback_predecode_dropped_with_code() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     put(
         &mut ctx,
@@ -2769,7 +3004,7 @@ fn fallback_predecode_dropped_with_code() {
 #[test]
 fn flat_same_is_code_same() {
     use crate::{code_same, flat_code, flat_same};
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ctx = test_ctx(1);
     for a in 0..0x200u32 {
         ctx.memory.write::<u8>(CODE + a, (a * 7 + 3) as u8);

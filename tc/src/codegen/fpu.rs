@@ -101,8 +101,9 @@ impl<'a> CodeGen<'a> {
             ),
             Memory => {
                 let size = mem_size(instr);
+                // A single rounds by RC (runtime fpu_pc.rs, issue 2463).
                 let expr = if size != 64 {
-                    format!("{expr} as f{size}")
+                    format!("x87_to_f32(ctx.cpu.fpu.control, {expr})")
                 } else {
                     expr
                 };
@@ -200,16 +201,17 @@ impl<'a> CodeGen<'a> {
                     (arg0, arg1)
                 };
 
-                let binop = match instr.mnemonic() {
-                    Fadd | Faddp => "+",
-                    Fsub | Fsubp | Fsubr | Fsubrp => "-",
-                    Fmul | Fmulp => "*",
-                    Fdiv | Fdivp | Fdivr | Fdivrp => "/",
+                let op = match instr.mnemonic() {
+                    Fadd | Faddp => "add",
+                    Fsub | Fsubp | Fsubr | Fsubrp => "sub",
+                    Fmul | Fmulp => "mul",
+                    Fdiv | Fdivp | Fdivr | Fdivrp => "div",
                     _ => unreachable!(),
                 };
 
-                // NaN payloads are Rust's, not the x87's: see runtime sse.rs (`packed!`).
-                let expr = format!("{arg0} {binop} {arg1}");
+                // NaN payloads are Rust's, not the x87's: see runtime sse.rs (`packed!`). The
+                // control word's PC and RC: runtime fpu_pc.rs (issue 2463).
+                let expr = format!("x87_{op}(ctx.cpu.fpu.control, {arg0}, {arg1})");
 
                 if instr.op_count() == 1 {
                     self.line(self.fpu_set_reg(0, expr));
@@ -232,14 +234,15 @@ impl<'a> CodeGen<'a> {
                 let size = op_size(instr, 0);
                 let int = format!("({} as i{size} as f64)", self.get_op(instr, 0));
                 let st0 = self.fpu_get_reg(0);
-                let expr = match instr.mnemonic() {
-                    Fimul => format!("{st0} * {int}"),
-                    Fiadd => format!("{st0} + {int}"),
-                    Fisub => format!("{st0} - {int}"),
-                    Fisubr => format!("{int} - {st0}"),
-                    Fidiv => format!("{st0} / {int}"),
-                    _ => format!("{int} / {st0}"),
+                let (op, a, b) = match instr.mnemonic() {
+                    Fimul => ("mul", &st0, &int),
+                    Fiadd => ("add", &st0, &int),
+                    Fisub => ("sub", &st0, &int),
+                    Fisubr => ("sub", &int, &st0),
+                    Fidiv => ("div", &st0, &int),
+                    _ => ("div", &int, &st0),
                 };
+                let expr = format!("x87_{op}(ctx.cpu.fpu.control, {a}, {b})");
                 self.line(self.fpu_set_reg(0, expr));
             }
 
@@ -327,7 +330,10 @@ impl<'a> CodeGen<'a> {
                 self.line(push);
             }
             Fsqrt => {
-                self.line(self.fpu_set_reg(0, format!("{}.sqrt()", self.fpu_get_reg(0))));
+                self.line(self.fpu_set_reg(
+                    0,
+                    format!("x87_sqrt(ctx.cpu.fpu.control, {})", self.fpu_get_reg(0)),
+                ));
             }
 
             Fxch => {
@@ -405,12 +411,18 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            Fxam => {
-                self.line(format!(
+            // fxam: st(0)'s class as an 80-bit register holds it (runtime fpu.rs examine), or
+            // empty (examine_empty: C3|C0, C1 the stale register's sign). A statically mapped
+            // stack is empty at depth 0 (fpu_get_reg's underflow), physical register 0 the
+            // stale one there as in examine_st0.
+            Fxam => match self.fpu_depth.get() {
+                Some(0) => self.line("ctx.cpu.fpu.cc = FPU::examine_empty(ctx.cpu.fpu.st[0]);"),
+                Some(_) => self.line(format!(
                     "ctx.cpu.fpu.cc = FPU::examine({});",
                     self.fpu_get_reg(0)
-                ));
-            }
+                )),
+                None => self.line("ctx.cpu.fpu.cc = ctx.cpu.fpu.examine_st0();"),
+            },
 
             Fcompp | Fucompp => {
                 self.line(format!(
@@ -467,7 +479,7 @@ impl<'a> CodeGen<'a> {
                 // leaving values on it.
                 // The status word is cleared too, condition codes included (Intel SDM
                 // FNINIT; issue 908).
-                self.line("ctx.cpu.fpu.control = 0x037f;");
+                self.line("ctx.cpu.fpu.set_control(0x037f);");
                 self.line("ctx.cpu.fpu.cc = 0;");
                 self.line("ctx.cpu.fpu.st_top = 8;");
                 if self.fpu_depth.get().is_some() {
@@ -528,7 +540,10 @@ impl<'a> CodeGen<'a> {
 
             Fldcw => {
                 assert_eq!(instr.op_count(), 1);
-                self.line(format!("ctx.cpu.fpu.control = {};", self.get_op(instr, 0)));
+                self.line(format!(
+                    "{{ let cw = {}; ctx.cpu.fpu.set_control(cw); }}",
+                    self.get_op(instr, 0)
+                ));
             }
 
             Fpatan => {

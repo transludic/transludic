@@ -38,42 +38,19 @@ impl Context {
     /// 3DNow!, no CMOV), so programs take the paths this runtime implements.
     #[inline]
     pub fn cpuid(&mut self) {
-        let (eax, ebx, ecx, edx) = match self.cpu.regs.eax {
-            // Highest leaf, and "GenuineIntel" in ebx:edx:ecx.
-            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
-            // Family 6 (a Pentium II-class part) with FPU, TSC and MMX: the code paths the
-            // translator implements and that Deus Ex's profiles and benchmarks exercise.
-            // SSE/KNI, 3DNow! and CMOV stay off, since those instructions aren't translated.
-            1 => (0x633, 0, 0, (1 << 0) | (1 << 4) | (1 << 23)),
-            _ => (0, 0, 0, 0),
-        };
-        self.cpu.regs.eax = eax;
-        self.cpu.regs.ebx = ebx;
-        self.cpu.regs.ecx = ecx;
-        self.cpu.regs.edx = edx;
+        self.cpuid_from(false);
     }
 
     /// cpuid for 32-bit code translated with tc --sse: as `cpuid`, plus the instructions that
     /// adds (CX8, CMOV, FXSR, SSE, SSE2), as a Pentium 4-class part.
     #[inline]
     pub fn cpuid_sse2(&mut self) {
-        let (eax, ebx, ecx, edx) = match self.cpu.regs.eax {
-            0 => (1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
-            1 => (
-                0x0f29, // family 15
-                0,
-                0,
-                (1 << 0)
-                    | (1 << 4)
-                    | (1 << 8)
-                    | (1 << 15)
-                    | (1 << 23)
-                    | (1 << 24)
-                    | (1 << 25)
-                    | (1 << 26),
-            ),
-            _ => (0, 0, 0, 0),
-        };
+        self.cpuid_from(true);
+    }
+
+    #[inline]
+    fn cpuid_from(&mut self, sse: bool) {
+        let [eax, ebx, ecx, edx] = cpuid_leaf(sse, self.cpu.regs.eax);
         self.cpu.regs.eax = eax;
         self.cpu.regs.ebx = ebx;
         self.cpu.regs.ecx = ecx;
@@ -225,12 +202,26 @@ impl Context {
         r.set_ax(ax);
     }
 
+    /// `enter size, level` in 32-bit code (Intel SDM vol. 2A ENTER, operand and stack size
+    /// 32): ebp pushed; for level L > 0 (mod 32), L - 1 enclosing frame pointers copied from
+    /// [ebp - 4], [ebp - 8] .. and then the new frame's pushed; ebp = the frame, esp less `size`.
     #[inline]
     pub fn enter(&mut self, bytes: u16, nesting: u8) {
-        assert_eq!(nesting, 0);
+        let level = nesting % 32;
         self.push32(self.cpu.regs.ebp);
-        self.cpu.regs.ebp = self.cpu.regs.esp;
-        self.cpu.regs.esp -= bytes as u32;
+        let frame = self.cpu.regs.esp;
+        if level > 0 {
+            // irops: the nesting levels.
+            let mut bp = self.cpu.regs.ebp;
+            for _ in 1..level {
+                bp = bp.wrapping_sub(4);
+                let v = self.memory.read::<u32>(bp);
+                self.push32(v);
+            }
+            self.push32(frame);
+        }
+        self.cpu.regs.ebp = frame;
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(bytes as u32);
     }
 
     #[inline]
@@ -432,4 +423,51 @@ mod tests {
         ctx.popa16();
         assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (1, 0x100));
     }
+}
+
+/// 32-bit cpuid's leaves (eax in; eax, ebx, ecx, edx out): `Context::cpuid` (`sse` false) and
+/// `cpuid_sse2` (true); any other leaf is `CPUID_OTHER`. Also what the tc IR front end builds
+/// cpuid from (theseus-jit front.rs), so the two can't drift apart.
+pub const fn cpuid_leaves(sse: bool) -> &'static [(u32, [u32; 4])] {
+    if sse {
+        &[
+            (0, [1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+            (
+                1,
+                [
+                    0x0f29, // family 15
+                    0,
+                    0,
+                    (1 << 0)
+                        | (1 << 4)
+                        | (1 << 8)
+                        | (1 << 15)
+                        | (1 << 23)
+                        | (1 << 24)
+                        | (1 << 25)
+                        | (1 << 26),
+                ],
+            ),
+        ]
+    } else {
+        &[
+            // Highest leaf, and "GenuineIntel" in ebx:edx:ecx.
+            (0, [1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+            // Family 6 (a Pentium II-class part) with FPU, TSC and MMX: the code paths the
+            // translator implements and that Deus Ex's profiles and benchmarks exercise.
+            // SSE/KNI, 3DNow! and CMOV stay off, since those instructions aren't translated.
+            (1, [0x633, 0, 0, (1 << 0) | (1 << 4) | (1 << 23)]),
+        ]
+    }
+}
+
+/// cpuid's result for a leaf `cpuid_leaves` doesn't list.
+pub const CPUID_OTHER: [u32; 4] = [0; 4];
+
+/// 32-bit cpuid's result for `leaf` (`cpuid_leaves`).
+pub fn cpuid_leaf(sse: bool, leaf: u32) -> [u32; 4] {
+    cpuid_leaves(sse)
+        .iter()
+        .find(|(l, _)| *l == leaf)
+        .map_or(CPUID_OTHER, |(_, r)| *r)
 }

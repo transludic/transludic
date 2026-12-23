@@ -1,0 +1,460 @@
+// Written by tc (IR mode) from tc/src/codegen/tcir_build.rs, verbatim; edit it there.
+//
+// The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
+// rustup's llvm-tools (`opt -O2 | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
+// parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
+// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
+// also enable SSE4 rounding and integer bit operations in translated functions.
+//
+// Object cache: every object is kept in
+// TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
+// the exact bytes opt reads (the function and its callee declarations), the opt and llc arguments
+// (target triple and features included) and both tools' `--version`. A hit links or copies that
+// object instead of compiling, so a translator change recompiles only the functions whose IR it
+// changed. Entries are written to a temp file in the cache and renamed (builds run in parallel);
+// the cache is capped at TCIR_CACHE_MAX_MB (default 8192), least recently used out first. Any
+// cache failure falls back to compiling; the cache never fails a build. The counts go to
+// $OUT_DIR/tcir-cache.txt (and a cargo warning under TCIR_CACHE_VERBOSE=1).
+#![allow(dead_code, deprecated)]
+
+use std::collections::HashSet;
+use std::hash::{Hasher, SipHasher};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Bumped whenever what goes into an object changes outside the key's inputs.
+const FORMAT: &[u8] = b"tcir-obj 1";
+
+/// A 128-bit hash: two SipHash-2-4 (a fixed, specified function) under distinct fixed keys, over
+/// the length-prefixed parts. Hex, 32 characters.
+pub fn hash128(parts: &[&[u8]]) -> String {
+    let mut a = SipHasher::new_with_keys(0x7463_6972_2d6f_626a, 0x0000_0000_0000_0001);
+    let mut b = SipHasher::new_with_keys(0x7463_6972_2d6f_626a, 0x0000_0000_0000_0002);
+    for p in parts {
+        let n = (p.len() as u64).to_le_bytes();
+        a.write(&n);
+        a.write(p);
+        b.write(&n);
+        b.write(p);
+    }
+    format!("{:016x}{:016x}", a.finish(), b.finish())
+}
+
+/// What, besides the module itself, decides an object's bytes.
+#[derive(Clone)]
+pub struct Config {
+    pub opt_args: Vec<String>,
+    pub llc_args: Vec<String>,
+    /// `opt --version` and `llc --version` output.
+    pub version: String,
+}
+
+impl Config {
+    pub fn for_target(target: &str, features: &str, version: String) -> Self {
+        let wasm = target.starts_with("wasm32");
+        let triple = if wasm {
+            "wasm32-unknown-unknown".to_string()
+        } else {
+            target.to_owned()
+        };
+        let mut llc_args = vec![
+            "-O2".to_string(),
+            "-filetype=obj".to_string(),
+            format!("-mtriple={triple}"),
+        ];
+        if wasm {
+            llc_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
+        } else {
+            llc_args.push("-relocation-model=pic".into());
+        }
+        // Keep the workaround in .cargo/config.toml in sync. Cargo's rustflags
+        // do not reach this separate llc process. X86FixupBWInsts can widen
+        // a load into AL to MOVZX EAX, losing AH (see .cargo/llvm-fixupbw.ll).
+        if matches!(
+            target.split('-').next().unwrap_or_default(),
+            "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
+        ) {
+            llc_args.push("-fixup-byte-word-insts=false".into());
+        }
+        let mut opt_args = vec!["-O2".to_string(), format!("-mtriple={triple}")];
+        if target.starts_with("x86_64-") {
+            // Use the deployment target exposed by Cargo, even for local builds.
+            // Keep a stable order for the cache. Only pass known LLVM spellings
+            // and stay with 128-bit SSE alongside the ordered SSE inline asm.
+            let mut attrs = Vec::new();
+            for name in [
+                "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt",
+            ] {
+                if features.split(',').any(|f| f == name) {
+                    let llvm = if name == "bmi1" { "bmi" } else { name };
+                    attrs.push(format!("+{llvm}"));
+                }
+            }
+            if !attrs.is_empty() {
+                let flag = format!("-mattr={}", attrs.join(","));
+                opt_args.push(flag.clone());
+                llc_args.push(flag);
+            }
+        }
+        Self {
+            opt_args,
+            llc_args,
+            version,
+        }
+    }
+
+    /// These modules already have explicit packed operations. SLP can
+    /// pack independent scalar loop PHIs, only to extract and reinsert
+    /// each lane on every trip because the SSE instructions are opaque.
+    pub fn native_sse(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.opt_args.push("-slp-min-tree-size=8".to_owned());
+        cfg
+    }
+
+    /// The configuration's own hash, computed once per build.
+    pub fn key(&self) -> String {
+        let opt = self.opt_args.join("\0");
+        let llc = self.llc_args.join("\0");
+        hash128(&[
+            FORMAT,
+            opt.as_bytes(),
+            llc.as_bytes(),
+            self.version.as_bytes(),
+        ])
+    }
+}
+
+/// The cache key of the object compiled from module text `ll` under configuration key `config`.
+pub fn object_key(config: &str, ll: &[u8]) -> String {
+    hash128(&[FORMAT, config.as_bytes(), ll])
+}
+
+pub struct Cache {
+    pub dir: PathBuf,
+    pub max_bytes: u64,
+}
+
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+impl Cache {
+    pub fn from_env() -> Option<Cache> {
+        if std::env::var("TCIR_CACHE").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        let dir = match std::env::var_os("TCIR_CACHE_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => match std::env::var_os("XDG_CACHE_HOME") {
+                Some(x) => PathBuf::from(x).join("tcir-obj"),
+                None => PathBuf::from(std::env::var_os("HOME")?).join(".cache/tcir-obj"),
+            },
+        };
+        let mb = std::env::var("TCIR_CACHE_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(8192);
+        Some(Cache {
+            dir,
+            max_bytes: mb << 20,
+        })
+    }
+
+    pub fn path(&self, key: &str) -> PathBuf {
+        self.dir.join(&key[..2]).join(format!("{key}.o"))
+    }
+
+    /// A hit puts the cached object at `dst` (a hard link, else a copy) and marks it used.
+    /// `dst` is always removed first: it may be a link to an older entry, which must never be
+    /// written through.
+    pub fn get(&self, key: &str, dst: &Path) -> bool {
+        let src = self.path(key);
+        let _ = std::fs::remove_file(dst);
+        if std::fs::hard_link(&src, dst).is_err() && std::fs::copy(&src, dst).is_err() {
+            let _ = std::fs::remove_file(dst);
+            return false;
+        }
+        if let Ok(f) = std::fs::File::open(&src) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+        true
+    }
+
+    /// Stores `obj` under `key`: a temp file in the entry's own directory, then a rename, so a
+    /// reader sees the whole object or none.
+    pub fn put(&self, key: &str, obj: &Path) -> bool {
+        let dst = self.path(key);
+        let Some(shard) = dst.parent() else {
+            return false;
+        };
+        if std::fs::create_dir_all(shard).is_err() {
+            return false;
+        }
+        let tmp = shard.join(format!(
+            ".tmp-{}-{}-{key}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::copy(obj, &tmp).is_err() || std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    /// Size cap: removes the least recently used entries until the cache is under 90% of the cap.
+    /// Entries used within `fresh` (a parallel build may be about to link them) are kept, so the
+    /// cap is soft. Temp files older than `fresh` (a build that died) go too. Returns (entries
+    /// removed, bytes removed).
+    pub fn evict(&self, fresh: Duration) -> (usize, u64) {
+        let now = SystemTime::now();
+        let old = |t: SystemTime| now.duration_since(t).unwrap_or_default() > fresh;
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        let Ok(shards) = std::fs::read_dir(&self.dir) else {
+            return (0, 0);
+        };
+        for s in shards.flatten() {
+            let Ok(files) = std::fs::read_dir(s.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let Ok(md) = f.metadata() else { continue };
+                let t = md.modified().unwrap_or(now);
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(".tmp-") {
+                    if old(t) {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                } else if name.ends_with(".o") {
+                    total += md.len();
+                    entries.push((t, md.len(), f.path()));
+                }
+            }
+        }
+        if total <= self.max_bytes {
+            return (0, 0);
+        }
+        entries.sort();
+        let goal = self.max_bytes / 10 * 9;
+        let (mut n, mut freed) = (0, 0);
+        for (t, len, p) in entries {
+            if total <= goal || !old(t) {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total -= len;
+                freed += len;
+                n += 1;
+            }
+        }
+        (n, freed)
+    }
+}
+
+/// `opt -O2 <ll> | llc <llc_args> -o <obj>`.
+fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path) {
+    let _ = std::fs::remove_file(obj);
+    let mut opt = Command::new(bin.join("opt"))
+        .args(&cfg.opt_args)
+        .arg("-o")
+        .arg("-")
+        .arg(ll)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("opt");
+    let st = Command::new(bin.join("llc"))
+        .args(&cfg.llc_args)
+        .arg("-o")
+        .arg(obj)
+        .arg("-")
+        .stdin(opt.stdout.take().expect("opt stdout"))
+        .status()
+        .expect("llc");
+    let ost = opt.wait().expect("opt");
+    assert!(ost.success(), "opt {}", ll.display());
+    assert!(st.success(), "llc {}", ll.display());
+}
+
+fn version(tool: &Path) -> String {
+    let o = Command::new(tool)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|_| panic!("{}", tool.display()));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Select before hashing. Both variants have the same object filename,
+/// and every cross build still sees the portable source by default.
+pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
+    let mut lls = Vec::new();
+    let mut native = HashSet::new();
+    for entry in std::fs::read_dir(dir).expect("ir/") {
+        let path = entry.expect("ir/ entry").path();
+        match path.extension().and_then(|s| s.to_str()) {
+            Some("ll") => lls.push(path),
+            Some("ll-x86_64") if target.starts_with("x86_64-") => {
+                native.insert(path.with_extension("ll"));
+            }
+            _ => {}
+        }
+    }
+    lls.sort();
+    for path in &mut lls {
+        if native.contains(path) {
+            path.set_extension("ll-x86_64");
+        }
+    }
+    lls
+}
+
+fn main() {
+    let t0 = Instant::now();
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("build.rs: no {k}"));
+    let dir = PathBuf::from(env("CARGO_MANIFEST_DIR")).join("ir");
+    let out = PathBuf::from(env("OUT_DIR"));
+    let target = env("TARGET");
+    println!("cargo:rerun-if-changed=ir");
+    for v in [
+        "TCIR_LLVM_BIN",
+        "TCIR_LLC_JOBS",
+        "TCIR_CACHE",
+        "TCIR_CACHE_DIR",
+        "TCIR_CACHE_MAX_MB",
+        "TCIR_CACHE_VERBOSE",
+    ] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
+    let bin = match std::env::var("TCIR_LLVM_BIN") {
+        Ok(b) => PathBuf::from(b),
+        Err(_) => {
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+            let o = Command::new(rustc)
+                .args(["--print", "sysroot"])
+                .output()
+                .expect("rustc");
+            let root = String::from_utf8(o.stdout).expect("sysroot");
+            Path::new(root.trim())
+                .join("lib/rustlib")
+                .join(env("HOST"))
+                .join("bin")
+        }
+    };
+    let lls = module_sources(&dir, &target);
+    let cfg = Config::for_target(
+        &target,
+        &std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default(),
+        version(&bin.join("opt")) + &version(&bin.join("llc")),
+    );
+    let ckey = cfg.key();
+    let sse = cfg.native_sse();
+    let sse_key = sse.key();
+    let cache = Cache::from_env();
+    // At most cargo's job count (NUM_JOBS, from -j; TCIR_LLC_JOBS overrides): a big game's
+    // builds run at -j1 to bound memory.
+    let threads = std::env::var("TCIR_LLC_JOBS")
+        .or_else(|_| std::env::var("NUM_JOBS"))
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let objs: Vec<PathBuf> = lls
+        .iter()
+        .map(|l| out.join(l.file_name().unwrap()).with_extension("o"))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let hits = AtomicUsize::new(0);
+    let stored = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(lls.len()) {
+            s.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(ll) = lls.get(k) else { return };
+                    let (cfg, ckey) = if ll.extension().is_some_and(|s| s == "ll-x86_64") {
+                        (&sse, &sse_key)
+                    } else {
+                        (&cfg, &ckey)
+                    };
+                    let key = cache.as_ref().map(|_| {
+                        let text =
+                            std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
+                        object_key(ckey, &text)
+                    });
+                    if let (Some(c), Some(key)) = (&cache, &key) {
+                        if c.get(key, &objs[k]) {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    compile(&bin, cfg, ll, &objs[k]);
+                    if let (Some(c), Some(key)) = (&cache, &key) {
+                        if c.put(key, &objs[k]) {
+                            stored.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    // Objects (and the per-part era's .bc) of functions no longer in ir/.
+    let keep: HashSet<&PathBuf> = objs.iter().collect();
+    if let Ok(rd) = std::fs::read_dir(&out) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "o" || x == "bc") && !keep.contains(&p) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let name = format!("tcir_{}", env("CARGO_PKG_NAME").replace('-', "_"));
+    let lib = out.join(format!("lib{name}.a"));
+    let _ = std::fs::remove_file(&lib);
+    // A response file: tens of thousands of objects overflow the command line.
+    let rsp = out.join("tcir-objs.rsp");
+    let list: String = lls
+        .iter()
+        .map(|l| {
+            format!(
+                "{}\n",
+                Path::new(l.file_name().unwrap())
+                    .with_extension("o")
+                    .display()
+            )
+        })
+        .collect();
+    std::fs::write(&rsp, list).expect("tcir-objs.rsp");
+    let st = Command::new(bin.join("llvm-ar"))
+        .current_dir(&out)
+        .arg("crs")
+        .arg(&lib)
+        .arg("@tcir-objs.rsp")
+        .status()
+        .expect("llvm-ar");
+    assert!(st.success(), "llvm-ar");
+    let hits = hits.into_inner();
+    let compiled = lls.len() - hits;
+    let evicted = match &cache {
+        Some(c) if compiled > 0 => c.evict(Duration::from_secs(3600)),
+        _ => (0, 0),
+    };
+    let report = format!(
+        "tcir: {} functions, {hits} cache hits, {compiled} compiled ({} stored), {} evicted ({} MB), {:.1} s, cache {}\n",
+        lls.len(),
+        stored.into_inner(),
+        evicted.0,
+        evicted.1 >> 20,
+        t0.elapsed().as_secs_f64(),
+        cache
+            .as_ref()
+            .map_or("off".to_string(), |c| c.dir.display().to_string())
+    );
+    let _ = std::fs::write(out.join("tcir-cache.txt"), &report);
+    if std::env::var("TCIR_CACHE_VERBOSE").is_ok_and(|v| v == "1") {
+        println!("cargo:warning={}", report.trim_end());
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static={name}");
+}

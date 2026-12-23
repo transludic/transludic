@@ -14,7 +14,8 @@
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use crate::fpu::FPU;
+use crate::fault::{divide_truncated, set_quotient};
+use crate::fpu::{FPU, ldmxcsr};
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;
@@ -194,13 +195,19 @@ pub fn ea_any(ctx: &Context, i: &Instruction) -> u32 {
     if i.memory_index() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
     }
-    match i.memory_segment() {
-        Register::FS if ctx.cpu.regs.fs_base != 0 => a.wrapping_add(ctx.cpu.regs.fs_base),
-        Register::FS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.fs)),
-        Register::ES => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.es)),
-        Register::GS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.gs)),
-        Register::DS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.ds)),
-        _ => a,
+    a.wrapping_add(segment_base(ctx, i.memory_segment()))
+}
+
+/// The base a protected-mode address in segment `r` adds (see `ea_any`).
+fn segment_base(ctx: &Context, r: Register) -> u32 {
+    let g = &ctx.cpu.regs;
+    match r {
+        Register::FS if g.fs_base != 0 => g.fs_base,
+        Register::FS => crate::dos::seg_base_of(g.fs),
+        Register::ES => crate::dos::seg_base_of(g.es),
+        Register::GS => crate::dos::seg_base_of(g.gs),
+        Register::DS => crate::dos::seg_base_of(g.ds),
+        _ => 0,
     }
 }
 
@@ -775,6 +782,7 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
 /// instruction, so this is step's result; should the hinted one decline, step's whole order
 /// runs and the hint is learned again.
 pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Flow {
+    crate::ircount::step(Some(i.ip32()));
     use class::*;
     let h = hint.get();
     // With parallel threads (atomic_locked), a lock-prefixed instruction or xchg always goes
@@ -843,6 +851,43 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
             Flow::Ret(t)
         }
+        // irops: a far return (Intel SDM vol. 2B RET, same privilege level): eip, then the
+        // selector's dword. Flat code segments only: in a flat DOS program every selector is
+        // flat and the popped one is ignored (tc func.rs); elsewhere a selector other than cs
+        // is a failure (`retf_far`).
+        //
+        // 2875: with a 66 prefix (66 CB / 66 CA iw, iced Retfw/Retfw_imm16) the operand size
+        // is 16. Intel SDM vol. 2B RET, far return, OperandSize = 16: EIP <- Pop() AND
+        // 0000FFFFH; CS <- Pop() (16-bit); then ESP <- ESP + SRC (imm16). So eip is the
+        // zero-extended IP, the selector is the word after it, and the pops take 4 bytes.
+        Retf => {
+            let o16 = matches!(
+                i.code(),
+                iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16
+            );
+            let esp = ctx.cpu.regs.esp;
+            let sel = if o16 {
+                ctx.memory.read::<u16>(esp.wrapping_add(2))
+            } else {
+                ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16
+            };
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                retf_far(ctx, i, sel);
+            }
+            let t = if o16 {
+                ctx.pop16_flat() as u32
+            } else {
+                ctx.pop32()
+            };
+            let n = if i.op_count() == 1 {
+                i.immediate16() as u32
+            } else {
+                0
+            };
+            let cs_slot = if o16 { 2 } else { 4 };
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(cs_slot).wrapping_add(n);
+            Flow::Ret(t)
+        }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
             if cond(ctx, i.condition_code()) {
                 Flow::Jump(i.near_branch32())
@@ -894,6 +939,52 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     })
 }
 
+// irops: retf, aam/aad and aaa/aas/daa/das (runtime ops/bcd.rs).
+
+/// retf to selector `sel`, not cs, in a Win32 program: other code segments aren't modelled, so
+/// it is reported (THESEUS_FAIL kind `retf-far`) and stops, as `unimplemented` does.
+#[cold]
+#[inline(never)]
+fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+    ctx.dump();
+    let ip = i.ip32();
+    crate::note_failure("retf-far", ip);
+    panic!(
+        "interp: retf at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
+         not modelled",
+        ctx.cpu.regs.cs
+    );
+}
+
+/// The decimal adjusts (runtime ops/bcd.rs). aam with imm8 0 is a divide error, which goes to
+/// the program's handler as div's does; with none, nothing changes.
+fn bcd(ctx: &mut Context, i: &Dec) -> Option<Flow> {
+    use Mnemonic::*;
+    let eax = ctx.cpu.regs.eax;
+    let flags = ctx.cpu.flags.bits();
+    let (eax, flags) = match i.mnemonic() {
+        Aam => match crate::aam(eax, i.immediate8(), flags) {
+            Some(v) => v,
+            None => {
+                let (ip, next) = (i.ip32(), i.next_ip32());
+                return Some(match ctx.divide_error(ip, next, true) {
+                    Some(to) if to != next => Flow::Jump(to),
+                    _ => Flow::Next,
+                });
+            }
+        },
+        Aad => crate::aad(eax, i.immediate8(), flags),
+        Aaa => crate::bcd(crate::BCD_AAA, eax, flags, i.ip32()),
+        Aas => crate::bcd(crate::BCD_AAS, eax, flags, i.ip32()),
+        Daa => crate::bcd(crate::BCD_DAA, eax, flags, i.ip32()),
+        Das => crate::bcd(crate::BCD_DAS, eax, flags, i.ip32()),
+        _ => return None,
+    };
+    ctx.cpu.regs.eax = eax;
+    ctx.cpu.flags = Flags::from_bits_retain(flags);
+    Some(Flow::Next)
+}
+
 /// div and idiv (tc math.rs): a divide error goes to the program's handler
 /// (Context::divide_error), which resumes after the instruction or somewhere else; with none,
 /// an overflowing quotient is truncated as the translation has it.
@@ -901,7 +992,7 @@ fn divide(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     let signed = match i.mnemonic() {
         Mnemonic::Div => false,
         Mnemonic::Idiv => true,
-        _ => return None,
+        _ => return bcd(ctx, i), // irops
     };
     let y = get(ctx, i, 0);
     let r = &ctx.cpu.regs;
@@ -925,47 +1016,11 @@ fn divide(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             match ctx.divide_error(ip, next, y == 0) {
                 Some(to) if to == next => return Some(Flow::Next),
                 Some(to) => return Some(Flow::Jump(to)),
-                None => match (size, signed) {
-                    (1, false) => {
-                        let (q, m) = div8_truncated(ax, y as u8);
-                        (q as u32, m as u32)
-                    }
-                    (2, false) => {
-                        let (q, m) = div16_truncated(dx_ax, y as u16);
-                        (q as u32, m as u32)
-                    }
-                    (_, false) => div32_truncated(edx_eax, y),
-                    (1, true) => {
-                        let (q, m) = idiv8_truncated(ax as i16, y as i8);
-                        (q as u8 as u32, m as u8 as u32)
-                    }
-                    (2, true) => {
-                        let (q, m) = idiv16_truncated(dx_ax as i32, y as i16);
-                        (q as u16 as u32, m as u16 as u32)
-                    }
-                    (_, true) => {
-                        let (q, m) = idiv32_truncated(edx_eax as i64, y as i32);
-                        (q as u32, m as u32)
-                    }
-                },
+                None => divide_truncated(size, signed, (ax, dx_ax, edx_eax), y),
             }
         }
     };
-    let r = &mut ctx.cpu.regs;
-    match size {
-        1 => {
-            r.set_al(q as u8);
-            r.set_ah(m as u8);
-        }
-        2 => {
-            r.set_ax(q as u16);
-            r.set_dx(m as u16);
-        }
-        _ => {
-            r.eax = q;
-            r.edx = m;
-        }
-    }
+    set_quotient(&mut ctx.cpu.regs, size, q, m);
     Some(Flow::Next)
 }
 
@@ -1386,8 +1441,15 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let (old, other) = (get(ctx, i, 0), get(ctx, i, 1));
             let f = &mut ctx.cpu.flags;
             let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, f));
-            set(ctx, i, 1, old);
-            set(ctx, i, 0, sum);
+            // Memory first: the source register may be in its address, which the processor
+            // forms once. A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
+            if i.op_kind(0) == OpKind::Memory {
+                set(ctx, i, 0, sum);
+                set(ctx, i, 1, old);
+            } else {
+                set(ctx, i, 1, old);
+                set(ctx, i, 0, sum);
+            }
         }
         Cmpxchg => {
             let acc = match size_of(i, 0) {
@@ -1455,12 +1517,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             set(ctx, i, 0, v);
         }
         Leave => ctx.leave(),
-        Enter => {
-            if i.immediate8_2nd() != 0 {
-                unimplemented(ctx, i, "nesting level");
-            }
-            ctx.enter(i.immediate16(), 0);
-        }
+        // irops: any nesting level (runtime ops/misc.rs enter).
+        Enter => ctx.enter(i.immediate16(), i.immediate8_2nd()),
         Xchg => {
             let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
             set(ctx, i, 0, b);
@@ -1712,7 +1770,10 @@ fn fpu_set(ctx: &mut Context, i: &Dec, n: u32, v: f64) {
         OpKind::Memory => {
             let a = ea(ctx, i);
             match i.memory_size() {
-                MemorySize::Float32 => ctx.memory.write::<f32>(a, v as f32),
+                MemorySize::Float32 => {
+                    let f = crate::x87_to_f32(ctx.cpu.fpu.control, v);
+                    ctx.memory.write::<f32>(a, f)
+                }
                 MemorySize::Float64 => ctx.memory.write::<f64>(a, quiet_f64(v)),
                 MemorySize::Float80 => ctx.memory.write::<[u8; 10]>(a, crate::f64_to_f80(v)),
                 _ => unimplemented(ctx, i, "x87 memory operand"),
@@ -1753,10 +1814,11 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fldln2 => ctx.cpu.fpu.push(std::f64::consts::LN_2),
         Fldl2t => ctx.cpu.fpu.push(std::f64::consts::LOG2_10),
         Fldlg2 => ctx.cpu.fpu.push(std::f64::consts::LOG10_2),
-        Fst | Fstp => {
+        // fstpnce: fstp st(i)'s alias at d9 d8+i (iced decodes df d0+i, df d8+i as Fstp).
+        Fst | Fstp | Fstpnce => {
             let v = st0(ctx);
             fpu_set(ctx, i, 0, v);
-            if m == Fstp {
+            if m != Fst {
                 ctx.cpu.fpu.pop();
             }
         }
@@ -1798,11 +1860,13 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             } else {
                 (a, b)
             };
+            // PC and RC (fpu_pc.rs, issue 2463).
+            let cw = ctx.cpu.fpu.control;
             let v = match m {
-                Fadd | Faddp => a + b,
-                Fsub | Fsubp | Fsubr | Fsubrp => a - b,
-                Fmul | Fmulp => a * b,
-                _ => a / b,
+                Fadd | Faddp => crate::x87_add(cw, a, b),
+                Fsub | Fsubp | Fsubr | Fsubrp => crate::x87_sub(cw, a, b),
+                Fmul | Fmulp => crate::x87_mul(cw, a, b),
+                _ => crate::x87_div(cw, a, b),
             };
             // A NaN result is the x87's, not the host's or the build's (sse.rs x87_nan64).
             let v = if v.is_nan() {
@@ -1822,13 +1886,14 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fimul | Fiadd | Fisub | Fisubr | Fidiv | Fidivr => {
             let n = get_int(ctx, i, 0) as f64;
             let s = st0(ctx);
+            let cw = ctx.cpu.fpu.control;
             let v = match m {
-                Fimul => s * n,
-                Fiadd => s + n,
-                Fisub => s - n,
-                Fisubr => n - s,
-                Fidiv => s / n,
-                _ => n / s,
+                Fimul => crate::x87_mul(cw, s, n),
+                Fiadd => crate::x87_add(cw, s, n),
+                Fisub => crate::x87_sub(cw, s, n),
+                Fisubr => crate::x87_sub(cw, n, s),
+                Fidiv => crate::x87_div(cw, s, n),
+                _ => crate::x87_div(cw, n, s),
             };
             let v = if v.is_nan() {
                 f64::from_bits(x87_nan64(s.to_bits(), n.to_bits()))
@@ -1847,17 +1912,18 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             let v = ctx.cpu.fpu.round(st0(ctx));
             ctx.cpu.fpu.set(0, v);
         }
+        // x87_fns.rs: the steps tc IR calls too (tcir.rs tcir_fscale ..).
         Fscale => {
-            let v = st0(ctx) * 2f64.powf(ctx.cpu.fpu.get(1).trunc());
+            let v = crate::x87_fns::fscale(st0(ctx), ctx.cpu.fpu.get(1));
             ctx.cpu.fpu.set(0, v);
         }
-        F2xm1 => ctx.cpu.fpu.set(0, st0(ctx).exp2() - 1.0),
+        F2xm1 => ctx.cpu.fpu.set(0, crate::x87_fns::f2xm1(st0(ctx))),
         Fyl2x | Fyl2xp1 => {
             let (x, y) = (st0(ctx), ctx.cpu.fpu.get(1));
             let v = if m == Fyl2x {
-                y * x.log2()
+                crate::x87_fns::fyl2x(x, y)
             } else {
-                y * (x.ln_1p() * std::f64::consts::LOG2_E)
+                crate::x87_fns::fyl2xp1(x, y)
             };
             ctx.cpu.fpu.set(1, v);
             ctx.cpu.fpu.pop();
@@ -1874,12 +1940,12 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.set(0, x.sin());
             ctx.cpu.fpu.push(x.cos());
         }
-        // A NaN result is x86's, not the host's or the build's: quiet(x) for a NaN, else the
-        // default NaN (fsqrt of a negative); probed with the host's fsqrt (theseus-jit
-        // tests_lowered3 x87_sqrt_hardware).
+        // PC and RC (fpu_pc.rs, issue 2463). A NaN result is x86's, not the host's or the build's:
+        // quiet(x) for a NaN, else the default NaN (fsqrt of a negative); probed with the host's
+        // fsqrt (theseus-jit tests_lowered3 x87_sqrt_hardware).
         Fsqrt => {
             let x = st0(ctx);
-            let r = x.sqrt();
+            let r = crate::x87_sqrt(ctx.cpu.fpu.control, x);
             let r = if r.is_nan() {
                 f64::from_bits(x86_nan64(x.to_bits(), x.to_bits()))
             } else {
@@ -1937,7 +2003,8 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Ftst => ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&0.0)),
-        Fxam => ctx.cpu.fpu.cc = FPU::examine(st0(ctx)),
+        // st(0) as an 80-bit register holds it, or empty (runtime fpu.rs examine_st0).
+        Fxam => ctx.cpu.fpu.cc = ctx.cpu.fpu.examine_st0(),
         Fcompp | Fucompp => {
             ctx.cpu.fpu.cc = FPU::compared(st0(ctx).partial_cmp(&ctx.cpu.fpu.get(1)));
             ctx.cpu.fpu.pop();
@@ -1956,9 +2023,24 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         }
         Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
         Ffree => {}
+        // ffreep st(i): the register freed (no tags in the model), then a pop.
+        Ffreep => ctx.cpu.fpu.pop(),
+        // fneni, fndisi: the 8087's interrupt mask; no-ops from the 80287 on.
+        Fneni | Fndisi => {}
+        // fdecstp: TOP - 1 mod 8 (an empty stack's 8 is TOP 0, so 7).
+        Fdecstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top + 7) & 7,
+        Fxtract => ctx.cpu.fpu.fxtract(),
+        Fbld => {
+            let a = ea(ctx, i);
+            ctx.fbld(a);
+        }
+        Fbstp => {
+            let a = ea(ctx, i);
+            ctx.fbstp(a);
+        }
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
         Fninit => {
-            ctx.cpu.fpu.control = 0x037f;
+            ctx.cpu.fpu.set_control(0x037f);
             ctx.cpu.fpu.cc = 0;
             ctx.cpu.fpu.st_top = 8;
         }
@@ -1986,7 +2068,10 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             let v = ctx.cpu.fpu.control as u32;
             set(ctx, i, 0, v);
         }
-        Fldcw => ctx.cpu.fpu.control = get(ctx, i, 0) as u16,
+        Fldcw => {
+            let cw = get(ctx, i, 0) as u16;
+            ctx.cpu.fpu.set_control(cw);
+        }
         Fpatan => {
             let t = st0(ctx);
             ctx.cpu.fpu.pop();
@@ -2149,12 +2234,40 @@ macro_rules! vector_unpackl {
     }};
 }
 
+/// maskmovq and maskmovdqu's destination: edi, or di under a 16-bit address size, in ds or the
+/// prefix's segment (Intel SDM vol. 2B MASKMOVQ); its linear address, as `ea_any`'s.
+fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
+    let edi = ctx.cpu.regs.edi;
+    let at = match i.op0_kind() {
+        OpKind::MemorySegDI => edi & 0xffff,
+        _ => edi,
+    };
+    let seg = i.memory_segment();
+    if ctx.cpu.real_mode {
+        return crate::segofs::segofs(reg_get(ctx, seg) as u16, 0).wrapping_add(at);
+    }
+    at.wrapping_add(segment_base(ctx, seg))
+}
+
 /// The MMX forms; the XMM forms are `xmm_int`'s.
 fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     // The SSE1 conversions between singles and an MMX register have an XMM operand too.
-    if is_wide(i) && !matches!(m, Cvttps2pi | Cvtps2pi | Cvtpi2ps) {
+    if is_wide(i)
+        && !matches!(
+            m,
+            Cvttps2pi
+                | Cvtps2pi
+                | Cvtpi2ps
+                | Cvtpi2pd
+                | Cvtpd2pi
+                | Cvttpd2pi
+                | Movdq2q
+                | Movq2dq
+                | Maskmovdqu
+        )
+    {
         return xmm_int(ctx, i);
     }
     match m {
@@ -2191,6 +2304,30 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             let v = pmovmskb(mget(ctx, i, 1));
             set(ctx, i, 0, v);
         }
+        Maskmovq => {
+            let (v, mask) = (m64_to_u64(mget(ctx, i, 1)), m64_to_u64(mget(ctx, i, 2)));
+            let at = maskmov_at(ctx, i);
+            ctx.maskmov(at, v as u128, mask as u128, 8);
+        }
+        #[cfg(feature = "x64")]
+        Maskmovdqu => {
+            let (v, mask) = (
+                xmm_reg(ctx, i.op1_register()),
+                xmm_reg(ctx, i.op_register(2)),
+            );
+            let at = maskmov_at(ctx, i);
+            ctx.maskmov(at, v, mask, 16);
+        }
+        #[cfg(feature = "x64")]
+        Movdq2q => {
+            let v = m64(xmm_reg(ctx, i.op1_register()) as u64);
+            mset(ctx, i, 0, v);
+        }
+        #[cfg(feature = "x64")]
+        Movq2dq => {
+            let v = m64_to_u64(mget(ctx, i, 1)) as u128;
+            xmm_set_reg(ctx, i.op0_register(), v);
+        }
         #[cfg(feature = "x64")]
         Cvttps2pi | Cvtps2pi => {
             // The XMM side is the low 64 bits; memory is always 64 bits.
@@ -2200,6 +2337,26 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             };
             let v = m64(cvtps2pi(src, m == Cvtps2pi));
             mset(ctx, i, 0, v);
+        }
+        // The SSE2 forms between doubles and an MMX register (66 0f 2a, 66 0f 2d, 66 0f 2c):
+        // cvtpi2pd writes the whole XMM register; cvt(t)pd2pi reads all 128 bits.
+        #[cfg(feature = "x64")]
+        Cvtpi2pd => {
+            let src = match i.op1_kind() {
+                OpKind::Register => m64_to_u64(mget(ctx, i, 1)),
+                _ => get_mem64(ctx, i),
+            };
+            xmm_set_reg(ctx, i.op0_register(), cvtdq2pd(src as u128));
+        }
+        #[cfg(feature = "x64")]
+        Cvtpd2pi | Cvttpd2pi => {
+            let src = xget(ctx, i, 1);
+            let v = if m == Cvtpd2pi {
+                cvtpd2dq(src)
+            } else {
+                cvttpd2dq(src)
+            };
+            mset(ctx, i, 0, m64(v as u64));
         }
         #[cfg(feature = "x64")]
         Cvtpi2ps => {
@@ -2432,8 +2589,24 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 }
             }
         }
-        Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Minss | Minsd | Maxss
-        | Maxsd | Sqrtss | Sqrtsd => {
+        // minss/maxss: the source as it is when unordered or both zero, a signalling NaN too
+        // (Intel SDM vol. 2B MINSS: "the second operand (source operand), either a NaN or a
+        // valid floating-point value, is written to the result"); through f64 it came back
+        // quiet. As Rust mode's codegen/sse.rs and sse.rs minps lane by lane.
+        Minss | Maxss => {
+            let x = xmm_reg(ctx, i.op0_register());
+            let b = if is_xmm(1) {
+                xmm_reg(ctx, i.op1_register()) as u32
+            } else {
+                ctx.memory.read::<u32>(ea(ctx, i))
+            };
+            let (fa, fb) = (f32::from_bits(x as u32), f32::from_bits(b));
+            let first = if m == Minss { fa < fb } else { fa > fb };
+            let v = if first { x as u32 } else { b };
+            xmm_set_reg(ctx, i.op0_register(), crate::set_lo32(x, v));
+        }
+        Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Minsd | Maxsd | Sqrtss
+        | Sqrtsd => {
             let (a, b) = (xscalar(ctx, i, 0, double), xscalar(ctx, i, 1, double));
             let v = if double {
                 match m {
@@ -2463,15 +2636,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                     Subss => f32op(a, b, |x, y| x - y),
                     Mulss => f32op(a, b, |x, y| x * y),
                     Divss => f32op(a, b, |x, y| x / y),
-                    Minss => f32op(a, b, |x, y| if x < y { x } else { y }),
-                    Maxss => f32op(a, b, |x, y| if x > y { x } else { y }),
                     _ => (b as f32).sqrt() as f64,
                 }
             };
             // A NaN from add/sub/mul/div/sqrt is x86's, not the host's or the build's (issue
             // 2278). sqrt's one operand is the source (b): quiet(b), else the default NaN.
             let a = if matches!(m, Sqrtss | Sqrtsd) { b } else { a };
-            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd) {
+            let v = if v.is_nan() && !matches!(m, Minsd | Maxsd) {
                 if double {
                     f64::from_bits(x86_nan64(a.to_bits(), b.to_bits()))
                 } else {
@@ -2560,10 +2731,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 Addsubps => addsubps,
                 _ => addsubpd,
             };
-            // NaN lanes from add/sub/mul/div are x86's (issue 2278).
+            // NaN lanes from add/sub/mul/div are x86's (issue 2278), the horizontal and
+            // addsub ones too (issue 2528).
             let r = match m {
-                Addps | Subps | Mulps | Divps => x86_nan_ps(a, b, f(a, b)),
-                Addpd | Subpd | Mulpd | Divpd => x86_nan_pd(a, b, f(a, b)),
+                Addps | Subps | Mulps | Divps | Addsubps => x86_nan_ps(a, b, f(a, b)),
+                Addpd | Subpd | Mulpd | Divpd | Addsubpd => x86_nan_pd(a, b, f(a, b)),
+                Haddps | Hsubps => x86_nan_hps(a, b, f(a, b)),
+                Haddpd | Hsubpd => x86_nan_hpd(a, b, f(a, b)),
                 _ => f(a, b),
             };
             xmm_set_reg(ctx, i.op0_register(), r);
@@ -2646,7 +2820,11 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
             let a = ea(ctx, i);
             ctx.memory.write::<u32>(a, 0x1f80);
         }
-        Ldmxcsr => {}
+        // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
+        Ldmxcsr => {
+            let v = get(ctx, i, 0);
+            ldmxcsr(v);
+        }
         _ => return false,
     }
     true

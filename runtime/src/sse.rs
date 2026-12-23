@@ -246,13 +246,36 @@ pub fn x86_nan_pd(x: u128, y: u128, r: u128) -> u128 {
     })
 }
 
+/// x86_nan_ps for haddps/hsubps (`r` the helper's result): each lane's operands are an
+/// adjacent pair of x or y, the lower element first (probed on x86-64: with two QNaNs the
+/// lower's comes back, an SNaN quieted).
+#[inline]
+pub fn x86_nan_hps(x: u128, y: u128, r: u128) -> u128 {
+    let (a, b) = (d(x), d(y));
+    x86_nan_ps(
+        from_d([a[0], a[2], b[0], b[2]]),
+        from_d([a[1], a[3], b[1], b[3]]),
+        r,
+    )
+}
+
+/// x86_nan_hps for haddpd/hsubpd: lane 0 is x's pair, lane 1 y's, the lower element first.
+#[inline]
+pub fn x86_nan_hpd(x: u128, y: u128, r: u128) -> u128 {
+    let (lo, hi) = (|v: u128| v as u64 as u128, |v: u128| v >> 64);
+    x86_nan_pd(lo(x) | lo(y) << 64, hi(x) | hi(y) << 64, r)
+}
+
+/// sqrtps with x86's NaNs (irsimd): a NaN lane comes back quieted, a negative one (not -0) as
+/// the default NaN 0xffc0_0000. The host's sqrt gives other NaN bits on wasm and ARM.
 #[inline]
 pub fn sqrtps(x: u128) -> u128 {
-    from_ps(ps(x).map(f32::sqrt))
+    x86_nan_ps(x, x, from_ps(ps(x).map(f32::sqrt)))
 }
+/// sqrtps for the two double lanes.
 #[inline]
 pub fn sqrtpd(x: u128) -> u128 {
-    from_pd(pd(x).map(f64::sqrt))
+    x86_nan_pd(x, x, from_pd(pd(x).map(f64::sqrt)))
 }
 /// rcpss: the approximate reciprocal of the single `x` (as bits), bit for bit as Intel CPUs
 /// compute it (rcp_tables.rs), on every target, so native and wasm runs agree. The result is

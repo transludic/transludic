@@ -92,12 +92,36 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         blocks: vec![Block { pc: 0x1000, ops }],
         slots,
         frames: vec![vec![]],
+        entries: Vec::new(),
+        x87: X87Mode::Generic,
+        split: false,
     }
 }
 
 pub(crate) fn push(ops: &mut Vec<Op>, op: Op) -> V {
     ops.push(op);
     (ops.len() - 1) as V
+}
+
+#[test]
+fn tc_window_arguments() {
+    // Distinct SSA values for the same block parameter share one LLVM name.
+    let r = one(
+        |o| {
+            let alias = push(o, Op::Param(0));
+            push(o, Op::X87(X87::PushI32(0)));
+            push(o, Op::X87(X87::PushI32(alias)));
+            push(o, Op::Const(0x1234))
+        },
+        0,
+    );
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let ll = llvm::module_tc(&[&r], &|_| None);
+    assert!(ll.contains("call void @x87_slow_"));
+    assert!(ll.contains("noinline cold"));
+    assert!(!ll.contains("coldcc"));
+    llc(&ll, "tc_window_arguments");
 }
 
 #[test]
@@ -384,6 +408,9 @@ fn op_brif_br_poll() {
         ],
         slots: 0,
         frames: vec![vec![]],
+        entries: Vec::new(),
+        x87: X87Mode::Generic,
+        split: false,
     };
     both(&r, "brif_br_poll");
 }
@@ -409,6 +436,7 @@ fn op_call() {
                 state: p,
             },
             cont,
+            after: EXIT_NEXT,
         })));
         let mut blocks = vec![Block {
             pc: 0x1000,
@@ -436,6 +464,9 @@ fn op_call() {
             blocks,
             slots: 0,
             frames: vec![vec![]],
+            entries: Vec::new(),
+            x87: X87Mode::Generic,
+            split: false,
         }
     };
     both(&mk(None), "call_out");
@@ -515,6 +546,331 @@ fn front_empty_block_ranges() {
     let plain = |a: u32| (0x1000..0x1020).contains(&a);
     let f = front::form(0x1000, &read, &plain).expect("region");
     assert_eq!(f.ranges, vec![(0x1000, 4), (0x1005, 5), (0x1010, 1)]);
+}
+
+/// tc's blocks at `pc` (start, bytes) decoded.
+pub(crate) fn tc_blocks(blocks: &[(u32, &[u8])]) -> Vec<(u32, Vec<iced_x86::Instruction>)> {
+    blocks
+        .iter()
+        .map(|&(pc, bytes)| {
+            let mut d = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0);
+            let mut v = Vec::new();
+            while d.can_decode() {
+                v.push(d.decode());
+            }
+            (pc, v)
+        })
+        .collect()
+}
+
+/// A whole tc function (front::tcfn): every block an entry, a direct call returning into its
+/// continuation, a builtin call through the IAT mid-block (split after it), a fall-through edge
+/// and a back edge that doesn't poll; then both LLVM flavours compile.
+///   0x1000: mov ecx, 10           (falls through)
+///   0x1005: call 0x1020
+///   0x100a: dec ecx / jnz 0x1005
+///   0x100d: call [0x3000] / ret
+#[test]
+fn tc_function() {
+    let blocks = tc_blocks(&[
+        (0x1000, &[0xb9, 10, 0, 0, 0]),
+        (0x1005, &[0xe8, 0x16, 0, 0, 0]),
+        (0x100a, &[0x49, 0x75, 0xf8]),
+        (0x100d, &[0xff, 0x15, 0x00, 0x30, 0, 0, 0xc3]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    // 0x100d is split after its call: 0x1013 is a block of its own.
+    let pcs: Vec<u32> = r.blocks.iter().map(|b| b.pc).collect();
+    assert_eq!(pcs, [0x1000, 0x1005, 0x100a, 0x100d, 0x1013]);
+    assert_eq!(r.entries.len(), 5);
+    let conts: Vec<Option<B>> = r
+        .blocks
+        .iter()
+        .filter_map(|b| match b.ops.last() {
+            Some(Op::Call(c)) => Some(c.cont),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(conts, [Some(2), Some(4)]);
+    // No poll on the back edge (tc's loops don't poll), and the fall-through is an edge.
+    let polls = r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        matches!(op, Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.poll.is_some())
+    });
+    assert!(!polls);
+    assert!(matches!(
+        r.blocks[0].ops.last(),
+        Some(Op::Br(Target::Block(e))) if e.to == 1
+    ));
+    let resolve = |t: u32| (t == 0x1020).then(|| "tcc_1020".to_string());
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("call i32 @tcc_1020(ptr %st, i32 4128)"), "{ll}");
+    assert!(ll.contains("call i32 @tcir_dispatch("), "{ll}");
+    llc(&ll, "tc_function");
+    // The JIT's flavour takes entries too (`@r_<pc>(st, mem, entry)`).
+    llc(&llvm::module(&[&r]), "tc_function_jit");
+}
+
+/// tc functions are all or nothing: an instruction the front end would fall back on, or
+/// control flow it has no block end for (loop on cx, a 16-bit address size), rejects the
+/// function.
+#[test]
+fn tc_function_rejects() {
+    // lzcnt ebx, eax: neither Rust mode nor the interpreter has it.
+    let lz = tc_blocks(&[(0x1000, &[0xf3, 0x0f, 0xbd, 0xd8, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> = lz.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
+    assert_eq!(
+        (e.at, e.mnemonic, e.why),
+        (0x1000, iced_x86::Mnemonic::Lzcnt, "unsupported")
+    );
+    let lp = tc_blocks(&[(0x1000, &[0x67, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> = lp.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
+    assert_eq!(
+        (e.mnemonic, e.why),
+        (iced_x86::Mnemonic::Loop, "control flow")
+    );
+}
+
+/// Region::helper_ops (tc's coverage columns): rdtsc is a runtime helper call; a ud2, first in
+/// its block or after code in it, is one too (EXIT_TRAP: tcir_trap, the interpreter step's
+/// report in place), counted in the traps column, and no interpreter step; a plain function has
+/// none; a div is a helper call (Context::divide_error in place), counted in the divide column.
+///   0x1000: rdtsc / jnz 0x1005 / 0x1004: ret / 0x1005: ud2
+#[test]
+fn tc_helper_columns() {
+    let code = tc_blocks(&[
+        (0x1000, &[0x0f, 0x31, 0x75, 0x01]),
+        (0x1004, &[0xc3]),
+        (0x1005, &[0x0f, 0x0b]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    let h = |helpers, divide, traps, steps| HelperOps {
+        helpers,
+        divide,
+        traps,
+        steps,
+        guards: 0,
+    };
+    assert_eq!(r.helper_ops(), h(2, 0, 1, 0));
+    // mov eax, [ebx] / ud2
+    let mid = tc_blocks(&[(0x1000, &[0x8b, 0x03, 0x0f, 0x0b])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        mid.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
+    verify(&r).unwrap();
+    assert_eq!(r.helper_ops(), h(1, 0, 1, 0));
+    let plain = tc_blocks(&[(0x1000, &[0x8b, 0x03, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        plain.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
+    assert_eq!(r.helper_ops(), h(0, 0, 0, 0));
+    // div ecx / ret
+    let div = tc_blocks(&[(0x1000, &[0xf7, 0xf1, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        div.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let (r, _) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
+    verify(&r).unwrap();
+    assert_eq!(r.helper_ops(), h(1, 1, 0, 0));
+}
+
+/// The counted build (TC_IR_COUNT): each straight run adds its instructions before they run,
+/// and a run ends where the code may leave, so an early exit never counts what follows it. The
+/// last instruction counts with its run; a trap (counted by the runtime) in none. Off: no ops.
+///   0x1000: inc eax / rdtsc / inc eax / div ecx / inc eax / inc eax / jnz 0x100c
+///   0x100a: jmp eax / 0x100c: inc eax / int3
+#[test]
+fn tc_count_runs() {
+    let code = tc_blocks(&[
+        (
+            0x1000,
+            &[0x40, 0x0f, 0x31, 0x40, 0xf7, 0xf1, 0x40, 0x40, 0x75, 0x02],
+        ),
+        (0x100a, &[0xff, 0xe0]),
+        (0x100c, &[0x40, 0xcc]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let counts = |on: bool| -> Vec<(u32, Vec<[u32; 2]>)> {
+        let f = front::tcfn::form(0x1000, &refs)
+            .expect("formed")
+            .with_count(on);
+        let (r, st) = front::tcfn::lower(&f);
+        verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0);
+        let mut v: Vec<(u32, Vec<[u32; 2]>)> = r
+            .blocks
+            .iter()
+            .map(|b| {
+                let n = b.ops.iter().filter_map(|o| match o {
+                    Op::Count(n) => Some(*n),
+                    _ => None,
+                });
+                (b.pc, n.collect())
+            })
+            .filter(|(_, n): &(u32, Vec<[u32; 2]>)| !n.is_empty())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        counts(true),
+        [
+            // inc, rdtsc (a helper) | inc, div | inc, inc, jnz.
+            (0x1000, vec![[1, 1], [2, 0], [3, 0]]),
+            (0x100a, vec![[1, 0]]),
+            (0x100c, vec![[1, 0]]),
+        ]
+    );
+    assert_eq!(counts(false), []);
+}
+
+/// TC_ATOMICS (issue 2529): with it on, xchg with memory lowers to the atomic swap (Op::Swap)
+/// and mfence to a fence, as Rust mode emits them; off (the JIT's), to plain moves and nothing.
+///   0x1000: xchg [ebx], eax / mfence / ret
+#[test]
+fn tc_atomics() {
+    let code = tc_blocks(&[(0x1000, &[0x87, 0x03, 0x0f, 0xae, 0xf0, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    for on in [false, true] {
+        let f = front::tcfn::form(0x1000, &refs)
+            .expect("formed")
+            .with_atomics(on);
+        let (r, st) = front::tcfn::lower(&f);
+        verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0);
+        let has = |p: fn(&Op) -> bool| r.blocks.iter().flat_map(|b| &b.ops).any(p);
+        assert_eq!(has(|o| matches!(o, Op::Swap { .. })), on);
+        assert_eq!(has(|o| matches!(o, Op::Fence)), on);
+    }
+}
+
+/// tc_check takes only the state words tc_offset_ok names: mm0-7 (tc's locals since MMX was
+/// lowered) pass; the JIT's own words and half a segment word are refused (tcir-fixes review
+/// mutant M3: tc_offset_ok accepting any offset).
+///   0x1000: movq mm0, [ebx] / movq [ebx+8], mm0 / ret
+#[test]
+fn tc_check_state_words() {
+    let code = tc_blocks(&[(0x1000, &[0x0f, 0x6f, 0x03, 0x0f, 0x7f, 0x43, 0x08, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    llvm::tc_check(&r).expect("mm0 taken");
+    for off in [S_KIND, S_FRAME, S_POLL, S_RES, TC_SREGS + 2] {
+        let mut bad = r.clone();
+        bad.blocks[0].ops.push(Op::LoadState(off));
+        let e = llvm::tc_check(&bad).expect_err("refused");
+        assert!(e.contains("State"), "{off}: {e}");
+    }
+}
+
+/// A tc function with `fs:` operands (the SEH prologue's shape): fs_base (S_FS) is read from the
+/// runtime CPU (`%st` + 44), and tc_check takes it.
+///   0x1000: mov eax, fs:[0] / mov [ebx], eax / mov fs:[0], ebx / ret
+#[test]
+fn tc_function_fs() {
+    let code = tc_blocks(&[(
+        0x1000,
+        &[
+            0x64, 0xa1, 0, 0, 0, 0, 0x89, 0x03, 0x64, 0x89, 0x1d, 0, 0, 0, 0, 0xc3,
+        ],
+    )]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(llvm::vec_mask(&r), 0);
+    let resolve = |_: u32| None;
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("ptr %st, i64 44"), "{ll}");
+    llc(&ll, "tc_function_fs");
+}
+
+/// A tc function with x87 and one with SSE. Dynamic x87 slots are in the CPU,
+/// xmm registers copied through `@tcir_xmm_off`.
+///   x87: 0x1000: fld dword [ebx] / fstp dword [ebx+8] / call 0x1020
+///        0x100a: fld dword [ebx] / fstp dword [ebx+12] / ret
+///   SSE: 0x1000: movss xmm0, [ebx] / addss xmm0, xmm1 / movss [ebx+4], xmm0 / ret
+#[test]
+fn tc_function_vec() {
+    let resolve = |t: u32| (t == 0x1020).then(|| "tcc_1020".to_string());
+    let x87 = tc_blocks(&[
+        (0x1000, &[0xd9, 0x03, 0xd9, 0x5b, 0x08, 0xe8, 0x16, 0, 0, 0]),
+        (0x100a, &[0xd9, 0x03, 0xd9, 0x5b, 0x0c, 0xc3]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        x87.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(llvm::vec_mask(&r), llvm::TC_X87);
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(
+        ll.contains("%vst = getelementptr inbounds i8, ptr %st, i64 56"),
+        "{ll}"
+    );
+    assert!(!ll.contains("tcir_xmm_off"), "{ll}");
+    // The control word's offset is the runtime's (130 natively, 126 on wasm32; issue 2427).
+    assert!(
+        ll.contains("@tcir_fpu_cw_off = external global i64"),
+        "{ll}"
+    );
+    assert!(!ll.contains("ptr %st, i64 130"), "{ll}");
+    // The condition codes are just before it, wherever that is (128 natively, 124 on wasm32).
+    assert!(!ll.contains("ptr %st, i64 128"), "{ll}");
+    assert!(
+        ll.contains("%fccb = getelementptr inbounds i8, ptr %fcwb, i64 -2"),
+        "{ll}"
+    );
+    // No st[0..8] copies at entry, around the call or on exit.
+    let hot = ll.split("define internal").next().unwrap();
+    assert!(!hot.contains("load i64, ptr %"), "{ll}");
+    assert!(!hot.contains("store i64 "), "{ll}");
+    llc(&ll, "tc_function_x87");
+
+    let sse = tc_blocks(&[(
+        0x1000,
+        &[
+            0xf3, 0x0f, 0x10, 0x03, 0xf3, 0x0f, 0x58, 0xc1, 0xf3, 0x0f, 0x11, 0x43, 0x04, 0xc3,
+        ],
+    )]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        sse.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(llvm::vec_mask(&r), 0b11);
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("@tcir_xmm_off = external global i64"), "{ll}");
+    assert!(
+        ll.contains("%xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"),
+        "{ll}"
+    );
+    llc(&ll, "tc_function_sse");
 }
 
 /// A block whose last instruction ends at the top of the address space: its end wraps to 0, so
