@@ -884,6 +884,44 @@ fn method_initializer_hints() {
 }
 
 #[test]
+fn profiled_ir_dispatch() {
+    let entries = [
+        a(),
+        b(),
+        c(),
+        region(0x4000, &[0x90, 0xff, 0x51, 4, 0xc3]), // nop / call [ecx+4] / ret
+        region(0x5000, &[0xff, 0xd0, 0xc3]),          // call eax / ret
+        region(0x6000, &[0xff, 0xd3, 0xc3]),          // call ebx / ret
+    ];
+    let mut plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    let hints = [
+        (0x2000, vec![0x3000]), // direct
+        (0x4001, vec![0x3000, 0x1000]),
+        (0x5000, vec![0x3000, 0x1000]),
+        (0x6000, vec![0x1001]), // unavailable
+    ]
+    .into();
+    let shims = plan.bind_profile(&entries, &hints, |a| matches!(a, 0x1000 | 0x3000));
+    assert_eq!(shims.len(), 1);
+    assert_eq!(shims[&vec![0x3000, 0x1000]], "tcip_3000_1000");
+    let ordinary: std::collections::HashMap<_, _> = modules(
+        &entries,
+        &resolve,
+        crate::llvm::Indirect::new(&entries, &[], |_| true),
+    )
+    .collect();
+    for (name, ll) in modules(&entries, &resolve, plan) {
+        if name == "t_4000.ll" || name == "t_5000.ll" {
+            assert!(ll.contains("call i32 @tcip_3000_1000(ptr %st, i32"));
+            assert!(!ll.contains("call i32 @tcir_dispatch("));
+            assert!(ordinary[&name].contains("call i32 @tcir_dispatch("));
+        } else {
+            assert_eq!(ordinary[&name], ll);
+        }
+    }
+}
+
+#[test]
 fn stack_callback_hints() {
     // Pass a function pointer through two wrappers. The first gets it
     // from ESP, the second from EBP. The last call reads a frame slot.
@@ -900,6 +938,11 @@ fn stack_callback_hints() {
     };
     let mut entries = [a(), push, first, second, callback];
     let expected = body(&entries);
+    let mut plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    assert!(
+        plan.bind_profile(&entries, &[(0x5000, vec![0x1000])].into(), |_| true)
+            .is_empty()
+    );
     assert!(expected.contains("call i32 @tcic_1000("));
     assert!(expected.contains("call i32 @tcir_dispatch("));
     entries.reverse();

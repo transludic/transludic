@@ -916,9 +916,9 @@ impl CodeGen<'_> {
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
-        let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
-            part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc)
-        });
+        let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
+        let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
+        let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
         for f in &part.funcs {
@@ -972,6 +972,24 @@ impl CodeGen<'_> {
             self.line(format!(
                 "#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
                  unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
+            ));
+        }
+        // Share the check across sites with the same predictions. Calling
+        // the registered wrapper keeps depth, redirects and unwind behavior
+        // identical to a dispatch cache hit, including for non-leaves.
+        for (pcs, symbol) in profiled {
+            let mut body = String::new();
+            for pc in pcs {
+                let name = Self::func_name(pc);
+                let _ = writeln!(
+                    body,
+                    "if target == {pc:#x} && runtime::tcir::cached_leaf(st, {pc:#x}, {name}) != 0 {{ \
+                     return runtime::tcir::shim(st, {pc:#x}, {name}); }}"
+                );
+            }
+            self.line(format!(
+                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
+                 unsafe {{ {body} runtime::tcir::tcir_dispatch(st, target) }} }}"
             ));
         }
         for o in called.into_inner() {

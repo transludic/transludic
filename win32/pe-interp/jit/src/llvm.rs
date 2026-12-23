@@ -176,6 +176,7 @@ struct Links<'a> {
     /// Direct loop callee whose fixed entry has a private copy.
     loop_primary: Option<u32>,
     sites: Option<&'a indirect::Sites<'a>>,
+    profiled: Option<&'a HashMap<u32, String>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
@@ -231,6 +232,7 @@ struct Lx<'a> {
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
+    profiled: Option<&'a HashMap<u32, String>>,
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
     values: Option<abi::Signature>,
@@ -2858,7 +2860,13 @@ impl Lx<'_> {
             self.call_indirect(me, &t, self.indirect, c);
         } else {
             self.invalidate_indirect();
-            let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
+            let direct = match target {
+                Some(k) => self.tc.and_then(|f| f(k)),
+                None if !nested && self.tail.is_none() && c.cont.is_some() => {
+                    self.profiled.and_then(|m| m.get(&c.exit.at)).cloned()
+                }
+                None => None,
+            };
             let callee = match direct {
                 Some(sym) => {
                     self.declare(format!("declare i32 @{sym}(ptr, i32)"));
@@ -3664,6 +3672,7 @@ pub fn module_tc_linked(
         aligned_leaf: None,
         loop_primary: None,
         sites,
+        profiled: (!plan.profiled.is_empty()).then_some(&plan.profiled),
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
         carry_returns: &carry_returns,
@@ -5613,6 +5622,7 @@ windows:"#,
             forward_arithmetic: arithmetic,
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
+            profiled: links.profiled,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             exchange,

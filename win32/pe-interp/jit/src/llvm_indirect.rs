@@ -12,6 +12,9 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 pub struct Indirect<'a> {
     pub(super) shared: shared::Groups<'a>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
+    /// Guest call instruction -> checked dispatch shim. Unlike the static
+    /// promotions these do not require the target body in the caller.
+    pub(super) profiled: HashMap<u32, String>,
     dispatch: BTreeSet<u32>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
@@ -425,6 +428,56 @@ impl<'a> Indirect<'a> {
 
     pub fn dispatch_entry(&self, pc: u32) -> bool {
         self.dispatch.contains(&pc)
+    }
+
+    /// Resolve profile hints only at ordinary, still-indirect call sites.
+    /// A profile can be stale or from a different program. The named shim
+    /// must validate the current binding and dispatch normally on a miss.
+    pub fn bind_profile(
+        &mut self,
+        regions: &[Region],
+        hints: &HashMap<u32, Vec<u32>>,
+        available: impl Fn(u32) -> bool,
+    ) -> BTreeMap<Vec<u32>, String> {
+        let mut shims = BTreeMap::new();
+        self.profiled.clear();
+        if hints.is_empty() {
+            return shims;
+        }
+        for r in regions.iter().filter(|r| !r.split) {
+            let sites = self.sites.get(&r.pc);
+            for (bi, b) in r.blocks.iter().enumerate() {
+                let Some(Op::Call(c)) = b.ops.last() else {
+                    continue;
+                };
+                if c.cont.is_none()
+                    || constant(b, c.exit.pc).is_some()
+                    || sites.is_some_and(|s| s.contains_key(&bi))
+                {
+                    continue;
+                }
+                let Some(targets) = hints.get(&c.exit.at) else {
+                    continue;
+                };
+                let pcs: Vec<_> = targets
+                    .iter()
+                    .copied()
+                    .filter(|&pc| available(pc))
+                    .collect();
+                if pcs.is_empty() {
+                    continue;
+                }
+                let name = shims.entry(pcs).or_insert_with_key(|pcs| {
+                    let mut s = String::from("tcip");
+                    for pc in pcs {
+                        let _ = write!(s, "_{pc:x}");
+                    }
+                    s
+                });
+                self.profiled.insert(c.exit.at, name.clone());
+            }
+        }
+        shims
     }
 
     pub fn targets(&self) -> BTreeSet<u32> {
