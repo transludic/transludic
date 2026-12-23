@@ -605,6 +605,7 @@ impl Lx<'_> {
 /// Carry the original flag word instead, then reconstruct the expression
 /// after the PHIs. LLVM can now sink it to a failed call or divide guard.
 pub(super) struct LateFlags {
+    pub(super) returning: bool,
     edge: String,
     source: usize,
     input: Option<String>,
@@ -682,16 +683,45 @@ impl LateFlags {
     }
 }
 
+/// A common epilogue can inherit the last comparison from its
+/// predecessor. Defer it only if the flag parameter reaches RET
+/// unchanged and nothing in the epilogue reads it first.
+fn returns_flags(ops: &[Op]) -> bool {
+    let Some((Op::Br(Target::Out(x)), prefix)) = ops.split_last() else {
+        return false;
+    };
+    let flags = |v: V| matches!(ops[v as usize], Op::Param(P_FLAGS));
+    x.kind == EXIT_RET
+        && flags(x.state[P_FLAGS as usize])
+        && !flags(x.pc)
+        && !x.state[..P_FLAGS as usize].iter().copied().any(flags)
+        && prefix.iter().all(|op| {
+            let mut ok = scalar(op);
+            x87win::inputs(op, |v| ok &= !flags(v));
+            ok
+        })
+}
+
 impl Lx<'_> {
     pub(super) fn delay_flags(&mut self, e: &Edge, args: &[String]) {
         let to = e.to as usize;
-        if to >= self.bi || self.tail.is_some() || self.late.contains_key(&to) || e.poll.is_some() {
+        if self.tail.is_some() || self.late.contains_key(&to) || e.poll.is_some() {
             return;
         }
         let target = &self.r.blocks[to].ops;
         let passed_flags = |v: V| matches!(target[v as usize], Op::Param(P_FLAGS));
-        let divide = self.div_merges.contains(&to);
-        if !divide {
+        // Forward edges are registered before the exit is emitted.
+        // Other entries and alternate predecessors supply a full word.
+        let returning = to > self.bi
+            && self.guarded_return
+            && self.integer_leaf
+            && self.r.blocks.len() >= 3
+            && returns_flags(target);
+        if to >= self.bi && !returning {
+            return;
+        }
+        let masked_exit = returning || self.div_merges.contains(&to);
+        if !masked_exit {
             let Some(Op::Call(c)) = target.last() else {
                 return;
             };
@@ -706,10 +736,10 @@ impl Lx<'_> {
         if !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned()) {
             return;
         }
-        if let Some((code, input)) = replay(&self.r.blocks[self.bi].ops, e, divide, "") {
+        if let Some((code, input)) = replay(&self.r.blocks[self.bi].ops, e, masked_exit, "") {
             // Mask before the PHI so InstCombine can remove bits set by
             // the comparison. A handler can change every bit on resume.
-            let masked = divide.then(|| {
+            let masked = masked_exit.then(|| {
                 let value = format!("%{}", self.fresh("preserved"));
                 let _ = writeln!(
                     self.body,
@@ -722,6 +752,7 @@ impl Lx<'_> {
             self.late.insert(
                 to,
                 LateFlags {
+                    returning,
                     edge: self.cur.clone(),
                     source: self.bi,
                     input: input.map(|v| self.val(v)),
@@ -738,7 +769,7 @@ impl Lx<'_> {
 /// incoming edge. Loads are never repeated: every nonconstant input must
 /// be carried by the edge. A loop testing against a memory operand
 /// may need one additional PHI for the value read before the branch.
-fn replay(ops: &[Op], e: &Edge, divide: bool, tag: &str) -> Option<(String, Option<V>)> {
+fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, Option<V>)> {
     let mut input = None;
     let flags = e.args[P_FLAGS as usize];
     if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
@@ -760,7 +791,7 @@ fn replay(ops: &[Op], e: &Edge, divide: bool, tag: &str) -> Option<(String, Opti
             format!("{prefix}_p{k}")
         } else if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
             format!("{prefix}_raw")
-        } else if divide && input.is_none() && matches!(ops[v as usize], Op::Load { .. }) {
+        } else if allow_load && input.is_none() && matches!(ops[v as usize], Op::Load { .. }) {
             input = Some(v);
             format!("{prefix}_saved")
         } else if let Op::Param(k) = ops[v as usize] {

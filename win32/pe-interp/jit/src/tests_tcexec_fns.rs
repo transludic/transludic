@@ -5710,3 +5710,91 @@ fn tc_inline_dispatcher_leaf() {
         }
     }
 }
+
+#[test]
+fn tc_merged_return_flags() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let lower = |pc, body| {
+        let code = assemble(&body, pc, "tc_merged_return_flags");
+        let blocks = blocks_of(&code, pc, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0
+    };
+    for observe in [false, true] {
+        let regions = [
+            lower(
+                CODE,
+                b(|a| {
+                    a.call(TARGET as u64)?;
+                    a.add(ecx, 1)?;
+                    a.ret()
+                }),
+            ),
+            lower(
+                TARGET,
+                b(move |a| {
+                    let mut other = a.create_label();
+                    let mut done = a.create_label();
+                    a.test(ebx, ebx)?;
+                    a.jnz(other)?;
+                    a.cmp(eax, edx)?;
+                    a.jmp(done)?;
+                    a.set_label(&mut other)?;
+                    a.cmp(ecx, edx)?;
+                    a.set_label(&mut done)?;
+                    if observe {
+                        a.setb(cl)?;
+                    }
+                    a.ret()
+                }),
+            ),
+        ];
+        let plan = llvm::Indirect::new(&regions, &[], |_| true);
+        let (mut ll, _) = llvm::module_tc_linked(
+            &regions[1],
+            &regions.iter().map(|r| (r.pc, r)).collect(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &plan,
+        );
+        assert_eq!(ll.contains("_cold0_late"), !observe);
+        ll += r#"define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
+  %r = call i64 @t_1200_ret(ptr %st, ptr %mem, i32 4608, i64 4101)
+  ret i64 %r
+}
+"#;
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_merged_return_flags",
+            &[CODE, TARGET],
+        ) else {
+            return;
+        };
+        for side in [0u32, 1] {
+            for (idx, pc) in [(0, CODE + 5), (0, DONE), (1, CODE + 5), (1, u32::MAX)] {
+                let mut ctx =
+                    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+                ctx.cpu.regs.esp = STACK;
+                ctx.cpu.regs.ebx = side;
+                ctx.cpu.regs.eax = 0;
+                ctx.cpu.regs.edx = 1;
+                ctx.cpu.regs.ecx = 1;
+                ctx.memory.write::<u32>(STACK, pc);
+                let entry = regions[idx].pc;
+                let ret = runtime::tcir::enter(&mut ctx, entry, entry, m.fns[idx]);
+                assert_eq!(ret, pc);
+                if observe {
+                    assert_eq!(ctx.cpu.regs.ecx, 1 - side);
+                }
+                if idx != 0 || pc != CODE + 5 {
+                    assert_eq!(ctx.cpu.flags.contains(runtime::Flags::CF), side == 0);
+                    assert_eq!(ctx.cpu.flags.contains(runtime::Flags::ZF), side != 0);
+                    assert!(ctx.cpu.flags.contains(runtime::Flags::PF));
+                    assert_eq!(ctx.cpu.flags.contains(runtime::Flags::SF), side == 0);
+                }
+            }
+        }
+    }
+}

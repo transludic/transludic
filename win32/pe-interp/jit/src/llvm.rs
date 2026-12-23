@@ -1116,19 +1116,25 @@ impl Lx<'_> {
             plan.resume(self, x);
         }
         let flags = x.state[P_FLAGS as usize];
+        let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
         if self.guarded_return
             && x.kind == EXIT_RET
-            && !matches!(
-                self.r.blocks[self.bi].ops[flags as usize],
-                Op::Const(_) | Op::Param(_)
-            )
+            && (merged
+                || !matches!(
+                    self.r.blocks[self.bi].ops[flags as usize],
+                    Op::Const(_) | Op::Param(_)
+                ))
         {
             // The caller can discard arithmetic flags only on the edge back
             // to its own continuation. Keep DF and every untracked bit.
             self.commit_masked(&x.state, !(1 << P_FLAGS));
             let (cold, join) = (self.fresh("full_flags"), self.fresh("exit_flags"));
             let tag = self.fresh("test_return");
-            let word = self.val(flags);
+            let word = if merged {
+                format!("%b{}_preserved", self.bi)
+            } else {
+                self.val(flags)
+            };
             let pc = self.val(x.pc);
             // EFLAGS bit positions for CF, PF, ZF, SF and OF.
             let keep = !((1i32 << 0) | (1 << 2) | (1 << 6) | (1 << 7) | (1 << 11));
@@ -1138,6 +1144,13 @@ impl Lx<'_> {
             );
             let prev = self.cur.clone();
             self.label(cold.clone());
+            let word = if merged {
+                let value = format!("%b{}_cold{}_p{P_FLAGS}", self.bi, self.cold_flags.len());
+                self.cold_flags.push(self.body.len());
+                value
+            } else {
+                word
+            };
             let _ = writeln!(self.body, "  br label %{join}");
             self.label(join);
             let _ = writeln!(
