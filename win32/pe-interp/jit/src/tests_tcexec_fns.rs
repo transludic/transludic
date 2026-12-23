@@ -4148,7 +4148,14 @@ fn tc_simd_cvt_saturating_use() {
 #[test]
 fn tc_recursive_loop_helper() {
     let _serial = crate::tests_exec::serial();
+    for checks in [4, 7, 8, 9] {
+        check_recursive_loop_helper(checks);
+    }
+}
+
+fn check_recursive_loop_helper(checks: i32) {
     const HELPER: u32 = CODE + SPAN;
+
     let caller = b(|a| {
         let mut entry = a.create_label();
         let mut again = a.create_label();
@@ -4166,9 +4173,12 @@ fn tc_recursive_loop_helper() {
         a.set_label(&mut done)?;
         a.ret()
     });
-    let helper = b(|a| {
+    let helper = b(move |a| {
         let mut hit = a.create_label();
-        for i in 0..4 {
+        if checks == 7 {
+            a.fld1()?;
+        }
+        for i in 0..checks {
             a.cmp(eax, i)?;
             a.je(hit)?;
         }
@@ -4188,6 +4198,11 @@ fn tc_recursive_loop_helper() {
         }
     }
     let regions = [lower_leaf(CODE, caller), lower_leaf(HELPER, helper)];
+    assert_eq!(regions[1].blocks.len(), checks as usize + 2);
+    if checks == 7 || checks > 8 {
+        assert!(!llvm::tc_return_leaf(&regions[1]));
+        return;
+    }
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let links = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));

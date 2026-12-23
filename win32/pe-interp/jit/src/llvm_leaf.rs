@@ -25,7 +25,14 @@ fn scalar(op: &Op) -> bool {
 /// and helpers that could observe the Context. The scalar x87 rounding
 /// helper takes only numeric operands and cannot inspect the call stack.
 pub(super) fn eligible(r: &Region) -> bool {
-    if r.split || r.blocks.len() > 8 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+    // Allow a few more scalar branches within the same budget as a
+    // small loop helper. Keep x87 and vector expansion bounded as before.
+    if r.split
+        || r.blocks.len() > GUARDED_BLOCKS
+        || (r.blocks.len() > 8
+            && (vec_mask(r) != 0 || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 384))
+        || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
+    {
         return false;
     }
     let mut returns = false;
