@@ -12,6 +12,7 @@
 //! RtlUnwind calls handlers in unwind mode, which always return, so it runs them nested.
 
 use runtime::{Cont, Context};
+use std::fmt::Write;
 
 const EXCEPTION_NONCONTINUABLE: u32 = 1;
 const EH_UNWINDING: u32 = 2;
@@ -96,21 +97,20 @@ fn write_context(ctx: &mut Context, at: u32, eip: u32, esp: u32) {
 fn describe(ctx: &Context, record: u32) -> String {
     let code = ctx.memory.read::<u32>(record);
     let address = ctx.memory.read::<u32>(record + 12);
-    let mut s = format!("exception {code:#010x} at {address:#x}");
+    let mut s = String::with_capacity(80);
+    write!(s, "exception {code:#010x} at {address:#x}").unwrap();
     if code == CXX_EXCEPTION && ctx.memory.read::<u32>(record + 16) >= 3 {
         let object = ctx.memory.read::<u32>(record + 24);
         let throw_info = ctx.memory.read::<u32>(record + 28);
         // ThrowInfo: attributes, pmfnUnwind, pForwardCompat, pCatchableTypeArray.
-        let types = if throw_info != 0 {
-            ctx.memory.read::<u32>(throw_info + 12)
-        } else {
-            0
-        };
+        let types = (throw_info != 0)
+            .then(|| ctx.memory.read::<u32>(throw_info + 12))
+            .unwrap_or_default();
         if types != 0 && ctx.memory.read::<u32>(types) > 0 {
             let ct = ctx.memory.read::<u32>(types + 4);
             let td = ctx.memory.read::<u32>(ct + 4);
             if td != 0 {
-                s += &format!(" (C++ {})", ctx.memory.read_str(td + 8));
+                write!(s, " (C++ {})", ctx.memory.read_str(td + 8)).unwrap();
             }
         }
         // `throw L"..."`: the object holds a pointer to the string.
@@ -119,7 +119,7 @@ fn describe(ctx: &Context, record: u32) -> String {
             if p > 0x1000 && (p as usize) < ctx.memory.bytes.len() {
                 let msg = ctx.memory.read_wstr(p).to_string_lossy();
                 if !msg.is_empty() && msg.chars().take(80).all(|c| !c.is_control()) {
-                    s += &format!(": {:?}", msg.chars().take(200).collect::<String>());
+                    write!(s, ": {:?}", msg.chars().take(200).collect::<String>()).unwrap();
                 }
             }
         }
@@ -588,6 +588,39 @@ mod tests {
     const FS: u32 = 0x5000;
     const FRAME2: u32 = 0x5100; // frames[0]: the newer one, the chain's head
     const FRAME1: u32 = 0x5108; // frames[1]
+
+    #[test]
+    fn exception_description() {
+        let mut ctx = context();
+        let record = 0x5000;
+        ctx.memory.write::<u32>(record, 5);
+        ctx.memory.write::<u32>(record + 12, 0x10ab);
+        assert_eq!(describe(&ctx, record), "exception 0x00000005 at 0x10ab");
+        ctx.memory.write::<u32>(record, CXX_EXCEPTION);
+        ctx.memory.write::<u32>(record + 16, 3);
+        ctx.memory.write::<u32>(record + 24, 0);
+        ctx.memory.write::<u32>(record + 28, 0);
+        assert_eq!(describe(&ctx, record), "exception 0xe06d7363 at 0x10ab");
+
+        // ThrowInfo, catchable type array, catchable type and descriptor.
+        ctx.memory.write::<u32>(record + 28, 0x5100);
+        ctx.memory.write::<u32>(0x510c, 0x5200);
+        ctx.memory.write::<u32>(0x5200, 1);
+        ctx.memory.write::<u32>(0x5204, 0x5300);
+        ctx.memory.write::<u32>(0x5304, 0x5400);
+        let ty = "LongName".repeat(16);
+        ctx.memory[0x5408..][..ty.len()].copy_from_slice(ty.as_bytes());
+        ctx.memory.write::<u8>(0x5408 + ty.len() as u32, 0);
+        ctx.memory.write::<u32>(record + 24, 0x5500);
+        ctx.memory.write::<u32>(0x5500, 0x5600);
+        for (i, c) in "hello\0".encode_utf16().enumerate() {
+            ctx.memory.write::<u16>(0x5600 + 2 * i as u32, c);
+        }
+        assert_eq!(
+            describe(&ctx, record),
+            format!("exception 0xe06d7363 at 0x10ab (C++ {ty}): \"hello\"")
+        );
+    }
 
     /// What each unwind handler saw: (frame, code, flags, ExceptionAddress, context Eip,
     /// context Eax, context Esp). Like Wine's unwind_handler, it adds 1 to the CONTEXT's Eax and returns
