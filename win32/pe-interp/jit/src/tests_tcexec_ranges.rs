@@ -83,6 +83,61 @@ fn carried_word_bit_test() {
 }
 
 #[test]
+fn linked_field_prediction() {
+    const DISP: i32 = 0x10_0100;
+    for (same, enter) in [(true, 0), (true, 1), (false, 0)] {
+        let (name, code) = case("move through links", move |a| {
+            let mut again = a.create_label();
+            a.xor(ebp, ebp)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi + DISP))?;
+            a.mov(edx, dword_ptr(eax + 8))?;
+            a.mov(dword_ptr(esi + DISP + if same { 0 } else { 4 }), edx)?;
+            a.mov(byte_ptr(edi), bl)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let mut f = fun(&name, code, vec![]);
+        f.enter = enter;
+        check_ir(
+            "linked_field_prediction",
+            vec![f],
+            32,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Both scheduler modes, wrapped displacements and
+                    // unaligned links. A byte store can redirect the
+                    // traversal after we saved a different successor.
+                    let i = k / 2;
+                    let field = DATA + 16 + (i & 1) as u32;
+                    let node = DATA + 96 + (i & 1) as u32;
+                    let other = node + 32;
+                    let redirect = node + 64;
+                    ctx.cpu.regs.esi = field.wrapping_sub(DISP as u32);
+                    ctx.cpu.regs.edi = if i & 2 == 0 { field } else { DATA + 64 };
+                    ctx.cpu.regs.ebx = redirect;
+                    ctx.cpu.regs.ecx = [1, 2, 5, 17][i / 4];
+                    ctx.memory.write::<u32>(field, node);
+                    ctx.memory.write::<u32>(node + 8, other);
+                    ctx.memory.write::<u32>(other + 8, node);
+                    ctx.memory.write::<u32>(redirect + 8, redirect);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("_link = alloca i32"), same);
+                if same {
+                    assert!(ll.contains("guess = load i32, ptr %b"));
+                    assert!(ll.contains("hit = icmp eq i32"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn indexed_dword_loop_entries() {
     for (start, enter) in [(8, 0), (8, 1), (8, 2), (8, 3), (16, 0), (9, 0)] {
         let (name, code) = case("conditional indexed update", move |a| {

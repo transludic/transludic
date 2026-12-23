@@ -249,6 +249,7 @@ struct Lx<'a> {
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
     exchange: Option<reduce::Exchange>,
+    link: Option<ranges::Link>,
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
@@ -2191,6 +2192,8 @@ impl Lx<'_> {
   %next_word = select i1 %have_word, i32 %last_word, i32 {me}l
   {me} = select i1 %exchange_serial, i32 %next_word, i32 {me}l, !tc.exchange !{{}}"
                         );
+                    } else if self.fast.is_empty() && self.link.is_some_and(|l| l.load == v) {
+                        self.predict_link(&me);
                     } else if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
@@ -2209,6 +2212,13 @@ impl Lx<'_> {
                             self.body,
                             "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{alias}"
                         );
+                        if self.fast.is_empty() && self.link.is_some_and(|l| l.store == v) {
+                            let _ = writeln!(
+                                self.body,
+                                "  store i32 {x}, ptr %b{}_link, align 4",
+                                self.bi
+                            );
+                        }
                     } else {
                         let _ = writeln!(
                             self.body,
@@ -5191,7 +5201,14 @@ windows:"#,
         && leaves.iter().any(|leaf| division::inline_pair(leaf)))
     .then(|| x87win::call_state(r, false));
     let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
+    let mut link_slots = Vec::new();
+    let predict =
+        tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Windows | EntryMode::Exact);
     for bi in 0..r.blocks.len() {
+        let link = predict.then(|| ranges::link(r, bi)).flatten();
+        if link.is_some() {
+            link_slots.push(bi);
+        }
         let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
         let copied_return = copy
             .as_ref()
@@ -5272,6 +5289,7 @@ windows:"#,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             exchange,
+            link,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
             lookup_loop,
@@ -5467,6 +5485,12 @@ windows:"#,
         ),
     };
     let _ = writeln!(out, "{head}\nentry:");
+    for bi in link_slots {
+        let _ = writeln!(
+            out,
+            "  %b{bi}_link = alloca i32, align 4\n  store i32 0, ptr %b{bi}_link, align 4"
+        );
+    }
     if exchange.is_some() {
         *out += "  %exchange_slot = alloca i32, align 4\n  %exchange_valid = alloca i1, align 1\n";
     }

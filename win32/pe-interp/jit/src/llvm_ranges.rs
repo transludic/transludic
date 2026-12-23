@@ -34,6 +34,76 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
     Some((k, offset))
 }
 
+/// A loop reads a link from a header, follows it and stores the
+/// successor back to the same field. Predict the successor on the
+/// next trip to break the store-forwarding dependency. Any store can
+/// overlap the field, so the guest load and equality check are required.
+#[derive(Clone, Copy)]
+pub(super) struct Link {
+    pub load: usize,
+    pub store: usize,
+}
+
+pub(super) fn link(r: &Region, bi: usize) -> Option<Link> {
+    let ops = &r.blocks[bi].ops;
+    if ops.len() > 128 {
+        return None;
+    }
+    let mut access = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, Op::Load { .. } | Op::Store { .. }));
+    let (load, Op::Load { addr, size: 4, .. }) = access.next()? else {
+        return None;
+    };
+    let field = displacement(ops, *addr)?;
+    let (next, Op::Load { addr, size: 4, .. }) = access.next()? else {
+        return None;
+    };
+    if base_offset(ops, *addr).0 as usize != load {
+        return None;
+    }
+    let (store, _) = access.find(|&(_, op)| {
+        matches!(op, Op::Store { addr, size: 4, val }
+            if displacement(ops, *addr) == Some(field) && *val as usize == next)
+    })?;
+    // Profitability only. A nearby backedge with the same base is
+    // likely to reload this pointer. Dispatch can still enter anywhere.
+    for (i, b) in r.blocks.iter().enumerate().skip(bi).take(4) {
+        for op in &b.ops {
+            if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op
+                && (i.saturating_sub(3)..=bi).contains(&(e.to as usize))
+                && matches!(b.ops[e.args[field.0 as usize] as usize], Op::Param(n) if n == field.0)
+            {
+                return Some(Link { load, store });
+            }
+        }
+    }
+    None
+}
+
+impl Lx<'_> {
+    pub(super) fn predict_link(&mut self, me: &str) {
+        let miss = self.fresh("changed");
+        let ready = self.fresh("linked");
+        let from = self.cur.clone();
+        let _ = writeln!(
+            self.body,
+            "  {me}guess = load i32, ptr %b{}_link, align 4
+  {me}hit = icmp eq i32 {me}l, {me}guess
+  br i1 {me}hit, label %{ready}, label %{miss}, !prof !5",
+            self.bi
+        );
+        self.label(miss.clone());
+        let _ = writeln!(self.body, "  br label %{ready}");
+        self.label(ready);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {me}guess, %{from} ], [ {me}l, %{miss} ]"
+        );
+    }
+}
+
 /// Return the one edge worth fully unrolling in a single-entry copy.
 pub(super) fn lookup_loop(r: &Region, entry: usize) -> Option<(B, B)> {
     byte_lookup_loop(r, entry)
