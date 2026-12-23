@@ -2473,6 +2473,63 @@ impl Lx<'_> {
         self.ops(start..ops.len(), None);
     }
 
+    // Conversion-only windows have no arithmetic to retry. Their FST and
+    // FIST operations use the rounding direction but ignore the precision.
+    // Keep each access in its original order, including any intervening
+    // store and reload of the converted integer. Only clone short runs.
+    fn conversion_window(&mut self, w: &Window) -> bool {
+        let ops = &self.r.blocks[self.bi].ops;
+        if w.range.len() > 64
+            || !w.needs_control(ops)
+            || !ops[w.range.clone()].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Param(_)
+                        | Op::Const(_)
+                        | Op::Bin(..)
+                        | Op::Load { .. }
+                        | Op::Store { .. }
+                        | Op::X87(
+                            X87::PushSt(_)
+                                | X87::PushI64(..)
+                                | X87::PushI32(_)
+                                | X87::St0F32
+                                | X87::St0I64Lo
+                                | X87::St0I64Hi
+                                | X87::St0I32
+                                | X87::St0I16
+                                | X87::Pop
+                        )
+                )
+            })
+        {
+            return false;
+        }
+        let top = self.load_state(S_FTOP);
+        let cw = self.load_state(S_FCW);
+        let _ = writeln!(
+            self.body,
+            "  %rc = and i32 {cw}, 3072
+  %ceil = icmp eq i32 %rc, 2048
+  %directed = icmp uge i32 %rc, 2048
+  %adj = sub i32 {top}, {}
+  %room = icmp ule i32 %adj, {}
+  %use = and i1 %directed, %room
+  br i1 %use, label %cast, label %general",
+            w.lower,
+            w.upper - w.lower
+        );
+        self.label("cast".into());
+        let _ = writeln!(
+            self.body,
+            "  %idx = zext i32 {top} to i64
+  %base = getelementptr double, ptr %vst, i64 %idx"
+        );
+        self.directed_copy(w, &w.outputs, &top, Precision::Double);
+        self.label("general".into());
+        true
+    }
+
     // The ordinary nearest path stays outside this outlined helper. Only
     // retry the suffix after the last guest store if a math check fails.
     fn directed_window(&mut self, w: &Window, outputs: &[V]) {
@@ -2561,7 +2618,7 @@ precision:
             Precision::DoubleCeil => "wideup",
             Precision::DoubleChop => "widechop",
             Precision::Single => "fast",
-            Precision::Double => unreachable!(),
+            Precision::Double => "convert",
         };
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
@@ -3017,6 +3074,8 @@ entry:
             self.ops(exact.start..tail.range.start, None);
             self.directed_window(&tail, &w.outputs);
             exact.start = tail.range.start;
+        } else if exact.start == w.range.start && self.conversion_window(&w) {
+            inline = true;
         }
         self.ops(exact, None);
         self.vmask = saved;

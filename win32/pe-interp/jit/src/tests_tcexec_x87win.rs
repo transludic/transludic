@@ -3071,6 +3071,87 @@ fn tc_x87_window_short_difference() {
 }
 
 #[test]
+fn tc_x87_directed_conversions() {
+    let controls = [
+        0x027f, 0x067f, 0x0a7f, 0x0e7f, 0x087f, 0x0c7f, 0x097f, 0x0d7f,
+    ];
+    let values = [
+        0.0,
+        -0.0,
+        -1.75,
+        1.25,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        1.0 + f64::EPSILON,
+        -1.0 - f64::EPSILON,
+        32767.5,
+        -32768.25,
+        2147483647.5,
+        -2147483648.25,
+        i64::MIN as f64,
+        i64::MAX as f64,
+        f64::MAX,
+        -f64::MAX,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0xfff1_2345_6789_abcd),
+    ];
+    for (native, exact) in [
+        (false, false),
+        (false, true),
+        #[cfg(target_arch = "x86_64")]
+        (true, false),
+    ] {
+        let (name, body) = case("FST and FIST in a conversion-only window", |a| {
+            a.fld(st0)?;
+            a.fst(dword_ptr(edi))?;
+            a.fist(word_ptr(edi + 4))?;
+            a.fist(dword_ptr(edi + 8))?;
+            a.fistp(qword_ptr(edi + 16))?;
+            a.fild(qword_ptr(edi + 16))?;
+            a.fstp(dword_ptr(edi + 24))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_directed_conversions",
+            vec![fun(&name, body, vec![])],
+            values.len() * controls.len() * 3,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let f = &mut ctx.cpu.fpu;
+                    f.st_top = [7, 0, 8][k / (controls.len() * values.len())];
+                    f.control = controls[k / values.len() % controls.len()];
+                    f.st.fill(values[k % values.len()]);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            native,
+            |ll| {
+                if exact {
+                    assert!(!ll.contains("\ncast:\n"));
+                    return;
+                }
+                let (guard, code) = ll.split_once("\ncast:\n").unwrap();
+                let (cast, _) = code.split_once("\ngeneral:\n").unwrap();
+                assert!(guard.contains("%use = and i1 %directed, %room"));
+                assert!(cast.contains("fptrunc double"));
+                assert!(cast.contains("sitofp i64"));
+                assert!(cast.contains(if native {
+                    "@llvm.x86.sse2.cvttsd2si64"
+                } else {
+                    "@llvm.fptosi.sat.i64.f64"
+                }));
+                // A conversion may write guest memory. Never retry a
+                // partially committed window after passing the guard.
+                assert!(!cast.contains("label %general"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_f32_roundtrip() {
     let (name, body) = case("FSTP exact single and rounding corrections", |a| {
         a.fstp(dword_ptr(edi))?;
