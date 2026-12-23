@@ -287,6 +287,7 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
 }
 
 pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
+    crate::tests_tcexec_callargs::check(name, modules);
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
