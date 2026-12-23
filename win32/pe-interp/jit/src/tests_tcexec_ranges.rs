@@ -2125,13 +2125,18 @@ fn counted_x87_scalar_add_store() {
 fn counted_dot_with_spilled_trip_count() {
     use crate::tests_tcexec_fns::Labels;
     const TABLE: u32 = DATA + 0x400;
-    for (other_delta, overwrite, resume, tables) in [
-        (false, false, false, false),
-        (true, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
+    for (saved, other_delta, overwrite, resume, tables) in [
+        (-32, false, false, false, false),
+        (-32, true, false, false, false),
+        (-32, false, true, false, false),
+        (-32, false, false, true, false),
+        (-32, false, false, false, true),
+        (-48, false, false, false, false),
+        (-40, false, false, false, false),
+        (-33, false, false, false, false),
     ] {
+        let overlap = saved == -33;
+        let counted = !other_delta && !overwrite && !overlap;
         let labels = Labels::default();
         let cases = labels.clone();
         let (name, body) = case("two input streams and a memory countdown", move |a| {
@@ -2173,23 +2178,27 @@ fn counted_dot_with_spilled_trip_count() {
             a.mov(dword_ptr(ebp - 36), edi)?;
             a.lea(ecx, ptr(edx + 36))?;
             a.lea(eax, ptr(esi + 32))?;
-            a.mov(dword_ptr(ebp - 32), if other_delta { edi } else { ebx })?;
+            a.mov(dword_ptr(ebp + saved), if other_delta { edi } else { ebx })?;
             a.jmp(again)?;
             a.set_label(&mut reload)?;
-            a.mov(ebx, dword_ptr(ebp - 32))?;
+            a.mov(ebx, dword_ptr(ebp + saved))?;
             a.set_label(&mut again)?;
             a.fld(dword_ptr(eax - 16))?;
             a.add(eax, 32)?;
             a.fmul(dword_ptr(ecx - 20))?;
             a.add(ecx, 32)?;
             a.faddp(st4, st0)?;
-            a.fld(dword_ptr(ebx + eax - 32))?;
+            if saved == -32 {
+                a.fld(dword_ptr(ebx + eax - 32))?;
+            } else {
+                a.fld(dword_ptr(eax + ebx - 32))?;
+            }
             a.mov(ebx, dword_ptr(ebp - 36))?;
             a.fmul(dword_ptr(eax - 32))?;
             a.dec(ebx)?;
             a.mov(dword_ptr(ebp - 36), ebx)?;
             if overwrite {
-                a.mov(dword_ptr(ebp - 32), ebx)?;
+                a.mov(dword_ptr(ebp + saved), ebx)?;
             }
             a.faddp(st4, st0)?;
             for (offset, reg) in [(4, st3), (8, st2), (12, st1)] {
@@ -2231,7 +2240,13 @@ fn counted_dot_with_spilled_trip_count() {
                     ctx.cpu.fpu.control = if k >= 36 { 0x0e7f } else { 0x027f };
                     ctx.cpu.regs.eax = (k / 2 % 2) as u32;
                     ctx.cpu.regs.esi = DATA;
-                    ctx.cpu.regs.edx = if k / 6 % 4 == 3 { DATA } else { DATA + 160 };
+                    // At -33 the saved difference overlaps the counter's
+                    // high byte. Keep it zero so the guest loop stays short.
+                    ctx.cpu.regs.edx = if overlap || k / 6 % 4 == 3 {
+                        DATA
+                    } else {
+                        DATA + 160
+                    };
                     let cell = [DATA + 340, DATA + 16, DATA + 181, DATA + 340][k / 6 % 4];
                     ctx.cpu.regs.ebp = cell + 36;
                     for i in 0..80 {
@@ -2251,12 +2266,9 @@ fn counted_dot_with_spilled_trip_count() {
                 if tables {
                     assert!(hot.contains("case"));
                 }
-                assert_eq!(hot.contains("streamapart"), !other_delta && !overwrite);
-                assert_eq!(
-                    hot.contains("streamoffset = phi i64"),
-                    !other_delta && !overwrite
-                );
-                if !other_delta && !overwrite {
+                assert_eq!(hot.contains("streamapart"), counted);
+                assert_eq!(hot.contains("streamoffset = phi i64"), counted);
+                if counted {
                     assert_eq!(hot.matches("z = add nuw i64 %b").count(), 2);
                     assert!(hot.contains("!alias.scope"));
                     assert!(hot.contains("!noalias"));

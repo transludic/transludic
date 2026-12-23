@@ -123,11 +123,17 @@ pub(super) fn plan(
         return None;
     }
     let indexed = indexed?;
-    let Op::Bin(Bin::Add, delta, base) = body[indexed as usize] else {
+    let Op::Bin(Bin::Add, a1, a2) = body[indexed as usize] else {
         return None;
     };
-    let (diff, d) = displacement(body, delta)?;
-    let (root, disp) = displacement(body, base)?;
+    // Either input of the indexed address can be the advancing base.
+    let left = displacement(body, a1)?;
+    let right = displacement(body, a2)?;
+    let ((root, disp), (diff, d)) = if left.0 == x {
+        (left, right)
+    } else {
+        (right, left)
+    };
     if root != x || [x, y, counter.0].contains(&diff) {
         return None;
     }
@@ -142,7 +148,9 @@ pub(super) fn plan(
     if edge.to as usize != i
         || edge.poll.is_some()
         || saved.0 != counter.0
-        || saved.1.wrapping_sub(counter.1) != 4
+        // With a common stationary base, the two dwords intersect
+        // precisely at modular offsets -3 through +3, even across zero.
+        || saved.1.wrapping_sub(counter.1).unsigned_abs() < 4
         || ![x, y, counter.0]
             .into_iter()
             .all(|k| unchanged(reload, edge, k))
