@@ -882,37 +882,51 @@ fn tc_dos_stack_switch() {
 }
 
 /// 16-bit addressing in 32-bit code (Intel SDM vol. 2, table 2-1; vol. 1, 3.7.5): base + index
-/// + displacement modulo 64 KB, then the segment's base.
-#[test]
-fn tc_dos_addr16() {
-    if !alone("tc_dos_addr16") {
-        return;
-    }
+/// + displacement modulo 64 KB, then the segment's base. `sum` is bx + si.
+fn addr16(name: &str, interp: bool, (base, index): (u32, u32), sum: u32) {
     run(
-        "tc_dos_addr16",
-        true,
-        one(case("es:[bx+si+d]", |a| {
+        name,
+        interp,
+        one(case("es:[bx+si+d]", move |a| {
             a.mov(eax, SEL_ES as i32)?;
             a.mov(es, ax)?;
-            a.mov(ebx, 0xdead_8010u32 as i32)?;
-            a.mov(esi, 0xbeef_8000u32 as i32)?;
+            a.mov(ebx, base as i32)?;
+            a.mov(esi, index as i32)?;
             a.mov(ecx, dword_ptr(bx + si + 4).es())?;
             a.mov(byte_ptr(bx + si).es(), 0x3c)?;
             a.ret()
         })),
         |_, _| dos::set_seg_base(SEL_ES, DATA),
-        &|_, _, p, e| {
+        &move |_, _, p, e| {
             let mut bad = Vec::new();
             want(
                 &mut bad,
                 "load",
                 e.out.regs[ECX],
-                get(&p.mem, DATA + 0x14, 4),
+                get(&p.mem, DATA + sum + 4, 4),
             );
-            want(&mut bad, "store", e.mem(DATA + 0x10, 1), 0x3c);
+            want(&mut bad, "store", e.mem(DATA + sum, 1), 0x3c);
             bad
         },
     );
+}
+
+/// The registers' low halves alone count.
+#[test]
+fn tc_dos_addr16() {
+    if alone("tc_dos_addr16") {
+        addr16("tc_dos_addr16", true, (0xdead_0110, 0xbeef_0020), 0x130);
+    }
+}
+
+/// The sum wraps at 64 KB. Not compared with the interpreter, whose protected-mode addresses
+/// don't (runtime interp_isa.rs `ea`: only lea's offset and real mode wrap).
+#[test]
+fn tc_dos_addr16_wraps() {
+    if alone("tc_dos_addr16_wraps") {
+        let at = (0xdead_8010, 0xbeef_8000);
+        addr16("tc_dos_addr16_wraps", false, at, 0x10);
+    }
 }
 
 // ---- Far control transfers and the flags across calls.
