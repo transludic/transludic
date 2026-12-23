@@ -4490,11 +4490,24 @@ windows:"#,
         let _ = writeln!(entry, "  br label %b0");
         incoming.entry(0).or_default().push(("entry".into(), eargs));
     } else {
-        // Separate the normal call from the resume switch in mixed
-        // routines with independent scalar and SIMD paths. The common
-        // entry can then bypass the switch's XMM and GPR shuffles.
+        // A large jump table otherwise needs two dispatches on every
+        // ordinary call: a sparse search for the initial guest PC, then
+        // the actual switch. Leave the full search to trampoline resumes.
+        // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
-        let dispatch = if split_xmm {
+        let big_switch = tc.is_some()
+            && !r.split
+            && !matches!(mode, EntryMode::OtherEntry { .. })
+            && entries.len() >= 128
+            && entries[0] == (r.pc, 0)
+            && r.blocks.iter().any(|b| {
+                b.ops
+                    .iter()
+                    .filter(|op| matches!(op, Op::BrIf(_, Target::Block(_))))
+                    .nth(31)
+                    .is_some()
+            });
+        let dispatch = if split_xmm || big_switch {
             let _ = writeln!(
                 entry,
                 "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b0, label %resume, !prof !5\nresume:",

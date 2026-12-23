@@ -3330,6 +3330,15 @@ fn tc_jump_table_large_call() {
         &Default::default(),
     );
     assert!(ll.contains("call i64 @t_2000"));
+    assert!(ll.contains("%primary = icmp eq i32 %pc_in, 4096"));
+    let resume = ll
+        .split_once("resume:\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert!(resume.contains("switch i32 %pc_in") && !resume.contains("label %b0 "));
     let Some(m) = load_modules(
         &[
             &ll,
@@ -3341,16 +3350,21 @@ fn tc_jump_table_large_call() {
     ) else {
         return;
     };
-    for (limit, index, redirect, target) in [
-        (3, 0, 0, DONE),
-        (3, 510, 0, DONE),
-        (3, 511, 0, DONE),
-        (3, 511, DONE - 4, DONE - 4),
-        (2, 511, 0, LEAF),
-        (0, 511, 0, LEAF),
+    let last = CODE + 8 + 511 * 4;
+    for (entry, limit, index, redirect, target) in [
+        (CODE, 3, 0, 0, DONE),
+        (CODE, 3, 510, 0, DONE),
+        (CODE, 3, 511, 0, DONE),
+        (CODE, 3, 511, DONE - 4, DONE - 4),
+        (CODE, 2, 511, 0, LEAF),
+        (CODE, 0, 511, 0, LEAF),
+        // Resume directly at an arm, bypassing both the STC and the jump.
+        (last - 4, 3, 0, 0, DONE),
+        (last, 3, 0, DONE - 4, DONE - 4),
+        (last, 0, 0, 0, LEAF),
     ] {
         unsafe { *m.limit = limit };
-        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+        assert!(!check_linked_call(&mut ctx, &m, entry, target, |ctx| {
             ctx.cpu.regs.ecx = index;
             ctx.cpu.regs.eax = u32::MAX - 1;
             ctx.cpu.regs.edx = 3;
