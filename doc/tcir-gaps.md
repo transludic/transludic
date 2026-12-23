@@ -6,6 +6,28 @@ Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource progra
 
 The [paired trials and hot-function comparisons](tcir-gaps/recent-codegen.md) isolate later changes.
 
+## Full sweep at eeb5a9cb8 with engines at 37330ce33
+
+The three comparable game engines account for the entire weighted arithmetic mean gap against VC 7.1. At the one-million-cycle cutoff, the 107 suite programs alone measured **0.9996× AM and 0.8987× GM**. The engines measured **1.3656× AM and 1.3644× GM**. Giving each engine ten times the weight of a suite program brings the combined VC arithmetic mean to **1.0797×**. The target is 1.0×.
+
+| Reference | At least 1M cycles | Slower | AM / GM | All positive pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 111 | 0 | 0.7433 / 0.7082 | 132 | 4 | 0.7436 / 0.6250 |
+| VC 7.1 | 110 | 52 | 1.0797 / 0.9848 | 131 | 68 | 1.1846 / 0.9322 |
+| Clang 21 | 87 | 64 | 2.1724 / 1.5276 | 106 | 74 | 2.0361 / 1.1580 |
+
+| Engine | IR / Rust | IR / VC 7.1 | Warm IR runs |
+|---|---:|---:|---:|
+| Quake III | 0.8162 | 1.4472 | 5 |
+| Quake C | 0.6064 | 1.3228 | 8 |
+| Doom 3 SIMD | 0.3463 | 1.3268 | 3 |
+
+The four short Rust losses were C hello (1.445×), GESUMMV (1.235×), MVT (1.045×) and BiCG (1.040×). C hello retained just 57,256 IR cycles and 39,627 Rust cycles after subtracting startup. With startup included, IR was faster on hello and the other three ratios were 1.039×, 1.004× and 1.005× respectively.
+
+The X1 used CPU 3 for the 132 suite programs, the IR engines and the Rust engines. The VC engine controls use the existing CPU 2 measurements. Each suite measurement used five warm runs after discarding round zero. Each ratio divides the median warm user cycles less the corresponding median startup by the reference measured the same way. The cutoff applies to both sides. [Quake assembly](tcir-gaps/asm-precision.md) has different image hashes across implementations and is excluded from the matched scores. Clang covers the suite only. The self-calibrating flops driver failed an output check and is excluded, as are the two object-instantiation cases.
+
+Regenerate the [scores](tcir-gaps/eeb5a9cb8/scores.tsv) and [program rankings](tcir-gaps/eeb5a9cb8/programs.tsv) from the [raw samples](tcir-gaps/eeb5a9cb8/samples.tsv) with `python3 doc/tcir-gaps/rank.py eeb5a9cb8`. The `matched` and `matched_positive` rows give the two views above. The `ranked` and `all_positive` rows include diagnostic comparisons with different outputs.
+
 ## Full sweep at cbaad7324
 
 With matching outputs and at least one million cycles on both sides, 17 programs trailed Rust, down from 33 at `024b26c4c`. The largest gap was 7.0% in Whetstone. VC 7.1 still leads by both weighted means. Quake III, Quake C and Doom 3 SIMD accounted for 0.112 of the 0.183 excess arithmetic mean against VC. Each engine has weight 10 and each suite program has weight 1.
