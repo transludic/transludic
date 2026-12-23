@@ -103,6 +103,58 @@ fn spin_wide_sum() {
             ..Hooks::none()
         },
         false,
-        |ll| assert_eq!(ll.matches("_widedelta = phi i64").count(), n),
+        |ll| {
+            assert_eq!(ll.matches("_widedelta = phi i64").count(), n);
+            assert_eq!(ll.matches("_wideskip = select i1").count(), n);
+        },
+    );
+}
+
+#[test]
+fn spin_wide_shared_counter() {
+    let mut cases = Vec::new();
+    for extra in [false, true] {
+        cases.push(Fun {
+            spin: Some((false, 2)),
+            ..fun(
+                "wide sum after an earlier spin loop",
+                b(move |a| {
+                    let mut prefix = a.create_label();
+                    let mut again = a.create_label();
+                    a.mov(ecx, 4095)?;
+                    a.set_label(&mut prefix)?;
+                    a.dec(ecx)?;
+                    a.jnz(prefix)?;
+                    a.mov(ecx, 4100)?;
+                    a.set_label(&mut again)?;
+                    a.add(ebx, -3)?;
+                    a.adc(eax, 0)?;
+                    if extra {
+                        a.mov(edx, ebx)?;
+                    }
+                    a.dec(ecx)?;
+                    a.jnz(again)?;
+                    a.ret()
+                }),
+                vec![],
+            )
+        });
+    }
+    check_ir(
+        "spin_wide_shared_counter",
+        cases,
+        4,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.eax = [u32::MAX, 0, 1, 0x7fff_ffff][k];
+                ctx.cpu.regs.ebx = [0, 12300, u32::MAX, 12301][k];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(ll.matches("_widedelta = phi i64").count(), 2);
+            assert_eq!(ll.matches("_wideskip = select i1").count(), 1);
+        },
     );
 }

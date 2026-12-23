@@ -4779,7 +4779,7 @@ windows:"#,
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
         let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
         for k in 0..NP {
-            if wide.as_ref().is_some_and(|w| w.parts.contains(&k)) {
+            if wide.as_ref().is_some_and(|w| w.replaces(k)) {
                 continue;
             }
             if k == P_FLAGS as usize
