@@ -25,7 +25,14 @@ fn scalar(op: &Op) -> bool {
 /// and helpers that could observe the Context. The scalar x87 rounding
 /// helper takes only numeric operands and cannot inspect the call stack.
 pub(super) fn eligible(r: &Region) -> bool {
-    if r.split || r.blocks.len() > 8 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+    // Allow a few more scalar branches within the same budget as a
+    // small loop helper. Keep x87 and vector expansion bounded as before.
+    if r.split
+        || r.blocks.len() > GUARDED_BLOCKS
+        || (r.blocks.len() > 8
+            && (vec_mask(r) != 0 || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 384))
+        || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
+    {
         return false;
     }
     let mut returns = false;
@@ -65,6 +72,12 @@ const GUARDED_BLOCKS: usize = 10;
 /// call with a continuation, an independent RET path and forward edges.
 /// Only the nested call can observe its inlined caller's depth.
 pub(super) fn guarded(r: &Region) -> bool {
+    guarded_body(r, false)
+}
+
+/// A direct tail jump can dispatch through the runtime. Such helpers
+/// need a real depth frame and full exit handling even when inlined.
+pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
     if r.split || r.blocks.len() > GUARDED_BLOCKS {
         return false;
     }
@@ -94,6 +107,10 @@ pub(super) fn guarded(r: &Region) -> bool {
                 Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
                     returns |= bypass[i];
                 }
+                Op::Br(Target::Out(x))
+                    if allow_tail
+                        && x.kind == EXIT_JUMP
+                        && matches!(b.ops[x.pc as usize], Op::Const(t) if t != r.pc) => {}
                 Op::Call(c)
                     if !call
                         && c.cont.is_some_and(|to| to as usize > i)
@@ -132,7 +149,8 @@ fn wrapper_target(r: &Region) -> Option<u32> {
     .then_some(pc)
 }
 
-/// Clone at most two wrappers followed by one small eligible leaf.
+/// Inline short wrapper chains under a combined operation budget. A
+/// hard depth limit also bounds chains made of tiny forwarding stubs.
 /// Require the whole chain to resolve, excluding cycles and side entries.
 fn wrappers<'a>(
     caller: &Region,
@@ -141,9 +159,11 @@ fn wrappers<'a>(
 ) -> Option<Vec<&'a Region>> {
     let mut pc = wrapper_target(caller)?;
     let mut chain = Vec::new();
-    for _ in 0..3 {
+    let mut budget = 1024usize;
+    for _ in 0..8 {
         let &r = by_pc.get(&pc)?;
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        budget = budget.checked_sub(cost)?;
         if pc == caller.pc || r.pc != pc || cost > 224 || resolve(pc) != Some(format!("tcc_{pc:x}"))
         {
             return None;
@@ -166,6 +186,7 @@ pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
+    exact: bool,
 ) -> Vec<&'a Region> {
     if caller.blocks.len() > 384 {
         return Vec::new();
@@ -206,6 +227,7 @@ pub(super) fn select<'a>(
     let mut candidates = Vec::new();
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
+    let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
     for (pc, blocks) in sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
@@ -213,50 +235,123 @@ pub(super) fn select<'a>(
             continue;
         }
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        let looped = blocks
+            .iter()
+            .any(|i| back_edges.iter().any(|range| range.contains(i)));
         // DivError and register reloads inflate a two-limb divide
         // helper, but LLVM can remove most of them from a chain of
-        // divisions. Count the full cost and clone at most four sites.
+        // divisions or a loop over digits. A single loop site costs
+        // only one copy, even in a larger caller.
         if !caller.split
-            && caller.blocks.len() <= 128
-            && (2..=4).contains(&n)
+            && ((caller.blocks.len() <= 128 && (2..=4).contains(&n)) || (n == 1 && looped))
             && cost <= 896
             && division::inline_pair(r)
         {
-            budget = 4 * 896;
+            budget = budget.max(n * cost);
             candidates.push((n, cost, false, r));
             continue;
         }
         if r.blocks.len() > GUARDED_BLOCKS || cost > 512 {
             continue;
         }
-        if caller.split || caller.blocks.len() > 128 {
-            // Large dispatchers may call one helper from many cases.
-            // Permit just the majority direct target, with a separate
-            // expansion bound. Never clone a split callee or a sibling:
-            // a sibling entry may inherit flags from this chunk.
-            if n >= 8
-                && n * 2 > direct_calls
-                && cost <= 256
-                && n * cost <= 32768
-                && vec_mask(r) == 0
-                && eligible(r)
-                && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
-            {
-                return vec![r];
-            }
+        // A loop unrolled around a small helper can exhaust the normal
+        // clone budget even in a modest caller. Apply the same bound as
+        // large dispatchers: clone only the majority direct target.
+        // Never clone split callees or siblings that can inherit flags.
+        let restricted = caller.split || caller.blocks.len() > 128;
+        if (restricted || n * cost > budget)
+            && n >= 8
+            && n * 2 > direct_calls
+            && cost <= 256
+            && n * cost <= 32768
+            && vec_mask(r) == 0
+            && eligible(r)
+            && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+        {
+            return vec![r];
+        }
+        if restricted {
             continue;
         }
-        let conditional = blocks
-            .iter()
-            .any(|i| back_edges.iter().any(|range| range.contains(i)))
-            && guarded(r);
+        // Tiny FLDCW helpers in math libraries often reload the word
+        // immediately after the caller stored it. Keep the ordinary
+        // frame and control-word notice. Inlining makes the store
+        // visible to the load even when the call has a single site.
+        if !exact
+            && !r.split
+            && cost <= 96
+            && vec_mask(caller) & TC_X87 != 0
+            && r.entries.iter().any(|&(p, _)| p == r.pc)
+            && let [b] = r.blocks.as_slice()
+            && let Some((Op::Br(Target::Out(exit)), prefix)) = b.ops.split_last()
+            && exit.kind == EXIT_RET
+            && prefix
+                .iter()
+                .any(|op| matches!(op, Op::StoreState(S_FCW, _)))
+            && prefix.iter().all(|op| {
+                !matches!(op, Op::X87(_))
+                    && (scalar(op)
+                        || matches!(
+                            op,
+                            Op::StoreState(S_FCW | S_FCWNOTE, _) | Op::LoadState(S_FCWNOTE)
+                        ))
+            })
+        {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
+        let conditional = looped && guarded_body(r, n >= 2);
+        // A small rounding helper can read the control word set up
+        // by the caller. Keep its full-stack case behind the TOP guard.
+        if !exact
+            && n == 1
+            && cost <= 48
+            && vec_mask(caller) & TC_X87 != 0
+            && let [b] = r.blocks.as_slice()
+            && b.ops
+                .iter()
+                .any(|op| matches!(op, Op::X87(X87::Un(FUn::Round))))
+            && eligible(r)
+        {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
+        // A recursive loop can call one helper to update an object and
+        // another to undo the update. Keep the guest registers visible
+        // across both calls, including helpers with their own short loops.
+        if recursive && looped && n == 1 && cost <= 384 && vec_mask(r) == 0 && eligible(r) {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
+        // A single call site inside a loop can execute many times. Keep
+        // the clone budget small and require a terminal arithmetic window
+        // whose exact path stays in its own cold function.
+        let math_loop = !exact
+            && n == 1
+            && looped
+            && caller.blocks.len() <= 48
+            && cost <= 96
+            && x87win::arithmetic_leaf(r);
         let single = chain && r.blocks.len() == 1;
-        if !conditional && ((calls < 2 && !single) || !eligible(r)) {
+        // A small scan can feed another loop (e.g. hash then probe).
+        // Forward its live-outs even when the call precedes the loop.
+        // Limit this to a single integer leaf in a modest caller.
+        let loop_helper = calls == 1
+            && !back_edges.is_empty()
+            && caller.blocks.len() <= 48
+            && cost <= 256
+            && vec_mask(r) == 0
+            && r.blocks.iter().enumerate().any(|(i, b)| {
+                b.ops.iter().any(|op| {
+                    matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to as usize <= i)
+                })
+            });
+        if !conditional && ((calls < 2 && !single && !math_loop && !loop_helper) || !eligible(r)) {
             continue;
         }
         let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
         // A lone x87 target also brings its outlined slow path.
-        if n > 1 || small || (single && cost <= 96) {
+        if n > 1 || small || math_loop || loop_helper || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
     }
@@ -284,7 +379,7 @@ pub(super) fn select<'a>(
 /// A private frame lets SROA forward a pure leaf's outputs to the
 /// continuation. Transfer-loop callbacks also have room for x87 state.
 /// Exclude callers with implicit register observers.
-pub(super) fn forwardable(r: &Region, leaves: &[&Region], callback: bool) -> Vec<u32> {
+pub(super) fn forwardable(r: &Region, leaves: &[&Region], with_x87: bool) -> Vec<u32> {
     if leaves.is_empty()
         || leaves.iter().any(|l| l.pc == r.pc)
         || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
@@ -300,7 +395,7 @@ pub(super) fn forwardable(r: &Region, leaves: &[&Region], callback: bool) -> Vec
     }
     leaves
         .iter()
-        .filter(|l| (vec_mask(l) == 0 || callback && vec_mask(l) == TC_X87) && eligible(l))
+        .filter(|l| (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && eligible(l))
         .map(|l| l.pc)
         .collect()
 }
@@ -366,8 +461,9 @@ impl Lx<'_> {
             && self
                 .indirect
                 .iter()
+                .chain(self.leaves.iter())
                 .any(|r| r.pc == pc && vec_mask(r) == TC_X87);
-        let mask = TC_X87 | (8 << TC_DEPTH);
+        let mask = TC_X87 | (8 << TC_DEPTH) | (self.vmask & TC_CHECK_CW);
         if scratch {
             vec_copy_frame(
                 &mut self.body,
@@ -389,6 +485,8 @@ impl Lx<'_> {
         if leaf {
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
+            // tcir_finish can resume guest execution using the real CPU.
+            assert!(!self.private_regs);
             self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
             let slow = self.fresh("finish");
             let _ = writeln!(
@@ -529,4 +627,354 @@ impl Lx<'_> {
         );
         Some(())
     }
+}
+
+/// An edge passes a flag expression to a call or division block.
+/// Carry the original flag word instead, then reconstruct the expression
+/// after the PHIs. LLVM can now sink it to a failed call or divide guard.
+pub(super) struct LateFlags {
+    pub(super) returning: bool,
+    edge: String,
+    source: usize,
+    input: Option<String>,
+    masked: Option<String>,
+    back: Edge,
+    code: String,
+}
+
+impl LateFlags {
+    pub(super) fn cold_copy(&self, out: &mut String, r: &Region, i: usize) {
+        let ops = &r.blocks[self.source].ops;
+        out.push_str(
+            &replay(ops, &self.back, self.input.is_some(), &format!("_cold{i}"))
+                .unwrap()
+                .0,
+        );
+    }
+
+    pub(super) fn emit(
+        &self,
+        out: &mut String,
+        bi: usize,
+        inc: &[(String, Vec<String>)],
+        shared: bool,
+    ) {
+        let mut raw = Vec::new();
+        let mut edges = Vec::new();
+        for (from, args) in inc {
+            let replay = from == &self.edge;
+            let value = if replay {
+                format!("%b{}_p{P_FLAGS}", self.source)
+            } else {
+                args[P_FLAGS as usize].clone()
+            };
+            raw.push(format!("[ {value}, %{from} ]"));
+            edges.push(format!("[ {replay}, %{from} ]"));
+        }
+        let _ = writeln!(
+            out,
+            "  %b{bi}_raw = phi i32 {}\n  %b{bi}_back = phi i1 {}",
+            raw.join(", "),
+            edges.join(", ")
+        );
+        if let Some(masked) = &self.masked {
+            let args = inc
+                .iter()
+                .map(|(from, args)| {
+                    let v = if from == &self.edge {
+                        masked
+                    } else {
+                        &args[P_FLAGS as usize]
+                    };
+                    format!("[ {v}, %{from} ]")
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  %b{bi}_preserved = phi i32 {}", args.join(", "));
+        }
+        if let Some(input) = &self.input {
+            let args = inc
+                .iter()
+                .map(|(from, _)| {
+                    let v = if from == &self.edge {
+                        input.as_str()
+                    } else {
+                        "0"
+                    };
+                    format!("[ {v}, %{from} ]")
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  %b{bi}_saved = phi i32 {}", args.join(", "));
+        }
+        if shared {
+            out.push_str(&self.code);
+        }
+    }
+}
+
+/// A common epilogue can inherit the last comparison from its
+/// predecessor. Defer it only if the flag parameter reaches RET
+/// unchanged and nothing in the epilogue reads it first.
+fn returns_flags(ops: &[Op]) -> bool {
+    let Some((Op::Br(Target::Out(x)), prefix)) = ops.split_last() else {
+        return false;
+    };
+    let flags = |v: V| matches!(ops[v as usize], Op::Param(P_FLAGS));
+    x.kind == EXIT_RET
+        && flags(x.state[P_FLAGS as usize])
+        && !flags(x.pc)
+        && !x.state[..P_FLAGS as usize].iter().copied().any(flags)
+        && prefix.iter().all(|op| {
+            let mut ok = scalar(op);
+            x87win::inputs(op, |v| ok &= !flags(v));
+            ok
+        })
+}
+
+/// A common LEAVE/RET can join arithmetic flags from different paths in
+/// an x87 conversion helper. Give an arithmetic predecessor its own small
+/// epilogue so LLVM can sink its flags past the return-PC check. Keep the
+/// block boundary (and the x87 flush) and every guest load in order.
+pub(super) fn split_returns(r: &Region) -> Option<Region> {
+    if vec_mask(r) != TC_X87 || !eligible(r) {
+        return None;
+    }
+    let mut incoming = vec![0; r.blocks.len()];
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+            incoming[e.to as usize] += 1;
+        }
+    }
+    let mut expanded = None;
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let Some(Op::Br(Target::Block(e))) = b.ops.last() else {
+            continue;
+        };
+        let to = e.to as usize;
+        if to <= bi
+            || incoming[to] <= 1
+            || !matches!(
+                b.ops[e.args[P_FLAGS as usize] as usize],
+                Op::Bin(Bin::Or, ..)
+            )
+        {
+            continue;
+        }
+        let end = &r.blocks[to];
+        if end.ops.len() > 24
+            || !returns_flags(&end.ops)
+            || !end.ops[..end.ops.len() - 1].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Const(_)
+                        | Op::Param(_)
+                        | Op::Bin(Bin::Add | Bin::Sub, ..)
+                        | Op::Load { .. }
+                )
+            })
+        {
+            continue;
+        }
+        let copy = expanded.get_or_insert_with(|| r.clone());
+        let id = copy.blocks.len() as B;
+        let Some(Op::Br(Target::Block(edge))) = copy.blocks[bi].ops.last_mut() else {
+            unreachable!()
+        };
+        edge.to = id;
+        copy.blocks.push(end.clone());
+        incoming[to] -= 1;
+    }
+    expanded
+}
+
+impl Lx<'_> {
+    pub(super) fn delay_flags(&mut self, e: &Edge, args: &[String]) {
+        let to = e.to as usize;
+        if self.tail.is_some() || self.late.contains_key(&to) || e.poll.is_some() {
+            return;
+        }
+        let target = &self.r.blocks[to].ops;
+        let passed_flags = |v: V| matches!(target[v as usize], Op::Param(P_FLAGS));
+        // Forward edges are registered before the exit is emitted.
+        // Other entries and alternate predecessors supply a full word.
+        let returning = to > self.bi
+            && self.guarded_return
+            && self.integer_leaf
+            && self.r.blocks.len() >= 3
+            && returns_flags(target);
+        // Forward callbacks need incoming flags only on a depth failure
+        // or a miss in the dispatch cache.
+        let forward = to > self.bi && self.flag_callbacks.get(to) == Some(&true);
+        if to >= self.bi && !returning && !forward {
+            return;
+        }
+        let masked_exit = returning || self.div_merges.contains(&to);
+        if !masked_exit && !forward {
+            let Some(Op::Call(c)) = target.last() else {
+                return;
+            };
+            let inline = match target[c.exit.pc as usize] {
+                Op::Const(pc) => self.leaves.iter().any(|l| l.pc == pc && eligible(l)),
+                _ => self.private_callbacks.get(to).copied().flatten() == Some(self.bi as B),
+            };
+            if !self.can_forward || !inline || !passed_flags(c.exit.state[P_FLAGS as usize]) {
+                return;
+            }
+        }
+        if !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned()) {
+            return;
+        }
+        if let Some((code, input)) =
+            replay(&self.r.blocks[self.bi].ops, e, masked_exit || forward, "")
+        {
+            // Mask before the PHI so InstCombine can remove bits set by
+            // the comparison. A handler can change every bit on resume.
+            let masked = masked_exit.then(|| {
+                let value = format!("%{}", self.fresh("preserved"));
+                let keep = if returning {
+                    self.return_flags_mask()
+                } else {
+                    !division::ARITHMETIC_FLAGS as i32
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  {value} = and i32 {}, {}",
+                    args[P_FLAGS as usize], keep
+                );
+                value
+            });
+            self.late.insert(
+                to,
+                LateFlags {
+                    returning,
+                    edge: self.cur.clone(),
+                    source: self.bi,
+                    input: input.map(|v| self.val(v)),
+                    masked,
+                    back: e.clone(),
+                    code,
+                },
+            );
+        }
+    }
+}
+
+/// Clone only pure integer operations with defined results on every
+/// incoming edge. Loads are never repeated: every nonconstant input must
+/// be carried by the edge. A loop testing against a memory operand
+/// may need one additional PHI for the value read before the branch.
+fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, Option<V>)> {
+    // A full CMP materializes five flags in about 20 operations. The
+    // slice at a looped call can span two instructions: a DEC after
+    // stack cleanup preserves ADD's carry. The other ADD flags fall out
+    // once LLVM sees the mask.
+    let max_ops = if allow_load { 32 } else { 48 };
+    let mut input = None;
+    let flags = e.args[P_FLAGS as usize];
+    if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
+        return None;
+    }
+    let prefix = format!("%b{}", e.to);
+
+    let mut code = String::new();
+    let mut used = vec![flags];
+    let mut copy = std::collections::BTreeSet::new();
+    let mut names = HashMap::new();
+    while let Some(v) = used.pop() {
+        if names.contains_key(&v) {
+            continue;
+        }
+        let name = if let Op::Const(x) = ops[v as usize] {
+            (x as i32).to_string()
+        } else if let Some(k) = e.args[..P_FLAGS as usize].iter().position(|&x| x == v) {
+            format!("{prefix}_p{k}")
+        } else if matches!(ops[v as usize], Op::Param(P_FLAGS)) {
+            format!("{prefix}_raw")
+        } else if allow_load && input.is_none() && matches!(ops[v as usize], Op::Load { .. }) {
+            input = Some(v);
+            format!("{prefix}_saved")
+        } else if let Op::Param(k) = ops[v as usize] {
+            // A loop counter or argument cleanup carries the new value,
+            // while carry/overflow also use the old one. Invert a constant
+            // add or subtract modulo 2^32.
+            let Op::Bin(op @ (Bin::Sub | Bin::Add), a, b) = ops[e.args[k as usize] as usize] else {
+                return None;
+            };
+            let Op::Const(delta) = ops[b as usize] else {
+                return None;
+            };
+            if a != v {
+                return None;
+            }
+            let delta = if op == Bin::Sub {
+                delta
+            } else {
+                delta.wrapping_neg()
+            };
+            let name = format!("{prefix}{tag}_old{v}");
+            let _ = writeln!(code, "  {name} = add i32 {prefix}_p{k}, {}", delta as i32);
+            name
+        } else {
+            if copy.len() >= max_ops {
+                return None;
+            }
+            match ops[v as usize] {
+                Op::Bin(_, a, b) => used.extend([a, b]),
+                Op::Popcnt(x) | Op::Eqz(x) => used.push(x),
+                _ => return None,
+            }
+            copy.insert(v);
+            format!("{prefix}{tag}_late{v}")
+        };
+        names.insert(v, name);
+    }
+    if copy.len() < 8 {
+        return None;
+    }
+    for v in copy {
+        let me = &names[&v];
+        let x = |v| &names[&v];
+        use Bin::*;
+        match ops[v as usize] {
+            Op::Bin(k, a, b) => {
+                let op = match k {
+                    Eq => "eq",
+                    Ne => "ne",
+                    LtU => "ult",
+                    Add => "add",
+                    Sub => "sub",
+                    Xor => "xor",
+                    Or => "or",
+                    And => "and",
+                    Shl if matches!(ops[b as usize], Op::Const(0..=31)) => "shl",
+                    _ => return None,
+                };
+                let (a, b) = (x(a), x(b));
+                if matches!(k, Eq | Ne | LtU) {
+                    let _ = writeln!(
+                        code,
+                        "  {me}c = icmp {op} i32 {a}, {b}\n  {me} = zext i1 {me}c to i32"
+                    );
+                } else {
+                    let _ = writeln!(code, "  {me} = {op} i32 {a}, {b}");
+                }
+            }
+            Op::Eqz(a) => {
+                let _ = writeln!(
+                    code,
+                    "  {me}c = icmp eq i32 {}, 0\n  {me} = zext i1 {me}c to i32",
+                    x(a)
+                );
+            }
+            Op::Popcnt(a) => {
+                let _ = writeln!(code, "  {me} = call i32 @llvm.ctpop.i32(i32 {})", x(a));
+            }
+            _ => return None,
+        }
+    }
+    let _ = writeln!(
+        code,
+        "  {prefix}{tag}_p{P_FLAGS} = select i1 {prefix}_back, i32 {}, i32 {prefix}_raw",
+        names[&flags]
+    );
+    Some((code, input))
 }

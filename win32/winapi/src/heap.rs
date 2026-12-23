@@ -133,6 +133,14 @@ pub fn pool_stats() -> (u32, usize) {
     (pool.iter().map(|r| r.end - r.start).sum(), pool.len())
 }
 
+/// Result of validating a block. A regular segment block carries the
+/// header already read by the validator. Other blocks have their own
+/// allocation records (the big-block map or an LFH group).
+enum LiveBlock {
+    Regular(u32),
+    Other,
+}
+
 impl Heap {
     /// A heap of one fixed range (no growth).
     pub fn new(addr: u32, size: u32) -> Self {
@@ -234,7 +242,10 @@ impl Heap {
     /// `alloc`, or None when the heap is full and can't grow (malloc's NULL): from an LFH group
     /// when the LFH serves the size (heap/lfh.rs), otherwise from the free list.
     pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
-        if let Some(addr) = self.lfh_alloc(mem, size) {
+        // lfh_count sets compatibility 2 when it enables the first bin.
+        if self.compat.get() == 2
+            && let Some(addr) = self.lfh_alloc(mem, size)
+        {
             return Some(addr);
         }
         let addr = self.backend_alloc(mem, size)?;
@@ -243,6 +254,7 @@ impl Heap {
     }
 
     /// A block from the free list (growing the heap if need be), or a big block.
+    #[inline]
     fn backend_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         if self.grow != 0 && size >= BIG {
             return self.alloc_big(mem, size);
@@ -253,6 +265,11 @@ impl Heap {
         if self.grow == 0 {
             return None;
         }
+        self.grow_segment(mem, size)
+    }
+
+    #[cold]
+    fn grow_segment(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
         let need = size.checked_add(4 + 2 * ALIGN)?;
@@ -352,9 +369,10 @@ impl Heap {
     /// Whether `addr` can be a block of this heap: a big block's address, or one whose header
     /// (the 4 bytes before it) is in a segment. Checked before a block's header is trusted.
     pub fn owns(&self, addr: u32) -> bool {
-        if self.big.borrow().contains_key(&addr) {
-            return true;
-        }
+        self.big.borrow().contains_key(&addr) || self.in_segment(addr)
+    }
+
+    fn in_segment(&self, addr: u32) -> bool {
         addr >= 4
             && self
                 .segments
@@ -366,24 +384,33 @@ impl Heap {
     /// Whether `addr` is a block of this heap that is allocated now: owned (`owns`), and neither
     /// waiting in a bin nor inside a free range (a freed block's address, issue 1409).
     pub fn is_live(&self, mem: &Memory, addr: u32) -> bool {
+        self.live_block(mem, addr).is_some()
+    }
+
+    fn live_block(&self, mem: &Memory, addr: u32) -> Option<LiveBlock> {
         if self.big.borrow().contains_key(&addr) {
-            return true;
+            return Some(LiveBlock::Other);
         }
         if let Some(live) = self.lfh_is_live(addr) {
-            return live;
+            return live.then_some(LiveBlock::Other);
         }
-        if !self.owns(addr) {
-            return false;
+        if !self.in_segment(addr) {
+            return None;
         }
         let at = addr.wrapping_sub(4);
-        if mem.read::<u32>(at) & BINNED != 0 {
-            return false;
+        let header = mem.read::<u32>(at);
+        if header & BINNED != 0 {
+            return None;
         }
         let f = self.freelist.borrow();
         let i = f.nodes.partition_point(|n| n.addr <= at);
-        !i.checked_sub(1)
+        if i.checked_sub(1)
             .and_then(|j| f.nodes.get(j))
             .is_some_and(|n| n.range().contains(&at))
+        {
+            return None;
+        }
+        Some(LiveBlock::Regular(header))
     }
 
     /// Whether `addr` is in one of the LFH's groups (tests).
@@ -426,7 +453,11 @@ impl Heap {
     pub fn stats(&self) -> (u32, u32, u32) {
         let f = self.freelist.borrow();
         let free = f.nodes.iter().map(|n| n.size).sum::<u32>()
-            + f.bins.iter().map(|(s, v)| s * v.len() as u32).sum::<u32>();
+            + f.bins
+                .iter()
+                .enumerate()
+                .map(|(i, v)| i as u32 * ALIGN * v.len() as u32)
+                .sum::<u32>();
         (f.size + self.big_blocks().1, free, f.top)
     }
 
@@ -601,6 +632,21 @@ impl Heap {
         true
     }
 
+    /// HeapFree validates before freeing, with no guest code in between.
+    /// Retain the classification locally so a regular block needn't repeat
+    /// the ownership, LFH and header checks.
+    pub(crate) fn free_live(&self, mem: &mut Memory, addr: u32) -> bool {
+        match self.live_block(mem, addr) {
+            Some(LiveBlock::Regular(header)) => {
+                self.padded.borrow_mut().remove(&addr);
+                self.free_regular(mem, addr, header);
+            }
+            Some(LiveBlock::Other) => self.free(mem, addr),
+            None => return false,
+        }
+        true
+    }
+
     pub fn free(&self, mem: &mut Memory, addr: u32) {
         self.padded.borrow_mut().remove(&addr);
         if self.lfh_free(mem, addr) {
@@ -615,21 +661,25 @@ impl Heap {
             log::error!("free of addr not on heap");
             return;
         }
-        let header = mem.read::<u32>(at);
+        let header = mem.read(at);
+        self.free_regular(mem, addr, header);
+    }
+
+    fn free_regular(&self, mem: &mut Memory, addr: u32, header: u32) {
         if header & BINNED == 0 {
             // (The size it was allocated with: Wine counts a bin's frees by its block size.)
             let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
             self.lfh_count(size, false);
         }
-        self.backend_free(mem, addr);
+        self.backend_free(mem, addr, header);
     }
 
     /// Free a block of the free list's, and give back the grown segment it was the last block
     /// of.
-    fn backend_free(&self, mem: &mut Memory, addr: u32) {
+    fn backend_free(&self, mem: &mut Memory, addr: u32, header: u32) {
         let at = addr.wrapping_sub(4);
         let large = self.freelist.borrow().large.contains(&at);
-        self.freelist.borrow_mut().free(mem, addr);
+        self.freelist.borrow_mut().free_header(mem, at, header);
         self.release_empty_segment(at, large);
     }
 
@@ -718,7 +768,9 @@ impl Heap {
 #[derive(Default)]
 struct FreeList {
     nodes: Vec<FreeNode>,
-    bins: std::collections::HashMap<u32, Vec<u32>>,
+    /// Exact block size divided by ALIGN. At most BIN_MAX / ALIGN + 1
+    /// entries, allocated only through the largest size freed so far.
+    bins: Vec<Vec<u32>>,
     /// The headers of the live blocks allocated as large blocks (LARGE_BLOCK), which never grow
     /// in place (grow_in_place).
     large: std::collections::BTreeSet<u32>,
@@ -781,16 +833,30 @@ impl FreeList {
         self.release(mem, start);
     }
 
+    #[inline]
     fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
         let size = requested.checked_add(4 + SLACK)? & !SLACK;
-        let header = size | (size - 4 - requested);
-        if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
-            mem.write::<u32>(addr, header);
-            if let Some(busy) = &mut self.busy {
-                busy.insert(addr.wrapping_add(4));
-            }
-            return Some(addr + 4);
+        let addr = match self
+            .bins
+            .get_mut((size / ALIGN) as usize)
+            .and_then(Vec::pop)
+        {
+            Some(addr) => addr,
+            None => self.take_node(mem, size)?,
+        };
+        mem.write::<u32>(addr, size | (size - 4 - requested));
+        if size >= LARGE_BLOCK {
+            self.large.insert(addr);
         }
+        if let Some(busy) = &mut self.busy {
+            busy.insert(addr.wrapping_add(4));
+        }
+        Some(addr + 4)
+    }
+
+    /// The exact bin missed. Find or coalesce a node of the requested
+    /// block size and return its header address.
+    fn take_node(&mut self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A large block's data is 32-byte aligned, at 32 mod 64 (pad: the free bytes left before
         // its header); others take the first fit as it is.
         let pad = |a: u32| {
@@ -807,14 +873,14 @@ impl FreeList {
         {
             Some(i) => i,
             None if !self.bins.is_empty() => {
-                for (_, addrs) in std::mem::take(&mut self.bins) {
+                for addrs in std::mem::take(&mut self.bins) {
                     for a in addrs {
                         let s = mem.read::<u32>(a) & !BINNED;
                         mem.write::<u32>(a, s);
                         self.release(mem, a);
                     }
                 }
-                return self.alloc(mem, requested);
+                return self.take_node(mem, size);
             }
             None => return None,
         };
@@ -856,14 +922,7 @@ impl FreeList {
             self.top = end;
             runtime::note_guest_top(end);
         }
-        mem.write::<u32>(addr, header);
-        if size >= LARGE_BLOCK {
-            self.large.insert(addr);
-        }
-        if let Some(busy) = &mut self.busy {
-            busy.insert(addr.wrapping_add(4));
-        }
-        Some(addr + 4)
+        Some(addr)
     }
 
     /// Grow the block with its header at `at` from `old_block` to `new_block` bytes (8-byte
@@ -915,7 +974,12 @@ impl FreeList {
                 return false;
             }
             let s = header & !BINNED;
-            let Some(bin) = self.bins.get_mut(&s) else {
+            // An arbitrary guest word must match the exact size, including
+            // the zero low bits, before we remove any adjacent block.
+            if s & SLACK != 0 {
+                return false;
+            }
+            let Some(bin) = self.bins.get_mut((s / ALIGN) as usize) else {
                 return false;
             };
             let Some(pos) = bin.iter().position(|&a| a == cur) else {
@@ -929,8 +993,12 @@ impl FreeList {
     }
 
     fn free(&mut self, mem: &mut Memory, addr: u32) {
-        let addr = addr - 4;
-        let header = mem.read::<u32>(addr);
+        let at = addr - 4;
+        let header = mem.read(at);
+        self.free_header(mem, at, header);
+    }
+
+    fn free_header(&mut self, mem: &mut Memory, addr: u32, header: u32) {
         if header & BINNED != 0 {
             log::warn!("ignoring double free");
             return;
@@ -944,7 +1012,11 @@ impl FreeList {
         let size = header & !SLACK;
         if size <= BIN_MAX {
             mem.write::<u32>(addr, size | BINNED);
-            self.bins.entry(size).or_default().push(addr);
+            let i = (size / ALIGN) as usize;
+            if i >= self.bins.len() {
+                self.bins.resize_with(i + 1, Vec::new);
+            }
+            self.bins[i].push(addr);
             return;
         }
         self.release(mem, addr);
@@ -1065,6 +1137,98 @@ mod tests {
         free.free(&mut mem, b);
         // 32 bytes left in the list; the two binned 16-byte blocks must coalesce for this.
         assert_eq!(free.alloc(&mut mem, HEAP_SIZE - 4), Some(BASE + 4));
+    }
+
+    #[test]
+    fn bins_keep_exact_sizes_lifo_and_stats() {
+        let mut mem = Memory::leak_new(0x20000);
+        let heap = Heap::new(0x10000, 0x10000);
+        let before = heap.stats().1;
+        let small = heap.alloc(&mut mem, 0);
+        let a = heap.alloc(&mut mem, BIN_MAX - 4);
+        let b = heap.alloc(&mut mem, BIN_MAX - 5);
+        let large = heap.alloc(&mut mem, BIN_MAX);
+        for p in [a, small, b, large] {
+            heap.free(&mut mem, p);
+        }
+        assert_eq!(heap.stats().1, before);
+        assert_eq!(heap.alloc(&mut mem, BIN_MAX - 6), b);
+        assert_eq!(heap.size(&mut mem, b), BIN_MAX - 6);
+        assert_eq!(heap.alloc(&mut mem, 1), small);
+        assert_eq!(heap.alloc(&mut mem, BIN_MAX - 4), a);
+        assert_eq!(heap.stats().1, before - 2 * BIN_MAX - ALIGN);
+    }
+
+    #[test]
+    fn allocations_keep_busy_and_large_indexes_across_bin_hits() {
+        let mut mem = Memory::leak_new(0x110000);
+        let h = Heap::new(0x10000, 0x100000);
+        let a = h.alloc(&mut mem, 5);
+        assert!(h.is_busy_block(&mem, a));
+        assert!(h.free_live(&mut mem, a));
+        assert!(!h.is_busy_block(&mem, a));
+        let b = h.alloc(&mut mem, 7);
+        assert_eq!(b, a);
+        assert_eq!(h.size(&mut mem, b), 7);
+        assert!(h.is_busy_block(&mem, b));
+        assert!(!h.is_large(b));
+        let c = h.alloc(&mut mem, LARGE_BLOCK);
+        assert!(h.is_large(c));
+        assert!(h.is_busy_block(&mem, c));
+        assert!(h.free_live(&mut mem, c));
+        assert!(!h.is_large(c));
+        assert!(h.is_busy_block(&mem, b));
+    }
+
+    #[test]
+    fn checked_free_keeps_validation_and_padding() {
+        let mut mem = Memory::leak_new(0x20000);
+        let h = Heap::new(0x10000, 0x10000);
+        for p in [0, 1, 0x10000, 0x20004, u32::MAX] {
+            assert!(!h.free_live(&mut mem, p));
+        }
+        let a = h.alloc_padded(&mut mem, 5).unwrap();
+        let b = h.alloc(&mut mem, 1025);
+        let c = h.alloc(&mut mem, 1045);
+        for p in [a, b, c] {
+            assert!(h.is_live(&mem, p));
+            assert!(h.free_live(&mut mem, p));
+            assert!(!h.free_live(&mut mem, p));
+        }
+        assert!(!h.free_live(&mut mem, c)); // interior of the coalesced range
+        assert_eq!(h.alloc(&mut mem, 5 + PADDING), a);
+        assert_eq!(h.size(&mut mem, a), 5 + PADDING);
+    }
+
+    #[test]
+    fn checked_free_rejects_invalid_group_pointers() {
+        let mut mem = Memory::leak_new(0x20000);
+        let mut h = Heap::new(0x10000, 0x10000);
+        h.lfh = Some(Default::default());
+        for _ in 0..17 {
+            let p = h.alloc(&mut mem, 8);
+            assert!(h.free_live(&mut mem, p));
+        }
+        let p = h.alloc(&mut mem, 8);
+        assert!(h.in_lfh_group(p));
+        assert!(!h.free_live(&mut mem, p + 1));
+        assert!(h.free_live(&mut mem, p));
+        assert!(!h.free_live(&mut mem, p));
+        assert_eq!(h.alloc(&mut mem, 8), p);
+    }
+
+    #[test]
+    fn binned_neighbor_requires_an_exact_header() {
+        let mut mem = make_memory();
+        let mut free = FreeList::new(BASE, HEAP_SIZE);
+        let a = alloc(&mut free, &mut mem, 12);
+        let b = alloc(&mut free, &mut mem, 12);
+        free.free(&mut mem, b);
+        mem.write(b - 4, BINNED | 17);
+        assert!(!free.grow_in_place(&mut mem, a - 4, 16, 32));
+        mem.write(b - 4, BINNED | 16);
+        assert!(free.grow_in_place(&mut mem, a - 4, 16, 32));
+        assert_ne!(alloc(&mut free, &mut mem, 12), b);
     }
 
     /// Snapshot of the free-list nodes as (addr, size) pairs.

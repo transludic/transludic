@@ -247,7 +247,23 @@ impl Lx<'_> {
   {rem} = trunc i64 %{name}r to i32"
         );
         self.ops(b.rem as usize + 1..b.fault, None);
-        self.ops(b.fault + 1..ops.len() - 1, None);
+        // A helper may use the saved high quotient after the second
+        // divide (e.g. to recover the remainder by multiplication). Rewrite
+        // its register reloads too, or the first divide stays live even
+        // though the edge argument below uses the combined result.
+        let mut start = b.fault + 1;
+        for i in start..ops.len() - 1 {
+            if let Op::Select(c, _, x) = ops[i]
+                && c == b.bad
+                && normal(ops, x, &[a.bad]) == a.q
+            {
+                self.ops(start..i, None);
+                let reload = self.val(i as V);
+                let _ = writeln!(self.body, "  {reload} = add i32 %{name}high, 0");
+                start = i + 1;
+            }
+        }
+        self.ops(start..ops.len() - 1, None);
         let args = e
             .args
             .iter()
@@ -304,7 +320,9 @@ fn stable_divisors(ops: &[Op], edge: &Edge) -> Option<(Vec<V>, Vec<V>)> {
             Op::Bin(Bin::Add | Bin::Sub | Bin::Shl | Bin::ShrS | Bin::And, a, b) => {
                 stable[a as usize] && stable[b as usize]
             }
-            Op::Load { addr, .. } => stable[addr as usize],
+            // Even at an invariant address, another guest thread can
+            // replace the divisor between iterations.
+            Op::Load { .. } => false,
             Op::Select(c, _, value) if bad.contains(&c) => stable[value as usize],
             Op::Div {
                 signed: true,
@@ -337,8 +355,8 @@ fn stable_divisors(ops: &[Op], edge: &Edge) -> Option<(Vec<V>, Vec<V>)> {
 }
 
 /// Run the first iteration with the ordinary handlers. Only enter the
-/// clone if none fired and every divisor excludes both 0 and -1. Read-only
-/// loads from invariant addresses remain stable until we leave this loop.
+/// clone if none fired and every divisor excludes both 0 and -1. Require
+/// each divisor to depend only on constants and unchanged registers.
 /// No loads are speculated before the first iteration or replayed on error.
 pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     let (i, bad, divisors) = r.blocks.iter().enumerate().find_map(|(i, block)| {
@@ -389,4 +407,28 @@ pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     ops.extend([back, exit]);
     copy.blocks.push(body);
     Some((i, copy))
+}
+
+pub(super) const ARITHMETIC_FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF
+
+/// The exception handler receives the original flag word. After it
+/// resumes, the selected word can use the masked incoming flags on
+/// the nonfaulting edge only if every consumer masks out those bits.
+pub(super) fn masked_flags(ops: &[Op], selected: V) -> bool {
+    let mut seen = false;
+    for op in &ops[selected as usize + 1..] {
+        if let Op::Bin(Bin::And, a, b) = *op
+            && a == selected
+            && matches!(ops[b as usize], Op::Const(k) if k & ARITHMETIC_FLAGS == 0)
+        {
+            seen = true;
+            continue;
+        }
+        let mut used = false;
+        x87win::inputs(op, |v| used |= v == selected);
+        if used {
+            return false;
+        }
+    }
+    seen
 }

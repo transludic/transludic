@@ -487,6 +487,31 @@ fn indirect_leaf_hints() {
 }
 
 #[test]
+fn method_initializer_hints() {
+    let hints = |code: &[u8], image: &[u8]| {
+        let rs = [a(), region(0x2000, code), c()];
+        crate::llvm::Indirect::new(&rs, image, |_| true).targets()
+    };
+    // mov [eax],0x4000 / mov edx,[ebp] / call [edx+4] / ret
+    let table = [0xc7, 0, 0, 0x40, 0, 0, 0x8b, 0x55, 0, 0xff, 0x52, 4, 0xc3];
+    let mut image = vec![0; 0x4004];
+    image[0x4000..].copy_from_slice(&0x3000u32.to_le_bytes());
+    image.extend_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(hints(&table, &image), [0x1000].into());
+    assert!(hints(&table, &image[..0x4007]).is_empty());
+    // A base near UINT_MAX cannot wrap around to an unrelated slot.
+    let mut wrap = table;
+    wrap[2..6].copy_from_slice(&0xffff_fffcu32.to_le_bytes());
+    assert!(hints(&wrap, &0x1000u32.to_le_bytes()).is_empty());
+
+    // mov [esi+8],0x1000 / mov [esi+4],0x3000 / call [eax+8] / ret
+    let slots = [
+        0xc7, 0x46, 8, 0, 0x10, 0, 0, 0xc7, 0x46, 4, 0, 0x30, 0, 0, 0xff, 0x50, 8, 0xc3,
+    ];
+    assert_eq!(hints(&slots, &[]), [0x1000].into());
+}
+
+#[test]
 fn stack_callback_hints() {
     // Pass a function pointer through two wrappers. The first gets it
     // from ESP, the second from EBP. The last call reads a frame slot.
@@ -507,6 +532,19 @@ fn stack_callback_hints() {
     assert!(expected.contains("call i32 @tcir_dispatch("));
     entries.reverse();
     assert_eq!(expected, body(&entries));
+    // Two different callers can pass different comparators to the
+    // same sorting wrapper. Keep both hints through the second wrapper.
+    let mut pair = entries.to_vec();
+    pair.push(region(0x6000, &[0xc3]));
+    pair.push(region(
+        0x7000,
+        &[0x68, 0, 0x60, 0, 0, 0xe8, 0xf6, 0xbf, 0xff, 0xff, 0xc3],
+    ));
+    let both = body(&pair);
+    assert!(both.contains("call i32 @tcic_1000("));
+    assert!(both.contains("call i32 @tcic_6000("));
+    pair.reverse();
+    assert_eq!(both, body(&pair));
     // A load through EAX gives no stack forwarding hint.
     entries[1] = region(0x4000, &[0xff, 0x70, 8, 0xe8, 0xf8, 0x0f, 0, 0, 0xc3]);
     assert!(!body(&entries).contains("@tcic_"));

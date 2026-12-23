@@ -966,16 +966,16 @@ impl Fe<'_> {
                 (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
             }
             Fk::Sub | Fk::Sbb => {
+                // Both operands are zero extended from the instruction width.
+                // a < b + carry (without wrapping) iff a < b or a == b and
+                // carry. In particular SBB r,r propagates CF unchanged.
+                let lt = self.bin(Bin::LtU, p.a, p.b);
                 let cf = if p.kind == Fk::Sbb {
-                    // z = b + c at the width: a borrow, or a carry in with z wrapped to 0.
-                    let z = self.bin(Bin::Add, p.b, p.c);
-                    let z = self.binc(Bin::And, z, mask_of(p.size));
-                    let lt = self.bin(Bin::LtU, p.a, z);
-                    let z0 = self.emit(Op::Eqz(z));
-                    let zc = self.bin(Bin::And, z0, p.c);
-                    self.bin(Bin::Or, lt, zc)
+                    let eq = self.bin(Bin::Eq, p.a, p.b);
+                    let tie = self.bin(Bin::And, eq, p.c);
+                    self.bin(Bin::Or, lt, tie)
                 } else {
-                    self.bin(Bin::LtU, p.a, p.b)
+                    lt
                 };
                 let x1 = self.bin(Bin::Xor, p.a, p.b);
                 let x2 = self.bin(Bin::Xor, p.a, p.r);
@@ -1052,7 +1052,12 @@ impl Fe<'_> {
             // A masked PHI can still carry the previous trip's entire
             // arithmetic chain. Forward the original word when possible.
             let base = self.untracked_source(flags);
-            if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) {
+            // At a jump table the incoming comparison is observable on
+            // an unknown-target exit. Mask dead case edges so that a later
+            // PHI cannot keep that comparison live on every dispatch.
+            if matches!(self.ops[base as usize], Op::Param(P_FLAGS))
+                && self.f.blocks[self.bi].end != End::JmpInd
+            {
                 base
             } else {
                 self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
@@ -1154,6 +1159,75 @@ impl Fe<'_> {
                 Target::Out(self.exit(kind, at, count, t, frame, 0))
             }
         }
+    }
+
+    /// Some three-way comparisons branch to a block containing just
+    /// the opposite inclusive test. Only equality takes both branches.
+    /// Keep the second block intact for other incoming edges and resumes.
+    fn compare_chain(&self, i: &Instruction) -> Option<Instruction> {
+        let p = self.pending?;
+        if !self.f.tc || self.f.count || p.kind != Fk::Sub || p.keep_cf {
+            return None;
+        }
+        let target = i.near_branch32();
+        let b = &self.f.blocks[self.f.block_of(target, self.frame)?];
+        if b.end != End::Jcc
+            || self.f.spins.contains_key(&target)
+            || self.f.checks.contains_key(&target)
+        {
+            return None;
+        }
+        let [next] = self.f.instrs.get(b.from..b.to)? else {
+            return None;
+        };
+        use Mnemonic::*;
+        matches!(
+            (i.mnemonic(), next.mnemonic()),
+            (Jle, Jge) | (Jge, Jle) | (Jbe, Jae) | (Jae, Jbe)
+        )
+        .then_some(*next)
+    }
+
+    /// JE's taken edge and JNE's fallthrough prove equality. Zero from
+    /// a subtraction of equal operands or a logical operation has even
+    /// parity, no sign, no overflow and no borrow. DEC preserves carry.
+    /// ADD, ADC, SBB and shifts need their original inputs even at zero.
+    fn jcc_target(
+        &mut self,
+        i: &Instruction,
+        frame: u32,
+        n: u32,
+        taken: bool,
+        equal: bool,
+    ) -> Target {
+        let (pc, kind) = if taken {
+            (i.near_branch32(), EXIT_JUMP)
+        } else {
+            (i.next_ip32(), EXIT_NEXT)
+        };
+        // Reuse a word already materialized for the other edge. In
+        // particular leave adjacent loop branches available for cloning.
+        if self.f.tc
+            && equal
+            && !self.applied
+            && let Some(p) = self.pending
+            && matches!(p.kind, Fk::Sub | Fk::Logic)
+            && !self
+                .f
+                .block_of(pc, frame)
+                .is_some_and(|b| self.live.get(b) == Some(&0))
+        {
+            let old = self.old_flags();
+            let mask = PF | ZF | SF | OF | if p.keep_cf { 0 } else { CF };
+            let kept = self.binc(Bin::And, old, !mask);
+            self.flags = Some(self.binc(Bin::Or, kept, PF | ZF));
+            self.pending = None;
+            let edge = self.target(pc, frame, kind, i.ip32(), n);
+            self.pending = Some(p);
+            self.flags = Some(old);
+            return edge;
+        }
+        self.target(pc, frame, kind, i.ip32(), n)
     }
 
     /// The guard before the instruction at `ip`, `n` instructions into the block
@@ -1342,9 +1416,16 @@ impl Fe<'_> {
                 } else {
                     self.cond(i.condition_code())
                 };
-                let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
+                let t = if let Some(next) = self.compare_chain(i) {
+                    let same = self.cond(ConditionCode::e);
+                    let t = self.jcc_target(&next, frame, 0, true, true);
+                    self.emit(Op::BrIf(same, t));
+                    self.target(next.next_ip32(), frame, EXIT_NEXT, next.ip32(), 0)
+                } else {
+                    self.jcc_target(i, frame, n, true, i.mnemonic() == Mnemonic::Je)
+                };
                 self.emit(Op::BrIf(c, t));
-                let t = self.target(i.next_ip32(), frame, EXIT_NEXT, at, n);
+                let t = self.jcc_target(i, frame, n, false, i.mnemonic() == Mnemonic::Jne);
                 self.emit(Op::Br(t));
             }
             End::Jmp => {
@@ -1399,6 +1480,8 @@ impl Fe<'_> {
                     stack_adj: None,
                     exit,
                     flags_dead: cont.is_some_and(|b| self.live.get(b as usize) == Some(&0)),
+                    flags_carry_only: cont
+                        .is_some_and(|b| self.live.get(b as usize) == Some(&RflagsBits::CF)),
                     cont,
                     after,
                 })));
@@ -1953,6 +2036,27 @@ impl Fe<'_> {
             // Each lane all ones or 0 by the predicate (runtime sse.rs cmpps, cmp_pred): eq, lt,
             // le, unord, and their negations from 4.
             // cmpss: lane 0 alone, the others kept (runtime interp_isa.rs Cmpss).
+            // tc: the four lanes at once (ir::Op::Packed), as the bitwise forms are.
+            Cmpps | Minps | Maxps | Cvtdq2ps if self.f.tc => {
+                let op = match m {
+                    Cmpps => Packed::CmpPs(i.immediate8() & 7),
+                    Minps => Packed::MinPs,
+                    Maxps => Packed::MaxPs,
+                    _ => Packed::CvtDq2Ps,
+                };
+                let a: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
+                let of = self.emit(Op::Packed {
+                    op,
+                    wide: true,
+                    a: [a[0], a[1], a[2], a[3]],
+                    b: [src[0], src[1], src[2], src[3]],
+                });
+                self.xset(d, 0, of);
+                for lane in 1..4u8 {
+                    let v = self.emit(Op::PackedLane { of, lane });
+                    self.xset(d, lane as u32, v);
+                }
+            }
             Cmpps | Cmpss => {
                 let p = i.immediate8() & 7;
                 let base = [Bin::FEq, Bin::FLt, Bin::FLe, Bin::FUno][(p & 3) as usize];
@@ -3312,8 +3416,23 @@ impl Fe<'_> {
             Cvttps2dq_xmm_xmmm128 | Cvtps2dq_xmm_xmmm128 => {
                 let near = i.code() == Cvtps2dq_xmm_xmmm128;
                 let v: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
-                let w: Vec<V> = v.into_iter().map(|a| self.cvt(a, near)).collect();
-                put(self, &w);
+                if self.f.tc {
+                    let b = [v[0], v[1], v[2], v[3]];
+                    let of = self.emit(Op::Packed {
+                        op: Packed::CvtPs2Dq(near),
+                        wide: true,
+                        a: b,
+                        b,
+                    });
+                    let mut w = vec![of];
+                    for lane in 1..4u8 {
+                        w.push(self.emit(Op::PackedLane { of, lane }));
+                    }
+                    put(self, &w);
+                } else {
+                    let w: Vec<V> = v.into_iter().map(|a| self.cvt(a, near)).collect();
+                    put(self, &w);
+                }
             }
             Cvttss2si_r32_xmmm32 | Cvtss2si_r32_xmmm32 => {
                 let a = get(self, 1, 0);
@@ -3515,6 +3634,47 @@ impl Fe<'_> {
         let each = |f: &mut Self, op: &dyn Fn(&mut Self, V, V) -> V| -> Vec<V> {
             (0..n).map(|l| op(f, d[l], s[l])).collect()
         };
+        // tc: the whole register's operation at once (ir::Op::Packed), which the x86-64 module
+        // (whose lanes LLVM won't pack on its own) keeps in the register. A register with
+        // itself stays on the lanes, where it folds (pxor's zero), except for the products.
+        if self.f.tc {
+            let op = match c {
+                Por_mm_mmm64 | Por_xmm_xmmm128 | Orps_xmm_xmmm128 | Orpd_xmm_xmmm128 => {
+                    Some(Packed::Or)
+                }
+                Pand_mm_mmm64 | Pand_xmm_xmmm128 | Andps_xmm_xmmm128 | Andpd_xmm_xmmm128 => {
+                    Some(Packed::And)
+                }
+                Pxor_mm_mmm64 | Pxor_xmm_xmmm128 | Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128 => {
+                    Some(Packed::Xor)
+                }
+                Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128
+                | Andnpd_xmm_xmmm128 => Some(Packed::AndN),
+                Pmullw_mm_mmm64 | Pmullw_xmm_xmmm128 => Some(Packed::MulLW),
+                Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128 => Some(Packed::MulHW),
+                Pmulhuw_mm_mmm64 | Pmulhuw_xmm_xmmm128 => Some(Packed::MulHUW),
+                Paddd_mm_mmm64 | Paddd_xmm_xmmm128 => Some(Packed::AddD),
+                Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
+                _ => None,
+            };
+            let op = op.filter(|o| {
+                d != s || matches!(o, Packed::MulLW | Packed::MulHW | Packed::MulHUW)
+            });
+            if let Some(op) = op {
+                let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
+                let of = self.emit(Op::Packed {
+                    op,
+                    wide: n == 4,
+                    a: four(d),
+                    b: four(s),
+                });
+                let mut r = vec![of];
+                for lane in 1..n as u8 {
+                    r.push(self.emit(Op::PackedLane { of, lane }));
+                }
+                return r;
+            }
+        }
         match c {
             Por_mm_mmm64 | Por_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Or, a, b)),
             Pand_mm_mmm64 | Pand_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::And, a, b)),
@@ -3857,6 +4017,20 @@ impl Fe<'_> {
             }
             r
         };
+        // tc: one shuffle of the two registers (ir::Packed::UnpackB, UnpackW). The MMX low
+        // forms' 32-bit memory source stays on the lanes.
+        if self.f.tc && s.len() == n {
+            let op = match c {
+                Punpcklbw_mm_mmm32 | Punpcklbw_xmm_xmmm128 => Some(Packed::UnpackB(false)),
+                Punpckhbw_mm_mmm64 | Punpckhbw_xmm_xmmm128 => Some(Packed::UnpackB(true)),
+                Punpcklwd_mm_mmm32 | Punpcklwd_xmm_xmmm128 => Some(Packed::UnpackW(false)),
+                Punpckhwd_mm_mmm64 | Punpckhwd_xmm_xmmm128 => Some(Packed::UnpackW(true)),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return pk(self, op);
+            }
+        }
         match c {
             // Words of the low (high) half interleaved: d, s, d, s.
             Punpcklwd_mm_mmm32
@@ -4182,7 +4356,8 @@ impl Fe<'_> {
                 (Fk::Sub, C::ae) if !p.keep_cf => return self.bin(Bin::GeU, p.a, p.b),
                 (Fk::Sub, C::be) if !p.keep_cf => return self.bin(Bin::LeU, p.a, p.b),
                 (Fk::Sub, C::a) if !p.keep_cf => return self.bin(Bin::GtU, p.a, p.b),
-                (Fk::Sub, C::l | C::ge | C::le | C::g) if !p.keep_cf => {
+                // dec: the signed conditions don't read CF.
+                (Fk::Sub, C::l | C::ge | C::le | C::g) => {
                     let (a, b) = (sext(self, p.a), sext(self, p.b));
                     let op = match cc {
                         C::l => Bin::LtS,
@@ -4191,6 +4366,25 @@ impl Fe<'_> {
                         _ => Bin::GtS,
                     };
                     return self.bin(op, a, b);
+                }
+                // add (and inc) of a constant k: SF != OF is the sign of the sum taken
+                // without wrapping, so a + k < 0 is a < -k, which no -k but the most negative
+                // value's wraps. LLVM is left with ZF | (a & r) < 0 otherwise.
+                (Fk::Add, C::l | C::ge | C::le | C::g)
+                    if self
+                        .const_of(p.b)
+                        .is_some_and(|k| (k << sh) != 0x8000_0000) =>
+                {
+                    let k = ((self.const_of(p.b).unwrap() << sh) as i32) >> sh;
+                    let a = sext(self, p.a);
+                    let nk = self.c(k.wrapping_neg() as u32);
+                    let op = match cc {
+                        C::l => Bin::LtS,
+                        C::ge => Bin::GeS,
+                        C::le => Bin::LeS,
+                        _ => Bin::GtS,
+                    };
+                    return self.bin(op, a, nk);
                 }
                 (_, C::e) => return self.bin(Bin::Eq, p.r, zero),
                 (_, C::ne) => return self.bin(Bin::Ne, p.r, zero),
@@ -4918,15 +5112,31 @@ impl Fe<'_> {
                     lo,
                     d,
                 };
-                // Unsigned edx:eax / d fits in eax iff edx < d. Prove
-                // this before introducing a handler edge, so a nonfaulting
-                // divide need not break the surrounding x87 stack proof.
-                if self.f.tc && size == 4 && !signed {
-                    let high = match self.ops[hi as usize] {
-                        Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => Some(0),
-                        _ => self.const_of(hi),
+                // Prove that a 32-bit quotient fits before introducing a
+                // handler edge, so a nonfaulting divide need not break the
+                // surrounding x87 stack or register forwarding proofs.
+                if self.f.tc
+                    && size == 4
+                    && let Some(d) = self.const_of(d)
+                {
+                    let safe = if signed {
+                        // CDQ sign-extends this very dividend. Only a zero
+                        // divisor or INT_MIN / -1 can fault.
+                        d != 0
+                            && d != u32::MAX
+                            && matches!(
+                                self.ops[hi as usize],
+                                Op::Bin(Bin::ShrS, x, n) if x == lo && self.const_of(n) == Some(31)
+                            )
+                    } else {
+                        // Unsigned edx:eax / d fits iff edx < d.
+                        let high = match self.ops[hi as usize] {
+                            Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => Some(0),
+                            _ => self.const_of(hi),
+                        };
+                        high.is_some_and(|h| h < d)
                     };
-                    if matches!((high, self.const_of(d)), (Some(h), Some(d)) if h < d) {
+                    if safe {
                         let q = self.emit(div(DivPart::Quot));
                         let r = self.emit(div(DivPart::Rem));
                         self.set_reg(Register::EAX, q);

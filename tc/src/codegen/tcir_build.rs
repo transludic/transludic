@@ -318,6 +318,10 @@ fn main() {
     let target = env("TARGET");
     println!("cargo:rerun-if-changed=ir");
     for v in [
+        // Target CPU and feature flags determine CARGO_CFG_TARGET_FEATURE.
+        // Re-evaluate it before choosing cached objects after a flag change.
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
         "TCIR_CACHE",

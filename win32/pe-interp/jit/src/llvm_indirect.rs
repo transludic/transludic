@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 
-/// The selected return-only bodies for each caller and call site.
+/// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
@@ -64,6 +64,43 @@ fn sources(r: &Region, b: &Block, addr: V) -> Vec<(u32, u32)> {
     result
 }
 
+/// An object member accessed through a register or a loaded vtable.
+/// Displacements are hints only. Ignore stack pushes and absolute stores.
+fn field(b: &Block, v: V) -> Option<(V, u32)> {
+    let (base, offset) = match b.ops[v as usize] {
+        Op::Bin(Bin::Add, x, y) => (x, constant(b, y)?),
+        _ => (v, 0),
+    };
+    (offset < 32
+        && offset % 4 == 0
+        && matches!(
+            b.ops[base as usize],
+            Op::Param(0..=5 | 7) | Op::Load { size: 4, .. }
+        ))
+    .then_some((base, offset))
+}
+
+/// Constructors often install a literal callback or a pointer to a
+/// vtable. The receiver may move to a different register before the loop.
+/// Collect possible initial values by field displacement. The actual
+/// target and its dispatch-cache binding are still checked at the call.
+fn initializers(r: &Region) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut fields = BTreeMap::<u32, BTreeSet<u32>>::new();
+    for b in &r.blocks {
+        for op in &b.ops {
+            if let Op::Store {
+                size: 4, addr, val, ..
+            } = *op
+                && let Some(value) = constant(b, val)
+                && let Some((_, offset)) = field(b, addr)
+            {
+                fields.entry(offset).or_default().insert(value);
+            }
+        }
+    }
+    fields
+}
+
 /// Recognize a stack or frame displacement, including pushes since the
 /// beginning of this block. Only used to choose guarded callback hints.
 fn stack_slot(b: &Block, mut v: V) -> bool {
@@ -81,17 +118,58 @@ fn stack_slot(b: &Block, mut v: V) -> bool {
     false
 }
 
+/// A larger integer callback can run a loop or call other functions.
+/// Its real depth stays materialized throughout the inline copy. Restrict
+/// calls to direct, nonrecursive targets invoked via their normal shims.
+fn object_callback(r: &Region) -> Option<usize> {
+    let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    if r.split || r.blocks.len() > 32 || cost > 1024 || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
+    {
+        return None;
+    }
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Const(_)
+                | Op::Param(_)
+                | Op::Bin(..)
+                | Op::Popcnt(_)
+                | Op::Eqz(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Store { .. } => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
+                Op::Call(c) if c.cont.is_some() && constant(b, c.exit.pc)? != r.pc => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(cost)
+}
+
 impl<'a> Indirect<'a> {
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
         let mut plan = Self::default();
         let leaves: HashMap<_, _> = regions
             .iter()
             .filter_map(|r| {
-                if !leaf::eligible(r) {
+                if !leaf::eligible(r) && !leaf::guarded(r) {
                     return None;
                 }
                 let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
                 (cost <= 256 && available(r.pc)).then_some((r.pc, (cost, r)))
+            })
+            .collect();
+        // A caller can construct several objects before calling a loop
+        // that dispatches through a common field. Keep the hints local
+        // to direct callers. An unrelated object may use the same offset.
+        let mut installed = HashMap::<(u32, u32), BTreeSet<u32>>::new();
+        let objects: HashMap<_, _> = regions
+            .iter()
+            .filter_map(|r| {
+                let cost = object_callback(r)?;
+                available(r.pc).then_some((r.pc, (cost, r)))
             })
             .collect();
         // A callback is often passed as an immediate, then forwarded
@@ -99,6 +177,16 @@ impl<'a> Indirect<'a> {
         let mut callbacks = HashMap::<u32, BTreeSet<u32>>::new();
         let mut forwards = Vec::new();
         for r in regions {
+            let mut fields = Vec::new();
+            if r.blocks.len() <= 64 {
+                for (off, values) in initializers(r) {
+                    for pc in values {
+                        if objects.contains_key(&pc) {
+                            fields.push((off, pc));
+                        }
+                    }
+                }
+            }
             for b in &r.blocks {
                 let Some(Op::Call(c)) = b.ops.last() else {
                     continue;
@@ -106,6 +194,11 @@ impl<'a> Indirect<'a> {
                 let Some(dst) = constant(b, c.exit.pc) else {
                     continue;
                 };
+                for &(offset, pc) in &fields {
+                    if pc != dst {
+                        installed.entry((dst, offset)).or_default().insert(pc);
+                    }
+                }
                 if c.flags_dead && c.cont.is_some() && available(dst) {
                     plan.dead_returns.insert(dst);
                 }
@@ -134,14 +227,16 @@ impl<'a> Indirect<'a> {
                 }
             }
         }
-        // Keep propagation bounded and independent of function order.
+        // A shared sort routine can pass either of two comparators to
+        // its small-array helper. Bound both the number of candidates
+        // and forwarding depth, independent of function order.
         for _ in 0..2 {
             let mut next = Vec::new();
             for &(from, to) in &forwards {
                 if let Some(hints) = callbacks.get(&from)
-                    && hints.len() == 1
+                    && hints.len() <= 2
                 {
-                    next.push((to, *hints.first().unwrap()));
+                    next.extend(hints.iter().map(|&pc| (to, pc)));
                 }
             }
             for (to, pc) in next {
@@ -160,12 +255,16 @@ impl<'a> Indirect<'a> {
             {
                 continue;
             }
+            let fields = initializers(r);
             let mut budget = 2048;
+            let mut object_budget = 3072;
             for (bi, b) in r.blocks.iter().enumerate() {
                 let Some(Op::Call(c)) = b.ops.last() else {
                     continue;
                 };
                 let mut candidates = BTreeSet::new();
+                let mut member = None;
+                let (mut pool, mut remaining) = (&leaves, &mut budget);
                 match b.ops[c.exit.pc as usize] {
                     Op::Param(_) => {
                         if let Some(cb) = callback {
@@ -177,6 +276,35 @@ impl<'a> Indirect<'a> {
                             && stack_slot(b, addr)
                         {
                             candidates.extend(cb);
+                        }
+                        if let Some((base, offset)) = field(b, addr) {
+                            member = Some(offset);
+                            if let Some(values) = fields.get(&offset) {
+                                candidates.extend(
+                                    values.iter().filter(|pc| leaves.contains_key(*pc)).copied(),
+                                );
+                            }
+                            if let Op::Load {
+                                size: 4,
+                                addr: receiver,
+                                ..
+                            } = b.ops[base as usize]
+                                && let Some((_, member)) = field(b, receiver)
+                                && let Some(tables) = fields.get(&member)
+                            {
+                                for &table in tables {
+                                    if let Some(slot) = table.checked_add(offset)
+                                        && let Some(bytes) = image
+                                            .get(slot as usize..)
+                                            .and_then(|p| p.first_chunk::<4>())
+                                    {
+                                        let pc = u32::from_le_bytes(*bytes);
+                                        if leaves.contains_key(&pc) {
+                                            candidates.insert(pc);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         for (start, stride) in sources(r, b, addr) {
                             let Some(data) = image.get(start as usize..) else {
@@ -193,6 +321,22 @@ impl<'a> Indirect<'a> {
                     }
                     _ => continue,
                 }
+                // Restrict speculation on larger callbacks to a short
+                // local list and a loop covering the indirect call.
+                if candidates.is_empty()
+                    && c.cont.is_some()
+                    && let Some(off) = member
+                    && let Some(hints) = installed.get(&(r.pc, off))
+                    && hints.len() <= 4
+                    && r.blocks[bi..].iter().flat_map(|b| &b.ops).any(|op| {
+                        matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                            if (e.to as usize) <= bi)
+                    })
+                {
+                    pool = &objects;
+                    remaining = &mut object_budget;
+                    candidates.extend(hints);
+                }
                 // Direct sites have a separate inlining budget. Adding a
                 // body here must not promote unbounded direct calls to it.
                 candidates.retain(|&pc| {
@@ -204,15 +348,15 @@ impl<'a> Indirect<'a> {
                 if candidates.is_empty() || candidates.len() > 8 {
                     continue;
                 }
-                let cost = candidates.iter().map(|pc| leaves[pc].0).sum::<usize>();
-                if cost > budget {
+                let cost = candidates.iter().map(|pc| pool[pc].0).sum::<usize>();
+                if cost > *remaining {
                     continue;
                 }
-                budget -= cost;
+                *remaining -= cost;
                 if c.flags_dead && c.cont.is_some() {
                     plan.dead_returns.extend(&candidates);
                 }
-                let bodies = candidates.into_iter().map(|pc| leaves[&pc].1).collect();
+                let bodies = candidates.into_iter().map(|pc| pool[&pc].1).collect();
                 plan.sites.entry(r.pc).or_default().insert(bi, bodies);
             }
         }
@@ -270,6 +414,7 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
     sites
         .values()
         .flatten()
+        .filter(|r| leaf::eligible(r))
         .map(|r| r.pc)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -324,11 +469,33 @@ impl Lx<'_> {
         (first < end).then_some((first, c))
     }
 
+    pub(super) fn delayed_indirect(&self) -> bool {
+        self.flag_callbacks.get(self.bi) == Some(&true)
+            && !self.indirect.is_empty()
+            && self.late.contains_key(&self.bi)
+    }
+
     pub(super) fn restore_call_flags(&mut self, flags: V) {
         if let Some(first) = self.copy_flags {
             self.ops(first as usize..flags as usize + 1, None);
         }
-        self.store_state(S_FLAGS, &self.val(flags));
+        // A loop backedge is emitted after this block. Record each
+        // cold use so it can receive its own flag expression once that
+        // edge is known. Sharing one expression hoists it above the switch.
+        if (self.private_regs || self.delayed_indirect())
+            && !self.indirect.is_empty()
+            && self.vmask == 0
+            && matches!(
+                self.r.blocks[self.bi].ops[flags as usize],
+                Op::Param(P_FLAGS)
+            )
+        {
+            let value = format!("%b{}_cold{}_p{P_FLAGS}", self.bi, self.cold_flags.len());
+            self.cold_flags.push(self.body.len());
+            self.store_state(S_FLAGS, &value);
+        } else {
+            self.store_state(S_FLAGS, &self.val(flags));
+        }
     }
 
     pub(super) fn invalidate_indirect(&mut self) {
@@ -400,8 +567,14 @@ impl Lx<'_> {
                 );
             }
             self.label(hit);
+            // A nested call can rebind functions or evict a slot from
+            // the dispatch cache. Only return leaves exclude that effect.
+            let leaf = leaf::eligible(body);
+            if !leaf {
+                self.invalidate_indirect();
+            }
             let expected = self.dead_return(c, pc);
-            self.call_primary(&name, pc, flags, true, expected);
+            self.call_primary(&name, pc, flags, leaf || leaf::guarded(body), expected);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let _ = writeln!(self.body, "  br label %{join}");
         }
@@ -409,7 +582,7 @@ impl Lx<'_> {
         self.invalidate_indirect();
         // The probe reads only the cache. An unknown target may enter
         // with live flags and must see the caller's complete state.
-        if self.copy_flags.is_some() || self.private_regs {
+        if self.copy_flags.is_some() || self.private_regs || self.delayed_indirect() {
             self.restore_call_flags(flags);
         }
         let private = self.private_regs;

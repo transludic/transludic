@@ -437,6 +437,7 @@ fn op_call() {
             },
             cont,
             flags_dead: false,
+            flags_carry_only: false,
             after: EXIT_NEXT,
         })));
         let mut blocks = vec![Block {
@@ -833,12 +834,17 @@ fn tc_function_vec() {
         "{ll}"
     );
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
-    // Issue 2427. Advance by a target pointer, then by a u16. The
+    // Issue 2427. The cc/control pair follows a target pointer. The
     // control word is at 130 on 64-bit targets, 126 on wasm32.
     assert!(!ll.contains("@tcir_fpu_cw_off"), "{ll}");
     assert!(ll.contains("%topb = getelementptr inbounds i8, ptr %st, i64 120"));
     assert!(ll.contains("%fccb = getelementptr inbounds ptr, ptr %topb, i32 1"));
-    assert!(ll.contains("%fcwb = getelementptr inbounds i16, ptr %fccb, i32 1"));
+    assert!(ll.contains("load i32, ptr %fccb, align 4"));
+    assert!(
+        ll.lines()
+            .any(|line| line.contains("store i32 ") && line.contains(", ptr %fccb, align 4"))
+    );
+    assert!(!ll.contains("load i16, ptr %fccb"));
     // No st[0..8] copies at entry, around the call or on exit.
     let hot = ll.split("define internal").next().unwrap();
     assert!(!hot.contains("load i64, ptr %"), "{ll}");
