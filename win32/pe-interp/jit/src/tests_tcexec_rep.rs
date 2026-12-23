@@ -180,13 +180,19 @@ fn tc_rep_movs_tail() {
         assert_eq!(c.regs[ECX], 0);
         Vec::new()
     };
-    check_hooked(
+    crate::tests_tcexec_fns::check_ir(
         "tc_rep_movs_tail",
         vec![fun(&name, body, vec![])],
         7 * 16,
         &Hooks {
             prep: &prep,
             oracle: &oracle,
+        },
+        false,
+        |ll| {
+            let between = ll.split("call void @tcir_rep_movs(").nth(1).unwrap();
+            // ECX, ESI, EDI and the flags produced by AND.
+            assert_eq!(between.matches("store i32 ").count(), 4);
         },
     );
 }
@@ -197,16 +203,7 @@ fn tc_rep_movs_tail() {
 fn tc_rep_movsd_short() {
     use crate::tests_tcexec_fns::check_ir;
 
-    for (count, down) in [
-        (1, false),
-        (4, false),
-        (7, false),
-        (8, false),
-        (8, true),
-        (12, false),
-        (16, false),
-        (17, false),
-    ] {
+    for (count, down) in (1..=17).map(|n| (n, false)).chain([(7, true), (8, true)]) {
         let (name, body) = case(format!("rep movsd {count} df {down}"), move |a| {
             a.mov(ecx, count)?;
             if down {
@@ -251,12 +248,10 @@ fn tc_rep_movsd_short() {
             },
             false,
             |ll| {
-                let vectors = matches!(count, 4 | 8 | 12 | 16);
-                assert_eq!(ll.contains("words = load <"), count <= 16 && !vectors);
-                assert_eq!(ll.contains("call void @tcir_rep_movs("), !vectors);
+                assert_eq!(ll.contains("call void @tcir_rep_movs("), count > 16);
                 assert_eq!(
                     ll.contains(&format!("call void @tcir_movsd_{count}(ptr %st)")),
-                    vectors
+                    count <= 16
                 );
             },
         );
@@ -296,12 +291,8 @@ fn tc_rep_movsd_count_hint() {
             },
             false,
             |ll| {
-                let pattern = if count == 8 {
-                    "call void @tcir_movsd_8("
-                } else {
-                    "words = load <"
-                };
-                assert_eq!(ll.matches(pattern).count(), 2);
+                let pattern = format!("call void @tcir_movsd_{count}(");
+                assert_eq!(ll.matches(&pattern).count(), 2);
             },
         );
     }
@@ -441,6 +432,25 @@ fn tc_rep_movs_code_copy() {
             1,
         ),
         (
+            case(
+                "one immediate byte overwritten from a data page",
+                move |a| {
+                    copy(a, SRC)?;
+                    a.call(ebp)?;
+                    a.mov(edx, eax)?;
+                    a.mov(esi, DATA + 1)?;
+                    a.lea(edi, dword_ptr(ebp + 1))?;
+                    a.mov(ecx, 1)?;
+                    a.rep().movsb()?;
+                    a.call(ebp)?;
+                    a.ret()
+                },
+            ),
+            0x1144,
+            Some(0x1111),
+            1,
+        ),
+        (
             case("first dword overwritten from a data page", move |a| {
                 copy(a, SRC)?;
                 a.call(ebp)?;
@@ -564,7 +574,13 @@ pub(crate) fn fault_line(test: &str, mode: &str) -> String {
 fn tc_rep_movs_fault() {
     const NAME: &str = "tests_tcexec_rep::tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        for (way, done) in [("up", 0), ("within", 0), ("down", 3)] {
+        for (way, count, done) in [
+            ("up", 8, 0),
+            ("within", 8, 0),
+            ("partial", 7, 0),
+            ("down", 8, 3),
+            ("tail", 8, 0),
+        ] {
             let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
@@ -573,7 +589,7 @@ fn tc_rep_movs_fault() {
             // and store it once at the end (rep32 owes the fault handler no earlier store), as Rust
             // mode and the IR alike (the equality above). Issue 2769.
             if cfg!(debug_assertions) {
-                assert!(rust.contains(&format!("ecx {} ", 8 - done)), "{rust}");
+                assert!(rust.contains(&format!("ecx {} ", count - done)), "{rust}");
             }
             assert!(rust.contains(&format!("df {}", way == "down")), "{rust}");
         }
@@ -604,7 +620,14 @@ fn tc_rep_movsb_short_fault() {
 fn fault_in(name: &str, mode: String) {
     let down = mode.ends_with("down");
     let short = mode.ends_with("short");
-    let (count, size) = if short { (5, 1) } else { (8, 4) };
+    let tail = mode.ends_with("tail");
+    let (count, size) = if short {
+        (5, 1)
+    } else if mode.ends_with("partial") {
+        (7, 4)
+    } else {
+        (8, 4)
+    };
     let prep = |_: usize, ctx: &mut Context| {
         const PAGE: usize = 4096;
         let base = ctx.memory.base_ptr() as usize;
@@ -619,7 +642,7 @@ fn fault_in(name: &str, mode: String) {
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008
-        } else if short || mode.ends_with("within") {
+        } else if short || mode.ends_with("within") || mode.ends_with("partial") {
             page + 0x80
         } else {
             page - 8
@@ -648,6 +671,14 @@ fn fault_in(name: &str, mode: String) {
             r.ebx = 0x5eed;
             ctx.cpu.flags.set(Flags::DF, down);
             let ds_sel = ctx.cpu.regs.ds;
+            if tail {
+                // Finish a first copy in the writable prefix, then
+                // change one register before the faulting instruction.
+                ctx.cpu.regs.ecx = 1;
+                ctx.rep_movs32(size, ds_sel);
+                ctx.cpu.regs.ebx = 0xf00d;
+                ctx.cpu.regs.ecx = count;
+            }
             ctx.rep_movs32(size, ds_sel);
         }
     };
@@ -659,7 +690,12 @@ fn fault_in(name: &str, mode: String) {
             a.rep().movsb()?;
             return a.ret();
         }
-        a.mov(ecx, 8)?;
+        if tail {
+            a.mov(ecx, 1)?;
+            a.rep().movsd()?;
+            a.mov(ebx, 0xf00d)?;
+        }
+        a.mov(ecx, count)?;
         if down {
             a.std()?;
         }

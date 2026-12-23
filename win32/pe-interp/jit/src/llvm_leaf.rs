@@ -39,6 +39,22 @@ fn scalar(op: &Op) -> bool {
     }
 }
 
+// Repeated single-precision accumulator spills can also be reduced
+// to the last store in a checked copy of a loop.
+fn float_sum(ops: &[Op], bi: usize) -> bool {
+    let mut spills = ops.iter().filter(|op| {
+        matches!(op, Op::Store { size: 4, val, .. }
+            if matches!(ops[*val as usize], Op::X87(X87::St0F32)))
+    });
+    spills.nth(2).is_some()
+        && ops
+            .iter()
+            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+        && ops
+            .iter()
+            .any(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 0, _))))
+}
+
 /// A normal entry to this function has no possible result except EXIT_RET.
 /// In particular, reject guard exits, polls, traps, nested calls, counting
 /// and helpers that could observe the Context. The scalar x87 rounding
@@ -158,6 +174,28 @@ pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
     call && returns
 }
 
+/// The entire primary entry is a jump with no guest effects. Its
+/// EXIT_JUMP would make tcir_finish dispatch this address verbatim.
+fn jump_stub(r: &Region) -> Option<u32> {
+    let [b] = r.blocks.as_slice() else {
+        return None;
+    };
+    let [body @ .., Op::Br(Target::Out(x))] = b.ops.as_slice() else {
+        return None;
+    };
+    let Op::Const(pc) = b.ops[x.pc as usize] else {
+        return None;
+    };
+    (!r.split
+        && r.entries.contains(&(r.pc, 0))
+        && x.kind == EXIT_JUMP
+        && changed_args(b, &x.state) == 0
+        && body
+            .iter()
+            .all(|op| matches!(op, Op::Param(_) | Op::Const(_))))
+    .then_some(pc)
+}
+
 /// A straight-line wrapper has a single call and a continuation
 /// ending in RET. Unlike a guarded helper this frame is always counted
 /// in the Context depth when we inline it.
@@ -273,6 +311,114 @@ fn thread_leaf(r: &Region) -> bool {
             .all(|op| integer_op(op) || matches!(op, Op::LoadState(S_FS)))
 }
 
+/// A retry loop can pass its argument through a wrapper to a second
+/// small helper. Keep both real depth frames. All calls from the child
+/// must go to other functions so the private copies cannot form a cycle.
+fn retry_child(r: &Region, parent: u32, caller: u32) -> bool {
+    if r.split
+        || r.blocks.len() > GUARDED_BLOCKS
+        || !r.entries.contains(&(r.pc, 0))
+        || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 384
+    {
+        return false;
+    }
+    let mut calls = 0;
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
+                Op::Call(c) if c.cont.is_some() => {
+                    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                        return false;
+                    };
+                    if [parent, caller, r.pc].contains(&pc) {
+                        return false;
+                    }
+                    calls += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    calls == 2
+}
+
+/// Exception-frame wrappers read the thread base in the prologue
+/// and epilogue. A common branch bypasses all the intervening calls.
+/// Keep the real CPU (including FS), depth checks and redirects.
+fn thread_bypass(r: &Region) -> Option<Vec<u32>> {
+    if r.split || !(4..=7).contains(&r.blocks.len()) || !r.entries.contains(&(r.pc, 0)) {
+        return None;
+    }
+    let last = r.blocks.len() - 1;
+    let fs = |b: &Block| b.ops.iter().any(|op| matches!(op, Op::LoadState(S_FS)));
+    if !fs(&r.blocks[0]) || !fs(&r.blocks[last]) {
+        return None;
+    }
+    let mut bypass = false;
+    let mut children = Vec::new();
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) || matches!(op, Op::LoadState(S_FS)) => {}
+                Op::BrIf(_, Target::Block(e))
+                    if i == 0 && e.poll.is_none() && e.to as usize == last =>
+                {
+                    bypass = true
+                }
+                Op::Br(Target::Block(e)) if i == 0 && e.poll.is_none() && e.to == 1 => {}
+                Op::Br(Target::Out(x)) if i == last && x.kind == EXIT_RET => {}
+                Op::Call(c) if i > 0 && i < last && c.cont == Some(i as B + 1) => {
+                    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                        return None;
+                    };
+                    if pc == r.pc {
+                        return None;
+                    }
+                    children.push(pc);
+                }
+                _ => return None,
+            }
+        }
+    }
+    bypass.then_some(children)
+}
+
+/// A short integer helper that calls only a single direct target. Keep the
+/// helper's own depth frame and redirect handling. Only its child may
+/// run with a private register file. Forward edges bound the call count
+/// and exclude a loop inside the loop we are specializing.
+fn direct_child(r: &Region, minimum: usize) -> Option<(u32, usize)> {
+    if r.split || r.blocks.len() > 16 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+        return None;
+    }
+    let mut target = None;
+    let mut sites = 0;
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.poll.is_none() && e.to as usize > i => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {}
+                Op::Call(c) if c.cont.is_some_and(|to| to as usize > i) => {
+                    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                        return None;
+                    };
+                    if pc == r.pc || target.replace(pc).is_some_and(|t| t != pc) {
+                        return None;
+                    }
+                    sites += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+    (minimum..=6).contains(&sites).then_some((target?, sites))
+}
+
 /// Inline repeated direct targets and small integer leaves. Include a
 /// guarded helper when a backward edge spans its call, as in a character
 /// output loop. Bound the cloned IR, and break ties by guest PC
@@ -283,7 +429,13 @@ pub(super) fn select<'a>(
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
 ) -> Vec<&'a Region> {
-    if caller.blocks.len() > 384 {
+    // Large switches kept together past the ordinary split limit can
+    // contain many calls to the same small integer helper. When
+    // doubling the caller limit, admit only the majority target and
+    // cap its total expansion at 1.5 times the ordinary ceiling.
+    let majority_only = caller.blocks.len() > 384;
+    let majority_limit = if majority_only { 49_152 } else { 32_768 };
+    if caller.blocks.len() > 768 || (majority_only && caller.split) {
         return Vec::new();
     }
     let mut sites = std::collections::BTreeMap::new();
@@ -320,10 +472,39 @@ pub(super) fn select<'a>(
     let mut extra = Vec::new();
     let mut candidates = Vec::new();
     let mut forwarding = None;
+    let mut result = None;
+    let mut bypass = None;
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
-    for (pc, blocks) in sites {
+    let mut nested = None;
+    if !caller.split && caller.blocks.len() <= 128 {
+        for (&pc, blocks) in &sites {
+            let [site] = blocks.as_slice() else { continue };
+            if pc != caller.pc
+                && back_edges.iter().any(|range| range.contains(site))
+                && matches!(caller.blocks[*site].ops.last(), Some(Op::Call(c)) if c.cont.is_some())
+                && let Some(&parent) = by_pc.get(&pc)
+                && parent.pc == pc
+                && let Some((to, count)) = direct_child(parent, 2)
+                && to != caller.pc
+                && !sites.contains_key(&to)
+                && let Some(&child) = by_pc.get(&to)
+                && child.pc == to
+                && integer_leaf(child)
+                && resolve(pc) == Some(format!("tcc_{pc:x}"))
+                && resolve(to) == Some(format!("tcc_{to:x}"))
+            {
+                let cost = |r: &Region| r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+                let size = cost(parent) + count * cost(child);
+                if size <= 1024 {
+                    nested = Some((parent, child, size));
+                    break;
+                }
+            }
+        }
+    }
+    for (&pc, blocks) in &sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
         if pc == caller.pc || r.pc != pc {
@@ -402,7 +583,7 @@ pub(super) fn select<'a>(
             && n >= 8
             && n * 2 > direct_calls
             && cost <= 256
-            && n * cost <= 32768
+            && n * cost <= majority_limit
             && vec_mask(r) == 0
             && eligible(r)
             && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
@@ -412,6 +593,33 @@ pub(super) fn select<'a>(
         if restricted {
             continue;
         }
+        if bypass.is_none()
+            && looped
+            && n <= 4
+            && cost <= 384
+            && let Some(children) = thread_bypass(r)
+        {
+            bypass = Some((r, n * cost, children));
+        }
+        // A helper can always call out, then test and consume the
+        // result. Limit this to a small, forward-only continuation
+        // at a looped site and charge every copy to the extra budget.
+        if result.is_none()
+            && looped
+            && n <= 2
+            && cost <= 192
+            && (3..=6).contains(&r.blocks.len())
+            && r.entries.contains(&(r.pc, 0))
+            && matches!(r.blocks[0].ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
+            && r.blocks[0].ops.iter().rev().skip(1).all(integer_op)
+            && let Some((child, 1)) = direct_child(r, 1)
+            && child != caller.pc
+        {
+            result = Some((r, child, n * cost));
+        }
+        // One newly pushed argument can justify inlining a tiny
+        // forwarding stub when every retry calls it again.
+        let minimum = if looped && n == 1 && cost <= 96 { 1 } else { 4 };
         if forwarding.is_none()
             && n <= 2
             && cost <= 192
@@ -419,9 +627,9 @@ pub(super) fn select<'a>(
             && wrapper_target(r).is_some_and(|child| child != pc && child != caller.pc)
             && blocks
                 .iter()
-                .any(|&i| stack_arguments(r, &caller.blocks[i], 4))
+                .any(|&i| stack_arguments(r, &caller.blocks[i], minimum))
         {
-            forwarding = Some(r);
+            forwarding = Some((r, minimum == 1));
         }
         // Tiny FLDCW helpers in math libraries often reload the word
         // immediately after the caller stored it. Keep the ordinary
@@ -485,7 +693,7 @@ pub(super) fn select<'a>(
             && r.blocks
                 .iter()
                 .enumerate()
-                .any(|(i, b)| x87win::sum_loop(&b.ops, i))
+                .any(|(i, b)| x87win::sum_loop(&b.ops, i) || float_sum(&b.ops, i))
             && eligible(r)
         {
             candidates.push((n, cost, true, r));
@@ -493,9 +701,17 @@ pub(super) fn select<'a>(
         }
         // A terminal window keeps its exact path in a cold function.
         // Byte stores carry temporary register and flag ops that fold away.
-        let math_loop = math_site
+        let arithmetic = math_site
             && (cost <= 96 || r.blocks.len() == 1 && x87win::byte_transfer(&r.blocks[0].ops))
             && x87win::arithmetic_leaf(r);
+        // A loop can pass ST(0) to a conversion leaf on each trip.
+        // Let a single call site reuse the same guarded private frame
+        // that a repeated target gets. Charge the ordinary clone budget.
+        let loop_pop = math_site
+            && cost <= 384
+            && vec_mask(caller) & TC_X87 != 0
+            && x87win::popping_leaf(r);
+        let math_loop = arithmetic || loop_pop;
         let single = chain && r.blocks.len() == 1;
         // A small scan can feed another loop (e.g. hash then probe).
         // Forward its live-outs even when the call precedes the loop.
@@ -518,6 +734,9 @@ pub(super) fn select<'a>(
         if n > 1 || small || math_loop || loop_helper || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
+    }
+    if majority_only {
+        return Vec::new();
     }
     candidates.sort_by_key(|&(n, cost, _, _)| (std::cmp::Reverse(n), cost));
     let mut leaves = Vec::new();
@@ -556,10 +775,56 @@ pub(super) fn select<'a>(
             break;
         }
     }
-    // Keep one such wrapper alone. This also rules out cycles of
-    // alwaysinline wrappers even with mutually recursive guest calls.
+    // Charge all copies to the extra budget. Neither endpoint may
+    // introduce an alwaysinline cycle or displace existing candidates.
+    if let Some((parent, child, size)) = nested
+        && size <= remaining
+        && leaves.len() + 2 <= limit
+        && !leaves.iter().any(|r| r.pc == parent.pc || r.pc == child.pc)
+    {
+        remaining -= size;
+        leaves.extend([parent, child]);
+    } else if let Some((r, child, size)) = result
+        && size <= remaining
+        && leaves.len() < limit
+        && leaves
+            .iter()
+            .all(|l| l.pc != r.pc && l.pc != child && inline_return(l))
+        && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+    {
+        remaining -= size;
+        leaves.push(r);
+    }
+    // Add a single retry child only when the wrapper is its sole
+    // direct caller in this module. At most 96 + 384 ops, one copy.
     if leaves.is_empty()
-        && let Some(r) = forwarding
+        && let Some((r, retry)) = forwarding
+        && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+    {
+        leaves.push(r);
+        if retry
+            && let Some(pc) = wrapper_target(r)
+            && !sites.contains_key(&pc)
+            && let Some(&child) = by_pc.get(&pc)
+            && child.pc == pc
+            && retry_child(child, r.pc, caller.pc)
+            && resolve(pc) == Some(format!("tcc_{pc:x}"))
+        {
+            leaves.push(child);
+        }
+    }
+    // Charge all sites. Existing private copies can only be leaves
+    // or short wrappers unrelated to this helper in either direction.
+    if let Some((r, size, children)) = bypass
+        && size <= remaining
+        && leaves.len() < limit
+        && leaves.iter().all(|l| {
+            l.pc != r.pc
+                && (inline_return(l) || matches!(direct_child(l, 1), Some((pc, 1)) if pc != r.pc))
+        })
+        && children
+            .iter()
+            .all(|&pc| pc != caller.pc && !leaves.iter().any(|l| l.pc == pc))
         && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
     {
         leaves.push(r);
@@ -613,10 +878,19 @@ fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool
 }
 
 /// Guarded helpers publish a private register frame before their nested
-/// call and before a tail jump reaches the runtime. Do not change the
-/// signature of a clone with a separate alternate-entry implementation.
+/// call and before a tail jump reaches the runtime. In a division helper,
+/// only an exceptional divide or periodic spin can reach the runtime.
+/// Keep both hooks on the real CPU, including any updates on resume.
 pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
     guarded_body(r, true) && primary_entry(r, leaves).is_none()
+        || division::inline_pair(r)
+            && r.blocks.iter().flat_map(|b| &b.ops).all(|op| match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => e.poll.is_none(),
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => x.kind == EXIT_RET,
+                Op::Div { .. } | Op::DivError { .. } | Op::Spin(false) => true,
+                Op::LoadState(off) => (0..NP as u32).any(|k| param_off(k) == *off),
+                _ => integer_op(op),
+            })
 }
 
 /// A private frame lets SROA forward a pure leaf's outputs to the
@@ -628,10 +902,15 @@ pub(super) fn forwardable(
     with_x87: bool,
     allow_divide: bool,
 ) -> Vec<u32> {
-    if leaves.is_empty()
-        || leaves.iter().any(|l| l.pc == r.pc)
-        || !independent_with(r, false, allow_divide)
-    {
+    if leaves.is_empty() || !independent_with(r, false, allow_divide) {
+        return Vec::new();
+    }
+    if leaves.iter().any(|l| l.pc == r.pc) {
+        if let Some((pc, _)) = direct_child(r, 2)
+            && leaves.iter().any(|l| l.pc == pc && integer_leaf(l))
+        {
+            return vec![pc];
+        }
         return Vec::new();
     }
     leaves
@@ -813,7 +1092,14 @@ impl Lx<'_> {
             .iter()
             .any(|r| r.pc == pc && guarded_regs(r, self.leaves))
         {
-            format!("ptr %st, ptr {regs}")
+            if self.reusable.contains(&pc) {
+                format!("ptr %st, ptr {regs}, ptr %checked")
+            } else {
+                format!("ptr %st, ptr {regs}")
+            }
+        } else if !leaf && self.reusable.contains(&pc) {
+            debug_assert!(!self.private_regs && self.indirect.iter().any(|l| l.pc == pc));
+            "ptr %st, ptr %checked".into()
         } else {
             format!("ptr {regs}")
         };
@@ -843,16 +1129,34 @@ impl Lx<'_> {
                 true,
             );
         }
-        let _ = writeln!(
-            self.body,
-            "  {me}res = call i64 {call}
+        // Keep the stub's real depth, cleared flags and full dispatch
+        // semantics (including cache fills, hooks and redirection).
+        let jump = if !leaf
+            && !self.private_regs
+            && matches!(self.r.blocks[self.bi].ops[c.exit.pc as usize], Op::Const(_))
+        {
+            self.by_pc.and_then(|m| jump_stub(m.get(&pc)?))
+        } else {
+            None
+        };
+        if let Some(target) = jump {
+            let _ = writeln!(
+                self.body,
+                "  {me}ret = call i32 @tcir_dispatch(ptr %st, i32 {target})"
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}res = call i64 {call}
   {me}ret = trunc i64 {me}res to i32"
-        );
+            );
+        }
         if scratch {
             vec_copy_frame(&mut self.body, mask, true, &format!("{}in", &me[1..]), true);
         }
         let mut extra = String::new();
-        if leaf {
+        let mut returned = format!("{me}ret");
+        if leaf || jump.is_some() {
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
             // tcir_finish can resume guest execution using the real CPU.
@@ -860,12 +1164,25 @@ impl Lx<'_> {
             debug_assert!(!private || self.vmask == 0);
             self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
             let slow = self.fresh("finish");
-            let _ = writeln!(
-                self.body,
-                "  {me}kind = lshr i64 {me}res, 32
+            // Check both halves of a direct call result at once. On a
+            // redirected RET, tcir_finish simply returns the actual PC.
+            // Private frames must avoid the state transfer on that edge.
+            if !private && matches!(self.r.blocks[self.bi].ops[c.exit.pc as usize], Op::Const(_)) {
+                let packed = (u64::from(EXIT_RET) << 32) | u64::from(c.exit.next);
+                returned = c.exit.next.to_string();
+                let _ = writeln!(
+                    self.body,
+                    "  {me}expected = icmp eq i64 {me}res, {packed}
+  br i1 {me}expected, label %{join}, label %{slow}, !prof !5"
+                );
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}kind = lshr i64 {me}res, 32
   {me}normal = icmp eq i64 {me}kind, {EXIT_RET}
   br i1 {me}normal, label %{join}, label %{slow}, !prof !5"
-            );
+                );
+            }
             self.label(slow.clone());
             if private {
                 self.dispatch_state(false, "finish_out");
@@ -883,7 +1200,7 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(
             self.body,
-            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {me}ret, %{run} ]{extra}"
+            "  {me}r = phi i32 [ {pc}, %{blocked} ], [ {returned}, %{run} ]{extra}"
         );
         if !leaf || publish {
             let _ = writeln!(

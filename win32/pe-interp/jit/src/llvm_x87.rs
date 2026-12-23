@@ -8,6 +8,8 @@ use std::ops::Range;
 
 #[path = "llvm_x87_bytes.rs"]
 mod bytes;
+#[path = "llvm_x87_fill.rs"]
+mod fill;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
 
@@ -177,6 +179,61 @@ pub(super) fn sum_loop(ops: &[Op], bi: usize) -> bool {
             matches!(op, Op::X87(X87::Arith(FOp::Add, 0, FSrc::St(1))))
                 && matches!(following(ops, i).next(), Some(Op::X87(X87::StoreF64(_))))
         })
+}
+
+/// A resume edge can hide constant initial values from LLVM's sparse
+/// conditional constant propagation. Look for multiple products carried
+/// around a self loop and initialized just before it, possibly through
+/// a register copy block. These are predictions only. The fast path tests
+/// each value and leaves the original backedge operands in the PHIs.
+fn product_seeds(r: &Region, bi: usize, back: &Edge) -> Vec<(usize, u32)> {
+    let updates = &r.blocks[bi].ops;
+    let product = |k: usize| matches!(updates[back.args[k] as usize], Op::Bin(Bin::Mul, ..));
+    if (0..P_FLAGS as usize)
+        .filter(|&k| product(k))
+        .nth(1)
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let mut to = bi;
+    for _ in 0..2 {
+        let mut incoming = None;
+        for (from, block) in r.blocks.iter().enumerate() {
+            if from == bi {
+                continue;
+            }
+            for op in &block.ops {
+                if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op
+                    && e.to as usize == to
+                    && incoming.replace((from, e)).is_some()
+                {
+                    return Vec::new();
+                }
+            }
+        }
+        let Some((from, edge)) = incoming else {
+            break;
+        };
+        let ops = &r.blocks[from].ops;
+        let mut seeds = Vec::new();
+        let mut forwarded = true;
+        for k in (0..P_FLAGS as usize).filter(|&k| product(k)) {
+            match ops[edge.args[k] as usize] {
+                Op::Const(v) => seeds.push((k, v)),
+                Op::Param(p) if p as usize == k => (),
+                _ => forwarded = false,
+            }
+        }
+        if seeds.len() >= 2 {
+            return seeds;
+        }
+        if !seeds.is_empty() || !forwarded {
+            break;
+        }
+        to = from;
+    }
+    Vec::new()
 }
 
 // A conditional square root can have a chain of differences in the
@@ -714,6 +771,68 @@ pub(super) fn popping_leaf(r: &Region) -> bool {
             .is_some_and(|p| p.upper < 8 && p.delta == Some(1) && !p.comparison)
 }
 
+/// Find a closed x87 recurrence whose only other changing input is a
+/// unit countdown. Only the loop test and its live-outs can use the count.
+/// balanced_loop has already excluded calls, polls and unbalanced TOP.
+fn fixed_point_counter(ops: &[Op], cond: V, back: &Edge, w: &Window) -> Option<u32> {
+    if w.upper == 8 || !w.needs_control(ops) {
+        return None;
+    }
+    let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
+        return None;
+    };
+    let (reg, -1) = ranges::displacement(ops, next)? else {
+        return None;
+    };
+    if reg >= P_FLAGS || !matches!(ops[zero as usize], Op::Const(0)) {
+        return None;
+    }
+    for (k, &v) in back.args.iter().enumerate() {
+        if k as u32 == reg {
+            if v != next {
+                return None;
+            }
+        } else if !matches!(ops[v as usize], Op::Param(p) if p == k as u32) {
+            return None;
+        }
+    }
+
+    // Only constants and stack slots feed the x87 operations. No guest
+    // accesses or control-word writes. As in the ordinary balanced loop,
+    // the entry guard fixes effective precision and rounding for all trips.
+    // The four numeric helpers in runtime/src/x87_fns.rs depend only
+    // on their arguments. They never observe guest state. The x87
+    // model exposes no host exception flags. Only pay for a fixed-point
+    // test in a loop with at least one such expensive operation.
+    let mut numeric = false;
+    for op in ops {
+        match *op {
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Bin(Bin::Add | Bin::Sub | Bin::Ne, ..)
+            | Op::X87(
+                X87::PushSt(_)
+                | X87::Xch(_)
+                | X87::SetSt(_)
+                | X87::Pop
+                | X87::Arith(_, _, FSrc::St(_))
+                | X87::Un(FUn::Sqrt | FUn::Chs | FUn::Abs | FUn::Round),
+            ) => (),
+            Op::X87(X87::PushF64(a, b))
+                if matches!(ops[a as usize], Op::Const(_))
+                    && matches!(ops[b as usize], Op::Const(_)) =>
+            {
+                ()
+            }
+            Op::X87(X87::Rt(X87Rt::F2xm1 | X87Rt::Scale | X87Rt::Yl2x | X87Rt::Yl2xp1)) => {
+                numeric = true
+            }
+            _ => return None,
+        }
+    }
+    numeric.then_some(reg)
+}
+
 impl Window {
     // Transfers and comparisons do not consult the guest rounding mode or
     // precision. Keep the stack bounds check, including on side entries.
@@ -904,6 +1023,34 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    // Only ordinary edges and call continuations may enter other blocks.
+    pub(super) fn plain_edges(&self, r: &Region) -> bool {
+        self.resume.is_empty()
+            && !self.recursive
+            && self.divide_prefix.is_empty()
+            && self.divisors.is_empty()
+            && !r.split
+    }
+
+    pub(super) fn loop_eax(&self, r: &Region, header: usize) -> Option<(usize, V)> {
+        if !self.plain_edges(r) {
+            return None;
+        }
+        predicate::loop_eax(r, self.entry, header)
+    }
+
+    // A table recovery edge commits state and leaves the fixed copy.
+    // It cannot enter a loop elsewhere in the same function.
+    pub(super) fn can_count(&self, blocks: [usize; 3]) -> bool {
+        !self.directed
+            && !self.recursive
+            && self.divide_prefix.is_empty()
+            && self.divisors.is_empty()
+            && blocks
+                .iter()
+                .all(|&i| self.resume.get(i).is_none_or(Vec::is_empty))
+    }
+
     pub(super) fn relative(&self) -> bool {
         self.comparison || self.upper < 8
     }
@@ -1835,7 +1982,7 @@ impl Lx<'_> {
     fn resume_windows(&mut self, edge: &Edge, tag: &str) {
         let pc = self.r.blocks[edge.to as usize].pc;
         self.commit_state(&edge.args);
-        vec_copy(&mut self.body, self.vmask, false, tag);
+        self.resume_vectors(tag);
         let _ = writeln!(
             self.body,
             "  %{tag}r = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{tag}r",
@@ -1872,12 +2019,15 @@ impl Lx<'_> {
         if plan.resume.is_empty() && self.divisor_source.is_none() && self.spill_loop().is_some() {
             return;
         }
-        if let Some(ranges::Frame::Offset {
-            root,
-            scope: Some(scope),
-            ..
-        }) = self.frame
-        {
+        let separate = match self.frame {
+            Some(ranges::Frame::Offset {
+                root,
+                scope: Some(scope),
+                ..
+            }) => Some((root as usize, scope)),
+            _ => self.counted().map(|c| (bi, c.scope)),
+        };
+        if let Some((root, scope)) = separate {
             // Both arms keep the Fixed stack. Parallel guests and low
             // stacks retain the original sequence of memory operations.
             let bi = self.bi;
@@ -1895,6 +2045,9 @@ impl Lx<'_> {
             self.fast = 0..0;
             self.label(format!("b{bi}_scoped"));
             self.stack_scope = Some(scope);
+            if let Some(c) = self.counted() {
+                c.bases(self);
+            }
         }
         // Retain the same paired SSE2 stores a balanced loop used
         // before its containing function gained a fixed stack.
@@ -2051,6 +2204,12 @@ impl Lx<'_> {
                 && let Some((bit, fcc, other)) = self.predicate(i, *cond, target)
             {
                 self.branch_if(&bit, target, fcc);
+                if predicate::successor_load(self.r, self.bi, i) {
+                    // Keep one path distinct without guessing branch
+                    // weights or imposing volatile guest accesses.
+                    self.declare("declare void @llvm.sideeffect()".into());
+                    self.body += "  call void @llvm.sideeffect()\n";
+                }
                 on_fallthrough = other;
             } else if let Op::Br(target) = op
                 && let Some(status) = on_fallthrough.take()
@@ -2146,7 +2305,12 @@ impl Lx<'_> {
             return None;
         }
         let id = self.fresh("x87loop");
-        let top = self.window_guard(&w, &id, None);
+        let seeds = if integer {
+            product_seeds(self.r, bi, back)
+        } else {
+            Vec::new()
+        };
+        let top = self.window_guard(&w, &id, None, &seeds);
         self.ops(0..ops.len(), None);
 
         // A transfer may cache a slot across the backedge. A split
@@ -2167,19 +2331,27 @@ impl Lx<'_> {
   br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
             );
             self.fast_suffix = Some("shared");
-            self.balanced_body(&id, &top, &w, branch, true);
+            self.balanced_body(&id, &top, &w, branch, true, &seeds);
             self.fast_suffix = Some("serial");
             self.paired_words = pairs;
-            self.balanced_body(&id, &top, &w, branch, false);
+            self.balanced_body(&id, &top, &w, branch, false, &seeds);
             self.paired_words.clear();
             self.fast_suffix = None;
         } else {
-            self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
+            self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty(), &seeds);
         }
         Some(())
     }
 
-    fn balanced_body(&mut self, guard: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
+    fn balanced_body(
+        &mut self,
+        guard: &str,
+        top: &str,
+        w: &Window,
+        branch: usize,
+        preserve: bool,
+        seeds: &[(usize, u32)],
+    ) {
         let id = &format!("{guard}{}", self.fast_suffix.unwrap_or(""));
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
@@ -2203,16 +2375,33 @@ impl Lx<'_> {
         }
         self.fast = 0..ops.len();
         let check_ranges = self.fast_suffix.is_none() || !self.paired_words.is_empty();
+        let mut prefix = None;
         if !check_ranges || self.local_ranges(id, guard, *cond, back).is_none() {
+            if preserve && self.fast_suffix.is_none() && initial.is_empty() {
+                prefix = fill::emit(self, id, &ops[..branch], *cond, back);
+            }
             let _ = writeln!(self.body, "  br label %{id}body");
         }
+        let entry = if prefix.is_some() { "rest" } else { "fast" };
         self.label(format!("{id}body"));
         let suffix = self.fast_suffix.unwrap_or("fast");
+        let counter = fixed_point_counter(&ops[..branch], *cond, back, w);
         for (k, &v) in back.args.iter().enumerate() {
-            let next = self.val(v);
+            let next = if counter == Some(k as u32) {
+                format!("%{id}left")
+            } else {
+                self.val(v)
+            };
+            let first = if prefix == Some(k as u32) {
+                format!("%{id}pos")
+            } else if let Some(&(_, value)) = seeds.iter().find(|&&(reg, _)| reg == k) {
+                (value as i32).to_string()
+            } else {
+                format!("%b{bi}_p{k}")
+            };
             let _ = writeln!(
                 self.body,
-                "  %b{bi}_p{k}{suffix} = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
+                "  %b{bi}_p{k}{suffix} = phi i32 [ {first}, %{id}{entry} ], [ {next}, %{id}back ]"
             );
         }
         let live_phis = self.body.len();
@@ -2231,8 +2420,12 @@ impl Lx<'_> {
         self.native_pairs = false;
         self.preserve_accesses = false;
         let mut phis = String::new();
+        let mut carried = Vec::new();
         for (k, first) in initial.iter().enumerate() {
             let next = stack.get(self, k as u32);
+            if counter.is_some() {
+                carried.push((k, next.clone()));
+            }
             let _ = writeln!(
                 phis,
                 "  %{id}live{k} = phi double [ {first}, %{id}fast ], [ {next}, %{id}back ]"
@@ -2244,9 +2437,35 @@ impl Lx<'_> {
             self.body,
             "  %{id}again = icmp ne i32 {test}, 0
   br i1 %{id}again, label %{id}back, label %{id}done
-{id}back:
-  br label %{id}body"
+{id}back:"
         );
+        if let Some(reg) = counter {
+            // Only shorten after a complete trip reproduces every live
+            // slot bit for bit (including the sign of zero). Leave NaNs
+            // and infinities to ordinary iteration. Run the last trip
+            // normally for exit flags, counter values and stale slots.
+            let mut stable = "true".to_string();
+            for (k, next) in carried {
+                let v = format!("%{id}carry{k}");
+                let _ = writeln!(
+                    self.body,
+                    "  {v}old = bitcast double %{id}live{k} to i64
+  {v}new = bitcast double {next} to i64
+  {v}same = icmp eq i64 {v}old, {v}new
+  {v}abs = and i64 {v}new, 9223372036854775807
+  {v}finite = icmp ult i64 {v}abs, 9218868437227405312
+  {v}ok = and i1 {v}same, {v}finite
+  {v}stable = and i1 {stable}, {v}ok"
+                );
+                stable = format!("{v}stable");
+            }
+            let next = self.val(back.args[reg as usize]);
+            let _ = writeln!(
+                self.body,
+                "  %{id}left = select i1 {stable}, i32 1, i32 {next}"
+            );
+        }
+        let _ = writeln!(self.body, "  br label %{id}body");
         self.label(format!("{id}done"));
         // Every iteration writes the same slots, and no intervening
         // helper observes them. Commit even the stale slots on exit.
@@ -2273,6 +2492,63 @@ impl Lx<'_> {
             start = ops.len() - 1;
         }
         self.ops(start..ops.len(), None);
+    }
+
+    // Conversion-only windows have no arithmetic to retry. Their FST and
+    // FIST operations use the rounding direction but ignore the precision.
+    // Keep each access in its original order, including any intervening
+    // store and reload of the converted integer. Only clone short runs.
+    fn conversion_window(&mut self, w: &Window) -> bool {
+        let ops = &self.r.blocks[self.bi].ops;
+        if w.range.len() > 64
+            || !w.needs_control(ops)
+            || !ops[w.range.clone()].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Param(_)
+                        | Op::Const(_)
+                        | Op::Bin(..)
+                        | Op::Load { .. }
+                        | Op::Store { .. }
+                        | Op::X87(
+                            X87::PushSt(_)
+                                | X87::PushI64(..)
+                                | X87::PushI32(_)
+                                | X87::St0F32
+                                | X87::St0I64Lo
+                                | X87::St0I64Hi
+                                | X87::St0I32
+                                | X87::St0I16
+                                | X87::Pop
+                        )
+                )
+            })
+        {
+            return false;
+        }
+        let top = self.load_state(S_FTOP);
+        let cw = self.load_state(S_FCW);
+        let _ = writeln!(
+            self.body,
+            "  %rc = and i32 {cw}, 3072
+  %ceil = icmp eq i32 %rc, 2048
+  %directed = icmp uge i32 %rc, 2048
+  %adj = sub i32 {top}, {}
+  %room = icmp ule i32 %adj, {}
+  %use = and i1 %directed, %room
+  br i1 %use, label %cast, label %general",
+            w.lower,
+            w.upper - w.lower
+        );
+        self.label("cast".into());
+        let _ = writeln!(
+            self.body,
+            "  %idx = zext i32 {top} to i64
+  %base = getelementptr double, ptr %vst, i64 %idx"
+        );
+        self.directed_copy(w, &w.outputs, &top, Precision::Double);
+        self.label("general".into());
+        true
     }
 
     // The ordinary nearest path stays outside this outlined helper. Only
@@ -2363,7 +2639,7 @@ precision:
             Precision::DoubleCeil => "wideup",
             Precision::DoubleChop => "widechop",
             Precision::Single => "fast",
-            Precision::Double => unreachable!(),
+            Precision::Double => "convert",
         };
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
@@ -2595,7 +2871,13 @@ precision:
         format!("{me}cut")
     }
 
-    fn window_guard(&mut self, w: &Window, id: &str, pack: Option<&bytes::Pack>) -> String {
+    fn window_guard(
+        &mut self,
+        w: &Window,
+        id: &str,
+        pack: Option<&bytes::Pack>,
+        seeds: &[(usize, u32)],
+    ) -> String {
         let top = self.load_state(S_FTOP);
         let control = w
             .needs_control(&self.r.blocks[self.bi].ops)
@@ -2624,6 +2906,15 @@ precision:
         } else {
             guard
         };
+        let mut guard = std::borrow::Cow::Borrowed(guard);
+        for &(k, value) in seeds {
+            let _ = writeln!(
+                self.body,
+                "  %{id}seed{k} = icmp eq i32 %b{}_p{k}, {}\n  %{id}match{k} = and i1 %{id}{guard}, %{id}seed{k}",
+                self.bi, value as i32
+            );
+            guard = std::borrow::Cow::Owned(format!("match{k}"));
+        }
         let _ = writeln!(
             self.body,
             "  br i1 %{id}{guard}, label %{id}fast, label %{id}slow, !prof !5"
@@ -2686,7 +2977,7 @@ precision:
             .is_empty()
             .then(|| bytes::Pack::find(ops))
             .flatten();
-        let top = self.window_guard(&w, &id, pack.as_ref());
+        let top = self.window_guard(&w, &id, pack.as_ref(), &[]);
         let params = (0..NP)
             .map(|k| format!("%b{}_p{k}", self.bi))
             .collect::<Vec<_>>();
@@ -2793,17 +3084,21 @@ entry:
         let mut inline = prefix;
         if let Some(tail) = w.directed_suffix(&self.r.blocks[self.bi].ops) {
             // A guest may keep directed rounding active for a whole loop.
-            // Expose short copies so LLVM can forward TOP and the stack
-            // slots across the guard. Leave larger retries out of line.
+            // Include short dot products and transforms so LLVM can forward
+            // TOP and stack slots across the guard. Bound the entire retry,
+            // including any arithmetic before the last guest store.
+            const INLINE_ARITH: usize = 16;
             inline |= self.r.blocks[self.bi].ops[exact.clone()]
                 .iter()
                 .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
-                .take(5)
+                .take(INLINE_ARITH + 1)
                 .count()
-                <= 4;
+                <= INLINE_ARITH;
             self.ops(exact.start..tail.range.start, None);
             self.directed_window(&tail, &w.outputs);
             exact.start = tail.range.start;
+        } else if exact.start == w.range.start && self.conversion_window(&w) {
+            inline = true;
         }
         self.ops(exact, None);
         self.vmask = saved;
@@ -2840,7 +3135,7 @@ entry:
             return;
         }
 
-        let top = self.window_guard(&w, &id, None);
+        let top = self.window_guard(&w, &id, None, &[]);
         if direct {
             vec_copy(&mut self.body, xmm, false, &format!("{id}xo"));
         }

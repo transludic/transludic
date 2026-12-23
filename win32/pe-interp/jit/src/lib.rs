@@ -79,6 +79,10 @@ mod tests_tcexec;
 #[cfg(test)]
 mod tests_tcexec_aam;
 #[cfg(test)]
+mod tests_tcexec_callargs;
+#[cfg(test)]
+mod tests_tcexec_countdown;
+#[cfg(test)]
 mod tests_tcexec_dirty;
 #[cfg(test)]
 mod tests_tcexec_divleaf;
@@ -122,6 +126,8 @@ mod tests_tcexec_patch_flags;
 mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;
+#[cfg(test)]
+mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]

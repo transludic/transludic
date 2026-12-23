@@ -167,6 +167,13 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
 
 pub type Lock = LockedState<State>;
 pub fn lock() -> Lock {
+    lock_inline()
+}
+
+// Keep the guard and protected pointer in registers across the
+// frequent heap calls without forcing inlining across all of kernel32.
+#[inline(always)]
+pub(super) fn lock_inline() -> Lock {
     crate::gil::check_held("kernel32 state");
     #[cfg(test)]
     LOCKS_TAKEN.set(LOCKS_TAKEN.get() + 1);

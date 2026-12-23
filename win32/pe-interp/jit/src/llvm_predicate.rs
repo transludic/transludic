@@ -264,6 +264,55 @@ impl Lx<'_> {
     }
 }
 
+/// A tree walk often compares a floating key, then loads one of two
+/// fields of the same node. Selecting the field offset first makes the
+/// next node depend on the entire floating-point computation. Leave the
+/// loads on their original edges so a predicted path can start earlier.
+pub(super) fn successor_load(r: &Region, bi: usize, branch: usize) -> bool {
+    let [Op::BrIf(_, Target::Block(a)), Op::Br(Target::Block(b))] = &r.blocks[bi].ops[branch..]
+    else {
+        return false;
+    };
+    let arm = |e: &Edge| {
+        let [body @ .., Op::Br(Target::Block(join))] = &r.blocks[e.to as usize].ops[..] else {
+            return None;
+        };
+        if e.poll.is_some() || join.poll.is_some() {
+            return None;
+        }
+        let mut load = None;
+        for (i, op) in body.iter().enumerate() {
+            match op {
+                Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) => {}
+                Op::Load { addr, size: 4, .. } if load.is_none() => {
+                    let (base, off) = ranges::displacement(body, *addr)?;
+                    let reg = join.args.iter().position(|&v| v as usize == i)?;
+                    load = Some((e.args[base as usize], off, reg, join.to));
+                }
+                // If the edge also saves the direction, let LLVM
+                // combine that store with the address selection.
+                _ => return None,
+            }
+        }
+        load
+    };
+    let (Some((x, left, k, join)), Some((y, right, l, other))) = (arm(a), arm(b)) else {
+        return false;
+    };
+    if x != y || left == right || k != l || join != other {
+        return false;
+    }
+    let ops = &r.blocks[join as usize].ops;
+    ops.iter().any(|op| match op {
+        Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+            e.poll.is_none()
+                && e.to as usize <= bi
+                && matches!(ops[e.args[k] as usize], Op::Param(p) if p as usize == k)
+        }
+        _ => false,
+    })
+}
+
 /// An unrolled sequence of FCOM / conditional replacement diamonds. A
 /// strict update keeps the earlier operand on a tie (including ±0) or
 /// unordered. Starting a partial reduction at -∞ (+∞ for minimum) skips
@@ -277,6 +326,79 @@ pub(super) struct Extremum {
     pub(super) high_eax: bool,
 }
 
+/// The retained operand must preserve all of EAX[31:16] and the
+/// replacement must contribute no bits there. This admits both AX and AL.
+fn carries_high_eax(ops: &[Op], value: V) -> bool {
+    match ops[value as usize] {
+        Op::Param(0) => true,
+        Op::Bin(Bin::Or, hi, lo) => {
+            matches!(ops[hi as usize], Op::Bin(Bin::And, v, m)
+                if matches!(ops[v as usize], Op::Param(0))
+                && matches!(ops[m as usize], Op::Const(keep) if keep & 0xffff_0000 == 0xffff_0000))
+                && matches!(ops[lo as usize], Op::Bin(Bin::And, _, m)
+                    if matches!(ops[m as usize], Op::Const(mask) if mask <= 0xffff))
+        }
+        _ => false,
+    }
+}
+
+/// The primary entry can initialize EAX before a comparison loop. Walk
+/// backwards from the header. Every path must either carry the high word
+/// or start with the same definition in the entry block. A call after the
+/// loop is harmless, a continuation into the loop invalidates the proof.
+pub(super) fn loop_eax(r: &Region, entry: usize, header: usize) -> Option<(usize, V)> {
+    let ops = &r.blocks[header].ops;
+    if header == entry
+        || r.blocks.len() > 32
+        || !ops.iter().any(|op| matches!(op, Op::X87(X87::Com(_))))
+        || !ops.iter().any(|op| {
+            matches!(*op, Op::Bin(Bin::And, x, y)
+            if matches!(ops[x as usize], Op::Param(0))
+                && matches!(ops[y as usize], Op::Const(0xffff_0000)))
+        })
+    {
+        return None;
+    }
+    let mut seen = vec![false; r.blocks.len()];
+    let mut todo = vec![header];
+    let mut source = None;
+    let mut cycle = false;
+    seen[header] = true;
+    while let Some(to) = todo.pop() {
+        for (from, b) in r.blocks.iter().enumerate() {
+            for op in &b.ops {
+                let e = match op {
+                    Op::Call(c) if c.cont == Some(to as B) => return None,
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                        if e.to as usize == to =>
+                    {
+                        e
+                    }
+                    _ => continue,
+                };
+                if e.poll.is_some() {
+                    return None;
+                }
+                if from == entry {
+                    if to != header || source.replace((from, e.args[0])).is_some() {
+                        return None;
+                    }
+                } else {
+                    if !carries_high_eax(&b.ops, e.args[0]) {
+                        return None;
+                    }
+                    cycle |= from == header;
+                    if !seen[from] {
+                        seen[from] = true;
+                        todo.push(from);
+                    }
+                }
+            }
+        }
+    }
+    source.filter(|_| cycle)
+}
+
 /// Prove EAX[31:16] invariant over the entire fixed path. The only
 /// entrance is the primary entry and uninterrupted() excludes calls.
 /// Every edge must pass EAX unchanged or replace only its low word.
@@ -287,17 +409,7 @@ fn high_eax(r: &Region) -> bool {
             let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
                 return true;
             };
-            match ops[e.args[0] as usize] {
-                Op::Param(0) => true,
-                Op::Bin(Bin::Or, hi, lo) => {
-                    matches!(ops[hi as usize], Op::Bin(Bin::And, v, m)
-                        if matches!(ops[v as usize], Op::Param(0))
-                        && matches!(ops[m as usize], Op::Const(0xffff_0000)))
-                        && matches!(ops[lo as usize], Op::Bin(Bin::And, _, m)
-                            if matches!(ops[m as usize], Op::Const(0xffff)))
-                }
-                _ => false,
-            }
+            carries_high_eax(ops, e.args[0])
         })
     })
 }

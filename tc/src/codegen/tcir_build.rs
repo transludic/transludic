@@ -87,6 +87,44 @@ pub fn product_pipeline(ir: &str) -> Option<&'static str> {
     None
 }
 
+const LARGE_SLP_TREES: &str = "-slp-min-tree-size=8";
+
+/// An ordered subtraction chain consumes one quotient at a time. On
+/// x86-64, pairing just the divides and their inputs creates a shuffle
+/// and extract sequence on the path to the next scalar subtraction.
+/// Keep larger SLP trees eligible. Require a connected chain in one block.
+pub fn quotient_pass(ir: &str) -> Option<&'static str> {
+    const MIN_TERMS: usize = 8;
+    let div = " = fdiv double ";
+    ir.match_indices(div).nth(MIN_TERMS - 1)?;
+    let mut quotient = None;
+    let mut accumulator = None;
+    let mut terms = 0;
+    for line in ir.lines() {
+        if !line.starts_with(' ') {
+            quotient = None;
+            accumulator = None;
+            terms = 0;
+        } else if let Some((v, _)) = line.split_once(div) {
+            quotient = Some(v.trim());
+        } else if let Some((v, inputs)) = line.split_once(" = fsub double ")
+            && let Some((lhs, rhs)) = inputs.split_once(", ")
+            && quotient.take() == Some(rhs)
+        {
+            terms = if accumulator == Some(lhs) {
+                terms + 1
+            } else {
+                1
+            };
+            accumulator = Some(v.trim());
+            if terms == MIN_TERMS {
+                return Some(LARGE_SLP_TREES);
+            }
+        }
+    }
+    None
+}
+
 /// A Fixed frame guard selects scoped or ordered memory accesses. Move
 /// its invariant branch outside the loop so that LICM can promote the
 /// scoped accumulators separately from the volatile ordered accesses.
@@ -189,7 +227,7 @@ impl Config {
     /// each lane on every trip because the SSE instructions are opaque.
     pub fn native_sse(&self) -> Self {
         let mut cfg = self.clone();
-        cfg.opt_args.push("-slp-min-tree-size=8".to_owned());
+        cfg.opt_args.push(LARGE_SLP_TREES.to_owned());
         cfg
     }
 
@@ -201,7 +239,12 @@ impl Config {
         }
         let text = std::str::from_utf8(ir).ok()?;
         let pipeline = product_pipeline(text);
-        let passes = [frame_pass(text), dot_pass(text)];
+        let slp = if self.opt_args.iter().any(|a| a == LARGE_SLP_TREES) {
+            None
+        } else {
+            quotient_pass(text)
+        };
+        let passes = [frame_pass(text), dot_pass(text), slp];
         let machine = if self.llc_args.is_empty() {
             [None, None]
         } else {

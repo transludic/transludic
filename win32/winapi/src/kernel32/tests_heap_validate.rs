@@ -44,10 +44,15 @@ fn heap_validate_checks_handle_and_pointer() {
             assert!(!HeapValidate(&mut ctx, heap, 0, buffer + 0x40)); // 283-285
             assert_eq!(last_error(), 0xdead_beef);
 
+            // The inlined heap paths still take kernel32's state lock.
+            let locks = state::LOCKS_TAKEN.get();
             let ptr = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0); // 287
+            assert_eq!(state::LOCKS_TAKEN.get(), locks + 1);
             assert_ne!(ptr, 0);
             assert!(HeapValidate(&mut ctx, heap, 0, ptr)); // 295-296
+            let locks = state::LOCKS_TAKEN.get();
             assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(ptr)));
+            assert_eq!(state::LOCKS_TAKEN.get(), locks + 1);
             assert!(!HeapValidate(&mut ctx, heap, 0, ptr)); // 299-301
             assert_eq!(last_error(), 0xdead_beef);
             // Another heap's block.
@@ -245,6 +250,112 @@ fn heap_stdcall_from_interpreted_code() {
             }
             assert_eq!(call(&mut ctx, 0, CODE, 0), 0);
             assert_eq!(last_error(), 6);
+        },
+    );
+}
+
+/// Removing the first grown segment shifts the later one's index.
+/// Each HeapFree must validate afresh and release exactly its own segment.
+#[test]
+fn heap_free_tracks_grown_segments_after_removal() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::heap_free_tracks_grown_segments_after_removal"
+        ),
+        || {
+            let mut ctx = setup();
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            assert_ne!(heap, 0);
+            let segments = || lock().heap(heap).unwrap().segments();
+            let a = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x9_0000);
+            let b = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x9_0000);
+            let initial = segments();
+            assert_eq!(initial.len(), 3);
+            assert!(initial[1].0.contains(&a));
+            assert!(initial[2].0.contains(&b));
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(a)));
+            assert!(!HeapValidate(&mut ctx, heap, 0, a));
+            assert!(HeapValidate(&mut ctx, heap, 0, b));
+            assert_eq!(segments(), [initial[0].clone(), initial[2].clone()]);
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(b)));
+            assert_eq!(segments(), [initial[0].clone()]);
+        },
+    );
+}
+
+/// HeapFree(heap, p) and HeapValidate(heap, 0, p), with the last error each leaves, from KEPT.
+fn free(ctx: &mut runtime::Context, heap: HANDLE, p: u32) -> (bool, u32) {
+    set_last_error(KEPT);
+    (HeapFree(ctx, heap, 0, crate::Ptr::new(p)), last_error())
+}
+
+fn validate(ctx: &mut runtime::Context, heap: HANDLE, p: u32) -> (bool, u32) {
+    set_last_error(KEPT);
+    (HeapValidate(ctx, heap, 0, p), last_error())
+}
+
+const KEPT: u32 = 0xdead_beef;
+/// ERROR_INVALID_PARAMETER.
+const REFUSED: (bool, u32) = (false, 87);
+
+/// Blocks of 0x5000 bytes, one at least, until `heap` has `count` segments: the last one.
+fn grow(ctx: &mut runtime::Context, heap: HANDLE, count: usize) -> u32 {
+    for _ in 0..0x1000 {
+        let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 0x5000);
+        assert_ne!(p, 0);
+        if lock().heap(heap).unwrap().segments().len() >= count {
+            return p;
+        }
+    }
+    panic!("the heap has no {count} segments");
+}
+
+/// Pointers that are no block of the heap. Expected values: a probe under Wine 12.0-rc1 (32-bit,
+/// HeapCreate(0, 0, 0), the last error 0xdeadbeef before each call), which agrees with
+/// dlls/ntdll/heap.c: RtlFreeHeap is TRUE for NULL, else unsafe_block_from_ptr refuses the pointer
+/// (its alignment first) with STATUS_INVALID_PARAMETER; RtlValidateHeap checks the whole heap for
+/// NULL, else heap_validate_ptr finds no block, and it never sets the last error.
+/// HeapFree of a grown segment's end isn't here: FALSE and 87 under Wine, TRUE from us.
+#[test]
+fn free_and_validate_of_pointers_that_are_no_block() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::free_and_validate_of_pointers_that_are_no_block"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let heap = HeapCreate(ctx, 0, 0, 0);
+            assert_ne!(heap, 0);
+            assert_eq!(validate(ctx, heap, 0), (true, KEPT));
+            assert_eq!(free(ctx, heap, 0), (true, KEPT));
+            for p in 1..=3 {
+                assert_eq!(validate(ctx, heap, p), (false, KEPT), "pointer {p}");
+                assert_eq!(free(ctx, heap, p), REFUSED, "pointer {p}");
+            }
+
+            let segments = || lock().heap(heap).unwrap().segments();
+            // A large block's segment is given back when the block is freed. (Wine's HeapFree of a
+            // pointer into it is an access violation: nothing to compare.)
+            let large = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 0x9_0000);
+            assert!(segments().iter().skip(1).any(|(r, _)| r.contains(&large)));
+            assert_eq!(validate(ctx, heap, large), (true, KEPT));
+            assert_eq!(validate(ctx, heap, large + 0x4_0000), (false, KEPT));
+            assert_eq!(free(ctx, heap, large), (true, KEPT));
+            assert!(segments().iter().all(|(r, _)| !r.contains(&large)));
+            for p in [large, large + 0x4_0000] {
+                assert_eq!(validate(ctx, heap, p), (false, KEPT), "released, {p:#x}");
+            }
+
+            // The address right after a grown segment with free space at its end.
+            let inside = grow(ctx, heap, 2);
+            let (segment, space) = segments().last().unwrap().clone();
+            assert!(segment.contains(&inside) && space != 0);
+            assert_eq!(validate(ctx, heap, segment.end), (false, KEPT));
+            assert_eq!(validate(ctx, heap, inside), (true, KEPT));
+            assert_eq!(validate(ctx, heap, 0), (true, KEPT));
         },
     );
 }
