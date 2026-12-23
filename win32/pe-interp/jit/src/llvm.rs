@@ -1971,7 +1971,7 @@ impl Lx<'_> {
                         && x == *lo
                         && matches!(b.ops[shift as usize], Op::Const(31))
                     {
-                        self.signed_div32(&me, *part, *lo, *d);
+                        self.signed_div32(&me, v as V, *part, *lo, *d);
                         continue;
                     }
                     // A divisor that can't trap (0, and -1 when signed: x / -1 is -x, which

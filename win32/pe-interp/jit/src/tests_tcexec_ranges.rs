@@ -2769,3 +2769,45 @@ fn descending_store_recovery() {
         );
     }
 }
+
+#[test]
+fn carried_signed_remainder() {
+    for (scale, den, carry, specialize) in [
+        (17, 257, true, true),
+        (17, -257, true, false),
+        (17, 256, true, false),
+        (17, 257, false, false),
+        (1 << 24, 257, true, false),
+    ] {
+        let (name, body) = case("carried signed remainder", move |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.imul_3(eax, eax, scale)?;
+            a.add(eax, 23)?;
+            a.cdq()?;
+            a.mov(esi, den)?;
+            a.idiv(esi)?;
+            a.dec(ecx)?;
+            if carry {
+                a.mov(eax, edx)?;
+            }
+            a.jnz(again)?;
+            a.ret()
+        });
+        let seeds = [0, 1, 256, -1, -2, -257, i32::MAX, i32::MIN];
+        check_ir(
+            "carried_signed_remainder",
+            vec![fun(&name, body, vec![])],
+            seeds.len() * 3,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.eax = seeds[k % seeds.len()] as u32;
+                    ctx.cpu.regs.ecx = [1, 2, 17][k / seeds.len()];
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("pos = urem i32"), specialize),
+        );
+    }
+}

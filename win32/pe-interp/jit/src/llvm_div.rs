@@ -76,6 +76,36 @@ pub(super) fn repeated_divisor(r: &Region) -> Option<u32> {
     None
 }
 
+/// Recognize a signed remainder carried through a multiply and add. Once
+/// the remainder is nonnegative the next dividend fits 0..=INT_MAX, so
+/// the sign test stays predictable. The first iteration and side entries
+/// may still start with arbitrary bits.
+fn carried_remainder(ops: &[Op], bi: usize, v: V, lo: V, d: V) -> Option<u32> {
+    let Op::Const(den @ 3..=0x7fff_ffff) = ops[d as usize] else {
+        return None;
+    };
+    let Op::Bin(Bin::Add, product, offset) = ops[lo as usize] else {
+        return None;
+    };
+    let Op::Bin(Bin::Mul, input, scale) = ops[product as usize] else {
+        return None;
+    };
+    let (Op::Param(k), Op::Const(a), Op::Const(b)) = (
+        &ops[input as usize],
+        &ops[scale as usize],
+        &ops[offset as usize],
+    ) else {
+        return None;
+    };
+    if den.is_power_of_two() || u64::from(den - 1) * u64::from(*a) + u64::from(*b) > i32::MAX as u64
+    {
+        return None;
+    }
+    ops.iter().any(|op| {
+        matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi && e.args[*k as usize] == v)
+    }).then_some(den)
+}
+
 impl Lx<'_> {
     /// For positive non-powers of two, m = ceil(2^p / d) is strictly
     /// between 2^31 and 2^32. Its product with any signed dword fits i64.
@@ -114,7 +144,7 @@ impl Lx<'_> {
     /// INT_MIN / -1. Never feed that pair or zero to sdiv or srem:
     /// on the exceptional path keep the old wrapped quotient and zero
     /// remainder. LLVM can share the guard with the DivError branch.
-    pub(super) fn signed_div32(&mut self, me: &str, part: DivPart, lo: V, d: V) {
+    pub(super) fn signed_div32(&mut self, me: &str, v: V, part: DivPart, lo: V, d: V) {
         let x = self.val(lo);
         if let Some(source) = self.divisor_source {
             // Use exactly the SSA value tested on the dominating edge.
@@ -137,6 +167,20 @@ impl Lx<'_> {
             && matches!(self.r.blocks[self.bi].ops[d as usize], Op::Const(n) if n == den)
         {
             self.constant_div32(me, part, &x, den);
+            return;
+        }
+        if part == DivPart::Rem
+            && let Some(den) = carried_remainder(&self.r.blocks[self.bi].ops, self.bi, v, lo, d)
+        {
+            // Both operations are defined for a positive denominator.
+            // Test the actual wrapping result, including on the first trip.
+            let _ = writeln!(
+                self.body,
+                "  {me}sign = icmp sge i32 {x}, 0
+  {me}pos = urem i32 {x}, {den}
+  {me}neg = srem i32 {x}, {den}
+  {me} = select i1 {me}sign, i32 {me}pos, i32 {me}neg"
+            );
             return;
         }
         let d = self.val(d);
