@@ -8038,13 +8038,13 @@ fn tc_cached_leaf() {
         assert_eq!(rebound.cpu.regs.ecx, 10);
     }
 
-    // A callback with a conditional nested call is checked on every
-    // invocation. Its child can replace the previously cached LEAF.
+    // A guarded callback can reuse its cache check until it invokes
+    // a child. The child can replace the previously cached LEAF.
     // A stale positive bit would still select the old body at index 2.
     unsafe extern "C" fn cached_other(st: *mut u8) -> u32 {
         unsafe { runtime::tcir::cached_leaf(st, OTHER, other) }
     }
-    {
+    for shared in [false, true] {
         let guarded = lower(
             OTHER,
             b(|a| {
@@ -8060,6 +8060,22 @@ fn tc_cached_leaf() {
         let mut table = image.clone();
         table.extend_from_slice(&OTHER.to_le_bytes());
         let mut bodies = regions.to_vec();
+        if shared {
+            // A single indirect call keeps the primary and resume paths
+            // together. The guarded body receives the caller's cache mask.
+            bodies[0] = lower(
+                CODE,
+                b(|a| {
+                    let mut again = a.create_label();
+                    a.set_label(&mut again)?;
+                    a.call(dword_ptr(eax * 4 + TABLE))?;
+                    a.inc(eax)?;
+                    a.cmp(eax, ebx)?;
+                    a.jb(again)?;
+                    a.ret()
+                }),
+            );
+        }
         bodies.push(guarded);
         let plan = llvm::Indirect::new(&bodies, &table, |_| true);
         let by_pc = bodies.iter().map(|r| (r.pc, r)).collect();
@@ -8070,7 +8086,19 @@ fn tc_cached_leaf() {
             "{support}define i32 @tcic_1400(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
             cached_other as *const () as usize,
         );
-        let Some(m) = load(&ll, &probe, "tc_cached_guarded", &[CODE]) else {
+        let mut instrumented = String::new();
+        for line in ll.lines() {
+            if line.contains("call i32 @tcic_1400(") {
+                instrumented += "  call void @tcir_spin()\n";
+            }
+            instrumented += line;
+            instrumented.push('\n');
+        }
+        assert_eq!(
+            ll.contains("ptr %leaf_regs, ptr %checked, ptr %mem"),
+            shared
+        );
+        let Some(m) = load(&instrumented, &probe, "tc_cached_guarded", &[CODE]) else {
             return;
         };
         ctx.funcs = original;
@@ -8081,7 +8109,14 @@ fn tc_cached_leaf() {
         }
         assert!(present(&mut ctx, LEAF, leaf));
         assert!(present(&mut ctx, OTHER, other));
-        for (nested, count) in [(0, 12), (1, 21)] {
+        for (nested, targets, count, probes) in [
+            (0, [OTHER; 3], 30, if shared { 1 } else { 3 }),
+            (1, [LEAF, OTHER, LEAF], 21, 1),
+        ] {
+            for (i, pc) in targets.into_iter().enumerate() {
+                ctx.memory.write::<u32>(TABLE + 4 * i as u32, pc);
+            }
+            unsafe { *m.spins = 0 };
             ctx.cpu.regs.esp = STACK;
             ctx.cpu.regs.eax = 0;
             ctx.cpu.regs.ebx = 3;
@@ -8090,6 +8125,7 @@ fn tc_cached_leaf() {
             assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
             assert_eq!(ctx.cpu.regs.ecx, count);
             assert_eq!(ctx.cpu.regs.esp, STACK + 4);
+            assert_eq!(unsafe { *m.spins }, probes);
         }
         assert!(present(&mut ctx, LEAF, other));
     }

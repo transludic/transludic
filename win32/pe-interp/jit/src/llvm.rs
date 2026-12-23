@@ -165,6 +165,8 @@ struct Links<'a> {
     /// Private helper whose fixed copy is reachable only in serial mode.
     aligned_leaf: Option<u32>,
     sites: Option<&'a indirect::Sites<'a>>,
+    /// Shared between the caller and promoted bodies so signatures agree.
+    reusable: &'a [u32],
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
@@ -229,6 +231,8 @@ struct Lx<'a> {
     loop_eax: Option<(usize, V)>,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
+    /// An inlined callback receives the caller's mask to clear on a nested call.
+    borrowed_check: bool,
     /// First pure flag operation recomputed under the current cold label.
     copy_flags: Option<V>,
     /// Pair trips of short packed and register-only self loops.
@@ -3429,7 +3433,11 @@ pub fn module_tc_linked(
             }
         }
     }
+    let reusable = sites
+        .map(|s| indirect::reusable(r, s, &regions[1..]))
+        .unwrap_or_default();
     let links = Links {
+        reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
         sites,
@@ -4470,10 +4478,8 @@ fn emit_with<'a>(
         );
     }
     let reusable = match sites {
-        Some(sites) if !matches!(mode, EntryMode::OtherEntry { .. }) => {
-            indirect::reusable(r, sites)
-        }
-        _ => Vec::new(),
+        Some(_) if !matches!(mode, EntryMode::OtherEntry { .. }) => links.reusable,
+        _ => &[],
     };
     if !reusable.is_empty() {
         entry += "  %checked = alloca i32, align 4\n  store i32 0, ptr %checked, align 4\n";
@@ -4483,7 +4489,10 @@ fn emit_with<'a>(
         _ => None,
     };
     let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
-    let (params, regs) = if guarded_regs {
+    let borrowed_check = guarded_regs && links.reusable.contains(&r.pc);
+    let (params, regs) = if borrowed_check {
+        ("ptr %st, ptr %leaf_regs, ptr %checked", "%leaf_regs")
+    } else if guarded_regs {
         ("ptr %st, ptr %leaf_regs", "%leaf_regs")
     } else {
         ("ptr %st", "%st")
@@ -4982,7 +4991,8 @@ windows:"#,
             divisor_source: divided.as_ref().and_then(|(source, copy)| {
                 (bi + 1 == copy.blocks.len()).then_some(division::Checked::Copy(*source))
             }),
-            reusable: &reusable,
+            reusable,
+            borrowed_check,
             copy_flags: None,
             private_regs: guarded_regs,
             can_forward: !forwarded.is_empty(),

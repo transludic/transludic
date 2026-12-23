@@ -853,7 +853,11 @@ impl Lx<'_> {
             .iter()
             .any(|r| r.pc == pc && guarded_regs(r, self.leaves))
         {
-            format!("ptr %st, ptr {regs}")
+            if self.reusable.contains(&pc) {
+                format!("ptr %st, ptr {regs}, ptr %checked")
+            } else {
+                format!("ptr %st, ptr {regs}")
+            }
         } else {
             format!("ptr {regs}")
         };

@@ -389,11 +389,12 @@ impl<'a> Indirect<'a> {
 /// Reuse a positive cache check only within a single invocation of a loop.
 /// The dispatch cache belongs to this Context, disjoint from guest memory
 /// and CPU state. Reject polls and helpers that can call host code. Clear
-/// every bit before dispatch, ordinary or guarded calls and divide faults:
+/// every bit before dispatch, ordinary calls and divide faults. A guarded
+/// callback can clear the shared mask on its nested call path alone:
 /// even a different PC can evict a slot or rebind arbitrary code. Interrupts
 /// change the depth limit, which call_primary still checks on every hit. The
 /// trampoline runs handlers only after we return, losing all local bits.
-pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
+pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec<u32> {
     let mut looped = false;
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
@@ -426,10 +427,16 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>) -> Vec<u32> {
     if !looped {
         return vec![];
     }
+    // A guarded callback can borrow its caller's mask when the
+    // private copy has exactly one possible call out. Keep every
+    // resume entry on the same signature as the primary path.
+    let guards = vec_mask(r) == 0 && primary_entry(r, leaves).is_none();
     sites
         .values()
         .flatten()
-        .filter(|r| leaf::eligible(r))
+        .filter(|r| {
+            leaf::eligible(r) || guards && leaf::guarded(r) && leaf::guarded_regs(r, leaves)
+        })
         .map(|r| r.pc)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -519,7 +526,7 @@ impl Lx<'_> {
     }
 
     pub(super) fn invalidate_indirect(&mut self) {
-        if !self.reusable.is_empty() {
+        if self.borrowed_check || !self.reusable.is_empty() {
             self.body += "  store i32 0, ptr %checked, align 4\n";
         }
     }
@@ -587,10 +594,11 @@ impl Lx<'_> {
                 );
             }
             self.label(hit);
-            // A nested call can rebind functions or evict a slot from
-            // the dispatch cache. Only return leaves exclude that effect.
+            // A nested call can rebind functions or evict a slot. A
+            // guarded body with a reusable bit invalidates the whole
+            // mask itself before it executes its nested call.
             let leaf = leaf::eligible(body);
-            if !leaf {
+            if !leaf && warm.is_none() {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, pc);
