@@ -8479,7 +8479,10 @@ fn tc_x87_leaf_top() {
 
 #[test]
 fn tc_x87_leaf_divide() {
-    check_x87_leaf_top(true);
+    for honor_pc in [false, true] {
+        let _pc = crate::tests_exec::pc_scope(honor_pc);
+        check_x87_leaf_top(true);
+    }
 }
 
 fn check_x87_leaf_top(arithmetic: bool) {
@@ -8563,6 +8566,14 @@ fn check_x87_leaf_top(arithmetic: bool) {
     assert!(ll.contains("div_resume"));
     let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
     assert_eq!(ll.matches(&private).count(), if arithmetic { 2 } else { 0 });
+    // Both cases retain the initial CW guard and both TOP checks.
+    // Only the calls using the real CPU need their own CW rechecks.
+    let hot = ll.split("define internal").next().unwrap();
+    assert_eq!(
+        hot.matches("load atomic i16, ptr @tcir_x87_pc_force")
+            .count(),
+        if arithmetic { 1 } else { 3 }
+    );
     // A divide block must be straight-line integer code ending at
     // a valid entry. Keep the unrelated call continuations intact.
     let mut missing = regions[0].clone();
@@ -8635,7 +8646,8 @@ fn check_x87_leaf_top(arithmetic: bool) {
                 ctx.cpu.regs.edi = u32::from(!redirect);
                 ctx.cpu.regs.ebp = d;
                 ctx.cpu.regs.ecx = 2;
-                ctx.memory.write::<f64>(DATA + 8, 0.125);
+                // Small enough to round away under PC=24 at 1.0.
+                ctx.memory.write::<f64>(DATA + 8, 2.0f64.powi(-28));
             };
             reset(&mut ctx);
             let n = with_div_mode(mode, || {

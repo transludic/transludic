@@ -2609,7 +2609,12 @@ impl Lx<'_> {
                     && !leaf::integer_epilogue(self.r, cont as usize)
                 {
                     let top = self.load_state(S_FTOP);
-                    let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
+                    // Private arithmetic leaves cannot change the caller's
+                    // control word. copy_cc_cw imports only FCC on return,
+                    // and PC_FORCE is set before guest entry. A popping
+                    // leaf still needs the usual TOP check.
+                    let cw = (self.vmask & TC_CHECK_CW != 0 && !arithmetic)
+                        .then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
                     let expected = 8 + self.fixed_tops[cont as usize];
                     let check = if expected == 8 { "empty" } else { "result_top" };
