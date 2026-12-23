@@ -350,3 +350,93 @@ fn dependent_products_rounded_down() {
         },
     );
 }
+
+/// Paired products near the bottom of the doubles (issue 2967, as issue 2937 for single
+/// products): (1 + 2^-52) * (1 - 2^-52) * 2^-1000 is (1 - 2^-104) * 2^-1000, and its distance
+/// from the nearest double, 2^-1104, is below the smallest subnormal, so an FMA residual is 0:
+/// the pair leaves such products to the runtime. The same at 2^-960 (the residual, 2^-1064, is a
+/// subnormal) goes there too, and at 2^-958 the pair takes it.
+#[test]
+fn chopped_pair_of_tiny_products() {
+    let _pc = pc_scope(true);
+    // RC towards zero, up, down, to nearest; PC = 53 bits.
+    const MODES: [u16; 4] = [0x0e7f, 0x0a7f, 0x067f, 0x027f];
+    const SIGN: u64 = 1 << 63;
+    const SCALE: u64 = 0x3ff0_0000_0000_0001; // 1 + 2^-52
+    // x = (1 - 2^-52) * 2^e (y is -x); then SCALE * x cut towards zero, and the nearest double,
+    // which is the next one up.
+    let rows = [
+        (
+            0x016f_ffff_ffff_fffeu64,
+            0x016f_ffff_ffff_ffffu64,
+            0x0170_0000_0000_0000u64,
+        ),
+        (
+            0x03ef_ffff_ffff_fffe,
+            0x03ef_ffff_ffff_ffff,
+            0x03f0_0000_0000_0000,
+        ),
+        (
+            0x040f_ffff_ffff_fffe,
+            0x040f_ffff_ffff_ffff,
+            0x0410_0000_0000_0000,
+        ),
+    ];
+    let (name, body) = case("two tiny products of one scale", |a| {
+        a.fld(st0)?;
+        a.fmul_2(st0, st4)?;
+        a.fxch(st0, st1)?;
+        a.fmul_2(st0, st3)?;
+        // A stored double would keep the window from having a copy for the directed modes.
+        window_end(a)?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    let pick = |k: usize| (rows[k / 4 / MODES.len()], k / 4 % MODES.len());
+    let paired = cfg!(target_arch = "x86_64");
+    check_target(
+        "chopped_pair_of_tiny_products",
+        vec![fun(&name, body, vec![])],
+        4 * MODES.len() * rows.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                let ((x, ..), mode) = pick(k);
+                let top = [1, 4][k / 2 % 2];
+                let f = &mut ctx.cpu.fpu;
+                (f.st_top, f.control) = (top, MODES[mode]);
+                for (i, v) in [SCALE, SCALE, x, x | SIGN].into_iter().enumerate() {
+                    f.st[top + i] = f64::from_bits(v);
+                }
+            },
+            oracle: &|_, k, c: &Out, _| {
+                let ((_, cut, nearest), mode) = pick(k);
+                // SCALE * x, then SCALE * y: a negative product is cut upwards, and the nearest
+                // one is the one below.
+                let want = [
+                    [cut, cut | SIGN],
+                    [nearest, cut | SIGN],
+                    [cut, nearest | SIGN],
+                    [nearest, nearest | SIGN],
+                ][mode];
+                let got = [double(c, 0x100), double(c, 0x108)];
+                if got == want {
+                    return Vec::new();
+                }
+                vec![format!(
+                    "row {}, control word {:#06x}: {got:x?}, exactly rounded {want:x?}",
+                    k / 4 / MODES.len(),
+                    MODES[mode]
+                )]
+            },
+        },
+        false,
+        paired,
+        |ll| {
+            let pairs = ll.matches("call <2 x double> @tcir_residual_pair(").count();
+            assert_eq!(pairs, usize::from(paired), "{ll}");
+            // 2^-959, in both lanes.
+            let bound = "<double 0x0400000000000000, double 0x0400000000000000>";
+            assert_eq!(ll.contains(bound), paired, "{ll}");
+        },
+    );
+}

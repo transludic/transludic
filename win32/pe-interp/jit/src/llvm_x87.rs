@@ -2883,8 +2883,10 @@ precision:
   %error = call <2 x double> @llvm.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %neg)
   ret <2 x double> %error
 }"#.into());
-        // As in directed_result, only normal or zero products stay
-        // on this path. Chop subtracts one ULP from the encoding if
+        // As in directed_result, only zero products and those of 2^-959
+        // or more stay on this path: below that an inexact product's
+        // residual can lie under the subnormals, where the FMA gives
+        // zero (issue 2967). Chop subtracts one ULP from the encoding if
         // the nonzero residual and the nearest product disagree in sign.
         let _ = writeln!(
             self.body,
@@ -2895,7 +2897,7 @@ precision:
   %r = fmul <2 x double> %p, %q
   %bits = bitcast <2 x double> %r to <2 x i64>
   %abs = call <2 x double> @llvm.fabs.v2f64(<2 x double> %r)
-  %tiny = fcmp olt <2 x double> %abs, <double 0x0010000000000000, double 0x0010000000000000>
+  %tiny = fcmp olt <2 x double> %abs, <double 0x0400000000000000, double 0x0400000000000000>
   %finite = fcmp olt <2 x double> %abs, <double 0x7FF0000000000000, double 0x7FF0000000000000>
   %nonzero = fcmp one <2 x double> %r, zeroinitializer
   %bad = and <2 x i1> %tiny, %nonzero
