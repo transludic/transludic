@@ -1524,6 +1524,60 @@ fn tc_balanced_x87_live_slots() {
 }
 
 #[test]
+fn tc_balanced_x87_integer_transfers() {
+    for carry in [false, true] {
+        let (name, body) = case("FILD stores with live or masked IMUL flags", move |a| {
+            let mut again = a.create_label();
+            a.fldcw(word_ptr(esi))?;
+            a.set_label(&mut again)?;
+            a.add(eax, 7)?;
+            a.mov(dword_ptr(esi + 4), eax)?;
+            a.imul_2(eax, ebx)?;
+            a.fild(dword_ptr(esi + 4))?;
+            a.fstp(qword_ptr(edi))?;
+            a.imul_2(eax, edx)?;
+            a.dec(ecx)?;
+            a.mov(dword_ptr(esi + 4), eax)?;
+            a.fild(dword_ptr(esi + 4))?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.jnz(again)?;
+            if carry {
+                a.setb(dl)?;
+            }
+            a.cmp(eax, 1)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_balanced_x87_integer_transfers",
+            vec![fun(&name, body, vec![])],
+            24,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ecx = [1, 5][k % 2];
+                    ctx.cpu.regs.eax = [9, 0x7fff_fff8][k / 2 % 2];
+                    ctx.cpu.regs.ebx = 5;
+                    ctx.cpu.regs.edx = 7;
+                    ctx.cpu.fpu.st_top = [8, 0][k / 4 % 2];
+                    ctx.memory
+                        .write::<u16>(DATA, [0x027f, 0x007f, 0x0e7f][k / 8]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert!(ll.contains("x87loop"));
+                assert!(ll.contains("fastsrc = sitofp i32"));
+                assert_eq!(ll.matches("store volatile double").count(), 2);
+                // The fall-through masks execute after the last trip.
+                let (_, exit) = ll.split_once("done:\n").unwrap();
+                assert!(exit.contains("fast = and i32"));
+                assert_eq!(exit.contains("fast = or i32"), carry);
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_balanced_x87_scale() {
     let (name, body) = case("normal and exceptional x87 scale factors", |a| {
         let mut again = a.create_label();

@@ -1018,14 +1018,27 @@ impl Lx<'_> {
     pub(super) fn balanced_loop(&mut self) -> Option<()> {
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
-        let [
-            body @ ..,
-            Op::BrIf(cond, Target::Block(back)),
-            Op::Br(Target::Block(exit)),
-        ] = ops.as_slice()
-        else {
+        let [before_exit @ .., Op::Br(Target::Block(exit))] = ops.as_slice() else {
             return None;
         };
+        // A fall-through edge may compute its own flag mask. Keep that
+        // work on the exit and out of the loop-carried values.
+        let branch = before_exit
+            .iter()
+            .rposition(|op| matches!(op, Op::BrIf(..)))?;
+        let Op::BrIf(cond, Target::Block(back)) = &before_exit[branch] else {
+            return None;
+        };
+        let body = &before_exit[..branch];
+        let tail = branch + 1..before_exit.len();
+        if !ops[tail.clone()].iter().all(|op| {
+            matches!(
+                op,
+                Op::Const(_) | Op::Param(_) | Op::Bin(Bin::And | Bin::Or, ..)
+            )
+        }) {
+            return None;
+        }
         if back.to as usize != bi
             || back.poll.is_some()
             || exit.to == back.to
@@ -1046,6 +1059,7 @@ impl Lx<'_> {
                             X87::LoadF64(_)
                                 | X87::StoreF64(_)
                                 | X87::PushF32(_)
+                                | X87::PushI32(_)
                                 | X87::St0F32
                                 | X87::PushF64(..)
                                 | X87::PushSt(_)
@@ -1063,7 +1077,11 @@ impl Lx<'_> {
             return None;
         }
         let w = Window::new(ops, 0..body.len())?;
-        if w.delta != 0 || !w.needs_control(ops) {
+        // FILD dword is exact in f64, regardless of the guest precision.
+        // Keeping the integer producer and both exits in the same loop
+        // also lets LLVM discard the flags that neither edge needs.
+        let integer = body.iter().any(|op| matches!(op, Op::X87(X87::PushI32(_))));
+        if w.delta != 0 || (!integer && !w.needs_control(ops)) {
             return None;
         }
         let id = self.fresh("x87loop");
@@ -1102,7 +1120,9 @@ impl Lx<'_> {
                 );
             }
         }
+        self.preserve_accesses = integer || !tail.is_empty();
         self.ops(0..body.len(), Some(&mut stack));
+        self.preserve_accesses = false;
         let mut phis = String::new();
         for (k, first) in initial.iter().enumerate() {
             let next = stack.get(self, k as u32);
@@ -1124,6 +1144,7 @@ impl Lx<'_> {
         // Every iteration writes the same slots, and no intervening
         // helper observes them. Commit even the stale slots on exit.
         stack.flush(self, Some(&top), 0);
+        self.ops(tail, None);
         self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
         self.fast = 0..0;
         Some(())

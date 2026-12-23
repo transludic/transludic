@@ -616,7 +616,7 @@ impl Lx<'_> {
     /// Preserve the original accesses through LLVM's own LICM, DSE and
     /// vectorization as well. CPU-private state needs no such restriction.
     pub(super) fn guest_volatile(&self) -> &'static str {
-        if self.ordinary_source().is_some() {
+        if self.preserve_accesses || self.ordinary_source().is_some() {
             "volatile "
         } else {
             ""

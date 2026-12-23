@@ -228,6 +228,8 @@ struct Lx<'a> {
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
+    /// Keep the original guest accesses on a loop with no scheduler check.
+    preserve_accesses: bool,
     slow: String,
     /// Shared return buffer for the outlined copies' integer live-outs, in i32s.
     scratch: usize,
@@ -4013,6 +4015,7 @@ fn emit_with<'a>(
             vmask,
             fcwnote,
             fast: 0..0,
+            preserve_accesses: false,
             slow,
             scratch,
         };
