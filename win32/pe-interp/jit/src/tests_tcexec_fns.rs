@@ -7689,13 +7689,37 @@ fn tc_inline_retry_child() {
 
 #[test]
 fn tc_inline_thread_base() {
+    check_inline_thread_base(false);
+}
+
+#[test]
+fn tc_inline_thread_bypass() {
+    check_inline_thread_base(true);
+}
+
+fn check_inline_thread_base(calls: bool) {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
+    const FIRST: u32 = HELPER + SPAN;
+    const SECOND: u32 = FIRST + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let caller = install_leaf(
         &mut ctx,
         CODE,
-        b(|a| {
+        b(move |a| {
+            if calls {
+                let mut again = a.create_label();
+                a.mov(ecx, 2)?;
+                a.set_label(&mut again)?;
+                for _ in 0..4 {
+                    a.stc()?;
+                    a.call(HELPER as u64)?;
+                    a.adc(edx, eax)?;
+                }
+                a.dec(ecx)?;
+                a.jnz(again)?;
+                return a.ret();
+            }
             a.stc()?;
             a.call(HELPER as u64)?;
             a.adc(edx, eax)?;
@@ -7705,13 +7729,39 @@ fn tc_inline_thread_base() {
     let helper = install_leaf(
         &mut ctx,
         HELPER,
-        b(|a| {
+        b(move |a| {
             a.mov(eax, dword_ptr(esi).fs())?;
+            if calls {
+                let mut skip = a.create_label();
+                a.test(ebx, ebx)?;
+                a.jz(skip)?;
+                a.call(FIRST as u64)?;
+                a.call(SECOND as u64)?;
+                a.set_label(&mut skip)?;
+            }
             a.mov(dword_ptr(esi).fs(), edi)?;
             a.add(eax, ebx)?;
             a.ret()
         }),
     );
+    if calls {
+        install_leaf(
+            &mut ctx,
+            FIRST,
+            b(|a| {
+                a.add(eax, ebx)?;
+                a.ret()
+            }),
+        );
+        install_leaf(
+            &mut ctx,
+            SECOND,
+            b(|a| {
+                a.xor(edx, eax)?;
+                a.ret()
+            }),
+        );
+    }
     let emit = |target: &ir::Region| {
         llvm::module_tc_linked(
             &caller,
@@ -7725,12 +7775,25 @@ fn tc_inline_thread_base() {
     let mut split = helper.clone();
     split.split = true;
     assert!(!emit(&split).contains("define internal i64 @t_1200("));
+    if calls {
+        let mut cycle = helper.clone();
+        for op in cycle.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+            if matches!(*op, ir::Op::Const(FIRST)) {
+                *op = ir::Op::Const(CODE);
+            }
+        }
+        assert!(!emit(&cycle).contains("define internal i64 @t_1200("));
+    }
     let ll = emit(&helper);
     assert!(ll.contains("define internal i64 @t_1200("), "{ll}");
     assert!(!ll.contains("%leaf_regs"), "{ll}");
     let Some(m) = load(
         &ll,
-        &stubs(&BTreeSet::new()),
+        &stubs(&if calls {
+            [FIRST, SECOND].into()
+        } else {
+            BTreeSet::new()
+        }),
         "tc_inline_thread_base",
         &[CODE],
     ) else {
@@ -7744,13 +7807,16 @@ fn tc_inline_thread_base() {
     ] {
         // An alias with the return PC redirects execution from the helper.
         unsafe { *m.limit = limit };
-        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
-            ctx.cpu.regs.fs_base = base;
-            ctx.cpu.regs.esi = index;
-            ctx.cpu.regs.edi = DATA;
-            ctx.cpu.regs.ebx = u32::MAX;
-        }));
-        assert_eq!(ctx.cpu.regs.fs_base, base);
+        for arg in [0, u32::MAX] {
+            let nested = check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+                ctx.cpu.regs.fs_base = base;
+                ctx.cpu.regs.esi = index;
+                ctx.cpu.regs.edi = DATA;
+                ctx.cpu.regs.ebx = arg;
+            });
+            assert_eq!(nested, calls && arg != 0 && target != HELPER);
+            assert_eq!(ctx.cpu.regs.fs_base, base);
+        }
     }
 }
 

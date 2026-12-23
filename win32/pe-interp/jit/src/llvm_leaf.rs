@@ -329,6 +329,47 @@ fn retry_child(r: &Region, parent: u32, caller: u32) -> bool {
     calls == 2
 }
 
+/// Exception-frame wrappers read the thread base in the prologue
+/// and epilogue. A common branch bypasses all the intervening calls.
+/// Keep the real CPU (including FS), depth checks and redirects.
+fn thread_bypass(r: &Region) -> Option<Vec<u32>> {
+    if r.split || !(4..=7).contains(&r.blocks.len()) || !r.entries.contains(&(r.pc, 0)) {
+        return None;
+    }
+    let last = r.blocks.len() - 1;
+    let fs = |b: &Block| b.ops.iter().any(|op| matches!(op, Op::LoadState(S_FS)));
+    if !fs(&r.blocks[0]) || !fs(&r.blocks[last]) {
+        return None;
+    }
+    let mut bypass = false;
+    let mut children = Vec::new();
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) || matches!(op, Op::LoadState(S_FS)) => {}
+                Op::BrIf(_, Target::Block(e))
+                    if i == 0 && e.poll.is_none() && e.to as usize == last =>
+                {
+                    bypass = true
+                }
+                Op::Br(Target::Block(e)) if i == 0 && e.poll.is_none() && e.to == 1 => {}
+                Op::Br(Target::Out(x)) if i == last && x.kind == EXIT_RET => {}
+                Op::Call(c) if i > 0 && i < last && c.cont == Some(i as B + 1) => {
+                    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                        return None;
+                    };
+                    if pc == r.pc {
+                        return None;
+                    }
+                    children.push(pc);
+                }
+                _ => return None,
+            }
+        }
+    }
+    bypass.then_some(children)
+}
+
 /// A short integer helper that calls only a single direct target. Keep the
 /// helper's own depth frame and redirect handling. Only its child may
 /// run with a private register file. Forward edges bound the call count
@@ -416,6 +457,7 @@ pub(super) fn select<'a>(
     let mut candidates = Vec::new();
     let mut forwarding = None;
     let mut result = None;
+    let mut bypass = None;
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
@@ -534,6 +576,14 @@ pub(super) fn select<'a>(
         }
         if restricted {
             continue;
+        }
+        if bypass.is_none()
+            && looped
+            && n <= 4
+            && cost <= 384
+            && let Some(children) = thread_bypass(r)
+        {
+            bypass = Some((r, n * cost, children));
         }
         // A helper can always call out, then test and consume the
         // result. Limit this to a small, forward-only continuation
@@ -716,6 +766,7 @@ pub(super) fn select<'a>(
         && leaves.len() + 2 <= limit
         && !leaves.iter().any(|r| r.pc == parent.pc || r.pc == child.pc)
     {
+        remaining -= size;
         leaves.extend([parent, child]);
     } else if let Some((r, child, size)) = result
         && size <= remaining
@@ -725,6 +776,7 @@ pub(super) fn select<'a>(
             .all(|l| l.pc != r.pc && l.pc != child && inline_return(l))
         && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
     {
+        remaining -= size;
         leaves.push(r);
     }
     // Add a single retry child only when the wrapper is its sole
@@ -744,6 +796,22 @@ pub(super) fn select<'a>(
         {
             leaves.push(child);
         }
+    }
+    // Charge all sites. Existing private copies can only be leaves
+    // or short wrappers unrelated to this helper in either direction.
+    if let Some((r, size, children)) = bypass
+        && size <= remaining
+        && leaves.len() < limit
+        && leaves.iter().all(|l| {
+            l.pc != r.pc
+                && (inline_return(l) || matches!(direct_child(l, 1), Some((pc, 1)) if pc != r.pc))
+        })
+        && children
+            .iter()
+            .all(|&pc| pc != caller.pc && !leaves.iter().any(|l| l.pc == pc))
+        && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+    {
+        leaves.push(r);
     }
     leaves
 }
