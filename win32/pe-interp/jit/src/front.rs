@@ -5204,6 +5204,9 @@ impl Fe<'_> {
             Sfence | Lfence | Emms => {}
             Mfence => {
                 if self.f.atomics {
+                    // A load after the fence reads memory, not a store from before it: another
+                    // thread's store may have come between (tests_tso_fence.rs).
+                    self.mem.clear();
                     self.emit(Op::Fence);
                 }
             }
