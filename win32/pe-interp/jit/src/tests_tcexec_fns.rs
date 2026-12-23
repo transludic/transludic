@@ -8560,6 +8560,56 @@ fn tc_private_callback_latch() {
         });
         assert_eq!(dispatched, fallback, "call to {slot:#x}, limit {limit}");
     }
+
+    // A chained callback loop gets a primary copy. Its successor is a
+    // single callback whose latch also enters a conditional exchange.
+    let both = b(|a| {
+        let mut chain = a.create_label();
+        let mut again = a.create_label();
+        let mut compare = a.create_label();
+        let mut step = a.create_label();
+        a.mov(dword_ptr(edi + 8), FIRST)?;
+        a.mov(dword_ptr(ebp + 8), SECOND)?;
+        a.set_label(&mut chain)?;
+        a.call(dword_ptr(esi + 8))?;
+        a.call(dword_ptr(esi + 8))?;
+        a.dec(edx)?;
+        a.jnz(chain)?;
+        a.set_label(&mut again)?;
+        a.call(dword_ptr(esi + 8))?;
+        a.dec(ecx)?;
+        a.mov(al, byte_ptr(eax + 4))?;
+        a.jnz(again)?;
+        a.set_label(&mut compare)?;
+        a.mov(eax, dword_ptr(esi + 4))?;
+        a.mov(edx, dword_ptr(esi))?;
+        a.cmp(edx, eax)?;
+        a.jle(step)?;
+        a.mov(dword_ptr(esi), eax)?;
+        a.mov(dword_ptr(esi + 4), edx)?;
+        a.set_label(&mut step)?;
+        a.add(esi, 4)?;
+        a.dec(ebx)?;
+        a.jnz(compare)?;
+        a.ret()
+    });
+    let combined = emit(install_leaf(&mut ctx, CODE, both));
+    assert_eq!(combined.matches("%exchange_mode = ").count(), 1);
+    let Some(both) = load(&combined, &support, "tc_callback_then_exchange", &[CODE]) else {
+        return;
+    };
+    unsafe { *both.limit = 3 };
+    check_linked_call(&mut ctx, &both, CODE, DONE, |ctx| {
+        ctx.cpu.regs.edi = DATA + 16;
+        ctx.cpu.regs.ebp = DATA + 32;
+        ctx.cpu.regs.esi = DATA;
+        ctx.cpu.regs.edx = 2;
+        ctx.cpu.regs.ecx = 2;
+        ctx.cpu.regs.ebx = 2;
+        ctx.memory.write::<i32>(DATA, i32::MAX);
+        ctx.memory.write::<u32>(DATA + 4, 1);
+        ctx.memory.write::<u32>(DATA + 8, SECOND);
+    });
 }
 
 #[test]

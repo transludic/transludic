@@ -709,7 +709,11 @@ impl Lx<'_> {
     fn callback_latch(&mut self, c: &Call, name: &str, join: &str, suffix: &'static str) -> bool {
         let caller = self.bi;
         let latch = caller + 1;
+        // The exchange preheader defines the serial guard once for the
+        // whole loop. Duplicating that block gives the guard several
+        // definitions, none of which dominates the loop.
         if !self.private_regs
+            || self.exchange.is_some_and(|p| p.preheader == latch)
             || self.r.split
             || self.div_merges.contains(&caller)
             || self.spill_slow
