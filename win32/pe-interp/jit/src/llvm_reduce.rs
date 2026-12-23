@@ -41,6 +41,34 @@ pub(super) fn load_product(block: &Block, to: B) -> bool {
         })
 }
 
+/// One m64 pair per trip, accumulated in ST(1). Expose independent loads
+/// and products to LLVM without changing the order of additions, the
+/// final popped slot or guest address arithmetic. Skip stores and polls.
+pub(super) fn x87_dot(ops: &[Op], to: B) -> bool {
+    if ops.len() > 128 {
+        return false;
+    }
+    let mut body = ops.iter().filter(|op| {
+        !matches!(
+            op,
+            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_)
+        )
+    });
+    matches!(body.next(), Some(Op::X87(X87::LoadF64(_))))
+        && matches!(
+            body.next(),
+            Some(Op::X87(X87::Arith(FOp::Mul, 0, FSrc::Mem64(_))))
+        )
+        && matches!(
+            body.next(),
+            Some(Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0))))
+        )
+        && matches!(body.next(), Some(Op::X87(X87::Pop)))
+        && matches!(body.next(), Some(Op::BrIf(_, Target::Block(e))) if e.to == to && e.poll.is_none())
+        && matches!(body.next(), Some(Op::Br(Target::Block(e))) if e.to != to && e.poll.is_none())
+        && body.next().is_none()
+}
+
 /// A short compare and conditional exchange followed by a separate loop
 /// latch. A pair amortizes pointer and branch overhead without replicating
 /// the data-dependent branch many times. The hint alone permits no change

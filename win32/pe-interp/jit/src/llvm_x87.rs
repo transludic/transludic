@@ -2329,6 +2329,11 @@ entry:
                             && op == FOp::Add
                             && st.directed.is_none()
                             && !st.guard_nan
+                            // In a one-term dot loop the flush would put
+                            // canonicalize on the carried sum every trip.
+                            // Quiet the independent product instead.
+                            && (self.fixed_tops.is_empty()
+                                || !reduce::x87_dot(&self.r.blocks[self.bi].ops, self.bi as B))
                             && matches!(
                                 following(&self.r.blocks[self.bi].ops, i).next(),
                                 Some(Op::X87(X87::Pop))

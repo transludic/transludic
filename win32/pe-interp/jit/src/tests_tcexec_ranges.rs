@@ -1549,3 +1549,67 @@ fn counted_loop_stack_and_absolute() {
         },
     );
 }
+
+#[test]
+fn counted_x87_dot_product() {
+    for spill in [false, true] {
+        let (name, body) = case(
+            "ordered dot product with wrapping displacements",
+            move |a| {
+                let mut again = a.create_label();
+                a.fldz()?;
+                a.set_label(&mut again)?;
+                a.fld(qword_ptr(esi + 0x100000))?;
+                a.add(esi, 8)?;
+                a.fmul(qword_ptr(ebx))?;
+                a.add(ebx, 8)?;
+                a.dec(ecx)?;
+                a.faddp(st1, st0)?;
+                if spill {
+                    a.fst(qword_ptr(edi))?;
+                }
+                a.jnz(again)?;
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            },
+        );
+        check_ir(
+            "counted_x87_dot_product",
+            vec![fun(&name, body, vec![])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i % 13 == 0 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i % 17 == 0 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebx = DATA + [0, 8, 160][i % 3];
+                    ctx.cpu.regs.edi = DATA + [32, 224, 352][(i / 3) % 3];
+                    let n = 1 + (i % 17) as u32;
+                    ctx.cpu.regs.ecx = n;
+                    for j in 0..40 {
+                        let value = match j % 5 {
+                            0 => 2f64.powi(52),
+                            1 => 0.25,
+                            2 => -2f64.powi(52),
+                            3 => -0.0,
+                            _ => 3.75,
+                        };
+                        ctx.memory.write::<f64>(DATA + j * 8, value);
+                    }
+                    if i >= 32 {
+                        ctx.memory
+                            .write::<u64>(DATA + (n - 1) * 8, 0x7ff0_0000_0000_0055);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split_once("define internal").unwrap().0;
+                let addition = hot.lines().find(|l| l.contains(" = fadd double ")).unwrap();
+                assert_eq!(addition.contains("quiet"), !spill, "{addition}");
+            },
+        );
+    }
+}
