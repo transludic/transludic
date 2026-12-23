@@ -771,6 +771,68 @@ pub(super) fn popping_leaf(r: &Region) -> bool {
             .is_some_and(|p| p.upper < 8 && p.delta == Some(1) && !p.comparison)
 }
 
+/// Find a closed x87 recurrence whose only other changing input is a
+/// unit countdown. Only the loop test and its live-outs can use the count.
+/// balanced_loop has already excluded calls, polls and unbalanced TOP.
+fn fixed_point_counter(ops: &[Op], cond: V, back: &Edge, w: &Window) -> Option<u32> {
+    if w.upper == 8 || !w.needs_control(ops) {
+        return None;
+    }
+    let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
+        return None;
+    };
+    let (reg, -1) = ranges::displacement(ops, next)? else {
+        return None;
+    };
+    if reg >= P_FLAGS || !matches!(ops[zero as usize], Op::Const(0)) {
+        return None;
+    }
+    for (k, &v) in back.args.iter().enumerate() {
+        if k as u32 == reg {
+            if v != next {
+                return None;
+            }
+        } else if !matches!(ops[v as usize], Op::Param(p) if p == k as u32) {
+            return None;
+        }
+    }
+
+    // Only constants and stack slots feed the x87 operations. No guest
+    // accesses or control-word writes. As in the ordinary balanced loop,
+    // the entry guard fixes effective precision and rounding for all trips.
+    // The four numeric helpers in runtime/src/x87_fns.rs depend only
+    // on their arguments. They never observe guest state. The x87
+    // model exposes no host exception flags. Only pay for a fixed-point
+    // test in a loop with at least one such expensive operation.
+    let mut numeric = false;
+    for op in ops {
+        match *op {
+            Op::Const(_)
+            | Op::Param(_)
+            | Op::Bin(Bin::Add | Bin::Sub | Bin::Ne, ..)
+            | Op::X87(
+                X87::PushSt(_)
+                | X87::Xch(_)
+                | X87::SetSt(_)
+                | X87::Pop
+                | X87::Arith(_, _, FSrc::St(_))
+                | X87::Un(FUn::Sqrt | FUn::Chs | FUn::Abs | FUn::Round),
+            ) => (),
+            Op::X87(X87::PushF64(a, b))
+                if matches!(ops[a as usize], Op::Const(_))
+                    && matches!(ops[b as usize], Op::Const(_)) =>
+            {
+                ()
+            }
+            Op::X87(X87::Rt(X87Rt::F2xm1 | X87Rt::Scale | X87Rt::Yl2x | X87Rt::Yl2xp1)) => {
+                numeric = true
+            }
+            _ => return None,
+        }
+    }
+    numeric.then_some(reg)
+}
+
 impl Window {
     // Transfers and comparisons do not consult the guest rounding mode or
     // precision. Keep the stack bounds check, including on side entries.
@@ -2289,8 +2351,13 @@ impl Lx<'_> {
         let entry = if prefix.is_some() { "rest" } else { "fast" };
         self.label(format!("{id}body"));
         let suffix = self.fast_suffix.unwrap_or("fast");
+        let counter = fixed_point_counter(&ops[..branch], *cond, back, w);
         for (k, &v) in back.args.iter().enumerate() {
-            let next = self.val(v);
+            let next = if counter == Some(k as u32) {
+                format!("%{id}left")
+            } else {
+                self.val(v)
+            };
             let first = if prefix == Some(k as u32) {
                 format!("%{id}pos")
             } else if let Some(&(_, value)) = seeds.iter().find(|&&(reg, _)| reg == k) {
@@ -2319,8 +2386,12 @@ impl Lx<'_> {
         self.native_pairs = false;
         self.preserve_accesses = false;
         let mut phis = String::new();
+        let mut carried = Vec::new();
         for (k, first) in initial.iter().enumerate() {
             let next = stack.get(self, k as u32);
+            if counter.is_some() {
+                carried.push((k, next.clone()));
+            }
             let _ = writeln!(
                 phis,
                 "  %{id}live{k} = phi double [ {first}, %{id}fast ], [ {next}, %{id}back ]"
@@ -2332,9 +2403,35 @@ impl Lx<'_> {
             self.body,
             "  %{id}again = icmp ne i32 {test}, 0
   br i1 %{id}again, label %{id}back, label %{id}done
-{id}back:
-  br label %{id}body"
+{id}back:"
         );
+        if let Some(reg) = counter {
+            // Only shorten after a complete trip reproduces every live
+            // slot bit for bit (including the sign of zero). Leave NaNs
+            // and infinities to ordinary iteration. Run the last trip
+            // normally for exit flags, counter values and stale slots.
+            let mut stable = "true".to_string();
+            for (k, next) in carried {
+                let v = format!("%{id}carry{k}");
+                let _ = writeln!(
+                    self.body,
+                    "  {v}old = bitcast double %{id}live{k} to i64
+  {v}new = bitcast double {next} to i64
+  {v}same = icmp eq i64 {v}old, {v}new
+  {v}abs = and i64 {v}new, 9223372036854775807
+  {v}finite = icmp ult i64 {v}abs, 9218868437227405312
+  {v}ok = and i1 {v}same, {v}finite
+  {v}stable = and i1 {stable}, {v}ok"
+                );
+                stable = format!("{v}stable");
+            }
+            let next = self.val(back.args[reg as usize]);
+            let _ = writeln!(
+                self.body,
+                "  %{id}left = select i1 {stable}, i32 1, i32 {next}"
+            );
+        }
+        let _ = writeln!(self.body, "  br label %{id}body");
         self.label(format!("{id}done"));
         // Every iteration writes the same slots, and no intervening
         // helper observes them. Commit even the stale slots on exit.

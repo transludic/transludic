@@ -3718,6 +3718,83 @@ fn tc_balanced_x87_scale() {
 }
 
 #[test]
+fn tc_balanced_x87_fixed_point() {
+    for shape in 0..10 {
+        let (name, body) = case("numeric countdown with two live x87 slots", move |a| {
+            let mut again = a.create_label();
+            a.fldcw(word_ptr(esi))?;
+            a.set_label(&mut again)?;
+            a.f2xm1()?;
+            a.fld(st1)?;
+            if shape == 1 {
+                a.fchs()?;
+            } else {
+                a.fsqrt()?;
+            }
+            a.fstp(st2)?;
+            match shape {
+                2 => a.fadd(dword_ptr(edi))?,
+                3 => a.fst(dword_ptr(edi))?,
+                4 => a.inc(ebp)?,
+                5 => a.fcos()?,
+                8 => a.fldcw(word_ptr(esi))?,
+                _ => (),
+            }
+            if shape == 7 {
+                a.sub(ecx, 2)?;
+            } else {
+                a.dec(ecx)?;
+            }
+            a.jnz(again)?;
+            a.sete(al)?;
+            a.cmp(ebx, 1)?;
+            a.ret()
+        });
+        let mut f = fun(&name, body, vec![]);
+        if shape == 6 {
+            f.spin = Some((false, 0));
+        }
+        if shape == 1 {
+            // Resume at the loop, with the caller's TOP and control.
+            f.enter = 1;
+        }
+        check_ir(
+            "tc_balanced_x87_fixed_point",
+            vec![f],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ecx = [1, 3, 10, 63][k % 4] * if shape == 7 { 2 } else { 1 };
+                    let fp = &mut ctx.cpu.fpu;
+                    fp.st_top = [6, 7, 2][k / 16];
+                    fp.control = if k % 16 >= 12 { 0x0e7f } else { 0x027f };
+                    ctx.memory.write::<u16>(DATA, fp.control);
+                    fp.st.fill(0.0);
+                    let top = (fp.st_top as usize).min(6);
+                    // The first value can repeat long before the second.
+                    // FCHS alternates +0/-0 and must never skip an odd step.
+                    fp.st[top] = if k % 16 < 8 { 0.0 } else { -0.5 };
+                    fp.st[top + 1] =
+                        [65536.0, -0.0, f64::from_bits(0xfff8_1234_5678_9abc), 1.0][k / 4 % 4];
+                    ctx.memory.write::<f32>(ctx.cpu.regs.edi, 0.125);
+                },
+                ..Hooks::none()
+            },
+            shape == 9, // exact mode always runs the original operations
+            |ll| {
+                assert_eq!(ll.contains("left = select i1"), shape < 2, "shape {shape}");
+                if shape < 2 {
+                    for k in 0..2 {
+                        assert!(ll.contains(&format!("carry{k}same = icmp eq i64")));
+                        assert!(ll.contains(&format!("carry{k}finite = icmp ult i64")));
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_balanced_x87_numeric_helpers() {
     let (name, body) = case("numeric helpers with loop-carried slots", |a| {
         let mut again = a.create_label();
@@ -3773,6 +3850,7 @@ fn tc_balanced_x87_numeric_helpers() {
         false,
         |ll| {
             assert!(ll.contains("live1 = phi double"));
+            assert!(ll.contains("left = select i1"));
             for helper in ["fscale", "fyl2x", "f2xm1", "fyl2xp1"] {
                 assert!(
                     ll.lines().any(|l| l.contains("fast")
