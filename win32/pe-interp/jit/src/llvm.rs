@@ -240,6 +240,7 @@ struct Lx<'a> {
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
     guarded_return: bool,
+    scalar_saves: bool,
     private_return: bool,
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
@@ -328,6 +329,19 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
         }
     }
     selected
+}
+
+/// The CPU belongs to one executing thread. Unordered loads keep the
+/// individual width of its nonvolatile GPRs without adding a fence or
+/// ordering other accesses. A widened reload can span two separate
+/// dword stores from the caller and stall until both reach the cache.
+/// Never change the loads from guest memory or a private inline frame.
+fn state_load_qualifiers(off: u32, scalar_saves: bool) -> (&'static str, &'static str) {
+    if scalar_saves && matches!(off, 12 | 16 | 20 | 28) {
+        (" atomic", " unordered")
+    } else {
+        ("", "")
+    }
 }
 
 impl Lx<'_> {
@@ -1245,9 +1259,10 @@ impl Lx<'_> {
             format!("%b{}_l{}", self.bi, self.n),
         );
         let (base, off) = self.sbase(off);
+        let (atomic, order) = state_load_qualifiers(off, self.scalar_saves && base == "%st");
         let _ = writeln!(
             self.body,
-            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {v} = load i32, ptr {p}, align 4, !tbaa !2"
+            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {v} = load{atomic} i32, ptr {p}{order}, align 4, !tbaa !2"
         );
         v
     }
@@ -4818,6 +4833,22 @@ fn emit_with<'a>(
     } else {
         ("ptr %st", "%st")
     };
+    // Direct-call x87 transfer loops and large dispatchers tend to
+    // carry addresses in the saved registers across calls. Preserve
+    // packed loads for inlined copies and arithmetic kernels.
+    const LARGE_X87_ENTRIES: usize = 24;
+    let scalar_saves = guarded_return
+        && !guarded_regs
+        && !callback_body
+        && links.loop_primary != Some(r.pc)
+        && !leaves.iter().any(|l| l.pc == r.pc)
+        && match mode {
+            EntryMode::Fixed(plan, _) => plan.transfer_call,
+            EntryMode::Windows => r.entries.len() >= LARGE_X87_ENTRIES,
+            _ => false,
+        }
+        && vec_mask(r) == TC_X87
+        && r.blocks.first().is_some_and(|b| leaf::saves_pair(b, true));
     let mut eargs = Vec::new();
     for k in 0..NP as u32 {
         if let Some(sig) = values {
@@ -4829,9 +4860,10 @@ fn emit_with<'a>(
             continue;
         }
         let off = param_off(k);
+        let (atomic, order) = state_load_qualifiers(off, scalar_saves);
         let _ = writeln!(
             entry,
-            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load{atomic} i32, ptr %e_p{k}{order}, align 4, !tbaa !2"
         );
         eargs.push(format!("%e{k}"));
     }
@@ -4943,7 +4975,7 @@ fn emit_with<'a>(
         && !fcwnote
         && !r.split
         && matches!(mode, EntryMode::Windows | EntryMode::Exact)
-        && r.entries.len() >= 24
+        && r.entries.len() >= LARGE_X87_ENTRIES
         && r.entries[0] == (r.pc, 0)
         && !r
             .blocks
@@ -5442,6 +5474,7 @@ windows:"#,
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,
+            scalar_saves,
             private_return: matches!(mode,
                 EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) | EntryMode::Chop(_, n) if (n..epilogue_end).contains(&bi)),
             repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),

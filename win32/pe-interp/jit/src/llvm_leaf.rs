@@ -188,7 +188,7 @@ fn return_body(r: &Region, integer: bool) -> bool {
 /// makes SLP load the pair as one i64. A caller publishing each i32
 /// independently then blocks store forwarding on almost every iteration.
 /// This is only a profitability test. All guest reads and writes remain.
-fn saves_pair(b: &Block) -> bool {
+pub(super) fn saves_pair(b: &Block, nonvolatile: bool) -> bool {
     let mut first = None;
     for op in &b.ops {
         if matches!(op, Op::BrIf(..)) {
@@ -201,7 +201,9 @@ fn saves_pair(b: &Block) -> bool {
             continue;
         };
         let (base, off) = ranges::base_offset(&b.ops, addr);
-        if reg % 2 != 0 && first == Some((reg, base, off)) {
+        // ESI and EDI are the one aligned pair of nonvolatile GPRs.
+        let second = if nonvolatile { reg == 5 } else { reg % 2 != 0 };
+        if second && first == Some((reg, base, off)) {
             return true;
         }
         if matches!(b.ops[base as usize], Op::Param(P_ESP))
@@ -265,7 +267,7 @@ pub(super) fn loop_primary<'a>(
             && !plan.directed
             && !plan.transfer_call
             && !plan.serial_only()
-            && saves_pair(&r.blocks[plan.entry])
+            && saves_pair(&r.blocks[plan.entry], false)
         {
             return Some((r, plan));
         }

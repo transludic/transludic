@@ -12969,3 +12969,108 @@ fn tc_direct_jump_stub() {
         }
     }
 }
+
+#[test]
+fn tc_saved_register_loads() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = HELPER + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.call(HELPER as u64)?;
+            a.add(eax, 1)?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            a.push(esi)?;
+            a.push(edi)?;
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            for bit in 0..3 {
+                let mut skip = a.create_label();
+                a.fld(qword_ptr(DATA))?;
+                a.fstp(qword_ptr(DATA + 8))?;
+                a.test(esi, 1 << bit)?;
+                a.jz(skip)?;
+                a.add(esi, 1)?;
+                a.set_label(&mut skip)?;
+            }
+            a.call(CHILD as u64)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        CHILD,
+        b(|a| {
+            a.add(esi, 7)?;
+            a.sub(edi, 9)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, helper];
+    let emit = |regions: &[ir::Region], index: usize, exact| {
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let plan = llvm::Indirect::new(regions, &[], |_| true);
+        llvm::module_tc_linked(
+            &regions[index],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            exact,
+            &plan,
+        )
+        .0
+    };
+    let caller = emit(&regions, 0, false);
+    let helper = emit(&regions, 1, false);
+    let scalar = "load atomic i32, ptr %e_p4 unordered, align 4";
+    assert!(helper.contains(scalar));
+    assert!(helper.contains("load atomic i32, ptr %b"));
+    assert!(!helper.contains("load atomic i32, ptr %e_p6"));
+    assert!(
+        !helper
+            .lines()
+            .any(|l| l.contains("load atomic i32") && l.contains("!tbaa !4"))
+    );
+    assert!(!emit(&regions, 1, true).contains(scalar));
+    let mut unpaired = regions.clone();
+    let mut saves = unpaired[1].blocks[0]
+        .ops
+        .iter_mut()
+        .filter_map(|op| match op {
+            ir::Op::Store { val, .. } => Some(val),
+            _ => None,
+        });
+    let first = *saves.next().unwrap();
+    *saves.next().unwrap() = first;
+    assert!(!emit(&unpaired, 1, false).contains(scalar));
+    let Some(m) = load_modules(
+        &[&caller, &helper, &stubs(&[CHILD].into())],
+        "tc_saved_register_loads",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for top in [8, 6] {
+        check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.esi = 0xdead_beef;
+            ctx.cpu.regs.edi = 0x8000_4321;
+            ctx.cpu.fpu.st_top = top;
+            ctx.memory.write::<f64>(DATA, -0.25);
+        });
+    }
+}
