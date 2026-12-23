@@ -727,7 +727,7 @@ impl Lx<'_> {
             };
             let inline = match target[c.exit.pc as usize] {
                 Op::Const(pc) => self.leaves.iter().any(|l| l.pc == pc && eligible(l)),
-                _ => self.private_callbacks.get(to) == Some(&true) && c.cont == Some(self.bi as B),
+                _ => self.private_callbacks.get(to).copied().flatten() == Some(self.bi as B),
             };
             if !self.can_forward || !inline || !passed_flags(c.exit.state[P_FLAGS as usize]) {
                 return;
@@ -770,6 +770,11 @@ impl Lx<'_> {
 /// be carried by the edge. A loop testing against a memory operand
 /// may need one additional PHI for the value read before the branch.
 fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, Option<V>)> {
+    // A full CMP materializes five flags in about 20 operations. The
+    // slice at a looped call can span two instructions: a DEC after
+    // stack cleanup preserves ADD's carry. The other ADD flags fall out
+    // once LLVM sees the mask.
+    let max_ops = if allow_load { 32 } else { 48 };
     let mut input = None;
     let flags = e.args[P_FLAGS as usize];
     if !matches!(ops[flags as usize], Op::Bin(Bin::Or, ..)) {
@@ -795,9 +800,10 @@ fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, 
             input = Some(v);
             format!("{prefix}_saved")
         } else if let Op::Param(k) = ops[v as usize] {
-            // A loop decrement carries the new value, while overflow
-            // also uses the original. The inverse wraps modulo 2^32.
-            let Op::Bin(Bin::Sub, a, b) = ops[e.args[k as usize] as usize] else {
+            // A loop counter or argument cleanup carries the new value,
+            // while carry/overflow also use the old one. Invert a constant
+            // add or subtract modulo 2^32.
+            let Op::Bin(op @ (Bin::Sub | Bin::Add), a, b) = ops[e.args[k as usize] as usize] else {
                 return None;
             };
             let Op::Const(delta) = ops[b as usize] else {
@@ -806,13 +812,16 @@ fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, 
             if a != v {
                 return None;
             }
+            let delta = if op == Bin::Sub {
+                delta
+            } else {
+                delta.wrapping_neg()
+            };
             let name = format!("{prefix}{tag}_old{v}");
             let _ = writeln!(code, "  {name} = add i32 {prefix}_p{k}, {}", delta as i32);
             name
         } else {
-            // A full CMP materializes five flags in about 20 operations.
-            // Count the actual slice, ignoring unrelated memory accesses.
-            if copy.len() >= 32 {
+            if copy.len() >= max_ops {
                 return None;
             }
             match ops[v as usize] {
@@ -838,6 +847,7 @@ fn replay(ops: &[Op], e: &Edge, allow_load: bool, tag: &str) -> Option<(String, 
                     Eq => "eq",
                     Ne => "ne",
                     LtU => "ult",
+                    Add => "add",
                     Sub => "sub",
                     Xor => "xor",
                     Or => "or",

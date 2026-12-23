@@ -5430,14 +5430,22 @@ fn tc_cached_leaf() {
 
     // Integer callbacks can keep register values private on a hit. A
     // fallback must see the updated registers and return its changes.
-    {
+    for paired in [false, true] {
         let mut plain = regions.clone();
         plain[0] = lower(
             CODE,
-            b(|a| {
+            b(move |a| {
                 let mut again = a.create_label();
                 a.set_label(&mut again)?;
+                if paired {
+                    a.push(eax)?;
+                }
                 a.call(dword_ptr(eax * 4 + TABLE))?;
+                if paired {
+                    a.push(eax)?;
+                    a.call(dword_ptr(edx * 4 + TABLE))?;
+                    a.add(esp, 8)?;
+                }
                 a.lea(eax, ptr(eax + 1))?;
                 a.dec(esi)?;
                 a.jnz(again)?;
@@ -5450,6 +5458,16 @@ fn tc_cached_leaf() {
         assert!(ll.contains("@t_1200(ptr %leaf_regs,"));
         assert!(ll.contains("_cold0_old"), "{ll}");
         assert!(ll.contains("_cold2_old"));
+        if paired {
+            assert!(
+                ll.lines()
+                    .any(|l| l.contains("_cold0_old") && l.ends_with("_p6, -8"))
+            );
+        }
+        assert_eq!(
+            ll.matches("@t_1200(ptr %leaf_regs,").count(),
+            1 + paired as usize
+        );
         let Some(module) = load(&ll, &support, "tc_cached_int", &[CODE]) else {
             return;
         };
@@ -5467,6 +5485,8 @@ fn tc_cached_leaf() {
             ctx.unwinding = false;
             ctx.cpu.regs.esp = STACK;
             ctx.cpu.regs.eax = 0;
+            ctx.cpu.regs.edx = 3;
+            ctx.memory.write::<u32>(TABLE + 3 * 4, LEAF);
             // The second case sees the signed overflow from DEC
             // immediately before an indirect call that redirects.
             ctx.cpu.regs.esi = if middle == REDIRECT { 0x8000_0000 } else { 3 };
@@ -5479,17 +5499,37 @@ fn tc_cached_leaf() {
                 end
             );
             assert_eq!(ctx.unwinding, end != DONE);
-            assert_eq!(ctx.cpu.regs.ecx, count);
+            let extra = if end == DONE { 3 } else { 1 };
+            assert_eq!(ctx.cpu.regs.ecx, count + if paired { extra } else { 0 });
             if end == DONE {
                 assert_eq!(ctx.cpu.regs.esp, STACK + 4);
                 assert_eq!(ctx.cpu.regs.eax, 3);
                 assert_eq!(ctx.cpu.regs.esi, 0);
             } else {
-                assert_eq!(ctx.cpu.regs.esp, STACK);
+                assert_eq!(ctx.cpu.regs.esp, STACK - if paired { 4 } else { 0 });
                 assert_eq!(ctx.cpu.regs.eax, 1);
                 assert_eq!(ctx.cpu.regs.esi, 0x7fff_ffff);
                 assert_eq!(ctx.cpu.flags & mask, Flags::OF | Flags::PF);
             }
+        }
+        if paired {
+            // Redirect from the second call. Both arguments remain on
+            // the stack and the first callback's result is visible.
+            ctx.unwinding = false;
+            ctx.cpu.regs.esp = STACK;
+            ctx.cpu.regs.eax = 0;
+            ctx.cpu.regs.ecx = 0;
+            ctx.cpu.regs.esi = 3;
+            ctx.memory.write::<u32>(TABLE + 3 * 4, REDIRECT);
+            assert_eq!(
+                runtime::tcir::enter(&mut ctx, CODE, CODE, module.fns[0]),
+                DONE - 4
+            );
+            assert!(ctx.unwinding);
+            assert_eq!(ctx.cpu.regs.esp, STACK - 8);
+            assert_eq!(ctx.cpu.regs.ecx, 1);
+            assert_eq!(ctx.cpu.regs.eax, 0);
+            assert_eq!(ctx.cpu.regs.esi, 3);
         }
     }
 

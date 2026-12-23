@@ -169,7 +169,8 @@ struct Lx<'a> {
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
     late: HashMap<usize, leaf::LateFlags>,
     cold_flags: Vec<usize>,
-    private_callbacks: &'a [bool],
+    /// Loop latch for each call in a chain of private integer callbacks.
+    private_callbacks: &'a [Option<B>],
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
@@ -3180,7 +3181,8 @@ fn emit_with<'a>(
     let integer_sites = sites.filter(|_| !forwarded.is_empty() && vec_mask(r) == 0);
     let mut private_callbacks = Vec::new();
     if let Some(sites) = integer_sites {
-        private_callbacks.resize(r.blocks.len(), false);
+        private_callbacks.resize(r.blocks.len(), None);
+        let mut next_call = vec![None; r.blocks.len()];
         for (&bi, bodies) in sites {
             if bodies.iter().all(|l| forwarded.contains(&l.pc))
                 && let Some(Op::Call(c)) = r.blocks[bi].ops.last()
@@ -3207,11 +3209,30 @@ fn emit_with<'a>(
                         }
                     });
                 }
-                private_callbacks[bi] = uses == 1
-                    && r.blocks[next as usize].ops.iter().any(|op| {
-                        matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
-                        if e.poll.is_none() && e.to as usize == bi)
-                    });
+                if uses == 1 {
+                    next_call[bi] = Some(next as usize);
+                }
+            }
+        }
+        // A loop may make several callbacks before testing its latch.
+        // Every link must independently pass the checks above, and the
+        // strictly increasing continuations guarantee termination.
+        for &start in sites.keys() {
+            let Some(mut latch) = next_call[start] else {
+                continue;
+            };
+            while let Some(n) = next_call[latch] {
+                latch = n;
+            }
+            if r.blocks[latch].ops.iter().any(|op| {
+                matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.poll.is_none() && e.to as usize == start)
+            }) {
+                let mut site = start;
+                while let Some(n) = next_call[site] {
+                    private_callbacks[site] = Some(latch as B);
+                    site = n;
+                }
             }
         }
     }
@@ -3457,7 +3478,7 @@ fn emit_with<'a>(
         dirty_params(
             r,
             &forwarded,
-            callbacks || private_callbacks.contains(&true),
+            callbacks || private_callbacks.iter().any(Option::is_some),
         )
     });
     let copy = match mode {
@@ -3501,7 +3522,7 @@ fn emit_with<'a>(
             by_pc: links.by_pc,
             dead_returns: links.dead_returns,
             guarded_return,
-            forward_callbacks: callbacks || private_callbacks.get(bi).copied().unwrap_or(false),
+            forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
             forward_arithmetic: arithmetic,
