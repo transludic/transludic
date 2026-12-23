@@ -7752,23 +7752,33 @@ fn tc_stack_add_flags() {
         0xffff_fff4,
         u32::MAX,
     ];
-    for delta in [12i32, 0, -12] {
+    // A prior stack adjustment can cross either boundary itself.
+    // Supply the same inputs to ADD after advancing or backing up SP.
+    for (offset, delta) in [(0i32, 12i32), (0, 0), (0, -12), (24, 12), (-12, 12)] {
         let body = b(move |a| {
+            if offset != 0 {
+                a.lea(esp, dword_ptr(esp + offset))?;
+            }
             a.add(esp, delta)?;
             a.mov(ebx, esp)?;
             a.mov(esp, STACK)?;
             a.ret()
         });
         check_ir(
-            &format!("tc_stack_add_flags_{delta}"),
+            &format!("tc_stack_add_flags_{offset}_{delta}"),
             vec![fun("stack add", body, vec![])],
             values.len(),
             &Hooks {
-                prep: &|k, ctx| ctx.cpu.regs.esp = values[k],
+                prep: &|k, ctx| ctx.cpu.regs.esp = values[k].wrapping_sub_signed(offset),
                 ..Hooks::none()
             },
             false,
-            |ll| assert_eq!(ll.contains("lowsp") && ll.contains("highsp"), delta > 0),
+            |ll| {
+                assert_eq!(
+                    ll.contains("lowsp") && ll.contains("highsp"),
+                    offset >= 0 && delta > 0
+                );
+            },
         );
     }
 }

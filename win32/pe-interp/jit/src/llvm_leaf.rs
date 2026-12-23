@@ -1444,7 +1444,9 @@ fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
     };
     let (sum, sp) = bin(carry, Bin::LtU)?;
     let (a, imm) = bin(sum, Bin::Add)?;
-    if a != sp || !matches!(ops[sp as usize], Op::Param(6)) {
+    // An epilogue can pop saved registers before releasing its locals.
+    // Check the actual i32 input to ADD, including any preceding wrap.
+    if a != sp || !matches!(ranges::displacement(ops, sp), Some((P_ESP, 0..))) {
         return None;
     }
     let Op::Const(delta @ 1..=0x7fff_ffff) = ops[imm as usize] else {
