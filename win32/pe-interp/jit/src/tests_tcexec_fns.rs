@@ -316,7 +316,8 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
         let obj = dir.join(format!("m{k}.o"));
         let r = run_cmd(
             std::process::Command::new(&opt)
-                .args([crate::tests_tcexec_opt::opt_passes(), "-o"])
+                .args(crate::tests_tcexec_opt::opt_args(text))
+                .arg("-o")
                 .arg(&bc)
                 .arg(&src),
             "opt",
