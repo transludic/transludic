@@ -55,7 +55,9 @@ pub fn request_after_return() {
 
 /// Taken by Context::enter_func when the function it entered has returned.
 pub(crate) fn take_after_return() -> bool {
-    AFTER_RETURN.swap(false, Ordering::Relaxed)
+    // In the usual case no handler requested a deferred interrupt.
+    // Keep a single atomic consumer when two trampolines see a request.
+    AFTER_RETURN.load(Ordering::Relaxed) && AFTER_RETURN.swap(false, Ordering::Relaxed)
 }
 
 static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

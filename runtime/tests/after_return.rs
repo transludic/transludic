@@ -59,6 +59,20 @@ fn reset() {
     interrupt::set_max_depth(u32::MAX);
 }
 
+fn quiet_context() -> Context {
+    static NONE: [(u32, FuncFn); 1] = [(INNER, |_, _| RET)];
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        &BLOCKS,
+        &NONE,
+    );
+    ctx.cont_pc = INNER;
+    ctx
+}
+
 #[test]
 fn request_after_return_waits_for_the_entered_function() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -79,16 +93,7 @@ fn request_after_return_waits_for_the_entered_function() {
 
     // The flag was taken: the next entry, with nothing asked, requests nothing.
     reset();
-    static NONE: [(u32, FuncFn); 1] = [(INNER, |_, _| RET)];
-    let mut quiet = Context::new(
-        CPU::default(),
-        0,
-        0,
-        Memory::leak_new(0x1_0000),
-        &BLOCKS,
-        &NONE,
-    );
-    quiet.cont_pc = INNER;
+    let mut quiet = quiet_context();
     let _ = quiet.enter_func();
     assert_ne!(interrupt::max_depth(), 0, "the flag is cleared when taken");
     reset();
@@ -110,4 +115,24 @@ fn a_nested_enter_func_takes_it_at_its_own_return() {
     // serve at the outer return restored nothing yet: the request stands for the trampoline.
     assert_eq!(interrupt::max_depth(), 0);
     reset();
+}
+
+#[test]
+fn quiet_returns_do_not_hide_a_later_request_from_another_thread() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let mut ctx = quiet_context();
+    for _ in 0..4 {
+        let _ = ctx.enter_func();
+        assert_ne!(interrupt::max_depth(), 0);
+    }
+    std::thread::spawn(interrupt::request_after_return)
+        .join()
+        .unwrap();
+    assert_ne!(interrupt::max_depth(), 0, "the request is deferred");
+    let _ = ctx.enter_func();
+    assert_eq!(interrupt::max_depth(), 0, "the next return takes it");
+    reset();
+    let _ = ctx.enter_func();
+    assert_ne!(interrupt::max_depth(), 0, "no second request");
 }
