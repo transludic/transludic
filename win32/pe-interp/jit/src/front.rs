@@ -1227,7 +1227,27 @@ impl Fe<'_> {
             self.flags = Some(old);
             return edge;
         }
-        self.target(pc, frame, kind, i.ip32(), n)
+        let mut target = self.target(pc, frame, kind, i.ip32(), n);
+        // A signed-positive logical result has SF = ZF = 0 (OF is
+        // already clear). Leave parity and the untracked bits alone.
+        // Do not apply this to CMP: overflow can make SF set on JG.
+        // Target a forward arm joining at a jump. A direct RET or CALL
+        // can defer the entire flag word to a cold path instead.
+        if self.f.tc
+            && matches!(
+                (i.mnemonic(), taken),
+                (Mnemonic::Jg, true) | (Mnemonic::Jle, false)
+            )
+            && self.pending.is_some_and(|p| p.kind == Fk::Logic)
+            && let Target::Block(e) = &mut target
+            && (e.to as usize) > self.bi
+            && self.f.blocks[e.to as usize].end == End::Jmp
+            && self.live.get(e.to as usize) == Some(&TRACKED)
+        {
+            let flags = &mut e.args[P_FLAGS as usize];
+            *flags = self.binc(Bin::And, *flags, !(SF | ZF));
+        }
+        target
     }
 
     /// The guard before the instruction at `ip`, `n` instructions into the block

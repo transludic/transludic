@@ -79,7 +79,11 @@ mod tests_tcexec;
 #[cfg(test)]
 mod tests_tcexec_aam;
 #[cfg(test)]
+mod tests_tcexec_accumulators;
+#[cfg(test)]
 mod tests_tcexec_callargs;
+#[cfg(test)]
+mod tests_tcexec_chop;
 #[cfg(test)]
 mod tests_tcexec_countdown;
 #[cfg(test)]
@@ -106,6 +110,8 @@ mod tests_tcexec_guardedregs;
 mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
 mod tests_tcexec_linkargs;
+#[cfg(test)]
+mod tests_tcexec_loopplans;
 #[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]

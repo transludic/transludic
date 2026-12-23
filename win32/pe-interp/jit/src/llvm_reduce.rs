@@ -448,6 +448,141 @@ pub(super) fn conditional_pair(r: &Region, latch: usize, head: B) -> bool {
     loads.next().is_none() && stores.next().is_none()
 }
 
+/// A conditional exchange can leave its last dword in a register for
+/// the next comparison. Both paths must define that word, either by
+/// reading it without intervening writes or by storing it last.
+#[derive(Clone, Copy)]
+pub(super) struct Exchange {
+    pub head: usize,
+    pub preheader: usize,
+    pub load: usize,
+    pub unchanged: V,
+    pub stored: V,
+}
+
+impl Exchange {
+    pub(super) fn find(r: &Region, entry: usize) -> Option<Self> {
+        if r.split || r.blocks.len() > 32 {
+            return None;
+        }
+        for (latch, block) in r.blocks.iter().enumerate() {
+            for op in &block.ops {
+                if let Op::BrIf(_, Target::Block(back)) = op
+                    && (back.to as usize) < latch
+                    && conditional_pair(r, latch, back.to)
+                    && let Some(plan) = Self::check(r, entry, latch, back)
+                {
+                    return Some(plan);
+                }
+            }
+        }
+        None
+    }
+
+    // Express a guest dword address as (register << shift) + displacement.
+    // All arithmetic, including the induction step, wraps at 32 bits.
+    fn address(ops: &[Op], addr: V) -> Option<(u32, u32, i32)> {
+        let (base, mut off) = ranges::base_offset(ops, addr);
+        let shift = match ops[base as usize] {
+            Op::Param(k) => return Some((k, 0, off)),
+            Op::Bin(Bin::Add, a, b) => {
+                let Op::Const(n) = ops[a as usize] else {
+                    return None;
+                };
+                off = off.wrapping_add(n as i32);
+                b
+            }
+            _ => base,
+        };
+        let Op::Bin(Bin::Shl, i, bits) = ops[shift as usize] else {
+            return None;
+        };
+        let Op::Param(k) = ops[i as usize] else {
+            return None;
+        };
+        matches!(ops[bits as usize], Op::Const(2)).then_some((k, 2, off))
+    }
+
+    fn check(r: &Region, entry: usize, latch: usize, back: &Edge) -> Option<Self> {
+        let head = back.to as usize;
+        let ops = &r.blocks[head].ops;
+        let [
+            ..,
+            Op::BrIf(_, Target::Block(skip)),
+            Op::Br(Target::Block(take)),
+        ] = ops.as_slice()
+        else {
+            return None;
+        };
+        let swap = take.to as usize;
+        let writes = &r.blocks[swap].ops;
+        let Op::Br(Target::Block(join)) = writes.last()? else {
+            return None;
+        };
+        let mut reads = ops.iter().enumerate().filter_map(|(i, op)| match op {
+            Op::Load { addr, .. } => Some((i, *addr)),
+            _ => None,
+        });
+        let (unchanged, right) = reads.next()?;
+        let (load, left) = reads.next()?;
+        let (k, shift, off) = Self::address(ops, right)?;
+        let slot = k as usize;
+        let (dst, val) = writes.iter().rev().find_map(|op| match *op {
+            Op::Store { addr, val, .. } => Some((addr, val)),
+            _ => None,
+        })?;
+        let Op::Param(src) = writes[val as usize] else {
+            return None;
+        };
+        if Self::address(ops, left)? != (k, shift, off.wrapping_sub(4))
+            || Self::address(writes, dst)? != (k, shift, off)
+            || displacement(ops, skip.args[slot]) != Some((k, 0))
+            || displacement(ops, take.args[slot]) != Some((k, 0))
+            || displacement(writes, join.args[slot]) != Some((k, 0))
+            || displacement(&r.blocks[latch].ops, back.args[slot]) != Some((k, 4 >> shift))
+        {
+            return None;
+        }
+        // Only the primary copy has a single entry. Exclude any side
+        // entrance, call continuation or poll between comparisons.
+        let inside = |b| [head, swap, latch].contains(&b);
+        if inside(entry) {
+            return None;
+        }
+        let mut pre = None;
+        for (bi, b) in r.blocks.iter().enumerate() {
+            for op in &b.ops {
+                match op {
+                    Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e))
+                        if inside(e.to as usize)
+                            && ![back, skip, take, join]
+                                .iter()
+                                .any(|&edge| std::ptr::eq(e, edge)) =>
+                    {
+                        if inside(bi)
+                            || !matches!(op, Op::Br(_))
+                            || e.to as usize != head
+                            || e.poll.is_some()
+                            || pre.replace(bi).is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    Op::Call(c) if c.cont.is_some_and(|b| inside(b as usize)) => return None,
+                    _ => {}
+                }
+            }
+        }
+        Some(Self {
+            head,
+            preheader: pre?,
+            load,
+            unchanged: unchanged as V,
+            stored: take.args[src as usize],
+        })
+    }
+}
+
 /// Direct addresses that advance by four modulo 2^32 on the only backedge.
 /// The second stream may be a wrapping sum of an advancing pointer and
 /// an invariant delta. An indirect load in the same product still uses

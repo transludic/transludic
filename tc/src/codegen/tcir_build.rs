@@ -56,6 +56,8 @@ pub struct Config {
     pub llc_args: Vec<String>,
     /// Versions of the tools that produce the cached artifact.
     pub version: String,
+    // Only the selected per-module opt flag affects the artifact key.
+    packed_divides: bool,
 }
 
 /// The JIT execution tests also use these x86-64 opt arguments.
@@ -128,9 +130,9 @@ pub fn quotient_pass(ir: &str) -> Option<&'static str> {
 /// A Fixed frame guard selects scoped or ordered memory accesses. Move
 /// its invariant branch outside the loop so that LICM can promote the
 /// scoped accumulators separately from the volatile ordered accesses.
-/// Limit this extra loop cloning to modules with that branch.
+/// The serial exchange select needs the same invariant splitting.
 pub fn frame_pass(ir: &str) -> Option<&'static str> {
-    ir.contains("_scoped, label %b")
+    (ir.contains("_scoped, label %b") || ir.contains("!tc.exchange "))
         .then_some("-enable-nontrivial-unswitch")
 }
 
@@ -219,7 +221,34 @@ impl Config {
             opt_args,
             llc_args,
             version,
+            packed_divides: false,
         }
+    }
+
+    /// Honor an explicit deployment CPU. Only resolve the build host for
+    /// target-cpu=native. opt already reports it in the version string.
+    pub fn tune_cpu(&mut self, encoded_flags: &str) {
+        let mut flags = encoded_flags.split('\x1f');
+        let mut cpu = None;
+        while let Some(flag) = flags.next() {
+            let option = match flag {
+                "-C" | "--codegen" => flags.next(),
+                _ => flag
+                    .strip_prefix("-C")
+                    .or_else(|| flag.strip_prefix("--codegen=")),
+            };
+            if let Some(name) = option.and_then(|s| s.strip_prefix("target-cpu=")) {
+                cpu = Some(name);
+            }
+        }
+        self.packed_divides = match cpu {
+            Some("raptorlake") => true,
+            Some("native") => self
+                .version
+                .lines()
+                .any(|l| l.trim() == "Host CPU: raptorlake"),
+            _ => false,
+        };
     }
 
     /// These modules already have explicit packed operations. SLP can
@@ -242,7 +271,16 @@ impl Config {
         let slp = if self.opt_args.iter().any(|a| a == LARGE_SLP_TREES) {
             None
         } else {
-            quotient_pass(text)
+            // Raptor Lake benefits from packing more independent divides
+            // even with scalar extraction. Deeper SLP search finds the
+            // pairs without reassociating the ordered subtraction chain.
+            quotient_pass(text).map(|flag| {
+                if self.packed_divides {
+                    "-slp-recursion-max-depth=32"
+                } else {
+                    flag
+                }
+            })
         };
         let passes = [frame_pass(text), dot_pass(text), slp];
         let machine = if self.llc_args.is_empty() {
@@ -250,9 +288,14 @@ impl Config {
         } else {
             [placement_pass(text), reduction_pass(text)]
         };
+        let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if pipeline.is_none() && passes.iter().chain(&machine).all(Option::is_none) && !residuals {
+        if pipeline.is_none()
+            && passes.iter().chain(&machine).all(Option::is_none)
+            && !residuals
+            && !bounded
+        {
             return None;
         }
         let mut cfg = self.clone();
@@ -264,6 +307,14 @@ impl Config {
         }
         for flag in machine.into_iter().flatten() {
             cfg.llc_args.push(flag.into());
+        }
+        if bounded {
+            // One destination per 50 guest code bytes, at most 32 KiB
+            // of PIC offsets per table, including any resume table.
+            cfg.llc_args.extend([
+                "-jump-table-density=2".into(),
+                "-max-jump-table-size=8192".into(),
+            ]);
         }
         if !residuals {
             return Some(cfg);
@@ -449,43 +500,74 @@ fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
     text
 }
 
-/// Compile to a native object, or keep opt's bitcode for ThinLTO.
-fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: Option<&[u8]>) {
+/// Specialize the two portable x87 residual helpers on baseline x86-64.
+/// Inline assembly confines FMA to the guarded arm. In particular, "sideeffect"
+/// forbids speculating the instruction on a machine without FMA or AVX state.
+/// Keep the original LLVM operation for the fallback and all other targets.
+pub fn dynamic_fma(text: &mut Vec<u8>) -> bool {
+    let Ok(ir) = std::str::from_utf8(text) else {
+        return false;
+    };
+    if !ir.contains("; tc.residual.") {
+        return false;
+    }
+    for (marker, op) in [
+        ("; tc.residual.mul\n", "vfmsub213sd"),  // a * b - r
+        ("; tc.residual.div\n", "vfnmadd213sd"), // -a * b + r
+    ] {
+        if let Some(i) = std::str::from_utf8(text).unwrap().find(marker) {
+            let branch = format!(
+                r#"  %has = load atomic i8, ptr @tcir_has_fma unordered, align 1, !tbaa !2
+  %hw = icmp ne i8 %has, 0
+  br i1 %hw, label %fused, label %soft, !prof !606
+fused:
+  %e = call double asm sideeffect "{op} $3, $2, $0", "=x,0,x,x"(double %a, double %b, double %r) nounwind willreturn memory(none)
+  ret double %e
+soft:
+"#
+            );
+            text.splice(i..i + marker.len(), branch.bytes());
+        }
+    }
+    text.extend_from_slice(
+        b"\n@tcir_has_fma = external global i8\n!606 = !{!\"branch_weights\", i32 128, i32 1}\n",
+    );
+    true
+}
+
+/// Compile to a native object, or keep opt's bitcode for ThinLTO. Piped input
+/// is exactly the text hashed for the cache, including any target specialization.
+fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: Option<&[u8]>) {
     let _ = std::fs::remove_file(obj);
     let mut opt = Command::new(bin.join("opt"));
     opt.args(&cfg.opt_args).arg("-o");
-    if let Some(input) = thin {
-        let mut child = opt
+    if thin {
+        opt.arg(obj);
+    } else {
+        opt.arg("-").stdout(Stdio::piped());
+    }
+    if input.is_some() {
+        opt.arg("-").stdin(Stdio::piped());
+    } else {
+        opt.arg(ll);
+    }
+    let mut opt = opt.spawn().expect("opt");
+    // Drain opt concurrently before feeding it a possibly large module.
+    let llc = opt.stdout.take().map(|pipe| {
+        Command::new(bin.join("llc"))
+            .args(&cfg.llc_args)
+            .arg("-o")
             .arg(obj)
             .arg("-")
-            .stdin(Stdio::piped())
+            .stdin(pipe)
             .spawn()
-            .expect("opt");
-        let sent = child.stdin.take().unwrap().write_all(input);
-        assert!(
-            child.wait().expect("opt").success() && sent.is_ok(),
-            "opt {}",
-            ll.display()
-        );
-        return;
-    }
-    let mut opt = opt
-        .arg("-")
-        .arg(ll)
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("opt");
-    let st = Command::new(bin.join("llc"))
-        .args(&cfg.llc_args)
-        .arg("-o")
-        .arg(obj)
-        .arg("-")
-        .stdin(opt.stdout.take().expect("opt stdout"))
-        .status()
-        .expect("llc");
+            .expect("llc")
+    });
+    let sent = input.is_none_or(|text| opt.stdin.take().unwrap().write_all(text).is_ok());
     let ost = opt.wait().expect("opt");
-    assert!(ost.success(), "opt {}", ll.display());
-    assert!(st.success(), "llc {}", ll.display());
+    let linked = llc.is_none_or(|mut llc| llc.wait().expect("llc").success());
+    assert!(ost.success() && sent, "opt {}", ll.display());
+    assert!(linked, "llc {}", ll.display());
 }
 
 fn partial_link(bin: &Path, out: &Path, threads: usize) {
@@ -592,6 +674,9 @@ fn main() {
     let x86_64 = target.starts_with("x86_64-");
     let fma = target_fma(&target, &features);
     let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
+    if x86_64 && let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        cfg.tune_cpu(&flags);
+    }
     if thin {
         cfg.enable_thinlto();
     } else {
@@ -628,11 +713,12 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let input = (thin || cache.is_some() || x86_64).then(|| {
+                    let mut input = (thin || cache.is_some() || x86_64).then(|| {
                         let text =
                             std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
                         if thin { thin_module(ll, text) } else { text }
                     });
+                    let dynamic = x86_64 && !fma && input.as_mut().is_some_and(dynamic_fma);
                     let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir, fma));
                     let tuned_key;
                     let (cfg, ckey) = if let Some(ref tuned) = tuned {
@@ -651,7 +737,14 @@ fn main() {
                             continue;
                         }
                     }
-                    compile(&bin, cfg, ll, &objs[k], input.as_deref().filter(|_| thin));
+                    compile(
+                        &bin,
+                        cfg,
+                        ll,
+                        &objs[k],
+                        thin,
+                        input.as_deref().filter(|_| thin || dynamic),
+                    );
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);

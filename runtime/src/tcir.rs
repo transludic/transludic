@@ -199,6 +199,26 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     result as u32
 }
 
+/// An indirect-only body folds the entry flags, exit protocol and depth
+/// decrement into its LLVM function. Check for interrupts here, before any
+/// state write. The normal path can then tail-call the compiled entry.
+///
+/// # Safety
+/// The entry must have been compiled for this ABI and Context layout.
+#[inline(always)]
+pub unsafe fn enter_dispatch(
+    ctx: &mut Context,
+    entry: u32,
+    t: unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32,
+) -> u32 {
+    if ctx.depth >= crate::max_depth() {
+        return entry;
+    }
+    ctx.depth += 1;
+    let mem = ctx.memory.base_ptr();
+    unsafe { t(cpu_ptr(ctx), mem, entry) }
+}
+
 /// A side entry can have live flags or require dispatch (EXIT_ENTRY).
 #[cold]
 #[inline(never)]

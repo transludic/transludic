@@ -163,9 +163,12 @@ enum IntInput<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
+    dispatch: Option<u32>,
     caller: Option<&'a Region>,
     /// Private helper whose fixed copy is reachable only in serial mode.
     aligned_leaf: Option<u32>,
+    /// Direct loop callee whose fixed entry has a private copy.
+    loop_primary: Option<u32>,
     sites: Option<&'a indirect::Sites<'a>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
@@ -197,11 +200,14 @@ struct Lx<'a> {
     resumed: u32,
     /// Use the private register frame during one inlined leaf call.
     private_regs: bool,
+    loop_primary: Option<u32>,
     can_forward: bool,
     forward_callbacks: bool,
     forward_arithmetic: bool,
     native_sse: bool,
     native_stores: bool,
+    fraction: bool,
+    chop: Option<&'a x87win::Chop>,
     native_updates: bool,
     native_pairs: bool,
     native_sqrt: usize,
@@ -213,6 +219,8 @@ struct Lx<'a> {
     /// A checked CDQ/IDIV operand shared by a loop body.
     divisor_source: Option<division::Checked>,
     repeated_divisor: Option<u32>,
+    /// Signed stream index after the optional 16-byte transfer prefix.
+    copy_index: Option<u32>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
@@ -240,6 +248,8 @@ struct Lx<'a> {
     copy_flags: Option<V>,
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
+    exchange: Option<reduce::Exchange>,
+    link: Option<ranges::Link>,
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
@@ -252,6 +262,8 @@ struct Lx<'a> {
     div_merges: &'a mut std::collections::BTreeSet<usize>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
+    /// Checked row number and byte displacement for an address in a serial loop.
+    rows: std::collections::BTreeMap<V, (usize, i32)>,
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
     stack_scope: Option<ranges::StackScope>,
@@ -325,6 +337,9 @@ impl Lx<'_> {
                 format!("%b{bi}_p{k}{}", self.fast_suffix.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
+            Some(Op::Param(k)) if bi == self.bi && self.copy_index == Some(*k) => {
+                format!("%b{bi}_copy16resume")
+            }
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
@@ -1392,6 +1407,17 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "  ret i32 {pc}");
     }
     fn edge(&mut self, to: B, mut args: Vec<String>) {
+        if self
+            .exchange
+            .is_some_and(|p| p.preheader == self.bi && p.head == to as usize)
+        {
+            // Seed both PHIs. Leaving the first word undefined lets the
+            // previous outer iteration's value stay live across the reset.
+            self.body += "  %exchange_mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %exchange_serial = icmp eq i8 %exchange_mode, 0
+  store i32 0, ptr %exchange_slot, align 4
+  store i1 false, ptr %exchange_valid, align 1\n";
+        }
         if let Some(repeat) = self.repeat {
             repeat.guard(self, to, &mut args);
         }
@@ -1489,10 +1515,108 @@ impl Lx<'_> {
         }
     }
 
+    /// A guest jump table becomes a chain of comparisons against the
+    /// *loaded* target. SimplifyCFG splits long chains into several
+    /// switches. Keep one switch so the backend can index the complete
+    /// range, including holes that take the ordinary dynamic exit.
+    fn target_table(&mut self) -> Option<()> {
+        let b = &self.r.blocks[self.bi];
+        if b.ops.len() < 128 * 3 || self.tc.is_none() || self.r.blocks.len() > 1024 {
+            return None;
+        }
+        let [ops @ .., Op::Br(default @ Target::Out(exit))] = b.ops.as_slice() else {
+            return None;
+        };
+        if !matches!(ops[exit.pc as usize], Op::Load { size: 4, .. }) {
+            return None;
+        }
+        // Keep the prefix, including any pending flag calculations.
+        // After the first branch only hoist pure masks. A comparison
+        // that also supplies an edge operand must survive.
+        let next = ops.iter().position(|op| matches!(op, Op::BrIf(..)))?;
+        let compared =
+            |&v: &V| v as usize >= next && matches!(ops[v as usize], Op::Bin(Bin::Eq, ..));
+        if ops[..next].iter().any(|op| matches!(op, Op::X87(_))) || exit.state.iter().any(compared)
+        {
+            return None;
+        }
+        let mut cases = Vec::new();
+        let mut masks = Vec::new();
+        for (i, op) in ops.iter().enumerate().skip(next) {
+            let Op::BrIf(cond, target @ Target::Block(e)) = op else {
+                match op {
+                    Op::Param(_) | Op::Const(_) | Op::Bin(Bin::Eq, ..) => {}
+                    Op::Bin(Bin::And, a, b) if !compared(a) && !compared(b) => masks.push(i),
+                    _ => return None,
+                }
+                continue;
+            };
+            let Op::Bin(Bin::Eq, value, k) = ops[*cond as usize] else {
+                return None;
+            };
+            let Op::Const(pc) = ops[k as usize] else {
+                return None;
+            };
+            if value != exit.pc
+                || e.poll.is_some()
+                || e.args.iter().any(compared)
+                || pc != self.r.blocks[e.to as usize].pc
+                || cases.last().is_some_and(|&(_, prev, _)| pc <= prev)
+            {
+                return None;
+            }
+            cases.push((i, pc, target));
+        }
+        if !(128..=256).contains(&cases.len()) {
+            return None;
+        }
+        let width = u64::from(cases.last()?.1 - cases[0].1) + 1;
+        if width > 8192 || width > 50 * cases.len() as u64 {
+            return None;
+        }
+        // llc's density threshold applies to the public entry switch
+        // too. Bound its potential table ranges, omitting gaps too large
+        // for a single table. Leave multiple large dispatchers alone.
+        let mut entries: Vec<_> = self.r.entries.iter().map(|&(pc, _)| pc).collect();
+        entries.sort_unstable();
+        let slots = entries.windows(2).fold(1u64, |n, w| {
+            let gap = w[1] - w[0];
+            n + if gap >= 8192 { 1 } else { u64::from(gap) }
+        });
+        if slots > 12288
+            || self.r.blocks.iter().enumerate().any(|(i, b)| {
+                i != self.bi && b.ops.iter().filter(|op| matches!(op, Op::BrIf(..))).count() >= 64
+            })
+        {
+            return None;
+        }
+
+        self.ops(0..next, None);
+        for i in masks {
+            self.ops(i..i + 1, None);
+        }
+        let unknown = self.fresh("unknown");
+        let pc = self.val(exit.pc);
+        let _ = writeln!(self.body, "  switch i32 {pc}, label %{unknown} [");
+        for &(i, addr, _) in &cases {
+            let _ = writeln!(self.body, "    i32 {addr}, label %b{}_case{i}", self.bi);
+        }
+        self.body.push_str("  ], !tc.bounded.switch !{}\n");
+        for (i, _, target) in cases {
+            self.label(format!("b{}_case{i}", self.bi));
+            self.target(target, None);
+        }
+        self.label(unknown);
+        self.target(default, None);
+        Some(())
+    }
+
     fn branch_if(&mut self, cond: &str, t: &Target, taken_fcc: Option<predicate::Status>) {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
         let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
             ", !prof !18"
+        } else if let Some(plan) = self.self_loop {
+            plan.branch_hint(self.bi, t)
         } else {
             ""
         };
@@ -2054,7 +2178,25 @@ impl Lx<'_> {
                         self.body,
                         "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{alias}"
                     );
-                    if *size == 4 {
+                    if self
+                        .exchange
+                        .is_some_and(|p| p.head == self.bi && p.load == v)
+                    {
+                        // Keep the first load and every parallel load. The
+                        // separate invariant select lets LLVM unswitch the
+                        // loop without changing either guest store.
+                        let _ = writeln!(
+                            self.body,
+                            "  %have_word = load i1, ptr %exchange_valid, align 1
+  %last_word = load i32, ptr %exchange_slot, align 4
+  %next_word = select i1 %have_word, i32 %last_word, i32 {me}l
+  {me} = select i1 %exchange_serial, i32 %next_word, i32 {me}l, !tc.exchange !{{}}"
+                        );
+                    } else if self.fast.is_empty()
+                        && let Some(link) = self.link.filter(|l| l.load == v)
+                    {
+                        self.predict_link(&me, link);
+                    } else if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
                         let e = if *signed { "sext" } else { "zext" };
@@ -2072,6 +2214,15 @@ impl Lx<'_> {
                             self.body,
                             "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{alias}"
                         );
+                        if self.fast.is_empty()
+                            && self.link.and_then(ranges::Link::store) == Some(v)
+                        {
+                            let _ = writeln!(
+                                self.body,
+                                "  store i32 {x}, ptr %b{}_link, align 4",
+                                self.bi
+                            );
+                        }
                     } else {
                         let _ = writeln!(
                             self.body,
@@ -2413,6 +2564,16 @@ impl Lx<'_> {
                 Op::BrIf(c, t) => {
                     let c = self.val(*c);
                     let _ = writeln!(self.body, "  {me}c = icmp ne i32 {c}, 0");
+                    if let Some(p) = self.exchange.filter(|p| p.head == self.bi) {
+                        let _ = writeln!(
+                            self.body,
+                            "  %exchange_word = select i1 {me}c, i32 {}, i32 {}
+  store i32 %exchange_word, ptr %exchange_slot, align 4
+  store i1 true, ptr %exchange_valid, align 1",
+                            self.val(p.unchanged),
+                            self.val(p.stored)
+                        );
+                    }
                     self.branch_if(&format!("{me}c"), t, None);
                 }
                 Op::Br(t) => self.target(t, None),
@@ -2528,7 +2689,16 @@ impl Lx<'_> {
         let arithmetic = self.forward_arithmetic
             && c.cont.is_some()
             && inline.is_some_and(|l| {
-                leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+                if self.vmask == TC_X87 {
+                    !self.block_x87 && self.x87_live.is_none() && leaf::accumulator(l)
+                } else {
+                    // Only a fixed caller has checked the control word and
+                    // holds TOP. A block that left the state in the CPU
+                    // (`x87_components`) has nothing to pass on.
+                    self.vmask & TC_CHECK_CW != 0
+                        && leaf::eligible(l)
+                        && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+                }
             });
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         // Inactive integer continuations use the CPU's x87 state. At a
@@ -2707,9 +2877,10 @@ impl Lx<'_> {
                     let check = if expected == 8 { "empty" } else { "result_top" };
                     let _ = writeln!(self.body, "  {me}{check} = icmp eq i32 {top}, {expected}");
                     let guard = if let Some(cw) = cw {
+                        let required = if self.chop.is_some() { 3584 } else { 512 };
                         let _ = writeln!(
                             self.body,
-                            "  {me}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}pg = zext i16 {me}pf to i32\n  {me}cwf = or i32 {cw}, {me}pg\n  {me}pc_rc = and i32 {me}cwf, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}{check}, {me}plain"
+                            "  {me}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}pg = zext i16 {me}pf to i32\n  {me}cwf = or i32 {cw}, {me}pg\n  {me}pc_rc = and i32 {me}cwf, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, {required}\n  {me}fixed = and i1 {me}{check}, {me}plain"
                         );
                         "fixed"
                     } else {
@@ -3408,9 +3579,11 @@ pub fn module_tc_linked(
         .map(|s| indirect::reusable(r, s, &regions[1..]))
         .unwrap_or_default();
     let links = Links {
+        dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
         reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
+        loop_primary: None,
         sites,
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
@@ -3527,12 +3700,17 @@ fn module_tc_inner(
         );
     }
     let mut links = links;
+    let mut local = None;
     for r in regions {
         let primary = primary_entry(r, leaves).or_else(|| {
             let sites = sites.filter(|_| r.pc == regions[0].pc)?;
             indirect::callback_entry(r, sites, leaves)
         });
         let mode = if let Some(entry) = primary {
+            if !exact && links.caller.is_some_and(|c| c.pc == r.pc) {
+                local = leaf::loop_primary(links, leaves, resolve);
+                links.loop_primary = local.as_ref().map(|(r, _)| r.pc);
+            }
             emit_with(
                 &mut s,
                 r,
@@ -3546,7 +3724,10 @@ fn module_tc_inner(
             EntryMode::OtherEntry { preserve: false }
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
-        } else if let Some(plan) = x87win::fixed_stack(r, leaves) {
+        } else if let Some(mut plan) = x87win::fixed_stack(r, leaves) {
+            if sites.is_none() && leaves.is_empty() {
+                plan.chop = x87win::Chop::plan(r, &plan);
+            }
             // Test the scheduler once in the caller. Only its fixed
             // body can reach the scoped helper. The ordinary caller
             // uses the helper's ordinary entry directly, including
@@ -3579,6 +3760,30 @@ fn module_tc_inner(
                 leaves,
                 links,
             );
+            if plan.chop.is_some() {
+                emit_with(
+                    &mut s,
+                    expanded.as_ref().unwrap_or(r),
+                    Some(resolve),
+                    &mut decls,
+                    EntryMode::Chop(&plan, r.blocks.len()),
+                    native_sse,
+                    leaves,
+                    links,
+                );
+            }
+            if plan.fraction {
+                emit_with(
+                    &mut s,
+                    expanded.as_ref().unwrap_or(r),
+                    Some(resolve),
+                    &mut decls,
+                    EntryMode::Fraction(&plan, r.blocks.len()),
+                    native_sse,
+                    leaves,
+                    links,
+                );
+            }
             if plan.directed {
                 for precision in [x87win::Precision::Double, x87win::Precision::Single] {
                     emit_with(
@@ -3609,6 +3814,32 @@ fn module_tc_inner(
             leaves,
             links,
         );
+    }
+    if let Some((r, plan)) = local
+        && s.contains(&format!("call i64 @tcip_{:x}(", r.pc))
+    {
+        let expanded = leaf::split_returns(r);
+        emit_with(
+            &mut s,
+            expanded.as_ref().unwrap_or(r),
+            Some(resolve),
+            &mut decls,
+            EntryMode::Fixed(&plan, r.blocks.len()),
+            native_sse,
+            &[],
+            Links {
+                loop_primary: Some(r.pc),
+                dead_returns: links.dead_returns,
+                ..Links::default()
+            },
+        );
+    }
+    if let Some(pc) = links.dispatch {
+        indirect::emit_dispatch_entry(&mut s, pc);
+        let finish = "declare i32 @tcir_finish(ptr, i32, i64) cold".to_string();
+        if !decls.contains(&finish) {
+            decls.push(finish);
+        }
     }
     for d in decls {
         let _ = writeln!(s, "{d}");
@@ -3723,10 +3954,14 @@ fn module_tc_inner(
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
     }
-    if s.contains("@tcir_max_depth") {
-        // The runtime and the generated objects are linked into the same
-        // image. Bind the atomic itself locally, without an indirect pointer.
-        s += "@tcir_depth_off = external hidden constant i64\n@tcir_max_depth = external hidden global i32\n";
+    let limit = s.contains("@tcir_max_depth");
+    if limit || links.dispatch.is_some() {
+        s += "@tcir_depth_off = external hidden constant i64\n";
+        if limit {
+            // The runtime and the generated objects are linked into the
+            // same image. Bind the atomic without an indirect pointer.
+            s += "@tcir_max_depth = external hidden global i32\n";
+        }
         s += "!8 = !{!\"depth\", !0, i64 0}\n!9 = !{!8, !8, i64 0}\n";
     }
     if s.contains("call i32 @tcir_recursion_room(") {
@@ -4004,7 +4239,9 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     if mask == 0
         && !r.split
         && ops <= 1024
-        && (conditional_move_loop(r).is_some() || ranges::lookup_loop(r, entry).is_some())
+        && (conditional_move_loop(r).is_some()
+            || ranges::lookup_loop(r, entry).is_some()
+            || reduce::Exchange::find(r, entry).is_some())
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -4110,6 +4347,10 @@ enum EntryMode<'a> {
     /// Original blocks use the x87 plan. Added epilogues are pure integer code.
     Fixed(&'a x87win::Fixed, usize),
     Directed(&'a x87win::Fixed, x87win::Precision),
+    /// Bounded, truncating conversion followed by its exact residual.
+    Fraction(&'a x87win::Fixed, usize),
+    /// Bounded products under PC53 and RC=chop, with in-place NaN repair.
+    Chop(&'a x87win::Fixed, usize),
     Primary(usize),
     Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
@@ -4332,8 +4573,9 @@ fn emit_with<'a>(
     let transfer = sites.is_some()
         && matches!(mode, EntryMode::Fixed(plan, _) if plan.transfer_call)
         && vec_mask(r) == TC_X87;
-    // Like comparison callbacks, a direct arithmetic leaf can use
-    // private registers. Require a fixed caller with a CW guard.
+    // Only fixed arithmetic callers may specialize a leaf's control word.
+    // A windowed caller can also forward a loop accumulator, passing the
+    // actual control word and all eight slots to the leaf's own guard.
     let fixed_caller = sites.is_none()
         && matches!(mode, EntryMode::Fixed(plan, _) if !plan.relative() && !plan.transfer_call)
         && vec_mask(r) == TC_X87;
@@ -4342,6 +4584,10 @@ fn emit_with<'a>(
             .iter()
             .any(|l| leaf::eligible(l) && x87win::popping_leaf(l));
     let arithmetic = popping
+        || sites.is_none()
+            && matches!(mode, EntryMode::Windows)
+            && vec_mask(r) == TC_X87
+            && leaves.iter().any(|l| leaf::accumulator(l))
         || fixed_caller
             && leaves
                 .iter()
@@ -4407,7 +4653,7 @@ fn emit_with<'a>(
             "  %leaf_regs = alloca [{} x i8], align 8
   %leaf_top = getelementptr inbounds i8, ptr %leaf_regs, i64 {TC_FPU_TOP}
   %leaf_fcc = getelementptr inbounds ptr, ptr %leaf_top, i32 1",
-            TC_FPU_TOP + 8 + 4
+            leaf::FRAME_SIZE
         );
     } else if !forwarded.is_empty() {
         let _ = writeln!(
@@ -4478,7 +4724,8 @@ fn emit_with<'a>(
         .aligned_leaf
         .filter(|&leaf| leaf != r.pc && matches!(mode, EntryMode::OtherEntry { .. }));
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan, _) = mode
+    if let EntryMode::Fixed(plan, _) | EntryMode::Chop(plan, _) | EntryMode::Directed(plan, _) =
+        mode
         && !plan.relative()
     {
         vmask |= if plan.transfer_call {
@@ -4629,6 +4876,17 @@ fn emit_with<'a>(
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Chop(plan, _) = mode {
+        let b = plan.entry;
+        let _ = writeln!(entry, "  br label %b{b}");
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Fraction(plan, _) = mode {
+        let b = plan.entry;
+        let _ = writeln!(
+            entry,
+            "  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  %slot = zext i32 %top to i64\n  %origin = getelementptr double, ptr %vst, i64 %slot\n  br label %b{b}"
+        );
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if let EntryMode::Directed(plan, _) = mode {
         let b = plan.entry;
         // Only the guarded primary entry reaches this copy. A failed math
@@ -4661,6 +4919,45 @@ fn emit_with<'a>(
             )
         };
         let mut directed = String::new();
+        if plan.chop.is_some() {
+            let dead = if guarded_return { "%dead_return" } else { "-1" };
+            let _ = writeln!(
+                directed,
+                r#"  %chop = icmp eq i32 %pc_rc, 3584
+  %eligible = and i1 %initial, %chop
+  br i1 %eligible, label %truncating, label %windows
+truncating:
+  %result = tail call i64 @t_{:x}_chop({params}, ptr %mem, i32 %pc_in, i64 {dead})
+  ret i64 %result
+windows:"#,
+                r.pc
+            );
+        }
+        if plan.fraction && links.loop_primary != Some(r.pc) {
+            // Keep arbitrary dispatch and invalid TOP away from %origin.
+            // Check the value before the first guest access. This copy
+            // commits stores and cannot restart on an arithmetic miss.
+            let dead = if guarded_return { "%dead_return" } else { "-1" };
+            let _ = writeln!(
+                directed,
+                r#"  %chop = icmp eq i32 %pc_rc, 3584
+  %eligible = and i1 %initial, %chop
+  br i1 %eligible, label %bound, label %windows
+bound:
+  %input = load double, ptr %origin, align 8, !tbaa !2
+  %magnitude = call double @llvm.fabs.f64(double %input)
+  %small = fcmp olt double %magnitude, 0x4330000000000000
+  %fraction_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %serial = icmp eq i8 %fraction_parallel, 0
+  %use = and i1 %small, %serial
+  br i1 %use, label %fraction, label %windows, !prof !5
+fraction:
+  %result = tail call i64 @t_{:x}_fraction({params}, ptr %mem, i32 %pc_in, i64 {dead})
+  ret i64 %result
+windows:"#,
+                r.pc
+            );
+        }
         if plan.directed {
             // The control-free comparison and transfer entries do not
             // define the %cw and %initial operands consumed below.
@@ -4687,10 +4984,19 @@ windows:"#,
                 r.pc
             );
         }
+        // The private entry has not run guest code at the guard. A miss
+        // can call the ordinary checked symbol with the original arguments.
+        let fallback = if links.loop_primary == Some(r.pc) {
+            format!(
+                "@t_{:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)",
+                r.pc
+            )
+        } else {
+            format!("@t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)", r.pc)
+        };
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
-            r.pc
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 {fallback}\n  ret i64 %ret"
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if r.entries.is_empty() {
@@ -4870,6 +5176,12 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
     };
+    let exchange = match mode {
+        EntryMode::Primary(entry) if vmask == 0 && self_loop.is_none() => {
+            reduce::Exchange::find(r, entry)
+        }
+        _ => None,
+    };
     let mut grow_flags = HashMap::new();
     let append = match mode {
         EntryMode::Fixed(..) | EntryMode::Primary(_) => append_guards(r),
@@ -4909,7 +5221,14 @@ windows:"#,
         && leaves.iter().any(|leaf| division::inline_pair(leaf)))
     .then(|| x87win::call_state(r, false));
     let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
+    let mut link_slots = Vec::new();
+    let predict =
+        tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Windows | EntryMode::Exact);
     for bi in 0..r.blocks.len() {
+        let link = predict.then(|| ranges::link(r, bi)).flatten();
+        if link.and_then(ranges::Link::store).is_some() {
+            link_slots.push(bi);
+        }
         let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
         let copied_return = copy
             .as_ref()
@@ -4942,6 +5261,7 @@ windows:"#,
                 resumed: 0,
             });
         let mut lx = Lx {
+            copy_index: None,
             integer_leaf,
             repeated_divisor,
             divisor_source: divided.as_ref().and_then(|(source, copy)| {
@@ -4951,6 +5271,9 @@ windows:"#,
             borrowed_check,
             copy_flags: None,
             private_regs: guarded_regs,
+            loop_primary: links.loop_primary.filter(|_| {
+                matches!(mode, EntryMode::Primary(_)) && links.caller.is_some_and(|c| c.pc == r.pc)
+            }),
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             summaries: links.summaries,
@@ -4959,7 +5282,8 @@ windows:"#,
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,
-            private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            private_return: matches!(mode,
+                EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) | EntryMode::Chop(_, n) if (n..epilogue_end).contains(&bi)),
             repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),
             loop_eax: match mode {
                 EntryMode::Fixed(plan, _) => plan.loop_eax(r, bi),
@@ -4970,7 +5294,7 @@ windows:"#,
                 _ => None,
             },
             fixed_tops: match mode {
-                EntryMode::Fixed(plan, _) => &plan.tops,
+                EntryMode::Fixed(plan, _) | EntryMode::Chop(plan, _) => &plan.tops,
                 _ => &[],
             },
             forward_callbacks: callbacks
@@ -4984,6 +5308,8 @@ windows:"#,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
+            exchange,
+            link,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
             lookup_loop,
@@ -4993,6 +5319,7 @@ windows:"#,
             self_loop,
             div_merges: &mut div_merges,
             linear_bases: 0,
+            rows: Default::default(),
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
             aligned,
@@ -5000,6 +5327,11 @@ windows:"#,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
+            fraction: matches!(mode, EntryMode::Fraction(..)),
+            chop: match mode {
+                EntryMode::Chop(plan, _) => plan.chop.as_ref(),
+                _ => None,
+            },
             native_stores: native_sse && x87win::store_chain(ops, bi),
             native_pairs: false,
             native_updates: native_sse
@@ -5075,8 +5407,10 @@ windows:"#,
                 recurrence.as_ref().unwrap().emit(&mut lx, c);
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
-            EntryMode::Fixed(..) if lx.private_return => lx.ops(0..ops.len(), None),
-            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, None),
+            _ if lx.private_return => lx.ops(0..ops.len(), None),
+            EntryMode::Fixed(plan, _) | EntryMode::Fraction(plan, _) | EntryMode::Chop(plan, _) => {
+                lx.fixed_block(plan, None)
+            }
             EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
             EntryMode::Exact
                 if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
@@ -5086,7 +5420,11 @@ windows:"#,
             {
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
+            _ if lx.target_table().is_some() => {}
             _ => {
+                if tc.is_some() && lx.vmask & 0xff != 0 && lx.body.is_empty() {
+                    lx.copy_vector_prefix(ops);
+                }
                 if lx.vmask == 0
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {
@@ -5118,13 +5456,36 @@ windows:"#,
     }
     let head = match (tc.is_some(), &mode) {
         (true, _) if values.is_some() => values.unwrap().head(true),
+        (true, EntryMode::Chop(..)) => format!(
+            "define internal i64 @t_{:x}_chop({params}, ptr %mem, i32 %pc_in, i64 %dead_return) noinline {{",
+            r.pc
+        ),
+        (true, EntryMode::Fraction(..)) => format!(
+            "define internal i64 @t_{:x}_fraction({params}, ptr %mem, i32 %pc_in, i64 %dead_return) noinline {{",
+            r.pc
+        ),
         (true, EntryMode::Directed(_, precision)) => format!(
             "define internal i64 @t_{:x}_pc{}(ptr %st, ptr %mem, i32 %pc_in) {{",
             r.pc,
             precision.bits()
         ),
+        (true, EntryMode::OtherEntry { .. })
+            if links.sites.is_none()
+                && links
+                    .caller
+                    .is_some_and(|c| c.pc != r.pc && vec_mask(c) == TC_X87)
+                && leaves.iter().any(|l| l.pc == r.pc)
+                && leaf::accumulator(r) =>
+        {
+            assert_eq!(params, "ptr %st");
+            leaf::isolated_windows(r.pc)
+        }
         (true, EntryMode::OtherEntry { .. }) => format!(
             "define internal i64 @t_{:x}_windows({params}, ptr %mem, i32 %pc_in) noinline cold {{",
+            r.pc
+        ),
+        (true, _) if links.loop_primary == Some(r.pc) => format!(
+            "define internal i64 @tcip_{:x}(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
             r.pc
         ),
         (true, _) if guarded_return => {
@@ -5138,10 +5499,12 @@ windows:"#,
                 r.pc
             )
         }
-        (true, _) if leaves.iter().any(|l| l.pc == r.pc) => format!(
-            "define internal i64 @t_{:x}({params}, ptr %mem, i32 %pc_in) alwaysinline {{",
-            r.pc
-        ),
+        (true, _) if links.dispatch == Some(r.pc) || leaves.iter().any(|l| l.pc == r.pc) => {
+            format!(
+                "define internal i64 @t_{:x}({params}, ptr %mem, i32 %pc_in) alwaysinline {{",
+                r.pc
+            )
+        }
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
         (false, _) if r.entries.is_empty() => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",
@@ -5153,6 +5516,15 @@ windows:"#,
         ),
     };
     let _ = writeln!(out, "{head}\nentry:");
+    for bi in link_slots {
+        let _ = writeln!(
+            out,
+            "  %b{bi}_link = alloca i32, align 4\n  store i32 0, ptr %b{bi}_link, align 4"
+        );
+    }
+    if exchange.is_some() {
+        *out += "  %exchange_slot = alloca i32, align 4\n  %exchange_valid = alloca i1, align 1\n";
+    }
     if scratch != 0 {
         let _ = writeln!(out, "  %x87out = alloca [{scratch} x i32], align 4");
     }

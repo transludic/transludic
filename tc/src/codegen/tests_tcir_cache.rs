@@ -183,6 +183,32 @@ fn cargo_features_select_and_key_x86_64_objects() {
     }
 }
 
+fn residual_module() -> String {
+    // FMUL dword [esi], FDIV dword [esi], RET. Both need a PC53 residual.
+    let r = region(0x3000, &[0xd8, 0x0e, 0xd8, 0x36, 0xc3]);
+    crate::llvm::module_tc_x87(&[&r], &resolve, false)
+}
+
+#[test]
+fn generic_x86_fma_is_guarded_and_changes_the_cache_key() {
+    use super::tcir_build::dynamic_fma;
+    let old = residual_module();
+    assert_eq!(old.matches("call double @llvm.fma.f64").count(), 2);
+    assert!(!old.contains("tcir_has_fma"));
+    let mut new = old.as_bytes().to_vec();
+    assert!(dynamic_fma(&mut new));
+    assert_ne!(object_key("cfg", old.as_bytes()), object_key("cfg", &new));
+    let ir = std::str::from_utf8(&new).unwrap();
+    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 2);
+    assert_eq!(ir.matches("call double @llvm.fma.f64").count(), 2);
+    for instruction in ["vfmsub213sd", "vfnmadd213sd"] {
+        assert_eq!(ir.matches(instruction).count(), 1);
+    }
+    assert!(!dynamic_fma(&mut new));
+    let mut other = texts(&[a()])["t_1000.ll"].as_bytes().to_vec();
+    assert!(!dynamic_fma(&mut other));
+}
+
 #[test]
 fn hardware_fma_requires_target_support_and_an_exact_residual() {
     use super::tcir_build::target_fma;
@@ -221,6 +247,36 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
 }
 
 #[test]
+fn bounded_switch_native_cache_key() {
+    let mark = b"], !tc.bounded.switch !{}";
+    for mut base in [cfg(), cfg().native_sse()] {
+        assert!(
+            base.for_module(b"switch i32 %v, label %m []", false)
+                .is_none()
+        );
+        let tuned = base.for_module(mark, false).unwrap();
+        assert_eq!(tuned.opt_args, base.opt_args);
+        assert_eq!(
+            &tuned.llc_args[base.llc_args.len()..],
+            ["-jump-table-density=2", "-max-jump-table-size=8192"]
+        );
+        assert_ne!(
+            object_key(&base.key(), mark),
+            object_key(&tuned.key(), mark)
+        );
+        base.enable_thinlto();
+        assert!(base.for_module(mark, false).is_none());
+    }
+    for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        assert!(
+            Config::for_target(target, "", String::new())
+                .for_module(mark, false)
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn machine_passes_only_change_native_x86_llc() {
     for (mark, flag) in [
         (
@@ -253,8 +309,9 @@ fn machine_passes_only_change_native_x86_llc() {
 }
 
 #[test]
-fn unswitch_only_scoped_frames_and_key_the_pass() {
+fn unswitch_scoped_frames_and_conditional_exchanges_and_key_the_pass() {
     let ir = b"br i1 %b4_separate, label %b6_scoped, label %b6_ordered, !prof !5";
+    let exchange = b"select i1 %serial, i32 %carried, i32 %read, !tc.exchange !{}";
     let pass = "-enable-nontrivial-unswitch";
     for mut base in [cfg(), cfg().native_sse()] {
         for thin in [false, true] {
@@ -264,6 +321,7 @@ fn unswitch_only_scoped_frames_and_key_the_pass() {
             let ordinary = b"br i1 %guard, label %range7_serial, label %range7_ordinary";
             assert!(base.for_module(ordinary, false).is_none());
             let tuned = base.for_module(ir, false).unwrap();
+            assert_eq!(base.for_module(exchange, false).unwrap().key(), tuned.key());
             assert_eq!(tuned.opt_args.last().unwrap(), pass);
             assert_eq!(tuned.llc_args, base.llc_args);
             assert_ne!(object_key(&tuned.key(), ir), object_key(&base.key(), ir));
@@ -280,6 +338,7 @@ fn unswitch_only_scoped_frames_and_key_the_pass() {
     for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(ir, false).is_none());
+        assert!(other.for_module(exchange, false).is_none());
     }
 }
 
@@ -349,13 +408,55 @@ define i64 @invoke(ptr %st, ptr %mem) {
 "#,
     )
     .unwrap();
+    // Exercise both the ordinary and the ThinLTO path with the actual helpers.
+    // Isolate those functions so the test needs no guest CPU or runtime.
+    let module = residual_module();
+    let mut helpers = format!(
+        "{}declare double @llvm.fma.f64(double, double, double)\n",
+        crate::llvm::FOOTER
+    );
+    for kind in ["mul", "div"] {
+        let sig = format!("define internal double @tcir_residual_{kind}");
+        let (_, text) = module.split_once(&sig).unwrap();
+        let (body, _) = text.split_once("\n}").unwrap();
+        helpers += &format!("{sig}{body}\n}}\n");
+        helpers += &format!(
+            "define double @probe_{kind}(double %a, double %b, double %r) {{
+  %v = call double @tcir_residual_{kind}(double %a, double %b, double %r)
+  ret double %v
+}}\n"
+        );
+    }
+    let caller = ir.join("t_2000.ll-x86_64");
+    fs::write(&caller, fs::read_to_string(&caller).unwrap() + &helpers).unwrap();
     fs::write(
         d.join("main.c"),
         r#"
 #include <stdint.h>
+#include <math.h>
+#include <string.h>
+_Atomic unsigned char tcir_has_fma;
+extern double probe_mul(double, double, double);
+extern double probe_div(double, double, double);
+static int check(double got, double want) {
+    return isnan(want) ? !isnan(got) : memcmp(&got, &want, sizeof(double));
+}
 extern const int *address(void);
 extern uint64_t invoke(void *, void *);
 int main(void) {
+    double vals[] = {0., -0., 0x1p-1074, 0x1p-1022, 0x1.0000000000001p0,
+                     -0x1.0000001p0, -1., 3., 7., 0x1p512, INFINITY, NAN};
+    int detected = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+    for (int hw = 0; hw <= detected; hw++) {
+        tcir_has_fma = hw;
+        for (int i = 0; i < sizeof(vals)/sizeof(double); i++) {
+            for (int j = 0; j < sizeof(vals)/sizeof(double); j++) {
+                double a = vals[i], b = vals[j], p = a*b, q = a/b;
+                if (check(probe_mul(a,b,p), fma(a,b,-p))) return 2;
+                if (check(probe_div(q,b,a), fma(-q,b,a))) return 3;
+            }
+        }
+    }
     uint32_t st[256] = {0}, pc = 123;
     return (uint32_t)invoke(st, &pc) != 123 || st[0] != EXPECT || st[6] != 4 || *address() != 42;
 }
@@ -373,6 +474,7 @@ int main(void) {
         .env("TARGET", target)
         .env("OUT_DIR", &out)
         .env("TCIR_LLVM_BIN", bin)
+        .env("CARGO_CFG_TARGET_FEATURE", "sse2")
         .env("TCIR_CACHE", "1")
         .env("TCIR_CACHE_DIR", d.join("cache"))
         .env("TCIR_LLC_JOBS", "1");
@@ -397,6 +499,7 @@ int main(void) {
                 "-pie",
                 "main.c",
                 "out/libtcir_cache.a",
+                "-lm",
                 "-o",
                 "run",
             ]));
@@ -865,6 +968,38 @@ fn serial_quotient_tuning_is_scoped_and_keyed() {
         assert_eq!(tuned.llc_args, base.llc_args);
         assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
         assert!(base.native_sse().for_module(ir, false).is_none());
+
+        let mut packed = base.clone();
+        packed.tune_cpu("-Ctarget-cpu=raptorlake");
+        assert_eq!(packed.key(), base.key());
+        assert!(packed.for_module(short.as_bytes(), false).is_none());
+        assert!(packed.native_sse().for_module(ir, false).is_none());
+        let packed = packed.for_module(ir, false).unwrap();
+        assert_eq!(
+            packed.opt_args.last().unwrap(),
+            "-slp-recursion-max-depth=32"
+        );
+        assert_eq!(packed.llc_args, tuned.llc_args);
+        assert_ne!(object_key(&packed.key(), ir), object_key(&tuned.key(), ir));
+
+        base.version += "  Host CPU: raptorlake\n";
+        for (flags, expected) in [
+            ("", false),
+            ("-C\x1ftarget-cpu=native", true),
+            ("--codegen=target-cpu=raptorlake", true),
+            (
+                "--codegen\x1ftarget-cpu=native\x1f-Ctarget-cpu=x86-64-v3",
+                false,
+            ),
+            ("-Clink-arg=target-cpu=raptorlake", false),
+        ] {
+            base.tune_cpu(flags);
+            let choice = base.for_module(ir, false).unwrap();
+            assert_eq!(choice.opt_args == packed.opt_args, expected, "{flags}");
+        }
+        base.version = "  Host CPU: skylake\n".to_string();
+        base.tune_cpu("-Ctarget-cpu=native");
+        assert_eq!(base.for_module(ir, false).unwrap().opt_args, tuned.opt_args);
     }
     for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
