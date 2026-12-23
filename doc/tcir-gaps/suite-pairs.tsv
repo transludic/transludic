@@ -1,0 +1,1101 @@
+experiment	id	build	round	cpu	instructions	cycles	valid
+perlinflow	Misc__perlin	9cf75b7a0	0	3	20732286592	7686780133	1
+perlinflow	Misc__perlin	prior IR	0	3	22653301594	8859782399	1
+perlinflow	Misc__perlin	prior IR	1	3	22653301789	8861452431	1
+perlinflow	Misc__perlin	9cf75b7a0	1	3	20732287036	7654140984	1
+perlinflow	Misc__perlin	prior IR	2	3	22653300882	8853845747	1
+perlinflow	Misc__perlin	9cf75b7a0	2	3	20732287142	7871926530	1
+perlinflow	Misc__perlin	9cf75b7a0	3	3	20732286513	7662512296	1
+perlinflow	Misc__perlin	prior IR	3	3	22653301642	9015384720	1
+perlinflow	Misc__perlin	9cf75b7a0	4	3	20732286834	7674139834	1
+perlinflow	Misc__perlin	prior IR	4	3	22653301312	8880177354	1
+perlinflow	Misc__perlin	prior IR	5	3	22653301162	8882965711	1
+perlinflow	Misc__perlin	9cf75b7a0	5	3	20732287099	7660364654	1
+perlinflow	Misc__perlin	prior IR	6	3	22653302340	8864633412	1
+perlinflow	Misc__perlin	9cf75b7a0	6	3	20732285292	8942621392	1
+perlinflow	Misc__perlin	9cf75b7a0	7	3	20732286551	7660246458	1
+perlinflow	Misc__perlin	prior IR	7	3	22653300173	8858888938	1
+mxcp53	Misc__perlin	f8fff794f	0	3	20117562436	7550936710	1
+mxcp53	Misc__perlin	9cf75b7a0	0	3	20732287245	7657868105	1
+mxcp53	Misc__perlin	9cf75b7a0	1	3	20732286427	7657633700	1
+mxcp53	Misc__perlin	f8fff794f	1	3	20117561990	7568592795	1
+mxcp53	Misc__perlin	9cf75b7a0	2	3	20732289116	7650064780	1
+mxcp53	Misc__perlin	f8fff794f	2	3	20117562257	7551332338	1
+mxcp53	Misc__perlin	f8fff794f	3	3	20117562062	7548405665	1
+mxcp53	Misc__perlin	9cf75b7a0	3	3	20732286880	7652750680	1
+mxcp53	Misc__perlin	f8fff794f	4	3	20117564582	7562438980	1
+mxcp53	Misc__perlin	9cf75b7a0	4	3	20732286426	7652795623	1
+mxcp53	Misc__perlin	9cf75b7a0	5	3	20732286248	7706781089	1
+mxcp53	Misc__perlin	f8fff794f	5	3	20117561445	7562271253	1
+mxcp53	Misc__perlin	9cf75b7a0	6	3	20732286701	7657569469	1
+mxcp53	Misc__perlin	f8fff794f	6	3	20117561147	7550282101	1
+mxcp53	Misc__perlin	f8fff794f	7	3	20117562396	7547608637	1
+mxcp53	Misc__perlin	9cf75b7a0	7	3	20732286673	7655313885	1
+mxprimdir53	Misc__perlin	0d13cf1f7	0	3	19630905733	7374091327	1
+mxprimdir53	Misc__perlin	9cf75b7a0	0	3	20732287713	7649235569	1
+mxprimdir53	Misc__perlin	9cf75b7a0	1	3	20732287170	7649006572	1
+mxprimdir53	Misc__perlin	0d13cf1f7	1	3	19630905579	7369909788	1
+mxprimdir53	Misc__perlin	9cf75b7a0	2	3	20732286832	7649030215	1
+mxprimdir53	Misc__perlin	0d13cf1f7	2	3	19630904925	7376422282	1
+mxprimdir53	Misc__perlin	0d13cf1f7	3	3	19630903088	7379305280	1
+mxprimdir53	Misc__perlin	9cf75b7a0	3	3	20732286519	7652105891	1
+mxprimdir53	Misc__perlin	0d13cf1f7	4	3	19630907315	7377307110	1
+mxprimdir53	Misc__perlin	9cf75b7a0	4	3	20732287556	7901729354	1
+mxprimdir53	Misc__perlin	9cf75b7a0	5	3	20732287265	7653010818	1
+mxprimdir53	Misc__perlin	0d13cf1f7	5	3	19630905304	7371447402	1
+mxprimdir53	Misc__perlin	9cf75b7a0	6	3	20732284339	7651009092	1
+mxprimdir53	Misc__perlin	0d13cf1f7	6	3	19630905437	7367663356	1
+mxprimdir53	Misc__perlin	0d13cf1f7	7	3	19630905401	7414697635	1
+mxprimdir53	Misc__perlin	9cf75b7a0	7	3	20732286080	7664339300	1
+mxlast53	Misc__perlin	0d13cf1f7	0	3	19630904860	7381460159	1
+mxlast53	Misc__perlin	main Rust	0	3	18560730362	7339532381	1
+mxlast53	Misc__perlin	main Rust	1	3	18560730551	7336661987	1
+mxlast53	Misc__perlin	0d13cf1f7	1	3	19630907882	7374863962	1
+mxlast53	Misc__perlin	main Rust	2	3	18560729760	7338813796	1
+mxlast53	Misc__perlin	0d13cf1f7	2	3	19630905187	7387840353	1
+mxlast53	Misc__perlin	0d13cf1f7	3	3	19630905980	7366784742	1
+mxlast53	Misc__perlin	main Rust	3	3	18560730315	7336065630	1
+mxlast53	Misc__perlin	0d13cf1f7	4	3	19630904842	7383873468	1
+mxlast53	Misc__perlin	main Rust	4	3	18560729661	7353011012	1
+mxlast53	Misc__perlin	main Rust	5	3	18560730128	7325094886	1
+mxlast53	Misc__perlin	0d13cf1f7	5	3	19630905123	7383138614	1
+mxlast53	Misc__perlin	main Rust	6	3	18560730458	7337740299	1
+mxlast53	Misc__perlin	0d13cf1f7	6	3	19630905584	7367700799	1
+mxlast53	Misc__perlin	0d13cf1f7	7	3	19630905260	7386506162	1
+mxlast53	Misc__perlin	main Rust	7	3	18560730106	7634358721	1
+mxlast53	Misc__perlin	0d13cf1f7	8	3	19630905186	7375452353	1
+mxlast53	Misc__perlin	main Rust	8	3	18560729691	7337719381	1
+mxlast53	Misc__perlin	main Rust	9	3	18560729611	7332081039	1
+mxlast53	Misc__perlin	0d13cf1f7	9	3	19630905748	7432221902	1
+mpack2	Shootout__matrix	1fa447cd7	0	3	3715538931	881914280	1
+mpack2	Shootout__matrix	prior IR	0	3	4375239095	1021954680	1
+mpack2	Shootout__matrix	1fa447cd7	1	3	3715538940	880793433	1
+mpack2	Shootout__matrix	prior IR	1	3	4375238710	1021763187	1
+mpack2	Shootout__matrix	prior IR	2	3	4375237933	1022054267	1
+mpack2	Shootout__matrix	1fa447cd7	2	3	3715538826	881001295	1
+mpack2	Shootout__matrix	prior IR	3	3	4375238337	1021754803	1
+mpack2	Shootout__matrix	1fa447cd7	3	3	3715539431	880889192	1
+mpack2	Shootout__matrix	1fa447cd7	4	3	3715538683	882359816	1
+mpack2	Shootout__matrix	prior IR	4	3	4375238585	1021712816	1
+mpack2	Shootout__matrix	1fa447cd7	5	3	3715539388	881026363	1
+mpack2	Shootout__matrix	prior IR	5	3	4375238716	1022028932	1
+mpack2	Shootout__matrix	prior IR	6	3	4375238417	1021955501	1
+mpack2	Shootout__matrix	1fa447cd7	6	3	3715536217	881127083	1
+mpack2	Shootout-C++__matrix	1fa447cd7	0	3	2959190457	708927720	1
+mpack2	Shootout-C++__matrix	prior IR	0	3	3642849756	850145504	1
+mpack2	Shootout-C++__matrix	1fa447cd7	1	3	2959190289	708442568	1
+mpack2	Shootout-C++__matrix	prior IR	1	3	3642851088	850306101	1
+mpack2	Shootout-C++__matrix	prior IR	2	3	3642850494	850359665	1
+mpack2	Shootout-C++__matrix	1fa447cd7	2	3	2959190354	708563947	1
+mpack2	Shootout-C++__matrix	prior IR	3	3	3642850714	850452697	1
+mpack2	Shootout-C++__matrix	1fa447cd7	3	3	2959190513	708779444	1
+mpack2	Shootout-C++__matrix	1fa447cd7	4	3	2959189689	708593942	1
+mpack2	Shootout-C++__matrix	prior IR	4	3	3642849739	850248189	1
+mpack2	Shootout-C++__matrix	1fa447cd7	5	3	2959190115	708634208	1
+mpack2	Shootout-C++__matrix	prior IR	5	3	3642850798	850599613	1
+mpack2	Shootout-C++__matrix	prior IR	6	3	3642851248	850228882	1
+mpack2	Shootout-C++__matrix	1fa447cd7	6	3	2959189714	708869794	1
+mpack4	Shootout__matrix	unroll 4	0	3	3565538049	971192711	1
+mpack4	Shootout__matrix	prior IR	0	3	4375237906	1021775004	1
+mpack4	Shootout__matrix	unroll 4	1	3	3565538831	972366426	1
+mpack4	Shootout__matrix	prior IR	1	3	4375238312	1021972824	1
+mpack4	Shootout__matrix	prior IR	2	3	4375238462	1021814719	1
+mpack4	Shootout__matrix	unroll 4	2	3	3565538793	971890116	1
+mpack4	Shootout__matrix	prior IR	3	3	4375237879	1021806526	1
+mpack4	Shootout__matrix	unroll 4	3	3	3565539250	971218660	1
+mpack4	Shootout__matrix	unroll 4	4	3	3565538758	972622190	1
+mpack4	Shootout__matrix	prior IR	4	3	4375236287	1021752286	1
+mpack4	Shootout__matrix	unroll 4	5	3	3565539191	971260631	1
+mpack4	Shootout__matrix	prior IR	5	3	4375238178	1022023180	1
+mpack4	Shootout__matrix	prior IR	6	3	4375238252	1021600885	1
+mpack4	Shootout__matrix	unroll 4	6	3	3565538498	971275867	1
+mpack4	Shootout-C++__matrix	unroll 4	0	3	2572150265	789863868	1
+mpack4	Shootout-C++__matrix	prior IR	0	3	3642850220	850519036	1
+mpack4	Shootout-C++__matrix	unroll 4	1	3	2572150319	788552902	1
+mpack4	Shootout-C++__matrix	prior IR	1	3	3642850336	850637993	1
+mpack4	Shootout-C++__matrix	prior IR	2	3	3642849567	850395564	1
+mpack4	Shootout-C++__matrix	unroll 4	2	3	2572150643	789226747	1
+mpack4	Shootout-C++__matrix	prior IR	3	3	3642850140	850323814	1
+mpack4	Shootout-C++__matrix	unroll 4	3	3	2572151034	790526871	1
+mpack4	Shootout-C++__matrix	unroll 4	4	3	2572150561	790440750	1
+mpack4	Shootout-C++__matrix	prior IR	4	3	3642850980	850757610	1
+mpack4	Shootout-C++__matrix	unroll 4	5	3	2572151577	789273935	1
+mpack4	Shootout-C++__matrix	prior IR	5	3	3642849664	850338033	1
+mpack4	Shootout-C++__matrix	prior IR	6	3	3642850354	850339943	1
+mpack4	Shootout-C++__matrix	unroll 4	6	3	2572150443	788024885	1
+mpack8	Shootout__matrix	f5386d4d7	0	3	3414338836	972126315	1
+mpack8	Shootout__matrix	prior IR	0	3	4375238900	1021760882	1
+mpack8	Shootout__matrix	f5386d4d7	1	3	3414338136	971816269	1
+mpack8	Shootout__matrix	prior IR	1	3	4375237994	1021739732	1
+mpack8	Shootout__matrix	prior IR	2	3	4375238416	1021820454	1
+mpack8	Shootout__matrix	f5386d4d7	2	3	3414338831	972625249	1
+mpack8	Shootout__matrix	prior IR	3	3	4375235738	1021669113	1
+mpack8	Shootout__matrix	f5386d4d7	3	3	3414338430	971843996	1
+mpack8	Shootout__matrix	f5386d4d7	4	3	3414340683	972531421	1
+mpack8	Shootout__matrix	prior IR	4	3	4375238098	1021764059	1
+mpack8	Shootout__matrix	f5386d4d7	5	3	3414338049	973267517	1
+mpack8	Shootout__matrix	prior IR	5	3	4375238930	1021763150	1
+mpack8	Shootout__matrix	prior IR	6	3	4375238662	1021798915	1
+mpack8	Shootout__matrix	f5386d4d7	6	3	3414338323	973239115	1
+mpack8	Shootout-C++__matrix	f5386d4d7	0	3	2572150007	934944309	1
+mpack8	Shootout-C++__matrix	prior IR	0	3	3642849748	850331673	1
+mpack8	Shootout-C++__matrix	f5386d4d7	1	3	2572149783	935078564	1
+mpack8	Shootout-C++__matrix	prior IR	1	3	3642850710	850291037	1
+mpack8	Shootout-C++__matrix	prior IR	2	3	3642850425	850224081	1
+mpack8	Shootout-C++__matrix	f5386d4d7	2	3	2572148209	934587035	1
+mpack8	Shootout-C++__matrix	prior IR	3	3	3642850870	850412452	1
+mpack8	Shootout-C++__matrix	f5386d4d7	3	3	2572150913	934863331	1
+mpack8	Shootout-C++__matrix	f5386d4d7	4	3	2572150931	935067787	1
+mpack8	Shootout-C++__matrix	prior IR	4	3	3642850337	851959801	1
+mpack8	Shootout-C++__matrix	f5386d4d7	5	3	2572150129	935000348	1
+mpack8	Shootout-C++__matrix	prior IR	5	3	3642851140	850364608	1
+mpack8	Shootout-C++__matrix	prior IR	6	3	3642850726	850244164	1
+mpack8	Shootout-C++__matrix	f5386d4d7	6	3	2572150098	934934989	1
+mpack2main	Shootout__matrix	1fa447cd7	0	3	3715538937	881051328	1
+mpack2main	Shootout__matrix	main Rust	0	3	3612041810	871264436	1
+mpack2main	Shootout__matrix	1fa447cd7	1	3	3715537873	881458823	1
+mpack2main	Shootout__matrix	main Rust	1	3	3612041483	871577840	1
+mpack2main	Shootout__matrix	main Rust	2	3	3612042252	871216288	1
+mpack2main	Shootout__matrix	1fa447cd7	2	3	3715539232	880939933	1
+mpack2main	Shootout__matrix	main Rust	3	3	3612040676	871212018	1
+mpack2main	Shootout__matrix	1fa447cd7	3	3	3715538115	880874521	1
+mpack2main	Shootout__matrix	1fa447cd7	4	3	3715538433	880906572	1
+mpack2main	Shootout__matrix	main Rust	4	3	3612041138	871409575	1
+mpack2main	Shootout__matrix	1fa447cd7	5	3	3715538628	881225468	1
+mpack2main	Shootout__matrix	main Rust	5	3	3612042439	871297892	1
+mpack2main	Shootout__matrix	main Rust	6	3	3612041336	872478381	1
+mpack2main	Shootout__matrix	1fa447cd7	6	3	3715538943	880969766	1
+mpack2main	Shootout__matrix	main Rust	7	3	3612041428	882459088	1
+mpack2main	Shootout__matrix	1fa447cd7	7	3	3715539847	882615766	1
+mpack2main	Shootout__matrix	1fa447cd7	8	3	3715538302	880981227	1
+mpack2main	Shootout__matrix	main Rust	8	3	3612041057	871361637	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	0	3	2959191074	708668075	1
+mpack2main	Shootout-C++__matrix	main Rust	0	3	2689402443	649953770	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	1	3	2959190535	708471315	1
+mpack2main	Shootout-C++__matrix	main Rust	1	3	2689402487	650040178	1
+mpack2main	Shootout-C++__matrix	main Rust	2	3	2689404782	650195298	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	2	3	2959190856	708638190	1
+mpack2main	Shootout-C++__matrix	main Rust	3	3	2689402934	660557179	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	3	3	2959189467	708603689	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	4	3	2959192448	708435480	1
+mpack2main	Shootout-C++__matrix	main Rust	4	3	2689402245	649296508	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	5	3	2959190129	709086949	1
+mpack2main	Shootout-C++__matrix	main Rust	5	3	2689402655	649895167	1
+mpack2main	Shootout-C++__matrix	main Rust	6	3	2689400342	650271979	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	6	3	2959189823	708922125	1
+mpack2main	Shootout-C++__matrix	main Rust	7	3	2689403602	649924028	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	7	3	2959190448	708559277	1
+mpack2main	Shootout-C++__matrix	1fa447cd7	8	3	2959190792	708461652	1
+mpack2main	Shootout-C++__matrix	main Rust	8	3	2689402603	650041294	1
+aryfill53	Shootout-C++__ary2	prior IR	0	3	23163361	10808063	1
+aryfill53	Shootout-C++__ary2	cf234df64	0	3	14164160	8896310	1
+aryfill53	Shootout-C++__ary2	cf234df64	1	3	14162621	8927314	1
+aryfill53	Shootout-C++__ary2	prior IR	1	3	23163114	10740467	1
+aryfill53	Shootout-C++__ary2	cf234df64	2	3	14163664	8988715	1
+aryfill53	Shootout-C++__ary2	prior IR	2	3	23163792	10784809	1
+aryfill53	Shootout-C++__ary2	prior IR	3	3	23163333	10807222	1
+aryfill53	Shootout-C++__ary2	cf234df64	3	3	14163006	8922747	1
+aryfill53	Shootout-C++__ary2	prior IR	4	3	23162510	10856374	1
+aryfill53	Shootout-C++__ary2	cf234df64	4	3	14162543	8869133	1
+aryfill53	Shootout-C++__ary2	cf234df64	5	3	14163149	8901652	1
+aryfill53	Shootout-C++__ary2	prior IR	5	3	23163363	10837535	1
+aryfill53	Shootout-C++__ary2	cf234df64	6	3	14163698	8920553	1
+aryfill53	Shootout-C++__ary2	prior IR	6	3	23162856	10719920	1
+aryfill53	Shootout-C++__ary2	prior IR	7	3	23162727	10806982	1
+aryfill53	Shootout-C++__ary2	cf234df64	7	3	14163717	8979284	1
+aryfill53	Shootout-C++__ary2	prior IR	8	3	23162990	10827862	1
+aryfill53	Shootout-C++__ary2	cf234df64	8	3	14164119	8945007	1
+aryfill53	Shootout-C++__ary2	cf234df64	9	3	14162874	8862601	1
+aryfill53	Shootout-C++__ary2	prior IR	9	3	23162271	10801943	1
+arymain53	Shootout-C++__ary2	main Rust	0	3	17670879	9251284	1
+arymain53	Shootout-C++__ary2	cf234df64	0	3	14163458	8911747	1
+arymain53	Shootout-C++__ary2	cf234df64	1	3	14164055	8965727	1
+arymain53	Shootout-C++__ary2	main Rust	1	3	17670319	9277036	1
+arymain53	Shootout-C++__ary2	cf234df64	2	3	14163007	8914822	1
+arymain53	Shootout-C++__ary2	main Rust	2	3	17671041	9253838	1
+arymain53	Shootout-C++__ary2	main Rust	3	3	17670406	9283187	1
+arymain53	Shootout-C++__ary2	cf234df64	3	3	14164237	8949870	1
+arymain53	Shootout-C++__ary2	main Rust	4	3	17670316	9249507	1
+arymain53	Shootout-C++__ary2	cf234df64	4	3	14164067	8961357	1
+arymain53	Shootout-C++__ary2	cf234df64	5	3	14163345	8966289	1
+arymain53	Shootout-C++__ary2	main Rust	5	3	17670682	9340190	1
+arymain53	Shootout-C++__ary2	cf234df64	6	3	14163799	8964579	1
+arymain53	Shootout-C++__ary2	main Rust	6	3	17670882	9295892	1
+arymain53	Shootout-C++__ary2	main Rust	7	3	17670121	9320812	1
+arymain53	Shootout-C++__ary2	cf234df64	7	3	14163177	8953558	1
+arymain53	Shootout-C++__ary2	main Rust	8	3	17670009	9365257	1
+arymain53	Shootout-C++__ary2	cf234df64	8	3	14163129	8972540	1
+arymain53	Shootout-C++__ary2	cf234df64	9	3	14163854	9019209	1
+arymain53	Shootout-C++__ary2	main Rust	9	3	17671396	9249960	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	0	3	648710208	184338169	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	0	3	557710651	145340840	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	1	3	557707144	147746616	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	1	3	648709806	184303671	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	2	3	557710380	145093435	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	2	3	648709682	184313335	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	3	3	648710155	188728863	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	3	3	557709711	145538763	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	4	3	648710260	196874174	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	4	3	557710507	146661543	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	5	3	557709516	144946949	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	5	3	648711398	184441925	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	6	3	557710139	145658082	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	6	3	648709783	184290948	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	7	3	648710423	184375829	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	7	3	557709698	146023980	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	8	3	648710035	184296111	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	8	3	557712272	145204574	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	9	3	557710510	144894902	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	9	3	648711187	189377637	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	10	3	557710278	158145988	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	10	3	648710511	190389163	1
+mfp1mat0	Misc__matmul_f64_4x4	prior IR	11	3	648710023	184332368	1
+mfp1mat0	Misc__matmul_f64_4x4	e4505915c	11	3	557710884	145065686	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	0	3	545754947	159602213	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	0	3	557705381	145984611	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	1	3	557710568	147701136	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	1	3	545756346	159646148	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	2	3	557710916	146162368	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	2	3	545755029	159614523	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	3	3	545754841	159662378	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	3	3	557709478	144890107	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	4	3	545755835	159596599	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	4	3	557710720	144950737	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	5	3	557710173	150022479	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	5	3	545755587	166601170	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	6	3	557711190	149403629	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	6	3	545756038	163366139	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	7	3	545756671	159873146	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	7	3	557710167	145271755	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	8	3	545755183	159800386	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	8	3	557711248	147557719	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	9	3	557710398	145085469	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	9	3	545755514	159851268	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	10	3	557710520	148305805	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	10	3	545755559	159859062	1
+mfp1main689	Misc__matmul_f64_4x4	main Rust	11	3	545756053	160950941	1
+mfp1main689	Misc__matmul_f64_4x4	e4505915c	11	3	557710000	151958935	1
+nbscope53	BenchmarkGame__n-body	prior IR	0	3	5012462127	2301085236	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	0	3	4857460844	2207907233	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	1	3	4857462046	2280531427	1
+nbscope53	BenchmarkGame__n-body	prior IR	1	3	5012461309	2315932228	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	2	3	4857462041	2209273817	1
+nbscope53	BenchmarkGame__n-body	prior IR	2	3	5012461596	2364010999	1
+nbscope53	BenchmarkGame__n-body	prior IR	3	3	5012461878	2302813164	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	3	3	4857461722	2234221754	1
+nbscope53	BenchmarkGame__n-body	prior IR	4	3	5012462550	2301751063	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	4	3	4857461527	2217235586	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	5	3	4857461551	2228250916	1
+nbscope53	BenchmarkGame__n-body	prior IR	5	3	5012461392	2301458829	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	6	3	4857462385	2222935149	1
+nbscope53	BenchmarkGame__n-body	prior IR	6	3	5012461643	2340550972	1
+nbscope53	BenchmarkGame__n-body	prior IR	7	3	5012462543	2293080483	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	7	3	4857462287	2209947770	1
+nbscope53	BenchmarkGame__n-body	prior IR	8	3	5012461413	2302695792	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	8	3	4857462160	2186580242	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	9	3	4857461651	2217804247	1
+nbscope53	BenchmarkGame__n-body	prior IR	9	3	5012461821	2303115307	1
+nbscope53	BenchmarkGame__n-body	scoped aliases	10	3	4857461842	2181462863	1
+nbscope53	BenchmarkGame__n-body	prior IR	10	3	5012461704	2296981445	1
+nbsrc53	BenchmarkGame__n-body	prior IR	0	3	5012461187	2301166825	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	0	3	5087462577	2068054622	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	1	3	5087462980	2089659544	1
+nbsrc53	BenchmarkGame__n-body	prior IR	1	3	5012461434	2263299148	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	2	3	5087461853	2091425920	1
+nbsrc53	BenchmarkGame__n-body	prior IR	2	3	5012462503	2368122245	1
+nbsrc53	BenchmarkGame__n-body	prior IR	3	3	5012464101	2341150712	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	3	3	5087461686	2091344066	1
+nbsrc53	BenchmarkGame__n-body	prior IR	4	3	5012461457	2303247177	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	4	3	5087462412	2091515166	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	5	3	5087461880	2100514596	1
+nbsrc53	BenchmarkGame__n-body	prior IR	5	3	5012461963	2301980372	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	6	3	5087461784	2073594799	1
+nbsrc53	BenchmarkGame__n-body	prior IR	6	3	5012462113	2303716223	1
+nbsrc53	BenchmarkGame__n-body	prior IR	7	3	5012461608	2305997204	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	7	3	5087462740	2142549227	1
+nbsrc53	BenchmarkGame__n-body	prior IR	8	3	5012461559	2302046839	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	8	3	5087461805	2091532862	1
+nbsrc53	BenchmarkGame__n-body	df97bf64b	9	3	5087461593	2091622455	1
+nbsrc53	BenchmarkGame__n-body	prior IR	9	3	5012458663	2310033948	1
+nbmem53	BenchmarkGame__n-body	prior IR	0	3	5012462616	2374442678	1
+nbmem53	BenchmarkGame__n-body	18f201016	0	3	4937462031	2081160882	1
+nbmem53	BenchmarkGame__n-body	18f201016	1	3	4937463183	2080232504	1
+nbmem53	BenchmarkGame__n-body	prior IR	1	3	5012461125	2298505451	1
+nbmem53	BenchmarkGame__n-body	18f201016	2	3	4937461954	2080113684	1
+nbmem53	BenchmarkGame__n-body	prior IR	2	3	5012461936	2316270015	1
+nbmem53	BenchmarkGame__n-body	prior IR	3	3	5012461966	2303328549	1
+nbmem53	BenchmarkGame__n-body	18f201016	3	3	4937461512	2079929915	1
+nbmem53	BenchmarkGame__n-body	prior IR	4	3	5012461682	2334373121	1
+nbmem53	BenchmarkGame__n-body	18f201016	4	3	4937461474	2089268658	1
+nbmem53	BenchmarkGame__n-body	18f201016	5	3	4937461545	2080521563	1
+nbmem53	BenchmarkGame__n-body	prior IR	5	3	5012462321	2302457359	1
+nbmem53	BenchmarkGame__n-body	18f201016	6	3	4937461975	2029793162	1
+nbmem53	BenchmarkGame__n-body	prior IR	6	3	5012461679	2364423605	1
+nbmem53	BenchmarkGame__n-body	prior IR	7	3	5012461250	2316665291	1
+nbmem53	BenchmarkGame__n-body	18f201016	7	3	4937462651	2088200453	1
+nbmem53	BenchmarkGame__n-body	prior IR	8	3	5012461980	2302848934	1
+nbmem53	BenchmarkGame__n-body	18f201016	8	3	4937462114	2079468952	1
+nbmem53	BenchmarkGame__n-body	18f201016	9	3	4937461932	2116999411	1
+nbmem53	BenchmarkGame__n-body	prior IR	9	3	5012462492	2300585320	1
+nbmain53	BenchmarkGame__n-body	main Rust	0	3	4737475505	2174269995	1
+nbmain53	BenchmarkGame__n-body	18f201016	0	3	4937461784	2080616046	1
+nbmain53	BenchmarkGame__n-body	18f201016	1	3	4937461617	2089563344	1
+nbmain53	BenchmarkGame__n-body	main Rust	1	3	4737476348	2174156268	1
+nbmain53	BenchmarkGame__n-body	18f201016	2	3	4937461977	2116220766	1
+nbmain53	BenchmarkGame__n-body	main Rust	2	3	4737475978	2174397702	1
+nbmain53	BenchmarkGame__n-body	main Rust	3	3	4737476798	2174269985	1
+nbmain53	BenchmarkGame__n-body	18f201016	3	3	4937461762	2089303256	1
+nbmain53	BenchmarkGame__n-body	main Rust	4	3	4737476429	2174420627	1
+nbmain53	BenchmarkGame__n-body	18f201016	4	3	4937462051	2080388530	1
+nbmain53	BenchmarkGame__n-body	18f201016	5	3	4937462119	2110875676	1
+nbmain53	BenchmarkGame__n-body	main Rust	5	3	4737476297	2175073598	1
+nbmain53	BenchmarkGame__n-body	18f201016	6	3	4937461497	2089256743	1
+nbmain53	BenchmarkGame__n-body	main Rust	6	3	4737476428	2174503896	1
+nbmain53	BenchmarkGame__n-body	main Rust	7	3	4737475623	2174353713	1
+nbmain53	BenchmarkGame__n-body	18f201016	7	3	4937461695	2079890481	1
+nbmain53	BenchmarkGame__n-body	main Rust	8	3	4737475870	2184717818	1
+nbmain53	BenchmarkGame__n-body	18f201016	8	3	4937462196	2020856514	1
+nbmain53	BenchmarkGame__n-body	18f201016	9	3	4937462580	2081629798	1
+nbmain53	BenchmarkGame__n-body	main Rust	9	3	4737476311	2175697372	1
+nbmain53	BenchmarkGame__n-body	18f201016	10	3	4937459565	2080365034	1
+nbmain53	BenchmarkGame__n-body	main Rust	10	3	4737475648	2181984966	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	0	3	109959572	82573897	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	0	3	97687686	65235245	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	1	3	97687049	65161836	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	1	3	109958760	78223268	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	2	3	97687625	65224628	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	2	3	109958917	78376673	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	3	3	109958657	78193433	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	3	3	97686500	65228606	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	4	3	109958963	78188317	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	4	3	97686745	65308185	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	5	3	97687542	65165636	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	5	3	109958150	78228443	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	6	3	97687197	65539847	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	6	3	109959321	78124112	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	7	3	109958473	78153558	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	7	3	97687647	65113922	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	8	3	109958679	78123143	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	8	3	97686798	65218546	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	9	3	97687522	65173198	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	9	3	109958821	78488888	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	10	3	97686816	65050327	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	10	3	109958878	78434013	1
+bu2bubmat0	Stanford__Bubblesort	prior IR	11	3	109956275	78273699	1
+bu2bubmat0	Stanford__Bubblesort	pair exchange	11	3	97686688	65295236	1
+bu2main689	Stanford__Bubblesort	main Rust	0	3	108423797	79377776	1
+bu2main689	Stanford__Bubblesort	pair exchange	0	3	97686400	65212089	1
+bu2main689	Stanford__Bubblesort	pair exchange	1	3	97687570	65180490	1
+bu2main689	Stanford__Bubblesort	main Rust	1	3	108422667	79361646	1
+bu2main689	Stanford__Bubblesort	pair exchange	2	3	97687808	65122955	1
+bu2main689	Stanford__Bubblesort	main Rust	2	3	108422945	79448510	1
+bu2main689	Stanford__Bubblesort	main Rust	3	3	108423408	79597438	1
+bu2main689	Stanford__Bubblesort	pair exchange	3	3	97687018	65148787	1
+bu2main689	Stanford__Bubblesort	main Rust	4	3	108423290	79451808	1
+bu2main689	Stanford__Bubblesort	pair exchange	4	3	97687076	65093684	1
+bu2main689	Stanford__Bubblesort	pair exchange	5	3	97687327	65020059	1
+bu2main689	Stanford__Bubblesort	main Rust	5	3	108422366	79776509	1
+bu2main689	Stanford__Bubblesort	pair exchange	6	3	97687047	65151136	1
+bu2main689	Stanford__Bubblesort	main Rust	6	3	108424246	79417225	1
+bu2main689	Stanford__Bubblesort	main Rust	7	3	108422926	79626624	1
+bu2main689	Stanford__Bubblesort	pair exchange	7	3	97687226	65065703	1
+bu2main689	Stanford__Bubblesort	main Rust	8	3	108423253	79412980	1
+bu2main689	Stanford__Bubblesort	pair exchange	8	3	97686609	65086056	1
+bu2main689	Stanford__Bubblesort	pair exchange	9	3	97687451	65192745	1
+bu2main689	Stanford__Bubblesort	main Rust	9	3	108422821	79598935	1
+bu2main689	Stanford__Bubblesort	pair exchange	10	3	97686684	65259448	1
+bu2main689	Stanford__Bubblesort	main Rust	10	3	108423616	79384529	1
+bu2main689	Stanford__Bubblesort	main Rust	11	3	108422754	79405861	1
+bu2main689	Stanford__Bubblesort	pair exchange	11	3	97687490	65206977	1
+flxdeferw53	Misc__flops-4	b77cb6038	0	3	142435969	64779879	1
+flxdeferw53	Misc__flops-4	prior IR	0	3	141654699	74387108	1
+flxdeferw53	Misc__flops-4	b77cb6038	1	3	142436126	64729553	1
+flxdeferw53	Misc__flops-4	prior IR	1	3	141654025	74355924	1
+flxdeferw53	Misc__flops-4	prior IR	2	3	141654123	74411095	1
+flxdeferw53	Misc__flops-4	b77cb6038	2	3	142435671	64687866	1
+flxdeferw53	Misc__flops-4	prior IR	3	3	141654155	74405804	1
+flxdeferw53	Misc__flops-4	b77cb6038	3	3	142435847	64778132	1
+flxdeferw53	Misc__flops-4	b77cb6038	4	3	142435471	64354194	1
+flxdeferw53	Misc__flops-4	prior IR	4	3	141653706	74353060	1
+flxdeferw53	Misc__flops-4	b77cb6038	5	3	142435898	64592175	1
+flxdeferw53	Misc__flops-4	prior IR	5	3	141654406	74416802	1
+flxdeferw53	Misc__flops-4	prior IR	6	3	141654654	74391423	1
+flxdeferw53	Misc__flops-4	b77cb6038	6	3	142435501	64757845	1
+flxdeferw53	Misc__flops-4	prior IR	7	3	141656570	74367550	1
+flxdeferw53	Misc__flops-4	b77cb6038	7	3	142435614	64766537	1
+flxdeferw53	Misc__flops-4	b77cb6038	8	3	142435539	64812623	1
+flxdeferw53	Misc__flops-4	prior IR	8	3	141654849	74392319	1
+flxdeferw53	Misc__flops-4	b77cb6038	9	3	142436143	64744891	1
+flxdeferw53	Misc__flops-4	prior IR	9	3	141654714	74388252	1
+flxdeferw53	Misc__flops-4	prior IR	10	3	141655178	74442234	1
+flxdeferw53	Misc__flops-4	b77cb6038	10	3	142435945	64806364	1
+flxdeferw53	Misc__flops-4	prior IR	11	3	141653719	74729803	1
+flxdeferw53	Misc__flops-4	b77cb6038	11	3	142435909	64474071	1
+flxdeferw53	Misc__flops-5	b77cb6038	0	3	113529445	55320797	1
+flxdeferw53	Misc__flops-5	prior IR	0	3	133843691	73394541	1
+flxdeferw53	Misc__flops-5	prior IR	1	3	133842612	73929923	1
+flxdeferw53	Misc__flops-5	b77cb6038	1	3	113529903	55397004	1
+flxdeferw53	Misc__flops-5	prior IR	2	3	133842268	74101802	1
+flxdeferw53	Misc__flops-5	b77cb6038	2	3	113530648	55285951	1
+flxdeferw53	Misc__flops-5	b77cb6038	3	3	113530603	55404678	1
+flxdeferw53	Misc__flops-5	prior IR	3	3	133843865	72909978	1
+flxdeferw53	Misc__flops-5	b77cb6038	4	3	113529752	55279011	1
+flxdeferw53	Misc__flops-5	prior IR	4	3	133843694	73382126	1
+flxdeferw53	Misc__flops-5	prior IR	5	3	133842173	73407565	1
+flxdeferw53	Misc__flops-5	b77cb6038	5	3	113530605	55406830	1
+flxdeferw53	Misc__flops-5	prior IR	6	3	133841828	73429146	1
+flxdeferw53	Misc__flops-5	b77cb6038	6	3	113530168	55425750	1
+flxdeferw53	Misc__flops-5	b77cb6038	7	3	113529357	55275508	1
+flxdeferw53	Misc__flops-5	prior IR	7	3	133842363	73469265	1
+flxdeferw53	Misc__flops-5	b77cb6038	8	3	113530210	55541664	1
+flxdeferw53	Misc__flops-5	prior IR	8	3	133842412	73399302	1
+flxdeferw53	Misc__flops-5	prior IR	9	3	133842770	73385239	1
+flxdeferw53	Misc__flops-5	b77cb6038	9	3	113529908	55301712	1
+flxdeferw53	Misc__flops-5	prior IR	10	3	133842437	74019614	1
+flxdeferw53	Misc__flops-5	b77cb6038	10	3	113530754	55379683	1
+flxdeferw53	Misc__flops-5	b77cb6038	11	3	113530191	55298704	1
+flxdeferw53	Misc__flops-5	prior IR	11	3	133841620	74291566	1
+flxdeferw53	Misc__flops-6	prior IR	0	3	132669968	68571096	1
+flxdeferw53	Misc__flops-6	b77cb6038	0	3	113530602	50703541	1
+flxdeferw53	Misc__flops-6	prior IR	1	3	132669434	68093083	1
+flxdeferw53	Misc__flops-6	b77cb6038	1	3	113530044	50265321	1
+flxdeferw53	Misc__flops-6	b77cb6038	2	3	113528158	50385070	1
+flxdeferw53	Misc__flops-6	prior IR	2	3	132670422	68186957	1
+flxdeferw53	Misc__flops-6	b77cb6038	3	3	113529457	50287315	1
+flxdeferw53	Misc__flops-6	prior IR	3	3	132670334	68812224	1
+flxdeferw53	Misc__flops-6	prior IR	4	3	132670300	68700206	1
+flxdeferw53	Misc__flops-6	b77cb6038	4	3	113529780	50322692	1
+flxdeferw53	Misc__flops-6	prior IR	5	3	132670770	68363292	1
+flxdeferw53	Misc__flops-6	b77cb6038	5	3	113530547	50265318	1
+flxdeferw53	Misc__flops-6	b77cb6038	6	3	113529902	50319758	1
+flxdeferw53	Misc__flops-6	prior IR	6	3	132670011	68789838	1
+flxdeferw53	Misc__flops-6	b77cb6038	7	3	113529627	50377919	1
+flxdeferw53	Misc__flops-6	prior IR	7	3	132672774	68383590	1
+flxdeferw53	Misc__flops-6	prior IR	8	3	132670081	68206636	1
+flxdeferw53	Misc__flops-6	b77cb6038	8	3	113530865	50403953	1
+flxdeferw53	Misc__flops-6	prior IR	9	3	132670591	68828588	1
+flxdeferw53	Misc__flops-6	b77cb6038	9	3	113529820	50441900	1
+flxdeferw53	Misc__flops-6	b77cb6038	10	3	113529158	50319377	1
+flxdeferw53	Misc__flops-6	prior IR	10	3	132671406	68805136	1
+flxdeferw53	Misc__flops-6	b77cb6038	11	3	113529897	50404308	1
+flxdeferw53	Misc__flops-6	prior IR	11	3	132670320	68866262	1
+flxdeframedefer	Misc__flops-4	bd29b5576	0	3	95560599	47894770	1
+flxdeframedefer	Misc__flops-4	b77cb6038	0	3	142435171	64752140	1
+flxdeframedefer	Misc__flops-4	bd29b5576	1	3	95560666	47806682	1
+flxdeframedefer	Misc__flops-4	b77cb6038	1	3	142436463	64764887	1
+flxdeframedefer	Misc__flops-4	b77cb6038	2	3	142436117	64726506	1
+flxdeframedefer	Misc__flops-4	bd29b5576	2	3	95559928	47884999	1
+flxdeframedefer	Misc__flops-4	b77cb6038	3	3	142435628	64713253	1
+flxdeframedefer	Misc__flops-4	bd29b5576	3	3	95561013	47037730	1
+flxdeframedefer	Misc__flops-4	bd29b5576	4	3	95561382	47885303	1
+flxdeframedefer	Misc__flops-4	b77cb6038	4	3	142435363	64699658	1
+flxdeframedefer	Misc__flops-4	bd29b5576	5	3	95561200	47873712	1
+flxdeframedefer	Misc__flops-4	b77cb6038	5	3	142435088	64797146	1
+flxdeframedefer	Misc__flops-4	b77cb6038	6	3	142436510	64754481	1
+flxdeframedefer	Misc__flops-4	bd29b5576	6	3	95561080	47880965	1
+flxdeframedefer	Misc__flops-4	b77cb6038	7	3	142435361	64750881	1
+flxdeframedefer	Misc__flops-4	bd29b5576	7	3	95560913	47906438	1
+flxdeframedefer	Misc__flops-4	bd29b5576	8	3	95560143	47906202	1
+flxdeframedefer	Misc__flops-4	b77cb6038	8	3	142434705	64703779	1
+flxdeframedefer	Misc__flops-4	bd29b5576	9	3	95561018	47891349	1
+flxdeframedefer	Misc__flops-4	b77cb6038	9	3	142435760	64728444	1
+flxdeframedefer	Misc__flops-4	b77cb6038	10	3	142434939	64756505	1
+flxdeframedefer	Misc__flops-4	bd29b5576	10	3	95559471	47868124	1
+flxdeframedefer	Misc__flops-4	b77cb6038	11	3	142435433	64303571	1
+flxdeframedefer	Misc__flops-4	bd29b5576	11	3	95561592	47871208	1
+flxdeframedefer	Misc__flops-5	bd29b5576	0	3	88921541	47488233	1
+flxdeframedefer	Misc__flops-5	b77cb6038	0	3	113530014	55220213	1
+flxdeframedefer	Misc__flops-5	b77cb6038	1	3	113530813	55298090	1
+flxdeframedefer	Misc__flops-5	bd29b5576	1	3	88921455	47455864	1
+flxdeframedefer	Misc__flops-5	b77cb6038	2	3	113531245	55410636	1
+flxdeframedefer	Misc__flops-5	bd29b5576	2	3	88921134	47434390	1
+flxdeframedefer	Misc__flops-5	bd29b5576	3	3	88921854	47383574	1
+flxdeframedefer	Misc__flops-5	b77cb6038	3	3	113530106	55224959	1
+flxdeframedefer	Misc__flops-5	bd29b5576	4	3	88921360	47453760	1
+flxdeframedefer	Misc__flops-5	b77cb6038	4	3	113530411	55386291	1
+flxdeframedefer	Misc__flops-5	b77cb6038	5	3	113532603	55406371	1
+flxdeframedefer	Misc__flops-5	bd29b5576	5	3	88921250	47469492	1
+flxdeframedefer	Misc__flops-5	b77cb6038	6	3	113529420	55399788	1
+flxdeframedefer	Misc__flops-5	bd29b5576	6	3	88921802	47461450	1
+flxdeframedefer	Misc__flops-5	bd29b5576	7	3	88921130	47445327	1
+flxdeframedefer	Misc__flops-5	b77cb6038	7	3	113530646	55429368	1
+flxdeframedefer	Misc__flops-5	bd29b5576	8	3	88922158	47446588	1
+flxdeframedefer	Misc__flops-5	b77cb6038	8	3	113530689	55406204	1
+flxdeframedefer	Misc__flops-5	b77cb6038	9	3	113532551	55382611	1
+flxdeframedefer	Misc__flops-5	bd29b5576	9	3	88920514	47467775	1
+flxdeframedefer	Misc__flops-5	b77cb6038	10	3	113529404	55381870	1
+flxdeframedefer	Misc__flops-5	bd29b5576	10	3	88921304	47426280	1
+flxdeframedefer	Misc__flops-5	bd29b5576	11	3	88921630	47441784	1
+flxdeframedefer	Misc__flops-5	b77cb6038	11	3	113530039	55231592	1
+flxdeframedefer	Misc__flops-6	b77cb6038	0	3	113529287	50291079	1
+flxdeframedefer	Misc__flops-6	bd29b5576	0	3	88920424	44134436	1
+flxdeframedefer	Misc__flops-6	b77cb6038	1	3	113529474	50360908	1
+flxdeframedefer	Misc__flops-6	bd29b5576	1	3	88921477	44184973	1
+flxdeframedefer	Misc__flops-6	bd29b5576	2	3	88921244	44169504	1
+flxdeframedefer	Misc__flops-6	b77cb6038	2	3	113530142	50290765	1
+flxdeframedefer	Misc__flops-6	bd29b5576	3	3	88920359	44139694	1
+flxdeframedefer	Misc__flops-6	b77cb6038	3	3	113530090	50413677	1
+flxdeframedefer	Misc__flops-6	b77cb6038	4	3	113530088	50399356	1
+flxdeframedefer	Misc__flops-6	bd29b5576	4	3	88920059	44154295	1
+flxdeframedefer	Misc__flops-6	b77cb6038	5	3	113530220	50338934	1
+flxdeframedefer	Misc__flops-6	bd29b5576	5	3	88920079	45460699	1
+flxdeframedefer	Misc__flops-6	bd29b5576	6	3	88919670	44387844	1
+flxdeframedefer	Misc__flops-6	b77cb6038	6	3	113530691	50412613	1
+flxdeframedefer	Misc__flops-6	bd29b5576	7	3	88920236	44146990	1
+flxdeframedefer	Misc__flops-6	b77cb6038	7	3	113529087	50249124	1
+flxdeframedefer	Misc__flops-6	b77cb6038	8	3	113529598	50434079	1
+flxdeframedefer	Misc__flops-6	bd29b5576	8	3	88921012	44194531	1
+flxdeframedefer	Misc__flops-6	b77cb6038	9	3	113530863	50395780	1
+flxdeframedefer	Misc__flops-6	bd29b5576	9	3	88921086	44122185	1
+flxdeframedefer	Misc__flops-6	bd29b5576	10	3	88920684	44150810	1
+flxdeframedefer	Misc__flops-6	b77cb6038	10	3	113530805	50312278	1
+flxdeframedefer	Misc__flops-6	bd29b5576	11	3	88920954	44188348	1
+flxdeframedefer	Misc__flops-6	b77cb6038	11	3	113529224	50380730	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	0	3	81499069	45217489	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	0	3	95561326	47880682	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	1	3	81499257	45293831	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	1	3	95561138	47901640	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	2	3	95560855	47874136	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	2	3	81498779	45295616	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	3	3	95561824	47881936	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	3	3	81499137	45278638	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	4	3	81498132	45342960	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	4	3	95559906	47887977	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	5	3	81498745	45298290	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	5	3	95560396	47868945	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	6	3	95561769	47853449	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	6	3	81497900	45218760	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	7	3	95560462	47829987	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	7	3	81498665	45241028	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	8	3	81497789	45327908	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	8	3	95560918	47868706	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	9	3	81498289	45283480	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	9	3	95560840	47831389	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	10	3	95561756	47855029	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	10	3	81498238	45220252	1
+flxdeframe-udeframe	Misc__flops-4	bd29b5576	11	3	95561353	47859434	1
+flxdeframe-udeframe	Misc__flops-4	eade5444a	11	3	81498255	45286253	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	0	3	75249125	42081967	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	0	3	88920639	47444074	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	1	3	88920854	47407271	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	1	3	75249137	42071201	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	2	3	88920948	47491054	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	2	3	75249038	42075954	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	3	3	75249686	42062276	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	3	3	88920734	47396933	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	4	3	75250008	42112265	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	4	3	88921276	47432388	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	5	3	88920634	47492237	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	5	3	75251168	42074020	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	6	3	88921140	47433630	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	6	3	75249747	42070578	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	7	3	75249977	41781266	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	7	3	88921276	48816681	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	8	3	75249278	42100448	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	8	3	88921157	47422769	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	9	3	88922059	47716935	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	9	3	75249271	42060266	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	10	3	88921504	47485836	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	10	3	75248917	41966151	1
+flxdeframe-udeframe	Misc__flops-5	eade5444a	11	3	75248705	42111254	1
+flxdeframe-udeframe	Misc__flops-5	bd29b5576	11	3	88921812	47496672	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	0	3	88920814	44186607	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	0	3	74076720	40212597	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	1	3	88921095	44145482	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	1	3	74078223	40243402	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	2	3	74076588	40258508	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	2	3	88921247	44194411	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	3	3	74077350	39091106	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	3	3	88920639	43932066	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	4	3	88921255	44204288	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	4	3	74077467	40206828	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	5	3	88920845	44166500	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	5	3	74077426	40196382	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	6	3	74077673	40217519	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	6	3	88917293	44647998	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	7	3	74077134	40153225	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	7	3	88921050	44305066	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	8	3	88921158	44160653	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	8	3	74076639	40205549	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	9	3	88920336	44806591	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	9	3	74076901	40225731	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	10	3	74077639	40233382	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	10	3	88920924	44150609	1
+flxdeframe-udeframe	Misc__flops-6	eade5444a	11	3	74077489	40205850	1
+flxdeframe-udeframe	Misc__flops-6	bd29b5576	11	3	88919823	44141567	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	0	3	81497843	45350156	1
+flxdeframe-umain689	Misc__flops-4	main Rust	0	3	147027210	67712088	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	1	3	81498826	45359853	1
+flxdeframe-umain689	Misc__flops-4	main Rust	1	3	147028734	68900785	1
+flxdeframe-umain689	Misc__flops-4	main Rust	2	3	147027796	68919557	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	2	3	81498036	45327145	1
+flxdeframe-umain689	Misc__flops-4	main Rust	3	3	147028275	68857425	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	3	3	81498153	45248725	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	4	3	81498540	43770126	1
+flxdeframe-umain689	Misc__flops-4	main Rust	4	3	147027464	67739772	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	5	3	81499888	45299933	1
+flxdeframe-umain689	Misc__flops-4	main Rust	5	3	147028749	68907190	1
+flxdeframe-umain689	Misc__flops-4	main Rust	6	3	147028052	68898203	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	6	3	81498879	45281984	1
+flxdeframe-umain689	Misc__flops-4	main Rust	7	3	147027362	68875521	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	7	3	81498623	45324758	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	8	3	81498303	45277734	1
+flxdeframe-umain689	Misc__flops-4	main Rust	8	3	147027736	68854839	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	9	3	81499068	45285945	1
+flxdeframe-umain689	Misc__flops-4	main Rust	9	3	147028403	68883673	1
+flxdeframe-umain689	Misc__flops-4	main Rust	10	3	147028178	68876305	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	10	3	81497896	45300864	1
+flxdeframe-umain689	Misc__flops-4	main Rust	11	3	147027718	68877996	1
+flxdeframe-umain689	Misc__flops-4	combined reductions	11	3	81499265	45284431	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	0	3	75250322	42092707	1
+flxdeframe-umain689	Misc__flops-5	main Rust	0	3	122809986	52325979	1
+flxdeframe-umain689	Misc__flops-5	main Rust	1	3	122810254	52502078	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	1	3	75248669	42092844	1
+flxdeframe-umain689	Misc__flops-5	main Rust	2	3	122810764	52240879	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	2	3	75249230	42052806	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	3	3	75248883	42058065	1
+flxdeframe-umain689	Misc__flops-5	main Rust	3	3	122810086	52481464	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	4	3	75249292	42098347	1
+flxdeframe-umain689	Misc__flops-5	main Rust	4	3	122811529	52497862	1
+flxdeframe-umain689	Misc__flops-5	main Rust	5	3	122810114	52263748	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	5	3	75252496	42078896	1
+flxdeframe-umain689	Misc__flops-5	main Rust	6	3	122809930	52516105	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	6	3	75244852	42074401	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	7	3	75249624	42084370	1
+flxdeframe-umain689	Misc__flops-5	main Rust	7	3	122809211	52543392	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	8	3	75249085	42118809	1
+flxdeframe-umain689	Misc__flops-5	main Rust	8	3	122810681	52512585	1
+flxdeframe-umain689	Misc__flops-5	main Rust	9	3	122810048	52533341	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	9	3	75249244	42088447	1
+flxdeframe-umain689	Misc__flops-5	main Rust	10	3	122810016	52484806	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	10	3	75250121	42095560	1
+flxdeframe-umain689	Misc__flops-5	combined reductions	11	3	75249592	42091397	1
+flxdeframe-umain689	Misc__flops-5	main Rust	11	3	122810545	52519259	1
+flxdeframe-umain689	Misc__flops-6	main Rust	0	3	122419099	47523521	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	0	3	74077543	40190023	1
+flxdeframe-umain689	Misc__flops-6	main Rust	1	3	122418764	47511889	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	1	3	74077689	40179321	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	2	3	74077356	40247802	1
+flxdeframe-umain689	Misc__flops-6	main Rust	2	3	122419607	47545367	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	3	3	74076915	40165249	1
+flxdeframe-umain689	Misc__flops-6	main Rust	3	3	122419766	47519226	1
+flxdeframe-umain689	Misc__flops-6	main Rust	4	3	122418643	47522482	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	4	3	74078179	40197722	1
+flxdeframe-umain689	Misc__flops-6	main Rust	5	3	122418978	47513800	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	5	3	74076717	40210740	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	6	3	74077488	40224667	1
+flxdeframe-umain689	Misc__flops-6	main Rust	6	3	122419773	47511676	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	7	3	74077358	40174924	1
+flxdeframe-umain689	Misc__flops-6	main Rust	7	3	122418488	47467342	1
+flxdeframe-umain689	Misc__flops-6	main Rust	8	3	122419165	47444746	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	8	3	74078325	40193134	1
+flxdeframe-umain689	Misc__flops-6	main Rust	9	3	122418316	47502886	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	9	3	74077787	40176230	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	10	3	74076481	40240827	1
+flxdeframe-umain689	Misc__flops-6	main Rust	10	3	122419059	47540790	1
+flxdeframe-umain689	Misc__flops-6	combined reductions	11	3	74077449	40262435	1
+flxdeframe-umain689	Misc__flops-6	main Rust	11	3	122419287	47514913	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	0	3	119681874	48023694	1
+fjaflframebase	Misc__flops-1	frame checks	0	3	132179856	55097287	1
+fjaflframebase	Misc__flops-1	frame checks	1	3	132181476	55142729	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	1	3	119678388	47701554	1
+fjaflframebase	Misc__flops-1	frame checks	2	3	132182360	55151693	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	2	3	119681506	47586734	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	3	3	119681396	47543844	1
+fjaflframebase	Misc__flops-1	frame checks	3	3	132181585	54827349	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	4	3	119681525	47770215	1
+fjaflframebase	Misc__flops-1	frame checks	4	3	132181606	55144937	1
+fjaflframebase	Misc__flops-1	frame checks	5	3	132180639	57214780	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	5	3	119684114	47467093	1
+fjaflframebase	Misc__flops-1	frame checks	6	3	132181390	54879504	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	6	3	119681684	47663196	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	7	3	119681431	47657174	1
+fjaflframebase	Misc__flops-1	frame checks	7	3	132178484	54942051	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	8	3	119680996	47672946	1
+fjaflframebase	Misc__flops-1	frame checks	8	3	132179165	55207050	1
+fjaflframebase	Misc__flops-1	frame checks	9	3	132181242	55154610	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	9	3	119679356	47607386	1
+fjaflframebase	Misc__flops-1	frame checks	10	3	132182303	54865921	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	10	3	119680737	47736896	1
+fjaflframebase	Misc__flops-1	f80a5dbec with frame checks	11	3	119681805	47577578	1
+fjaflframebase	Misc__flops-1	frame checks	11	3	132181573	55067285	1
+fjaflframebase	Misc__flops-3	frame checks	0	3	145462330	83665058	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	0	3	139212465	77102760	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	1	3	139213146	77095427	1
+fjaflframebase	Misc__flops-3	frame checks	1	3	145462239	83583766	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	2	3	139212913	77109818	1
+fjaflframebase	Misc__flops-3	frame checks	2	3	145462676	83608194	1
+fjaflframebase	Misc__flops-3	frame checks	3	3	145462468	83667643	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	3	3	139212443	77105651	1
+fjaflframebase	Misc__flops-3	frame checks	4	3	145462645	83678616	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	4	3	139212757	77095726	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	5	3	139213018	77061634	1
+fjaflframebase	Misc__flops-3	frame checks	5	3	145462100	83678837	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	6	3	139212083	77107385	1
+fjaflframebase	Misc__flops-3	frame checks	6	3	145462560	83587233	1
+fjaflframebase	Misc__flops-3	frame checks	7	3	145463335	83618213	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	7	3	139211979	77092042	1
+fjaflframebase	Misc__flops-3	frame checks	8	3	145462284	83669391	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	8	3	139211945	77096724	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	9	3	139212020	77092139	1
+fjaflframebase	Misc__flops-3	frame checks	9	3	145464144	83661515	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	10	3	139212843	77111599	1
+fjaflframebase	Misc__flops-3	frame checks	10	3	145462059	83676689	1
+fjaflframebase	Misc__flops-3	frame checks	11	3	145462221	83627342	1
+fjaflframebase	Misc__flops-3	f80a5dbec with frame checks	11	3	139212258	77091676	1
+fjamain689	Misc__flops-1	stack updates with frame checks	0	3	119681434	47753721	1
+fjamain689	Misc__flops-1	main Rust	0	3	129058799	49713651	1
+fjamain689	Misc__flops-1	main Rust	1	3	129058499	49686727	1
+fjamain689	Misc__flops-1	stack updates with frame checks	1	3	119682019	47206416	1
+fjamain689	Misc__flops-1	main Rust	2	3	129059284	49748563	1
+fjamain689	Misc__flops-1	stack updates with frame checks	2	3	119681581	47789250	1
+fjamain689	Misc__flops-1	stack updates with frame checks	3	3	119681574	47680692	1
+fjamain689	Misc__flops-1	main Rust	3	3	129058332	49196542	1
+fjamain689	Misc__flops-1	stack updates with frame checks	4	3	119681503	47418035	1
+fjamain689	Misc__flops-1	main Rust	4	3	129059416	49779078	1
+fjamain689	Misc__flops-1	main Rust	5	3	129058926	49753866	1
+fjamain689	Misc__flops-1	stack updates with frame checks	5	3	119682069	47465198	1
+fjamain689	Misc__flops-1	main Rust	6	3	129058665	49295526	1
+fjamain689	Misc__flops-1	stack updates with frame checks	6	3	119682284	47635912	1
+fjamain689	Misc__flops-1	stack updates with frame checks	7	3	119681630	47851359	1
+fjamain689	Misc__flops-1	main Rust	7	3	129059084	49732173	1
+fjamain689	Misc__flops-1	stack updates with frame checks	8	3	119681517	47448812	1
+fjamain689	Misc__flops-1	main Rust	8	3	129059323	49704097	1
+fjamain689	Misc__flops-1	main Rust	9	3	129058857	49791318	1
+fjamain689	Misc__flops-1	stack updates with frame checks	9	3	119681437	47748264	1
+fjamain689	Misc__flops-1	main Rust	10	3	129057964	49797989	1
+fjamain689	Misc__flops-1	stack updates with frame checks	10	3	119680723	47586968	1
+fjamain689	Misc__flops-1	stack updates with frame checks	11	3	119682244	47615668	1
+fjamain689	Misc__flops-1	main Rust	11	3	129056729	49774781	1
+fjamain689	Misc__flops-3	main Rust	0	3	141558360	82839021	1
+fjamain689	Misc__flops-3	stack updates with frame checks	0	3	139213402	77031610	1
+fjamain689	Misc__flops-3	stack updates with frame checks	1	3	139212021	77043920	1
+fjamain689	Misc__flops-3	main Rust	1	3	141559185	85689387	1
+fjamain689	Misc__flops-3	stack updates with frame checks	2	3	139212621	77028626	1
+fjamain689	Misc__flops-3	main Rust	2	3	141559106	85633864	1
+fjamain689	Misc__flops-3	main Rust	3	3	141557649	85629869	1
+fjamain689	Misc__flops-3	stack updates with frame checks	3	3	139213167	77000567	1
+fjamain689	Misc__flops-3	main Rust	4	3	141558709	85651688	1
+fjamain689	Misc__flops-3	stack updates with frame checks	4	3	139211543	77007297	1
+fjamain689	Misc__flops-3	stack updates with frame checks	5	3	139212837	77007647	1
+fjamain689	Misc__flops-3	main Rust	5	3	141558992	82806731	1
+fjamain689	Misc__flops-3	stack updates with frame checks	6	3	139212043	74884586	1
+fjamain689	Misc__flops-3	main Rust	6	3	141559162	85696880	1
+fjamain689	Misc__flops-3	main Rust	7	3	141558329	85688682	1
+fjamain689	Misc__flops-3	stack updates with frame checks	7	3	139213336	77046880	1
+fjamain689	Misc__flops-3	main Rust	8	3	141558176	85668179	1
+fjamain689	Misc__flops-3	stack updates with frame checks	8	3	139212270	77022625	1
+fjamain689	Misc__flops-3	stack updates with frame checks	9	3	139211955	77038071	1
+fjamain689	Misc__flops-3	main Rust	9	3	141558108	85661049	1
+fjamain689	Misc__flops-3	stack updates with frame checks	10	3	139212581	76995805	1
+fjamain689	Misc__flops-3	main Rust	10	3	141558992	85626173	1
+fjamain689	Misc__flops-3	main Rust	11	3	141558435	85630122	1
+fjamain689	Misc__flops-3	stack updates with frame checks	11	3	139212769	77029112	1
+hint1	Shootout__matrix	341a78302	0	3	2343938523	699550270	1
+hint1	Shootout__matrix	main Rust	0	3	3612041171	872647208	1
+hint1	Shootout__matrix	341a78302	1	3	2343939197	698069206	1
+hint1	Shootout__matrix	main Rust	1	3	3612041486	871653903	1
+hint1	Shootout__matrix	main Rust	2	3	3612041637	874015595	1
+hint1	Shootout__matrix	341a78302	2	3	2343938522	698733914	1
+hint1	Shootout__matrix	main Rust	3	3	3612040955	871447710	1
+hint1	Shootout__matrix	341a78302	3	3	2343937584	706334741	1
+hint1	Shootout__matrix	341a78302	4	3	2343938283	699946273	1
+hint1	Shootout__matrix	main Rust	4	3	3612041019	871403212	1
+hint1	Shootout__matrix	341a78302	5	3	2343938930	698223635	1
+hint1	Shootout__matrix	main Rust	5	3	3612041444	871353136	1
+hint1	Shootout__matrix	main Rust	6	3	3612041514	871464988	1
+hint1	Shootout__matrix	341a78302	6	3	2343941416	698285155	1
+hint1	Shootout__matrix	main Rust	7	3	3612041091	872009309	1
+hint1	Shootout__matrix	341a78302	7	3	2343938416	698022315	1
+hint1	Shootout__matrix	341a78302	8	3	2343938701	698540914	1
+hint1	Shootout__matrix	main Rust	8	3	3612041658	883348016	1
+hint1	Shootout__matrix	341a78302	9	3	2343937778	697956185	1
+hint1	Shootout__matrix	main Rust	9	3	3612040835	871554196	1
+hint1	Shootout-C++__matrix	341a78302	0	3	1609201322	499449514	1
+hint1	Shootout-C++__matrix	main Rust	0	3	2689403340	650171262	1
+hint1	Shootout-C++__matrix	341a78302	1	3	1609199889	499169835	1
+hint1	Shootout-C++__matrix	main Rust	1	3	2689402797	649876729	1
+hint1	Shootout-C++__matrix	main Rust	2	3	2689403593	650069024	1
+hint1	Shootout-C++__matrix	341a78302	2	3	1609200726	499040934	1
+hint1	Shootout-C++__matrix	main Rust	3	3	2689403243	650290021	1
+hint1	Shootout-C++__matrix	341a78302	3	3	1609201279	498978931	1
+hint1	Shootout-C++__matrix	341a78302	4	3	1609200671	499303212	1
+hint1	Shootout-C++__matrix	main Rust	4	3	2689404087	660482601	1
+hint1	Shootout-C++__matrix	341a78302	5	3	1609200979	498362595	1
+hint1	Shootout-C++__matrix	main Rust	5	3	2689402836	649927520	1
+hint1	Shootout-C++__matrix	main Rust	6	3	2689403663	649851719	1
+hint1	Shootout-C++__matrix	341a78302	6	3	1609201427	499384806	1
+hint1	Shootout-C++__matrix	main Rust	7	3	2689403449	650179763	1
+hint1	Shootout-C++__matrix	341a78302	7	3	1609201139	500057838	1
+hint1	Shootout-C++__matrix	341a78302	8	3	1609201120	498766240	1
+hint1	Shootout-C++__matrix	main Rust	8	3	2689402980	650197719	1
+hint1	Shootout-C++__matrix	341a78302	9	3	1609197908	499421493	1
+hint1	Shootout-C++__matrix	main Rust	9	3	2689403334	649856042	1
+rayfraybase	Misc-C++__Large-ray	prior IR	0	3	8430231895	2529249840	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	0	3	7919212059	2328481410	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	1	3	7919213187	2338517064	1
+rayfraybase	Misc-C++__Large-ray	prior IR	1	3	8430231178	2570615537	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	2	3	7919213237	2367486473	1
+rayfraybase	Misc-C++__Large-ray	prior IR	2	3	8430231904	2529774266	1
+rayfraybase	Misc-C++__Large-ray	prior IR	3	3	8430231349	2528703209	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	3	3	7919212454	2340582440	1
+rayfraybase	Misc-C++__Large-ray	prior IR	4	3	8430231534	2536953133	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	4	3	7919212069	2336942149	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	5	3	7919213113	2361767876	1
+rayfraybase	Misc-C++__Large-ray	prior IR	5	3	8430231497	2519718649	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	6	3	7919212697	2333575258	1
+rayfraybase	Misc-C++__Large-ray	prior IR	6	3	8430231437	2521779852	1
+rayfraybase	Misc-C++__Large-ray	prior IR	7	3	8430231712	2543763654	1
+rayfraybase	Misc-C++__Large-ray	5f995bb04	7	3	7919212863	2368395452	1
+rayfmain689	Misc-C++__Large-ray	main Rust	0	3	6765086011	2052133438	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	0	3	7919212412	2336031657	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	1	3	7919211760	2335065857	1
+rayfmain689	Misc-C++__Large-ray	main Rust	1	3	6765084937	2052483098	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	2	3	7919212324	2340443692	1
+rayfmain689	Misc-C++__Large-ray	main Rust	2	3	6765086078	2054096257	1
+rayfmain689	Misc-C++__Large-ray	main Rust	3	3	6765085626	2106053662	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	3	3	7919213266	2322952594	1
+rayfmain689	Misc-C++__Large-ray	main Rust	4	3	6765086377	2053758320	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	4	3	7919212161	2345597796	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	5	3	7919212589	2338928529	1
+rayfmain689	Misc-C++__Large-ray	main Rust	5	3	6765086082	2048757218	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	6	3	7919212382	2351531350	1
+rayfmain689	Misc-C++__Large-ray	main Rust	6	3	6765094989	2054033360	1
+rayfmain689	Misc-C++__Large-ray	main Rust	7	3	6765086561	2057703586	1
+rayfmain689	Misc-C++__Large-ray	5f995bb04	7	3	7919212951	2355577290	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	0	3	831698472	446363065	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	0	3	808536990	365096742	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	1	3	831699291	446302150	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	1	3	808536747	364494869	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	2	3	808537056	365144642	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	2	3	831698995	447039926	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	3	3	808537069	364603935	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	3	3	831701252	446334556	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	4	3	831698869	446282884	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	4	3	808536929	364716993	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	5	3	831698668	446270262	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	5	3	808537274	364563408	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	6	3	808537358	364585810	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	6	3	831699476	445791537	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	7	3	808537226	364661352	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	7	3	831698959	446282109	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	8	3	831699449	446426932	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	8	3	808537378	364611508	1
+op1oop0	Misc-C++__oopack_v1p8	bf53d455d	9	3	831698766	446379273	1
+op1oop0	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	9	3	808537647	364770337	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	0	3	818630734	330249562	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	0	3	808537612	365060047	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	1	3	818634158	330231095	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	1	3	808537437	364665891	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	2	3	808537129	364687468	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	2	3	818632195	330510486	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	3	3	808538221	365308654	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	3	3	818631142	330326172	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	4	3	818631642	330230427	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	4	3	808536871	364690694	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	5	3	818629556	330161607	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	5	3	808537810	364725262	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	6	3	808538357	364698486	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	6	3	818631336	330347346	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	7	3	808537840	365355300	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	7	3	818631295	330420262	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	8	3	818631780	330287724	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	8	3	808537808	364749607	1
+op1main689	Misc-C++__oopack_v1p8	main Rust	9	3	818631532	331194338	1
+op1main689	Misc-C++__oopack_v1p8	ab59569c8 on bf53d455d	9	3	808537199	364716635	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	0	3	777933988	507469708	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	0	3	778959153	373614851	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	1	3	777935423	508178929	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	1	3	778959065	374314810	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	2	3	778958994	374426059	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	2	3	777935568	507303448	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	3	3	778959215	373013587	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	3	3	777934933	507318431	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	4	3	777935295	507287451	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	4	3	778958966	374100613	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	5	3	777931967	507362973	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	5	3	778960246	374021675	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	6	3	778958869	374938583	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	6	3	777934194	507393620	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	7	3	778960713	374062229	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	7	3	777936908	507348790	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	8	3	777934699	507293219	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	8	3	778959352	374335831	1
+op4oop3	Misc-C++__oopack_v1p8	ab59569c8	9	3	777934954	507425817	1
+op4oop3	Misc-C++__oopack_v1p8	8d4239506	9	3	778959369	374896597	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	0	3	818632094	330193893	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	0	3	778959055	374184210	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	1	3	818631175	330475390	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	1	3	778958824	374057132	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	2	3	778959459	374057050	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	2	3	818632136	330373283	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	3	3	778959002	373530203	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	3	3	818634341	330298665	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	4	3	818630767	330223533	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	4	3	778958949	374480892	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	5	3	818632218	330329089	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	5	3	778959098	373209072	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	6	3	778958967	374509971	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	6	3	818632066	330384543	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	7	3	778959154	373092511	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	7	3	818631776	330160358	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	8	3	818631797	330373696	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	8	3	778959324	374030611	1
+op4main689	Misc-C++__oopack_v1p8	main Rust	9	3	818631554	330197223	1
+op4main689	Misc-C++__oopack_v1p8	8d4239506	9	3	778959240	373939863	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	0	3	778958509	374586045	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	0	3	603418400	367722337	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	1	3	778959471	374310103	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	1	3	603418060	367506352	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	2	3	603418066	367582568	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	2	3	778958934	374324479	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	3	3	603418545	367783884	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	3	3	778959179	374454186	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	4	3	778958855	374760110	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	4	3	603418714	367684289	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	5	3	778959200	374438575	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	5	3	603418555	367000705	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	6	3	603418424	367643833	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	6	3	778960017	374354147	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	7	3	603419178	367476912	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	7	3	778959880	374657518	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	8	3	778958854	374447084	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	8	3	603415059	367485259	1
+op5oop4	Misc-C++__oopack_v1p8	8d4239506	9	3	778960727	374417390	1
+op5oop4	Misc-C++__oopack_v1p8	08e941206	9	3	603418736	367768211	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	0	3	818631855	330124821	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	0	3	603418731	367308878	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	1	3	818631306	330216004	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	1	3	603418366	367506823	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	2	3	603419302	367345846	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	2	3	818631296	330182245	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	3	3	603419290	367277987	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	3	3	818631400	330266435	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	4	3	818631746	330146172	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	4	3	603417626	367375840	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	5	3	818632383	330237972	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	5	3	603418157	367255471	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	6	3	603415564	366815230	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	6	3	818631680	330499657	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	7	3	603418166	367414358	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	7	3	818631589	330497754	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	8	3	818630660	330636990	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	8	3	603418891	367358702	1
+op5main689	Misc-C++__oopack_v1p8	main Rust	9	3	818632168	330374284	1
+op5main689	Misc-C++__oopack_v1p8	08e941206	9	3	603418826	367673538	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	0	3	7919212760	2337678447	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	0	3	7504762203	2224281195	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	1	3	7504762051	2229931985	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	1	3	7919212371	2348494255	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	2	3	7504763300	2233823339	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	2	3	7919212369	2338816597	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	3	3	7919212996	2338187799	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	3	3	7504762506	2223970500	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	4	3	7919211901	2338239692	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	4	3	7504762804	2255453438	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	5	3	7504762200	2225927515	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	5	3	7919215162	2366462979	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	6	3	7504762935	2218437586	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	6	3	7919212676	2334345976	1
+rcprayfixed	Misc-C++__Large-ray	5f995bb04	7	3	7919213916	2364222081	1
+rcprayfixed	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	7	3	7504763053	2222715512	1
+rcpmain689	Misc-C++__Large-ray	main Rust	0	3	6765084137	2139906387	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	0	3	7504761942	2222366446	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	1	3	7504764719	2231341581	1
+rcpmain689	Misc-C++__Large-ray	main Rust	1	3	6765085547	2058482168	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	2	3	7504763032	2229903707	1
+rcpmain689	Misc-C++__Large-ray	main Rust	2	3	6765082827	2053642446	1
+rcpmain689	Misc-C++__Large-ray	main Rust	3	3	6765085711	2058452386	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	3	3	7504762524	2222877621	1
+rcpmain689	Misc-C++__Large-ray	main Rust	4	3	6765085784	2046514796	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	4	3	7504762792	2261734561	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	5	3	7504764679	2221162453	1
+rcpmain689	Misc-C++__Large-ray	main Rust	5	3	6765086583	2048228363	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	6	3	7504762701	2236932165	1
+rcpmain689	Misc-C++__Large-ray	main Rust	6	3	6765085521	2079252719	1
+rcpmain689	Misc-C++__Large-ray	main Rust	7	3	6765086412	2156402134	1
+rcpmain689	Misc-C++__Large-ray	5c6ee9ca5 on 5f995bb04	7	3	7504762527	2238021229	1
+floscope	Misc__flops-5	ESP check	0	3	136576580	73763779	1
+floscope	Misc__flops-5	prior IR	0	3	133842649	73412206	1
+floscope	Misc__flops-5	prior IR	1	3	133842529	74346624	1
+floscope	Misc__flops-5	ESP check	1	3	136577273	73766471	1
+floscope	Misc__flops-5	prior IR	2	3	133842171	73423981	1
+floscope	Misc__flops-5	ESP check	2	3	136577380	73746954	1
+floscope	Misc__flops-5	ESP check	3	3	136576740	73731714	1
+floscope	Misc__flops-5	prior IR	3	3	133843226	73817797	1
+floscope	Misc__flops-5	ESP check	4	3	136576958	73804103	1
+floscope	Misc__flops-5	prior IR	4	3	133842990	74147207	1
+floscope	Misc__flops-5	prior IR	5	3	133842427	74915142	1
+floscope	Misc__flops-5	ESP check	5	3	136576410	73298892	1
+floscope	Misc__flops-5	prior IR	6	3	133842212	73388108	1
+floscope	Misc__flops-5	ESP check	6	3	136576534	73766198	1
+floscope	Misc__flops-5	ESP check	7	3	136577437	73750401	1
+floscope	Misc__flops-5	prior IR	7	3	133842151	81265820	1
+floscope	Misc__flops-5	ESP check	8	3	136576706	73765865	1
+floscope	Misc__flops-5	prior IR	8	3	133842472	73413551	1
+floscope	Misc__flops-6	prior IR	0	3	132670106	68864607	1
+floscope	Misc__flops-6	ESP check	0	3	133841957	69400817	1
+floscope	Misc__flops-6	prior IR	1	3	132668763	67927173	1
+floscope	Misc__flops-6	ESP check	1	3	133842707	69429041	1
+floscope	Misc__flops-6	ESP check	2	3	133839046	69464076	1
+floscope	Misc__flops-6	prior IR	2	3	132670117	67903315	1
+floscope	Misc__flops-6	ESP check	3	3	133842472	69409817	1
+floscope	Misc__flops-6	prior IR	3	3	132670310	67920198	1
+floscope	Misc__flops-6	prior IR	4	3	132670483	67904058	1
+floscope	Misc__flops-6	ESP check	4	3	133842804	69427931	1
+floscope	Misc__flops-6	prior IR	5	3	132669740	68676518	1
+floscope	Misc__flops-6	ESP check	5	3	133841955	69448959	1
+floscope	Misc__flops-6	ESP check	6	3	133841728	69411260	1
+floscope	Misc__flops-6	prior IR	6	3	132670556	67916020	1
+floscope	Misc__flops-6	ESP check	7	3	133842825	69452541	1
+floscope	Misc__flops-6	prior IR	7	3	132670279	68567312	1
+floscope	Misc__flops-6	prior IR	8	3	132670486	68802669	1
+floscope	Misc__flops-6	ESP check	8	3	133842020	69454588	1
+afscope1	Misc__flops-1	ESP check	0	3	112650568	54322855	1
+afscope1	Misc__flops-1	prior IR	0	3	132963124	57755655	1
+afscope1	Misc__flops-1	prior IR	1	3	132963006	57907232	1
+afscope1	Misc__flops-1	ESP check	1	3	112650971	54409546	1
+afscope1	Misc__flops-1	prior IR	2	3	132963370	57898906	1
+afscope1	Misc__flops-1	ESP check	2	3	112650109	54216909	1
+afscope1	Misc__flops-1	ESP check	3	3	112650632	54239732	1
+afscope1	Misc__flops-1	prior IR	3	3	132962302	58023493	1
+afscope1	Misc__flops-1	ESP check	4	3	112650131	54281009	1
+afscope1	Misc__flops-1	prior IR	4	3	132962892	58051379	1
+afscope1	Misc__flops-1	prior IR	5	3	132962734	58101411	1
+afscope1	Misc__flops-1	ESP check	5	3	112649946	54300016	1
+afscope1	Misc__flops-1	prior IR	6	3	132962080	57956329	1
+afscope1	Misc__flops-1	ESP check	6	3	112650649	54240237	1
+afscope1	Misc__flops-1	ESP check	7	3	112651274	54235250	1
+afscope1	Misc__flops-1	prior IR	7	3	132962441	58034650	1
+afscope1	Misc__flops-1	ESP check	8	3	112651473	54156399	1
+afscope1	Misc__flops-1	prior IR	8	3	132962128	57977841	1
+afscope1	Misc__flops-1	prior IR	9	3	132962418	58044621	1
+afscope1	Misc__flops-1	ESP check	9	3	112650418	54284616	1
+afscope1	Misc__flops-1	prior IR	10	3	132962856	57972466	1
+afscope1	Misc__flops-1	ESP check	10	3	112650228	54291968	1
+afscope1	Misc__flops-1	ESP check	11	3	112650630	54180949	1
+afscope1	Misc__flops-1	prior IR	11	3	132962209	57972213	1
+afscope2	Misc__flops-2	prior IR	0	3	126868269	109248773	1
+afscope2	Misc__flops-2	ESP check and SSE2	0	3	80618926	92803583	1
+afscope2	Misc__flops-2	prior IR	1	3	126868605	109232572	1
+afscope2	Misc__flops-2	ESP check and SSE2	1	3	80618339	92750879	1
+afscope2	Misc__flops-2	ESP check and SSE2	2	3	80617943	92737566	1
+afscope2	Misc__flops-2	prior IR	2	3	126868968	109334411	1
+afscope2	Misc__flops-2	ESP check and SSE2	3	3	80618397	93339979	1
+afscope2	Misc__flops-2	prior IR	3	3	126868914	109909049	1
+afscope2	Misc__flops-2	prior IR	4	3	126867839	109281176	1
+afscope2	Misc__flops-2	ESP check and SSE2	4	3	80618368	92793267	1
+afscope2	Misc__flops-2	prior IR	5	3	126865760	109249436	1
+afscope2	Misc__flops-2	ESP check and SSE2	5	3	80620285	92804075	1
+afscope2	Misc__flops-2	ESP check and SSE2	6	3	80618060	92811131	1
+afscope2	Misc__flops-2	prior IR	6	3	126868074	109240927	1
+afscope2	Misc__flops-2	ESP check and SSE2	7	3	80617830	92750553	1
+afscope2	Misc__flops-2	prior IR	7	3	126867983	109257121	1
+afscope2	Misc__flops-2	prior IR	8	3	126868434	109278499	1
+afscope2	Misc__flops-2	ESP check and SSE2	8	3	80617992	92827951	1
+afscope2	Misc__flops-2	prior IR	9	3	126868299	109202507	1
+afscope2	Misc__flops-2	ESP check and SSE2	9	3	80618691	92776526	1
+afscope2	Misc__flops-2	ESP check and SSE2	10	3	80618610	92753051	1
+afscope2	Misc__flops-2	prior IR	10	3	126868602	109279920	1
+afscope2	Misc__flops-2	ESP check and SSE2	11	3	80617840	92779082	1
+afscope2	Misc__flops-2	prior IR	11	3	126869139	109264116	1

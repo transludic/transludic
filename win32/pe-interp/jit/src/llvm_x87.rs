@@ -6,6 +6,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+#[path = "llvm_x87_inputs.rs"]
+mod reuse;
+
 /// Runtime calls with only floating-point operands and no access to the
 /// CPU or guest memory. Return the symbol and the slot receiving its result.
 /// FYL2X and FYL2XP1 have a separate Pop in the IR.
@@ -26,15 +29,40 @@ fn following(ops: &[Op], i: usize) -> impl Iterator<Item = &Op> {
         .filter(|op| !matches!(op, Op::Const(_) | Op::Param(_) | Op::Bin(..)))
 }
 
+// FLD [global], FADD ST(0), ST(i), FST [global]. Each repeated
+// update consumes the previous sum. This selects a lowering only.
+fn absolute_sum(ops: &[Op], i: usize) -> Option<u32> {
+    if !matches!(ops[i], Op::X87(X87::Arith(FOp::Add, 0, FSrc::St(k))) if k > 0) {
+        return None;
+    }
+    let Op::X87(X87::StoreF64(out)) = following(ops, i).next()? else {
+        return None;
+    };
+    let Op::Const(dst) = ops[*out as usize] else {
+        return None;
+    };
+    let Op::X87(X87::LoadF64(input)) = ops[..i]
+        .iter()
+        .rev()
+        .find(|op| !matches!(op, Op::Const(_) | Op::Param(_) | Op::Bin(..)))?
+    else {
+        return None;
+    };
+    matches!(ops[*input as usize], Op::Const(src) if src == dst).then_some(dst)
+}
+
 // Adjacent sums and differences can lead SLP to compute *both* packed
 // operations and blend the lanes. With a divide between updates, that
 // also serializes the independent accumulator on the slow quotient.
+// On repeated updates to one stack slot, a separate multiply to quiet
+// each stored result would delay the following addition.
 // This selects a lowering only. It never permits memory forwarding.
-fn mixed_updates(ops: &[Op]) -> bool {
+fn accumulator_updates(ops: &[Op]) -> bool {
     let mut previous: Option<(u32, i32, bool)> = None;
+    let mut absolute = None;
     let mut divided = false;
     for (i, op) in ops.iter().enumerate() {
-        let Op::X87(X87::Arith(op, 0, _)) = op else {
+        let Op::X87(X87::Arith(op, 0, src)) = op else {
             continue;
         };
         let add = match op {
@@ -46,22 +74,143 @@ fn mixed_updates(ops: &[Op]) -> bool {
             FOp::Sub | FOp::SubR => false,
             FOp::Mul => continue,
         };
+        if let Some(dst) = absolute_sum(ops, i)
+            && absolute.replace(dst) == Some(dst)
+        {
+            return true;
+        }
         if let Some(Op::X87(X87::StoreF64(addr))) = following(ops, i).next()
             && let Some((base, offset)) = ranges::displacement(ops, *addr)
         {
-            if divided
-                && let Some((p, off, was_add)) = previous
+            if let Some((p, off, was_add)) = previous
                 && p == base
-                && add != was_add
-                && off.abs_diff(offset) == 8
             {
-                return true;
+                if divided && add != was_add && off.abs_diff(offset) == 8 {
+                    return true;
+                }
+                if base == 6
+                    && off == offset
+                    && let FSrc::Mem64(input) = src
+                    && ranges::displacement(ops, *input) == Some((base, offset))
+                {
+                    return true;
+                }
             }
             previous = Some((base, offset, add));
             divided = false;
         }
     }
     false
+}
+
+// When several scalar sums are updated on every trip, keeping the sum in
+// the destination register avoids a copy and a separate quieting multiply
+// on each recurrence. Require distinct fields of one stationary base. This
+// selects instructions only. The guest loads and stores stay in order.
+fn sum_field(ops: &[Op], i: usize) -> Option<(u32, i32)> {
+    let Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(src))) = ops[i] else {
+        return None;
+    };
+    let Op::X87(X87::StoreF64(dst)) = following(ops, i).next()? else {
+        return None;
+    };
+    let slot = ranges::displacement(ops, src)?;
+    (ranges::displacement(ops, *dst) == Some(slot)).then_some(slot)
+}
+
+pub(super) fn parallel_sums(ops: &[Op], bi: usize) -> bool {
+    let Some(back) = ops.iter().find_map(|op| match op {
+        Op::BrIf(_, Target::Block(e)) if e.to as usize == bi => Some(e),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let mut fields = (0..ops.len()).filter_map(|i| sum_field(ops, i));
+    let Some((base, first)) = fields.next() else {
+        return false;
+    };
+    if ranges::displacement(ops, back.args[base as usize]) != Some((base, 0)) {
+        return false;
+    }
+    let mut others = fields.filter(|&(reg, off)| reg == base && off != first);
+    others
+        .next()
+        .is_some_and(|second| others.any(|field| field != second))
+}
+
+// Repeated memory arithmetic feeding a square root is a long latency
+// path. On x86-64, use the SSE2 operation itself to quiet the inputs,
+// keeping canonicalization multiplies out of the dependency chain.
+// Limit this to self loops to retain SLP for independent vector updates.
+pub(super) fn sqrt_prefix(ops: &[Op], bi: usize) -> usize {
+    let Some(end) = ops
+        .iter()
+        .position(|op| matches!(op, Op::X87(X87::Un(FUn::Sqrt))))
+    else {
+        return 0;
+    };
+    if !ops[end..]
+        .iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+    {
+        return 0;
+    }
+    let inputs = ops[..end]
+        .iter()
+        .filter(|op| matches!(op, Op::X87(X87::Arith(_, 0, FSrc::Mem64(_)))));
+    if inputs.take(2).count() == 2 { end } else { 0 }
+}
+
+/// A scalar slot needs at least three stores to be worth guarding. Ask
+/// for the x86 variant only when an explicit stack add can feed one.
+pub(super) fn sum_loop(ops: &[Op], bi: usize) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+        && ops
+            .iter()
+            .filter(|op| matches!(op, Op::X87(X87::StoreF64(_))))
+            .nth(2)
+            .is_some()
+        && ops.iter().enumerate().any(|(i, op)| {
+            matches!(op, Op::X87(X87::Arith(FOp::Add, 0, FSrc::St(1))))
+                && matches!(following(ops, i).next(), Some(Op::X87(X87::StoreF64(_))))
+        })
+}
+
+// A conditional square root can have a chain of differences in the
+// preceding block. Use the same SSE2 quieting there and on intermediate
+// stores, limited to short acyclic leaves with a fixed stack.
+pub(super) fn branch_sqrt(r: &Region) -> bool {
+    if r.split || !(3..=12).contains(&r.blocks.len()) {
+        return false;
+    }
+    let ops = &r.blocks[0].ops;
+    let [.., Op::BrIf(_, yes), Op::Br(no)] = ops.as_slice() else {
+        return false;
+    };
+    let sqrt = |t: &Target| {
+        matches!(t, Target::Block(e)
+            if matches!(r.blocks[e.to as usize].ops.first(), Some(Op::X87(X87::Un(FUn::Sqrt)))))
+    };
+    (sqrt(yes) || sqrt(no))
+        && ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::X87(X87::Arith(FOp::Sub | FOp::SubR, 0, FSrc::Mem64(_)))
+                )
+            })
+            .nth(1)
+            .is_some()
+        && ops.iter().any(|op| matches!(op, Op::X87(X87::StoreF64(_))))
+        && r.blocks.iter().enumerate().all(|(i, b)| {
+            b.ops.iter().all(|op| match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => e.to as usize > i,
+                Op::Call(_) => false,
+                _ => true,
+            })
+        })
 }
 
 pub(super) fn store_chain(ops: &[Op]) -> bool {
@@ -77,7 +226,7 @@ pub(super) fn store_chain(ops: &[Op]) -> bool {
         })
         .nth(1)
         .is_some()
-        || mixed_updates(ops)
+        || accumulator_updates(ops)
 }
 
 pub(super) fn trig_function(op: FUn) -> &'static str {
@@ -315,6 +464,21 @@ pub(super) fn arithmetic_leaf(r: &Region) -> bool {
     matches!(r.blocks.as_slice(), [b] if r.slots == 0 && vec_mask(r) == TC_X87 && terminal_arithmetic(&b.ops).is_some())
 }
 
+/// A short arithmetic leaf consumes one x87 argument on every
+/// return. A private copy may see the caller's effective precision
+/// instead of its original control word, so exclude explicit reads.
+pub(super) fn popping_leaf(r: &Region) -> bool {
+    r.slots == 0
+        && vec_mask(r) == TC_X87
+        && !r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::LoadState(S_FCW)))
+        && analyze(r, Vec::new(), &[])
+            .is_some_and(|p| p.upper < 8 && p.delta == Some(1) && !p.comparison)
+}
+
 impl Window {
     // Transfers and comparisons do not consult the guest rounding mode or
     // precision. Keep the stack bounds check, including on side entries.
@@ -339,9 +503,9 @@ impl Window {
         })
     }
 
-    /// Single-precision inputs and checked x87 live-ins. Every
-    /// intermediate therefore has at most 24 significant bits after directed rounding.
-    /// No writes until after the last operation that could restart the window.
+    /// The PC=24 copy checks x87 live-ins for narrow products. The
+    /// PC=53 copy accepts wide operands and computes their residuals.
+    /// No guest writes until after the last operation that could restart the window.
     fn directed_suffix(&self, ops: &[Op]) -> Option<Self> {
         // FCW and TOP are live across stores, e.g. when several FILDs
         // reuse a temporary on the guest stack. Run those stores once,
@@ -350,12 +514,26 @@ impl Window {
         let last = block
             .iter()
             .rposition(|op| matches!(op, Op::X87(X87::Arith(..))))?;
+        let tail = |start| {
+            let w = Self::new(ops, self.range.start + start..self.range.end)?;
+            Self::directed_ops(ops[w.range.clone()].iter(), false).then_some(w)
+        };
         let offset = block[..last]
             .iter()
-            .rposition(|op| matches!(op, Op::Store { .. } | Op::StoreState(..)))
+            .rposition(|op| {
+                matches!(op, Op::Store { .. }) || matches!(op, Op::StoreState(o, _) if *o != S_FCC)
+            })
             .map_or(0, |i| i + 1);
-        let tail = Self::new(ops, self.range.start + offset..self.range.end)?;
-        Self::directed_ops(ops[tail.range.clone()].iter(), false).then_some(tail)
+        // The condition codes live in the private frame. Reads end the
+        // window (barrier), so retrying it overwrites each earlier FCC
+        // result before it can be observed. If the prefix is ineligible,
+        // keep the shorter suffix following the last comparison.
+        tail(offset).or_else(|| {
+            let i = block[offset..last]
+                .iter()
+                .rposition(|op| matches!(op, Op::StoreState(S_FCC, _)))?;
+            tail(offset + i + 1)
+        })
     }
 
     fn directed_ops<'a>(ops: impl Iterator<Item = &'a Op>, whole: bool) -> bool {
@@ -363,18 +541,12 @@ impl Window {
         let mut stored = false;
         for op in ops {
             match *op {
-                Op::Store { .. } | Op::StoreState(S_FCC, _) if !whole => stored = true,
+                Op::Store { .. } if !whole => stored = true,
+                Op::StoreState(S_FCC, _) => (),
                 // Across blocks, reads of status and updates to the local
                 // condition codes are safe. Guest writes must be excluded
                 // even at a block's end in case a later block retries.
-                Op::LoadState(S_FCC | S_FTOP)
-                | Op::StoreState(S_FCC, _)
-                | Op::Br(_)
-                | Op::BrIf(..)
-                    if whole =>
-                {
-                    ()
-                }
+                Op::LoadState(S_FCC | S_FTOP) | Op::Br(_) | Op::BrIf(..) if whole => (),
                 Op::Param(_)
                 | Op::Const(_)
                 | Op::Load { .. }
@@ -474,6 +646,8 @@ pub(super) struct Fixed {
     /// Local slots are costly across repeated recursive calls.
     recursive: bool,
     pub(super) tops: Vec<i32>,
+    pub(super) extrema: Vec<Option<predicate::Extremum>>,
+    pub(super) nested_dot: Option<usize>,
     /// Net TOP change if every return under this plan agrees.
     delta: Option<i32>,
     resume: Vec<Vec<B>>,
@@ -496,7 +670,21 @@ impl Fixed {
         if self.recursive { 0 } else { self.lower as u32 }
     }
 
+    pub(super) fn serial_only(&self) -> bool {
+        !self.extrema.is_empty() || self.nested_dot.is_some()
+    }
+
     pub(super) fn guard(&self) -> String {
+        if self.serial_only() {
+            let kind = if self.nested_dot.is_some() {
+                "dot"
+            } else {
+                "ext"
+            };
+            return format!(
+                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %{kind}_serial, %{kind}_empty"
+            );
+        }
         if !self.relative() {
             return "%valid_top = icmp eq i32 %top, 8".into();
         }
@@ -781,8 +969,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         return None;
     }
     // A small read-only leaf can retry from entry on an exceptional value.
-    // With empty TOP at entry, f32 loads and checked integer inputs, every
-    // subsequent directed result has at most 24 significant bits on all paths.
+    // Empty TOP at entry excludes unverified live-ins in the PC=24 copy.
     // Bound code growth and leave large dispatchers and loops alone.
     let directed = !back_edge
         && upper == 8
@@ -806,10 +993,23 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             .iter()
             .flat_map(|b| &b.ops)
             .any(|op| matches!(op, Op::X87(X87::Com(_) | X87::Comi(_))));
+    // Short arithmetic leaves can keep a live result across several
+    // comparisons under one TOP and control check. The windowed copy
+    // still handles arbitrary dispatch and non-default rounding.
+    let branch_leaf = calls == 0
+        && !r.split
+        && needs_control
+        && !back_edge
+        && upper == 8
+        && comparisons >= 2
+        && windows >= 3
+        && r.blocks.len() <= 12
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 768;
     if !back_edge
         && !recursive
         && !directed
         && !comparison
+        && !branch_leaf
         && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8)
     {
         return None;
@@ -822,9 +1022,33 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         recursive,
         comparison,
         directed,
-        resume,
         entry,
         tops,
+        nested_dot: if back_edge
+            && calls == 0
+            && comparisons == 0
+            && upper == 8
+            && resume.is_empty()
+            && !r.split
+            && r.blocks.len() <= 32
+        {
+            reduce::nested_dot(r, entry)
+        } else {
+            None
+        },
+        extrema: if back_edge
+            && calls == 0
+            && comparisons >= 4
+            && upper == 8
+            && resume.is_empty()
+            && !r.split
+            && r.blocks.len() <= 128
+        {
+            predicate::extrema(r, entry)
+        } else {
+            Vec::new()
+        },
+        resume,
         delta: if consistent && calls == 0 {
             delta
         } else {
@@ -838,7 +1062,6 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
 fn windows(ops: &[Op]) -> Vec<Window> {
     let mut start = 0;
     let mut list = Vec::new();
-    let mut owner = vec![None; ops.len()];
     for (i, op) in ops.iter().enumerate() {
         // These helpers consume only scalar values. Keep their stack
         // operands in SSA and apply the TOP guard to the whole chain.
@@ -851,13 +1074,43 @@ fn windows(ops: &[Op]) -> Vec<Window> {
             continue;
         }
         if let Some(w) = Window::new(ops, start..i) {
-            owner[w.range.clone()].fill(Some(list.len()));
             list.push(w);
         }
         start = i + 1;
     }
+    connect(ops, list)
+}
+
+// A directed window can restart only after the last guest write. Split
+// earlier arithmetic at stores in the outlined helper, keeping a single
+// TOP/precision guard and uninterrupted load reuse on the nearest path.
+fn prefixes(ops: &[Op], range: Range<usize>) -> Vec<Window> {
+    let mut parts = Vec::new();
+    let Some(last) = ops[range.clone()]
+        .iter()
+        .rposition(|op| matches!(op, Op::X87(X87::Arith(..))))
+    else {
+        return parts;
+    };
+    let mut start = range.start;
+    for i in range.start..range.start + last {
+        if matches!(ops[i], Op::Store { .. }) {
+            if let Some(part) = Window::new(ops, start..i).and_then(|w| w.directed_suffix(ops)) {
+                parts.push(part);
+            }
+            start = i + 1;
+        }
+    }
+    connect(ops, parts)
+}
+
+fn connect(ops: &[Op], mut list: Vec<Window>) -> Vec<Window> {
     if list.is_empty() {
         return list;
+    }
+    let mut owner = vec![None; ops.len()];
+    for (i, w) in list.iter().enumerate() {
+        owner[w.range.clone()].fill(Some(i));
     }
     for (i, op) in ops.iter().enumerate() {
         inputs(op, |v| {
@@ -896,11 +1149,28 @@ fn windows(ops: &[Op]) -> Vec<Window> {
     list
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Precision {
+    Single,
+    Double,
+}
+
+impl Precision {
+    pub(super) fn bits(self) -> u32 {
+        match self {
+            Self::Single => 24,
+            Self::Double => 53,
+        }
+    }
+}
+
 /// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
+#[derive(Default)]
 pub(super) struct Stack {
+    inputs: Option<Box<reuse::Plan>>,
     guard_nan: bool,
-    directed: bool,
+    directed: Option<Precision>,
     base: String,
     delta: i32,
     slots: BTreeMap<i32, (String, Slot)>,
@@ -909,7 +1179,7 @@ pub(super) struct Stack {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Clean,
-    // In a directed PC=24 window, track finite values on a bounded binary grid.
+    // In either directed copy, track finite values on a bounded binary grid.
     // Zero denotes a raw f32 which could still be infinite or NaN.
     Single(u8),
     Dirty,
@@ -991,7 +1261,7 @@ impl Stack {
     }
 
     fn moved(&self, k: u32) -> Slot {
-        if self.directed
+        if self.directed.is_some()
             && let Some(n) = self.single(FSrc::St(k))
         {
             Slot::Single(n)
@@ -1072,17 +1342,45 @@ impl Lx<'_> {
 
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
-    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: bool) {
+    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: Option<Precision>) {
+        self.check_displacements();
+        if plan.resume.is_empty() && self.spill_loop().is_some() {
+            return;
+        }
+        if let Some(ranges::Frame::Offset {
+            root,
+            scope: Some(scope),
+            ..
+        }) = self.frame
+        {
+            // Both arms keep the Fixed stack. Parallel guests and low
+            // stacks retain the original sequence of memory operations.
+            let bi = self.bi;
+            let _ = writeln!(
+                self.body,
+                "  br i1 %b{root}_separate, label %b{bi}_scoped, label %b{bi}_ordered, !prof !5"
+            );
+            self.label(format!("b{bi}_ordered"));
+            self.fast = 0..self.r.blocks[bi].ops.len() - 1;
+            self.fast_suffix = Some("ordered");
+            self.preserve_accesses = true;
+            self.fixed_ops(plan, directed);
+            self.preserve_accesses = false;
+            self.fast_suffix = None;
+            self.fast = 0..0;
+            self.label(format!("b{bi}_scoped"));
+            self.stack_scope = Some(scope);
+        }
+        self.fixed_ops(plan, directed);
+    }
+
+    fn fixed_ops(&mut self, plan: &Fixed, directed: Option<Precision>) {
         let source = self.ordinary_source().unwrap_or(self.bi);
         let (base, origin, mut top) = if plan.relative() {
             ("%origin", Some("%top"), plan.tops[source])
         } else {
             ("%vst", None, 8 + plan.tops[source])
         };
-        self.check_displacements();
-        if plan.resume.is_empty() && self.spill_loop().is_some() {
-            return;
-        }
         let ops = &self.r.blocks[self.bi].ops;
         let mut errors = ops.iter().filter_map(|op| match op {
             Op::DivError { bad, .. } => Some(*bad),
@@ -1121,11 +1419,12 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
-                guard_nan: plan.directed && !directed,
+                guard_nan: plan.directed && directed.is_none(),
                 directed,
                 base: base.into(),
                 delta: top,
                 slots: BTreeMap::new(),
+                inputs: None,
             };
             // A fixed stack flush has no use for integer flags. Preserve
             // every x87 operation and its writes before the call, and
@@ -1273,13 +1572,13 @@ impl Lx<'_> {
   %{id}turns = icmp eq i8 %{id}parallel, 0
   br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
             );
-            self.loop_copy = Some("shared");
+            self.fast_suffix = Some("shared");
             self.balanced_body(&id, &top, &w, branch, true);
-            self.loop_copy = Some("serial");
+            self.fast_suffix = Some("serial");
             self.paired_words = pairs;
             self.balanced_body(&id, &top, &w, branch, false);
             self.paired_words.clear();
-            self.loop_copy = None;
+            self.fast_suffix = None;
         } else {
             self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
         }
@@ -1287,7 +1586,7 @@ impl Lx<'_> {
     }
 
     fn balanced_body(&mut self, guard: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
-        let id = &format!("{guard}{}", self.loop_copy.unwrap_or(""));
+        let id = &format!("{guard}{}", self.fast_suffix.unwrap_or(""));
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
         let [
@@ -1309,12 +1608,12 @@ impl Lx<'_> {
                 .insert(k, (format!("%{id}live{k}"), Slot::Clean));
         }
         self.fast = 0..ops.len();
-        let check_ranges = self.loop_copy.is_none() || !self.paired_words.is_empty();
+        let check_ranges = self.fast_suffix.is_none() || !self.paired_words.is_empty();
         if !check_ranges || self.local_ranges(id, guard, *cond, back).is_none() {
             let _ = writeln!(self.body, "  br label %{id}body");
         }
         self.label(format!("{id}body"));
-        let suffix = self.loop_copy.unwrap_or("fast");
+        let suffix = self.fast_suffix.unwrap_or("fast");
         for (k, &v) in back.args.iter().enumerate() {
             let next = self.val(v);
             let _ = writeln!(
@@ -1370,7 +1669,7 @@ impl Lx<'_> {
         for w in windows(ops) {
             self.ops(start..w.range.start, None);
             start = w.range.end;
-            self.window(w);
+            self.window(w, false);
         }
         if let Some(plan) = floating {
             self.ops(start..ops.len() - 1, None);
@@ -1380,34 +1679,56 @@ impl Lx<'_> {
         self.ops(start..ops.len(), None);
     }
 
-    // A second fast path inside the outlined copy. Keep it out of the
-    // ordinary PC=53 path, including its control-word test. PC = 24 is read with the runtime's
-    // PC force ORed in (`@tcir_x87_pc_force`, as the window guard and llvm.rs x87_pc): by
-    // default PC = 24 is ignored, so the mode is never 24-bit and the general copy runs.
+    // The ordinary nearest path stays outside this outlined helper. Only
+    // retry the suffix after the last guest store if a math check fails.
     fn directed_window(&mut self, w: &Window, outputs: &[V]) {
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
             self.body,
-            "  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %dpg = zext i16 %dpf to i32\n  %dcwf = or i32 {cw}, %dpg\n  %mode = and i32 %dcwf, 3840\n  %ceil = icmp eq i32 %mode, 2048\n  %chop = icmp eq i32 %mode, 3072\n  %directed = or i1 %ceil, %chop\n  %adj = sub i32 {top}, {}\n  %room = icmp ule i32 %adj, {}\n  %use = and i1 %directed, %room\n  br i1 %use, label %single, label %general",
+            r#"  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2
+  %dpg = zext i16 %dpf to i32
+  %dcwf = or i32 {cw}, %dpg
+  %mode = and i32 %dcwf, 3840
+  %rc = and i32 %mode, 3072
+  %ceil = icmp eq i32 %rc, 2048
+  %chop = icmp eq i32 %rc, 3072
+  %directed = or i1 %ceil, %chop
+  %adj = sub i32 {top}, {}
+  %room = icmp ule i32 %adj, {}
+  %use = and i1 %directed, %room
+  br i1 %use, label %precision, label %general
+precision:
+  %idx = zext i32 {top} to i64
+  %base = getelementptr double, ptr %vst, i64 %idx
+  %pc = and i32 %mode, 768
+  %wide = icmp uge i32 %pc, 512
+  br i1 %wide, label %double, label %try24
+try24:
+  %pc24 = icmp eq i32 %pc, 0
+  br i1 %pc24, label %single, label %general"#,
             w.lower,
             w.upper - w.lower
         );
+        self.label("double".into());
+        self.directed_copy(w, outputs, &top, Precision::Double);
         self.label("single".into());
-        let _ = writeln!(
-            self.body,
-            "  %idx = zext i32 {top} to i64\n  %base = getelementptr double, ptr %vst, i64 %idx"
-        );
+        self.directed_copy(w, outputs, &top, Precision::Single);
+        self.label("general".into());
+    }
+
+    fn directed_copy(&mut self, w: &Window, outputs: &[V], top: &str, precision: Precision) {
         let mut stack = Stack {
             guard_nan: false,
-            directed: true,
+            directed: Some(precision),
             base: "%base".into(),
             delta: 0,
             slots: BTreeMap::new(),
+            inputs: None,
         };
         // FCW can change while wider values remain on the stack. Only
         // multiply directly if all incoming slots fit in 24 bits.
-        if w.upper < 8 {
+        if precision == Precision::Single && w.upper < 8 {
             let mut bits = "0".to_owned();
             for k in 0..(8 - w.upper) as u32 {
                 let v = stack.get(self, k);
@@ -1423,19 +1744,25 @@ impl Lx<'_> {
             );
             self.label("checked".into());
         }
+        let suffix = if precision == Precision::Double {
+            "wide"
+        } else {
+            "fast"
+        };
+        self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
         self.ops(w.range.clone(), Some(&mut stack));
-        stack.flush(self, Some(&top), 0);
+        stack.flush(self, Some(top), 0);
         for (i, &v) in outputs.iter().enumerate() {
             let val = self.val(v);
             let _ = writeln!(
                 self.body,
-                "  %out{i}fast = getelementptr i32, ptr %x87out, i64 {i}\n  store i32 {val}, ptr %out{i}fast, align 4"
+                "  %out{i}{suffix} = getelementptr i32, ptr %x87out, i64 {i}\n  store i32 {val}, ptr %out{i}{suffix}, align 4"
             );
         }
+        self.fast_suffix = None;
         self.fast = 0..0;
         self.body.push_str("  ret void\n");
-        self.label("general".into());
     }
 
     /// PC=24 keeps the exponent range. A product of two 24-bit operands
@@ -1449,8 +1776,10 @@ impl Lx<'_> {
         a: &str,
         b: &str,
         bounds: Option<(u8, bool)>,
+        precision: Precision,
+        exact_product: bool,
     ) -> String {
-        let mask = -(1i64 << (53 - 24));
+        let single = precision == Precision::Single;
         let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
         if !matches!(bounds, Some((_, false))) {
             let good = self.fresh("finite");
@@ -1475,7 +1804,10 @@ impl Lx<'_> {
             }
             self.label(good);
         }
-        if matches!(op, FOp::Div | FOp::DivR) {
+        if !single && exact_product {
+            return format!("{me}r");
+        }
+        if single && matches!(op, FOp::Div | FOp::DivR) {
             // As in tcir_x87, clearing the low bits is exact between
             // boundaries. At a boundary the quotient needs its residual.
             let interior = self.fresh("interior");
@@ -1485,17 +1817,14 @@ impl Lx<'_> {
             );
             self.label(interior);
         }
-        // Round upward by adding the low-bit mask to a positive value
-        // before truncating. Negative values still round toward zero.
         let _ = writeln!(
             self.body,
             "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 %ceil, {me}pos"
         );
-        if matches!(op, FOp::Add | FOp::Sub | FOp::SubR) {
-            // TwoSum, as in runtime fpu_pc::add_slow. SubR has already
-            // swapped a and b. On a boundary, correct toward zero for a
-            // negative magnitude error and away for a positive one. The
-            // one-bit adjustments have no effect between boundaries.
+        let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
+        if add {
+            // TwoSum, as in runtime fpu_pc::add_slow. Reverse operations
+            // have already exchanged a and b.
             let rhs = if op == FOp::Add {
                 b.to_owned()
             } else {
@@ -1508,8 +1837,52 @@ impl Lx<'_> {
   {me}aa = fsub double {me}r, {me}bb
   {me}da = fsub double {a}, {me}aa
   {me}db = fsub double {rhs}, {me}bb
-  {me}error = fadd double {me}da, {me}db
-  {me}ebits = bitcast double {me}error to i64
+  {me}error = fadd double {me}da, {me}db"#
+            );
+        } else if !single {
+            // Match fpu_pc::{mul_slow,div_slow}. PC=53 intermediates can
+            // have 53 significant bits even when every input was an f32.
+            self.declare("declare double @llvm.fma.f64(double, double, double)".into());
+            let _ = writeln!(self.body, "  {me}neg = fneg double {me}r");
+            if op == FOp::Mul {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}error = call double @llvm.fma.f64(double {a}, double {b}, double {me}neg)"
+                );
+            } else {
+                // The signed remainder has the opposite sign to the
+                // quotient error for a negative divisor. round_cw keeps
+                // either signed zero, including underflow to zero.
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}rem = call double @llvm.fma.f64(double {me}neg, double {b}, double {a})
+  {me}minus = fcmp olt double {b}, 0.0
+  {me}flip = fneg double {me}rem
+  {me}res = select i1 {me}minus, double {me}flip, double {me}rem
+  {me}error = select i1 {me}zero, double 0.0, double {me}res"#
+                );
+            }
+        }
+        if !single {
+            // PC=53 is always on a precision boundary. Rounding up
+            // changes the result iff its residual is positive. Truncation
+            // changes it iff the residual opposes the result's sign.
+            // Use one ordered test so either signed zero leaves it alone.
+            let _ = writeln!(
+                self.body,
+                r#"  {me}ebits = bitcast double {me}error to i64
+  {me}sign = and i64 {me}bits, -9223372036854775808
+  {me}negate = select i1 %ceil, i64 -9223372036854775808, i64 {me}sign
+  {me}adjbits = xor i64 {me}ebits, {me}negate
+  {me}delta = bitcast i64 {me}adjbits to double
+  {me}change = fcmp olt double {me}delta, 0.0
+  {me}step = select i1 {me}away, i64 1, i64 -1
+  {me}offset = select i1 {me}change, i64 {me}step, i64 0"#
+            );
+        } else if add {
+            let _ = writeln!(
+                self.body,
+                r#"  {me}ebits = bitcast double {me}error to i64
   {me}sign = and i64 {me}bits, -9223372036854775808
   {me}relative = xor i64 {me}sign, {me}ebits
   {me}delta = bitcast i64 {me}relative to double
@@ -1525,10 +1898,15 @@ impl Lx<'_> {
                 "  {me}offset = select i1 {me}away, i64 536870911, i64 0"
             );
         }
-        let _ = writeln!(
-            self.body,
-            "  {me}rounded = add i64 {me}bits, {me}offset\n  {me}high = and i64 {me}rounded, {mask}\n  {me}cut = bitcast i64 {me}high to double"
-        );
+        let _ = writeln!(self.body, "  {me}rounded = add i64 {me}bits, {me}offset");
+        if single {
+            let _ = writeln!(
+                self.body,
+                "  {me}high = and i64 {me}rounded, -536870912\n  {me}cut = bitcast i64 {me}high to double"
+            );
+        } else {
+            let _ = writeln!(self.body, "  {me}cut = bitcast i64 {me}rounded to double");
+        }
         format!("{me}cut")
     }
 
@@ -1571,10 +1949,11 @@ impl Lx<'_> {
         );
         Stack {
             guard_nan: false,
-            directed: false,
+            directed: None,
             base: format!("%{id}base"),
             delta: 0,
             slots: BTreeMap::new(),
+            inputs: None,
         }
     }
 
@@ -1658,16 +2037,17 @@ entry:
         Some(())
     }
 
-    fn window(&mut self, w: Window) {
+    fn window(&mut self, w: Window, prefix: bool) {
         let id = self.fresh("x87");
         let name = format!("x87_slow_{:x}_{id}", self.r.pc);
         let mut args = String::from("ptr %st, ptr %mem, ptr %vs, ptr %vst");
-        // The XMM registers are locals this function alone addresses, so
-        // LLVM keeps them in registers. An outlined copy that uses them
-        // works on the CPU's slots: filled before the call, read back after.
-        let xmm = self.vmask & 0xff;
-        let direct =
-            xmm != 0 && ops_mask(self.r.blocks[self.bi].ops[w.range.clone()].iter()) & 0xff != 0;
+        // An outlined copy uses the CPU's XMM slots. Copy only the
+        // caller's locals around the call. A caller already using the
+        // CPU slots has no locals and stays in direct mode afterward.
+        let saved = self.vmask;
+        let xmm = saved & 0xff;
+        let direct = saved & (TC_DIRECT_XMM | 0xff) != 0
+            && ops_mask(self.r.blocks[self.bi].ops[w.range.clone()].iter()) & 0xff != 0;
         if direct {
             args += ", ptr %xmmb";
             self.vmask |= TC_DIRECT_XMM;
@@ -1684,16 +2064,48 @@ entry:
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
         let mut exact = w.range.clone();
+        if !prefix && !direct {
+            let parts = prefixes(&self.r.blocks[self.bi].ops, exact.clone());
+            // Each child returns any cross-window SSA values through the
+            // same scratch buffer. If the caller has no outputs of its own,
+            // make the buffer local to this helper.
+            if w.outputs.is_empty()
+                && let Some(n) = parts.iter().map(|p| p.outputs.len()).max()
+                && n != 0
+            {
+                let _ = writeln!(self.body, "  %x87out = alloca [{n} x i32], align 4");
+            }
+            for part in parts {
+                self.ops(exact.start..part.range.start, None);
+                exact.start = part.range.end;
+                self.window(part, true);
+            }
+        }
+        let mut inline = prefix;
         if let Some(tail) = w.directed_suffix(&self.r.blocks[self.bi].ops) {
+            // A guest may keep directed rounding active for a whole loop.
+            // Expose short copies so LLVM can forward TOP and the stack
+            // slots across the guard. Leave larger retries out of line.
+            inline |= self.r.blocks[self.bi].ops[exact.clone()]
+                .iter()
+                .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
+                .take(5)
+                .count()
+                <= 4;
             self.ops(exact.start..tail.range.start, None);
             self.directed_window(&tail, &w.outputs);
             exact.start = tail.range.start;
         }
         self.ops(exact, None);
-        self.vmask &= !TC_DIRECT_XMM;
+        self.vmask = saved;
+        let attr = if inline {
+            "alwaysinline"
+        } else {
+            "noinline cold"
+        };
         let _ = writeln!(
             self.slow,
-            "define internal void @{name}({args}) noinline cold {{\nentry:\n{}",
+            "define internal void @{name}({args}) {attr} {{\nentry:\n{}",
             self.body
         );
         self.body = body;
@@ -1706,6 +2118,18 @@ entry:
             );
         }
         self.slow.push_str("  ret void\n}\n\n");
+
+        if prefix {
+            let _ = writeln!(self.body, "  call void @{name}({args})");
+            for (i, &v) in w.outputs.iter().enumerate() {
+                let val = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  %{id}p{i} = getelementptr i32, ptr %x87out, i64 {i}\n  {val} = load i32, ptr %{id}p{i}, align 4"
+                );
+            }
+            return;
+        }
 
         let top = self.window_guard(&w, &id);
         if direct {
@@ -1723,6 +2147,29 @@ entry:
         }
         let _ = writeln!(self.body, "  br label %{id}end");
         let mut stack = self.window_stack(&id, &top);
+        let mut ordered = None;
+        if let Some(plan) = reuse::Plan::analyze(self, &w, &id) {
+            plan.guard(self, &id);
+            // Alias, wrap, or concurrent writers: retain every original
+            // access and the same fast arithmetic under the TOP/FCW guard.
+            self.label(format!("{id}ordered"));
+            let mut original = Stack {
+                base: stack.base.clone(),
+                ..Stack::default()
+            };
+            self.fast = w.range.clone();
+            self.fast_suffix = Some("ordered");
+            self.preserve_accesses = true;
+            self.ops(w.range.clone(), Some(&mut original));
+            self.preserve_accesses = false;
+            self.fast_suffix = None;
+            self.fast = 0..0;
+            original.flush(self, Some(&top), 0);
+            ordered = Some(self.cur.clone());
+            let _ = writeln!(self.body, "  br label %{id}end");
+            self.label(format!("{id}cached"));
+            stack.inputs = Some(plan);
+        }
         self.fast = w.range.clone();
         self.ops(w.range, Some(&mut stack));
         self.fast = 0..0;
@@ -1732,9 +2179,12 @@ entry:
         self.label(format!("{id}end"));
         for (i, v) in w.outputs.into_iter().enumerate() {
             let val = self.val(v);
+            let third = ordered
+                .as_ref()
+                .map_or_else(String::new, |label| format!(", [ {val}ordered, %{label} ]"));
             let _ = writeln!(
                 self.body,
-                "  {val} = phi i32 [ {val}fast, %{fast} ], [ %{id}out{i}, %{id}slow ]"
+                "  {val} = phi i32 [ {val}fast, %{fast} ], [ %{id}out{i}, %{id}slow ]{third}"
             );
         }
     }
@@ -1761,16 +2211,24 @@ entry:
                 if let Some(value) = self.forwarded_load(i) {
                     return value;
                 }
-                let p = self.guest_ptr(a, me, true);
+                let p = if let Some(plan) = &mut st.inputs {
+                    if let Some(saved) = plan.previous(a, me) {
+                        return saved;
+                    }
+                    plan.pointer(self, a, me)
+                } else {
+                    self.guest_ptr(a, me, true)
+                };
                 let vol = self.guest_volatile();
+                let alias = self.stack_alias(a);
                 let _ = writeln!(
                     self.body,
-                    "  {me}src = load {vol}double, ptr {p}, align 1, !tbaa !4"
+                    "  {me}src = load {vol}double, ptr {p}, align 1, !tbaa !4{alias}"
                 );
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
-                if st.directed {
+                if st.directed == Some(Precision::Single) {
                     // FILD preserves the full integer regardless of PC.
                     // The 48-bit product bound needs a 24-bit input.
                     let narrow = self.fresh("narrow");
@@ -1807,6 +2265,33 @@ entry:
             "  {me}quiet = call double @llvm.canonicalize.f64(double {value})"
         );
         format!("{me}quiet")
+    }
+
+    // The same addend can come back with its sign flipped by FCHS.
+    // When it is a NaN, resolve ties with the x87 rule. Test the
+    // addend alone so the branch is independent of the carried sum.
+    fn absolute_add(&mut self, me: &str, sum: &str, term: &str) {
+        let from = self.cur.clone();
+        let nan = self.fresh("addnan");
+        let end = self.fresh("addend");
+        let _ = writeln!(
+            self.body,
+            r#"  {me}add = call double asm "addsd $2, $0", "=x,0,x"(double {sum}, double {term}) willreturn memory(none)
+  {me}ord = fcmp ord double {term}, {term}
+  br i1 {me}ord, label %{end}, label %{nan}, !prof !5"#
+        );
+        self.label(nan.clone());
+        // FLD quieted the memory operand before comparing payloads.
+        let q = self.quiet64(me, sum);
+        let _ = writeln!(
+            self.body,
+            "  {me}sa = bitcast double {q} to i64\n  {me}sb = bitcast double {term} to i64\n  {me}fix = call i64 @tcir_x87_nan(i64 {me}sa, i64 {me}sb)\n  {me}fixed = bitcast i64 {me}fix to double\n  br label %{end}"
+        );
+        self.label(end);
+        let _ = writeln!(
+            self.body,
+            "  {me}r = phi double [ {me}add, %{from} ], [ {me}fixed, %{nan} ]"
+        );
     }
 
     /// FCOM m64 followed by a conditional FSTP ST(0), FLD m64 often
@@ -1881,7 +2366,7 @@ entry:
                     _ => FSrc::St(a),
                 };
                 let v = self.fast_src(st, src, me, i);
-                let state = if st.directed
+                let state = if st.directed.is_some()
                     && let Some(n) = st.single(src)
                 {
                     Slot::Single(n)
@@ -1918,17 +2403,22 @@ entry:
                 if state == Slot::QuietOnRead {
                     st.set(0, v.clone());
                 }
-                let p = self.guest_ptr(a, me, true);
+                let p = if let Some(plan) = &st.inputs {
+                    plan.pointer(self, a, me)
+                } else {
+                    self.guest_ptr(a, me, true)
+                };
                 let vol = self.guest_volatile();
+                let alias = self.stack_alias(a);
                 let _ = writeln!(
                     self.body,
-                    "  store {vol}double {v}, ptr {p}, align 1, !tbaa !4"
+                    "  store {vol}double {v}, ptr {p}, align 1, !tbaa !4{alias}"
                 );
             }
             X87::St0F32 => {
                 let v = st.get(self, 0);
                 let _ = writeln!(self.body, "  {me}f = fptrunc double {v} to float");
-                if st.directed {
+                if st.directed.is_some() {
                     // Handle overflow and the single subnormal range too.
                     // As in fpu_pc::f32_slow, correct an inexact cast by
                     // one float if it rounded in the wrong direction.
@@ -1961,7 +2451,7 @@ entry:
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
                 let v = st.get(self, 0);
-                let input = if st.directed {
+                let input = if st.directed.is_some() {
                     IntInput::Directed(&v)
                 } else {
                     IntInput::Nearest(&v)
@@ -1972,48 +2462,158 @@ entry:
                 // In default f64 mode the payload of a NaN result is
                 // chosen by the host. Quiet it when it becomes visible,
                 // keeping the extra operation off the FLD dependency chain.
-                let (mut a, state) = st.operand(self, d);
-                let mut b = match src {
-                    FSrc::St(k) if k == d => a.clone(),
-                    // The destination already requires quieting before
-                    // observation. A second FLD need not be quieted just
-                    // to feed it. Its own slot still carries that check.
-                    FSrc::St(k) if state == Slot::QuietOnRead => st.operand(self, k).0,
-                    _ => self.fast_src(st, src, me, i),
-                };
-                if matches!(op, FOp::SubR | FOp::DivR) {
-                    std::mem::swap(&mut a, &mut b);
-                }
+                let (mut a, mut state) = st.operand(self, d);
                 let ins = match op {
                     FOp::Add => "fadd",
                     FOp::Sub | FOp::SubR => "fsub",
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                if self.native_stores
-                    && !st.directed
+                let sqrt_input = (i < self.native_sqrt
+                    || (self.native_branch_sqrt && self.bi == 0))
+                    && state == Slot::QuietOnRead
+                    && matches!(src, FSrc::Mem64(_));
+                if sqrt_input
+                    && st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
-                    && matches!(
-                        following(&self.r.blocks[self.bi].ops, i).next(),
-                        Some(Op::X87(X87::StoreF64(_)))
-                    )
+                    && !matches!(op, FOp::SubR | FOp::DivR)
+                    && let FSrc::Mem64(addr) = src
+                    && self.fold_x87_read(i, addr)
                 {
-                    // Plain fmul may return an unquieted SNaN for x * 1.
-                    // SSE2 always quiets it, so the following store and
-                    // arithmetic need no separate canonicalize operation.
+                    // A register-only asm operand forces a separate load.
+                    // Let the SSE2 instruction read the unaligned double.
+                    let p = self.guest_ptr(addr, me, true);
                     let op = &ins[1..];
                     let _ = writeln!(
                         self.body,
-                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,x"(double {a}, double {b})"#
+                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,*m"(double {a}, ptr elementtype(double) align 1 {p}) memory(argmem: read)"#
                     );
                     st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
                     return;
                 }
+                if self.native_stores
+                    && st.directed.is_none()
+                    && !st.guard_nan
+                    && let FSrc::St(k) = src
+                    && absolute_sum(&self.r.blocks[self.bi].ops, i).is_some()
+                {
+                    let term = st.get(self, k);
+                    self.absolute_add(me, &a, &term);
+                    st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
+                    return;
+                }
+                let mut b = match src {
+                    FSrc::St(k) if k == d => a.clone(),
+                    // The destination already requires quieting before
+                    // observation. A second FLD need not be quieted just
+                    // to feed it. Its own slot still carries that check.
+                    FSrc::St(k) if state == Slot::QuietOnRead => st.operand(self, k).0,
+                    // FADDP can carry an FLD's deferred quieting into an
+                    // accumulator. Keep the original obligation on ST(0)
+                    // too, since the popped slot can be observed on exit.
+                    FSrc::St(0)
+                        if d != 0
+                            && op == FOp::Add
+                            && st.directed.is_none()
+                            && !st.guard_nan
+                            // In a one-term dot loop the flush would put
+                            // canonicalize on the carried sum every trip.
+                            // Quiet the independent product instead.
+                            && (self.fixed_tops.is_empty()
+                                || !reduce::x87_dot(&self.r.blocks[self.bi].ops, self.bi as B))
+                            && matches!(
+                                following(&self.r.blocks[self.bi].ops, i).next(),
+                                Some(Op::X87(X87::Pop))
+                            ) =>
+                    {
+                        let (term, pending) = st.operand(self, 0);
+                        if pending == Slot::QuietOnRead {
+                            state = pending;
+                        }
+                        term
+                    }
+                    _ => self.fast_src(st, src, me, i),
+                };
+                if matches!(op, FOp::SubR | FOp::DivR) {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                // Chained updates already have a native lowering that keeps
+                // intermediate results available to their following uses.
+                let sums = self.native_sums && !self.native_stores;
+                let sum = sums && sum_field(&self.r.blocks[self.bi].ops, i).is_some();
+                let difference = sums
+                    && op == FOp::Sub
+                    && matches!(src, FSrc::St(_))
+                    && state == Slot::QuietOnRead;
+                // After the intermediate stores have been removed, the
+                // final FSTP feeds the next trip. Let ADDSD quiet its own
+                // result instead of adding a multiply to that dependency.
+                let reduction = self.native_sse
+                    && state == Slot::QuietOnRead
+                    && op == FOp::Add
+                    && matches!(src, FSrc::St(1))
+                    && self.reducing_f64(i);
+                // FLD ST(0) reads the pending sum just like a store.
+                // Quiet it in the add so both consumers can use it.
+                let duplicate = self.native_stores
+                    && state == Slot::QuietOnRead
+                    && op == FOp::Add
+                    && matches!(
+                        following(&self.r.blocks[self.bi].ops, i).next(),
+                        Some(Op::X87(X87::PushSt(0)))
+                    );
+                let stored =
+                    if self.native_branch_sqrt && d == 1 && op == FOp::Add && src == FSrc::St(0) {
+                        // FADDP followed by FST writes the result from ST(1).
+                        let mut uses = following(&self.r.blocks[self.bi].ops, i);
+                        matches!(uses.next(), Some(Op::X87(X87::Pop)))
+                            && matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
+                    } else {
+                        d == 0
+                            && (self.native_branch_sqrt || self.native_stores || reduction)
+                            && matches!(
+                                following(&self.r.blocks[self.bi].ops, i).next(),
+                                Some(Op::X87(X87::StoreF64(_)))
+                            )
+                    };
+                if st.directed.is_none()
+                    && !st.guard_nan
+                    && ((d == 0 && (sqrt_input || duplicate || sum || difference)) || stored)
+                {
+                    if sum {
+                        // Commute this addition so the accumulated value stays
+                        // in its register on the loop backedge. In default
+                        // f64 mode either NaN may supply the quiet result's
+                        // payload and sign when both operands are NaNs
+                        // (see runtime/src/sse.rs).
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    // Plain fmul may return an unquieted SNaN for x * 1.
+                    // SSE2 always quiets it, so the following store and
+                    // arithmetic need no separate canonicalize operation.
+                    // These single register operations always return and
+                    // cannot observe guest memory. LLVM can then promote
+                    // accumulators across them, even in large loop bodies.
+                    let op = &ins[1..];
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,x"(double {a}, double {b}) willreturn memory(none)"#
+                    );
+                    st.slots
+                        .insert(st.delta + d as i32, (format!("{me}r"), Slot::Quiet));
+                    return;
+                }
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
-                let result = if st.directed {
+                let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
-                    let value = self.directed_result(me, op, &a, &b, bounds);
+                    // Only two raw f32 operands are known to have a product
+                    // representable in f64, irrespective of precision.
+                    let exact_product = op == FOp::Mul
+                        && st.single(FSrc::St(d)) == Some(0)
+                        && st.single(src) == Some(0);
+                    let value =
+                        self.directed_result(me, op, &a, &b, bounds, precision, exact_product);
                     if let Some((n, _)) = bounds {
                         st.slots
                             .insert(st.delta + d as i32, (value, Slot::Single(n)));
@@ -2075,6 +2675,14 @@ entry:
                 };
                 let a = st.get(self, 0);
                 let b = self.fast_src(st, src, me, i);
+                let a = if let Some(step) = self.extremum
+                    && let Some(merged) = step.fold(&mut self.body, &a, &b)
+                {
+                    st.set(0, merged.clone());
+                    merged
+                } else {
+                    a
+                };
                 // Quieting cannot change a comparison outcome, including
                 // unordered. Match the FLD value so the ordered comparison
                 // and select can become a single MAXSD or MINSD.

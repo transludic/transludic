@@ -314,7 +314,8 @@ pub(super) struct SelfLoop {
 // Keep the native stack cost per guest frame small even for deep recursion.
 const FRAMES: usize = 64;
 
-pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
+pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<SelfLoop> {
+    let mut helper = false;
     let mut plan = None;
     let mut sites = Vec::new();
     let mut dead_flags = true;
@@ -347,13 +348,26 @@ pub(super) fn self_loop(r: &Region, entry: usize) -> Option<SelfLoop> {
                         dead_flags,
                     });
                 }
+                // An inlined integer leaf with only RET exits cannot
+                // observe private depth. Its call still checks the logical
+                // depth and can return to an older recursive frame.
+                Op::Call(c)
+                    if c.cont.is_some()
+                        && matches!(b.ops[c.exit.pc as usize], Op::Const(pc)
+                            if pc != r.pc && pc != c.exit.next && leaves.iter().any(|l|
+                                l.pc == pc && vec_mask(l) == 0 && leaf::inline_return(l))) =>
+                {
+                    helper = true;
+                }
                 // No operation may inspect the Context or exit to a helper
                 // while the logical depth and registers are private.
                 _ => return None,
             }
         }
     }
-    plan
+    // A redirected helper return can resume the one continuation
+    // below. Leave several possible destinations to ordinary calls.
+    plan.filter(|p| !helper || !p.multiple)
 }
 
 impl SelfLoop {
@@ -419,6 +433,40 @@ impl SelfLoop {
             lx.label(looped);
         }
         lx.edge(self.entry, args.into());
+    }
+
+    /// A leaf returned to a PC other than its own continuation. The
+    /// caller is unwinding, but the parent of this activation may still
+    /// recognize the PC. Reproduce finish(EXIT_UNWIND) before resuming
+    /// that parent, with the leaf's committed registers and flags.
+    pub(super) fn leaf_redirect(self, lx: &mut Lx<'_>, me: &str) {
+        assert!(!self.multiple);
+        let (resume, leave) = (lx.fresh("ancestor"), lx.fresh("leave"));
+        let _ = writeln!(
+            lx.body,
+            "  {me}pending = icmp ne i32 {me}depth, %outer
+  {me}ancestor = icmp eq i32 {me}r, {}
+  {me}resume = and i1 {me}pending, {me}ancestor
+  br i1 {me}resume, label %{resume}, label %{leave}",
+            self.next
+        );
+        lx.label(resume);
+        lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+        let _ = writeln!(
+            lx.body,
+            "  store i32 {me}depth, ptr %depth_ptr, align 4, !tbaa !9
+  {me}mark = call i32 @tcir_finish(ptr %st, i32 {}, i64 {})
+  store i32 %outer, ptr %depth_ptr, align 4, !tbaa !9
+  {me}parent = sub nuw i32 {me}depth, 1
+  store i32 {me}parent, ptr %active, align 4",
+            lx.r.pc,
+            ((EXIT_UNWIND as u64) << 32) | self.next as u32 as u64
+        );
+        let args = (0..NP as u32)
+            .map(|k| lx.load_state(param_off(k)))
+            .collect();
+        lx.edge(self.cont, args);
+        lx.label(leave);
     }
 
     pub(super) fn resume(self, lx: &mut Lx<'_>, x: &Exit) {

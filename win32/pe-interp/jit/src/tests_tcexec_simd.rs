@@ -808,6 +808,84 @@ fn tc_mixed_xmm_locals() {
     }
 }
 
+#[test]
+fn tc_xmm_paths() {
+    for (join, enter, looped) in [
+        (false, 0, false),
+        (false, 1, false),
+        (false, 2, false),
+        (true, 0, false),
+        (false, 0, true),
+    ] {
+        let mut f = fun(
+            "x87 fallback call changes XMM registers",
+            Box::new(move |a| {
+                let mut sse = a.create_label();
+                let mut done = a.create_label();
+                a.fldz()?;
+                a.test(ebx, 1)?;
+                a.jz(sse)?;
+                a.call((CODE + SPAN) as u64)?;
+                if join {
+                    a.jmp(done)?;
+                } else {
+                    a.fstp(dword_ptr(edi))?;
+                    a.ret()?;
+                }
+                a.set_label(&mut sse)?;
+                let mut again = a.create_label();
+                if looped {
+                    a.mov(ecx, 3)?;
+                    a.set_label(&mut again)?;
+                }
+                a.fld1()?;
+                a.movaps(xmm2, xmm0)?;
+                a.fstp(dword_ptr(edi + 8))?;
+                a.movaps(xmm3, xmm2)?;
+                if looped {
+                    a.dec(ecx)?;
+                    a.jnz(again)?;
+                }
+                a.set_label(&mut done)?;
+                a.fstp(dword_ptr(edi))?;
+                a.ret()
+            }),
+            vec![Box::new(|a| {
+                a.movaps(xmm2, xmm1)?;
+                a.ret()
+            })],
+        );
+        f.enter = enter;
+        for native in [false, cfg!(target_arch = "x86_64")] {
+            check_target(
+                "tc_xmm_paths",
+                std::slice::from_ref(&f),
+                16,
+                &Hooks::none(),
+                // Keep the loop in the ordinary multi-entry graph.
+                looped,
+                native,
+                |ll| {
+                    assert_eq!(ll.contains("label %b0, label %resume, !prof !5"), !join);
+                    assert_eq!(ll.contains("%vx = alloca"), join || looped);
+                    if !looped {
+                        assert!(ll.contains("ptr %vst, ptr %xmmb"));
+                    }
+                    let branch = ll
+                        .split_once("\nb1:\n")
+                        .unwrap()
+                        .1
+                        .split_once("\nb2:\n")
+                        .unwrap()
+                        .0;
+                    assert!(branch.contains("call i32 @tcc_"), "{branch}");
+                    assert_eq!(branch.contains("ptr %xmmb"), join);
+                },
+            );
+        }
+    }
+}
+
 /// Singles at the conversions' edges: ties (to even), the largest below 2^31, 2^31, -2^31
 /// (itself the integer indefinite), just below it, the largest with a fraction, NaNs,
 /// infinities, a denormal, -0.

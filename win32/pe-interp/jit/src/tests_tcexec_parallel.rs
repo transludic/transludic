@@ -81,11 +81,29 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
+                    if matches!(mode, "%ext_parallel" | "%dot_parallel") {
+                        assert!(
+                            serial
+                                .strip_prefix('b')
+                                .is_some_and(|s| s.parse::<usize>().is_ok())
+                        );
+                        assert_eq!(parallel, "other");
+                        let kind = if mode == "%ext_parallel" {
+                            "extrema"
+                        } else {
+                            "dot"
+                        };
+                        break (kind, serial.to_string(), parallel.to_string());
+                    }
                     // The names the emitters give the two copies.
                     let kind = [
                         ("range", "_serial", "_ordinary"),
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
+                        ("copy", "read", "done"),
+                        ("window", "cached", "ordered"),
+                        ("frame", "_scoped", "_ordered"),
+                        ("product", "linear", "ordered"),
                     ]
                     .into_iter()
                     .find(|(_, s, p)| {
@@ -130,6 +148,17 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
                     s.between(&fast, &format!("{fast}backdone")),
                     s.between(&s.parallel, &fast),
                 )
+            }
+            "window" => {
+                let end = s.serial.strip_suffix("cached").unwrap().to_string() + "end";
+                (
+                    s.between(&s.serial, &end),
+                    s.between(&s.parallel, &s.serial),
+                )
+            }
+            "product" => {
+                let copy = |l: &str| s.between(l, &format!("{l}done"));
+                (copy(&s.serial), copy(&s.parallel))
             }
             "x87" => {
                 let copy =
