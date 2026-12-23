@@ -446,12 +446,29 @@ impl Lx<'_> {
     /// A redirected return or a resumed x87 window needs the real CPU.
     /// The callee has already published its secondary outputs. Preserved
     /// inputs need writing only if they were pending at the call.
-    pub(super) fn flush_call(&mut self, c: &Call, fast: Option<Site>, args: &[String]) {
+    pub(super) fn flush_call(
+        &mut self,
+        c: &Call,
+        fast: Option<Site>,
+        inline: Option<&Region>,
+        args: &[String],
+    ) {
         if let Some(site) = fast {
             let sig = site.signature;
             self.commit_masked(&c.exit.state, !(sig.outputs | sig.local()));
             for k in [sig.result, 6] {
                 self.store_state(param_off(k), &args[k as usize]);
+            }
+        } else if let Some(summary) = inline.and_then(|r| self.summaries?.get(&r.pc)) {
+            // An inlined call wrote into a private frame. Both a denied
+            // call and a redirected return carry the caller's pending
+            // inputs. A return can also carry new values in any output.
+            let pending = self.dirty | changed_args(&self.r.blocks[self.bi], &c.exit.state);
+            let writes = pending | summary.may | (1 << 6) | (1 << P_FLAGS);
+            for (k, arg) in args.iter().enumerate() {
+                if writes & (1 << k) != 0 {
+                    self.store_state(param_off(k as u32), arg);
+                }
             }
         } else {
             self.flush_regs(args);

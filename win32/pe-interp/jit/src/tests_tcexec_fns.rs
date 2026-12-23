@@ -6660,9 +6660,65 @@ fn tc_cached_leaf() {
     }
 }
 
-/// A linked direct call runs at caller depth + 1. A blocked call preserves
-/// the pre-call flags, a primary entry clears them, and even a redirected
-/// return to the expected PC must process EXIT_UNWIND.
+#[test]
+fn tc_linked_private_unwind() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.mov(edi, 0x12345678)?;
+            a.stc()?;
+            a.call(TARGET as u64)?;
+            a.add(eax, edi)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            a.add(ebx, edx)?;
+            a.mov(dword_ptr(esp), DATA)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, leaf];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let (ir, _) = llvm::module_tc_linked(
+        &regions[0],
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &plan,
+    );
+    let (_, after) = ir.split_once("call i64 @t_1200").unwrap();
+    assert!(after.lines().next().unwrap().contains("ptr %leaf_regs"));
+    // EBX, EDI, ESP and flags are pending. All other registers stay clean.
+    let (unwind, _) = after.split_once("ret i64").unwrap();
+    assert_eq!(unwind.matches("store i32 ").count(), 4, "{unwind}");
+    let Some(m) = load_modules(
+        &[&ir, &stubs(&BTreeSet::new())],
+        "tc_linked_private_unwind",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for limit in [2, 3] {
+        unsafe { *m.limit = limit };
+        for v in WVALS {
+            let end = if limit == 2 { TARGET } else { DATA };
+            assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                ctx.cpu.regs.ebx = v;
+                ctx.cpu.regs.edx = 3;
+            }));
+        }
+    }
+}
+
 #[test]
 fn tc_linked_registers() {
     let _serial = crate::tests_exec::serial();
@@ -6716,7 +6772,9 @@ fn tc_linked_registers() {
     let emit =
         |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
     let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
-    let (_, after) = caller.split_once("call { i32, i32 } @t_1200_fast(").unwrap();
+    let (_, after) = caller
+        .split_once("call { i32, i32 } @t_1200_fast(")
+        .unwrap();
     // On a redirect EDI is pending, EAX and ESP are returned locally.
     // EBX and flags are already committed by the callee. No clean
     // preserved input should be kept live just to write it back here.
@@ -6814,6 +6872,9 @@ fn tc_linked_stack_arguments() {
     }
 }
 
+/// A linked direct call runs at caller depth + 1. A blocked call preserves
+/// the pre-call flags, a primary entry clears them, and even a redirected
+/// return to the expected PC must process EXIT_UNWIND.
 #[test]
 fn tc_linked_primary() {
     let _serial = crate::tests_exec::serial();
