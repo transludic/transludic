@@ -608,6 +608,18 @@ pub(super) struct Loop {
     pub(super) scope: Option<StackScope>,
 }
 
+impl Loop {
+    pub(super) fn stream_phi(&self, out: &mut String, bi: usize) {
+        if matches!(self.bounds, Bounds::Counted(_)) {
+            let tag = format!("b{bi}_stream");
+            let _ = writeln!(
+                out,
+                "  %{tag}offset = phi i64 [ 0, %{tag}entry ], [ %{tag}next, %{tag}step ]"
+            );
+        }
+    }
+}
+
 enum Version {
     Original,
     Reuse { ordinary: B },

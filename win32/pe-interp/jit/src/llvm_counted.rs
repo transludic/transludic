@@ -245,7 +245,18 @@ pub(super) fn plan(r: &Region, i: usize, entry: usize, decls: &mut Vec<String>) 
 
 impl Counted {
     pub(super) fn guard(self, l: &mut Lx<'_>, e: &Edge) {
+        // Use named predecessors for the shared byte offset PHI, even if
+        // guard lowering has already split the incoming guest block.
+        let tag = format!("b{}_stream", e.to);
+        let label = if l.bi == self.pred { "entry" } else { "step" };
+        let _ = writeln!(l.body, "  br label %{tag}{label}");
+        l.label(format!("{tag}{label}"));
         if l.bi != self.pred {
+            let _ = writeln!(
+                l.body,
+                "  %{tag}next = add i64 %{tag}offset, {}",
+                self.stride
+            );
             return;
         }
         let [(x, lx), (y, ly)] = self.streams;
@@ -253,7 +264,6 @@ impl Counted {
         let b = l.val(e.args[y as usize]);
         let slot = l.val(e.args[self.counter.0 as usize]);
         let count = l.val(self.trips);
-        let tag = format!("b{}_stream", e.to);
         l.declare("declare i32 @llvm.umin.i32(i32, i32)".into());
         l.declare("declare i32 @llvm.umax.i32(i32, i32)".into());
         // In modular arithmetic, [slot,slot+4) intersects a range of n
@@ -281,7 +291,9 @@ impl Counted {
   %{tag}end = add i64 %{tag}start, %{tag}bytes
   %{tag}fits = icmp ule i64 %{tag}end, 4294967296
   %{tag}safe = and i1 %{tag}apart, %{tag}fits
-  %b{}_separate = and i1 %{tag}safe, %{tag}ok",
+  %b{}_separate = and i1 %{tag}safe, %{tag}ok
+  %{tag}first{x} = zext i32 {a} to i64
+  %{tag}first{y} = zext i32 {b} to i64",
             self.stride,
             self.counter.1.wrapping_add(3),
             e.to
@@ -301,8 +313,18 @@ impl Counted {
         format!(", !{kind} !{}", self.scope.list)
     }
     pub(in super::super) fn bases(self, l: &mut Lx<'_>) {
+        // Every span includes its base (lo <= 0 <= hi). The fit proof
+        // therefore covers the base of each executed trip as well as
+        // each access. The final register updates can still wrap. Keep
+        // those and the ordered copy in the original guest arithmetic.
+        let bi = l.bi;
         for (k, _) in self.streams {
-            l.linear_base(k);
+            l.linear_bases |= 1 << k;
+            let _ = writeln!(
+                l.body,
+                "  %b{bi}_base{k}z = add nuw i64 %b{bi}_streamfirst{k}, %b{bi}_streamoffset
+  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+            );
         }
     }
 }

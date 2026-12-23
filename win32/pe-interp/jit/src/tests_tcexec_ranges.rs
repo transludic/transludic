@@ -2177,7 +2177,12 @@ fn counted_dot_with_spilled_trip_count() {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("call void @x87_commit_slots6("), resume);
                 assert_eq!(hot.contains("streamapart"), !other_delta && !overwrite);
+                assert_eq!(
+                    hot.contains("streamoffset = phi i64"),
+                    !other_delta && !overwrite
+                );
                 if !other_delta && !overwrite {
+                    assert_eq!(hot.matches("z = add nuw i64 %b").count(), 2);
                     assert!(hot.contains("!alias.scope"));
                     assert!(hot.contains("!noalias"));
                     assert!(hot.contains("load volatile i32"));
