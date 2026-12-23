@@ -1040,7 +1040,7 @@ pub(super) struct Fixed {
 
 impl Fixed {
     /// Taken BrIf edges handled by resume_windows leave this fixed copy.
-    fn resumes(&self, from: usize, to: B) -> bool {
+    pub(super) fn resumes(&self, from: usize, to: B) -> bool {
         self.resume.get(from).is_some_and(|v| v.contains(&to))
     }
 

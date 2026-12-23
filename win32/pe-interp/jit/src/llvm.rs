@@ -274,6 +274,7 @@ struct Lx<'a> {
     rows: std::collections::BTreeMap<V, (usize, i32)>,
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
+    ebp_frame: Option<ranges::EbpFrame>,
     stack_scope: Option<ranges::StackScope>,
     aligned: Option<(ranges::Aligned, ranges::StackScope)>,
     ordered_leaf: Option<u32>,
@@ -5475,6 +5476,12 @@ windows:"#,
     };
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
+    let ebp_frames = match mode {
+        EntryMode::Fixed(plan, end) if loops.iter().flatten().any(ranges::Loop::counted_dot) => {
+            ranges::ebp_frames(r, plan, end, &loops)
+        }
+        _ => Vec::new(),
+    };
     // Repeated two-limb divides can fault, so they need the actual CPU
     // even when inlined. Avoid round trips through the x87 locals in
     // integer stretches. Fixed and private plans keep their own protocol.
@@ -5595,6 +5602,7 @@ windows:"#,
             rows: Default::default(),
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
+            ebp_frame: ebp_frames.get(bi).copied().flatten(),
             aligned,
             ordered_leaf,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),

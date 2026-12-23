@@ -2502,6 +2502,148 @@ fn spilled_matrix_rows() {
     }
 }
 
+fn memory_countdown(
+    a: &mut CodeAssembler,
+    saved: i32,
+    other_delta: bool,
+    overwrite: bool,
+    bias: i32,
+) -> Result<(), iced_x86::IcedError> {
+    let mut reload = a.create_label();
+    let mut again = a.create_label();
+    a.mov(edi, dword_ptr(ebp + bias - 44))?;
+    a.mov(ebx, edx)?;
+    a.sub(ebx, esi)?;
+    a.mov(dword_ptr(ebp + bias - 36), edi)?;
+    a.lea(ecx, ptr(edx + 36))?;
+    a.lea(eax, ptr(esi + 32))?;
+    a.mov(
+        dword_ptr(ebp + bias + saved),
+        if other_delta { edi } else { ebx },
+    )?;
+    a.jmp(again)?;
+    a.set_label(&mut reload)?;
+    a.mov(ebx, dword_ptr(ebp + bias + saved))?;
+    a.set_label(&mut again)?;
+    a.fld(dword_ptr(eax - 16))?;
+    a.add(eax, 32)?;
+    a.fmul(dword_ptr(ecx - 20))?;
+    a.add(ecx, 32)?;
+    a.faddp(st4, st0)?;
+    if saved == -32 {
+        a.fld(dword_ptr(ebx + eax - 32))?;
+    } else {
+        a.fld(dword_ptr(eax + ebx - 32))?;
+    }
+    a.mov(ebx, dword_ptr(ebp + bias - 36))?;
+    a.fmul(dword_ptr(eax - 32))?;
+    a.dec(ebx)?;
+    a.mov(dword_ptr(ebp + bias - 36), ebx)?;
+    if overwrite {
+        a.mov(dword_ptr(ebp + bias + saved), ebx)?;
+    }
+    a.faddp(st4, st0)?;
+    for (offset, reg) in [(4, st3), (8, st2), (12, st1)] {
+        for pos in [offset, offset + 16] {
+            a.fld(dword_ptr(eax + (pos - 48)))?;
+            a.fmul(dword_ptr(ecx + (pos - 52)))?;
+            a.faddp(reg, st0)?;
+        }
+    }
+    a.jnz(reload)
+}
+
+#[test]
+fn counted_dot_inherited_base() {
+    use crate::tests_tcexec_fns::{CODE, SPAN};
+    // An extra EBP displacement in the setup block can share the earlier
+    // bound unless the join also receives a different EBP. A high starting
+    // EBP wraps every access back into the valid guest data window.
+    for (bias, change, call, enter) in [
+        (0, false, false, 0),
+        (0, true, false, 0),
+        (0, false, true, 0),
+        (0x10_0000, false, false, 0),
+        (0x10_0000, false, false, 1),
+    ] {
+        let (name, code) = case("guarded EBP in dot product setup", move |a| {
+            let mut setup = a.create_label();
+            for i in 0..5 {
+                a.xor(edi, dword_ptr(ebp + bias + i * 4))?;
+            }
+            a.mov(dword_ptr(DATA + 348), edi)?;
+            if call {
+                a.call((CODE + SPAN) as u64)?;
+            }
+            for _ in 0..4 {
+                a.fld1()?;
+            }
+            if change {
+                a.test(eax, eax)?;
+                a.jz(setup)?;
+                a.lea(ebp, ptr(ebp + 4))?;
+            }
+            a.jmp(setup)?;
+            a.set_label(&mut setup)?;
+            memory_countdown(a, -32, false, false, bias)?;
+            for j in 0..4 {
+                a.fstp(qword_ptr(DATA + 384 + j * 8))?;
+            }
+            a.ret()
+        });
+        let callees = if call {
+            vec![
+                case("callee changes EBP", |a| {
+                    a.lea(ebp, ptr(ebp + 4))?;
+                    a.ret()
+                })
+                .1,
+            ]
+        } else {
+            vec![]
+        };
+        let mut f = fun(&name, code, callees);
+        f.enter = enter; // Entering at setup bypasses the first block's guard.
+        check_ir(
+            "counted_dot_inherited_base",
+            vec![f],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let shifted = call || change && k % 2 == 1;
+                    ctx.cpu.fpu.st_top = if enter == 0 { 8 } else { 4 };
+                    ctx.cpu.fpu.st[4..].fill(1.0);
+                    ctx.cpu.fpu.control = if k < 36 { 0x027f } else { 0x0e7f };
+                    ctx.cpu.regs.eax = (k % 2) as u32;
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edx = DATA + 160;
+                    // Place the counter below, in either stream, or above.
+                    let cell = DATA + [8, 16, 181, 328][k / 6 % 4];
+                    ctx.cpu.regs.ebp =
+                        (cell + 36 - 4 * u32::from(shifted)).wrapping_sub(bias as u32);
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<f32>(DATA + i * 4, i as f32 * 0.0625 - 1.25);
+                    }
+                    ctx.memory.write::<u32>(cell - 8, [1, 2, 4][k / 2 % 3]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("streamapart"));
+                let disp = bias - 44;
+                let shared = format!("getelementptr i8, ptr %b0_base7, i64 {disp}\n");
+                assert_eq!(hot.contains(&shared), !change && !call);
+                if !change && !call && bias == 0 {
+                    assert!(hot.contains("%b0_base7low = add i32 %b0_p7, -44"));
+                }
+            },
+        );
+    }
+}
+
 #[test]
 fn counted_dot_with_spilled_trip_count() {
     use crate::tests_tcexec_fns::Labels;
@@ -2524,8 +2666,6 @@ fn counted_dot_with_spilled_trip_count() {
         let cases = labels.clone();
         let (name, body) = case("two input streams and a memory countdown", move |a| {
             let mut setup = a.create_label();
-            let mut reload = a.create_label();
-            let mut again = a.create_label();
             if tables {
                 // Both switches list both arms, at different x87 depths.
                 // A non-owner edge must resume, outside the counted loop.
@@ -2555,43 +2695,7 @@ fn counted_dot_with_spilled_trip_count() {
             }
             a.jmp(setup)?;
             a.set_label(&mut setup)?;
-            a.mov(edi, dword_ptr(ebp - 44))?;
-            a.mov(ebx, edx)?;
-            a.sub(ebx, esi)?;
-            a.mov(dword_ptr(ebp - 36), edi)?;
-            a.lea(ecx, ptr(edx + 36))?;
-            a.lea(eax, ptr(esi + 32))?;
-            a.mov(dword_ptr(ebp + saved), if other_delta { edi } else { ebx })?;
-            a.jmp(again)?;
-            a.set_label(&mut reload)?;
-            a.mov(ebx, dword_ptr(ebp + saved))?;
-            a.set_label(&mut again)?;
-            a.fld(dword_ptr(eax - 16))?;
-            a.add(eax, 32)?;
-            a.fmul(dword_ptr(ecx - 20))?;
-            a.add(ecx, 32)?;
-            a.faddp(st4, st0)?;
-            if saved == -32 {
-                a.fld(dword_ptr(ebx + eax - 32))?;
-            } else {
-                a.fld(dword_ptr(eax + ebx - 32))?;
-            }
-            a.mov(ebx, dword_ptr(ebp - 36))?;
-            a.fmul(dword_ptr(eax - 32))?;
-            a.dec(ebx)?;
-            a.mov(dword_ptr(ebp - 36), ebx)?;
-            if overwrite {
-                a.mov(dword_ptr(ebp + saved), ebx)?;
-            }
-            a.faddp(st4, st0)?;
-            for (offset, reg) in [(4, st3), (8, st2), (12, st1)] {
-                for pos in [offset, offset + 16] {
-                    a.fld(dword_ptr(eax + (pos - 48)))?;
-                    a.fmul(dword_ptr(ecx + (pos - 52)))?;
-                    a.faddp(reg, st0)?;
-                }
-            }
-            a.jnz(reload)?;
+            memory_countdown(a, saved, other_delta, overwrite, 0)?;
             if suffix {
                 let mut dispatch = a.create_label();
                 a.mov(edi, dword_ptr(DATA + 456))?;
