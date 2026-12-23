@@ -1352,6 +1352,7 @@ impl Lx<'_> {
         let end = range.end;
         let mut merged_until = 0;
         let mut converted = None;
+        let mut lane_stored: Vec<usize> = Vec::new();
         for v in range {
             let op = &b.ops[v];
             if v < merged_until && matches!(op, Op::Select(..)) {
@@ -1364,7 +1365,23 @@ impl Lx<'_> {
                     let l = self.load_state(*off);
                     let _ = writeln!(self.body, "  {me} = add i32 {l}, 0");
                 }
+                Op::StoreState(..) if lane_stored.contains(&v) => {}
                 Op::StoreState(off, x) => {
+                    // A whole packed result into its register: one store of the vector, so
+                    // that LLVM keeps the register a vector across blocks (four dword stores
+                    // become four scalars, which it then joins two by two).
+                    if let Some(rest) = packed_store(&b.ops[..end], v, *off, *x) {
+                        lane_stored.extend(rest);
+                        self.n += 1;
+                        let p = format!("%b{}_s{}", self.bi, self.n);
+                        let (base, o) = self.sbase(*off);
+                        let _ = writeln!(
+                            self.body,
+                            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  store <4 x i32> %b{}_v{x}v, ptr {p}, align 4, !tbaa !2",
+                            self.bi
+                        );
+                        continue;
+                    }
                     let s = self.val(*x);
                     self.store_state(*off, &s);
                 }
@@ -2425,6 +2442,41 @@ fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
         prev = format!("{name}{l}");
     }
     prev
+}
+
+/// Whether the store at `at` of `x` to state offset `off` begins a whole packed result's (or
+/// 16-byte load's) four dwords into one XMM register: `x` is the result's dword 0, `off` the
+/// register's first dword, and the other three dwords' stores follow with nothing between
+/// them but the result's `PackedLane`s. Their indices, to skip.
+fn packed_store(ops: &[Op], at: usize, off: u32, x: V) -> Option<[usize; 3]> {
+    if !(S_XMM..S_MM).contains(&off) || (off - S_XMM) % 16 != 0 {
+        return None;
+    }
+    if !matches!(
+        ops.get(x as usize),
+        Some(Op::Packed { wide: true, .. } | Op::Load128(_))
+    ) {
+        return None;
+    }
+    let mut rest = [0usize; 3];
+    let mut lane = 1u32;
+    for (i, op) in ops.iter().enumerate().skip(at + 1) {
+        match op {
+            Op::PackedLane { of, .. } if *of == x => {}
+            Op::StoreState(o, y)
+                if *o == off + 4 * lane
+                    && matches!(ops.get(*y as usize), Some(Op::PackedLane { of, lane: l }) if *of == x && *l as u32 == lane) =>
+            {
+                rest[lane as usize - 1] = i;
+                lane += 1;
+                if lane == 4 {
+                    return Some(rest);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// `ir::Op::Packed`: the operands' dwords in vectors, the operation on their lanes, its
