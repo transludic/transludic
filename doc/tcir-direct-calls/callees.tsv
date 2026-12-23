@@ -1,0 +1,9 @@
+tag	target	symbol	all_calls	static	sampled_static	lbr_insns	pebs_insns	push	pop	ret	st_R	st_W	flags_R	flags_W	guest_R	guest_W	guest_arg_R	host_arg_R	spill_R	spill_W	selector	tagpack	return_guard	parallel_guard	boundary	lbr_begin	lbr_ret
+v5abi0	44ec60	t_44ec60_ret	9444776	219	92	114.41	113.02	5	5	1	8	8	1	1	8.5	3.04	2	0	0	0	7	3	2	0	39	1046	1080
+v5abi0	40a360	t_40a360_ret	5999664	151	137	221.34	216.84	4	4	1	7	7	1	1	7.13	51.88	3	0	0	0	5	3	0	0	31	794	795
+v5reg4	44ec60	t_44ec60_fast	9444776	135	65	88.52	88.5	4	4	1	0	6	0	1	5.51	2.95	2	2	0	0	0	0	2	0	19	1128	1176
+v5reg4	40a360	t_40a360_fast	5999664	110	110	189.87	195.88	5	5	1	0	5	0	1	6.99	49.17	3	0	0	0	0	0	0	0	16	771	823
+v5regstack	44ec60	t_44ec60_fast	9444776	137	63	86.54	88.71	4	4	1	0	6	0	1	4.52	2.92	1	3	0	0	0	0	2	3	23	1221	1329
+v5regstack	40a360	t_40a360_fast	5999664	113	110	189.51	195.82	5	5	1	0	5	0	1	6.02	49.19	2	0	0	0	0	0	0	3	19	779	815
+v5thin	44ec60	t_44ec60_fast	9444776	137	63	87.49	85.63	4	4	1	0	6	0	1	4.56	2.98	1	3	0	0	0	0	2	3	23	1155	1214
+v5thin	40a360	t_40a360_fast	5999664	108	105	190.23	189.5	4	4	1	0	5	0	1	6.0	52.27	2	0	0	0	0	0	0	3	17	813	845
