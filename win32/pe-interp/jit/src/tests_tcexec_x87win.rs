@@ -1947,3 +1947,49 @@ fn tc_x87_deferred_fld() {
         },
     );
 }
+
+#[test]
+fn tc_x87_deferred_second_register() {
+    let (name, body) = case("second FLD feeding a multiply and pop", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.fmulp(st1, st0)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff0_1111_2222_3333,
+        0x7ff8_5555_6666_7777,
+        (-0.0f64).to_bits(),
+        1,
+        2.5f64.to_bits(),
+    ];
+    check_ir(
+        "tc_x87_deferred_second_register",
+        vec![fun(&name, body, vec![])],
+        values.len() * 8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 1][k % 2];
+                ctx.cpu.fpu.control = [0x027f, 0x007f][k / 2 % 2];
+                let off = (k / 4 % 2) as u32 * 8;
+                ctx.memory.write::<u64>(DATA + off, values[k / 8]);
+                ctx.memory.write::<f64>(DATA + 8 - off, 1.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            let (_, after) = hot.split_once("fast:\n").unwrap();
+            let (before, after) = after.split_once("fmul double").unwrap();
+            assert!(!before.contains("@llvm.canonicalize.f64"));
+            // Both the memory result and the popped physical slot survive.
+            assert_eq!(
+                after.matches("call double @llvm.canonicalize.f64").count(),
+                2
+            );
+        },
+    );
+}

@@ -1806,6 +1806,10 @@ entry:
                 let (mut a, state) = st.operand(self, d);
                 let mut b = match src {
                     FSrc::St(k) if k == d => a.clone(),
+                    // The destination already requires quieting before
+                    // observation. A second FLD need not be quieted just
+                    // to feed it. Its own slot still carries that check.
+                    FSrc::St(k) if state == Slot::QuietOnRead => st.operand(self, k).0,
                     _ => self.fast_src(st, src, me, i),
                 };
                 if matches!(op, FOp::SubR | FOp::DivR) {
