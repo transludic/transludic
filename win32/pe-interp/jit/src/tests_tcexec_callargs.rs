@@ -1,10 +1,8 @@
 //! Every call of a compiled function in a test's modules passes the arguments its definition
-//! takes (deusex-web issue 2942). LLVM accepts a call through an opaque pointer whose arguments
-//! don't match, so opt and llc don't report one, and running it is undefined: `check` compares
-//! the text before a test's module is compiled or run (the loaders of tests_tcexec_fns.rs and
-//! tests_tcexec.rs call it). It also names a function that is called but not in the module, a
-//! value defined twice (issues 2949, 2946) and a function that a module has twice (issue 2965),
-//! which opt reports without saying what is missing.
+//! takes (deusex-web issue 2942): `check` runs llvm_check.rs's comparison on all of a test's
+//! modules together, so also on a declaration against another module's definition, before
+//! they are compiled or run (the loaders of tests_tcexec_fns.rs and tests_tcexec.rs call it).
+//! The back end runs it on each module by itself as it writes one (llvm_check.rs `module`).
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -12,159 +10,12 @@ use std::collections::{BTreeSet, HashMap};
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
 
+pub(crate) use crate::llvm::check::defined_twice;
+use crate::llvm::check::mismatches;
 use crate::tests_tcexec_fns::{
     CODE, DATA, DONE, SPAN, b, check_linked_call, install_leaf, interp_until, load, stubs,
 };
 use crate::{ir, llvm};
-
-/// The first word of each argument in the list that starts after an opening parenthesis: its type.
-fn arguments(text: &str) -> Vec<&str> {
-    let mut args = Vec::new();
-    let (mut depth, mut from) = (0, 0);
-    for (i, c) in text.char_indices() {
-        match c {
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' if depth == 0 => {
-                args.push(&text[from..i]);
-                break;
-            }
-            ')' | ']' | '}' | '>' => depth -= 1,
-            ',' if depth == 0 => {
-                args.push(&text[from..i]);
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    args.into_iter()
-        .filter_map(|a| a.split_whitespace().next())
-        .collect()
-}
-
-/// What the names of compiled functions and of their helpers start with: a function and its other
-/// bodies, a loop's copy of a helper, the helpers of a profiled call in the same module and in
-/// another one, and a function's entries for the dispatcher and for a profiled call.
-const PREFIXES: [&str; 7] = [
-    "@t_", "@tcip_", "@tcig_", "@tcipa_", "@tg_", "@tgp_", "@tgd_",
-];
-
-/// Each use of a name that starts with one of `PREFIXES`: the word before it that says what it is
-/// (define, declare or call), the name and the arguments' types. A line that defines or declares
-/// a function has that one name.
-fn uses(module: &str) -> Vec<(&str, &str, Vec<&str>)> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    for line in module.split_inclusive('\n') {
-        let start = at;
-        at += line.len();
-        let word = line.split_whitespace().next().unwrap_or_default();
-        if word.starts_with(';') {
-            continue;
-        }
-        let kind = match word {
-            "define" | "declare" => word,
-            _ => "call",
-        };
-        let mut names: Vec<usize> = PREFIXES
-            .iter()
-            .flat_map(|prefix| line.match_indices(prefix))
-            .map(|(i, _)| i)
-            .collect();
-        names.sort();
-        if kind != "call" {
-            names.truncate(1);
-        }
-        for i in names {
-            let name = &module[start + i + 1..];
-            let len = name
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(name.len());
-            if let Some(list) = name[len..].strip_prefix('(') {
-                found.push((kind, &name[..len], arguments(list)));
-            }
-        }
-    }
-    found
-}
-
-/// The values and labels that a function of the module defines more than once: opt refuses it.
-pub(crate) fn defined_twice(ll: &str) -> Vec<&str> {
-    let mut twice = Vec::new();
-    for function in ll.split("\ndefine ").skip(1) {
-        let mut seen = BTreeSet::new();
-        for line in function.lines().take_while(|line| *line != "}") {
-            let value = line.trim_start().split_once(" = ").map(|(name, _)| name);
-            let name = value.filter(|name| name.starts_with('%'));
-            let name = name.or_else(|| line.strip_suffix(':'));
-            twice.extend(name.filter(|name| !seen.insert(*name)));
-        }
-    }
-    twice
-}
-
-/// The calls whose arguments aren't the ones their function takes, in count or in type, or whose
-/// function the module doesn't have, the declarations that differ from another module's
-/// definition, the functions a module defines or declares more than once (its calls aren't
-/// compared then), and the values defined twice; and how many calls were compared.
-fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
-    let (mut bad, mut calls) = (Vec::new(), 0);
-    let mut own = Vec::new();
-    // The definitions another module can link to.
-    let mut public = HashMap::new();
-    for text in modules {
-        let twice = defined_twice(text).into_iter();
-        bad.extend(twice.map(|name| format!("a function defines {name} twice")));
-        let uses = uses(text);
-        let mut signatures = HashMap::new();
-        let mut again = BTreeSet::new();
-        for (_, name, args) in uses.iter().filter(|(kind, ..)| *kind != "call") {
-            if signatures.insert(*name, args.clone()).is_some() {
-                again.insert(*name);
-            }
-        }
-        let internal = |name: &str| {
-            let it = format!(" @{name}(");
-            (text.lines()).any(|line| line.starts_with("define internal ") && line.contains(&it))
-        };
-        for (kind, name, args) in &uses {
-            if *kind == "define" && !internal(name) {
-                public.insert(*name, args.clone());
-            }
-        }
-        // opt: "invalid redefinition of function".
-        let twice = again.iter();
-        bad.extend(twice.map(|name| format!("a module defines or declares @{name} twice")));
-        own.push((uses, signatures, again));
-    }
-    for (uses, signatures, again) in &own {
-        for (kind, name, args) in uses {
-            if again.contains(name) {
-                continue;
-            }
-            let want = match *kind {
-                "call" => signatures.get(name),
-                "declare" => public.get(name),
-                _ => None,
-            };
-            if *kind == "call" && want.is_none() {
-                bad.push(format!(
-                    "a call of @{name}, which its module neither defines nor declares"
-                ));
-            }
-            calls += usize::from(*kind == "call" && want.is_some());
-            if let Some(want) = want
-                && want != args
-            {
-                bad.push(format!(
-                    "a {kind} of @{name} has {} arguments {args:?}, the function takes {} {want:?}",
-                    args.len(),
-                    want.len()
-                ));
-            }
-        }
-    }
-    (bad, calls)
-}
 
 /// Fails if `modules` has one of the mistakes that `mismatches` finds.
 pub(crate) fn check(name: &str, modules: &[&str]) {
