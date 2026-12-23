@@ -311,7 +311,7 @@ impl Lx<'_> {
             RtF32::Rcp => {
                 let _ = writeln!(
                     self.body,
-                    "  {me}e1 = add i32 {me}e, -1\n  {me}in = icmp ult i32 {me}e1, 252\n  br i1 {me}in, label %{fast}, label %{slow}"
+                    "  {me}e1 = add i32 {me}e, -1\n  {me}in = icmp ult i32 {me}e1, 252\n  br i1 {me}in, label %{fast}, label %{slow}, !prof !5"
                 );
                 self.label(fast.clone());
                 let _ = writeln!(
@@ -324,7 +324,7 @@ impl Lx<'_> {
             RtF32::Rsqrt => {
                 let _ = writeln!(
                     self.body,
-                    "  {me}e1 = add i32 {x}, -8388608\n  {me}in = icmp ult i32 {me}e1, 2130706432\n  br i1 {me}in, label %{fast}, label %{slow}"
+                    "  {me}e1 = add i32 {x}, -8388608\n  {me}in = icmp ult i32 {me}e1, 2130706432\n  br i1 {me}in, label %{fast}, label %{slow}, !prof !5"
                 );
                 self.label(fast.clone());
                 let _ = writeln!(
