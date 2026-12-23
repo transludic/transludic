@@ -1788,6 +1788,63 @@ fn tc_x87_native_sqrt_inputs() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_sqrt_updates() {
+    let inputs = [
+        2.5,
+        -0.0,
+        f64::from_bits(1),
+        f64::MAX,
+        f64::NEG_INFINITY,
+        f64::from_bits(0xfff0_0000_0000_0102),
+    ];
+    for (native, exact) in [(true, false), (false, false), (true, true)] {
+        let (name, body) = case("stored sums and differences after fsqrt", |a| {
+            let mut top = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut top)?;
+            a.fld(qword_ptr(esi))?;
+            a.fmul(qword_ptr(esi + 8))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fsqrt()?;
+            a.fld(st0)?;
+            a.fsubr(qword_ptr(edi))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fadd(qword_ptr(edi + 8))?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_sqrt_updates",
+            vec![fun(&name, body, vec![])],
+            inputs.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    for (i, x) in [2.0, 3.0, 1.0].into_iter().enumerate() {
+                        ctx.memory.write::<f64>(DATA + 8 * i as u32, x);
+                    }
+                    ctx.memory.write::<f64>(DATA + 0x100, -4.5);
+                    ctx.memory.write::<f64>(DATA + 0x108, 4.5);
+                    let off = (k / 6 % 2) as u32 * 8;
+                    ctx.memory.write::<f64>(DATA + 0x100 + off, inputs[k / 12]);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "subsd "#), native && !exact);
+            },
+        );
+    }
+}
+
 #[test]
 fn tc_x87_forward_divide() {
     use crate::tests_tcexec::{DivMode, with_div_mode};

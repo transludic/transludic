@@ -3691,6 +3691,13 @@ entry:
                         following(&self.r.blocks[self.bi].ops, i).next(),
                         Some(Op::X87(X87::PushSt(0)))
                     );
+                // A square-root loop can end in a series of memory updates
+                // dependent on the root. Quiet each final sum or difference
+                // in the arithmetic itself, off the path to the next load.
+                let sqrt_update = self.native_sqrt != 0
+                    && i > self.native_sqrt
+                    && matches!(op, FOp::Add | FOp::Sub | FOp::SubR)
+                    && matches!(src, FSrc::Mem64(_));
                 let stored =
                     if self.native_branch_sqrt && d == 1 && op == FOp::Add && src == FSrc::St(0) {
                         // FADDP followed by FST writes the result from ST(1).
@@ -3700,6 +3707,7 @@ entry:
                     } else {
                         d == 0
                             && (self.native_branch_sqrt
+                                || sqrt_update
                                 || self.native_stores
                                 || self.native_pairs
                                 || reduction)
