@@ -1837,7 +1837,9 @@ fn counted_nested_x87_dot_product() {
             false,
             |ll| {
                 let (hot, rest) = ll.split_once("define internal").unwrap();
-                assert_eq!(hot.contains("!tc.nested.dot "), full);
+                assert_eq!(hot.contains("!tc.nested.dot !{}"), full);
+                // The append branch weights use !18 in the same module.
+                assert!(!ll.contains("!18 = !{}"));
                 assert_eq!(hot.contains("!llvm.loop !16"), full);
                 assert!(!rest.contains("!tc.nested.dot "));
                 if full {

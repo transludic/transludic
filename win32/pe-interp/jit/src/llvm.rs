@@ -1378,7 +1378,7 @@ impl Lx<'_> {
                 && reduce::conditional_pair(self.r, self.bi, to)
         };
         let hint = if self.nested_dot && to as usize == self.bi {
-            ", !llvm.loop !16, !tc.nested.dot !18"
+            ", !llvm.loop !16, !tc.nested.dot !{}"
         } else if pair {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
@@ -3514,9 +3514,6 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !16") {
         s += "!16 = distinct !{!16, !17}\n!17 = !{!\"llvm.loop.unroll.full\"}\n";
-    }
-    if s.contains("!tc.nested.dot ") {
-        s += "!18 = !{}\n";
     }
     if s.contains("!llvm.loop !10") {
         s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
