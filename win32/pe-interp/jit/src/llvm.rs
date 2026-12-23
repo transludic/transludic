@@ -3781,6 +3781,44 @@ fn dirty_params(
     dirty
 }
 
+/// A mixed scalar/SIMD function can choose between disjoint implementations.
+/// Keep each local XMM register only along paths that reach an access or
+/// could still carry its value. A call on a clean path into a shared join
+/// must also reload the CPU's value: a different incoming edge can make
+/// that join write the local copy back.
+fn xmm_paths(r: &Region) -> Vec<u32> {
+    let mut next = vec![Vec::new(); r.blocks.len()];
+    let mut prev = next.clone();
+    let mut mask = Vec::with_capacity(r.blocks.len());
+    for (i, b) in r.blocks.iter().enumerate() {
+        mask.push(ops_mask(b.ops.iter()) & 0xff);
+        for op in &b.ops {
+            let Some(to) = (match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => Some(e.to),
+                Op::Call(c) => c.cont,
+                _ => None,
+            }) else {
+                continue;
+            };
+            let to = to as usize;
+            next[i].push(to);
+            prev[to].push(i);
+        }
+    }
+    for edges in [&next, &prev] {
+        let mut work: Vec<_> = (0..mask.len()).filter(|&i| mask[i] != 0).collect();
+        while let Some(i) = work.pop() {
+            for &to in &edges[i] {
+                if mask[i] & !mask[to] != 0 {
+                    mask[to] |= mask[i];
+                    work.push(to);
+                }
+            }
+        }
+    }
+    mask
+}
+
 fn emit_with<'a>(
     out: &mut String,
     r: &'a Region,
@@ -4223,7 +4261,17 @@ windows:"#,
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
+    let xmm = (vmask & TC_X87 != 0
+        && vmask & 0xff != 0
+        && matches!(
+            mode,
+            EntryMode::Windows | EntryMode::OtherEntry | EntryMode::Exact
+        )
+        && divided.is_none()
+        && floating.is_none())
+    .then(|| xmm_paths(r));
     for bi in 0..r.blocks.len() {
+        let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m[bi]);
         let copied_return = copy
             .as_ref()
             .and_then(|(source, _)| (*source == bi).then_some(original_count as B));
