@@ -25,6 +25,21 @@ fn integer(ops: &[Op], v: V) -> u8 {
 }
 
 impl Chop {
+    pub(in super::super) fn transform(ops: &[Op]) -> bool {
+        let mut integers = 0;
+        let mut multiplies = 0;
+        let mut outputs = 0;
+        for op in ops {
+            match op {
+                Op::X87(X87::PushI32(_)) => integers += 1,
+                Op::X87(X87::Arith(FOp::Mul, _, FSrc::F32(_))) => multiplies += 1,
+                Op::X87(X87::St0F32) => outputs += 1,
+                _ => {}
+            }
+        }
+        integers >= 6 && multiplies >= 6 && outputs >= 2
+    }
+
     pub(in super::super) fn plan(r: &Region, plan: &Fixed) -> Option<Self> {
         if plan.relative()
             || plan.directed
@@ -70,6 +85,7 @@ impl Chop {
             });
         if !interpolation
             && !projection
+            && !r.blocks.iter().any(|b| Self::transform(&b.ops))
             && dots
                 .filter(|b| b.ops.iter().any(|o| matches!(o, Op::X87(X87::Com(_)))))
                 .nth(1)
@@ -160,13 +176,12 @@ impl Chop {
                         e.to as usize
                     }
                     Op::Call(c) => {
-                        // The normal post-call checks must establish an
-                        // empty stack and the same rounding mode afresh.
+                        // The normal post-call checks re-establish TOP
+                        // and the rounding mode. Even an unchanged depth
+                        // tells us nothing about the values in those slots.
                         let to = c.cont? as usize;
-                        if plan.tops[to] != 0 {
-                            return None;
-                        }
-                        top = 8;
+                        top = (8 + plan.tops[to]) as usize;
+                        slots.fill(UNKNOWN);
                         to
                     }
                     Op::Br(Target::Out(_))

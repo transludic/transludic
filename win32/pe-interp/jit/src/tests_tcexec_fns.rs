@@ -12195,6 +12195,103 @@ fn tc_x87_chop_aligned_call() {
 }
 
 #[test]
+fn tc_x87_chop_transform() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = |use_result| {
+        b(move |a| {
+            let mut next = a.create_label();
+            for p in [0, 12] {
+                for i in 0..3 {
+                    a.fild(dword_ptr(esi + p + 4 * i))?;
+                    a.fmul(dword_ptr(esi + 24 + 4 * i))?;
+                    if i != 0 {
+                        a.faddp(st1, st0)?;
+                    }
+                }
+                a.fstp(dword_ptr(edi + p))?;
+            }
+            a.jmp(next)?;
+            a.set_label(&mut next)?;
+            a.fld(dword_ptr(esi + 24))?;
+            a.fld(dword_ptr(esi + 28))?;
+            a.call(HELPER as u64)?;
+            if use_result {
+                a.fmul(dword_ptr(esi + 32))?;
+            }
+            a.fstp(qword_ptr(edi + 16))?;
+            a.ret()
+        })
+    };
+    install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            let mut extra = a.create_label();
+            a.fldcw(word_ptr(esi + 40))?;
+            a.fstp(st0)?;
+            a.test(edx, edx)?;
+            a.jnz(extra)?;
+            a.fstp(st0)?;
+            a.set_label(&mut extra)?;
+            a.fld(qword_ptr(esi + 48))?;
+            a.ret()
+        }),
+    );
+    let r = install_leaf(&mut ctx, CODE, caller(false));
+    let emit = |r: &ir::Region| llvm::module_tc(&[r], &|pc| Some(format!("tcc_{pc:x}")));
+    // The helper may replace even a slot that was previously an f32
+    // with any f64. Consuming it in arithmetic must lose the proof.
+    assert!(!emit(&lower_leaf(CODE, caller(true))).contains("_chop("));
+    let ll = emit(&r);
+    assert!(ll.contains("_chop(") && ll.contains("result_top = icmp eq i32"));
+    let ll = ll.replace("truncating:\n", "truncating:\n  call void @tcir_spin()\n");
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::from([HELPER])),
+        "tc_x87_chop_transform",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (next, extra, value) in [
+        (0xe7f, false, f64::MAX),
+        (0x27f, false, 3.25),
+        (0xe7f, true, -2.5),
+        (0xe7f, false, f64::from_bits(1)),
+    ] {
+        for (entry, cw, top) in [
+            (CODE, 0xe7f, 8),
+            (CODE, 0x27f, 8),
+            (CODE, 0xe7f, 7),
+            (r.blocks[1].pc, 0xe7f, 8),
+        ] {
+            unsafe {
+                *m.spins = 0;
+            }
+            check_linked_call(&mut ctx, &m, entry, DONE, |ctx| {
+                ctx.cpu.fpu.control = cw;
+                ctx.cpu.fpu.st_top = top;
+                ctx.cpu.regs.edx = u32::from(extra);
+                for i in 0..6 {
+                    ctx.memory.write::<i32>(DATA + 4 * i, i32::MAX - (i as i32));
+                }
+                ctx.memory.write::<f32>(DATA + 24, 1.0000001);
+                ctx.memory.write::<f32>(DATA + 28, -1.25);
+                ctx.memory.write::<f32>(DATA + 32, f32::MAX);
+                ctx.memory.write::<u16>(DATA + 40, next);
+                ctx.memory.write::<f64>(DATA + 48, value);
+            });
+            assert_eq!(
+                unsafe { *m.spins },
+                u32::from(entry == CODE && cw == 0xe7f && top == 8)
+            );
+        }
+    }
+}
+
+#[test]
 fn tc_x87_fraction_leaf() {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);

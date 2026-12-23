@@ -1662,14 +1662,22 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // Repeated floating-point calls can lead into a long acyclic
     // computation. Bound the cold copy and require enough windows
     // to amortize the continuation checks.
+    // A single call can also follow a dense block of integer-to-float
+    // transforms. Keep this exception small and acyclic.
+    let transform = calls == 1
+        && windows >= 3
+        && r.blocks.len() <= 12
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
+        && r.blocks.iter().any(|b| Chop::transform(&b.ops));
     let dense_tail = !back_edge
         && !callback
         && !r.split
         && needs_control
-        && predicted >= 2
-        && calls <= 12
-        && windows >= (4 * calls).max(16)
-        && r.blocks.len() <= 128;
+        && (transform
+            || predicted >= 2
+                && calls <= 12
+                && windows >= (4 * calls).max(16)
+                && r.blocks.len() <= 128);
     // Several conversions in straight-line code can reuse the same
     // private frame. Bound the number of return checks and the cold copy.
     if spin && !forwarded_result {
