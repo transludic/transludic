@@ -1406,7 +1406,7 @@ impl Lx<'_> {
             && (plan.head, plan.latch) == (to, self.bi as B)
         {
             if plan.reduction {
-                ", !llvm.loop !10"
+                ", !llvm.loop !10, !tc.move.reduction !{}"
             } else {
                 ", !llvm.loop !12"
             }

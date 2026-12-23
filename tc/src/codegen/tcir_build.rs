@@ -86,6 +86,14 @@ pub fn placement_pass(ir: &str) -> Option<&'static str> {
         .then_some("-tail-dup-placement-threshold=4")
 }
 
+/// Unrolling a conditional reduction makes a long chain of CMOVs. The
+/// x86 backend otherwise turns each select back into a data-dependent
+/// branch, including for min/max intrinsics formed during optimization.
+pub fn reduction_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.move.reduction ")
+        .then_some("-x86-cmov-converter=false")
+}
+
 impl Config {
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
@@ -167,17 +175,21 @@ impl Config {
         }
         let text = std::str::from_utf8(ir).ok()?;
         let passes = [frame_pass(text), dot_pass(text)];
-        let placement = placement_pass(text).filter(|_| !self.llc_args.is_empty());
+        let machine = if self.llc_args.is_empty() {
+            [None, None]
+        } else {
+            [placement_pass(text), reduction_pass(text)]
+        };
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if passes.iter().all(Option::is_none) && placement.is_none() && !residuals {
+        if passes.iter().chain(&machine).all(Option::is_none) && !residuals {
             return None;
         }
         let mut cfg = self.clone();
         for flag in passes.into_iter().flatten() {
             cfg.opt_args.push(flag.into());
         }
-        if let Some(flag) = placement {
+        for flag in machine.into_iter().flatten() {
             cfg.llc_args.push(flag.into());
         }
         if !residuals {

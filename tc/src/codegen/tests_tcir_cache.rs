@@ -221,26 +221,34 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
 }
 
 #[test]
-fn chain_placement_only_changes_native_x86_llc() {
-    let mark = b"!tc.load.branch.chain = !{}";
-    for mut base in [cfg(), cfg().native_sse()] {
-        assert!(base.for_module(b"br label %next", false).is_none());
-        let tuned = base.for_module(mark, false).unwrap();
-        assert_eq!(tuned.opt_args, base.opt_args);
-        assert_eq!(
-            tuned.llc_args.last().unwrap(),
-            "-tail-dup-placement-threshold=4"
-        );
-        assert_ne!(
-            object_key(&base.key(), mark),
-            object_key(&tuned.key(), mark)
-        );
-        base.enable_thinlto();
-        assert!(base.for_module(mark, false).is_none());
-    }
-    for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
-        let other = Config::for_target(target, "", String::new());
-        assert!(other.for_module(mark, false).is_none());
+fn machine_passes_only_change_native_x86_llc() {
+    for (mark, flag) in [
+        (
+            "!tc.load.branch.chain = !{}",
+            "-tail-dup-placement-threshold=4",
+        ),
+        (
+            "br label %b1, !llvm.loop !10, !tc.move.reduction !{}",
+            "-x86-cmov-converter=false",
+        ),
+    ] {
+        let mark = mark.as_bytes();
+        for mut base in [cfg(), cfg().native_sse()] {
+            assert!(base.for_module(b"br label %next", false).is_none());
+            let tuned = base.for_module(mark, false).unwrap();
+            assert_eq!(tuned.opt_args, base.opt_args);
+            assert_eq!(tuned.llc_args.last().unwrap(), flag);
+            assert_ne!(
+                object_key(&base.key(), mark),
+                object_key(&tuned.key(), mark)
+            );
+            base.enable_thinlto();
+            assert!(base.for_module(mark, false).is_none());
+        }
+        for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+            let other = Config::for_target(target, "", String::new());
+            assert!(other.for_module(mark, false).is_none());
+        }
     }
 }
 

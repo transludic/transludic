@@ -4081,7 +4081,9 @@ fn tc_conditional_move_reduction() {
         |ll| {
             let (hot, fallback) = ll.split_once("define internal i64").unwrap();
             assert_eq!(hot.matches("!llvm.loop !10").count(), 1);
+            assert_eq!(hot.matches("!tc.move.reduction ").count(), 1);
             assert!(!fallback.contains("!llvm.loop !10"));
+            assert!(!fallback.contains("!tc.move.reduction "));
             assert!(!ll.contains("llvm.loop.vectorize.followup_epilogue"));
         },
     );
