@@ -1975,6 +1975,36 @@ fn tc_x87_window_chop() {
 }
 
 #[test]
+fn tc_x87_directed_sum_max() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let (name, body) = case("directed sum with an overflowing residual", |a| {
+        a.fadd_2(st0, st1)?;
+        a.ret()
+    });
+    let modes = [0x0a7f, 0x0e7f, 0x0b7f, 0x0f7f];
+    check_ir(
+        "tc_x87_directed_sum_max",
+        vec![fun(&name, body, vec![])],
+        modes.len() * 4,
+        &Hooks {
+            prep: &|i, ctx| {
+                let sign = if i & 1 == 0 { 1.0 } else { -1.0 };
+                let f = &mut ctx.cpu.fpu;
+                f.control = modes[i / 4];
+                f.st_top = 6;
+                // The nearest sum is one ulp below MAX. Subtracting
+                // the small operand then hits the overflow midpoint.
+                f.st[6 + (i % 4) / 2] = -sign * 1.5 * 2f64.powi(971);
+                f.st[7 - (i % 4) / 2] = sign * f64::MAX;
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("double:\n")),
+    );
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.

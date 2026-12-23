@@ -2309,6 +2309,17 @@ try24:
   {me}db = fsub double {rhs}, {me}bb
   {me}error = fadd double {me}da, {me}db"#
             );
+            // In the unbounded TwoSum case, x - a can overflow even
+            // when x is finite. A NaN residual has no ordered sign.
+            // Replay through round_cw for its exact tie handling.
+            if !single && bounds.is_none() {
+                let valid = self.fresh("residual");
+                let _ = writeln!(
+                    self.body,
+                    "  {me}valid = fcmp ord double {me}error, {me}error\n  br i1 {me}valid, label %{valid}, label %general, !prof !5"
+                );
+                self.label(valid);
+            }
         } else if !single {
             // Match fpu_pc::{mul_slow,div_slow}. PC=53 intermediates can
             // have 53 significant bits even when every input was an f32.
