@@ -443,14 +443,27 @@ pub(super) fn select<'a>(
             candidates.push((n, cost, true, r));
             continue;
         }
-        // A single call site inside a loop can execute many times. Keep
-        // the clone budget small and require a terminal window whose
-        // exact path stays in its own cold function. Byte stores carry
-        // many temporary register and flag operations that fold away.
-        let math_loop = !exact
-            && n == 1
-            && looped
-            && caller.blocks.len() <= 48
+        // A single call site inside a loop can execute many times. A
+        // short leaf with an inner loop can repeatedly update an x87
+        // accumulator. Expose the caller's addresses to its range guards
+        // even if another helper has already used the large-clone slot.
+        let math_site = !exact && n == 1 && looped && caller.blocks.len() <= 48;
+        if math_site
+            && cost <= 256
+            && r.blocks.len() <= 4
+            && vec_mask(r) == TC_X87
+            && r.blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| x87win::sum_loop(&b.ops, i))
+            && eligible(r)
+        {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
+        // A terminal window keeps its exact path in a cold function.
+        // Byte stores carry temporary register and flag ops that fold away.
+        let math_loop = math_site
             && (cost <= 96 || r.blocks.len() == 1 && x87win::byte_transfer(&r.blocks[0].ops))
             && x87win::arithmetic_leaf(r);
         let single = chain && r.blocks.len() == 1;

@@ -5964,6 +5964,91 @@ fn tc_inline_round_leaf() {
 }
 
 #[test]
+fn tc_inline_loop_accumulator() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(edx, 2)?;
+            a.set_label(&mut again)?;
+            a.mov(ecx, 2)?;
+            a.call(LEAF as u64)?;
+            a.add(edi, 8)?;
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            let mut inner = a.create_label();
+            a.fldz()?;
+            a.set_label(&mut inner)?;
+            for d in [0, 8, 16] {
+                a.fld(qword_ptr(esi + d))?;
+                a.fmul(qword_ptr(ebx + d))?;
+                a.fadd_2(st0, st1)?;
+                a.fst(qword_ptr(edi))?;
+                a.fstp(st1)?;
+            }
+            a.add(esi, 24)?;
+            a.add(ebx, 24)?;
+            a.dec(ecx)?;
+            a.jnz(inner)?;
+            a.fstp(st0)?;
+            a.ret()
+        }),
+    );
+    let emit = |exact| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            exact,
+            &Default::default(),
+        )
+    };
+    let (plain, native) = emit(false);
+    let entry = format!("define internal i64 @t_{LEAF:x}(");
+    assert!(plain.contains(&entry));
+    assert!(!emit(true).0.contains(&entry));
+    for ll in std::iter::once(&plain).chain(native.iter().filter(|_| cfg!(target_arch = "x86_64")))
+    {
+        let Some(m) = load(
+            ll,
+            &stubs(&BTreeSet::new()),
+            "tc_inline_loop_accumulator",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for (limit, stop) in [(2, LEAF), (3, DONE)] {
+            unsafe { *m.limit = limit };
+            for (top, cw) in [(8, 0x027f), (6, 0x027f), (0, 0x027f), (8, 0x0a7f)] {
+                for dst in [8, 101, 224] {
+                    assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                        ctx.cpu.fpu.st_top = top;
+                        ctx.cpu.fpu.control = cw;
+                        ctx.cpu.regs.esi = DATA;
+                        ctx.cpu.regs.ebx = DATA + 96;
+                        ctx.cpu.regs.edi = DATA + dst;
+                        for i in 0..24 {
+                            ctx.memory.write::<f64>(DATA + i * 8, i as f64 - 7.25);
+                        }
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_inline_x87_numeric_leaf() {
     let _serial = crate::tests_exec::serial();
     const LOG: u32 = CODE + SPAN;
