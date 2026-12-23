@@ -678,9 +678,16 @@ impl Heap {
     /// of.
     fn backend_free(&self, mem: &mut Memory, addr: u32, header: u32) {
         let at = addr.wrapping_sub(4);
-        let large = self.freelist.borrow().large.contains(&at);
-        self.freelist.borrow_mut().free_header(mem, at, header);
-        self.release_empty_segment(at, large);
+        // The first segment owns the heap itself. A heap which has never
+        // grown cannot give a segment back, regardless of the block size.
+        let can_release = self.segment_prot.is_some() && self.segments.borrow().len() > 1;
+        let mut f = self.freelist.borrow_mut();
+        let large = can_release && f.large.contains(&at);
+        f.free_header(mem, at, header);
+        drop(f);
+        if can_release {
+            self.release_empty_segment(at, large);
+        }
     }
 
     /// The index of the free list node that is all of grown segment `r` (it is empty).
@@ -705,10 +712,8 @@ impl Heap {
     // freeing a small block stays while it is the heap's only empty grown segment (a large
     // block's is released at once: Windows' large blocks are regions of their own, heap.c 737),
     // and a release takes back the doubling of the next segment's size.
+    #[inline(never)]
     fn release_empty_segment(&self, at: u32, large: bool) {
-        if self.segment_prot.is_none() {
-            return;
-        }
         let mut segments = self.segments.borrow_mut();
         let Some(k) = segments.iter().position(|r| r.contains(&at)) else {
             return;
@@ -1178,6 +1183,23 @@ mod tests {
         assert!(h.free_live(&mut mem, c));
         assert!(!h.is_large(c));
         assert!(h.is_busy_block(&mem, b));
+    }
+
+    #[test]
+    fn created_heap_keeps_its_only_segment() {
+        let mut mem = Memory::leak_new(0x110000);
+        let h = Heap::created("test", 0x10000, 0x100000, 0x484, true, 4);
+        let initial = h.segments.borrow().clone();
+        let small = h.alloc(&mut mem, 16);
+        let large = h.alloc(&mut mem, LARGE_BLOCK);
+        assert!(h.is_large(large));
+        assert!(h.free_live(&mut mem, small));
+        assert!(h.free_live(&mut mem, large));
+        assert!(!h.is_large(large));
+        assert!(!h.is_live(&mem, large));
+        assert_eq!(*h.segments.borrow(), initial);
+        assert_eq!(h.alloc(&mut mem, 16), small);
+        assert_eq!(h.alloc(&mut mem, LARGE_BLOCK), large);
     }
 
     #[test]
