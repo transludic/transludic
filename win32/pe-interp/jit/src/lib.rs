@@ -85,6 +85,8 @@ mod tests_tcexec_divleaf;
 #[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
+mod tests_tcexec_fastint;
+#[cfg(test)]
 mod tests_tcexec_fma;
 #[cfg(test)]
 mod tests_tcexec_fns;
@@ -94,6 +96,8 @@ mod tests_tcexec_fnsave_mmx;
 mod tests_tcexec_fscale;
 #[cfg(test)]
 mod tests_tcexec_gate;
+#[cfg(test)]
+mod tests_tcexec_guardedregs;
 #[cfg(test)]
 mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
@@ -115,6 +119,8 @@ mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_patch_flags;
 #[cfg(test)]
+mod tests_tcexec_products;
+#[cfg(test)]
 mod tests_tcexec_ranges;
 #[cfg(test)]
 mod tests_tcexec_rep;
@@ -126,6 +132,8 @@ mod tests_tcexec_sincos;
 mod tests_tcexec_site;
 #[cfg(test)]
 mod tests_tcexec_spintrips;
+#[cfg(test)]
+mod tests_tcexec_storefault;
 #[cfg(test)]
 mod tests_tcexec_trapcount;
 #[cfg(test)]
@@ -148,6 +156,8 @@ mod tests_tcexec_x87pcwin;
 mod tests_tcexec_x87win;
 #[cfg(test)]
 mod tests_tcexec_x87win3;
+#[cfg(test)]
+mod tests_tcexec_x87wrap;
 #[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]

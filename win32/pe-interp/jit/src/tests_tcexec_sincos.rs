@@ -1,4 +1,5 @@
-//! The sine and the cosine of one value, each stored: LLVM merges the two calls into one sincos.
+//! The sine and the cosine of one value, each stored: LLVM merges the two calls into one sincos,
+//! unless the value is loaded again between them.
 //! Both results have the interpreter's bits, and lie as close to the host's own x87 as the two
 //! accuracies allow (`allowed`).
 
@@ -38,10 +39,11 @@ pub(crate) fn check_object(ll: &str, object: &Path) {
     MERGED.set((n + 1, m + usize::from(merged)));
 }
 
-/// This processor's fsin, fcos and fsincos of `x` (loaded and stored as doubles, 64-bit precision,
-/// to nearest: the ABI's control word). The fsincos results are the same as the other two's.
+/// This processor's sine and cosine of `x` (loaded and stored as doubles, 64-bit precision, to
+/// nearest: the ABI's control word), by fsin and fcos, then by fsincos. The SDM doesn't say that
+/// the two pairs have the same bits.
 #[cfg(target_arch = "x86_64")]
-fn hardware(x: f64) -> [f64; 2] {
+fn hardware(x: f64) -> [[f64; 2]; 2] {
     use std::arch::asm;
     let (mut sin, mut cos, mut both, mut cw) = (0f64, 0f64, [0f64; 2], 0u16);
     unsafe {
@@ -64,8 +66,7 @@ fn hardware(x: f64) -> [f64; 2] {
         );
     }
     assert_eq!(cw & 0x0f00, 0x0300, "the host's control word {cw:#x}");
-    assert_eq!(both.map(f64::to_bits), [sin, cos].map(f64::to_bits));
-    both
+    [[sin, cos], both]
 }
 
 /// How far a result may lie from the x87's, `want`, for the operand `x`:
@@ -85,8 +86,20 @@ fn allowed(x: f64, want: f64) -> f64 {
     (1.5 + 1.0 / 2048.0) * ulp + x.abs() * 1.2875e-21
 }
 
-/// `cos_first`: the cosine is stored at EDI and the sine at EDI + 8, else the other way round.
-fn check(name: &str, body: Asm, one_window: bool, cos_first: bool) {
+/// How a body takes the two results.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// fsincos: the cosine is stored at EDI, the sine at EDI + 8. The others store the sine first.
+    Fsincos,
+    /// fsin and fcos in one window, of one load.
+    Window,
+    /// fsin and fcos, each of its own load: the store between them may change the value, so
+    /// nothing merges the calls.
+    Reload,
+}
+
+fn check(name: &str, body: Asm, form: Form) {
+    let cos_first = form == Form::Fsincos;
     MERGED.set((0, 0));
     check_ir(
         name,
@@ -102,10 +115,11 @@ fn check(name: &str, body: Asm, one_window: bool, cos_first: bool) {
             #[cfg(target_arch = "x86_64")]
             oracle: &|_, k, c, _| {
                 let x = VALUES[k / 2];
+                let [sin, cos] = hardware(x)[usize::from(form == Form::Fsincos)];
                 let mut bad = Vec::new();
                 for (what, want, at) in [
-                    ("sine", hardware(x)[0], usize::from(cos_first)),
-                    ("cosine", hardware(x)[1], usize::from(!cos_first)),
+                    ("sine", sin, usize::from(cos_first)),
+                    ("cosine", cos, usize::from(!cos_first)),
                 ] {
                     let bytes = &c.mem[0x100 + 8 * at..][..8];
                     let got = f64::from_bits(u64::from_le_bytes(bytes.try_into().unwrap()));
@@ -129,14 +143,17 @@ fn check(name: &str, body: Asm, one_window: bool, cos_first: bool) {
             for f in ["sin", "cos"] {
                 assert!(ll.contains(&format!("call double @llvm.{f}.f64(")), "{ll}");
             }
-            if one_window {
+            if form == Form::Window {
                 assert_eq!(ll.matches("call void @x87_slow_").count(), 1, "{ll}");
             }
         },
     );
-    // llc makes the call for a target whose C library has it (glibc). No module: no llvm-tools.
-    if cfg!(all(target_os = "linux", target_env = "gnu")) {
-        let (n, merged) = MERGED.get();
+    let (n, merged) = MERGED.get();
+    if crate::tests_ir::tool("llc").is_some() {
+        assert!(n > 0, "{name}: no module takes a sine");
+    }
+    // llc makes the call for a target whose C library has it (glibc).
+    if form != Form::Reload && cfg!(all(target_os = "linux", target_env = "gnu")) {
         assert_eq!(n, merged, "{name}: modules, and those that call sincos");
     }
 }
@@ -150,7 +167,7 @@ fn fsincos_stores_both_results() {
         a.fstp(qword_ptr(edi + 8))?;
         a.ret()
     });
-    check("fsincos_stores_both_results", body, false, true);
+    check("fsincos_stores_both_results", body, Form::Fsincos);
 }
 
 #[test]
@@ -165,5 +182,19 @@ fn fsin_and_fcos_of_one_value() {
         a.fstp(qword_ptr(edi + 8))?;
         a.ret()
     });
-    check("fsin_and_fcos_of_one_value", body, true, false);
+    check("fsin_and_fcos_of_one_value", body, Form::Window);
+}
+
+#[test]
+fn fsin_and_fcos_of_a_value_loaded_twice() {
+    let (_, body) = case("", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fsin()?;
+        a.fstp(qword_ptr(edi))?;
+        a.fld(qword_ptr(esi))?;
+        a.fcos()?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    check("fsin_and_fcos_of_a_value_loaded_twice", body, Form::Reload);
 }

@@ -403,9 +403,14 @@ fn tc_x87_window_compare_discard() {
             values.len() * values.len() * 2,
             &Hooks {
                 prep: &|k, ctx| {
-                    ctx.cpu.fpu.st_top = if k < values.len() * values.len() { 8 } else { 5 };
+                    ctx.cpu.fpu.st_top = if k < values.len() * values.len() {
+                        8
+                    } else {
+                        5
+                    };
                     ctx.memory.write::<f64>(DATA, values[k % values.len()]);
-                    ctx.memory.write::<f64>(DATA + 8, values[k / values.len() % values.len()]);
+                    ctx.memory
+                        .write::<f64>(DATA + 8, values[k / values.len() % values.len()]);
                 },
                 ..Hooks::none()
             },
@@ -1085,7 +1090,8 @@ fn tc_x87_window_called_comparison() {
                 ctx.cpu.fpu.st_top = if k < 8 { 8 } else { 3 };
                 ctx.cpu.fpu.control = 0x0a7f;
                 let snan = f64::from_bits(0x7ff0_0000_0000_0042);
-                ctx.memory.write::<f64>(DATA, [-1.0, -0.0, 1.0, snan][k % 4]);
+                ctx.memory
+                    .write::<f64>(DATA, [-1.0, -0.0, 1.0, snan][k % 4]);
                 ctx.memory.write::<f64>(DATA + 8, 0.0);
                 ctx.memory.write::<u8>(DATA + 16, (k / 4 % 2) as u8);
             },
@@ -1251,7 +1257,8 @@ fn tc_x87_integer_epilogue() {
                     ctx.memory.write::<f32>(DATA, 0.1);
                     ctx.memory.write::<u16>(DATA + 4, [0x027f, 0x0a7f][k % 2]);
                     ctx.memory.write::<f64>(DATA + 8, 0.0);
-                    ctx.memory.write::<f64>(DATA + 16, [-1.0, 0.0, 1.0, f64::NAN][k / 2 % 4]);
+                    ctx.memory
+                        .write::<f64>(DATA + 16, [-1.0, 0.0, 1.0, f64::NAN][k / 2 % 4]);
                 },
                 ..Hooks::none()
             },
@@ -1261,7 +1268,10 @@ fn tc_x87_integer_epilogue() {
                 assert_eq!(windows(hot), 0);
                 assert!(hot.contains("%valid_top = icmp"));
                 assert_eq!(hot.contains("empty = icmp eq i32"), arithmetic);
-                assert_eq!(hot.contains("rest = tail call i64 @t_1000_windows"), arithmetic);
+                assert_eq!(
+                    hot.contains("rest = tail call i64 @t_1000_windows"),
+                    arithmetic
+                );
             },
         );
     }
@@ -1420,7 +1430,8 @@ fn tc_x87_native_sqrt_memory() {
                 for i in 0..48 {
                     ctx.memory.write::<f64>(base + 8 * i, 1.0 + f64::from(i));
                 }
-                ctx.memory.write::<f64>(base + 16, f64::from_bits(0x7ff0_0000_0000_0042));
+                ctx.memory
+                    .write::<f64>(base + 16, f64::from_bits(0x7ff0_0000_0000_0042));
             },
             ..Hooks::none()
         },
@@ -2329,6 +2340,27 @@ fn tc_x87_directed_sum_sign() {
     );
 }
 
+/// x * x * x to 53 bits: from the exact cube of its 24-bit significand, rounded up (`up`) or
+/// towards zero (Intel SDM vol. 1 4.8.4). In a control word with 64-bit precision it is that too:
+/// rounding to 64 bits and then to 53, both the same way, is rounding once.
+fn cube(x: f32, up: bool) -> f64 {
+    let bits = x.to_bits();
+    let (field, fraction) = ((bits >> 23 & 0xff) as i32, bits & 0x7f_ffff);
+    // |x| = m * 2^e
+    let (m, e) = match field {
+        0 => (fraction, -149),
+        _ => (fraction | 0x80_0000, field - 150),
+    };
+    let m = u128::from(m).pow(3);
+    let drop = (128 - m.leading_zeros()).saturating_sub(53);
+    let mut kept = m >> drop;
+    if up && x > 0.0 && kept << drop != m {
+        kept += 1;
+    }
+    // Both factors are exact, and so is their product: no exponent here is near the ends.
+    (kept as f64 * 2f64.powi(3 * e + drop as i32)).copysign(f64::from(x))
+}
+
 #[test]
 pub(crate) fn tc_x87_window_wide_product() {
     let _pc = crate::tests_exec::pc_scope(false);
@@ -2356,7 +2388,19 @@ pub(crate) fn tc_x87_window_wide_product() {
                 ctx.cpu.fpu.control = modes[k / values.len()];
                 ctx.memory.write::<f32>(DATA, values[k % values.len()]);
             },
-            ..Hooks::none()
+            oracle: &|_, k, c, _| {
+                let (x, up) = (
+                    values[k % values.len()],
+                    modes[k / values.len()] & 0xc00 == 0x800,
+                );
+                let (got, want) = (c.fpu.1[c.fpu.0], cube(x, up).to_bits());
+                if got == want {
+                    return Vec::new();
+                }
+                vec![format!(
+                    "{x:e} cubed, up {up}: {got:#018x}, exactly rounded {want:#018x}"
+                )]
+            },
         },
         false,
         |ll| {
@@ -2366,7 +2410,10 @@ pub(crate) fn tc_x87_window_wide_product() {
             for path in [chop, ceil] {
                 assert_eq!(path.matches("call double @llvm.fma.f64").count(), 1);
                 assert_eq!(path.matches("change = fcmp olt <2 x double>").count(), 1);
-                assert_eq!(path.matches("rounded = extractelement <2 x i64>").count(), 1);
+                assert_eq!(
+                    path.matches("rounded = extractelement <2 x i64>").count(),
+                    1
+                );
             }
         },
     );
@@ -2664,7 +2711,8 @@ fn tc_x87_directed_inline_limit() {
                     ctx.cpu.fpu.control = [0x027f, 0x087f, 0x0c7f][k % 3];
                     ctx.memory.write::<f32>(DATA, 1.25);
                     ctx.memory.write::<f32>(DATA + 4, -1.2);
-                    ctx.memory.write::<f32>(DATA + 8, [3.0, -3.0, 0.0, f32::NAN][k / 3]);
+                    ctx.memory
+                        .write::<f32>(DATA + 8, [3.0, -3.0, 0.0, f32::NAN][k / 3]);
                 },
                 ..Hooks::none()
             },
