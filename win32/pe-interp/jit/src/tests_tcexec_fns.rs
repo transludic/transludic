@@ -5049,6 +5049,84 @@ fn tc_inline_leaf_feeds_loop() {
 }
 
 #[test]
+fn tc_inline_leaf_pending_stores() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebp, 1234)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.adc(ebp, 3)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.inc(edx)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.add(eax, ecx)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, leaf];
+    let by_pc = [(LEAF, &regions[1])].into();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit = |links| {
+        llvm::module_tc_linked(
+            &regions[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            links,
+        )
+        .0
+    };
+    let ll = emit(&plan);
+    let (caller, _) = ll.split_once("define internal i64 @t_1200").unwrap();
+    assert!(caller.contains("ptr %leaf_regs, ptr %mem"));
+    // No ESI/EDI writes even on the redirected return or depth gate.
+    // The unplanned path writes the entire private register file.
+    let plain = emit(&Default::default());
+    let plain = plain.split("define internal").next().unwrap();
+    for off in [16, 20] {
+        let access = format!("getelementptr inbounds i8, ptr %st, i64 {off}\n");
+        assert_eq!(caller.matches(&access).count(), 1, "{caller}");
+        assert!(plain.matches(&access).count() > 1);
+    }
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_leaf_pending_stores",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, other, target) in [(3, 0, DONE), (3, DONE - 4, DONE - 4), (2, 0, LEAF)] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.eax = u32::MAX;
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.ebx = other;
+            ctx.cpu.regs.esi = 0xdead_beef;
+            ctx.cpu.regs.edi = 0xbaad_f00d;
+        }));
+    }
+}
+
+#[test]
 fn tc_inline_mixed_control() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;

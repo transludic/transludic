@@ -3756,6 +3756,7 @@ fn dirty_params(
     forwarded: &[u32],
     callbacks: bool,
     calls: &[Option<abi::Site>],
+    summaries: Option<&HashMap<u32, abi::Summary>>,
 ) -> Vec<u32> {
     let mut dirty = vec![0; r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
@@ -3777,14 +3778,25 @@ fn dirty_params(
                     dirty[to] |= changed_args(block, &c.exit.state) | sig.local();
                 }
                 Op::Call(c) if !forwarded.is_empty() => {
-                    if let Some(to) = c.cont
-                        && match block.ops[c.exit.pc as usize] {
-                            Op::Const(pc) => forwarded.contains(&pc),
-                            _ => callbacks,
+                    let Some(to) = c.cont.map(|to| to as usize) else {
+                        continue;
+                    };
+                    match block.ops[c.exit.pc as usize] {
+                        Op::Const(pc) if forwarded.contains(&pc) => {
+                            // A private leaf leaves its outputs in SSA. Propagate
+                            // pending caller writes, including through loops.
+                            // As on the unwind edge, only a proven untouched
+                            // GPR can stay clean. CALL changes ESP and flags.
+                            if let Some(s) = summaries.and_then(|m| m.get(&pc)) {
+                                edges[i].push(to);
+                                dirty[to] |= changed_args(block, &c.exit.state) | !s.preserved();
+                            } else {
+                                dirty[to] = u32::MAX;
+                            }
                         }
-                    {
-                        // The call continuation receives values still in SSA.
-                        dirty[to as usize] = u32::MAX;
+                        Op::Const(_) => {}
+                        _ if callbacks => dirty[to] = u32::MAX,
+                        _ => {}
                     }
                 }
                 Op::StoreState(off, _) if (0..NP as u32).any(|k| param_off(k) == *off) => {
@@ -4366,6 +4378,7 @@ windows:"#,
             &forwarded,
             callbacks || private_callbacks.iter().any(Option::is_some),
             &calls,
+            links.summaries,
         )
     });
     let copy = match mode {
