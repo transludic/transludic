@@ -2408,3 +2408,75 @@ fn bounded_copy_prefix() {
         );
     }
 }
+
+#[test]
+fn word_scan_prefix() {
+    for (enter, counted, carried, store) in [
+        (0, false, false, false),
+        (1, false, false, false),
+        (0, true, false, false),
+        (0, false, true, false),
+        (0, false, false, true),
+    ] {
+        let (name, code) = case("word scan with a masked test", move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, esi)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(ecx))?;
+            if carried {
+                a.inc(ebp)?;
+            }
+            if store {
+                a.mov(dword_ptr(edi), eax)?;
+            }
+            a.mov(edx, 0x7efefeff)?;
+            a.add(edx, eax)?;
+            a.xor(eax, -1)?;
+            a.xor(eax, edx)?;
+            a.add(ecx, 4)?;
+            a.test(eax, 0x81010100u32 as i32)?;
+            a.je(again)?;
+            a.xor(ebx, ebx)?;
+            a.ret()
+        });
+        let mut f = fun(&name, code, vec![]);
+        f.enter = enter;
+        f.count = counted.then_some(0);
+        check_ir(
+            "word_scan_prefix",
+            vec![f],
+            256,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Serial and parallel guests, each possible stopping lane,
+                    // and a page boundary that falls inside a scalar word.
+                    let k = (k / 2) as u32;
+                    let ptr = DATA.wrapping_sub([0, 1, 36, 39][(k / 32) as usize]);
+                    ctx.cpu.regs.esi = ptr;
+                    ctx.cpu.regs.ecx = ptr;
+                    ctx.cpu.regs.edi = DATA + 320;
+                    let len = k % 32;
+                    for i in 0..len {
+                        ctx.memory.write::<u32>(ptr + 4 * i, 0x41424344);
+                    }
+                    // Include a false positive of this word predicate: the
+                    // test itself determines the stop, not a byte search.
+                    let last = [0, 0x00414243, 0x80010101, 0xfe00ffff][(k % 4) as usize];
+                    ctx.memory.write::<u32>(ptr + 4 * len, last);
+                    ctx.memory.write::<u32>(ptr + 4 * len + 4, 0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let active = !counted && !carried && !store;
+                assert_eq!(ll.contains("wordscan"), active, "{ll}");
+                if active {
+                    assert!(ll.contains("load <8 x i32>"));
+                    assert!(ll.contains("load atomic i8, ptr @tcir_parallel"));
+                    assert!(ll.contains("wordscanoff, 4064"));
+                }
+            },
+        );
+    }
+}

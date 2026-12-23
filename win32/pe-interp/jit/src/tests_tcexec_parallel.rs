@@ -114,6 +114,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
                         ("copy", "read", "done"),
+                        ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
                         ("product", "linear", "ordered"),
@@ -206,6 +207,45 @@ mod page {
     unsafe extern "C" {
         fn mprotect(a: *mut std::ffi::c_void, len: usize, prot: std::ffi::c_int)
         -> std::ffi::c_int;
+    }
+
+    #[test]
+    fn word_scan_stops_before_guard_page() {
+        const PAGE: u32 = 0x20_0000;
+        let (name, code) = case("word scan near a page boundary", |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, esi)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(ecx))?;
+            a.add(ecx, 4)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.xor(ebx, ebx)?;
+            a.ret()
+        });
+        check_ir(
+            "word_scan_stops_before_guard_page",
+            vec![fun(&name, code, vec![])],
+            2,
+            &Hooks {
+                prep: &|_, ctx| {
+                    let end = ctx.memory.base_ptr() as usize + PAGE as usize;
+                    let host = end & !4095;
+                    assert!(end - host <= 16);
+                    // One scalar word, a complete vector, then two scalar
+                    // words. A second vector would touch the guard page.
+                    let first = PAGE - 60;
+                    for i in 0..11 {
+                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 10));
+                    }
+                    ctx.cpu.regs.esi = first;
+                    assert_eq!(unsafe { mprotect(host as *mut _, 4096, 0) }, 0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "wordscan")),
+        );
     }
 
     /// The words scan (llvm_scan.rs pair_prefix) reads ahead only within the first input's guest
