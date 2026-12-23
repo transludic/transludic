@@ -4178,6 +4178,12 @@ fn tc_inline_leaf() {
         assert_eq!(ll.contains("define internal i64 @t_1200"), !exact);
         if !exact {
             assert!(ll.contains("call i64 @t_1200(ptr %leaf_regs"));
+            // Specialize the scratch PC to 11 even for a caller whose PC is
+            // 10. Both satisfy the f64 guard. The scratch word must never
+            // replace the caller's actual precision on return.
+            let specialized = ll.replace("fpmask, 512", "fpmask, 768");
+            assert_ne!(specialized, ll);
+            let ll = specialized;
             let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_math", &[CODE]) else {
                 return;
             };
@@ -4195,6 +4201,7 @@ fn tc_inline_leaf() {
                 ctx.cpu.fpu.st_top = top;
                 ctx.cpu.fpu.st.fill(9.0);
                 ctx.cpu.fpu.control = cw;
+                ctx.cpu.fpu.cc = 0x4100;
                 ctx.memory.write::<u32>(STACK, DONE);
                 ctx.memory.write::<f64>(DATA, 1.0);
                 ctx.memory.write::<f64>(DATA + 8, 1.0);
@@ -4210,6 +4217,7 @@ fn tc_inline_leaf() {
                 );
                 assert_eq!(ctx.cpu.fpu.st_top, top);
                 assert_eq!(ctx.cpu.fpu.control, cw);
+                assert_eq!(ctx.cpu.fpu.cc, 0x4100);
                 let mut st = [9.0; 8];
                 st[top - 1] = if blocked { 2.0 } else { 15.0 };
                 assert_eq!(ctx.cpu.fpu.st, st);

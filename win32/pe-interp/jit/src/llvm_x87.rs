@@ -1166,8 +1166,7 @@ entry:
   %vs = alloca [{STATE_SIZE} x i8], align 16
   %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}
   %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}
-  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1
-  %fcwb = getelementptr inbounds i16, ptr %fccb, i32 1"
+  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
         );
         vec_copy(&mut self.body, self.vmask, true, "vin");
         for (k, param) in params.iter().enumerate() {

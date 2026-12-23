@@ -2648,18 +2648,74 @@ fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
     vec_copy_frame(out, mask, into, tag, false);
 }
 
-fn vec_copy_frame(out: &mut String, mask: u32, into: bool, tag: &str, private: bool) {
-    let (cpu, fcc, fcw) = if private {
-        ("%leaf_regs", "%leaf_fcc", "%leaf_fcw")
+// The runtime asserts that the two u16s are adjacent after the pointer-sized
+// TOP on little-endian hosts (runtime/src/tcir.rs). Transfer them as one word.
+// Otherwise LLVM can widen just the load, preventing store forwarding across
+// calls. The local state still has two separate zero-extended i32 slots.
+fn copy_cc_cw(out: &mut String, mask: u32, into: bool, tag: &str, private: bool) {
+    let pair = if private { "%leaf_fcc" } else { "%fccb" };
+    let x = format!("%{tag}_fp");
+    let _ = writeln!(
+        out,
+        "  {x}cc = getelementptr inbounds i8, ptr %vs, i64 {S_FCC}"
+    );
+    // Private leaves cannot execute FLDCW (leaf::eligible). In particular,
+    // never import a specialized scratch control word into the caller.
+    if !private || !into {
+        let _ = writeln!(
+            out,
+            "  {x}cw = getelementptr inbounds i8, ptr %vs, i64 {S_FCW}"
+        );
+    }
+    if into {
+        let _ = writeln!(
+            out,
+            "  {x} = load i32, ptr {pair}, align 4, !tbaa !2
+  {x}lo = and i32 {x}, 65535
+  store i32 {x}lo, ptr {x}cc, align 4, !tbaa !2"
+        );
+        if !private {
+            let _ = writeln!(
+                out,
+                "  {x}hi = lshr i32 {x}, 16
+  store i32 {x}hi, ptr {x}cw, align 4, !tbaa !2"
+            );
+        }
     } else {
-        ("%st", "%fccb", "%fcwb")
-    };
+        let _ = writeln!(
+            out,
+            "  {x}a = load i32, ptr {x}cc, align 4, !tbaa !2
+  {x}lo = and i32 {x}a, 65535
+  {x}b = load i32, ptr {x}cw, align 4, !tbaa !2"
+        );
+        // The fixed arithmetic caller checked these bits on entry and
+        // after every call. Expose that fact to its inlined leaf.
+        let cw = if private && mask & TC_CHECK_CW != 0 {
+            let _ = writeln!(
+                out,
+                "  {x}mask = and i32 {x}b, -3585
+  {x}checked = or i32 {x}mask, 512"
+            );
+            "checked"
+        } else {
+            "b"
+        };
+        let _ = writeln!(
+            out,
+            "  {x}hi = shl i32 {x}{cw}, 16
+  {x} = or i32 {x}hi, {x}lo
+  store i32 {x}, ptr {pair}, align 4, !tbaa !2"
+        );
+    }
+}
+
+fn vec_copy_frame(out: &mut String, mask: u32, into: bool, tag: &str, private: bool) {
+    let cpu = if private { "%leaf_regs" } else { "%st" };
     // (runtime base, runtime offset, local, local offset, runtime type)
     let mut words: Vec<(String, u32, &str, u32, &str)> = Vec::new();
     if mask & TC_X87 != 0 {
         words.push((cpu.into(), TC_FPU_TOP, "%vs", S_FTOP, "i32"));
-        words.push((fcc.into(), 0, "%vs", S_FCC, "i16"));
-        words.push((fcw.into(), 0, "%vs", S_FCW, "i16"));
+        copy_cc_cw(out, mask, into, tag, private);
     }
     if mask & TC_DEPTH_MASK != 0 {
         let depth = (mask & TC_DEPTH_MASK) >> TC_DEPTH;
@@ -2695,38 +2751,17 @@ fn vec_copy_frame(out: &mut String, mask: u32, into: bool, tag: &str, private: b
             out,
             "  {rp} = getelementptr inbounds i8, ptr {rb}, i64 {ro}\n  {lp} = getelementptr inbounds i8, ptr {lb}, i64 {lo}"
         );
-        // The control word is a u16 in the runtime, a word in the locals.
-        let (lty, wide, narrow) = match ty {
-            "i16" => ("i32", format!("%{tag}_w{n}"), format!("%{tag}_n{n}")),
-            _ => (ty, v.clone(), v.clone()),
-        };
-        let al = match ty {
-            "i16" => 2,
-            "i32" => 4,
-            _ => 8,
-        };
-        if into {
-            let _ = writeln!(out, "  {v} = load {ty}, ptr {rp}, align {al}, !tbaa !2");
-            if ty == "i16" {
-                let _ = writeln!(out, "  {wide} = zext i16 {v} to i32");
-            }
-            let _ = writeln!(out, "  store {lty} {wide}, ptr {lp}, align 4, !tbaa !2");
+        let al = if ty == "i32" { 4 } else { 8 };
+        let (src, from, dst, to) = if into {
+            (rp, al, lp, 4)
         } else {
-            let _ = writeln!(out, "  {wide} = load {lty}, ptr {lp}, align 4, !tbaa !2");
-            // The fixed arithmetic copy checked these bits at entry and
-            // after every call. Propagate that fact to the inlined leaf
-            // so LLVM can discard its duplicate guard and cold call.
-            // PC's low bit and every other bit survive unchanged.
-            if private && lo == S_FCW && mask & TC_CHECK_CW != 0 {
-                let _ = writeln!(
-                    out,
-                    "  {v} = trunc i32 {wide} to i16\n  {v}mask = and i16 {v}, -3585\n  {narrow} = or i16 {v}mask, 512"
-                );
-            } else if ty == "i16" {
-                let _ = writeln!(out, "  {narrow} = trunc i32 {wide} to i16");
-            }
-            let _ = writeln!(out, "  store {ty} {narrow}, ptr {rp}, align {al}, !tbaa !2");
-        }
+            (lp, 4, rp, al)
+        };
+        let _ = writeln!(
+            out,
+            "  {v} = load {ty}, ptr {src}, align {from}, !tbaa !2
+  store {ty} {v}, ptr {dst}, align {to}, !tbaa !2"
+        );
     }
 }
 
@@ -3306,8 +3341,7 @@ fn emit_with<'a>(
             entry,
             "  %leaf_regs = alloca [{} x i8], align 8
   %leaf_top = getelementptr inbounds i8, ptr %leaf_regs, i64 {TC_FPU_TOP}
-  %leaf_fcc = getelementptr inbounds ptr, ptr %leaf_top, i32 1
-  %leaf_fcw = getelementptr inbounds i16, ptr %leaf_fcc, i32 1",
+  %leaf_fcc = getelementptr inbounds ptr, ptr %leaf_top, i32 1",
             TC_FPU_TOP + 8 + 4
         );
     } else if !forwarded.is_empty() {
@@ -3398,7 +3432,7 @@ fn emit_with<'a>(
         if vmask & TC_X87 != 0 {
             let _ = writeln!(
                 entry,
-                "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1\n  %fcwb = getelementptr inbounds i16, ptr %fccb, i32 1"
+                "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
             );
         }
         vec_copy(&mut entry, vmask, true, "vin");

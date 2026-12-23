@@ -702,8 +702,12 @@ fn tc_x87_window_after_call() {
             assert_eq!(windows(hot), 0);
             assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
             // Only physical slot seven is touched on any fixed path.
-            assert!(hot.contains("%vin_l3 = getelementptr inbounds i8, ptr %vst, i64 56"));
-            assert!(!hot.contains("%vin_l4 ="));
+            let slots: Vec<_> = hot
+                .lines()
+                .filter(|l| l.contains("%vin_l") && l.contains("ptr %vst, i64"))
+                .collect();
+            assert_eq!(slots.len(), 1);
+            assert!(slots[0].ends_with("ptr %vst, i64 56"));
         },
     );
 }
