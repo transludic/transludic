@@ -2521,7 +2521,9 @@ impl Lx<'_> {
             && receive
             && self.vmask != 0
             && (integer || callback || arithmetic || fast.is_some());
-        let conditional = self.vmask == 0
+        // By the whole function, as `forwardable` and `dirty_params` go: a block without vector
+        // state has `vmask` 0 in any function.
+        let conditional = vec_mask(self.r) == 0
             && c.cont.is_some()
             && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
         let forward = (self.can_forward && (integer || conditional)) || callback || arithmetic;
