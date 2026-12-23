@@ -837,3 +837,42 @@ fn retain_the_dot_seed_only_in_marked_modules() {
         assert!(other.for_module(ir, false).is_none());
     }
 }
+
+#[test]
+fn late_strength_reduction_is_scoped_and_keyed() {
+    let product = "  %z = mul i32 %x, %y\n";
+    let sparse = product.repeat(15);
+    let split = format!("{sparse}b2:\n{product}");
+    let constant = format!("{sparse}  %z = mul i32 %x, 7\n");
+    let dense = product.repeat(16);
+    for mut base in [cfg(), cfg().native_sse()] {
+        for thin in [false, true] {
+            if thin {
+                base.enable_thinlto();
+            }
+            for text in [&sparse, &split, &constant] {
+                assert!(base.for_module(text.as_bytes(), false).is_none());
+            }
+            let tuned = base.for_module(dense.as_bytes(), false).unwrap();
+            assert!(tuned.opt_args[0].ends_with(",slsr)"));
+            assert_eq!(tuned.opt_args[1..], base.opt_args[1..]);
+            assert_eq!(tuned.llc_args, base.llc_args);
+            assert_ne!(
+                object_key(&base.key(), dense.as_bytes()),
+                object_key(&tuned.key(), dense.as_bytes())
+            );
+            let scoped = format!("{dense}br i1 %serial, label %b2_scoped, label %b2_ordered");
+            let both = base.for_module(scoped.as_bytes(), false).unwrap();
+            assert_eq!(both.opt_args[0], tuned.opt_args[0]);
+            assert!(
+                both.opt_args
+                    .iter()
+                    .any(|a| a == "-enable-nontrivial-unswitch")
+            );
+        }
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(dense.as_bytes(), false).is_none());
+    }
+}

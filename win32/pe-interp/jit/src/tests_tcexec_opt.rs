@@ -6,7 +6,7 @@ mod build;
 pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
     let (pipeline, extra) = if cfg!(target_arch = "x86_64") {
         (
-            build::X86_64_PASSES,
+            build::product_pipeline(ll).unwrap_or(build::X86_64_PASSES),
             [build::frame_pass(ll), build::dot_pass(ll)],
         )
     } else {
@@ -34,6 +34,9 @@ fn the_execution_tests_run_the_shipped_passes() {
         let flags = cfg.opt_args.iter().filter(|s| !s.starts_with("-mtriple="));
         assert!(opt_args(ll).eq(flags.map(String::as_str)));
         assert!(opt_args("").eq([build::X86_64_PASSES]));
+        let dense = "  %z = mul i32 %x, %y\n".repeat(16);
+        let cfg = base.for_module(dense.as_bytes(), false).unwrap();
+        assert_eq!(opt_args(&dense).next(), Some(cfg.opt_args[0].as_str()));
         assert!(llc_args(ll).eq([
             "-O2",
             build::placement_pass(ll).unwrap(),

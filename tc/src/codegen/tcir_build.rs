@@ -61,6 +61,32 @@ pub struct Config {
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
 
+/// Late straight-line strength reduction can share address products
+/// after the main pipeline has simplified guest register arithmetic.
+/// Reserve it for blocks with many variable strides. Running it on
+/// sparse products can increase register pressure in unrelated loops.
+pub fn product_pipeline(ir: &str) -> Option<&'static str> {
+    const MIN_PRODUCTS: usize = 16;
+    let mul = " = mul i32 %";
+    ir.match_indices(mul).nth(MIN_PRODUCTS - 1)?;
+    let mut products = 0;
+    for line in ir.lines() {
+        if !line.starts_with(' ') {
+            products = 0;
+        } else if let Some((_, operands)) = line.split_once(mul)
+            && operands.contains(", %")
+        {
+            products += 1;
+            if products == MIN_PRODUCTS {
+                return Some(
+                    "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg,slsr)",
+                );
+            }
+        }
+    }
+    None
+}
+
 /// A Fixed frame guard selects scoped or ordered memory accesses. Move
 /// its invariant branch outside the loop so that LICM can promote the
 /// scoped accumulators separately from the volatile ordered accesses.
@@ -174,6 +200,7 @@ impl Config {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
+        let pipeline = product_pipeline(text);
         let passes = [frame_pass(text), dot_pass(text)];
         let machine = if self.llc_args.is_empty() {
             [None, None]
@@ -182,10 +209,13 @@ impl Config {
         };
         // Emit fused residuals only when the target supports FMA and AVX.
         let residuals = fma && text.contains("@llvm.fma.f64(");
-        if passes.iter().chain(&machine).all(Option::is_none) && !residuals {
+        if pipeline.is_none() && passes.iter().chain(&machine).all(Option::is_none) && !residuals {
             return None;
         }
         let mut cfg = self.clone();
+        if let Some(pipeline) = pipeline {
+            cfg.opt_args[0] = pipeline.to_owned();
+        }
         for flag in passes.into_iter().flatten() {
             cfg.opt_args.push(flag.into());
         }
