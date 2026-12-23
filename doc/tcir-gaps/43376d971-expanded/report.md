@@ -15,6 +15,19 @@ Use the ratio of warm medians after subtracting the matching empty-program media
 
 The [dispersion table](dispersion.tsv) flags a run group if its sample standard deviation exceeds 2% of net cycles. This is a warning, independent of the one-million-cycle cutoff. The matched tables include 17 such pairs against Rust, 15 against VC and five against Clang. None of the primary engine or new string comparisons tripped the warning. The separate 32-bit Clang run of anagram had a 3.5% spread.
 
+### Where the VC 7.1 mean comes from
+
+Each program contributes its weight times its cycle ratio less one, divided by 194. Multiply by 100 to express the contribution in percentage points. Wins offset losses here. The [per-program table](programs.tsv) also shows the share of losses alone.
+
+| Group | Programs | Weight | AM / GM | Percentage points above parity |
+|---|---:|---:|---:|---:|
+| Ten new strings | 10 | 30 | 2.14317 / 2.00980 | +17.678 |
+| Matched engines | 3 | 60 | 1.39206 / 1.37794 | +12.126 |
+| Other matched programs | 104 | 104 | 0.98888 / 0.90430 | −0.596 |
+| Overall | 117 | 194 | 1.29207 / 1.16552 | +29.207 |
+
+Quake III alone contributes 7.015 points, SQLite 3.992 and bc 3.213. These are whole-program gaps. Only a fraction is attributable to any particular optimization. The leading probes in the inventory account for an estimated 9.645 points across the suite. Closing the 31.207 points to the target will require investigating costs beyond the leading probe in each program.
+
 ## Quake III
 
 Rebuild all three modes from [these inputs](q3b.sha256). Run the native game DLL for 20,000 frames with `-every 1000 -hash-every 1000`. Verify every frame line against `reference_output` and check the final record before accepting a sample. All 21 measured runs including warmups gave hash `f68cab83`, 506 frags and 4,073,777 travel. Rotate the order on X1 CPU 3 with one warmup per mode and six measured rounds. Use the same CPU's empty-program controls from the first string batch.
@@ -102,6 +115,10 @@ The [paired trial samples](trials.tsv) use index 0 for warmup. These comparisons
 | Same | Richards | 9 | 0.99235 / 0.99221 | 0.01683 |
 | Same | SQLite | 7 | 1.01066 / 1.01064 | 0.00546 |
 | Same | Quake III | 6 | 1.00196 / 1.00196 | 0.00314 |
+| Repeat the return-only change after REP | Quake III | 6 | 1.00012 / 1.00012 | 0.00361 |
+| Same | Doom 3 SIMD | 5 | 0.99757 / 0.99757 | 0.00206 |
+| Same | SQLite | 7 | 1.00856 / 1.00855 | 0.00614 |
+| Same | Large-ray | 15 | 1.00508 / 1.00490 | 0.01930 |
 
 At the new weights, the scan experiment's spiff reduction corresponds to about 0.24 weighted billion cycles and 0.092 AM points. The REP return change alone would recover about 3.0 weighted billion cycles and 0.027 AM points on Doom. These extrapolations use the measured ratio and baseline cycles. They do not describe a complete new sweep.
 
@@ -110,4 +127,5 @@ At the new weights, the scan experiment's spiff reduction corresponds to about 0
 - Giving each indirect site its own lookup stub produced no clear speedup in four noisy local comparisons. The emitted text grew by about 13–104 KiB per program. A predicted cross-DLL callback applied only to Quake III. It remains a narrow experiment. The same applies to assumptions about a particular recursive tree shape.
 - The helper experiment (`rp74r` vs unmodified `rp74a`) removed redundant register stores in 13 Large-ray, 114 SQLite, 81 Quake III and two Richards functions. The Richards sites were library code. Selected copies in Halo, Crysis and Hitman also showed redundant state transfers. All 220 changed modules compiled for wasm32. Single-job compilation with the cache disabled took 32.60 s before and 30.95 s after, with peak process RSS of 99,920 and 99,528 KiB.
 - This broader change stays out. SQLite retired 0.24% fewer instructions and lost 5,744 bytes of text, yet took 1.07% more cycles. Stack references in the affected bodies fell from 12,180 to 11,161. Quake III retired 0.16% fewer instructions and lost 10,064 bytes of text, with a cycle difference smaller than the paired spread. Blocked store forwards increased by 2.29% and L1 instruction cache misses by 2.10%. The measurements give no clear reason to set a function size limit. Trials against the return-only variant (`rp74b`) are kept separately in the raw data.
+- The return-only repeat (`rp74b` vs `rp74a`) reached 45 independent functions in Quake III, eight each in Doom and Quake C, five in SQLite and two in Large-ray. The Quake assembly copy duplicates Quake C. All 76 changed modules compiled for wasm32. The cold single-job build took 23.35 s before and 22.69 s after, with peak RSS of 100,996 and 100,816 KiB. Doom used an archived release with just the eight objects replaced and a byte-identical control relink. Its small gain repeated, but SQLite lost time on X1 with virtually unchanged instruction counts. Across the four timed programs the estimated impact on the suite AM is a loss of 0.022 percentage points, within the uncertainty of the measurements. The return-only change also stays out.
 - The detector for shared costs must count independent code origins. The review of 49 earlier rules classified 22 as benchmark-specific, 14 as narrow and 13 as general. The first two categories had 5 and 48 reported Halo hits and 0 and 8 UT99 hits. These are supplied audit counts, not percentages of development time.
