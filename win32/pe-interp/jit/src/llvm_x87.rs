@@ -6,6 +6,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+#[path = "llvm_x87_inputs.rs"]
+mod reuse;
+
 /// Runtime calls with only floating-point operands and no access to the
 /// CPU or guest memory. Return the symbol and the slot receiving its result.
 /// FYL2X and FYL2XP1 have a separate Pop in the IR.
@@ -958,7 +961,9 @@ impl Precision {
 
 /// Physical slots relative to TOP on entry. Keep stale popped values too: they remain
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
+#[derive(Default)]
 pub(super) struct Stack {
+    inputs: Option<Box<reuse::Plan>>,
     guard_nan: bool,
     directed: Option<Precision>,
     base: String,
@@ -1186,6 +1191,7 @@ impl Lx<'_> {
                 base: base.into(),
                 delta: top,
                 slots: BTreeMap::new(),
+                inputs: None,
             };
             // A fixed stack flush has no use for integer flags. Preserve
             // every x87 operation and its writes before the call, and
@@ -1485,6 +1491,7 @@ try24:
             base: "%base".into(),
             delta: 0,
             slots: BTreeMap::new(),
+            inputs: None,
         };
         // FCW can change while wider values remain on the stack. Only
         // multiply directly if all incoming slots fit in 24 bits.
@@ -1709,6 +1716,7 @@ try24:
             base: format!("%{id}base"),
             delta: 0,
             slots: BTreeMap::new(),
+            inputs: None,
         }
     }
 
@@ -1858,6 +1866,29 @@ entry:
         }
         let _ = writeln!(self.body, "  br label %{id}end");
         let mut stack = self.window_stack(&id, &top);
+        let mut ordered = None;
+        if let Some(plan) = reuse::Plan::analyze(self, &w, &id) {
+            plan.guard(self, &id);
+            // Alias, wrap, or concurrent writers: retain every original
+            // access and the same fast arithmetic under the TOP/FCW guard.
+            self.label(format!("{id}ordered"));
+            let mut original = Stack {
+                base: stack.base.clone(),
+                ..Stack::default()
+            };
+            self.fast = w.range.clone();
+            self.fast_suffix = Some("ordered");
+            self.preserve_accesses = true;
+            self.ops(w.range.clone(), Some(&mut original));
+            self.preserve_accesses = false;
+            self.fast_suffix = None;
+            self.fast = 0..0;
+            original.flush(self, Some(&top), 0);
+            ordered = Some(self.cur.clone());
+            let _ = writeln!(self.body, "  br label %{id}end");
+            self.label(format!("{id}cached"));
+            stack.inputs = Some(plan);
+        }
         self.fast = w.range.clone();
         self.ops(w.range, Some(&mut stack));
         self.fast = 0..0;
@@ -1867,9 +1898,12 @@ entry:
         self.label(format!("{id}end"));
         for (i, v) in w.outputs.into_iter().enumerate() {
             let val = self.val(v);
+            let third = ordered
+                .as_ref()
+                .map_or_else(String::new, |label| format!(", [ {val}ordered, %{label} ]"));
             let _ = writeln!(
                 self.body,
-                "  {val} = phi i32 [ {val}fast, %{fast} ], [ %{id}out{i}, %{id}slow ]"
+                "  {val} = phi i32 [ {val}fast, %{fast} ], [ %{id}out{i}, %{id}slow ]{third}"
             );
         }
     }
@@ -1896,7 +1930,14 @@ entry:
                 if let Some(value) = self.forwarded_load(i) {
                     return value;
                 }
-                let p = self.guest_ptr(a, me, true);
+                let p = if let Some(plan) = &mut st.inputs {
+                    if let Some(saved) = plan.previous(a, me) {
+                        return saved;
+                    }
+                    plan.pointer(self, a, me)
+                } else {
+                    self.guest_ptr(a, me, true)
+                };
                 let vol = self.guest_volatile();
                 let _ = writeln!(
                     self.body,
@@ -2053,7 +2094,11 @@ entry:
                 if state == Slot::QuietOnRead {
                     st.set(0, v.clone());
                 }
-                let p = self.guest_ptr(a, me, true);
+                let p = if let Some(plan) = &st.inputs {
+                    plan.pointer(self, a, me)
+                } else {
+                    self.guest_ptr(a, me, true)
+                };
                 let vol = self.guest_volatile();
                 let _ = writeln!(
                     self.body,

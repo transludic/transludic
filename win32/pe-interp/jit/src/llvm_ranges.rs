@@ -6,27 +6,30 @@ use std::collections::BTreeMap;
 #[path = "llvm_scalar.rs"]
 mod scalar;
 
-/// A block parameter and an i32 displacement, with the same wrapping
-/// semantics as the guest. Ignore dynamic indices and non-affine terms.
-pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
+/// Peel constant displacements in the same wrapping arithmetic as the guest.
+pub(super) fn base_offset(ops: &[Op], mut v: V) -> (V, i32) {
     let mut offset = 0i32;
-    loop {
-        match ops[v as usize] {
-            Op::Param(k) => return Some((k, offset)),
-            Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) => {
-                let Op::Const(c) = ops[c as usize] else {
-                    return None;
-                };
-                offset = if op == Bin::Add {
-                    offset.wrapping_add(c as i32)
-                } else {
-                    offset.wrapping_sub(c as i32)
-                };
-                v = base;
-            }
-            _ => return None,
-        }
+    while let Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) = ops[v as usize]
+        && let Op::Const(n) = ops[c as usize]
+    {
+        offset = if op == Bin::Add {
+            offset.wrapping_add(n as i32)
+        } else {
+            offset.wrapping_sub(n as i32)
+        };
+        v = base;
     }
+    (v, offset)
+}
+
+/// A block parameter and an i32 displacement. Ignore dynamic indices
+/// and non-affine terms.
+pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
+    let (base, offset) = base_offset(ops, v);
+    let Op::Param(k) = ops[base as usize] else {
+        return None;
+    };
+    Some((k, offset))
 }
 
 /// A short scalar loop carrying a product across successive byte reads.

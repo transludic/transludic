@@ -87,6 +87,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
                         ("copy", "read", "done"),
+                        ("window", "cached", "ordered"),
                     ]
                     .into_iter()
                     .find(|(_, s, p)| {
@@ -130,6 +131,13 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
                 (
                     s.between(&fast, &format!("{fast}backdone")),
                     s.between(&s.parallel, &fast),
+                )
+            }
+            "window" => {
+                let end = s.serial.strip_suffix("cached").unwrap().to_string() + "end";
+                (
+                    s.between(&s.serial, &end),
+                    s.between(&s.parallel, &s.serial),
                 )
             }
             "x87" => {

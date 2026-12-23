@@ -10,6 +10,72 @@ fn windows(ll: &str) -> usize {
 }
 
 #[test]
+fn tc_x87_window_repeated_inputs() {
+    use crate::tests_tcexec_parallel::copies;
+    for dynamic in [false, true] {
+        let (name, body) = case("repeated words across output stores", move |a| {
+            a.and(edi, -8)?;
+            for i in 0..8u32 {
+                a.fld(qword_ptr(esi + 0x100000 + (i % 2) * 8))?;
+                a.fmul(qword_ptr(edx + (i % 4) * 8))?;
+                if i == 1 {
+                    a.add(ebx, 7)?;
+                    a.mov(dword_ptr(edi - 4), ebx)?;
+                    if dynamic {
+                        // An unknown store address prevents the proof.
+                        a.mov(dword_ptr(edi + ecx), ebx)?;
+                    }
+                }
+                a.fld(qword_ptr(edx + 8))?;
+                a.faddp(st1, st0)?;
+                a.fstp(qword_ptr(edi + i * 8))?;
+            }
+            a.rep().movsd()?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_repeated_inputs",
+            vec![fun(&name, body, vec![])],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Alternate scheduler modes. The initial input calculation
+                    // wraps but the resulting stream is entirely in guest RAM.
+                    let i = k / 2;
+                    ctx.cpu.regs.esi = (DATA + 16).wrapping_sub(0x100000);
+                    ctx.cpu.regs.edx = DATA + 96;
+                    // The first two overlap double outputs, the third only the
+                    // integer spill. Other inputs exercise the disjoint path.
+                    ctx.cpu.regs.edi = DATA + [24, 104, 128, 256, 256, 256][i % 6];
+                    ctx.cpu.regs.ecx = 0;
+                    ctx.cpu.fpu.st_top = if i >= 18 { 0 } else { 8 };
+                    ctx.cpu.fpu.control = if (12..18).contains(&i) {
+                        0x0e7f
+                    } else {
+                        0x027f
+                    };
+                    let a = [1.5f64.to_bits(), (-0.0f64).to_bits(), 0x7ff0_0000_0000_0007];
+                    ctx.memory.write::<u64>(DATA + 16, a[i % 3]);
+                    ctx.memory.write::<f64>(DATA + 24, -3.75);
+                    for j in 0..4 {
+                        ctx.memory.write::<f64>(DATA + 96 + j * 8, j as f64 + 0.25);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(copies(ll, "window"), usize::from(!dynamic));
+                if !dynamic {
+                    assert_eq!(ll.matches("orderedsrc = load volatile double").count(), 24);
+                    assert_eq!(ll.matches("fastsrc = load double").count(), 6);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_guards() {
     let (name, body) = case("push overflow, deep st(i), chop and nearest", |a| {
         a.fld(qword_ptr(esi))?;
