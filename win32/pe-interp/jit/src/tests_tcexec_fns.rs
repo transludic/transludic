@@ -1569,6 +1569,11 @@ fn tc_divide() {
 
 #[test]
 fn tc_inline_divide_pair() {
+    check_inline_divide_pair(false);
+    check_inline_divide_pair(true);
+}
+
+fn check_inline_divide_pair(looped: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     let lower = |pc, body| {
@@ -1580,11 +1585,21 @@ fn tc_inline_divide_pair() {
     const TARGET: u32 = CODE + SPAN;
     let caller = lower(
         CODE,
-        b(|a| {
-            for _ in 0..2 {
+        b(move |a| {
+            let mut again = a.create_label();
+            if looped {
+                a.mov(edi, 2)?;
+                a.set_label(&mut again)?;
+            }
+            let sites = if looped { 1 } else { 2 };
+            for _ in 0..sites {
                 a.mov(eax, 1)?;
                 a.stc()?;
                 a.call(TARGET as u64)?;
+            }
+            if looped {
+                a.dec(edi)?;
+                a.jnz(again)?;
             }
             a.ret()
         }),

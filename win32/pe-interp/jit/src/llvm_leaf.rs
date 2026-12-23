@@ -227,12 +227,15 @@ pub(super) fn select<'a>(
             continue;
         }
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+        let looped = blocks
+            .iter()
+            .any(|i| back_edges.iter().any(|range| range.contains(i)));
         // DivError and register reloads inflate a two-limb divide
         // helper, but LLVM can remove most of them from a chain of
-        // divisions. Count the full cost and clone at most four sites.
+        // divisions or a loop over digits. A single loop site costs
+        // only one copy, even in a larger caller.
         if !caller.split
-            && caller.blocks.len() <= 128
-            && (2..=4).contains(&n)
+            && ((caller.blocks.len() <= 128 && (2..=4).contains(&n)) || (n == 1 && looped))
             && cost <= 896
             && division::inline_pair(r)
         {
@@ -289,9 +292,6 @@ pub(super) fn select<'a>(
             candidates.push((n, cost, true, r));
             continue;
         }
-        let looped = blocks
-            .iter()
-            .any(|i| back_edges.iter().any(|range| range.contains(i)));
         let conditional = looped && guarded_body(r, n >= 2);
         // A small rounding helper can read the control word set up
         // by the caller. Keep its full-stack case behind the TOP guard.
