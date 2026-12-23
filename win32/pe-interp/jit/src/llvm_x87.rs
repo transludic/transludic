@@ -1051,6 +1051,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut back_edge = false;
     let mut x87_loop = false;
     let mut multiblock_loop = false;
+    let mut compare_branch = false;
     let mut recursive = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
@@ -1160,16 +1161,29 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // The normal TOP proof and every call guard still apply.
                 if !multiblock_loop && to < i && r.blocks.len() <= 32 {
                     let span = &r.blocks[to..=i];
-                    multiblock_loop = span
+                    if span
                         .iter()
                         .filter(|b| matches!(b.ops.last(), Some(Op::Call(_))))
                         .count()
                         <= 1
-                        && span
+                    {
+                        multiblock_loop = span
                             .iter()
                             .filter(|b| b.ops.iter().any(|op| matches!(op, Op::X87(_))))
                             .count()
                             >= 3;
+                        // An internal comparison branch can select the
+                        // next pointer directly, bypassing FNSTSW/TEST.
+                        // Exclude comparisons that exit or skip to the latch.
+                        let internal = |op: &Op| {
+                            matches!(op, Op::BrIf(_, Target::Block(e))
+                                if (to..i).contains(&(e.to as usize)))
+                        };
+                        compare_branch |= span.iter().any(|b| {
+                            b.ops.iter().any(internal)
+                                && b.ops.iter().any(|op| matches!(op, Op::X87(X87::Com(_))))
+                        });
+                    }
                 }
                 if tops[to].is_none() {
                     tops[to] = Some(top);
@@ -1189,7 +1203,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // where call_tc rechecks the expected depth. Avoid cloning large
     // call-heavy dispatchers for small stretches of arithmetic.
     // A single window in a self loop pays the guard on every trip.
-    let small_loop = x87_loop && calls == 1 && r.blocks.len() <= 16;
+    let small_loop = r.blocks.len() <= 16
+        && (x87_loop && calls == 1
+            || compare_branch
+                && !needs_control
+                && calls <= 2
+                && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024);
     // Branch-heavy recursive walks repeat the same guarded windows via
     // calls instead of a CFG back edge. Apply the same post-call proof.
     let recursive = recursive && calls <= 6 && windows >= 6 && r.blocks.len() <= 64;

@@ -942,6 +942,62 @@ fn tc_x87_window_taken_fcc() {
 }
 
 #[test]
+fn tc_x87_window_called_comparison() {
+    let (name, body) = case("comparison loop after a setup call", |a| {
+        let mut again = a.create_label();
+        let mut skip = a.create_label();
+        let mut join = a.create_label();
+        a.call((CODE + SPAN) as u64)?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 5)?;
+        a.jp(skip)?;
+        a.inc(ebx)?;
+        a.jmp(join)?;
+        a.set_label(&mut skip)?;
+        a.dec(ebx)?;
+        a.set_label(&mut join)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let (_, callee) = case("optionally leave a value on the stack", |a| {
+        let mut done = a.create_label();
+        a.cmp(byte_ptr(esi + 16), 0)?;
+        a.je(done)?;
+        a.fld1()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_called_comparison",
+        vec![fun(&name, body, vec![callee])],
+        16,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = 3;
+                ctx.cpu.fpu.st_top = if k < 8 { 8 } else { 3 };
+                ctx.cpu.fpu.control = 0x0a7f;
+                let snan = f64::from_bits(0x7ff0_0000_0000_0042);
+                ctx.memory.write::<f64>(DATA, [-1.0, -0.0, 1.0, snan][k % 4]);
+                ctx.memory.write::<f64>(DATA + 8, 0.0);
+                ctx.memory.write::<u8>(DATA + 16, (k / 4 % 2) as u8);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(windows(hot), 0);
+            assert_eq!(hot.matches("fcmp olt double").count(), 1);
+            assert!(hot.contains("rest = tail call i64 @t_1000_windows"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_unrolled_comparisons() {
     let (name, body) = case("unrolled comparisons after calls", |a| {
         let mut again = a.create_label();
