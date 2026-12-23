@@ -1675,14 +1675,19 @@ kernel32/seh.rs::describe::arith::record+24 1
 kernel32/seh.rs::describe::arith::record+28 1
 kernel32/seh.rs::describe::arith::s+=&format!("(C++{})",ctx.memory.read_str(td+8)) 1
 kernel32/seh.rs::describe::arith::s+=&format!(":{:?}",msg.chars().take(200).collect::<String>()) 1
+kernel32/seh.rs::describe::arith::td+8 1 # same td+8 as main's accepted s+=&format! line, reworded by 4ab617edf; wraps in release, overflow checks only in debug
 kernel32/seh.rs::describe::arith::throw_info+12 1
 kernel32/seh.rs::describe::arith::types+4 1
+kernel32/seh.rs::describe::unwrap::write!(s,"(C++{})",ctx.memory.read_str(td+8)).unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
+kernel32/seh.rs::describe::unwrap::write!(s,":{:?}",msg.chars().take(200).collect::<String>()).unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
+kernel32/seh.rs::describe::unwrap::write!(s,"exception{code:#010x}at{address:#x}").unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
 kernel32/seh.rs::seh_after_handler::arith::base+4 1
 kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE 1
 kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
 kernel32/seh.rs::seh_after_handler::arith::state+STATE_DISPATCHER_FRAME 1
 kernel32/seh.rs::seh_after_handler::explicit::panic!("exceptionhandlerdisposition{d}for{}",describe(ctx,base)) 1
 kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
+kernel32/seh.rs::tests::exception_description::slice-api::.copy_from_slice(ty.as_bytes()) 1 # a unit test's own fixed addresses and string
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
@@ -1698,6 +1703,7 @@ kernel32/sync.rs::cs_try::arith::n+1 1
 kernel32/sync.rs::lock_taken::arith::HELD.get()+1 1
 kernel32/sync.rs::srw_try::arith::v+2 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
+kernel32/tests_heap_validate.rs::heap_stdcall_from_interpreted_code::slice-api::.copy_from_slice(&ops) 1 # a unit test's own fixed code address and byte array
 kernel32/thread.rs::TlsFree::index::Ptr::<TEB>::new(teb_addr).aligned_mut(&mutctx.memory).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsGetValue::index::teb(ctx).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsSetValue::index::teb_mut(ctx).TlsSlots[dwTlsIndexasusize] 1
