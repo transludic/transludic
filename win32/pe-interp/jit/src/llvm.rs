@@ -187,6 +187,8 @@ struct Lx<'a> {
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
+    /// Terminal divide registers selected from the CPU on resume.
+    resumed: u32,
     /// Use the private register frame during one inlined leaf call.
     private_regs: bool,
     can_forward: bool,
@@ -1263,7 +1265,7 @@ impl Lx<'_> {
             // need not have written its incoming value to the CPU.
             sig.outputs & !sig.local()
         } else {
-            self.dirty | changed_args(&self.r.blocks[self.bi], state)
+            self.dirty | (changed_args(&self.r.blocks[self.bi], state) & !self.resumed)
         } & mask;
         for (k, &v) in state.iter().enumerate() {
             if writes & (1 << k) != 0 {
@@ -2138,10 +2140,7 @@ impl Lx<'_> {
                     );
                     self.label(de);
                     self.invalidate_indirect();
-                    for (j, &x) in state.iter().enumerate() {
-                        let s = self.val(x);
-                        self.store_state(param_off(j as u32), &s);
-                    }
+                    self.commit_state(state);
                     // A notice an fldcw before it owes goes first, as before a call.
                     self.fcw_note();
                     let tag = &me[1..];
@@ -3753,6 +3752,12 @@ fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
     changed
 }
 
+#[derive(Clone, Copy, Default)]
+struct RegisterWrites {
+    pending: u32,
+    resumed: u32,
+}
+
 /// External entries and ordinary call continuations load from the CPU.
 /// Internal edges and private leaf continuations can carry unsaved values.
 /// Invalidate a whole block if it can modify the CPU behind our back.
@@ -3762,17 +3767,17 @@ fn dirty_params(
     callbacks: bool,
     calls: &[Option<abi::Site>],
     summaries: Option<&HashMap<u32, abi::Summary>>,
-) -> Vec<u32> {
-    let mut dirty = vec![0; r.blocks.len()];
+) -> Vec<RegisterWrites> {
+    let mut writes = vec![RegisterWrites::default(); r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
     let mut work = Vec::new();
     for (i, block) in r.blocks.iter().enumerate() {
-        for op in &block.ops {
+        for (index, op) in block.ops.iter().enumerate() {
             match op {
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
                     let to = e.to as usize;
                     edges[i].push(to);
-                    dirty[to] |= changed_args(block, &e.args);
+                    writes[to].pending |= changed_args(block, &e.args);
                 }
                 Op::Call(c) if calls.get(i).is_some_and(Option::is_some) => {
                     let sig = calls[i].unwrap().signature;
@@ -3780,7 +3785,7 @@ fn dirty_params(
                     // A typed return carries the caller's pending writes,
                     // a new result register and the computed outgoing ESP.
                     edges[i].push(to);
-                    dirty[to] |= changed_args(block, &c.exit.state) | sig.local();
+                    writes[to].pending |= changed_args(block, &c.exit.state) | sig.local();
                 }
                 Op::Call(c) if !forwarded.is_empty() => {
                     let Some(to) = c.cont.map(|to| to as usize) else {
@@ -3794,35 +3799,40 @@ fn dirty_params(
                             // GPR can stay clean. CALL changes ESP and flags.
                             if let Some(s) = summaries.and_then(|m| m.get(&pc)) {
                                 edges[i].push(to);
-                                dirty[to] |= changed_args(block, &c.exit.state) | !s.preserved();
+                                writes[to].pending |=
+                                    changed_args(block, &c.exit.state) | !s.preserved();
                             } else {
-                                dirty[to] = u32::MAX;
+                                writes[to].pending = u32::MAX;
                             }
                         }
                         Op::Const(_) => {}
-                        _ if callbacks => dirty[to] = u32::MAX,
+                        _ if callbacks => writes[to].pending = u32::MAX,
                         _ => {}
                     }
                 }
                 Op::StoreState(off, _) if (0..NP as u32).any(|k| param_off(k) == *off) => {
-                    dirty[i] = u32::MAX;
+                    writes[i].pending = u32::MAX;
                 }
-                Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => dirty[i] = u32::MAX,
-                _ if op.is_helper() => dirty[i] = u32::MAX,
+                Op::DivError { .. } if writes[i].pending != u32::MAX => {
+                    writes[i].resumed = division::resumed_registers(block, index);
+                    writes[i].pending |= !writes[i].resumed;
+                }
+                Op::Fallback { .. } | Op::Ext { .. } => writes[i].pending = u32::MAX,
+                _ if op.is_helper() => writes[i].pending = u32::MAX,
                 _ => {}
             }
         }
     }
-    work.extend((0..dirty.len()).rev().filter(|&i| dirty[i] != 0));
+    work.extend((0..writes.len()).rev().filter(|&i| writes[i].pending != 0));
     while let Some(i) = work.pop() {
         for &to in &edges[i] {
-            if dirty[i] & !dirty[to] != 0 {
-                dirty[to] |= dirty[i];
+            if writes[i].pending & !writes[to].pending != 0 {
+                writes[to].pending |= writes[i].pending;
                 work.push(to);
             }
         }
     }
-    dirty
+    writes
 }
 
 struct XmmPaths {
@@ -4377,7 +4387,7 @@ windows:"#,
     } else {
         Vec::new()
     };
-    let dirty = tc.filter(|_| self_loop.is_none()).map(|_| {
+    let writes = tc.filter(|_| self_loop.is_none()).map(|_| {
         dirty_params(
             r,
             &forwarded,
@@ -4440,6 +4450,16 @@ windows:"#,
                         | Op::Br(Target::Block(_))
                 )
             });
+        // Extra return blocks have a synthetic predecessor. Commit
+        // every register there and let LLVM remove redundant stores.
+        let write = writes
+            .as_ref()
+            .and_then(|w| w.get(bi))
+            .copied()
+            .unwrap_or(RegisterWrites {
+                pending: u32::MAX,
+                resumed: 0,
+            });
         let mut lx = Lx {
             integer_leaf,
             divisor_source: divided
@@ -4485,13 +4505,8 @@ windows:"#,
             } else {
                 0
             },
-            // Extra return blocks have a synthetic predecessor. Commit
-            // every register there and let LLVM remove redundant stores.
-            dirty: dirty
-                .as_ref()
-                .and_then(|d| d.get(bi))
-                .copied()
-                .unwrap_or(u32::MAX),
+            dirty: write.pending,
+            resumed: write.resumed,
             r,
             bi,
             body: String::new(),

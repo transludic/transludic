@@ -1998,6 +1998,58 @@ fn tc_divide_sign_extension() {
 }
 
 #[test]
+fn tc_divide_preserved_registers() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    for pending in [false, true] {
+        let body = b(move |a| {
+            if pending {
+                // The incoming EBX differs from the CPU even though the
+                // divide block itself passes it through unchanged.
+                let mut divide = a.create_label();
+                a.inc(ebx)?;
+                a.test(edi, edi)?;
+                a.jz(divide)?;
+                a.inc(ebx)?;
+                a.set_label(&mut divide)?;
+            }
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.adc(eax, ebx)?;
+            a.ret()
+        });
+        // The handler increments EBX and toggles CF before resuming.
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                "tc_divide_preserved_registers",
+                vec![fun("terminal divide", body, vec![])],
+                12,
+                &Hooks {
+                    prep: &|i, ctx| {
+                        ctx.cpu.regs.eax = i32::MIN as u32;
+                        ctx.cpu.regs.ecx = [0, u32::MAX, 3][i % 3];
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| {
+                    assert!(ll.contains("call i32 @tcir_divide_error"));
+                    let ebx_writes = ll
+                        .lines()
+                        .zip(ll.lines().skip(1))
+                        .filter(|(ptr, op)| {
+                            ptr.ends_with("getelementptr inbounds i8, ptr %st, i64 12")
+                                && op.trim_start().starts_with("store i32")
+                        })
+                        .count();
+                    assert_eq!(ebx_writes != 0, pending);
+                },
+            );
+        });
+        assert!(calls > 0);
+    }
+}
+
+#[test]
 fn tc_divide_signed_constant() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     for (d, changed) in [
