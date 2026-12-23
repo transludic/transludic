@@ -3730,10 +3730,18 @@ fn module_tc_inner(
     let mut links = links;
     let mut local = None;
     for r in regions {
-        let primary = primary_entry(r, leaves).or_else(|| {
-            let sites = sites.filter(|_| r.pc == regions[0].pc)?;
-            indirect::callback_entry(r, sites, leaves)
-        });
+        let primary = primary_entry(r, leaves)
+            .or_else(|| {
+                let sites = sites.filter(|_| r.pc == regions[0].pc)?;
+                indirect::callback_entry(r, sites, leaves)
+            })
+            .or_else(|| {
+                (!exact
+                    && sites.is_none()
+                    && !leaves.iter().any(|l| l.pc == r.pc)
+                    && mixed_xmm_primary(r))
+                .then_some(0)
+            });
         let mode = if links.shared.is_some() {
             EntryMode::Windows
         } else if let Some(entry) = primary {
@@ -4582,6 +4590,58 @@ fn xmm_paths(r: &Region) -> XmmPaths {
     }
 }
 
+/// Acyclic XMM helpers can branch to a separate x87 implementation.
+/// Keep its entry switch, calls and register inputs out of the primary
+/// XMM path. The latter only transfers values onto the x87 stack.
+fn mixed_xmm_primary(r: &Region) -> bool {
+    if r.split
+        || !(12..=64).contains(&r.blocks.len())
+        || r.slots != 0
+        || r.entries.len() != r.blocks.len()
+        || r.entries[0] != (r.pc, 0)
+        || r.blocks
+            .iter()
+            .enumerate()
+            .any(|(i, b)| r.entries[i] != (b.pc, i as B))
+    {
+        return false;
+    }
+    let mask = vec_mask(r);
+    if mask & TC_MM != 0 || mask & TC_X87 == 0 || mask & 0xff == 0 {
+        return false;
+    }
+    let paths = xmm_paths(r);
+    let mut size = 0;
+    let mut blocks = 0;
+    let mut side = false;
+    for (i, b) in r.blocks.iter().enumerate() {
+        if paths.live[i] == 0 {
+            continue;
+        }
+        blocks += 1;
+        size += b.ops.len();
+        for op in &b.ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    side |= paths.live[e.to as usize] == 0;
+                }
+                Op::X87(X87::LoadF64(_) | X87::PushF64(..) | X87::PushF32(_)) => {}
+                // No pending control-word notification at a scalar re-entry.
+                Op::StoreState(S_FCWNOTE, _) | Op::X87(_) | Op::FpuImage(..) | Op::Count(_) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    paths.acyclic
+        && side
+        && paths.live[0] != 0
+        && blocks <= 24
+        && size <= 1536
+        && r.blocks.len() - blocks >= 8
+}
+
 /// Only a call that receives the flag parameter unchanged can
 /// reconstruct it exclusively on the depth or dispatch failure.
 fn call_flag_only(ops: &[Op], c: &Call) -> bool {
@@ -4818,7 +4878,10 @@ fn emit_with<'a>(
         && vmask & 0xff != 0
         && matches!(
             mode,
-            EntryMode::Windows | EntryMode::OtherEntry { .. } | EntryMode::Exact
+            EntryMode::Windows
+                | EntryMode::OtherEntry { .. }
+                | EntryMode::Exact
+                | EntryMode::Primary(_)
         ))
     .then(|| xmm_paths(r));
     let split_xmm = r.entries.len() > 1
@@ -5296,7 +5359,12 @@ windows:"#,
         )
         && leaves.iter().any(|leaf| division::inline_pair(leaf)))
     .then(|| x87win::call_state(r, false));
-    let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
+    let primary_xmm = xmm
+        .as_ref()
+        .filter(|_| matches!(mode, EntryMode::Primary(_)));
+    let xmm = xmm
+        .as_ref()
+        .filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
     let mut link_slots = Vec::new();
     let predict =
         tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Windows | EntryMode::Exact);
@@ -5474,6 +5542,11 @@ windows:"#,
             lx.check_displacements();
         }
         match mode {
+            // All scalar-side blocks are public entries. Commit their
+            // incoming state and resume before executing the first op.
+            _ if primary_xmm.is_some_and(|p| p.live[bi] == 0) => {
+                lx.resume_block(&format!("b{bi}"), &format!("xmmside{bi}"))
+            }
             EntryMode::Primary(_) if lx.vmask == 0 && lx.pair_divide(copied_return).is_some() => {}
             EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {
                 let Some(Op::Call(c)) = ops.last() else {
