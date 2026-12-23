@@ -2790,7 +2790,46 @@ entry:
         );
     }
 
+    // Each lane follows the original FMUL then FADD. ADDPD quiets the
+    // stored result. Restore the stale physical slot from the final lane.
+    fn axpy(&mut self, st: &mut Stack, me: &str, plan: ranges::Axpy) {
+        let bi = self.bi;
+        let scale = st.get(self, plan.scale);
+        let _ = writeln!(
+            self.body,
+            "  {me}one = insertelement <2 x double> poison, double {scale}, i32 0
+  {me}two = shufflevector <2 x double> {me}one, <2 x double> poison, <2 x i32> zeroinitializer"
+        );
+        for i in (0..plan.bytes).step_by(16) {
+            let _ = writeln!(
+                self.body,
+                r#"  {me}x{i} = getelementptr i8, ptr %b{bi}_base{}, i64 {i}
+  {me}y{i} = getelementptr i8, ptr %b{bi}_base{}, i64 {i}
+  {me}a{i} = load <2 x double>, ptr {me}x{i}, align 1, !tbaa !4
+  {me}p{i} = fmul <2 x double> {me}two, {me}a{i}
+  {me}b{i} = load <2 x double>, ptr {me}y{i}, align 1, !tbaa !4
+  {me}r{i} = call <2 x double> asm "addpd $2, $0", "=x,0,x"(<2 x double> {me}p{i}, <2 x double> {me}b{i}) willreturn memory(none)
+  store <2 x double> {me}r{i}, ptr {me}y{i}, align 1, !tbaa !4"#,
+                plan.src, plan.dst
+            );
+        }
+        let _ = writeln!(
+            self.body,
+            "  {me}last = extractelement <2 x double> {me}r{}, i32 1",
+            plan.bytes - 16
+        );
+        st.slots
+            .insert(st.delta - 1, (format!("{me}last"), Slot::Quiet));
+    }
+
     pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str, i: usize) {
+        if let Some(plan) = self.packed_axpy() {
+            debug_assert!(st.directed.is_none() && !st.guard_nan && st.inputs.is_none());
+            if i == plan.first {
+                self.axpy(st, me, plan);
+            }
+            return;
+        }
         match x {
             X87::LoadF64(a) => {
                 let v = self.fast_src(st, FSrc::Mem64(a), me, i);

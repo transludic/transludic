@@ -596,6 +596,7 @@ pub(super) struct Loop {
     forwarded: BTreeMap<usize, V>,
     spill: Option<(u32, i32)>,
     pub(super) unroll_bytes: bool,
+    axpy: Option<Axpy>,
     pub(super) scope: Option<StackScope>,
 }
 
@@ -637,10 +638,85 @@ fn advancing(block: &Block, back: &Edge, minimum: usize) -> BTreeMap<u32, Span> 
         .collect()
 }
 
+// Unrolled y += a*x. The stack depth returns to its original value after
+// every element and the same popped slot receives all the results. No
+// other memory operations, side exits or uses of the products are allowed.
+#[derive(Clone, Copy)]
+pub(super) struct Axpy {
+    pub(super) first: usize,
+    pub(super) scale: u32,
+    pub(super) src: u32,
+    pub(super) dst: u32,
+    pub(super) bytes: i32,
+}
+
+fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
+    // Permit address and flag arithmetic, including the fallthrough
+    // flag reconstruction between the conditional edge and the exit.
+    let mut terms = ops.iter().enumerate().filter(|(_, op)| {
+        !matches!(
+            op,
+            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) | Op::Select(..)
+        )
+    });
+    if !matches!(terms.next_back()?.1, Op::Br(Target::Block(_)))
+        || !matches!(terms.next_back()?.1, Op::BrIf(_, Target::Block(_)))
+    {
+        return None;
+    }
+    let mut group = None;
+    let mut bytes = 0;
+    while let Some((i, op)) = terms.next() {
+        let Op::X87(X87::PushSt(k)) = *op else {
+            return None;
+        };
+        let Op::X87(X87::Arith(FOp::Mul, 0, FSrc::Mem64(x))) = *terms.next()?.1 else {
+            return None;
+        };
+        let Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(y))) = *terms.next()?.1 else {
+            return None;
+        };
+        let Op::X87(X87::StoreF64(out)) = *terms.next()?.1 else {
+            return None;
+        };
+        let (src, a) = displacement(ops, x)?;
+        let (dst, b) = displacement(ops, y)?;
+        let (_, scale, left, right) = *group.get_or_insert((i, k, src, dst));
+        if !matches!(terms.next()?.1, Op::X87(X87::Pop))
+            || (k, src, dst) != (scale, left, right)
+            || src == dst
+            || a != bytes
+            || b != bytes
+            || displacement(ops, out)? != (dst, bytes)
+        {
+            return None;
+        }
+        bytes += 8;
+    }
+    let (first, scale, src, dst) = group?;
+    if !(32..=64).contains(&bytes) || bytes % 16 != 0 {
+        return None;
+    }
+    for base in [src, dst] {
+        let span = streams.get(&base)?;
+        if (span.lo, span.hi, span.stride) != (0, bytes - 8, bytes) {
+            return None;
+        }
+    }
+    Some(Axpy {
+        first,
+        scale,
+        src,
+        dst,
+        bytes,
+    })
+}
+
 pub(super) fn loops(
     r: &Region,
     entry: usize,
     decls: &mut Vec<String>,
+    packed: bool,
 ) -> (Vec<Option<Loop>>, Option<Region>) {
     let mut incoming = vec![None; r.blocks.len()];
     let mut exclude = vec![false; r.blocks.len()];
@@ -670,7 +746,14 @@ pub(super) fn loops(
                 return None;
             }
             let (from, edge) = pred?;
-            loop_range(r, i, from, edge)
+            let mut plan = loop_range(r, i, from, edge)?;
+            if packed
+                && plan.scalar.is_none()
+                && let Bounds::Streams(streams) = &plan.bounds
+            {
+                plan.axpy = axpy(&r.blocks[i].ops, streams);
+            }
+            Some(plan)
         })
         .collect();
     let copies = ordinary_copies(r, &mut plans);
@@ -704,7 +787,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
     let mut copies = None;
     for (i, b) in r.blocks.iter().enumerate() {
         let Some(plan) = &plans[i] else { continue };
-        if plan.scalar.is_none() && plan.forwarded.is_empty() {
+        if plan.scalar.is_none() && plan.forwarded.is_empty() && plan.axpy.is_none() {
             continue;
         }
         // Never duplicate a second guard's unique incoming edge, a call
@@ -718,6 +801,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
         let plan = plans[i].as_mut().unwrap();
         if !simple {
             plan.version = Version::Ordinary { source: i };
+            plan.axpy = None;
             plan.scalar = None;
             plan.forwarded.clear();
             plan.spill = None;
@@ -740,6 +824,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
             scalar: None,
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
+            axpy: None,
             spill: None,
             scope: None,
         };
@@ -792,6 +877,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             scalar,
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
+            axpy: None,
             spill: None,
             scope: None,
         })
@@ -858,6 +944,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
             span: Span { lo, hi, stride },
         },
         unroll_bytes,
+        axpy: None,
         forwarded: BTreeMap::new(),
         spill: None,
         scope: None,
@@ -1052,6 +1139,10 @@ impl Lx<'_> {
         ok
     }
 
+    pub(super) fn packed_axpy(&self) -> Option<Axpy> {
+        self.loops.get(self.bi)?.as_ref()?.axpy
+    }
+
     pub(super) fn ordinary_source(&self) -> Option<usize> {
         match self.loops.get(self.bi)?.as_ref()?.version {
             Version::Ordinary { source } => Some(source),
@@ -1166,6 +1257,27 @@ impl Lx<'_> {
   %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
         );
         let turns = format!("%{tag}_turns");
+        if let Some(Axpy {
+            src, dst, bytes, ..
+        }) = plan.axpy
+        {
+            // stream_check has bounded every starting address. Include
+            // all bytes of the last elements before testing separation.
+            let last = bytes - 1;
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_xlast = add i64 %{tag}stream{src}end, {last}
+  %{tag}_ylast = add i64 %{tag}stream{dst}end, {last}
+  %{tag}_xfirst = icmp ult i64 %{tag}_xlast, %{tag}stream{dst}start
+  %{tag}_yfirst = icmp ult i64 %{tag}_ylast, %{tag}stream{src}start
+  %{tag}_apart = or i1 %{tag}_xfirst, %{tag}_yfirst
+  %{tag}_last = or i64 %{tag}_xlast, %{tag}_ylast
+  %{tag}_room = icmp ule i64 %{tag}_last, 4294967295
+  %{tag}_safe = and i1 %{tag}_room, %{tag}_apart
+  %{tag}_reuse = and i1 %{tag}_safe, {turns}"
+            );
+            return format!("%{tag}_reuse");
+        }
         if let (Some(scope), Bounds::Shared { span, .. }) = (plan.scope, &plan.bounds) {
             // The original bound covers the starting addresses. Reserve
             // seven more bytes for the tail of a double at the upper end.

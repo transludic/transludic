@@ -2113,9 +2113,11 @@ fn scaled_x87_updates() {
         ("local_update", 16, false, true, false, 4),
         ("gathered_update", 8, false, false, false, 0),
         ("different_dest", 16, true, false, false, 0),
-        ("scale_first", 8, false, false, true, 4),
+        ("scale_first", 8, false, false, true, 0),
+        ("scale_strided", 16, false, false, true, 4),
         ("scale_first_shifted", 8, true, false, true, 0),
     ] {
+        let packed = scale_first && !shifted && stride == 8;
         let make = || {
             case(name, move |a| {
                 let mut again = a.create_label();
@@ -2156,6 +2158,7 @@ fn scaled_x87_updates() {
             &Default::default(),
         );
         assert!(!portable.contains("asm \"addsd"));
+        assert!(!portable.contains("asm \"addpd"));
         assert_eq!(
             host.as_deref()
                 .unwrap_or_default()
@@ -2168,15 +2171,32 @@ fn scaled_x87_updates() {
             check_target(
                 name,
                 [fun(name, make(), vec![])],
-                48,
+                if packed { 108 } else { 48 },
                 &Hooks {
                     prep: &|k, ctx| {
                         let i = k / 2;
                         ctx.cpu.fpu.st_top = if i == 1 { 5 } else { 8 };
                         ctx.cpu.fpu.control = if i == 2 { 0x0e7f } else { 0x027f };
-                        let dst = DATA + [256, 257, 8, 256][i % 4];
+                        // Include overlap in a later pair, one byte of
+                        // overlap, exact adjacency, and either array first.
+                        let (src, dst) = if packed {
+                            [
+                                (0, 256),
+                                (0, 257),
+                                (0, 8),
+                                (0, 1),
+                                (0, 95),
+                                (0, 96),
+                                (96, 0),
+                                (0, 0),
+                                (8, 0),
+                            ][i % 9]
+                        } else {
+                            (0, [256, 257, 8, 256][i % 4])
+                        };
+                        let dst = DATA + dst;
                         ctx.cpu.regs.edi = dst;
-                        ctx.cpu.regs.esi = DATA;
+                        ctx.cpu.regs.esi = DATA + src;
                         ctx.cpu.regs.edx = DATA + 432;
                         ctx.cpu.regs.eax = DATA + 448;
                         ctx.cpu.regs.ebx = if i % 4 == 3 { dst + 16 } else { DATA + 416 };
@@ -2193,7 +2213,11 @@ fn scaled_x87_updates() {
                             0,
                             1.0f64.to_bits(),
                         ];
-                        ctx.memory.write::<u64>(dst + 16, bits[i / 4]);
+                        ctx.memory
+                            .write::<u64>(dst + 16, bits[i / if packed { 9 } else { 4 }]);
+                        if packed && i % 9 == 0 {
+                            ctx.memory.write::<u64>(DATA + 8, bits[i / 9]);
+                        }
                     },
                     ..Hooks::none()
                 },
@@ -2206,6 +2230,16 @@ fn scaled_x87_updates() {
                         if native { folds } else { 0 }
                     );
                     assert!(!cold.contains("asm \"addsd"));
+                    assert!(!cold.contains("asm \"addpd"));
+                    assert_eq!(
+                        hot.matches("asm \"addpd").count(),
+                        if native && packed { 2 } else { 0 }
+                    );
+                    if native && packed {
+                        assert_eq!(crate::tests_tcexec_parallel::copies(ll, "range"), 1);
+                        assert!(hot.contains("_xfirst = icmp ult i64"));
+                        assert!(hot.contains("_yfirst = icmp ult i64"));
+                    }
                 },
             );
         }

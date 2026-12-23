@@ -4574,7 +4574,9 @@ windows:"#,
         None
     };
     let (loops, ordinary) = match mode {
-        EntryMode::Fixed(plan, _) => ranges::loops(r, plan.entry, decls),
+        EntryMode::Fixed(plan, _) => {
+            ranges::loops(r, plan.entry, decls, native_sse && !plan.directed)
+        }
         _ => (Vec::new(), None),
     };
     // Only Fixed has a single guarded entry. General dispatch can enter
