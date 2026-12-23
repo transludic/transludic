@@ -6716,7 +6716,12 @@ fn tc_linked_registers() {
     let emit =
         |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
     let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
-    assert!(caller.contains("call { i32, i32 } @t_1200_fast("));
+    let (_, after) = caller.split_once("call { i32, i32 } @t_1200_fast(").unwrap();
+    // On a redirect EDI is pending, EAX and ESP are returned locally.
+    // EBX and flags are already committed by the callee. No clean
+    // preserved input should be kept live just to write it back here.
+    let (unwind, _) = after.split_once("ret i64").unwrap();
+    assert_eq!(unwind.matches("store i32 ").count(), 3, "{unwind}");
     assert!(!caller.contains("call i32 @tcir_finish("));
     let Some(m) = load_modules(
         &[&caller, &callee, &stubs(&BTreeSet::new())],

@@ -443,6 +443,21 @@ impl Lx<'_> {
         vals
     }
 
+    /// A redirected return or a resumed x87 window needs the real CPU.
+    /// The callee has already published its secondary outputs. Preserved
+    /// inputs need writing only if they were pending at the call.
+    pub(super) fn flush_call(&mut self, c: &Call, fast: Option<Site>, args: &[String]) {
+        if let Some(site) = fast {
+            let sig = site.signature;
+            self.commit_masked(&c.exit.state, !(sig.outputs | sig.local()));
+            for k in [sig.result, 6] {
+                self.store_state(param_off(k), &args[k as usize]);
+            }
+        } else {
+            self.flush_regs(args);
+        }
+    }
+
     pub(super) fn return_values(&mut self, sig: Signature, x: &Exit) {
         assert_eq!(x.kind, EXIT_RET);
         let name = self.fresh("pair");

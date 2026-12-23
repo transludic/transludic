@@ -2458,7 +2458,7 @@ impl Lx<'_> {
         // deferred caller state. EXIT_UNWIND marks the Context (issue 2433).
         self.label(stop);
         if let Some(args) = &forwarded {
-            self.flush_regs(args);
+            self.flush_call(c, fast, args);
         }
         if defer {
             vec_copy(
@@ -2499,7 +2499,7 @@ impl Lx<'_> {
                     );
                     self.label(resume);
                     if let Some(args) = &forwarded {
-                        self.flush_regs(args);
+                        self.flush_call(c, fast, args);
                     }
                     if defer {
                         vec_copy(
