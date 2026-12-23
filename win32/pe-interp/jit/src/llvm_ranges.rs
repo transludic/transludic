@@ -2263,9 +2263,17 @@ impl Lx<'_> {
             }
         }
         self.resume_vectors(tag);
+        // The cold copy has the function's own parameters.
+        let mut params = "ptr %st".to_string();
+        if self.private_regs {
+            params += ", ptr %leaf_regs";
+        }
+        if self.borrowed_check {
+            params += ", ptr %checked";
+        }
         let _ = writeln!(
             self.body,
-            "  %{name}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
+            "  %{name}_resume = tail call i64 @t_{:x}_windows({params}, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
             self.r.pc, b.pc
         );
     }
