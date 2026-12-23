@@ -420,6 +420,10 @@ pub enum Packed {
     /// or both are zeros (Intel SDM vol. 2B MINPS).
     MinPs,
     MaxPs,
+    /// cvtps2dq (true: to nearest even) and cvttps2dq (false: truncated): `b`'s singles as
+    /// dwords, 0x80000000 for a NaN or a magnitude of 2^31 and above (front.rs `cvt` on the
+    /// lanes, range select included).
+    CvtPs2Dq(bool),
     /// cvtdq2ps: `b`'s dwords as singles, to nearest even (as Op::I32ToF32 on the lanes).
     CvtDq2Ps,
     /// pand, por, pxor, pandn (!a & b) and the ps and pd forms, which are the same on the bits;
@@ -993,7 +997,15 @@ pub fn verify(r: &Region) -> Result<(), String> {
                     (*wide
                         || !matches!(
                             op,
-                            AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
+                            AddPs | SubPs
+                                | MulPs
+                                | DivPs
+                                | SqrtPs
+                                | CmpPs(_)
+                                | MinPs
+                                | MaxPs
+                                | CvtDq2Ps
+                                | CvtPs2Dq(_)
                         ))
                         && !matches!(op, CmpPs(8..))
                         && a.iter().chain(b).all(|x| ok_v(*x, i))

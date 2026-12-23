@@ -3203,8 +3203,23 @@ impl Fe<'_> {
             Cvttps2dq_xmm_xmmm128 | Cvtps2dq_xmm_xmmm128 => {
                 let near = i.code() == Cvtps2dq_xmm_xmmm128;
                 let v: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
-                let w: Vec<V> = v.into_iter().map(|a| self.cvt(a, near)).collect();
-                put(self, &w);
+                if self.f.tc {
+                    let b = [v[0], v[1], v[2], v[3]];
+                    let of = self.emit(Op::Packed {
+                        op: Packed::CvtPs2Dq(near),
+                        wide: true,
+                        a: b,
+                        b,
+                    });
+                    let mut w = vec![of];
+                    for lane in 1..4u8 {
+                        w.push(self.emit(Op::PackedLane { of, lane }));
+                    }
+                    put(self, &w);
+                } else {
+                    let w: Vec<V> = v.into_iter().map(|a| self.cvt(a, near)).collect();
+                    put(self, &w);
+                }
             }
             Cvttss2si_r32_xmmm32 | Cvtss2si_r32_xmmm32 => {
                 let a = get(self, 1, 0);

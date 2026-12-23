@@ -2444,7 +2444,7 @@ fn packed(
     let dv = format!("<{n} x i32>");
     // Lanes: bytes, words or singles.
     let (m, e) = match op {
-        AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps => (n, "float"),
+        AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps | CvtPs2Dq(_) => (n, "float"),
         And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
@@ -2505,6 +2505,32 @@ fn packed(
                 s,
                 "  {me}c = fcmp olt {t} {x}, {y}\n  {me}r = select <{m} x i1> {me}c, {t} {p}, {t} {q}"
             );
+        }
+        // The instruction itself on x86-64 (the host's MXCSR is never changed, so cvtps2dq
+        // rounds to nearest even; both give the integer indefinite out of range, as the scalar
+        // forms above). Elsewhere the scalar forms' own steps on four lanes.
+        CvtPs2Dq(near) if native_sse => {
+            let f = if near { "cvtps2dq" } else { "cvttps2dq" };
+            let _ = writeln!(s, "  {me}r = call {dv} @llvm.x86.sse2.{f}({t} {q})");
+            rt = dv.clone();
+        }
+        CvtPs2Dq(near) => {
+            if near {
+                let _ = writeln!(
+                    s,
+                    "  {me}d = fpext {t} {q} to <4 x double>\n  {me}e = call <4 x double> @llvm.roundeven.v4f64(<4 x double> {me}d)\n  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f64(<4 x double> {me}e)"
+                );
+            } else {
+                let _ = writeln!(s, "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {q})");
+            }
+            let _ = writeln!(
+                s,
+                "  {me}m = and {dv} {me}b3, {}\n  {me}o = icmp ult {dv} {me}m, {}\n  {me}r = select <4 x i1> {me}o, {dv} {me}k, {dv} {}",
+                splat(4, "i32", 0x7fff_ffff),
+                splat(4, "i32", 0x4f00_0000),
+                splat(4, "i32", i32::MIN)
+            );
+            rt = dv.clone();
         }
         CvtDq2Ps => {
             let _ = writeln!(s, "  {me}r = sitofp {dv} {me}b3 to {t}");
@@ -2899,7 +2925,17 @@ pub fn module_tc_linked(
         .iter()
         .flat_map(|r| &r.blocks)
         .flat_map(|b| &b.ops)
-        .any(|op| matches!(op, Op::F32ToI32(_) | Op::F32ToI32Near(_)));
+        .any(|op| {
+            matches!(
+                op,
+                Op::F32ToI32(_)
+                    | Op::F32ToI32Near(_)
+                    | Op::Packed {
+                        op: Packed::CvtPs2Dq(_),
+                        ..
+                    }
+            )
+        });
     let native = (fist || cvt || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
         .then(|| emit(true));
     (ll, native)
@@ -3002,6 +3038,17 @@ fn module_tc_inner(
     }
     if s.contains("@tcir_movsd_bulk(") {
         s += "declare i32 @tcir_movsd_bulk(ptr, i32)\ndeclare void @tcir_movsd_done(ptr)\n";
+    }
+    for (name, sig) in [
+        ("llvm.x86.sse2.cvtps2dq", "<4 x i32> @llvm.x86.sse2.cvtps2dq(<4 x float>)"),
+        ("llvm.x86.sse2.cvttps2dq", "<4 x i32> @llvm.x86.sse2.cvttps2dq(<4 x float>)"),
+        ("llvm.roundeven.v4f64", "<4 x double> @llvm.roundeven.v4f64(<4 x double>)"),
+        ("llvm.fptosi.sat.v4i32.v4f64", "<4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)"),
+        ("llvm.fptosi.sat.v4i32.v4f32", "<4 x i32> @llvm.fptosi.sat.v4i32.v4f32(<4 x float>)"),
+    ] {
+        if s.contains(&format!("@{name}(")) {
+            s += &format!("declare {sig}\n");
+        }
     }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
