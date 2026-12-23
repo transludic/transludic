@@ -1539,6 +1539,37 @@ entry:
         format!("{me}quiet")
     }
 
+    /// FSCALE multiplies ST(0) by 2^trunc(ST(1)). For a normal
+    /// factor its bits are exactly the biased exponent. Keep both
+    /// NaN inputs and exceptional factors in the shared runtime helper.
+    fn fast_scale(&mut self, me: &str, x: &str, y: &str) {
+        let [normal, slow, done] = ["normal", "scale", "scaled"].map(|s| self.fresh(s));
+        let _ = writeln!(
+            self.body,
+            "  {me}lo = fcmp ogt double {y}, -1023.0
+  {me}hi = fcmp olt double {y}, 1024.0
+  {me}range = and i1 {me}lo, {me}hi
+  {me}ordered = fcmp ord double {x}, {x}
+  {me}ok = and i1 {me}range, {me}ordered
+  br i1 {me}ok, label %{normal}, label %{slow}, !prof !5
+{normal}:
+  {me}exp = fptosi double {y} to i64
+  {me}biased = add i64 {me}exp, 1023
+  {me}bits = shl i64 {me}biased, 52
+  {me}scale = bitcast i64 {me}bits to double
+  {me}product = fmul double {x}, {me}scale
+  br label %{done}
+{slow}:
+  {me}helper = call double @tcir_fscale(double {x}, double {y})
+  br label %{done}"
+        );
+        self.label(done);
+        let _ = writeln!(
+            self.body,
+            "  {me}r = phi double [ {me}product, %{normal} ], [ {me}helper, %{slow} ]"
+        );
+    }
+
     pub(super) fn fast_x87(&mut self, st: &mut Stack, x: X87, me: &str, i: usize) {
         match x {
             X87::LoadF64(a) => {
@@ -1710,6 +1741,12 @@ entry:
                     self.body,
                     "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0\n  {me}c1 = select i1 {me}ult, i32 {lt}, i32 {me}c0\n  {me} = select i1 {me}un, i32 {un}, i32 {me}c1"
                 );
+            }
+            X87::Rt(X87Rt::Scale) => {
+                let x = st.get(self, 0);
+                let y = st.get(self, 1);
+                self.fast_scale(me, &x, &y);
+                st.set(0, format!("{me}r"));
             }
             X87::Rt(f) => {
                 let (name, dst) = numeric_helper(f);

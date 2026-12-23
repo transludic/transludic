@@ -1524,6 +1524,65 @@ fn tc_balanced_x87_live_slots() {
 }
 
 #[test]
+fn tc_balanced_x87_scale() {
+    let (name, body) = case("normal and exceptional x87 scale factors", |a| {
+        let mut again = a.create_label();
+        a.set_label(&mut again)?;
+        a.fscale()?;
+        a.fchs()?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    // FSCALE truncates toward zero, even under directed rounding.
+    let exponents = [
+        -1024.0,
+        -1023.0,
+        -1022.75,
+        -1022.0,
+        -1.5,
+        -0.75,
+        0.0,
+        0.25,
+        3.5,
+        1023.5,
+        1024.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0123),
+    ];
+    let inputs = [
+        -0.0,
+        f64::from_bits(1),
+        -0.75,
+        1.5,
+        f64::MAX,
+        f64::NEG_INFINITY,
+        f64::from_bits(0xfff0_1234_5678_9abc),
+    ];
+    check_ir(
+        "tc_balanced_x87_scale",
+        vec![fun(&name, body, vec![])],
+        inputs.len() * exponents.len() * 2,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = 2;
+                ctx.cpu.fpu.control = [0x027f, 0x0e7f][k % 2];
+                ctx.cpu.fpu.st_top = 6;
+                ctx.cpu.fpu.st[6] = inputs[(k / 2) % inputs.len()];
+                ctx.cpu.fpu.st[7] = exponents[(k / 2) / inputs.len()];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("fastbits = shl i64"));
+            assert!(ll.contains("fasthelper = call double @tcir_fscale"));
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_numeric_helpers() {
     let (name, body) = case("numeric helpers with loop-carried slots", |a| {
         let mut again = a.create_label();
