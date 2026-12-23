@@ -2852,3 +2852,101 @@ fn interleaved_word_add() {
         );
     }
 }
+
+/// A mismatch or NUL may occur at either byte of the folded pair.
+/// Keep the scratch bytes observable on exit and consume CF on mismatch.
+pub(crate) fn byte_pair_compare(change: u32) -> Fun {
+    let (name, code) = case("paired byte compare", move |a| {
+        let mut head = a.create_label();
+        let mut miss = a.create_label();
+        let mut equal = a.create_label();
+        a.mov(eax, edi)?;
+        a.set_label(&mut head)?;
+        if change == 1 {
+            a.inc(ebp)?;
+        }
+        if change == 2 {
+            a.mov(ch, cl)?;
+        }
+        a.mov(dl, byte_ptr(eax))?;
+        a.mov(bl, byte_ptr(esi))?;
+        a.mov(cl, dl)?;
+        a.cmp(dl, bl)?;
+        a.jne(miss)?;
+        a.test(cl, cl)?;
+        a.je(equal)?;
+        a.mov(dl, byte_ptr(eax + 1))?;
+        a.mov(bl, byte_ptr(esi + 1))?;
+        a.mov(cl, dl)?;
+        a.cmp(dl, bl)?;
+        a.jne(miss)?;
+        a.add(eax, 2)?;
+        a.add(esi, if change == 3 { 3 } else { 2 })?;
+        a.test(cl, cl)?;
+        a.jne(head)?;
+        a.set_label(&mut equal)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut miss)?;
+        if change == 4 {
+            a.test(edi, edi)?;
+            a.jz(equal)?;
+        }
+        a.sbb(eax, eax)?;
+        a.ret()
+    });
+    fun(&name, code, vec![])
+}
+
+#[test]
+fn paired_byte_compare() {
+    for change in 0..=4 {
+        check_ir(
+            &format!("paired_byte_compare_{change}"),
+            vec![byte_pair_compare(change)],
+            if change == 0 { 280 } else { 8 },
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Each input runs in both scheduler modes.
+                    let test = (k / 2) as u32;
+                    let mut x = DATA + (test & 15);
+                    let mut y = DATA + 128 + (test >> 2 & 15);
+                    let mut n = test % 32;
+                    let kind = test / 32;
+                    if kind == 4 {
+                        n = 29;
+                        match test % 4 {
+                            0 => x = u32::MAX - 9,
+                            1 => y = u32::MAX - 7,
+                            2 => x = y,
+                            _ => y = x + 1,
+                        }
+                    }
+                    ctx.cpu.regs.edi = x;
+                    ctx.cpu.regs.esi = y;
+                    for i in 0..48 {
+                        ctx.memory.write::<u8>(x.wrapping_add(i), 0xa5);
+                        ctx.memory.write::<u8>(y.wrapping_add(i), 0xa5);
+                    }
+                    let (a, b) = match kind {
+                        1 => (0x80, 0x7f),
+                        2 => (0, 1),
+                        3 => (1, 0),
+                        _ => (0, 0),
+                    };
+                    ctx.memory.write::<u8>(x.wrapping_add(n), a);
+                    ctx.memory.write::<u8>(y.wrapping_add(n), b);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let active = sites(ll).iter().any(|s| s.kind == "strcmp");
+                assert_eq!(active, change == 0);
+                if active {
+                    assert_eq!(ll.matches("load <16 x i8>").count(), 2);
+                }
+            },
+        );
+    }
+}

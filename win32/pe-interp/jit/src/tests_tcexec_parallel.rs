@@ -115,6 +115,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("x87", "serialfast", "sharedfast"),
                         ("fild", "read", "rest"),
                         ("copy", "read", "done"),
+                        ("strcmp", "compare", "resume"),
                         ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
@@ -208,6 +209,33 @@ mod page {
     unsafe extern "C" {
         fn mprotect(a: *mut std::ffi::c_void, len: usize, prot: std::ffi::c_int)
         -> std::ffi::c_int;
+    }
+
+    #[test]
+    fn byte_pair_compare_stops_before_guard_page() {
+        use crate::tests_tcexec_ranges::byte_pair_compare;
+        const PAGE: u32 = 0x20_0000;
+        check_ir(
+            "byte_pair_compare_stops_before_guard_page",
+            vec![byte_pair_compare(0)],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let base = ctx.memory.base_ptr() as usize;
+                    let guard = (base + PAGE as usize) & !4095;
+                    let end = (guard - base) as u32 - 1;
+                    let (x, y) = if k < 2 { (end, DATA) } else { (DATA, end) };
+                    ctx.cpu.regs.edi = x;
+                    ctx.cpu.regs.esi = y;
+                    ctx.memory.write::<u8>(x, 0);
+                    ctx.memory.write::<u8>(y, 0);
+                    assert_eq!(unsafe { mprotect(guard as *mut _, 4096, 0) }, 0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "strcmp")),
+        );
     }
 
     #[test]

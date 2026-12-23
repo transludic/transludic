@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "llvm_bounded_copy.rs"]
 mod bounded;
+#[path = "llvm_strcmp.rs"]
+mod strcmp;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
@@ -249,7 +251,7 @@ impl Lx<'_> {
         let Some((ptr, copy)) = scan(&self.r.blocks[to as usize], to) else {
             if let Some(p) = pair(self.r, self.bi as B, to) {
                 self.pair_prefix(p, args);
-            } else {
+            } else if !strcmp::prefix(self, to, args) {
                 bounded::prefix(self, to, args);
             }
             return;
