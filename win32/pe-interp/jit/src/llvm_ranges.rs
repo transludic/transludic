@@ -418,13 +418,17 @@ impl Lx<'_> {
         ok
     }
 
+    pub(super) fn redundant_store(&self, i: usize) -> bool {
+        self.loops
+            .get(self.bi)
+            .and_then(Option::as_ref)
+            .and_then(|plan| plan.scalar.as_ref())
+            .is_some_and(|slot| slot.redundant_store(i))
+    }
+
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
         let plan = self.loops.get(self.bi)?.as_ref()?;
-        if plan
-            .scalar
-            .as_ref()
-            .is_some_and(|slot| slot.loads.contains(&i))
-        {
+        if plan.scalar.as_ref().is_some_and(|slot| slot.forwards(i)) {
             return Some(format!("%range{}_held", self.bi));
         }
         let source = *plan.forwarded.get(&i)?;

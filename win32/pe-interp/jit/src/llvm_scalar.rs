@@ -1,22 +1,33 @@
-//! A scalar may be reloaded between stores to several arrays. Forward
-//! its value from the loop preheader only when an entry check
-//! proves that none of the stores can change even one of its bytes.
+//! An unrolled loop may repeatedly load a scalar between array stores,
+//! or repeatedly store an accumulator between array loads. A checked
+//! interval for each conflicting stream makes the intervening accesses
+//! redundant, even for unaligned operands.
 use super::*;
 
 pub(super) struct Scalar {
     reg: u32,
     offset: i32,
     size: u8,
-    // Last byte written per stream, relative to its biased low endpoint.
-    writes: BTreeMap<u32, u64>,
-    pub(super) loads: Vec<usize>,
+    // Last byte touched per stream, relative to its biased low endpoint.
+    conflicts: BTreeMap<u32, u64>,
+    loads: Vec<usize>,
+    stores: Vec<usize>,
 }
 
 impl Scalar {
     pub(super) fn analyze(ops: &[Op], back: &Edge, streams: &BTreeMap<u32, Span>) -> Option<Self> {
+        Self::select(ops, back, streams, false).or_else(|| Self::select(ops, back, streams, true))
+    }
+
+    fn select(
+        ops: &[Op],
+        back: &Edge,
+        streams: &BTreeMap<u32, Span>,
+        stores: bool,
+    ) -> Option<Self> {
         let mut slot = None;
-        let mut loads = Vec::new();
-        let mut writes = BTreeMap::new();
+        let mut selected = Vec::new();
+        let mut conflicts = BTreeMap::new();
         let mut crossed = false;
         let mut reloads = 0;
         // Every iteration executes the whole prefix. No helper, early
@@ -45,38 +56,65 @@ impl Scalar {
                 Op::BrIf(_, Target::Block(ref e)) if e.to == back.to => break,
                 _ => return None,
             };
-            if write {
+            if write != stores {
+                // Before the first scalar store any read is harmless.
+                if stores && selected.is_empty() {
+                    continue;
+                }
                 let (k, offset) = displacement(ops, addr)?;
                 let span = streams.get(&k)?;
                 let last = u64::from(offset.abs_diff(span.lo)) + u64::from(size - 1);
-                let end = writes.entry(k).or_insert(0);
+                let end = conflicts.entry(k).or_insert(0);
                 *end = last.max(*end);
-                crossed = !loads.is_empty();
+                crossed = !selected.is_empty();
             } else if let Some((k, offset)) = displacement(ops, addr)
                 && displacement(ops, back.args[k as usize]) == Some((k, 0))
                 && *slot.get_or_insert((k, offset, size)) == (k, offset, size)
             {
-                loads.push(i);
+                selected.push(i);
                 reloads += usize::from(crossed);
                 crossed = false;
+            } else if stores {
+                // Every store must overwrite exactly the same bytes.
+                return None;
             }
         }
-        // Adjacent reloads already fold, and a single reuse seldom
+        // Adjacent accesses already fold. A single reuse seldom
         // amortizes the guard on short loops.
         let (reg, offset, size) = slot?;
         if reloads < 2 {
             return None;
         }
+        let (loads, stores) = if stores {
+            // Preserve the last store on every trip, including rounding
+            // before a scalar reload in the following iteration.
+            selected.pop();
+            (Vec::new(), selected)
+        } else {
+            (selected, Vec::new())
+        };
         Some(Self {
             loads,
+            stores,
             reg,
             offset,
             size,
-            writes,
+            conflicts,
         })
     }
 
+    pub(super) fn forwards(&self, i: usize) -> bool {
+        self.loads.contains(&i)
+    }
+
+    pub(super) fn redundant_store(&self, i: usize) -> bool {
+        self.stores.contains(&i)
+    }
+
     pub(super) fn load(&self, out: &mut String, tag: &str) {
+        if self.loads.is_empty() {
+            return;
+        }
         let ty = if self.size == 4 { "i32" } else { "double" };
         let _ = writeln!(
             out,
@@ -107,7 +145,7 @@ impl Scalar {
             self.offset,
             self.size - 1
         );
-        for (k, last) in &self.writes {
+        for (k, last) in &self.conflicts {
             let ptr = format!("%{tag}stream{k}");
             let _ = writeln!(
                 lx.body,

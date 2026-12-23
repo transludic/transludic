@@ -763,3 +763,81 @@ fn counted_x87_scalar_load() {
         );
     }
 }
+
+#[test]
+fn counted_x87_scalar_store() {
+    for (name, single, reread) in [
+        ("reduce_f32", true, false),
+        ("reduce_f64", false, false),
+        ("observed_store", false, true),
+    ] {
+        let size = if single { 4 } else { 8 };
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            if single {
+                a.fld(dword_ptr(ebx + 16))?;
+            } else {
+                a.fld(qword_ptr(ebx + 16))?;
+            }
+            for j in 0..4i32 {
+                if single {
+                    a.fld(dword_ptr(esi + 4 * j))?;
+                    a.fmul(dword_ptr(edi + 4 * j))?;
+                    a.faddp(st1, st0)?;
+                    a.fst(dword_ptr(ebx + 16))?;
+                } else {
+                    a.fld(qword_ptr(esi + 8 * j))?;
+                    a.fmul(qword_ptr(edi + 8 * j))?;
+                    a.faddp(st1, st0)?;
+                    a.fst(qword_ptr(ebx + 16))?;
+                }
+                if reread && j == 1 {
+                    a.fadd(qword_ptr(ebx + 16))?;
+                }
+            }
+            a.fstp(st0)?;
+            a.add(esi, 4 * size)?;
+            a.add(edi, 4 * size)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        // Alias either stream, including one byte in its final element.
+        // Each shape runs with and without the scheduler guard.
+        let offsets = [size, 0x100 + 3 * size, 12 * size - 1, 0x100 + 12 * size];
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            2 * offsets.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.ebx = DATA + offsets[k / 2] as u32 - 16;
+                    for j in 0..64 {
+                        if single {
+                            ctx.memory.write::<f32>(DATA + 8 * j, 0.3);
+                            ctx.memory.write::<f32>(DATA + 8 * j + 4, 1.0);
+                        } else {
+                            ctx.memory.write::<f64>(DATA + 8 * j, 0.3);
+                        }
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("@tcir_parallel"), !reread);
+                assert!(!hot.contains("_held = load"));
+                let stores = hot
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("store ") && l.contains("!tbaa !4"))
+                    .count();
+                assert_eq!(stores, if reread { 4 } else { 1 });
+            },
+        );
+    }
+}
