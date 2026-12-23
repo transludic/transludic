@@ -2706,12 +2706,7 @@ impl Lx<'_> {
                         self.flush_call(c, fast, inline, args);
                     }
                     if defer {
-                        vec_copy(
-                            &mut self.body,
-                            self.vmask,
-                            false,
-                            &format!("{}resume", &me[1..]),
-                        );
+                        self.resume_vectors(&format!("{}resume", &me[1..]));
                     }
                     let _ = writeln!(
                         self.body,
@@ -4818,9 +4813,13 @@ windows:"#,
         None
     };
     let (loops, ordinary) = match mode {
-        EntryMode::Fixed(plan, _) => {
-            ranges::loops(r, plan.entry, decls, native_sse && !plan.directed)
-        }
+        EntryMode::Fixed(plan, _) => ranges::loops(
+            r,
+            plan.entry,
+            decls,
+            native_sse && !plan.directed,
+            plan.can_count(),
+        ),
         _ => (Vec::new(), None),
     };
     // Only Fixed has a single guarded entry. General dispatch can enter

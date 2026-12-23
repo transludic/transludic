@@ -1036,6 +1036,14 @@ impl Fixed {
         predicate::loop_eax(r, self.entry, header)
     }
 
+    pub(super) fn can_count(&self) -> bool {
+        self.resume.is_empty()
+            && !self.directed
+            && !self.recursive
+            && self.divide_prefix.is_empty()
+            && self.divisors.is_empty()
+    }
+
     pub(super) fn relative(&self) -> bool {
         self.comparison || self.upper < 8
     }
@@ -1967,7 +1975,7 @@ impl Lx<'_> {
     fn resume_windows(&mut self, edge: &Edge, tag: &str) {
         let pc = self.r.blocks[edge.to as usize].pc;
         self.commit_state(&edge.args);
-        vec_copy(&mut self.body, self.vmask, false, tag);
+        self.resume_vectors(tag);
         let _ = writeln!(
             self.body,
             "  %{tag}r = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{tag}r",
@@ -2004,12 +2012,15 @@ impl Lx<'_> {
         if plan.resume.is_empty() && self.divisor_source.is_none() && self.spill_loop().is_some() {
             return;
         }
-        if let Some(ranges::Frame::Offset {
-            root,
-            scope: Some(scope),
-            ..
-        }) = self.frame
-        {
+        let separate = match self.frame {
+            Some(ranges::Frame::Offset {
+                root,
+                scope: Some(scope),
+                ..
+            }) => Some((root as usize, scope)),
+            _ => self.counted().map(|c| (bi, c.scope)),
+        };
+        if let Some((root, scope)) = separate {
             // Both arms keep the Fixed stack. Parallel guests and low
             // stacks retain the original sequence of memory operations.
             let bi = self.bi;
@@ -2027,6 +2038,9 @@ impl Lx<'_> {
             self.fast = 0..0;
             self.label(format!("b{bi}_scoped"));
             self.stack_scope = Some(scope);
+            if let Some(c) = self.counted() {
+                c.bases(self);
+            }
         }
         // Retain the same paired SSE2 stores a balanced loop used
         // before its containing function gained a fixed stack.

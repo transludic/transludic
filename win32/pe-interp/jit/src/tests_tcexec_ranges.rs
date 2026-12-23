@@ -2080,6 +2080,114 @@ fn counted_x87_scalar_add_store() {
 }
 
 #[test]
+fn counted_dot_with_spilled_trip_count() {
+    for (other_delta, overwrite, resume) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (name, body) = case("two input streams and a memory countdown", move |a| {
+            let mut setup = a.create_label();
+            let mut reload = a.create_label();
+            let mut again = a.create_label();
+            if resume {
+                // An untouched x87 slot must survive the cold commit too.
+                a.fld(qword_ptr(DATA + 448))?;
+            }
+            for _ in 0..4 {
+                a.fld1()?;
+            }
+            a.jmp(setup)?;
+            a.set_label(&mut setup)?;
+            a.mov(edi, dword_ptr(ebp - 44))?;
+            a.mov(ebx, edx)?;
+            a.sub(ebx, esi)?;
+            a.mov(dword_ptr(ebp - 36), edi)?;
+            a.lea(ecx, ptr(edx + 36))?;
+            a.lea(eax, ptr(esi + 32))?;
+            a.mov(dword_ptr(ebp - 32), if other_delta { edi } else { ebx })?;
+            a.jmp(again)?;
+            a.set_label(&mut reload)?;
+            a.mov(ebx, dword_ptr(ebp - 32))?;
+            a.set_label(&mut again)?;
+            a.fld(dword_ptr(eax - 16))?;
+            a.add(eax, 32)?;
+            a.fmul(dword_ptr(ecx - 20))?;
+            a.add(ecx, 32)?;
+            a.faddp(st4, st0)?;
+            a.fld(dword_ptr(ebx + eax - 32))?;
+            a.mov(ebx, dword_ptr(ebp - 36))?;
+            a.fmul(dword_ptr(eax - 32))?;
+            a.dec(ebx)?;
+            a.mov(dword_ptr(ebp - 36), ebx)?;
+            if overwrite {
+                a.mov(dword_ptr(ebp - 32), ebx)?;
+            }
+            a.faddp(st4, st0)?;
+            for (offset, reg) in [(4, st3), (8, st2), (12, st1)] {
+                for pos in [offset, offset + 16] {
+                    a.fld(dword_ptr(eax + (pos - 48)))?;
+                    a.fmul(dword_ptr(ecx + (pos - 52)))?;
+                    a.faddp(reg, st0)?;
+                }
+            }
+            a.jnz(reload)?;
+            if resume {
+                // The displaced address wraps into DATA, forcing a
+                // resume with all four accumulators and the last product.
+                let mut done = a.create_label();
+                a.lea(edi, ptr(edx - 0x10_0000))?;
+                a.jmp(done)?;
+                a.set_label(&mut done)?;
+                for j in 0..5u32 {
+                    a.xor(ebx, dword_ptr(edi + 0x10_0000 + j * 4))?;
+                }
+            }
+            for j in 0..4 {
+                a.fstp(qword_ptr(DATA + 384 + j * 8))?;
+            }
+            a.ret()
+        });
+        check_ir(
+            "counted_dot_with_spilled_trip_count",
+            vec![fun(&name, body, vec![])],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let count = [1, 2, 4][k / 2 % 3];
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = if k >= 36 { 0x0e7f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edx = if k / 6 % 4 == 3 { DATA } else { DATA + 160 };
+                    let cell = [DATA + 340, DATA + 16, DATA + 181, DATA + 340][k / 6 % 4];
+                    ctx.cpu.regs.ebp = cell + 36;
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<f32>(DATA + i * 4, i as f32 * 0.125 - 2.25);
+                    }
+                    ctx.memory.write::<u32>(cell - 8, count);
+                    let bits = [0xfff8_1234_5678_9abc, (-0.0f64).to_bits(), 1][k / 2 % 3];
+                    ctx.memory.write::<u64>(DATA + 448, bits);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("call void @x87_commit_slots6("), resume);
+                assert_eq!(hot.contains("streamapart"), !other_delta && !overwrite);
+                if !other_delta && !overwrite {
+                    assert!(hot.contains("!alias.scope"));
+                    assert!(hot.contains("!noalias"));
+                    assert!(hot.contains("load volatile i32"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn counted_nested_x87_dot_product() {
     // A checked displacement wraps into DATA. The result can overlap
     // the next input or the seed by as little as one byte.

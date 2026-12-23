@@ -614,8 +614,12 @@ enum Version {
     Ordinary { source: usize },
 }
 
+#[path = "llvm_counted.rs"]
+mod counted;
+
 #[derive(Clone)]
 enum Bounds {
+    Counted(counted::Counted),
     // A single envelope, relative to the predecessor's register.
     Shared {
         root: u32,
@@ -736,6 +740,7 @@ pub(super) fn loops(
     entry: usize,
     decls: &mut Vec<String>,
     packed: bool,
+    counted: bool,
 ) -> (Vec<Option<Loop>>, Option<Region>) {
     let mut incoming = vec![None; r.blocks.len()];
     let mut exclude = vec![false; r.blocks.len()];
@@ -776,6 +781,13 @@ pub(super) fn loops(
         })
         .collect();
     let copies = ordinary_copies(r, &mut plans);
+    if counted && copies.is_none() && !r.split {
+        for (i, plan) in plans.iter_mut().enumerate() {
+            if plan.is_none() {
+                *plan = counted::plan(r, i, entry, decls);
+            }
+        }
+    }
     // Use an existing ordinary copy for parallel execution and aliases.
     // A stationary ESP stays in the original checked interval. A moving
     // stream or an additional spill needs a different proof.
@@ -1309,6 +1321,13 @@ impl Lx<'_> {
         }
     }
 
+    pub(super) fn counted(&self) -> Option<counted::Counted> {
+        match &self.loops.get(self.bi)?.as_ref()?.bounds {
+            Bounds::Counted(c) => Some(*c),
+            _ => None,
+        }
+    }
+
     /// Preserve the original accesses through LLVM's own LICM, DSE and
     /// vectorization as well. CPU-private state needs no such restriction.
     pub(super) fn guest_volatile(&self) -> &'static str {
@@ -1531,6 +1550,7 @@ impl Lx<'_> {
         let input = self.val(e.args[plan.input as usize]);
         let tag = format!("range{to}");
         let fits = match &plan.bounds {
+            Bounds::Counted(c) => return c.guard(self, e),
             Bounds::Streams(streams) => self.stream_check(&tag, streams, &input, Some(e)),
             Bounds::Shared { root, span } => self.shared_check(&tag, &input, *root, span),
             Bounds::Stationary { lo, width, .. } => {
@@ -1578,6 +1598,9 @@ impl Lx<'_> {
     /// block entry, before any effects. The normal multi-entry function can
     /// resume at this exact PC on failure, including on later iterations.
     pub(super) fn check_displacements(&mut self) {
+        if self.counted().is_some() {
+            return;
+        }
         let bi = self.bi;
         let b = &self.r.blocks[bi];
         // Only widen bases covered by the plan. A third register may
@@ -1673,6 +1696,52 @@ impl Lx<'_> {
         }
     }
 
+    // In a counted dot product, successive addresses can feed x87
+    // accumulators in descending stack order. SLP seeds the opposite lane
+    // order from adjacent CPU stores on the cold exits. Keep these stores
+    // in one helper so product pairs stay in address order on every trip.
+    pub(super) fn resume_vectors(&mut self, tag: &str) {
+        let depth = (self.vmask & TC_DEPTH_MASK) >> TC_DEPTH;
+        if depth < 3
+            || self.vmask & !(TC_X87 | TC_CHECK_CW | TC_DEPTH_MASK) != 0
+            || !self
+                .loops
+                .iter()
+                .flatten()
+                .any(|p| matches!(p.bounds, Bounds::Counted(_)))
+        {
+            vec_copy(&mut self.body, self.vmask, false, tag);
+            return;
+        }
+
+        // TOP, status and control go back as usual. Pass the same private
+        // slots, including popped values, without arithmetic or conversion.
+        // Passing their address would prevent promotion of the local frame.
+        vec_copy(&mut self.body, self.vmask & !TC_DEPTH_MASK, false, tag);
+        let name = format!("@x87_commit_slots{depth}");
+        let mut call = format!("  call void {name}(ptr %st");
+        let mut args = format!("define internal void {name}(ptr %st");
+        let mut stores = String::new();
+        for k in 8 - depth..8 {
+            let v = format!("%{tag}_slot{k}");
+            let _ = writeln!(
+                self.body,
+                "  {v}p = getelementptr double, ptr %vst, i64 {k}
+  {v} = load double, ptr {v}p, align 4, !tbaa !2"
+            );
+            let _ = write!(call, ", double {v}");
+            let _ = write!(args, ", double %v{k}");
+            let offset = TC_FPU_ST + 8 * k;
+            let _ = writeln!(
+                stores,
+                "  %s{k} = getelementptr inbounds i8, ptr %st, i64 {offset}
+  store double %v{k}, ptr %s{k}, align 8, !tbaa !2"
+            );
+        }
+        let _ = writeln!(self.body, "{call})");
+        self.declare(format!("{args}) noinline cold {{\n{stores}  ret void\n}}"));
+    }
+
     pub(super) fn resume_block(&mut self, name: &str, tag: &str) {
         let bi = self.bi;
         let b = &self.r.blocks[bi];
@@ -1681,7 +1750,7 @@ impl Lx<'_> {
                 self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
             }
         }
-        vec_copy(&mut self.body, self.vmask, false, tag);
+        self.resume_vectors(tag);
         let _ = writeln!(
             self.body,
             "  %{name}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
@@ -1699,6 +1768,11 @@ impl Lx<'_> {
     }
 
     pub(super) fn stack_alias(&self, addr: V, width: u8) -> String {
+        if self.linear_bases != 0
+            && let Some(c) = self.counted()
+        {
+            return c.alias(&self.r.blocks[self.bi].ops, addr);
+        }
         if let Some((layout, scope)) = self.aligned {
             return layout.alias(&self.r.blocks[self.bi].ops, self.bi, addr, width, scope);
         }
@@ -1726,7 +1800,10 @@ impl Lx<'_> {
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
         if self.linear_bases != 0
-            && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
+            && let Some((k, offset)) = self
+                .counted()
+                .and_then(|c| c.pointer(addr))
+                .or_else(|| displacement(&self.r.blocks[self.bi].ops, addr))
             && self.linear_bases & (1 << k) != 0
         {
             let _ = writeln!(
