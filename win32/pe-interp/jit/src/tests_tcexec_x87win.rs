@@ -2709,6 +2709,54 @@ fn tc_x87_deferred_second_register() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_global_updates() {
+    for offset in [0, 8] {
+        let (name, body) = case("repeated absolute updates", move |a| {
+            a.fld(qword_ptr(DATA + 16))?;
+            for _ in 0..4 {
+                a.fchs()?;
+                a.fld(qword_ptr(DATA + offset))?;
+                a.fadd_2(st0, st1)?;
+                a.fstp(qword_ptr(DATA))?;
+            }
+            a.fstp(qword_ptr(DATA + 24))?;
+            a.ret()
+        });
+        let inputs = [
+            -0.0,
+            1.25,
+            f64::from_bits(1),
+            f64::from_bits(0x7ff0_0000_0000_0012),
+            f64::INFINITY,
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_global_updates",
+            vec![fun(&name, body, vec![])],
+            inputs.len() * 6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    for i in 0..3 {
+                        ctx.memory.write::<f64>(DATA + 8 * i, 0.25 + f64::from(i));
+                    }
+                    let addr = if k / 3 % 2 == 0 { offset } else { 16 };
+                    ctx.memory.write::<f64>(DATA + addr, inputs[k / 6]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "addsd "#), offset == 0);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_stack_updates() {
     // Only an update that reuses the same stack slot carries the sum
     // from one arithmetic expression to the next.

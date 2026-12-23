@@ -29,6 +29,28 @@ fn following(ops: &[Op], i: usize) -> impl Iterator<Item = &Op> {
         .filter(|op| !matches!(op, Op::Const(_) | Op::Param(_) | Op::Bin(..)))
 }
 
+// FLD [global], FADD ST(0), ST(i), FST [global]. Each repeated
+// update consumes the previous sum. This selects a lowering only.
+fn absolute_sum(ops: &[Op], i: usize) -> Option<u32> {
+    if !matches!(ops[i], Op::X87(X87::Arith(FOp::Add, 0, FSrc::St(k))) if k > 0) {
+        return None;
+    }
+    let Op::X87(X87::StoreF64(out)) = following(ops, i).next()? else {
+        return None;
+    };
+    let Op::Const(dst) = ops[*out as usize] else {
+        return None;
+    };
+    let Op::X87(X87::LoadF64(input)) = ops[..i]
+        .iter()
+        .rev()
+        .find(|op| !matches!(op, Op::Const(_) | Op::Param(_) | Op::Bin(..)))?
+    else {
+        return None;
+    };
+    matches!(ops[*input as usize], Op::Const(src) if src == dst).then_some(dst)
+}
+
 // Adjacent sums and differences can lead SLP to compute *both* packed
 // operations and blend the lanes. With a divide between updates, that
 // also serializes the independent accumulator on the slow quotient.
@@ -37,6 +59,7 @@ fn following(ops: &[Op], i: usize) -> impl Iterator<Item = &Op> {
 // This selects a lowering only. It never permits memory forwarding.
 fn accumulator_updates(ops: &[Op]) -> bool {
     let mut previous: Option<(u32, i32, bool)> = None;
+    let mut absolute = None;
     let mut divided = false;
     for (i, op) in ops.iter().enumerate() {
         let Op::X87(X87::Arith(op, 0, src)) = op else {
@@ -51,6 +74,11 @@ fn accumulator_updates(ops: &[Op]) -> bool {
             FOp::Sub | FOp::SubR => false,
             FOp::Mul => continue,
         };
+        if let Some(dst) = absolute_sum(ops, i)
+            && absolute.replace(dst) == Some(dst)
+        {
+            return true;
+        }
         if let Some(Op::X87(X87::StoreF64(addr))) = following(ops, i).next()
             && let Some((base, offset)) = ranges::displacement(ops, *addr)
         {
@@ -2118,6 +2146,33 @@ entry:
         format!("{me}quiet")
     }
 
+    // The same addend can come back with its sign flipped by FCHS.
+    // When it is a NaN, resolve ties with the x87 rule. Test the
+    // addend alone so the branch is independent of the carried sum.
+    fn absolute_add(&mut self, me: &str, sum: &str, term: &str) {
+        let from = self.cur.clone();
+        let nan = self.fresh("addnan");
+        let end = self.fresh("addend");
+        let _ = writeln!(
+            self.body,
+            r#"  {me}add = call double asm "addsd $2, $0", "=x,0,x"(double {sum}, double {term}) willreturn memory(none)
+  {me}ord = fcmp ord double {term}, {term}
+  br i1 {me}ord, label %{end}, label %{nan}, !prof !5"#
+        );
+        self.label(nan.clone());
+        // FLD quieted the memory operand before comparing payloads.
+        let q = self.quiet64(me, sum);
+        let _ = writeln!(
+            self.body,
+            "  {me}sa = bitcast double {q} to i64\n  {me}sb = bitcast double {term} to i64\n  {me}fix = call i64 @tcir_x87_nan(i64 {me}sa, i64 {me}sb)\n  {me}fixed = bitcast i64 {me}fix to double\n  br label %{end}"
+        );
+        self.label(end);
+        let _ = writeln!(
+            self.body,
+            "  {me}r = phi double [ {me}add, %{from} ], [ {me}fixed, %{nan} ]"
+        );
+    }
+
     /// FCOM m64 followed by a conditional FSTP ST(0), FLD m64 often
     /// implements a min/max reduction. This is only a cost hint. Keep
     /// both loads and let LLVM prove whether it can reuse the value.
@@ -2312,6 +2367,17 @@ entry:
                         self.body,
                         r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,*m"(double {a}, ptr elementtype(double) align 1 {p}) memory(argmem: read)"#
                     );
+                    st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
+                    return;
+                }
+                if self.native_stores
+                    && st.directed.is_none()
+                    && !st.guard_nan
+                    && let FSrc::St(k) = src
+                    && absolute_sum(&self.r.blocks[self.bi].ops, i).is_some()
+                {
+                    let term = st.get(self, k);
+                    self.absolute_add(me, &a, &term);
                     st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
                     return;
                 }
