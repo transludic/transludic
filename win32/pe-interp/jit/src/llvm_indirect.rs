@@ -444,6 +444,96 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
         .collect()
 }
 
+pub(super) struct CallbackLoops {
+    pub private: Vec<Option<B>>,
+    pub guarded: Vec<bool>,
+    pub late: Vec<bool>,
+    chained: bool,
+}
+
+pub(super) fn callback_loops(
+    r: &Region,
+    sites: &Sites<'_>,
+    leaves: &[&Region],
+    forwarded: &[u32],
+) -> CallbackLoops {
+    let mut private = vec![None; r.blocks.len()];
+    let mut guarded = vec![false; r.blocks.len()];
+    let mut late = vec![false; r.blocks.len()];
+    let mut chained = false;
+    let mut next_call = vec![None; r.blocks.len()];
+    for (&bi, bodies) in sites {
+        if let Some(Op::Call(c)) = r.blocks[bi].ops.last()
+            && let Some(next) = c.cont
+            && next as usize > bi
+        {
+            late[bi] = call_flag_only(&r.blocks[bi].ops, c);
+            if late[bi] && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
+                next_call[bi] = Some(next as usize);
+                // The hot path through a guarded helper can return
+                // without publishing the register file. It does not
+                // require a direct backedge from the continuation.
+                guarded[bi] = bodies.iter().any(|l| leaf::guarded_regs(l, leaves));
+            }
+        }
+    }
+    // A loop may make several callbacks before testing its latch.
+    // Every link must independently pass the checks above, and the
+    // strictly increasing continuations guarantee termination.
+    for &start in sites.keys() {
+        let Some(mut latch) = next_call[start] else {
+            continue;
+        };
+        while let Some(n) = next_call[latch] {
+            latch = n;
+        }
+        if r.blocks[latch].ops.iter().any(|op| {
+            matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                if e.poll.is_none() && e.to as usize == start)
+        }) {
+            let mut site = start;
+            while let Some(n) = next_call[site] {
+                chained |= site != start;
+                private[site] = Some(latch as B);
+                site = n;
+            }
+        }
+    }
+    CallbackLoops {
+        private,
+        guarded,
+        late,
+        chained,
+    }
+}
+
+/// Several callbacks in one loop can carry values straight through their
+/// returns. Keep arbitrary resume inputs out of the ordinary continuations
+/// so the optimizer can sink unused return flags to the exceptional edges.
+pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Option<usize> {
+    if r.split
+        || r.blocks.len() > 32
+        || r.entries.len() < 2
+        || sites.len() < 2
+        || vec_mask(r) != 0
+        || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 1024
+        // A guarded callback can borrow the checked-target mask.
+        // Only the primary copy provides that argument, so leave any
+        // module needing that shared signature unsplit.
+        || !sites
+            .values()
+            .flatten()
+            .all(|l| vec_mask(l) == 0 && leaf::eligible(l) && !leaf::guarded_regs(l, leaves))
+    {
+        return None;
+    }
+    let forwarded = leaf::forwardable(r, leaves, false, false);
+    let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1;
+    callback_loops(r, sites, leaves, &forwarded)
+        .chained
+        .then_some(entry as usize)
+}
+
 impl Lx<'_> {
     /// An indirect switch has several rare users of the same flag word.
     /// LLVM keeps its construction above the switch. Sink a short suffix

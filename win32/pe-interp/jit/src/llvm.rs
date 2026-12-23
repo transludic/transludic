@@ -3514,7 +3514,11 @@ fn module_tc_inner(
     }
     let mut links = links;
     for r in regions {
-        let mode = if let Some(entry) = primary_entry(r, leaves) {
+        let primary = primary_entry(r, leaves).or_else(|| {
+            let sites = sites.filter(|_| r.pc == regions[0].pc)?;
+            indirect::callback_entry(r, sites, leaves)
+        });
+        let mode = if let Some(entry) = primary {
             emit_with(
                 &mut s,
                 r,
@@ -4361,46 +4365,10 @@ fn emit_with<'a>(
     let mut guarded_sites = Vec::new();
     let mut late_call_flags = Vec::new();
     if let Some(sites) = integer_sites {
-        private_callbacks.resize(r.blocks.len(), None);
-        guarded_sites.resize(r.blocks.len(), false);
-        late_call_flags.resize(r.blocks.len(), false);
-        let mut next_call = vec![None; r.blocks.len()];
-        for (&bi, bodies) in sites {
-            if let Some(Op::Call(c)) = r.blocks[bi].ops.last()
-                && let Some(next) = c.cont
-                && next as usize > bi
-            {
-                late_call_flags[bi] = call_flag_only(&r.blocks[bi].ops, c);
-                if late_call_flags[bi] && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
-                    next_call[bi] = Some(next as usize);
-                    // The hot path through a guarded helper can return
-                    // without publishing the register file. It does not
-                    // require a direct backedge from the continuation.
-                    guarded_sites[bi] = bodies.iter().any(|l| leaf::guarded_regs(l, leaves));
-                }
-            }
-        }
-        // A loop may make several callbacks before testing its latch.
-        // Every link must independently pass the checks above, and the
-        // strictly increasing continuations guarantee termination.
-        for &start in sites.keys() {
-            let Some(mut latch) = next_call[start] else {
-                continue;
-            };
-            while let Some(n) = next_call[latch] {
-                latch = n;
-            }
-            if r.blocks[latch].ops.iter().any(|op| {
-                matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
-                    if e.poll.is_none() && e.to as usize == start)
-            }) {
-                let mut site = start;
-                while let Some(n) = next_call[site] {
-                    private_callbacks[site] = Some(latch as B);
-                    site = n;
-                }
-            }
-        }
+        let callbacks = indirect::callback_loops(r, sites, leaves, &forwarded);
+        private_callbacks = callbacks.private;
+        guarded_sites = callbacks.guarded;
+        late_call_flags = callbacks.late;
     } else if arithmetic {
         // A fixed x87 loop also has cold flag consumers. A direct
         // call to a private leaf needs the flags only on rejection.

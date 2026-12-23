@@ -7753,6 +7753,140 @@ fn tc_promoted_method() {
 }
 
 #[test]
+fn tc_callback_loop_entries() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    const OTHER: u32 = LEAF + SPAN;
+    fn method(ctx: &mut Context, pc: u32) -> u32 {
+        interp(ctx, pc, 100).unwrap()
+    }
+    unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, LEAF, method) }
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(LEAF, method), (OTHER, method)],
+    );
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(dword_ptr(edi + 8), LEAF)?;
+            a.set_label(&mut again)?;
+            // More sites than an ordinary short caller can split.
+            for _ in 0..9 {
+                a.call(dword_ptr(esi + 8))?;
+            }
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    // A guarded nested call borrows a checked-target mask, so every
+    // entry has to keep the same signature even for this long loop.
+    let guarded = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            let mut bypass = a.create_label();
+            a.test(edx, edx)?;
+            a.jz(bypass)?;
+            a.call(OTHER as u64)?;
+            a.set_label(&mut bypass)?;
+            a.add(eax, 3)?;
+            a.ret()
+        }),
+    );
+    {
+        let regions = [caller.clone(), guarded];
+        let plan = llvm::Indirect::new(&regions, ctx.memory.bytes, |_| true);
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let ll = llvm::module_tc_linked(
+            &regions[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &plan,
+        )
+        .0;
+        assert!(!ll.contains("define internal i64 @t_1000_windows("));
+        assert!(ll.contains("call i32 @tcic_1200("));
+        assert!(ll.contains("ptr %leaf_regs, ptr %checked, ptr %mem"));
+    }
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(ebp, ebp)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.add(eax, 3)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        OTHER,
+        b(|a| {
+            a.sub(eax, 3)?;
+            a.ret()
+        }),
+    );
+    let resume = caller
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last()? {
+            ir::Op::Call(c) => Some(c.exit.next),
+            _ => None,
+        })
+        .unwrap();
+    let regions = [caller, leaf];
+    let plan = llvm::Indirect::new(&regions, ctx.memory.bytes, |_| true);
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let emit =
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
+    let mut split = regions[0].clone();
+    split.split = true;
+    assert!(!emit(&split).contains("define internal i64 @t_1000_windows("));
+    let ll = emit(&regions[0]);
+    assert!(ll.contains("define internal i64 @t_1000_windows("));
+    assert!(ll.contains("call i32 @tcic_1200("));
+    let support = format!(
+        "{}define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+        stubs(&BTreeSet::new()),
+        cached as *const () as usize
+    );
+    let Some(m) = load(&ll, &support, "tc_callback_loop_entries", &[CODE]) else {
+        return;
+    };
+    for (entry, slot, redirect, limit, target, fallback) in [
+        (CODE, LEAF, 0, 3, DONE, true),
+        (CODE, LEAF, 0, 3, DONE, false),
+        (resume, LEAF, 0, 3, DONE, false),
+        (CODE, LEAF, DONE - 4, 3, DONE - 4, false),
+        (resume, LEAF, 0, 2, LEAF, false),
+        (CODE, LEAF, 0, 2, LEAF, false),
+        (CODE, OTHER, 0, 3, DONE, true),
+    ] {
+        unsafe { *m.limit = limit };
+        let dispatched = check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.eax = u32::MAX - 1;
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.ebp = redirect;
+            ctx.memory.write::<u32>(DATA + 8, slot);
+        });
+        assert_eq!(dispatched, fallback, "{entry:#x} → {slot:#x}");
+    }
+}
+
+#[test]
 fn tc_installed_callback() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
