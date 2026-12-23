@@ -353,6 +353,36 @@ pub(super) fn byte_product(b: &Block, id: B) -> bool {
 }
 
 impl Lx<'_> {
+    /// Give LLVM the opportunity to combine four adjacent, nonvolatile
+    /// byte reads. This is only used as a zero test, so the order of the
+    /// lanes in the bitcast is immaterial. Keep the original byte values
+    /// and the exact read addresses for the ordinary arithmetic.
+    fn byte_word(&mut self, me: &str, bytes: &[V]) -> Option<String> {
+        let bytes = bytes.first_chunk::<4>()?;
+        let ops = &self.r.blocks[self.bi].ops;
+        let address = |v: V| match ops[v as usize] {
+            Op::Load { size: 1, addr, .. } => displacement(ops, addr),
+            _ => None,
+        };
+        let (base, offset) = address(bytes[0])?;
+        for (lane, &v) in bytes.iter().enumerate().skip(1) {
+            if address(v)? != (base, offset.checked_add(lane as i32)?) {
+                return None;
+            }
+        }
+        let mut lanes = "poison".to_owned();
+        for (i, &v) in bytes.iter().enumerate() {
+            let _ = writeln!(
+                self.body,
+                "  {me}byte{i} = trunc i32 {} to i8\n  {me}lane{i} = insertelement <4 x i8> {lanes}, i8 {me}byte{i}, i32 {i}",
+                self.val(v)
+            );
+            lanes = format!("{me}lane{i}");
+        }
+        let _ = writeln!(self.body, "  {me}word = bitcast <4 x i8> {lanes} to i32");
+        Some(format!("{me}word"))
+    }
+
     /// In a long read-only byte loop, a run of zeros turns
     /// `((acc ^ byte0) * k0 ^ byte1) * k1 ...` into `acc * (k0 * k1 * ...)`.
     /// Match one iteration at a time, so the scalar prologue, remainder
@@ -410,8 +440,13 @@ impl Lx<'_> {
             self.val(x),
             self.val(y)
         );
-        let mut any = self.val(inputs.pop()?);
-        for (i, byte) in inputs.into_iter().rev().enumerate() {
+        inputs.reverse();
+        let (mut any, tail) = if let Some(word) = self.byte_word(me, &inputs) {
+            (word, &inputs[4..])
+        } else {
+            (self.val(inputs[0]), &inputs[1..])
+        };
+        for (i, &byte) in tail.iter().enumerate() {
             let _ = writeln!(self.body, "  {me}or{i} = or i32 {any}, {}", self.val(byte));
             any = format!("{me}or{i}");
         }

@@ -1321,7 +1321,7 @@ fn counted_byte_loop() {
 
 #[test]
 fn counted_byte_product() {
-    for variant in 0..5 {
+    for variant in 0..6 {
         let bytes = if variant == 1 { 7 } else { 6 };
         let off = if variant == 1 { 0x100000u32 } else { 0 };
         let (name, code) = case("counted byte products and live carry", move |a| {
@@ -1333,7 +1333,8 @@ fn counted_byte_product() {
                 if variant == 4 {
                     a.movsx(edx, byte_ptr(eax + (off + i)))?;
                 } else {
-                    a.movzx(edx, byte_ptr(eax + i))?;
+                    let j = if variant == 5 { bytes - 1 - i } else { i };
+                    a.movzx(edx, byte_ptr(eax + j))?;
                 }
                 if variant == 2 && i == 1 {
                     a.and(edi, edx)?;
@@ -1390,10 +1391,11 @@ fn counted_byte_product() {
                 let (hot, ordinary) = ll.split_once("define internal").unwrap();
                 assert_eq!(
                     hot.contains("_zero_bytes"),
-                    variant < 2,
+                    variant < 2 || variant == 5,
                     "variant {variant}"
                 );
                 assert!(!ordinary.contains("_zero_bytes"));
+                assert_eq!(hot.contains("word = bitcast <4 x i8>"), variant < 2);
                 assert_eq!(hot.matches(" = load i8, ptr ").count(), bytes as usize);
             },
         );
