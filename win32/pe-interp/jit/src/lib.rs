@@ -93,6 +93,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
+mod tests_tcexec_linkargs;
+#[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]
 mod tests_tcexec_ops;
@@ -102,6 +104,8 @@ mod tests_tcexec_ops2;
 mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
+#[cfg(test)]
+mod tests_tcexec_packedcopy;
 #[cfg(test)]
 mod tests_tcexec_parallel;
 #[cfg(test)]
@@ -114,6 +118,8 @@ mod tests_tcexec_ranges;
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_simd;
+#[cfg(test)]
+mod tests_tcexec_sincos;
 #[cfg(test)]
 mod tests_tcexec_site;
 #[cfg(test)]

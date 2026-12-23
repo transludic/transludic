@@ -259,7 +259,7 @@ pub(crate) struct Loaded {
     /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
     pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
-    parallel: *mut u8,
+    pub(crate) parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
     /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
@@ -286,7 +286,7 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
     load_modules(&[ll, stubs], name, entries)
 }
 
-fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
+pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -6155,7 +6155,7 @@ fn tc_leaf_overflow() {
 }
 
 /// Lower exactly the bytes installed for the interpreter.
-fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
+pub(crate) fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
     let code = assemble(&body, pc, "tc_linked_call");
     assert!(code.len() <= SPAN as usize);
     ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
@@ -6165,7 +6165,7 @@ fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
 /// Compare a linked module with guest execution up to the same boundary,
 /// including a blocked CALL (before the target) or a redirected RET.
 /// Return whether the compiled run used an interpreted dispatch fallback.
-fn check_linked_call(
+pub(crate) fn check_linked_call(
     ctx: &mut Context,
     m: &Loaded,
     entry: u32,
