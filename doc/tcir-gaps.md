@@ -4,7 +4,23 @@ Three engines beat main Rust over the measured runs. Quake assembly has the larg
 
 Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
-The [paired trials and hot-function comparisons](tcir-gaps/recent-codegen.md) track changes made after the last complete sweep.
+The [paired trials and hot-function comparisons](tcir-gaps/recent-codegen.md) isolate later changes.
+
+## Full sweep at cbaad7324
+
+With matching outputs and at least one million cycles on both sides, 17 programs trailed Rust, down from 33 at `024b26c4c`. The largest gap was 7.0% in Whetstone. VC 7.1 still leads by both weighted means. Quake III, Quake C and Doom 3 SIMD accounted for 0.112 of the 0.183 excess arithmetic mean against VC. Each engine has weight 10 and each suite program has weight 1.
+
+| Reference | At least 1M cycles | Slower | AM / GM | All positive pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 112 | 17 | 0.8030 / 0.7712 | 131 | 20 | 0.8027 / 0.6783 |
+| VC 7.1 | 111 | 57 | 1.1832 / 1.0746 | 131 | 74 | 1.4615 / 1.0430 |
+| Clang 21 | 87 | 69 | 2.4316 / 1.6491 | 105 | 78 | 2.2905 / 1.2578 |
+
+The X1 ran the suite on CPU 4 with a discarded warmup followed by five measured rounds. The tables use the median warm user cycles less that build's median startup cycles. The engine comparisons used CPU 3 for IR and Rust and the existing CPU 2 PE baseline for VC. The VC arithmetic mean for all positive pairs is sensitive to small denominators. For example, `Shootout-C++__sumcol` retained 25,488 VC cycles after subtraction and contributed a 15.29× ratio.
+
+Quake III, Quake C and Doom 3 SIMD used 0.957×, 0.654× and 0.371× Rust cycles and 1.699×, 1.428× and 1.422× VC cycles. [Quake assembly's precision differences](tcir-gaps/asm-precision.md) exclude it from both matched views. The Clang comparison covers suite programs only. `Misc__flops` failed its warmup output check and passed all five measured runs. It remains excluded.
+
+The [weighted scores](tcir-gaps/cbaad7324/scores.tsv) and [rankings](tcir-gaps/cbaad7324/programs.tsv) can be regenerated from the [recorded samples](tcir-gaps/cbaad7324/samples.tsv) with `python3 doc/tcir-gaps/rank.py cbaad7324`.
 
 ## Full sweep at 024b26c4c
 

@@ -86,6 +86,10 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
+                    if mode == "%fraction_parallel" {
+                        assert_eq!((serial, parallel), ("fraction", "windows"));
+                        break ("fraction", serial.to_string(), parallel.to_string());
+                    }
                     if matches!(
                         mode,
                         "%ext_parallel" | "%dot_parallel" | "%aligned_parallel"
@@ -113,6 +117,17 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         assert_eq!(parallel, format!("{id}slow"));
                         break ("bytes", serial.to_string(), parallel.to_string());
                     }
+                    if let Some(id) = mode
+                        .strip_suffix("_pairmode")
+                        .and_then(|s| s.strip_prefix('%'))
+                    {
+                        assert_eq!(serial, format!("{id}_linear"));
+                        assert_eq!(parallel, format!("{id}_wrap"));
+                        let (_, fallback) = func.split_once(&format!("\n{parallel}:\n")).unwrap();
+                        let (body, _) = fallback.split_once(&format!("\n{serial}:\n")).unwrap();
+                        assert!(body.contains("_windows(ptr %st, ptr %mem, i32 "));
+                        break ("pairs", serial.to_string(), parallel.to_string());
+                    }
                     // The names the emitters give the two copies.
                     let kind = [
                         ("range", "_serial", "_ordinary"),
@@ -124,6 +139,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
+                        ("rows", "_rows", "_ordered"),
                         ("product", "linear", "ordered"),
                     ]
                     .into_iter()
@@ -137,6 +153,17 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                 }
                 let (def, rhs) = l.split_once(" = ").unwrap_or((l, ""));
                 if rhs.starts_with(&format!("select i1 {v}, i32 ")) {
+                    if mode == "%exchange_mode" {
+                        let load = rhs
+                            .strip_prefix(&format!("select i1 {v}, i32 %next_word, i32 "))
+                            .and_then(|s| s.strip_suffix(", !tc.exchange !{}"))
+                            .expect("only serial guests can select the carried word");
+                        assert!(func.contains(&format!("{load} = load i32, ptr ")));
+                        assert!(func.contains(&format!(
+                            "%next_word = select i1 %have_word, i32 %last_word, i32 {load}"
+                        )));
+                        break ("exchange", String::new(), String::new());
+                    }
                     if mode.contains("_repeat") {
                         assert!(
                             rhs.starts_with(&format!("select i1 {v}, i32 1, i32 %")),

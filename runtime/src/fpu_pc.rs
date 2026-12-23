@@ -49,10 +49,21 @@ mod force_tests;
 #[unsafe(export_name = "tcir_x87_pc_force")]
 static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
 
+// Compiled PC53 residuals use the LLVM fallback until startup has
+// verified FMA and OS support for AVX register state on this machine.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(export_name = "tcir_has_fma")]
+static HAS_FMA: AtomicU8 = AtomicU8::new(0);
+
 /// Whether precision control applies (THESEUS_X87_PC=1): set once at startup, before any code
 /// runs or is compiled (the JIT bakes it into its regions). Tests use `x87_pc_scope` instead
 /// (theseus-jit's: its tests_exec::pc_scope, which holds its test lock too).
 pub fn set_x87_pc(on: bool) {
+    #[cfg(target_arch = "x86_64")]
+    HAS_FMA.store(
+        u8::from(std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma")),
+        Ordering::Relaxed,
+    );
     PC_FORCE.store(if on { 0 } else { 0x200 }, Ordering::Relaxed);
 }
 

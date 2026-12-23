@@ -1073,6 +1073,74 @@ fn tc_x87_window_compare_reload() {
 }
 
 #[test]
+fn tc_x87_window_register_fcc() {
+    let values = [
+        0.0,
+        -0.0,
+        -1.0,
+        1.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7ff0_0000_0000_0013),
+    ];
+    for mask in [1, 5, 0x40] {
+        let (name, body) = case("FCOMPP followed by TEST AH", move |a| {
+            let mut done = a.create_label();
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fcompp()?;
+            a.fnstsw(ax)?;
+            a.test(ah, mask)?;
+            // Bit zero includes unordered. Odd parity of bits zero and
+            // two selects ordered less-than. Bit six tests neither.
+            if mask == 5 {
+                a.jp(done)?;
+            } else {
+                a.jnz(done)?;
+            }
+            a.mov(ebx, 7)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_register_fcc",
+            vec![fun(&name, body, vec![])],
+            2 * values.len() * values.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.eax = 0x89ab_ffff;
+                    ctx.cpu.fpu.st_top = if k % 2 == 0 { 8 } else { 3 };
+                    ctx.memory.write::<f64>(DATA, values[k / 2 % values.len()]);
+                    ctx.memory
+                        .write::<f64>(DATA + 8, values[k / 2 / values.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let suffix = match mask {
+                    1 => "ult",
+                    5 => "lt",
+                    _ => "un",
+                };
+                assert!(
+                    hot.lines().any(|line| {
+                        let Some((value, rest)) = line.trim().split_once(" = select i1 ") else {
+                            return false;
+                        };
+                        rest.starts_with(&format!("{value}{suffix}, i32 "))
+                    }),
+                    "missing {suffix} select for {mask:#x}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_pair_fcc() {
     for overwrite in [false, true] {
         let (name, body) = case("ordered <= and the complementary branch", move |a| {
@@ -1726,6 +1794,63 @@ fn tc_x87_native_sqrt_inputs() {
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains(r#"call double asm "subsd "#), native);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_sqrt_updates() {
+    let inputs = [
+        2.5,
+        -0.0,
+        f64::from_bits(1),
+        f64::MAX,
+        f64::NEG_INFINITY,
+        f64::from_bits(0xfff0_0000_0000_0102),
+    ];
+    for (native, exact) in [(true, false), (false, false), (true, true)] {
+        let (name, body) = case("stored sums and differences after fsqrt", |a| {
+            let mut top = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut top)?;
+            a.fld(qword_ptr(esi))?;
+            a.fmul(qword_ptr(esi + 8))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fsqrt()?;
+            a.fld(st0)?;
+            a.fsubr(qword_ptr(edi))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fadd(qword_ptr(edi + 8))?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_sqrt_updates",
+            vec![fun(&name, body, vec![])],
+            inputs.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    for (i, x) in [2.0, 3.0, 1.0].into_iter().enumerate() {
+                        ctx.memory.write::<f64>(DATA + 8 * i as u32, x);
+                    }
+                    ctx.memory.write::<f64>(DATA + 0x100, -4.5);
+                    ctx.memory.write::<f64>(DATA + 0x108, 4.5);
+                    let off = (k / 6 % 2) as u32 * 8;
+                    ctx.memory.write::<f64>(DATA + 0x100 + off, inputs[k / 12]);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "subsd "#), native && !exact);
             },
         );
     }
@@ -2428,6 +2553,116 @@ fn tc_x87_directed_signs() {
 }
 
 #[test]
+fn tc_x87_directed_exact_sums() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let tiny = f32::from_bits(1);
+    let cases = [
+        (1.5, -2.0, 0.75, 1.25),
+        (1.0, 1.0, 2f32.powi(-53), 1.0),
+        (tiny, 1.0, 2.0, 1.0),
+        (f32::MAX, f32::MAX, tiny, tiny),
+        (0.0, -1.0, 0.0, -1.0),
+        (-0.0, 1.0, 0.0, 1.0),
+        (f32::INFINITY, 1.0, 1.0, 1.0),
+        (1.0, 1.0, f32::from_bits(0x7f80_0012), 1.0),
+        (1.0, 1.0, f32::from_bits(0x7fc0_0012), 1.0),
+    ];
+    let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
+    for shape in 0..8 {
+        let (name, body) = case(
+            "check dependent directed sums before observing them",
+            move |a| {
+                if shape == 6 {
+                    // Unconsumed nonfinite products still affect stale slots.
+                    a.fld(dword_ptr(esi + 28))?;
+                    a.fmul(dword_ptr(esi + 32))?;
+                }
+                a.fld(dword_ptr(esi))?;
+                a.fmul(dword_ptr(esi + 4))?;
+                a.fld(dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.faddp(st1, st0)?;
+                a.fld(st0)?;
+                if shape == 7 {
+                    a.fadd(dword_ptr(esi + 16))?;
+                } else {
+                    a.fsub(dword_ptr(esi + 16))?;
+                }
+                if shape == 5 {
+                    a.fst(dword_ptr(edi + 12))?;
+                }
+                a.fxch(st0, st1)?;
+                a.fsubr(dword_ptr(esi + 20))?;
+                a.fld(st1)?;
+                if shape == 7 {
+                    a.fsub_2(st0, st1)?;
+                } else {
+                    a.fadd_2(st0, st1)?;
+                }
+                match shape {
+                    1 => a.fmul(dword_ptr(esi + 4))?, // requires a corrected input
+                    2 => a.fcom(dword_ptr(esi))?,
+                    3 => a.fst(dword_ptr(edi + 12))?,
+                    _ => (),
+                }
+                if shape != 7 {
+                    a.fsub(dword_ptr(esi + 24))?;
+                }
+                a.fstp(dword_ptr(edi))?;
+                a.fstp(dword_ptr(edi + 4))?;
+                a.fnstsw(ax)?;
+                a.ret()
+            },
+        );
+        check_ir(
+            "tc_x87_directed_exact_sums",
+            vec![fun(&name, body, vec![])],
+            cases.len() * modes.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (a, b, c, d) = cases[k / 4 % cases.len()];
+                    let y = if k & 2 == 0 { tiny } else { 0.5 };
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
+                    ctx.memory.write::<f32>(DATA + 28, f32::INFINITY);
+                    ctx.memory.write::<f32>(DATA + 32, 0.0);
+                    for (n, v) in [if k & 1 == 0 { a } else { -a }, b, c, d, y, 1.0, -y]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctx.memory.write::<f32>(DATA + 4 * n as u32, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            shape == 4,
+            |ll| {
+                // In shape 3 the first four adds precede the split at
+                // FST. Splitting after just two in shape 5 is too short.
+                let eligible = matches!(shape, 0 | 1 | 3 | 6 | 7);
+                assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
+                if eligible {
+                    assert_eq!(
+                        ll.contains("widechopsamea = fcmp oeq <2 x double>"),
+                        shape == 7
+                    );
+                    assert_eq!(ll.contains("widechopsamea = fcmp oeq double"), shape != 7);
+                    assert!(!ll.contains("wideupsamea"));
+                    let fast = ll
+                        .split_once("chop53:")
+                        .unwrap()
+                        .1
+                        .split_once("_correct_sums")
+                        .unwrap()
+                        .0;
+                    assert_eq!(fast.contains("widechopfinite"), shape == 6);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.
@@ -2553,7 +2788,7 @@ pub(crate) fn tc_x87_window_wide_product() {
             let (wide, _) = tail.split_once("single:\n").unwrap();
             let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
             for path in [chop, ceil] {
-                assert_eq!(path.matches("call double @llvm.fma.f64").count(), 1);
+                assert_eq!(path.matches("call double @tcir_residual_mul").count(), 1);
                 assert_eq!(path.matches("change = fcmp olt <2 x double>").count(), 1);
                 assert_eq!(
                     path.matches("rounded = extractelement <2 x i64>").count(),
@@ -2612,7 +2847,7 @@ fn tc_x87_directed_product_width() {
             let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
             for path in [chop, ceil] {
                 assert_eq!(path.matches("product = phi double").count(), 2);
-                assert_eq!(path.matches("call double @llvm.fma.f64").count(), 2);
+                assert_eq!(path.matches("call double @tcir_residual_mul").count(), 2);
             }
             assert!(!rest.contains("product = phi double"));
         },

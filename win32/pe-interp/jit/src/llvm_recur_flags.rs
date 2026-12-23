@@ -181,8 +181,93 @@ fn delay(r: &Region, bi: usize, from: &[Branch]) -> Option<(Vec<Op>, Vec<V>)> {
     Some((ops, carry))
 }
 
+/// Keep the non-arithmetic flags in the loop PHIs, masking once on
+/// initial entry and once after each recursive return. No part of the
+/// result on a redirected return or a denied call may be discarded.
+/// Require that every user in the forwarding chain either passes flags
+/// on unchanged or takes exactly the preserved bits.
+fn preserved(r: &Region, entry: B, cont: B) -> Option<Region> {
+    let raw = |b: &Block, v: V| matches!(b.ops[v as usize], Op::Param(P_FLAGS));
+    let mut chain = vec![false; r.blocks.len()];
+    chain[entry as usize] = true;
+    chain[cont as usize] = true;
+    for b in &r.blocks {
+        for op in &b.ops {
+            if let Some(e) = edge(op) {
+                chain[e.to as usize] |= raw(b, e.args[FLAGS_SLOT]);
+            } else if let Op::Call(c) = op
+                && !matches!(b.ops[c.exit.pc as usize], Op::Const(pc) if pc == r.pc)
+            {
+                return None;
+            }
+        }
+    }
+    // Reject joins with any other definition and count uses by
+    // parameter number, even if a block has several Param definitions.
+    let mut masked = Vec::new();
+    for (bi, b) in r.blocks.iter().enumerate() {
+        for (i, op) in b.ops.iter().enumerate() {
+            let pass = edge(op).filter(|e| chain[e.to as usize]);
+            if let Some(e) = pass
+                && (!chain[bi] || !raw(b, e.args[FLAGS_SLOT]))
+            {
+                return None;
+            }
+            if !chain[bi] {
+                continue;
+            }
+            if let Op::Bin(Bin::And, x, y) = *op
+                && raw(b, x)
+                && matches!(b.ops[y as usize], Op::Const(mask) if mask == !FLAGS)
+            {
+                if bi != entry as usize && bi != cont as usize {
+                    masked.push((bi, i));
+                }
+                continue;
+            }
+            let mut uses = 0;
+            x87win::inputs(op, |v| uses += usize::from(raw(b, v)));
+            if uses != usize::from(pass.is_some()) {
+                return None;
+            }
+        }
+    }
+    if masked.len() < 2 {
+        return None;
+    }
+    let mut copy = r.clone();
+    for (bi, i) in masked {
+        copy.blocks[bi].ops[i] = Op::Param(P_FLAGS);
+    }
+    for source in [entry, cont] {
+        let ops = &mut copy.blocks[source as usize].ops;
+        let i = ops.iter().position(|op| edge(op).is_some())?;
+        let flags = ops[..i]
+            .iter()
+            .position(|op| matches!(op, Op::Param(P_FLAGS)))?;
+        // Insert before a branch-only suffix so no SSA index moves.
+        let mut suffix = ops.split_off(i);
+        for op in &mut suffix {
+            let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
+                return None;
+            };
+            if chain[e.to as usize] {
+                e.args[FLAGS_SLOT] = i as V + 1;
+            }
+        }
+        ops.push(Op::Const(!FLAGS));
+        ops.push(Op::Bin(Bin::And, flags as V, i as V));
+        ops.extend(suffix);
+    }
+    debug_assert!(crate::ir::verify(&copy).is_ok());
+    Some(copy)
+}
+
 impl SelfLoop {
     pub(in super::super) fn deferred(self, r: &Region) -> Option<Region> {
+        if self.repeat.is_some() && self.entry != self.cont {
+            return preserved(r, self.entry, self.cont);
+        }
         if !self.multiple || !self.dead_flags {
             return None;
         }

@@ -11,6 +11,7 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 #[derive(Default)]
 pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
+    dispatch: BTreeSet<u32>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
@@ -378,6 +379,52 @@ impl<'a> Indirect<'a> {
         plan
     }
 
+    /// Defer wrappers that themselves dispatch guest function pointers.
+    /// These non-leaf entries need the full depth and continuation protocol.
+    pub fn dispatch_candidate(r: &Region) -> bool {
+        !r.split
+            && r.blocks.iter().any(|b| {
+                matches!(b.ops.last(), Some(Op::Call(c))
+                    if c.cont.is_some() && !matches!(b.ops[c.exit.pc as usize], Op::Const(_)))
+            })
+            && !r
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .any(|op| matches!(op, Op::Count(_)))
+    }
+
+    /// Commit to a fused entry only if no other module needs the ordinary
+    /// t_X symbol. Direct calls (including those in private copies) use a
+    /// constant PC. Indirect promotions are recorded in the site plan.
+    pub fn bind_dispatch(&mut self, regions: &[Region]) -> BTreeSet<u32> {
+        let pending: BTreeSet<_> = regions
+            .iter()
+            .filter(|r| Self::dispatch_candidate(r))
+            .map(|r| r.pc)
+            .collect();
+        let mut direct = self.targets();
+        for b in regions.iter().flat_map(|r| &r.blocks) {
+            // A terminal call without a local continuation also needs
+            // t_X, even though it cannot use a typed return signature.
+            if let Some(Op::Call(c)) = b.ops.last()
+                && let Op::Const(pc) = b.ops[c.exit.pc as usize]
+            {
+                direct.insert(pc);
+            }
+        }
+        self.dispatch = pending
+            .difference(&direct)
+            .copied()
+            .filter(|pc| !self.signatures.contains_key(pc) && !self.dead_returns.contains(pc))
+            .collect();
+        pending
+    }
+
+    pub fn dispatch_entry(&self, pc: u32) -> bool {
+        self.dispatch.contains(&pc)
+    }
+
     pub fn targets(&self) -> BTreeSet<u32> {
         self.sites
             .values()
@@ -672,6 +719,124 @@ impl Lx<'_> {
         vec_copy(&mut self.body, self.vmask, into, tag);
     }
 
+    // Give LLVM a direct path from a private callback's stores to the
+    // first use of its result. A join with arbitrary dispatch and resume
+    // state hides the addresses and keeps redundant guest loads alive.
+    fn callback_latch(&mut self, c: &Call, name: &str, join: &str, suffix: &'static str) -> bool {
+        let caller = self.bi;
+        let latch = caller + 1;
+        // The exchange preheader defines the serial guard once for the
+        // whole loop. Duplicating that block gives the guard several
+        // definitions, none of which dominates the loop.
+        if !self.private_regs
+            || self.exchange.is_some_and(|p| p.preheader == latch)
+            || self.r.split
+            || self.div_merges.contains(&caller)
+            || self.spill_slow
+            || self.copy_index.is_some()
+            || self.vmask != 0
+            || c.cont != Some(latch as B)
+            || self.private_callbacks.get(caller) != Some(&c.cont)
+            || self.callback_body
+            || self.values.is_some()
+            || !self.fast.is_empty()
+            || self.fast_suffix.is_some()
+            || self.copy_flags.is_some()
+            || self.linear_bases != 0
+            || self.stack_scope.is_some()
+            || self.aligned.is_some()
+            || self.self_loop.is_some()
+            || self.tail.is_some()
+            || self.repeat.is_some()
+        {
+            return false;
+        }
+        let ops = &self.r.blocks[latch].ops;
+        let [
+            body @ ..,
+            Op::BrIf(test, Target::Block(back)),
+            Op::Br(Target::Block(exit)),
+        ] = ops.as_slice()
+        else {
+            return false;
+        };
+        // One scalar result read, with no helper, poll, write or other
+        // side exit. Keep every guest access on the original path.
+        if body.len() > 64
+            || back.to as usize != caller
+            || (exit.to as usize) <= latch
+            || back.poll.is_some()
+            || exit.poll.is_some()
+            || [caller, latch, exit.to as usize]
+                .iter()
+                .any(|&i| self.loops.get(i).is_some_and(Option::is_some))
+        {
+            return false;
+        }
+        let mut load = false;
+        for op in body {
+            match op {
+                Op::Param(_) | Op::Const(_) | Op::Eqz(_) | Op::Popcnt(_) => {}
+                Op::Bin(
+                    Bin::Add
+                    | Bin::Sub
+                    | Bin::And
+                    | Bin::Or
+                    | Bin::Xor
+                    | Bin::Shl
+                    | Bin::ShrU
+                    | Bin::Eq
+                    | Bin::Ne
+                    | Bin::LtU,
+                    ..,
+                ) => {}
+                Op::Load { addr, .. }
+                    if !load && matches!(ranges::displacement(ops, *addr), Some((0, _))) =>
+                {
+                    load = true
+                }
+                _ => return false,
+            }
+        }
+        if !load {
+            return false;
+        }
+        // The join still handles redirects and depth denial. Branch only
+        // after the ordinary return check and read the actual result frame.
+        let enter = self.fresh("callback_latch");
+        let again = self.fresh("callback_back");
+        let leave = self.fresh("callback_exit");
+        let _ = writeln!(
+            self.body,
+            "  {name}next_pc = icmp eq i32 {name}r, {}\n  br i1 {name}next_pc, label %{enter}, label %{join}, !prof !5",
+            c.exit.next as i32
+        );
+        self.label(enter);
+        for k in 0..NP as u32 {
+            let value = self.load_state(param_off(k));
+            let _ = writeln!(self.body, "  %b{latch}_p{k}{suffix} = add i32 {value}, 0");
+        }
+        self.bi = latch;
+        self.fast = 0..ops.len();
+        self.fast_suffix = Some(suffix);
+        self.ops(0..body.len(), None);
+        let _ = writeln!(
+            self.body,
+            "  {name}again = icmp ne i32 {}, 0\n  br i1 {name}again, label %{again}, label %{leave}",
+            self.val(*test)
+        );
+        self.label(again);
+        let args = back.args.map(|v| self.val(v)).to_vec();
+        self.delay_flags(back, &args);
+        self.edge(back.to, args);
+        self.label(leave);
+        self.edge(exit.to, exit.args.map(|v| self.val(v)).to_vec());
+        self.fast = 0..0;
+        self.fast_suffix = None;
+        self.bi = caller;
+        true
+    }
+
     pub(super) fn call_indirect(&mut self, me: &str, target: &str, bodies: &[&Region], c: &Call) {
         let flags = c.exit.state[P_FLAGS as usize];
         let slow = self.fresh("dispatch");
@@ -683,7 +848,11 @@ impl Lx<'_> {
         }
         self.body += "  ]\n";
         let mut incoming = vec![format!("[ {me}dispatch, %{slow} ]")];
-        for body in bodies {
+        let short = bodies.len() <= 2
+            && bodies
+                .iter()
+                .all(|b| b.pc != c.exit.next && leaf::eligible(b));
+        for (i, body) in bodies.iter().enumerate() {
             let pc = body.pc;
             self.label(format!("{slow}_{pc:x}"));
             let hit = self.fresh("hit");
@@ -733,7 +902,10 @@ impl Lx<'_> {
             let expected = self.dead_return(c, pc);
             self.call_primary(&name, pc, c, leaf || leaf::guarded(body), expected, 0);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
-            let _ = writeln!(self.body, "  br label %{join}");
+            let suffix = if i == 0 { "cb0" } else { "cb1" };
+            if !short || !self.callback_latch(c, &name, &join, suffix) {
+                let _ = writeln!(self.body, "  br label %{join}");
+            }
         }
         self.label(slow);
         self.invalidate_indirect();
@@ -757,4 +929,44 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(self.body, "  {me}r = phi i32 {}", incoming.join(", "));
     }
+}
+
+/// Fuse the dispatch-only entry with the translated body. The primary
+/// starts with empty flags. A side entry clears DF only. Complete any
+/// redirects and faults before popping this frame, just like tcir::enter.
+pub(super) fn emit_dispatch_entry(out: &mut String, pc: u32) {
+    let _ = writeln!(
+        out,
+        r#"define i32 @tg_{pc:x}(ptr %st, ptr %mem, i32 %pc) {{
+entry:
+  %fp = getelementptr inbounds i8, ptr %st, i64 {flags}
+  %primary = icmp eq i32 %pc, {pc}
+  br i1 %primary, label %entered, label %alternate, !prof !{{!"branch_weights", i32 1000, i32 1}}
+alternate:
+  %flags0 = load i32, ptr %fp, align 4, !tbaa !2
+  %side = and i32 %flags0, {keep}
+  br label %entered
+entered:
+  %flags = phi i32 [ 0, %entry ], [ %side, %alternate ]
+  store i32 %flags, ptr %fp, align 4, !tbaa !2
+  %result = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc)
+  %kind = lshr i64 %result, 32
+  %ok = icmp eq i64 %kind, {EXIT_RET}
+  %ret = trunc i64 %result to i32
+  br i1 %ok, label %done, label %slow, !prof !{{!"branch_weights", i32 128, i32 1}}
+slow:
+  %other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %result)
+  br label %done
+done:
+  %next = phi i32 [ %ret, %entered ], [ %other, %slow ]
+  %step = load i64, ptr @tcir_depth_off
+  %slot = getelementptr i8, ptr %st, i64 %step
+  %depth = load i32, ptr %slot, align 4, !tbaa !9
+  %prev = sub i32 %depth, 1
+  store i32 %prev, ptr %slot, align 4, !tbaa !9
+  ret i32 %next
+}}"#,
+        flags = param_off(P_FLAGS),
+        keep = !(runtime::Flags::DF.bits() as i32)
+    );
 }

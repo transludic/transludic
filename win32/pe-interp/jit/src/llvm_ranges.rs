@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "llvm_rows.rs"]
+mod rows;
 #[path = "llvm_scalar.rs"]
 mod scalar;
 
@@ -30,6 +32,127 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
         return None;
     };
     Some((k, offset))
+}
+
+/// A loop follows a link and retains the successor in a field or
+/// a register. Predict that value to shorten the next dependent load
+/// chain. Arbitrary dispatch entries and aliasing stores require both
+/// the original guest load and the exact equality check.
+#[derive(Clone, Copy)]
+pub(super) struct Link {
+    pub load: usize,
+    source: Prediction,
+}
+
+#[derive(Clone, Copy)]
+enum Prediction {
+    Store(usize),
+    Register(usize),
+}
+
+impl Link {
+    pub(super) fn store(self) -> Option<usize> {
+        match self.source {
+            Prediction::Store(i) => Some(i),
+            Prediction::Register(_) => None,
+        }
+    }
+}
+
+pub(super) fn link(r: &Region, bi: usize) -> Option<Link> {
+    let ops = &r.blocks[bi].ops;
+    if ops.len() > 128 {
+        return None;
+    }
+    let mut access = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, Op::Load { .. } | Op::Store { .. }));
+    let (load, Op::Load { addr, size: 4, .. }) = access.next()? else {
+        return None;
+    };
+    let field = displacement(ops, *addr)?;
+    let (next, Op::Load { addr, size: 4, .. }) = access.next()? else {
+        return None;
+    };
+    let (base, offset) = base_offset(ops, *addr);
+    if base as usize != load {
+        return None;
+    }
+    // A traversal can read the next link to test for the end, then
+    // carry both that address and its contents around the loop.
+    // Predict from the saved register if they reach this load again.
+    // The comparison still catches incoming dispatch, a changed
+    // pointer and writes through aliases between the two loads.
+    let reg = field.0 as usize;
+    for op in ops {
+        if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op
+            && (bi.saturating_sub(1)..=bi).contains(&(e.to as usize))
+            && base_offset(ops, e.args[reg]) == (base, offset.wrapping_sub(field.1))
+            && let Some(k) = e.args[..P_FLAGS as usize]
+                .iter()
+                .position(|&v| v as usize == next)
+        {
+            let middle = &r.blocks[e.to as usize];
+            if e.to as usize == bi || middle.ops.iter().any(|op| {
+                matches!(op, Op::Br(Target::Block(out)) | Op::BrIf(_, Target::Block(out))
+                    if out.to as usize == bi && changed_args(middle, &out.args) & ((1 << reg) | (1 << k)) == 0)
+            }) {
+                return Some(Link { load, source: Prediction::Register(k) });
+            }
+        }
+    }
+    let (store, _) = access.find(|&(_, op)| {
+        matches!(op, Op::Store { addr, size: 4, val }
+            if displacement(ops, *addr) == Some(field) && *val as usize == next)
+    })?;
+    // Profitability only. A nearby backedge with the same base is
+    // likely to reload this pointer. Dispatch can still enter anywhere.
+    for (i, b) in r.blocks.iter().enumerate().skip(bi).take(4) {
+        for op in &b.ops {
+            if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op
+                && (i.saturating_sub(3)..=bi).contains(&(e.to as usize))
+                && matches!(b.ops[e.args[field.0 as usize] as usize], Op::Param(n) if n == field.0)
+            {
+                return Some(Link {
+                    load,
+                    source: Prediction::Store(store),
+                });
+            }
+        }
+    }
+    None
+}
+
+impl Lx<'_> {
+    pub(super) fn predict_link(&mut self, me: &str, link: Link) {
+        let miss = self.fresh("changed");
+        let ready = self.fresh("linked");
+        let from = self.cur.clone();
+        let guess = match link.source {
+            Prediction::Register(k) => format!("%b{}_p{k}", self.bi),
+            Prediction::Store(_) => {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}guess = load i32, ptr %b{}_link, align 4",
+                    self.bi
+                );
+                format!("{me}guess")
+            }
+        };
+        let _ = writeln!(
+            self.body,
+            "  {me}hit = icmp eq i32 {me}l, {guess}
+  br i1 {me}hit, label %{ready}, label %{miss}, !prof !5"
+        );
+        self.label(miss.clone());
+        let _ = writeln!(self.body, "  br label %{ready}");
+        self.label(ready);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {guess}, %{from} ], [ {me}l, %{miss} ]"
+        );
+    }
 }
 
 /// Return the one edge worth fully unrolling in a single-entry copy.
@@ -511,7 +634,11 @@ pub(super) fn frames(
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            if loops[i].is_some() || !r.entries.contains(&(b.pc, i as B)) {
+            if loops[i]
+                .as_ref()
+                .is_some_and(|plan| !matches!(plan.bounds, Bounds::Pairs(_)))
+                || !r.entries.contains(&(b.pc, i as B))
+            {
                 return None;
             }
             // An isolated access can share another block's guard.
@@ -662,6 +789,7 @@ mod counted;
 #[derive(Clone)]
 enum Bounds {
     Counted(counted::Counted),
+    Pairs([Pair; 2]),
     // A single envelope, relative to the predecessor's register.
     Shared {
         root: u32,
@@ -755,6 +883,148 @@ fn update_terms(ops: &[Op]) -> Option<(&Edge, impl Iterator<Item = (usize, &Op)>
         return None;
     };
     Some((back, terms))
+}
+
+/// Two adjacent dwords loaded through a pointer or a scaled index.
+/// Each stream advances by eight bytes modulo 2^32 on the backedge.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pair {
+    Indexed(u32, u32),
+    Pointer(u32),
+}
+
+fn pair_address(ops: &[Op], back: &Edge, addr: V) -> Option<(Pair, i32)> {
+    let step = |k: u32| displacement(ops, back.args[k as usize]);
+    let (root, off) = base_offset(ops, addr);
+    let (stream, offset) = match ops[root as usize] {
+        Op::Param(k) if step(k) == Some((k, 8)) => (Pair::Pointer(k), off),
+        Op::Bin(Bin::Add, base, scale) => {
+            let Op::Bin(Bin::Shl, index, bits) = ops[scale as usize] else {
+                return None;
+            };
+            let (k, d) = displacement(ops, base)?;
+            let (j, i) = displacement(ops, index)?;
+            if !matches!(ops[bits as usize], Op::Const(3))
+                || step(k) != Some((k, 0))
+                || step(j) != Some((j, 1))
+            {
+                return None;
+            }
+            (
+                Pair::Indexed(k, j),
+                off.wrapping_add(d).wrapping_add(i.wrapping_mul(8)),
+            )
+        }
+        _ => return None,
+    };
+    matches!(offset, 0 | 4).then_some((stream, offset))
+}
+
+// Reuse adjacent input pairs across exactly one intervening store.
+// The next trip may read that store, so do not attach noalias metadata.
+fn pair_reloads(r: &Region, i: usize) -> Option<Loop> {
+    let b = &r.blocks[i];
+    if !r.entries.contains(&(b.pc, i as B))
+        || b.ops.len() > 384
+        || !matches!(b.ops.last(), Some(Op::Br(Target::Block(e))) if e.to as usize != i && e.poll.is_none())
+    {
+        return None;
+    }
+    let (back, terms) = update_terms(&b.ops)?;
+    if back.to as usize != i || back.poll.is_some() {
+        return None;
+    }
+    let mut plan = None;
+    let mut previous = BTreeMap::new();
+    let mut current = BTreeMap::new();
+    let mut store = None;
+    let mut repeated = BTreeMap::new();
+    for (v, op) in terms {
+        match *op {
+            Op::Load { addr, size: 4, .. } => {
+                if let Some(key) = pair_address(&b.ops, back, addr) {
+                    current.insert(key, v as V);
+                    if let Some(&old) = previous.get(&key) {
+                        repeated.insert(key, (v, old));
+                    }
+                }
+            }
+            Op::Store { addr, size: 4, .. } => {
+                if plan.is_none()
+                    && let Some(input) = store
+                    && repeated.len() == 4
+                    && let [(a, 0), (b, 4), (c, 0), (d, 4)] =
+                        repeated.keys().copied().collect::<Vec<_>>()[..]
+                    && a == b
+                    && c == d
+                {
+                    plan = Some(Loop {
+                        input,
+                        version: Version::Original,
+                        bounds: Bounds::Pairs([a, c]),
+                        scalar: None,
+                        forwarded: repeated.values().copied().collect(),
+                        spill: None,
+                        unroll: None,
+                        update: None,
+                        scope: None,
+                    });
+                }
+                store = match pair_address(&b.ops, back, addr) {
+                    Some((Pair::Pointer(k), 0)) => Some(k),
+                    _ => None,
+                };
+                previous = std::mem::take(&mut current);
+                repeated.clear();
+            }
+            Op::X87(
+                X87::Arith(_, _, FSrc::F32(_) | FSrc::St(_))
+                | X87::PushF32(_)
+                | X87::St0F32
+                | X87::Pop
+                | X87::SetSt(_),
+            ) => {}
+            _ => return None,
+        }
+    }
+    plan
+}
+
+impl Lx<'_> {
+    // A dword at dst overlaps a pair at src only for dst - src in
+    // [-3, 7]. Relative offsets are invariant even across guest wrap.
+    fn pair_guard(&mut self, e: &Edge, dst: &str, pairs: &[Pair; 2]) {
+        let tag = format!("%b{}_pair", e.to);
+        let _ = writeln!(
+            self.body,
+            "  {tag}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {tag}serial = icmp eq i8 {tag}mode, 0"
+        );
+        let mut ok = format!("{tag}serial");
+        for (i, &pair) in pairs.iter().enumerate() {
+            let src = match pair {
+                Pair::Pointer(k) => self.val(e.args[k as usize]),
+                Pair::Indexed(base, index) => {
+                    let _ = writeln!(
+                        self.body,
+                        "  {tag}scaled{i} = shl i32 {}, 3
+  {tag}src{i} = add i32 {}, {tag}scaled{i}",
+                        self.val(e.args[index as usize]),
+                        self.val(e.args[base as usize])
+                    );
+                    format!("{tag}src{i}")
+                }
+            };
+            let _ = writeln!(
+                self.body,
+                "  {tag}diff{i} = sub i32 {dst}, {src}
+  {tag}low{i} = add i32 {tag}diff{i}, 3
+  {tag}apart{i} = icmp uge i32 {tag}low{i}, 11
+  {tag}ok{i} = and i1 {ok}, {tag}apart{i}"
+            );
+            ok = format!("{tag}ok{i}");
+        }
+    }
 }
 
 // Match contiguous dst[i] /= src[i]. Preserve scalar x87 lowering,
@@ -913,7 +1183,8 @@ pub(super) fn loops(
         }
     }
     let mut plans: Vec<_> = incoming
-        .into_iter()
+        .iter()
+        .copied()
         .enumerate()
         .map(|(i, pred)| {
             if exclude[i] {
@@ -942,6 +1213,20 @@ pub(super) fn loops(
         for (i, plan) in plans.iter_mut().enumerate() {
             if plan.is_none() {
                 *plan = counted::plan(r, i, fixed, decls);
+            }
+        }
+    }
+    // A unique ordinary predecessor defines the check for a pair
+    // loop. Neither endpoint may be cloned by a second range proof.
+    if divide && copies.is_none() && plans.iter().all(Option::is_none) {
+        for (i, pred) in incoming.into_iter().enumerate() {
+            if !exclude[i]
+                && let Some((from, _)) = pred
+                && let Some(plan) = pair_reloads(r, i)
+                && accumulator_end(from).is_none()
+            {
+                plans[i] = Some(plan);
+                break;
             }
         }
     }
@@ -1596,6 +1881,9 @@ impl Lx<'_> {
                 .iter()
                 .any(x87win::barrier)
         );
+        if matches!(plan.bounds, Bounds::Pairs(_)) {
+            return Some(self.val(source));
+        }
         Some(format!("{}src", self.val(source)))
     }
 
@@ -1760,6 +2048,7 @@ impl Lx<'_> {
         let tag = format!("range{to}");
         let fits = match &plan.bounds {
             Bounds::Counted(c) => return c.guard(self, e),
+            Bounds::Pairs(pairs) => return self.pair_guard(e, &input, pairs),
             Bounds::Streams(streams) => self.stream_check(&tag, streams, &input, Some(e)),
             Bounds::Shared { root, span } => self.shared_check(&tag, &input, *root, span),
             Bounds::Stationary { lo, width, .. } => {
@@ -1861,14 +2150,25 @@ impl Lx<'_> {
             }
             None => {}
         }
-        if ranges.is_empty() {
+        let pairs = matches!(
+            self.loops.get(bi),
+            Some(Some(Loop {
+                bounds: Bounds::Pairs(_),
+                ..
+            }))
+        );
+        if ranges.is_empty() && !pairs {
             return;
         }
-        if !matches!(self.loops.get(bi), Some(Some(_))) {
+        if pairs || !matches!(self.loops.get(bi), Some(Some(_))) {
             if !self.r.entries.contains(&(b.pc, bi as B)) {
                 return;
             }
-            let mut ok = "true".to_string();
+            let mut ok = if pairs {
+                format!("%b{bi}_pairok1")
+            } else {
+                "true".to_string()
+            };
             for (&k, &(lo, hi, _)) in &ranges {
                 let (lo, hi) = (lo.min(0), hi.max(0));
                 let name = format!("%b{bi}_base{k}");
@@ -2021,7 +2321,13 @@ impl Lx<'_> {
     /// Keep the short scalar operand names stable in unchanged modules.
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
-        if self.linear_bases != 0
+        if let Some(&(k, offset)) = self.rows.get(&addr) {
+            let _ = writeln!(
+                self.body,
+                "  {me}{ptr} = getelementptr i8, ptr %b{}_row{k}, i64 {offset}",
+                self.bi
+            );
+        } else if self.linear_bases != 0
             && let Some((k, offset)) = self
                 .counted()
                 .and_then(|c| c.pointer(addr))

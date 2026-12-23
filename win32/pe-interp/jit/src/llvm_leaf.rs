@@ -55,6 +55,69 @@ fn float_sum(ops: &[Op], bi: usize) -> bool {
             .any(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 0, _))))
 }
 
+/// A short loop that repeatedly spills its x87 accumulator. All exits
+/// are returns and neither a call nor a helper can observe the frame.
+pub(super) fn accumulator(r: &Region) -> bool {
+    vec_mask(r) == TC_X87
+        && r.blocks.len() <= 4
+        && r.blocks
+            .iter()
+            .enumerate()
+            .any(|(i, b)| x87win::sum_loop(&b.ops, i) || float_sum(&b.ops, i))
+        && eligible(r)
+}
+
+// TOP uses a target-sized slot. Leave room for a 64-bit pointer even
+// when emitting the same module for a 32-bit target.
+pub(super) const FRAME_SIZE: u32 = TC_FPU_TOP + 8 + 4;
+
+/// Passing the hot alloca to a cold noinline body prevents SROA from
+/// promoting even the slots used only on the hot edge. Materialize a
+/// separate frame on guard misses. Copy just the fields visible to the
+/// leaf, including all eight physical FP values on a mid-loop resume.
+pub(super) fn isolated_windows(pc: u32) -> String {
+    let mut out = format!(
+        "define internal i64 @t_{pc:x}_windows(ptr %st, ptr %mem, i32 %pc) alwaysinline {{
+entry:
+  %shadow = alloca [{FRAME_SIZE} x i8], align 8\n"
+    );
+    // Flags, ST and the low word of TOP are contiguous. FCC follows the
+    // *pointer-sized* TOP slot, so handle FCC/FCW as a distinct pair.
+    const _: () = assert!(S_FLAGS + 4 == TC_FPU_ST && TC_FPU_ST + 64 == TC_FPU_TOP);
+    for base in ["st", "shadow"] {
+        let _ = writeln!(
+            out,
+            "  %{base}_flags = getelementptr i8, ptr %{base}, i64 {S_FLAGS}
+  %{base}_top = getelementptr i8, ptr %{base}, i64 {TC_FPU_TOP}
+  %{base}_fcc = getelementptr ptr, ptr %{base}_top, i32 1"
+        );
+    }
+    for (src, dst) in [("st", "shadow"), ("shadow", "st")] {
+        if src == "shadow" {
+            let _ = writeln!(
+                out,
+                "  %r = call i64 @t_{pc:x}_resume(ptr %shadow, ptr %mem, i32 %pc)"
+            );
+        }
+        for (field, ty) in [
+            ("", "[8 x i32]"),
+            ("_flags", "<{ i32, [8 x double], i32 }>"),
+            ("_fcc", "i32"),
+        ] {
+            let _ = writeln!(
+                out,
+                "  %{src}{field}_v = load {ty}, ptr %{src}{field}, align 4, !tbaa !2
+  store {ty} %{src}{field}_v, ptr %{dst}{field}, align 4, !tbaa !2"
+            );
+        }
+    }
+    let _ = write!(
+        out,
+        "  ret i64 %r\n}}\ndefine internal i64 @t_{pc:x}_resume(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{"
+    );
+    out
+}
+
 /// A normal entry to this function has no possible result except EXIT_RET.
 /// In particular, reject guard exits, polls, traps, nested calls, counting
 /// and helpers that could observe the Context. The scalar x87 rounding
@@ -119,6 +182,95 @@ fn return_body(r: &Region, integer: bool) -> bool {
         }
     }
     returns
+}
+
+/// Saving two consecutive registers in reverse order on the stack often
+/// makes SLP load the pair as one i64. A caller publishing each i32
+/// independently then blocks store forwarding on almost every iteration.
+/// This is only a profitability test. All guest reads and writes remain.
+fn saves_pair(b: &Block) -> bool {
+    let mut first = None;
+    for op in &b.ops {
+        if matches!(op, Op::BrIf(..)) {
+            break;
+        }
+        let Op::Store { size: 4, addr, val } = *op else {
+            continue;
+        };
+        let Op::Param(reg @ 0..=5) = b.ops[val as usize] else {
+            continue;
+        };
+        let (base, off) = ranges::base_offset(&b.ops, addr);
+        if reg % 2 != 0 && first == Some((reg, base, off)) {
+            return true;
+        }
+        if matches!(b.ops[base as usize], Op::Param(P_ESP))
+            || matches!(b.ops[base as usize], Op::Bin(Bin::And, sp, mask)
+                if matches!(ranges::displacement(&b.ops, sp), Some((P_ESP, _)))
+                    && matches!(b.ops[mask as usize], Op::Const(k) if k.wrapping_neg().is_power_of_two()))
+        {
+            first = Some((reg + 1, base, off.wrapping_sub(4)));
+        }
+    }
+    false
+}
+
+/// Inline just the fixed entry of a branchy x87 leaf at one primary loop
+/// call. Keep the ordinary depth, interrupt and return-PC checks. Limit
+/// expansion to one call site, and leave all cold bodies out of line.
+pub(super) fn loop_primary<'a>(
+    links: Links<'a>,
+    leaves: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+) -> Option<(&'a Region, x87win::Fixed)> {
+    let caller = links.caller?;
+    if caller.split || links.sites.is_some() || caller.blocks.len() > 24 || vec_mask(caller) != 0 {
+        return None;
+    }
+    for (i, b) in caller.blocks.iter().enumerate() {
+        let Some(Op::Call(c)) = b.ops.last() else {
+            continue;
+        };
+        let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+            continue;
+        };
+        if !c.flags_dead || c.cont.is_none() || caller.pc == pc
+            || !links.dead_returns?.contains(&pc)
+            || links.signatures?.contains_key(&pc) || links.summaries?.contains_key(&pc)
+            || leaves.iter().any(|l| l.pc == pc)
+            || resolve(pc) != Some(format!("tcc_{pc:x}"))
+            || caller.blocks.iter().enumerate().any(|(j, o)| j != i
+                && matches!(o.ops.last(), Some(Op::Call(d)) if matches!(o.ops[d.exit.pc as usize], Op::Const(t) if t == pc)))
+            || !caller.blocks[i..].iter().flat_map(|b| &b.ops).any(|op|
+                matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                    if e.to as usize <= i && e.poll.is_none()))
+        {
+            continue;
+        }
+        let Some(&r) = links.by_pc?.get(&pc) else {
+            continue;
+        };
+        if r.split
+            || r.pc != pc
+            || !(9..=32).contains(&r.blocks.len())
+            || !r.entries.iter().any(|&(p, _)| p == pc)
+            || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 1536
+            || vec_mask(r) != TC_X87
+            || !return_body(r, false)
+        {
+            continue;
+        }
+        if let Some(plan) = x87win::fixed_stack(r, &[])
+            && !plan.relative()
+            && !plan.directed
+            && !plan.transfer_call
+            && !plan.serial_only()
+            && saves_pair(&r.blocks[plan.entry])
+        {
+            return Some((r, plan));
+        }
+    }
+    None
 }
 
 const GUARDED_BLOCKS: usize = 10;
@@ -686,16 +838,7 @@ pub(super) fn select<'a>(
         // accumulator. Expose the caller's addresses to its range guards
         // even if another helper has already used the large-clone slot.
         let math_site = !exact && n == 1 && looped && caller.blocks.len() <= 48;
-        if math_site
-            && cost <= 256
-            && r.blocks.len() <= 4
-            && vec_mask(r) == TC_X87
-            && r.blocks
-                .iter()
-                .enumerate()
-                .any(|(i, b)| x87win::sum_loop(&b.ops, i) || float_sum(&b.ops, i))
-            && eligible(r)
-        {
+        if math_site && cost <= 256 && accumulator(r) {
             candidates.push((n, cost, true, r));
             continue;
         }
@@ -1108,6 +1251,9 @@ impl Lx<'_> {
                 debug_assert!(!self.private_regs);
                 format!("@t_{pc:x}_windows(ptr %st, ptr %mem, i32 {pc})")
             }
+            Some(ret) if self.loop_primary == Some(pc) && !leaf && !self.private_regs => {
+                format!("@tcip_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 {ret})")
+            }
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
         };
@@ -1328,7 +1474,8 @@ impl Lx<'_> {
 /// after the PHIs. LLVM can now sink it to a failed call or divide guard.
 pub(super) struct LateFlags {
     pub(super) returning: bool,
-    edge: String,
+    // The original edge and any copies of the same callback latch.
+    edges: Vec<(String, String)>,
     source: usize,
     input: Option<String>,
     masked: Option<String>,
@@ -1362,12 +1509,9 @@ impl LateFlags {
         let mut raw = Vec::new();
         let mut edges = Vec::new();
         for (from, args) in inc {
-            let replay = from == &self.edge;
-            let value = if replay {
-                format!("%b{}_p{P_FLAGS}", self.source)
-            } else {
-                args[P_FLAGS as usize].clone()
-            };
+            let saved = self.edges.iter().find(|(edge, _)| edge == from);
+            let replay = saved.is_some();
+            let value = saved.map_or(&args[P_FLAGS as usize], |(_, v)| v);
             raw.push(format!("[ {value}, %{from} ]"));
             edges.push(format!("[ {replay}, %{from} ]"));
         }
@@ -1381,7 +1525,7 @@ impl LateFlags {
             let args = inc
                 .iter()
                 .map(|(from, args)| {
-                    let v = if from == &self.edge {
+                    let v = if self.edges.iter().any(|(edge, _)| edge == from) {
                         masked
                     } else {
                         &args[P_FLAGS as usize]
@@ -1395,7 +1539,7 @@ impl LateFlags {
             let args = inc
                 .iter()
                 .map(|(from, _)| {
-                    let v = if from == &self.edge {
+                    let v = if self.edges.iter().any(|(edge, _)| edge == from) {
                         input.as_str()
                     } else {
                         "0"
@@ -1493,6 +1637,27 @@ impl Lx<'_> {
         // private callback loop executes its latch on every iteration.
         // Keep the preheader plan unless the latch also passes replay.
         let latch = self.private_callbacks.get(to).copied().flatten() == Some(self.bi as B);
+        let bi = self.bi;
+        let suffix = if latch && self.fast.len() == self.r.blocks[bi].ops.len() {
+            self.fast_suffix.unwrap_or("")
+        } else {
+            ""
+        };
+        let raw = || format!("%b{bi}_p{P_FLAGS}{suffix}");
+        // Share the expression only for genuine copies of the same
+        // backedge. Each copy supplies its own unmodified input flags.
+        if latch
+            && e.poll.is_none()
+            && e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned())
+            && let Some(plan) = self.late.get_mut(&to)
+            && plan.source == self.bi
+            && plan.back.args == e.args
+            && plan.input.is_none()
+            && plan.masked.is_none()
+        {
+            plan.edges.push((self.cur.clone(), raw()));
+            return;
+        }
         if self.tail.is_some()
             || e.poll.is_some()
             || self
@@ -1508,9 +1673,18 @@ impl Lx<'_> {
         // Other entries and alternate predecessors supply a full word.
         let returning = to > self.bi
             && self.guarded_return
-            && self.integer_leaf
             && self.r.blocks.len() >= 3
-            && returns_flags(target);
+            && returns_flags(target)
+            // A guarded integer helper often branches straight to RET
+            // after a test. Rebuild its flags on a redirect. Avoid
+            // selecting an unconditional join after the nested call,
+            // which would only move work off the slow path.
+            && (self.integer_leaf
+                || guarded(self.r)
+                    && self.r.blocks[self.bi]
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::BrIf(..))));
         // A forward call can need incoming flags only on a depth
         // failure or a miss in the dispatch cache.
         let forward = to > self.bi && self.late_call_flags.get(to) == Some(&true);
@@ -1567,7 +1741,7 @@ impl Lx<'_> {
                 to,
                 LateFlags {
                     returning,
-                    edge: self.cur.clone(),
+                    edges: vec![(self.cur.clone(), raw())],
                     source: self.bi,
                     input: input.map(|v| self.val(v)),
                     masked,
