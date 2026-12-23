@@ -1370,10 +1370,7 @@ heap.rs::FreeList::add_segment::arith::(size-(start-addr)) 1
 heap.rs::FreeList::add_segment::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
 heap.rs::FreeList::add_segment::arith::self.size+=size 1
 heap.rs::FreeList::alloc::arith::(size-4-requested) 1
-heap.rs::FreeList::alloc::arith::addr+4 2
-heap.rs::FreeList::alloc::arith::addr+size 1
-heap.rs::FreeList::alloc::arith::free.addr+=size 1
-heap.rs::FreeList::alloc::index::self.nodes[i] 1
+heap.rs::FreeList::alloc::arith::addr+4 1
 heap.rs::FreeList::free::arith::addr-4 1
 heap.rs::FreeList::new::arith::(size-(start-addr)) 1
 heap.rs::FreeList::new::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
@@ -1402,7 +1399,6 @@ heap.rs::Heap::shrink::arith::old_block-new_block 1
 heap.rs::Heap::shrink::arith::tail+4 1
 heap.rs::Heap::size::arith::(header&!SLACK)-4-(header&SLACK) 1
 heap.rs::Heap::size::arith::addr-4 1
-heap.rs::Heap::stats::arith::f.nodes.iter().map(|n|n.size).sum::<u32>()+f.bins.iter().map(|(s,v)|s*v.len()asu32).sum::<u32>() 1
 heap.rs::Heap::stats::arith::f.size+self.big_blocks().1 1
 heap.rs::pool_give::arith::i+1 4
 heap.rs::pool_give::arith::i-1 2
