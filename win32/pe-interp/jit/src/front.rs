@@ -7241,6 +7241,40 @@ pub mod tcfn {
         v
     }
 
+    /// What `form` refuses a function for when two of its pieces start at one address and
+    /// aren't the same code.
+    const TWICE: &str = "block twice";
+
+    /// The piece of one of tc's blocks that starts at `pc`, `f.instrs[from..]`, ending with
+    /// `end`: a block of the function. tc's blocks may overlap (one decoded from the middle of
+    /// another's instruction, a false entry a scan found, falls back into step with it), and
+    /// each is split after its calls, so two of them can each hold a piece starting at the
+    /// same address. Both were decoded from the same bytes there, so they are the same code as
+    /// far as the shorter goes, and where one stops first it falls through to the block that
+    /// holds the rest: the function keeps the first and drops this one. Err: the two differ
+    /// in their first instruction (none: the piece is only a trap's stop), which decoding the
+    /// same bytes can't give.
+    fn piece(f: &mut Formed, pc: u32, from: usize, end: End) -> Result<(), ()> {
+        if let Some(&k) = f.index.get(&(pc, 0)) {
+            let first = |from: usize, to: usize| f.instrs[from..to].first().map(|i| (i.ip32(), *i));
+            let kept = &f.blocks[k];
+            if first(kept.from, kept.to) != first(from, f.instrs.len()) {
+                return Err(());
+            }
+            f.instrs.truncate(from);
+            return Ok(());
+        }
+        f.index.insert((pc, 0), f.blocks.len());
+        f.blocks.push(SBlock {
+            pc,
+            frame: 0,
+            from,
+            to: f.instrs.len(),
+            end,
+        });
+        Ok(())
+    }
+
     /// The function at `entry` from its blocks (start address, instructions; the entry's block
     /// first is not required). A block runs on past calls (tc's builtin calls): it is split
     /// after each, the next instruction starting a block of its own. All or nothing: Err names
@@ -7288,16 +7322,7 @@ pub mod tcfn {
                     // resume, starts a block. (An EXIT_NEXT at the trap would have the
                     // interpreter step it, or, at the start of one of tc's blocks, a dispatch
                     // entry of this function, come straight back.)
-                    if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
-                    }
-                    f.blocks.push(SBlock {
-                        pc: at,
-                        frame: 0,
-                        from,
-                        to: f.instrs.len(),
-                        end: End::Gap(i.ip32()),
-                    });
+                    piece(&mut f, at, from, End::Gap(i.ip32())).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
                     continue;
@@ -7310,28 +7335,12 @@ pub mod tcfn {
                     // A block of its own, looping on itself (End::Rep); the block so far falls
                     // into it, the code after it starts another.
                     if at != i.ip32() {
-                        if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                            return Err(reject(i, "block twice"));
-                        }
-                        f.blocks.push(SBlock {
-                            pc: at,
-                            frame: 0,
-                            from,
-                            to: f.instrs.len(),
-                            end: End::Stop(i.ip32()),
-                        });
+                        piece(&mut f, at, from, End::Stop(i.ip32()))
+                            .map_err(|()| reject(i, TWICE))?;
                     }
-                    if f.index.insert((i.ip32(), 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
-                    }
+                    let rep = f.instrs.len();
                     f.instrs.push(*i);
-                    f.blocks.push(SBlock {
-                        pc: i.ip32(),
-                        frame: 0,
-                        from: f.instrs.len() - 1,
-                        to: f.instrs.len(),
-                        end: End::Rep,
-                    });
+                    piece(&mut f, i.ip32(), rep, End::Rep).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
                     continue;
@@ -7348,16 +7357,7 @@ pub mod tcfn {
                     Some(Ok(e)) => e,
                 };
                 f.instrs.push(*i);
-                if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                    return Err(reject(i, "block twice"));
-                }
-                f.blocks.push(SBlock {
-                    pc: at,
-                    frame: 0,
-                    from,
-                    to: f.instrs.len(),
-                    end,
-                });
+                piece(&mut f, at, from, end).map_err(|()| reject(i, TWICE))?;
                 at = i.next_ip32();
                 from = f.instrs.len();
                 if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) {
@@ -7367,16 +7367,7 @@ pub mod tcfn {
             if from < f.instrs.len() {
                 // Falls through to the next block.
                 let next = f.instrs.last().map_or(at, |l| l.next_ip32());
-                if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                    return Err(reject(&ins[0], "block twice"));
-                }
-                f.blocks.push(SBlock {
-                    pc: at,
-                    frame: 0,
-                    from,
-                    to: f.instrs.len(),
-                    end: End::Stop(next),
-                });
+                piece(&mut f, at, from, End::Stop(next)).map_err(|()| reject(&ins[0], TWICE))?;
             }
         }
         if f.blocks.first().is_none_or(|b| b.pc != entry) {
