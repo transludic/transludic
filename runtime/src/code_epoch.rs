@@ -32,12 +32,32 @@
 //! on and off: so a change of it moves the epoch (`moved`), and the JIT checks every entry while
 //! it is on (theseus-jit `entry_code_ok`), with nothing recorded that a suppressed bump could
 //! leave matching.
+//!
+//! Until something reads it (`get`) it doesn't move either: a program of translated code only,
+//! which has no JIT, would pay a locked add at every builtin's return for a count nobody
+//! compares. Why no reader misses a change it saw before:
+//! - A reader records an epoch only after a `get`, and the first `get` turns the bumps on
+//!   before it loads the count, so no recorded value is older than a bump that was left out.
+//! - Every bump is made by a guest thread (the list above; no host thread bumps). With turns, a
+//!   guest thread that is between a write and its bump while another thread reads for the first
+//!   time has handed the turn over inside its builtin (a wait). The hand-over orders the two
+//!   threads both ways: the reader's comparison of the code, which follows its `get`
+//!   (theseus-jit `entry_code_ok`: "the epoch first"), sees the write; and the writer, back
+//!   with the turn, sees the bumps turned on and moves the epoch at its builtin's return, so
+//!   the reader compares once more, as it did before.
+//! - In parallel the epoch isn't used (above), and a change of mode always moves it.
+//!
+//! What this would not cover is a writer running beside the first reader with no hand-over
+//! between them (its check of "has anyone read" could pass its own buffered write): a host
+//! thread writing code, which nothing above covers either.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Something has read the epoch (`get`): from then on the bumps move it. Never cleared.
+static READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What moved the epoch (`counts`).
 #[derive(Clone, Copy, Debug)]
@@ -64,9 +84,30 @@ pub const SITES: [&str; 7] = [
 
 static BY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// The current epoch.
+/// The current epoch. The first call turns the bumps on (the module's note).
 #[inline(always)]
 pub fn get() -> u64 {
+    if !READ.load(Relaxed) {
+        first_read();
+    }
+    EPOCH.load(Acquire)
+}
+
+#[cold]
+#[inline(never)]
+fn first_read() {
+    READ.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the bumps move the epoch yet (tests).
+#[cfg(test)]
+pub(crate) fn read() -> bool {
+    READ.load(Relaxed)
+}
+
+/// The count itself, without turning the bumps on (tests).
+#[cfg(test)]
+pub(crate) fn raw() -> u64 {
     EPOCH.load(Acquire)
 }
 
@@ -76,7 +117,7 @@ pub fn get() -> u64 {
 /// bumped epoch sees the writes made before the bump.
 #[inline(always)]
 pub fn bump(site: Site) {
-    if crate::interrupt::atomic_locked() {
+    if !READ.load(Relaxed) || crate::interrupt::atomic_locked() {
         return;
     }
     EPOCH.fetch_add(1, Release);
