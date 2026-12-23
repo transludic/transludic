@@ -8110,3 +8110,138 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
         }
     }
 }
+
+#[test]
+fn tc_inline_callback_wrapper() {
+    let _serial = crate::tests_exec::serial();
+    const WRAP: u32 = CODE + SPAN;
+    const FIRST: u32 = WRAP + SPAN;
+    const SECOND: u32 = FIRST + SPAN;
+    let caller = b(|a| {
+        for _ in 0..2 {
+            a.push(ebx)?;
+            a.push(edx)?;
+            a.stc()?;
+            a.call(WRAP as u64)?;
+            a.add(esp, 8)?;
+        }
+        a.ret()
+    });
+    let wrapper = b(|a| {
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.push(ecx)?;
+        a.push(7)?;
+        a.stc()?;
+        a.call(dword_ptr(DATA))?;
+        a.add(esp, 12)?;
+        a.ret()
+    });
+    let first = b(|a| {
+        let mut done = a.create_label();
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(esp + 8))?;
+        a.add(eax, dword_ptr(esp + 12))?;
+        a.mov(dword_ptr(DATA + 4), eax)?;
+        // The next wrapper invocation must fetch the new target.
+        a.mov(dword_ptr(DATA), SECOND)?;
+        a.test(edi, edi)?;
+        a.jz(done)?;
+        a.mov(dword_ptr(esp + ebp), edi)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let second = b(|a| {
+        a.xor(eax, dword_ptr(DATA + 4))?;
+        a.mov(dword_ptr(DATA + 8), eax)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [
+        (CODE, &caller),
+        (WRAP, &wrapper),
+        (FIRST, &first),
+        (SECOND, &second),
+    ] {
+        for (i, byte) in assemble(body, pc, "tc_inline_callback_wrapper")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + i as u32, byte);
+        }
+    }
+    let root = lower_leaf(CODE, caller);
+    let mut wrapper = lower_leaf(WRAP, wrapper);
+    let emit = |w: &ir::Region| {
+        llvm::module_tc_linked(
+            &root,
+            &[(WRAP, w)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&wrapper);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i32 @tcir_dispatch("));
+    wrapper.split = true;
+    assert!(!emit(&wrapper).contains("define internal i64 @t_1200("));
+
+    // Observe the wrapper's depth at dispatch. Use the interpreter as
+    // the dispatched target, with the same limit as translated calls.
+    let dispatch = stubs(&Default::default())
+        .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
+        + r#"
+define i32 @tcir_dispatch(ptr %st, i32 %e) {
+  %off = load i64, ptr @tcir_depth_off
+  %p = getelementptr i8, ptr %st, i64 %off
+  %depth = load i32, ptr %p
+  store i32 %depth, ptr @tcx_spins
+  %limit = load i32, ptr @tcx_limit
+  %blocked = icmp uge i32 %depth, %limit
+  br i1 %blocked, label %leave, label %run
+leave:
+  ret i32 %e
+run:
+  %pc = call i32 @cb_interpret(ptr %st, i32 %e)
+  ret i32 %pc
+}
+"#;
+    let Some(m) = load(&ll, &dispatch, "tc_inline_callback_wrapper", &[CODE]) else {
+        return;
+    };
+    for (limit, to, offset, stop) in [
+        (5, 0, 0, DONE),
+        (4, 0, 0, FIRST),
+        (3, 0, 0, WRAP),
+        (5, DATA, 0, DATA),
+        (5, DATA, 16, DATA),
+    ] {
+        for k in 0..16 {
+            let reset = |ctx: &mut Context| {
+                init(ctx, k);
+                ctx.cpu.regs.edi = to;
+                ctx.cpu.regs.ebp = offset;
+                ctx.memory.write::<u32>(DATA, FIRST);
+                ctx.depth = 3;
+                ctx.unwinding = false;
+            };
+            unsafe {
+                *m.limit = limit;
+                *m.spins = 0;
+                *m.parallel = (k % 2) as u8;
+            }
+            reset(&mut ctx);
+            let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            let got = out(&ctx, ret);
+            assert_eq!((ret, ctx.depth, ctx.unwinding), (stop, 3, stop != DONE));
+            assert_eq!(unsafe { *m.spins }, if stop == WRAP { 0 } else { 4 });
+            reset(&mut ctx);
+            let ret = interp_until(&mut ctx, CODE, 1000, Some(stop)).unwrap();
+            let bad = diff(&got, &out(&ctx, ret), !0);
+            assert!(bad.is_empty(), "{limit} {offset} {k}: {bad:?}");
+        }
+    }
+}

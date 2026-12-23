@@ -148,10 +148,10 @@ pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
     call && returns
 }
 
-/// A straight-line wrapper has a single direct call and a continuation
+/// A straight-line wrapper has a single call and a continuation
 /// ending in RET. Unlike a guarded helper this frame is always counted
 /// in the Context depth when we inline it.
-fn wrapper_target(r: &Region) -> Option<u32> {
+fn wrapper_operand(r: &Region) -> Option<&Op> {
     let [body, ret] = r.blocks.as_slice() else {
         return None;
     };
@@ -161,22 +161,26 @@ fn wrapper_target(r: &Region) -> Option<u32> {
     let (Op::Br(Target::Out(x)), suffix) = ret.ops.split_last()? else {
         return None;
     };
-    let Op::Const(pc) = body.ops[c.exit.pc as usize] else {
-        return None;
-    };
     (!r.split
         && r.entries.contains(&(r.pc, 0))
         && c.cont == Some(1)
         && x.kind == EXIT_RET
         && prefix.iter().chain(suffix).all(scalar))
-    .then_some(pc)
+    .then_some(&body.ops[c.exit.pc as usize])
+}
+
+fn wrapper_target(r: &Region) -> Option<u32> {
+    match wrapper_operand(r)? {
+        Op::Const(pc) => Some(*pc),
+        _ => None,
+    }
 }
 
 /// The wrapper reloads dword arguments freshly pushed by its caller,
 /// then pushes them again. Inlining keeps the two address calculations
 /// visible to LLVM, which can forward the actual values across the call.
 /// This is a cost estimate only. Guest stores and both depth checks remain.
-fn stack_arguments(r: &Region, caller: &Block) -> bool {
+fn stack_arguments(r: &Region, caller: &Block, minimum: usize) -> bool {
     let ops = &caller.ops;
     let Some(Op::Call(c)) = ops.last() else {
         return false;
@@ -208,7 +212,7 @@ fn stack_arguments(r: &Region, caller: &Block) -> bool {
             forwarded.insert(n);
         }
     }
-    forwarded.len() >= 4
+    forwarded.len() >= minimum
 }
 
 /// Inline short wrapper chains under a combined operation budget. A
@@ -312,6 +316,24 @@ pub(super) fn select<'a>(
         {
             extra.push((n, cost, r));
         }
+        // A small forwarding wrapper may dispatch through a global
+        // function pointer. Clone only the wrapper. Its ordinary frame
+        // stays live across dispatch, and every execution still reads
+        // the guest pointer and handles redirects through the runtime.
+        if !caller.split
+            && (n > 1 || caller.blocks.len() <= 8)
+            && n <= 8
+            && cost <= 96
+            && vec_mask(r) == 0
+            && matches!(wrapper_operand(r), Some(Op::Load { size: 4, addr, .. })
+                if matches!(r.blocks[0].ops[*addr as usize], Op::Const(_)))
+            && blocks.iter().all(|&i| {
+                matches!(caller.blocks[i].ops.last(), Some(Op::Call(c)) if c.cont.is_some())
+                    && stack_arguments(r, &caller.blocks[i], 2)
+            })
+        {
+            extra.push((n, cost, r));
+        }
         if single_call {
             continue;
         }
@@ -357,7 +379,7 @@ pub(super) fn select<'a>(
             && wrapper_target(r).is_some_and(|child| child != pc && child != caller.pc)
             && blocks
                 .iter()
-                .any(|&i| stack_arguments(r, &caller.blocks[i]))
+                .any(|&i| stack_arguments(r, &caller.blocks[i], 4))
         {
             forwarding = Some(r);
         }
