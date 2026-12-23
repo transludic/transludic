@@ -4676,7 +4676,8 @@ fn tc_inline_leaf() {
             // Specialize the scratch PC to 11 even for a caller whose PC is
             // 10. Both satisfy the f64 guard. The scratch word must never
             // replace the caller's actual precision on return.
-            let specialized = ll.replace("fpmask, 512", "fpmask, 768");
+            let packed = |cw: u32| format!("fpmask, {}", cw << 16);
+            let specialized = ll.replace(&packed(0x0200), &packed(0x0300));
             assert_ne!(specialized, ll);
             let ll = specialized;
             let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_math", &[CODE]) else {
@@ -7965,6 +7966,15 @@ fn tc_signed_after_add_constant() {
 
 #[test]
 fn tc_x87_leaf_top() {
+    check_x87_leaf_top(false);
+}
+
+#[test]
+fn tc_x87_leaf_divide() {
+    check_x87_leaf_top(true);
+}
+
+fn check_x87_leaf_top(arithmetic: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
@@ -7991,12 +8001,23 @@ fn tc_x87_leaf_top() {
         a.fstp(qword_ptr(DATA + 16))?;
         a.ret()
     });
-    let helper = b(|a| {
+    let helper = b(move |a| {
         let mut pop = a.create_label();
+        if arithmetic {
+            // Touch a stale slot below the caller's maximum depth
+            // before returning an integer result in a register.
+            a.fld(st0)?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fistp(qword_ptr(DATA + 32))?;
+            a.mov(eax, dword_ptr(DATA + 32))?;
+        }
         a.fcom(qword_ptr(DATA))?;
         a.test(edi, edi)?;
         a.jnz(pop)?;
         a.mov(dword_ptr(esp), DONE)?;
+        if arithmetic {
+            a.fchs()?;
+        }
         a.set_label(&mut pop)?;
         a.fstp(qword_ptr(DATA + 24))?;
         a.ret()
@@ -8023,6 +8044,8 @@ fn tc_x87_leaf_top() {
         2
     );
     assert!(ll.contains("div_resume"));
+    let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
+    assert_eq!(ll.matches(&private).count(), if arithmetic { 2 } else { 0 });
     // A divide block must be straight-line integer code ending at
     // a valid entry. Keep the unrelated call continuations intact.
     let mut missing = regions[0].clone();
@@ -8037,6 +8060,27 @@ fn tc_x87_leaf_top() {
     let to = edge.to;
     missing.entries.retain(|&(_, id)| id != to);
     assert!(!emit(&missing).contains("div_resume"));
+    if arithmetic {
+        assert!(ll.contains("!range !{i16 0, i16 1, i16 512, i16 513}"));
+        // A raw saved register can be stale after a private call.
+        // A second use outside the guarded select rejects forwarding.
+        let mut observer = regions[0].clone();
+        let b = observer
+            .blocks
+            .iter_mut()
+            .find(|b| b.ops.iter().any(|op| matches!(op, ir::Op::DivError { .. })))
+            .unwrap();
+        let reload = b
+            .ops
+            .iter()
+            .position(|op| matches!(op, ir::Op::LoadState(_)))
+            .unwrap();
+        let Some(ir::Op::Br(ir::Target::Block(e))) = b.ops.last_mut() else {
+            unreachable!()
+        };
+        e.args[0] = reload as ir::V;
+        assert!(!emit(&observer).contains(&private));
+    }
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_leaf_top", &[CODE]) else {
         return;
     };
@@ -8050,7 +8094,13 @@ fn tc_x87_leaf_top() {
         (DivMode::Default, 0, 3, false, HELPER, 0),
     ] {
         unsafe { *m.limit = limit };
-        for (pc, cw) in [(CODE, 0x027f), (side, 0x027f), (CODE, 0x0f7f)] {
+        for (pc, cw) in [
+            (CODE, 0x027f),
+            (side, 0x027f),
+            (CODE, 0x0f7f),
+            (CODE, 0x007f),
+            (CODE, 0x037f),
+        ] {
             let reset = |ctx: &mut Context| {
                 init(ctx, 0);
                 ctx.cpu.fpu.control = cw;

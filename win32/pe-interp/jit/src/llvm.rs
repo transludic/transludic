@@ -2382,7 +2382,9 @@ impl Lx<'_> {
             && self.tail.is_none();
         let arithmetic = self.forward_arithmetic
             && c.cont.is_some()
-            && inline.is_some_and(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
+            && inline.is_some_and(|l| {
+                leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+            });
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let defer = self.vmask != 0 && (integer || callback || arithmetic || fast.is_some());
         let conditional = self.vmask == 0
@@ -3056,24 +3058,23 @@ fn copy_cc_cw(out: &mut String, mask: u32, into: bool, tag: &str, private: bool)
   {x}lo = and i32 {x}a, 65535
   {x}b = load i32, ptr {x}cw, align 4, !tbaa !2"
         );
-        // The fixed arithmetic caller checked these bits on entry and
-        // after every call. Expose that fact to its inlined leaf.
-        let cw = if private && mask & TC_CHECK_CW != 0 {
+        // Specialize the checked bits after packing. LLVM loses the
+        // upper bound on FCC through long runs of loop PHIs. Keeping
+        // the mask here lets it fold the inlined leaf's second guard.
+        let _ = writeln!(out, "  {x}hi = shl i32 {x}b, 16");
+        if private && mask & TC_CHECK_CW != 0 {
+            let keep = !(0x0e00i32 << 16);
+            let nearest = 0x0200i32 << 16;
             let _ = writeln!(
                 out,
-                "  {x}mask = and i32 {x}b, -3585
-  {x}checked = or i32 {x}mask, 512"
+                "  {x}packed = or i32 {x}hi, {x}lo
+  {x}mask = and i32 {x}packed, {keep}
+  {x} = or i32 {x}mask, {nearest}"
             );
-            "checked"
         } else {
-            "b"
-        };
-        let _ = writeln!(
-            out,
-            "  {x}hi = shl i32 {x}{cw}, 16
-  {x} = or i32 {x}hi, {x}lo
-  store i32 {x}, ptr {pair}, align 4, !tbaa !2"
-        );
+            let _ = writeln!(out, "  {x} = or i32 {x}hi, {x}lo");
+        }
+        let _ = writeln!(out, "  store i32 {x}, ptr {pair}, align 4, !tbaa !2");
     }
 }
 
@@ -3891,13 +3892,19 @@ fn emit_with<'a>(
         && vec_mask(r) == TC_X87;
     // Like comparison callbacks, a direct arithmetic leaf can use
     // private registers. Require a fixed caller with a CW guard.
-    let arithmetic = sites.is_none()
+    let fixed_caller = sites.is_none()
         && matches!(mode, EntryMode::Fixed(plan, _) if !plan.relative() && !plan.transfer_call)
+        && vec_mask(r) == TC_X87;
+    let popping = fixed_caller
         && leaves
             .iter()
-            .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l))
-        && vec_mask(r) == TC_X87;
-    let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic);
+            .any(|l| leaf::eligible(l) && x87win::popping_leaf(l));
+    let arithmetic = popping
+        || fixed_caller
+            && leaves
+                .iter()
+                .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
+    let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic, popping);
     let arithmetic = arithmetic && !forwarded.is_empty();
     let callbacks = transfer
         && !forwarded.is_empty()
@@ -4035,6 +4042,11 @@ fn emit_with<'a>(
     {
         vmask |= if plan.transfer_call {
             TC_TOP_ONLY
+        } else if arithmetic && popping {
+            // The callee consumes a live operand and can use a deeper
+            // temporary. Keep all eight slots local, even stale slots
+            // inspected by a divide handler or a redirected return.
+            TC_CHECK_CW | (8 << TC_DEPTH)
         } else if arithmetic {
             // The leaf can touch slots below the caller's local depth,
             // including stale popped values. Use the complete CPU stack.
@@ -4148,8 +4160,16 @@ fn emit_with<'a>(
         let control = if plan.comparison || plan.transfer_call {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
+            // The runtime's PC_FORCE is 0 or 0x200 (fpu_pc.rs).
+            // It cannot change RC. An inline leaf whose scratch CW
+            // already sets bit 9 can therefore drop its cold call.
+            let range = if plan.relative() && leaves.iter().any(|l| l.pc == r.pc) {
+                ", !range !{i16 0, i16 1, i16 512, i16 513}"
+            } else {
+                ""
+            };
             format!(
-                "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain"
+                "  %cw_p = getelementptr i8, ptr %vs, i64 {S_FCW}\n  %cw = load i32, ptr %cw_p, align 4\n  %pcf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2{range}\n  %pcg = zext i16 %pcf to i32\n  %cwf = or i32 %cw, %pcg\n  %pc_rc = and i32 %cwf, 3584\n  %plain = icmp eq i32 %pc_rc, 512\n  %initial = and i1 %primary, %valid_top\n  %fixed = and i1 %initial, %plain"
             )
         };
         let mut directed = String::new();

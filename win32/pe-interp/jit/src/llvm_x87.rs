@@ -315,6 +315,21 @@ pub(super) fn arithmetic_leaf(r: &Region) -> bool {
     matches!(r.blocks.as_slice(), [b] if r.slots == 0 && vec_mask(r) == TC_X87 && terminal_arithmetic(&b.ops).is_some())
 }
 
+/// A short arithmetic leaf consumes one x87 argument on every
+/// return. A private copy may see the caller's effective precision
+/// instead of its original control word, so exclude explicit reads.
+pub(super) fn popping_leaf(r: &Region) -> bool {
+    r.slots == 0
+        && vec_mask(r) == TC_X87
+        && !r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::LoadState(S_FCW)))
+        && analyze(r, Vec::new(), &[])
+            .is_some_and(|p| p.upper < 8 && p.delta == Some(1) && !p.comparison)
+}
+
 impl Window {
     // Transfers and comparisons do not consult the guest rounding mode or
     // precision. Keep the stack bounds check, including on side entries.
