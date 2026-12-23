@@ -1,10 +1,24 @@
 # What drives the remaining cycle gaps?
 
-Three engines beat main Rust over the measured runs. Quake assembly has the largest weighted difference, and its image hashes differ across implementations. The most useful comparisons for this engine are controlled changes that preserve its translated output. The scores below show the effect of excluding it.
+Three engines beat main Rust over the measured runs. Quake assembly's image hashes differ across implementations. The most useful comparisons for this engine are controlled changes that preserve its translated output. The matched scores exclude it.
 
 Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
 The [hot-loop comparisons](tcir-gaps/hot-loop-comparisons.md) and [earlier paired trials](tcir-gaps/recent-codegen.md) isolate individual changes.
+
+## Full sweep at 01fca2ff3
+
+Each engine now counts as 20 suite programs. The VC 7.1 target is a startup-adjusted arithmetic mean of 0.98×. This sweep predates the Quake III zero-group shortcut, the register divisor changes and the indexed row update. It covers 132 suite programs and all four engines on one tc revision.
+
+| Reference | Matched, ≥1M cycles | Slower | AM / GM | All positive matched pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 111 | 0 | 0.70771 / 0.66766 | 132 | 5 | 0.72008 / 0.61557 |
+| VC 7.1 | 110 | 48 | 1.11190 / 1.02716 | 132 | 65 | 1.31476 / 1.02022 |
+| Clang 21 | 86 | 62 | 2.12865 / 1.48533 | 106 | 73 | 2.03444 / 1.17553 |
+
+Quake III, Quake C and Doom 3 SIMD took 1.442×, 1.321× and 1.299× VC cycles respectively. The engine controls for VC use X1 CPU 2. The remaining measurements use CPU 3. No Clang whole-engine control matches output. The five Rust losses after startup subtraction were nestedloop (1.533×), GESUMMV (1.396×), revertBits (1.252×), MVT (1.042×) and BiCG (1.010×). Only GESUMMV also lost on whole cycles. The net Rust times for nestedloop and revertBits were just 28,073 and 40,207 cycles.
+
+The [sample data](tcir-gaps/01fca2ff3/samples.tsv), [individual results](tcir-gaps/01fca2ff3/programs.tsv) and [scores](tcir-gaps/01fca2ff3/scores.tsv) include the warmup and the unfiltered comparisons. Run `python3 doc/tcir-gaps/rank.py 01fca2ff3` to reproduce the reports. The snapshot records its own engine weight. Earlier snapshots retain the original weight of 10.
 
 ## Full sweep at eeb5a9cb8 with engines at 37330ce33
 
