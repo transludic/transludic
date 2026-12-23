@@ -1129,7 +1129,17 @@ pub(super) fn split_returns(r: &Region) -> Option<Region> {
 impl Lx<'_> {
     pub(super) fn delay_flags(&mut self, e: &Edge, args: &[String]) {
         let to = e.to as usize;
-        if self.tail.is_some() || self.late.contains_key(&to) || e.poll.is_some() {
+        // The preheader's flags may already have a replay plan, but a
+        // private callback loop executes its latch on every iteration.
+        // Keep the preheader plan unless the latch also passes replay.
+        let latch = self.private_callbacks.get(to).copied().flatten() == Some(self.bi as B);
+        if self.tail.is_some()
+            || e.poll.is_some()
+            || self
+                .late
+                .get(&to)
+                .is_some_and(|plan| !latch || plan.source >= to)
+        {
             return;
         }
         let target = &self.r.blocks[to].ops;
@@ -1161,7 +1171,7 @@ impl Lx<'_> {
             };
             let inline = match target[c.exit.pc as usize] {
                 Op::Const(pc) => self.leaves.iter().any(|l| l.pc == pc && eligible(l)),
-                _ => self.private_callbacks.get(to).copied().flatten() == Some(self.bi as B),
+                _ => latch,
             };
             if !self.can_forward || !inline || !passed_flags(c.exit.state[P_FLAGS as usize]) {
                 return;

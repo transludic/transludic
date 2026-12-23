@@ -7583,6 +7583,11 @@ fn tc_cached_leaf() {
             CODE,
             b(move |a| {
                 let mut again = a.create_label();
+                // Both the initial TEST and the loop's DEC feed the
+                // callback. Replay the latter on a miss or interrupt.
+                let mut done = a.create_label();
+                a.test(esi, esi)?;
+                a.jz(done)?;
                 a.set_label(&mut again)?;
                 if paired {
                     a.push(eax)?;
@@ -7596,6 +7601,7 @@ fn tc_cached_leaf() {
                 a.lea(eax, ptr(eax + 1))?;
                 a.dec(esi)?;
                 a.jnz(again)?;
+                a.set_label(&mut done)?;
                 a.ret()
             }),
         );
@@ -7645,6 +7651,20 @@ fn tc_cached_leaf() {
         );
         ctx.memory.write::<u32>(STACK, DONE);
         ctx.lookup_func(LEAF).unwrap();
+        // A rejected first call sees the preheader flags, including
+        // the sign and parity bits. No decrement has run yet.
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.esi = 0x8000_0003;
+        ctx.memory.write::<u32>(TABLE, LEAF);
+        unsafe { *module.limit = 0 };
+        assert_eq!(
+            runtime::tcir::enter(&mut ctx, CODE, CODE, module.fns[0]),
+            LEAF
+        );
+        assert_eq!(ctx.cpu.flags & mask, Flags::SF | Flags::PF);
+        assert_eq!(ctx.cpu.regs.esp, STACK - if paired { 8 } else { 4 });
+        unsafe { *module.limit = u32::MAX };
         for (middle, end, count) in [(OTHER, DONE, 12), (REDIRECT, DONE - 4, 1)] {
             ctx.unwinding = false;
             ctx.cpu.regs.esp = STACK;
