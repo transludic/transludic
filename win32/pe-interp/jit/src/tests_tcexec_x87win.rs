@@ -3141,9 +3141,10 @@ fn tc_x87_window_single_bounds() {
 
 #[test]
 fn tc_x87_window_chop_live() {
-    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
-    let _pc = crate::tests_exec::pc_scope(false);
-    let (name, body) = case("PC=24, values left on the stack across fldcw", |a| {
+    // Exercise the full direction and precision matrix with and without
+    // enough stack operands. Other tests cover the default PC force.
+    let _pc = crate::tests_exec::pc_scope(true);
+    let (name, body) = case("values left on the stack across fldcw", |a| {
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
         a.fadd(dword_ptr(esi + 4))?;
@@ -3162,12 +3163,12 @@ fn tc_x87_window_chop_live() {
     check_ir(
         "tc_x87_window_chop_live",
         vec![fun(&name, body, vec![])],
-        pairs.len() * 4,
+        pairs.len() * 2 * 16,
         &Hooks {
             prep: &|k, ctx| {
                 let (a, b) = pairs[k % pairs.len()];
                 let f = &mut ctx.cpu.fpu;
-                f.control = [0x0c7f, 0x087f][k / (pairs.len() * 2)];
+                f.control = 0x007f | (((k / (pairs.len() * 2)) as u16) << 8);
                 f.st_top = if k % (pairs.len() * 2) < pairs.len() {
                     6
                 } else {
@@ -3182,6 +3183,9 @@ fn tc_x87_window_chop_live() {
         },
         false,
         |ll| {
+            assert!(ll.contains("%masked = and i32 %dcwf, 3584"));
+            assert!(ll.contains("%fullchop = and i1 %room, %toward"));
+            assert!(ll.contains("br i1 %fullchop, label %chop53, label %other_mode"));
             assert!(ll.contains("%narrow = icmp eq"));
             assert!(ll.contains("inside = icmp ne"));
         },

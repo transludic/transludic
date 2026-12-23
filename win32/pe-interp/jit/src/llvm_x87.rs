@@ -2706,6 +2706,9 @@ impl Lx<'_> {
         let narrow = if single { "try24" } else { "general" };
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
+        // RC=11 with PC=10 or 11 is a single mask test (0xe00). Include
+        // the stack check before entering the specialized path. The GEP
+        // does not assert bounds and no slot is accessed until room holds.
         let _ = writeln!(
             self.body,
             r#"  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2
@@ -2719,10 +2722,15 @@ impl Lx<'_> {
   %adj = sub i32 {top}, {}
   %room = icmp ule i32 %adj, {}
   %use = and i1 %directed, %room
-  br i1 %use, label %precision, label %general
-precision:
   %idx = zext i32 {top} to i64
   %base = getelementptr double, ptr %vst, i64 %idx
+  %masked = and i32 %dcwf, 3584
+  %toward = icmp eq i32 %masked, 3584
+  %fullchop = and i1 %room, %toward
+  br i1 %fullchop, label %chop53, label %other_mode, !prof !5
+other_mode:
+  br i1 %use, label %precision, label %general
+precision:
   %pc = and i32 %mode, 768
   %wide = icmp uge i32 %pc, 512
   br i1 %wide, label %double, label %{narrow}"#,
@@ -2736,11 +2744,8 @@ precision:
             );
         }
         self.label("double".into());
-        // The control word is stable through this straight-line window.
-        // Choose the 53-bit rounding direction once so LLVM can remove
-        // mode-dependent work from every correction and integer conversion.
-        self.body
-            .push_str("  br i1 %ceil, label %ceil53, label %chop53\n");
+        // A wide directed mode that missed the chop guard can only round up.
+        self.body.push_str("  br label %ceil53\n");
         self.label("chop53".into());
         self.directed_copy(w, outputs, &top, Precision::DoubleChop);
         self.label("ceil53".into());
