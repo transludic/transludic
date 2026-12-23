@@ -6442,3 +6442,87 @@ fn tc_merged_return_flags() {
         }
     }
 }
+
+/// The signed conditions after add of a constant, inc and dec as one compare of the first
+/// operand (front.rs `cond`): every size, constants of both signs with each size's most
+/// negative value (whose negation wraps, and which stays on the flags), operands around every
+/// overflow, by setcc and by a branch. The results are folded into ebx.
+#[test]
+fn tc_signed_after_add_constant() {
+    const A: [u32; 12] = [
+        0,
+        1,
+        0x1f,
+        0x20,
+        0x7f,
+        0x80,
+        0xff,
+        0x7fff,
+        0x8000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffe0,
+    ];
+    const K: [i32; 9] = [1, 32, 0x7f, -1, -32, -0x80, 0x7fff, -0x8000, i32::MIN];
+    // (operand, Some(constant) to add or None with inc, dec) per size, ten to a function
+    // (the harness gives each 0x200 bytes).
+    let mut cases = Vec::new();
+    for size in [1u8, 2, 4] {
+        let mut todo: Vec<(u32, Option<i32>, bool)> = Vec::new();
+        for x in A {
+            for k in K {
+                // Constants each size holds: its own most negative value included.
+                let k = match size {
+                    1 if k == i32::MIN => -0x80,
+                    1 if !(-0x80..0x80).contains(&k) => continue,
+                    2 if k == i32::MIN => -0x8000,
+                    2 if !(-0x8000..0x8000).contains(&k) => continue,
+                    _ => k,
+                };
+                todo.push((x, Some(k), false));
+            }
+            todo.push((x, None, true));
+            todo.push((x, None, false));
+        }
+        for (n, part) in todo.chunks(10).enumerate() {
+            let part = part.to_vec();
+            let body = b(move |a| {
+                a.xor(ebx, ebx)?;
+                for &(x, k, inc) in &part {
+                    a.mov(eax, x)?;
+                    match (size, k, inc) {
+                        (1, Some(k), _) => a.add(al, k)?,
+                        (2, Some(k), _) => a.add(ax, k)?,
+                        (_, Some(k), _) => a.add(eax, k)?,
+                        (1, None, true) => a.inc(al)?,
+                        (1, None, false) => a.dec(al)?,
+                        (2, None, true) => a.inc(ax)?,
+                        (2, None, false) => a.dec(ax)?,
+                        (_, None, true) => a.inc(eax)?,
+                        (_, None, false) => a.dec(eax)?,
+                    }
+                    a.setl(dl)?;
+                    a.setge(dh)?;
+                    a.setle(cl)?;
+                    a.setg(ch)?;
+                    let mut skip = a.create_label();
+                    a.jle(skip)?;
+                    a.xor(dl, 0x10)?;
+                    a.set_label(&mut skip)?;
+                    a.imul_3(ebx, ebx, 33)?;
+                    a.movzx(esi, dx)?;
+                    a.add(ebx, esi)?;
+                    a.movzx(esi, cx)?;
+                    a.lea(ebx, dword_ptr(ebx + esi * 4))?;
+                }
+                a.ret()
+            });
+            cases.push(fun(
+                &format!("signed conditions, size {size}, part {n}"),
+                body,
+                vec![],
+            ));
+        }
+    }
+    check("tc_signed_after_add_constant", cases, 2);
+}

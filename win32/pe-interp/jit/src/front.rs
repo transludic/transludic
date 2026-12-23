@@ -4143,7 +4143,8 @@ impl Fe<'_> {
                 (Fk::Sub, C::ae) if !p.keep_cf => return self.bin(Bin::GeU, p.a, p.b),
                 (Fk::Sub, C::be) if !p.keep_cf => return self.bin(Bin::LeU, p.a, p.b),
                 (Fk::Sub, C::a) if !p.keep_cf => return self.bin(Bin::GtU, p.a, p.b),
-                (Fk::Sub, C::l | C::ge | C::le | C::g) if !p.keep_cf => {
+                // dec: the signed conditions don't read CF.
+                (Fk::Sub, C::l | C::ge | C::le | C::g) => {
                     let (a, b) = (sext(self, p.a), sext(self, p.b));
                     let op = match cc {
                         C::l => Bin::LtS,
@@ -4152,6 +4153,25 @@ impl Fe<'_> {
                         _ => Bin::GtS,
                     };
                     return self.bin(op, a, b);
+                }
+                // add (and inc) of a constant k: SF != OF is the sign of the sum taken
+                // without wrapping, so a + k < 0 is a < -k, which no -k but the most negative
+                // value's wraps. LLVM is left with ZF | (a & r) < 0 otherwise.
+                (Fk::Add, C::l | C::ge | C::le | C::g)
+                    if self
+                        .const_of(p.b)
+                        .is_some_and(|k| (k << sh) != 0x8000_0000) =>
+                {
+                    let k = ((self.const_of(p.b).unwrap() << sh) as i32) >> sh;
+                    let a = sext(self, p.a);
+                    let nk = self.c(k.wrapping_neg() as u32);
+                    let op = match cc {
+                        C::l => Bin::LtS,
+                        C::ge => Bin::GeS,
+                        C::le => Bin::LeS,
+                        _ => Bin::GtS,
+                    };
+                    return self.bin(op, a, nk);
                 }
                 (_, C::e) => return self.bin(Bin::Eq, p.r, zero),
                 (_, C::ne) => return self.bin(Bin::Ne, p.r, zero),
