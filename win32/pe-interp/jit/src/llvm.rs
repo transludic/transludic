@@ -55,6 +55,8 @@ mod scan;
 mod shared;
 #[path = "llvm_spill.rs"]
 mod spill;
+#[path = "llvm_trunc.rs"]
+mod trunc;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -4851,6 +4853,12 @@ fn emit_with<'a>(
     } else {
         None
     };
+    let truncate = match mode {
+        EntryMode::Fixed(plan, _) if aligned.is_some() && native_sse && plan.fraction => {
+            trunc::plan(r, plan.entry)
+        }
+        _ => None,
+    };
     let ordered_leaf = links
         .aligned_leaf
         .filter(|&leaf| leaf != r.pc && matches!(mode, EntryMode::OtherEntry { .. }));
@@ -5609,7 +5617,13 @@ windows:"#,
         scratch = lx.scratch;
         *decls = lx.decls;
         late = lx.late;
-        for (k, v) in lx.incoming {
+        for (k, mut v) in lx.incoming {
+            if truncate.as_ref().is_some_and(|p| p.sources.contains(&bi)) {
+                for (_, args) in &mut v {
+                    args[0] = "%trunc_lo".into();
+                    args[2] = "%trunc_hi".into();
+                }
+            }
             incoming.entry(k).or_default().extend(v);
         }
         bodies.push((lx.body, lx.cold_flags));
@@ -5737,6 +5751,15 @@ windows:"#,
         }
         if div_merges.contains(&bi) && !late.contains_key(&bi) {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
+        }
+        if truncate.as_ref().is_some_and(|p| p.entry == bi) {
+            *out += "  %trunc_value = load double, ptr %origin, align 8, !tbaa !2
+  %trunc_vec = insertelement <2 x double> zeroinitializer, double %trunc_value, i32 0
+  %trunc_result = call i64 @llvm.x86.sse2.cvttsd2si64(<2 x double> %trunc_vec)
+  %trunc_lo = trunc i64 %trunc_result to i32
+  %trunc_shift = lshr i64 %trunc_result, 32
+  %trunc_hi = trunc i64 %trunc_shift to i32
+";
         }
         let mut start = 0;
         for (i, &at) in cold_flags.iter().enumerate() {

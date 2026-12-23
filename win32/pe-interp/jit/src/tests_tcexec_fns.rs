@@ -12051,6 +12051,203 @@ fn tc_x87_fraction_leaf() {
     }
 }
 
+fn nearest_integer_helper(residual: i32) -> Asm {
+    b(move |a| {
+        let mut check = a.create_label();
+        let mut positive = a.create_label();
+        let mut subtract = a.create_label();
+        let mut leave = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 32)?;
+        a.and(esp, -16)?;
+        a.fld(st0)?;
+        a.fst(dword_ptr(esp + 24))?;
+        a.fistp(qword_ptr(esp + 16))?;
+        a.fild(qword_ptr(esp + 16))?;
+        a.mov(edx, dword_ptr(esp + 24))?;
+        a.mov(eax, dword_ptr(esp + 16))?;
+        a.test(eax, eax)?;
+        a.je(check)?;
+        a.set_label(&mut subtract)?;
+        a.fsubp(st1, st0)?;
+        a.test(edx, edx)?;
+        a.jns(positive)?;
+        a.fstp(dword_ptr(esp + residual))?;
+        a.mov(ecx, dword_ptr(esp + residual))?;
+        a.xor(ecx, i32::MIN)?;
+        a.add(ecx, i32::MAX)?;
+        a.adc(eax, 0)?;
+        a.mov(edx, dword_ptr(esp + 20))?;
+        a.adc(edx, 0)?;
+        a.jmp(leave)?;
+        a.set_label(&mut positive)?;
+        a.fstp(dword_ptr(esp + residual))?;
+        a.mov(ecx, dword_ptr(esp + residual))?;
+        a.add(ecx, i32::MAX)?;
+        a.sbb(eax, 0)?;
+        a.mov(edx, dword_ptr(esp + 20))?;
+        a.sbb(edx, 0)?;
+        a.jmp(leave)?;
+        a.set_label(&mut check)?;
+        a.mov(edx, dword_ptr(esp + 20))?;
+        a.test(edx, i32::MAX)?;
+        a.jne(subtract)?;
+        a.fstp(dword_ptr(esp + 24))?;
+        a.fstp(dword_ptr(esp + 24))?;
+        a.set_label(&mut leave)?;
+        a.leave()?;
+        a.ret()
+    })
+}
+
+#[test]
+fn tc_nearest_integer_helper() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            let mut next = a.create_label();
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(DATA))?;
+            a.call(HELPER as u64)?;
+            a.mov(dword_ptr(edi), eax)?;
+            a.mov(dword_ptr(edi + 4), edx)?;
+            a.jmp(next)?;
+            a.set_label(&mut next)?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fld(qword_ptr(DATA + 16))?;
+            a.call(HELPER as u64)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.fstp(qword_ptr(DATA + 24))?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(&mut ctx, HELPER, nearest_integer_helper(0));
+    let regions = [caller, helper];
+    let emit = |rs: &[ir::Region]| {
+        let by_pc = rs.iter().map(|r| (r.pc, r)).collect();
+        let links = llvm::Indirect::new(rs, &[], |_| true);
+        llvm::module_tc_linked(
+            &rs[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &links,
+        )
+    };
+    let (portable, native) = emit(&regions);
+    let marker = "%trunc_result = call";
+    assert!(!portable.contains(marker));
+    let native = native.unwrap();
+    assert_eq!(native.matches(marker).count(), 1);
+    // Each arm of the correction, the high-word guard, and its
+    // dominating store are independent parts of the proof.
+    for i in [0, 2, 3, 4] {
+        let mut other = regions.clone();
+        let block = &mut other[1].blocks[i];
+        if i == 0 {
+            let changed = block
+                .ops
+                .iter_mut()
+                .rev()
+                .find(|o| matches!(o, ir::Op::Store { .. }))
+                .unwrap();
+            let ir::Op::Store { val, .. } = changed else {
+                unreachable!()
+            };
+            *val -= 1;
+        } else {
+            let c = block
+                .ops
+                .iter_mut()
+                .find(|o| matches!(o, ir::Op::Const(0x7fff_ffff)))
+                .unwrap();
+            *c = ir::Op::Const(0x7fff_fffe);
+        }
+        assert!(!emit(&other).1.unwrap().contains(marker));
+    }
+    // Even a one-byte overlap with the saved high word invalidates the proof.
+    let mut overlap = regions.clone();
+    overlap[1] = lower_leaf(HELPER, nearest_integer_helper(17));
+    assert!(!emit(&overlap).1.unwrap().contains(marker));
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    // Make sure both calls execute the guarded path only for serial
+    // nearest mode. Compare all slots, the stack spills and both results.
+    let native = native.replace(
+        "  %trunc_value =",
+        "  call void @tcir_spin()\n  %trunc_value =",
+    );
+    let Some(m) = load(
+        &native,
+        &stubs(&BTreeSet::new()),
+        "tc_nearest_integer_helper",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let limit = (1u64 << 63) as f64;
+    let carry = (1u64 << 32) as f64;
+    for (i, x) in [
+        0.,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        0.5f64.next_down(),
+        0.5,
+        0.5f64.next_up(),
+        1.,
+        1.5f64.next_down(),
+        1.5,
+        1.5f64.next_up(),
+        2.5,
+        carry - 0.25,
+        carry,
+        carry + 0.25,
+        carry + 0.75,
+        limit.next_down(),
+        limit,
+        limit.next_up(),
+        f64::MAX,
+        f64::INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for x in [x, -x] {
+            for (parallel, cw) in [(0, 0x027f), (1, 0x027f), (0, 0x0f7f), (0, 0x0a7f)] {
+                unsafe {
+                    *m.parallel = parallel;
+                    *m.spins = 0;
+                }
+                check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+                    ctx.cpu.regs.esp = STACK - (i % 16) as u32;
+                    ctx.memory.write::<u32>(ctx.cpu.regs.esp, DONE);
+                    ctx.cpu.regs.ebx = 1;
+                    ctx.cpu.fpu.control = cw;
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.memory.write::<f64>(DATA, x);
+                    ctx.memory.write::<f64>(DATA + 8, 0.5);
+                    ctx.memory.write::<f64>(DATA + 16, -x);
+                });
+                assert_eq!(
+                    unsafe { *m.spins },
+                    if parallel == 0 && cw == 0x027f { 2 } else { 0 }
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn tc_x87_aligned_leaf_frame() {
     let _serial = crate::tests_exec::serial();
