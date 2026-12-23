@@ -2342,6 +2342,16 @@ impl Lx<'_> {
                 None
             };
             let end = deferred.map_or(i, |(first, _)| first);
+            if directed == Some(Precision::Double)
+                && self.bi == plan.entry
+                && start == 0
+                && let Some(prefix) = sums::product_prefix(&ops[..end])
+            {
+                stack.sums = Some(Vec::new());
+                self.ops(0..prefix, Some(&mut stack));
+                stack.finish_sums(self);
+                start = prefix;
+            }
             self.ops(start..end, Some(&mut stack));
             let initial = top;
             top = stack.delta;
@@ -4009,13 +4019,8 @@ entry:
                     let bounds = st.single_result(op, d, src);
                     let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
                     if let Some(sums) = &mut st.sums {
-                        let factor = match (op, raw_f32) {
-                            (FOp::Mul, (true, false)) => Some(b.clone()),
-                            (FOp::Mul, (false, true)) => Some(a.clone()),
-                            _ => None,
-                        };
                         sums.push(sums::Sum {
-                            factor,
+                            raw_f32,
                             me: me.to_owned(),
                             a,
                             b,
