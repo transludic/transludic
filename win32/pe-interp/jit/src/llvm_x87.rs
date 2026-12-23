@@ -3374,6 +3374,16 @@ entry:
                     X87::Comi(k) => (FSrc::St(k), 1, 64, 69),
                     _ => unreachable!(),
                 };
+                let reverse = matches!(src, FSrc::Mem64(addr)
+                    if !self.fixed_tops.is_empty() && self.reverse_comparison(i, addr));
+                let raw = if reverse
+                    && self.extremum.is_none()
+                    && let Some((value, Slot::QuietOnRead)) = st.slots.get(&st.delta)
+                {
+                    Some(value.clone())
+                } else {
+                    None
+                };
                 let a = st.get(self, 0);
                 let b = self.fast_src(st, src, me, i);
                 let a = if let Some(step) = self.extremum
@@ -3395,16 +3405,25 @@ entry:
                 } else {
                     b
                 };
+                let quiet = a;
+                let a = raw.as_ref().unwrap_or(&quiet);
                 // Keep lt/eq ordered for predicate and flag_update. The
                 // unordered result overrides the hardware zero test.
                 let _ = writeln!(
                     self.body,
                     "  {me}lt = fcmp olt double {a}, {b}\n  {me}eq = fcmp oeq double {a}, {b}\n  {me}ult = fcmp ult double {a}, {b}\n  {me}ueq = fcmp ueq double {a}, {b}\n  {me}un = fcmp uno double {a}, {b}\n  {me}c0 = select i1 {me}ueq, i32 {eq}, i32 0"
                 );
-                let (inner, first, outer, last) = if let FSrc::Mem64(addr) = src
-                    && !self.fixed_tops.is_empty()
-                    && self.reverse_comparison(i, addr)
-                {
+                if raw.is_some() {
+                    // Ordered less-than excludes NaNs. The loaded bits
+                    // already match FLD on this edge, even in a stale slot
+                    // after FCOMP. Keep the quieted value on all other paths.
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}saved = select i1 {me}lt, double {a}, double {quiet}"
+                    );
+                    st.set(0, format!("{me}saved"));
+                }
+                let (inner, first, outer, last) = if reverse {
                     // Match the ordered branch so LLVM folds the taken
                     // edge to C0 without rebuilding the packed status.
                     ("un", un, "lt", lt)

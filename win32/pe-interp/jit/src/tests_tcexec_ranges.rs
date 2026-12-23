@@ -2226,6 +2226,8 @@ fn x87_reversed_comparison_status() {
             (1.0, -1.0),
             (-0.0, 0.0),
             (snan, 2.0),
+            (2.0, snan),
+            (f64::NEG_INFINITY, -0.0),
             (3.0, f64::NAN),
             (f64::INFINITY, f64::INFINITY),
         ];
@@ -2253,6 +2255,7 @@ fn x87_reversed_comparison_status() {
             false,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("saved = select i1"), offset == 0);
                 assert_eq!(
                     hot.lines()
                         .any(|l| l.contains("lt, i32 256, i32 %") && l.ends_with("c1")),
