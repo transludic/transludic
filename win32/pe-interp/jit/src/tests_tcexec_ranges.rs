@@ -352,7 +352,7 @@ fn counted_indirect_dot_product() {
                 ..Hooks::none()
             },
             false,
-            |ll| assert_eq!(ll.contains("!llvm.loop !10"), !store),
+            |ll| assert_eq!(ll.contains("!llvm.loop !6"), !store),
         );
     }
 }

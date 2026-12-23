@@ -1356,7 +1356,12 @@ impl Lx<'_> {
         if let Some(plan) = self.tail.filter(|p| p.block == to) {
             plan.prepare(self, &mut args);
         }
-        let hint = if self.unroll_pairs && to as usize == self.bi {
+        // A pair exposes independent reads without a long scalar tail or
+        // a large unrolled body for a dot product with a runtime trip count.
+        let hint = if to as usize == self.bi
+            && (self.unroll_pairs
+                || self.tc.is_some() && reduce::load_product(&self.r.blocks[self.bi], to))
+        {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
             && (plan.head, plan.latch) == (to, self.bi as B)
@@ -1371,7 +1376,6 @@ impl Lx<'_> {
                 .loops
                 .get(self.bi)
                 .is_some_and(|plan| plan.as_ref().is_some_and(|p| p.unroll_bytes))
-                || self.tc.is_some() && reduce::load_product(&self.r.blocks[self.bi], to)
                 // In a private byte scan the next address is independent
                 // of the carried multiply. Keep the test after each load.
                 || self.integer_leaf
