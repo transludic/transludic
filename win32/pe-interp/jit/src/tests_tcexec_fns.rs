@@ -6150,6 +6150,78 @@ fn tc_linked_return_flags() {
 }
 
 #[test]
+fn tc_inline_dominant_leaf() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    const CALLS: usize = 32;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            for _ in 0..CALLS {
+                a.cmp(edi, esi)?;
+                a.call(LEAF as u64)?;
+            }
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            let mut done = a.create_label();
+            for i in 0..14 {
+                a.add(dword_ptr(esi + 4 * i), eax)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.add(eax, 3)?;
+            a.ret()
+        }),
+    );
+    // A real arithmetic body in a nonsplit caller, over the ordinary
+    // clone budget. Only the dominant-target rule can inline it.
+    let cost = leaf.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    assert!(!caller.split && caller.blocks.len() <= 128);
+    assert!(cost * CALLS > 3072 && cost <= 256, "cost {cost}");
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &leaf)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert_eq!(ll.matches("call i64 @t_1200(ptr %leaf_regs").count(), CALLS);
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_dominant_leaf",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, redirect_after, target) in [
+        (3, 0, DONE),
+        (3, 1, DONE - 4),
+        (3, 7, DONE - 4),
+        (3, CALLS as u32, DONE - 4),
+        (2, 0, LEAF),
+    ] {
+        unsafe { *m.limit = limit };
+        let dispatched = check_linked_call(&mut ctx, &m, target, |ctx| {
+            ctx.cpu.regs.eax = 0xffff_fffd;
+            ctx.cpu.regs.ecx = redirect_after;
+            ctx.cpu.regs.ebx = DONE - 4;
+        });
+        assert!(!dispatched);
+    }
+}
+
+#[test]
 fn tc_inline_dispatcher_leaf() {
     let _serial = crate::tests_exec::serial();
     let lower = |pc, body, split| {
