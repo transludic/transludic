@@ -90,7 +90,7 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
             ctx.unwinding = false;
         };
         reset(&mut ctx);
-        let esi = if stdcall { ctx.cpu.regs.esi } else { 0x66 };
+        let want_esi = if stdcall { ctx.cpu.regs.esi } else { 0x66 };
         let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
         let got = out(&ctx, ret);
         reset(&mut ctx);
@@ -98,12 +98,9 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
         let want = out(&ctx, ret);
         // The values a CPU gives, for the interpreter too.
         for (who, end) in [("compiled", &got), ("interpreter", &want)] {
-            let [eax, ecx, edx, ebx, esi2, _, esp, _] = end.regs;
-            assert_eq!(
-                (eax, ebx, ecx, edx, esi2, esp),
-                (0x55, 2, 3, 4, esi, STACK + 4),
-                "{who}, run {k}"
-            );
+            // By number: eax, ebx, ecx, edx, esi, esp.
+            let r = [0, 3, 1, 2, 4, 6].map(|n| end.regs[n]);
+            assert_eq!(r, [0x55, 2, 3, 4, want_esi, STACK + 4], "{who}, run {k}");
         }
         let bad = diff(&got, &want, !0);
         assert!(bad.is_empty(), "run {k}: {bad:?}");
