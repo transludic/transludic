@@ -2095,9 +2095,12 @@ fn tc_x87_window_wide_product() {
         |ll| {
             let (_, tail) = ll.split_once("double:\n").unwrap();
             let (wide, _) = tail.split_once("single:\n").unwrap();
-            assert_eq!(wide.matches("call double @llvm.fma.f64").count(), 1);
-            assert_eq!(wide.matches("change = fcmp olt <2 x double>").count(), 1);
-            assert_eq!(wide.matches("rounded = extractelement <2 x i64>").count(), 1);
+            let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
+            for path in [chop, ceil] {
+                assert_eq!(path.matches("call double @llvm.fma.f64").count(), 1);
+                assert_eq!(path.matches("change = fcmp olt <2 x double>").count(), 1);
+                assert_eq!(path.matches("rounded = extractelement <2 x i64>").count(), 1);
+            }
         },
     );
 }
@@ -2147,8 +2150,11 @@ fn tc_x87_directed_product_width() {
         |ll| {
             let (_, suffix) = ll.split_once("double:\n").unwrap();
             let (wide, rest) = suffix.split_once("single:\n").unwrap();
-            assert_eq!(wide.matches("product = phi double").count(), 2);
-            assert_eq!(wide.matches("call double @llvm.fma.f64").count(), 2);
+            let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
+            for path in [chop, ceil] {
+                assert_eq!(path.matches("product = phi double").count(), 2);
+                assert_eq!(path.matches("call double @llvm.fma.f64").count(), 2);
+            }
             assert!(!rest.contains("product = phi double"));
         },
     );
@@ -2599,7 +2605,14 @@ fn tc_x87_window_directed_fist() {
             false,
             native,
             |ll| {
-                let (_, tail) = ll.split_once("single:\n").unwrap();
+                let (wide, tail) = ll.split_once("single:\n").unwrap();
+                let (_, wide) = wide.split_once("chop53:\n").unwrap();
+                let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
+                for (path, round_up) in [(chop, "false"), (ceil, "true")] {
+                    assert!(!path.contains("i1 %ceil,"));
+                    let instr = if native { "inc = and" } else { "r = select" };
+                    assert!(path.contains(&format!("{instr} i1 {round_up},")));
+                }
                 let (fast, _) = tail.split_once("general:\n").unwrap();
                 assert_eq!(
                     fast.contains("call i64 @llvm.x86.sse2.cvttsd2si64("),

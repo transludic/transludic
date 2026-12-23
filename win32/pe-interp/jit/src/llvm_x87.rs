@@ -1503,13 +1503,23 @@ fn connect(ops: &[Op], mut list: Vec<Window>) -> Vec<Window> {
 pub(super) enum Precision {
     Single,
     Double,
+    DoubleCeil,
+    DoubleChop,
 }
 
 impl Precision {
     pub(super) fn bits(self) -> u32 {
         match self {
             Self::Single => 24,
-            Self::Double => 53,
+            _ => 53,
+        }
+    }
+
+    pub(super) fn ceil(self) -> &'static str {
+        match self {
+            Self::DoubleCeil => "true",
+            Self::DoubleChop => "false",
+            _ => "%ceil",
         }
     }
 }
@@ -2142,7 +2152,15 @@ try24:
             w.upper - w.lower
         );
         self.label("double".into());
-        self.directed_copy(w, outputs, &top, Precision::Double);
+        // The control word is stable through this straight-line window.
+        // Choose the 53-bit rounding direction once so LLVM can remove
+        // mode-dependent work from every correction and integer conversion.
+        self.body
+            .push_str("  br i1 %ceil, label %ceil53, label %chop53\n");
+        self.label("chop53".into());
+        self.directed_copy(w, outputs, &top, Precision::DoubleChop);
+        self.label("ceil53".into());
+        self.directed_copy(w, outputs, &top, Precision::DoubleCeil);
         self.label("single".into());
         self.directed_copy(w, outputs, &top, Precision::Single);
         self.label("general".into());
@@ -2175,10 +2193,11 @@ try24:
             );
             self.label("checked".into());
         }
-        let suffix = if precision == Precision::Double {
-            "wide"
-        } else {
-            "fast"
+        let suffix = match precision {
+            Precision::DoubleCeil => "wideup",
+            Precision::DoubleChop => "widechop",
+            Precision::Single => "fast",
+            Precision::Double => unreachable!(),
         };
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
@@ -2211,6 +2230,7 @@ try24:
         raw_f32: (bool, bool),
     ) -> String {
         let single = precision == Precision::Single;
+        let ceil = precision.ceil();
         let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
         if !matches!(bounds, Some((_, false))) {
             let good = self.fresh("finite");
@@ -2274,7 +2294,7 @@ try24:
         if single {
             let _ = writeln!(
                 self.body,
-                "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 %ceil, {me}pos"
+                "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 {ceil}, {me}pos"
             );
         }
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
@@ -2357,7 +2377,7 @@ try24:
   {me}ve = insertelement <2 x double> poison, double {me}error, i64 0
   {me}vbits = bitcast <2 x double> {me}vv to <2 x i64>
   {me}ebits = bitcast <2 x double> {me}ve to <2 x i64>
-  {me}xorrc = select i1 %ceil, <2 x i64> <i64 -9223372036854775808, i64 poison>, <2 x i64> zeroinitializer
+  {me}xorrc = select i1 {ceil}, <2 x i64> <i64 -9223372036854775808, i64 poison>, <2 x i64> zeroinitializer
   {me}sign = and <2 x i64> {me}vbits, <i64 -9223372036854775808, i64 poison>
   {me}negate = or <2 x i64> {me}xorrc, {me}sign
   {me}adjbits = xor <2 x i64> {me}ebits, {me}negate
@@ -2366,7 +2386,7 @@ try24:
   {me}vmask = sext <2 x i1> {me}change to <2 x i64>
   {me}decr = fcmp olt <2 x double> {me}vv, zeroinitializer
   {me}d = sext <2 x i1> {me}decr to <2 x i64>
-  {me}rs = select i1 %ceil, <2 x i64> <i64 1, i64 poison>, <2 x i64> <i64 -1, i64 poison>
+  {me}rs = select i1 {ceil}, <2 x i64> <i64 1, i64 poison>, <2 x i64> <i64 -1, i64 poison>
   {me}step = or <2 x i64> {me}d, {me}rs
   {me}offset = and <2 x i64> {me}vmask, {me}step
   {me}sum = add <2 x i64> {me}vbits, {me}offset
@@ -3009,7 +3029,8 @@ entry:
             X87::St0F32 => {
                 let v = st.get(self, 0);
                 let _ = writeln!(self.body, "  {me}f = fptrunc double {v} to float");
-                if st.directed.is_some() {
+                if let Some(precision) = st.directed {
+                    let ceil = precision.ceil();
                     // Handle overflow and the single subnormal range too.
                     // As in fpu_pc::f32_slow, correct an inexact cast by
                     // one float if it rounded in the wrong direction.
@@ -3021,7 +3042,7 @@ entry:
   {me}above = fcmp ogt double {me}rounded, {me}abs
   {me}below = fcmp olt double {me}rounded, {me}abs
   {me}pos = fcmp ogt double {v}, 0.0
-  {me}away = and i1 %ceil, {me}pos
+  {me}away = and i1 {ceil}, {me}pos
   {me}down = sext i1 {me}above to i32
   {me}up = zext i1 {me}below to i32
   {me}step = select i1 {me}away, i32 {me}up, i32 {me}down
@@ -3042,8 +3063,8 @@ entry:
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
                 let v = st.get(self, 0);
-                let input = if st.directed.is_some() {
-                    IntInput::Directed(&v)
+                let input = if let Some(precision) = st.directed {
+                    IntInput::Directed(&v, precision)
                 } else {
                     IntInput::Nearest(&v)
                 };

@@ -156,7 +156,7 @@ fn x87_nan(body: &mut String, me: &str, a: &str, b: &str) {
 enum IntInput<'a> {
     Slot,
     Nearest(&'a str),
-    Directed(&'a str),
+    Directed(&'a str, x87win::Precision),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -454,7 +454,7 @@ impl Lx<'_> {
             ("i32", "", i32::MIN as i64)
         };
         let val = match input {
-            IntInput::Nearest(v) | IntInput::Directed(v) => v.to_owned(),
+            IntInput::Nearest(v) | IntInput::Directed(v, _) => v.to_owned(),
             IntInput::Slot => {
                 self.st_ptr(0, &format!("{me}p"));
                 let _ = writeln!(self.body, "  {me}d = load double, ptr {me}p, align 8");
@@ -475,7 +475,8 @@ impl Lx<'_> {
             self.body,
             "  {me}vec = insertelement <2 x double> zeroinitializer, double {val}, i32 0"
         );
-        if matches!(input, IntInput::Directed(_)) {
+        if let IntInput::Directed(_, precision) = input {
+            let ceil = precision.ceil();
             // Only ceil and chop can reach here. Preserve integer
             // indefinite even on positive overflow.
             let _ = writeln!(
@@ -484,7 +485,7 @@ impl Lx<'_> {
   {me}back = sitofp {ty} {me}tr to double
   {me}above = fcmp ogt double {val}, {me}back
   {me}ok = icmp ne {ty} {me}tr, {min}
-  {me}inc = and i1 %ceil, {me}above
+  {me}inc = and i1 {ceil}, {me}above
   {me}step = and i1 {me}inc, {me}ok
   {me}add = zext i1 {me}step to {ty}
   {dst} = add {ty} {me}tr, {me}add"#
@@ -553,12 +554,13 @@ impl Lx<'_> {
                 self.body,
                 "  {me}r = call double @llvm.roundeven.f64(double {v})"
             );
-        } else if let IntInput::Directed(v) = input {
+        } else if let IntInput::Directed(v, precision) = input {
+            let ceil = precision.ceil();
             let _ = writeln!(
                 self.body,
                 r#"  {me}up = call double @llvm.ceil.f64(double {v})
   {me}chop = call double @llvm.trunc.f64(double {v})
-  {me}r = select i1 %ceil, double {me}up, double {me}chop"#
+  {me}r = select i1 {ceil}, double {me}up, double {me}chop"#
             );
         } else {
             self.st_ptr(0, &format!("{me}p"));
