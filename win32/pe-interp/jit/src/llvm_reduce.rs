@@ -1,8 +1,45 @@
-//! Recover a single contiguous reduction from a guest loop unrolled by
-//! the source compiler. Widen only the checked prefix. LLVM's ordinary
-//! loop vectorizer then chooses the host width and generates the tail.
+//! Hint short dot products and recover contiguous reductions from guest
+//! loops unrolled by the source compiler. Widen only the checked prefix
+//! of a contiguous reduction. LLVM chooses the host width and the tail.
 use super::*;
 use ranges::displacement;
+
+/// Short integer dot products can contain a gather (a load selecting
+/// another load). LLVM often leaves the wrapping guest addresses scalar.
+/// Expose independent loads from later iterations without promising any
+/// alignment, disjointness, or non-wrapping address arithmetic.
+pub(super) fn load_product(block: &Block, to: B) -> bool {
+    let ops = &block.ops;
+    if ops.len() > 128 {
+        return false;
+    }
+    let mut back = None;
+    let mut loads = 0;
+    for op in ops {
+        match op {
+            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) => {}
+            Op::Load { size: 4, .. } if loads < 3 => loads += 1,
+            Op::BrIf(_, Target::Block(e)) if back.is_none() && e.to == to && e.poll.is_none() => {
+                back = Some(e);
+            }
+            Op::Br(Target::Block(e)) if e.to != to && e.poll.is_none() => {}
+            _ => return false,
+        }
+    }
+    let Some(edge) = back else {
+        return false;
+    };
+    let load = |v: V| matches!(ops[v as usize], Op::Load { .. });
+    let product = |v: V| matches!(ops[v as usize], Op::Bin(Bin::Mul, a, b) if load(a) && load(b));
+    edge.args[..P_FLAGS as usize]
+        .iter()
+        .enumerate()
+        .any(|(k, &v)| {
+            let acc = |v: V| matches!(ops[v as usize], Op::Param(p) if p as usize == k);
+            matches!(ops[v as usize], Op::Bin(Bin::Add, a, b)
+            if acc(a) && product(b) || acc(b) && product(a))
+        })
+}
 
 struct Reduction {
     count: u32,

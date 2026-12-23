@@ -212,6 +212,51 @@ fn x87_status_parity_branch() {
 }
 
 #[test]
+fn counted_indirect_dot_product() {
+    for (name, store) in [("gather_product", false), ("gather_store", true)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.xor(ebp, ebp)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi))?;
+            a.mov(eax, dword_ptr(eax + edi))?;
+            a.imul_2(eax, dword_ptr(edx + esi))?;
+            a.add(ebp, eax)?;
+            if store {
+                a.mov(dword_ptr(esi + 128), ebp)?;
+            }
+            a.add(esi, 4)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            36,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let base = DATA + 256 + k as u32 % 4;
+                    ctx.cpu.regs.ecx = (k / 2 + 1) as u32;
+                    ctx.cpu.regs.esi = base;
+                    // Wrap both additions. Some runs gather from the table itself.
+                    ctx.cpu.regs.edx = 0u32.wrapping_sub(128);
+                    ctx.cpu.regs.edi = DATA + 300;
+                    let source = if k % 3 == 0 { base } else { DATA + 16 };
+                    for i in 0..18 {
+                        ctx.memory
+                            .write::<u32>(base + 4 * i, (source + i).wrapping_sub(DATA + 300));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("!llvm.loop !10"), !store),
+        );
+    }
+}
+
+#[test]
 fn counted_reduction_preserves_final_state() {
     for (name, step) in [("contiguous", 8), ("stride_gap", 12)] {
         let (_, code) = case(name, move |a| {
