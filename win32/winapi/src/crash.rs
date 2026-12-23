@@ -134,8 +134,16 @@ fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
     let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
     while at < end && n < 16 {
         let v = ctx.memory.read::<u32>(at);
-        // Translated code first: that rules out small values before reading below them.
-        if v >= 8 && v < limit && ctx.find_func(v).is_some() && after_call(&ctx.memory, v) {
+        // Search the static code map directly. A long stack scan through find_func
+        // can trigger allocation and OnceLock initialization in the signal handler.
+        if v >= 8
+            && v < limit
+            && ctx
+                .funcs
+                .binary_search_by_key(&v, |&(addr, _)| addr)
+                .is_ok()
+            && after_call(&ctx.memory, v)
+        {
             write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
             n = n.saturating_add(1);
         }
