@@ -1584,6 +1584,59 @@ fn inherited_stack_and_absolute() {
 }
 
 #[test]
+fn stationary_record_and_globals() {
+    // The 24-byte record can fit in the gap between two globals. Exercise
+    // both exactly adjacent and one-byte overlapping records in both modes.
+    for moving in [false, true] {
+        let (name, body) = case("record updates", move |a| {
+            let mut again = a.create_label();
+            a.xor(ecx, ecx)?;
+            a.set_label(&mut again)?;
+            for (disp, global) in [(-8, 32), (0, 88), (8, 32)] {
+                a.fld(qword_ptr(eax + disp))?;
+                a.fadd(qword_ptr(DATA + global))?;
+                a.fstp(qword_ptr(eax + disp))?;
+            }
+            if moving {
+                a.inc(eax)?;
+            }
+            a.inc(ecx)?;
+            a.cmp(ecx, 5)?;
+            a.jl(again)?;
+            a.ret()
+        });
+        let offsets = [16, 17, 32, 47, 48, 56, 72, 73, 96, 103, 104];
+        check_fixed(
+            "stationary_record_and_globals",
+            fun(&name, body, vec![]),
+            2 * offsets.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.eax = DATA + offsets[k / 2];
+                    for i in 0..16 {
+                        ctx.memory.write::<f64>(DATA + i * 8, 0.3 + i as f64);
+                    }
+                },
+                ..Hooks::none()
+            },
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(copies(hot, "range"), usize::from(!moving));
+                if !moving {
+                    assert!(hot.contains("_gap1apart"));
+                    assert!(hot.contains("_low, 4294967272"));
+                    assert!(hot.contains("!alias.scope"));
+                    assert!(hot.contains("!noalias"));
+                    assert!(hot.contains("store volatile double"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn counted_loop_stack_and_absolute() {
     // Install a temporary stack in the compared data window. The last
     // absolute store and first ESP load can overlap by a single byte.

@@ -290,6 +290,7 @@ fn absolute_end(b: &Block) -> Option<u32> {
 pub(super) struct StackScope {
     end: u32,
     list: usize,
+    base: u32,
 }
 
 impl StackScope {
@@ -301,7 +302,11 @@ impl StackScope {
         decls.push(format!("!{domain} = distinct !{{!{domain}}}"));
         decls.push(format!("!{scope} = distinct !{{!{scope}, !{domain}}}"));
         decls.push(format!("!{list} = !{{!{scope}}}"));
-        Self { end, list }
+        Self {
+            end,
+            list,
+            base: P_ESP,
+        }
     }
 
     fn declare(self, body: &mut String) {
@@ -585,11 +590,12 @@ pub(super) fn frames(
     frames
 }
 
-/// A counted self loop whose existing wrap checks can share one bound.
+/// A self loop whose existing wrap checks can share one bound.
 /// Single-base checks are cheap locally. Hoist those only for loops
 /// with a long, statically known trip count.
 pub(super) struct Loop {
-    count: u32,
+    /// Incoming trip count for moving ranges, base address for a stationary range.
+    input: u32,
     version: Version,
     bounds: Bounds,
     scalar: Option<scalar::Scalar>,
@@ -609,9 +615,19 @@ enum Version {
 #[derive(Clone)]
 enum Bounds {
     // A single envelope, relative to the predecessor's register.
-    Shared { root: u32, span: Span },
+    Shared {
+        root: u32,
+        span: Span,
+    },
     // Independent advancing pointers, using the incoming edge's values.
     Streams(BTreeMap<u32, Span>),
+    /// A fixed byte range and the intervals of starting addresses that
+    /// could overlap an absolute operand.
+    Stationary {
+        lo: i32,
+        width: u32,
+        conflicts: Vec<(u32, u32)>,
+    },
 }
 
 #[derive(Clone)]
@@ -746,7 +762,7 @@ pub(super) fn loops(
                 return None;
             }
             let (from, edge) = pred?;
-            let mut plan = loop_range(r, i, from, edge)?;
+            let mut plan = loop_range(r, i, from, edge).or_else(|| stationary(r, i, from, edge))?;
             if packed
                 && plan.scalar.is_none()
                 && let Bounds::Streams(streams) = &plan.bounds
@@ -761,6 +777,16 @@ pub(super) fn loops(
     // A stationary ESP stays in the original checked interval. A moving
     // stream or an additional spill needs a different proof.
     for (b, plan) in r.blocks.iter().zip(&mut plans) {
+        if let Some(plan) = plan
+            && matches!(plan.version, Version::Reuse { .. })
+            && matches!(plan.bounds, Bounds::Stationary { .. })
+        {
+            plan.scope = Some(StackScope {
+                base: plan.input,
+                ..StackScope::new(0, decls)
+            });
+            continue;
+        }
         if let Some(plan) = plan
             && matches!(plan.version, Version::Reuse { .. })
             && plan.spill.is_none()
@@ -787,7 +813,11 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
     let mut copies = None;
     for (i, b) in r.blocks.iter().enumerate() {
         let Some(plan) = &plans[i] else { continue };
-        if plan.scalar.is_none() && plan.forwarded.is_empty() && plan.axpy.is_none() {
+        if plan.scalar.is_none()
+            && plan.forwarded.is_empty()
+            && plan.axpy.is_none()
+            && !matches!(plan.bounds, Bounds::Stationary { .. })
+        {
             continue;
         }
         // Never duplicate a second guard's unique incoming edge, a call
@@ -818,7 +848,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
         copy.blocks.push(block);
         plan.version = Version::Reuse { ordinary };
         let plain = Loop {
-            count: plan.count,
+            input: plan.input,
             bounds: plan.bounds.clone(),
             version: Version::Ordinary { source: i },
             scalar: None,
@@ -831,6 +861,98 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
         plans.push(Some(plain));
     }
     copies
+}
+
+/// Repeated updates to a small record can carry its fields in registers
+/// if the record misses the globals used for scales and loop counters.
+/// The base must be unchanged on the only back edge. No trip count is
+/// needed, including when the counter itself lives in guest memory.
+fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
+    let b = &r.blocks[i];
+    if !r.entries.contains(&(b.pc, i as B))
+        || !matches!(from.ops.last(), Some(Op::Br(Target::Block(e))) if std::ptr::eq(e, edge))
+    {
+        return None;
+    }
+    let mut back = None;
+    let mut reg = None;
+    let (mut reads, mut writes) = (0, 0);
+    let (mut lo, mut hi) = (0, 0);
+    let mut globals = Vec::new();
+    for op in &b.ops {
+        match op {
+            Op::BrIf(_, Target::Block(e))
+                if e.to as usize == i && e.poll.is_none() && back.is_none() =>
+            {
+                back = Some(e);
+                continue;
+            }
+            Op::Br(Target::Block(e)) if e.to as usize != i && e.poll.is_none() => continue,
+            Op::Br(Target::Out(_)) => continue,
+            _ if x87win::barrier(op) => return None,
+            _ => {}
+        }
+        let Some((addr, size)) = memory(op) else {
+            continue;
+        };
+        let last = size.checked_sub(1)?;
+        if let Op::Const(a) = b.ops[addr as usize] {
+            globals.push((a, a.checked_add(last)?));
+            continue;
+        }
+        let (k, d) = displacement(&b.ops, addr)?;
+        if *reg.get_or_insert(k) != k || k >= P_FLAGS {
+            return None;
+        }
+        lo = lo.min(d);
+        hi = hi.max(d.checked_add(last as i32)?);
+        match op {
+            Op::X87(X87::StoreF64(_)) => writes += 1,
+            Op::Store { .. } => {}
+            _ => reads += 1,
+        }
+    }
+    let input = reg?;
+    if writes < 3
+        || reads < 3
+        || globals.is_empty()
+        || displacement(&b.ops, back?.args[input as usize]) != Some((input, 0))
+    {
+        return None;
+    }
+    // With inclusive endpoints [start, start + width] intersects [a, z]
+    // iff start is in [a - width, z]. Preserve gaps between globals.
+    let width = hi.abs_diff(lo);
+    globals.sort_unstable();
+    let mut conflicts: Vec<(u32, u32)> = Vec::new();
+    for (a, z) in globals {
+        let low = a.saturating_sub(width);
+        if let Some((_, last)) = conflicts.last_mut()
+            && low <= last.saturating_add(1)
+        {
+            *last = (*last).max(z);
+        } else {
+            conflicts.push((low, z));
+        }
+    }
+    if conflicts.len() > 3 {
+        return None;
+    }
+    Some(Loop {
+        input,
+        version: Version::Original,
+        bounds: Bounds::Stationary {
+            lo,
+            width,
+            conflicts,
+        },
+        scalar: None,
+        forwarded: BTreeMap::new(),
+        spill: None,
+        unroll_bytes: false,
+        axpy: None,
+        scope: None,
+    })
 }
 
 fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
@@ -871,7 +993,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         }
         let scalar = scalar::Scalar::analyze(&b.ops, e, &streams);
         Some(Loop {
-            count,
+            input: count,
             version: Version::Original,
             bounds: Bounds::Streams(streams),
             scalar,
@@ -936,7 +1058,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
         }
     }
     let mut plan = Loop {
-        count,
+        input: count,
         version: Version::Original,
         scalar: None,
         bounds: Bounds::Shared {
@@ -1257,6 +1379,19 @@ impl Lx<'_> {
   %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
         );
         let turns = format!("%{tag}_turns");
+        if let Bounds::Stationary { conflicts, .. } = &plan.bounds {
+            let mut ok = turns;
+            for (i, (low, high)) in conflicts.iter().enumerate() {
+                let name = format!("%{tag}_gap{i}");
+                let _ = writeln!(
+                    self.body,
+                    "  {name}d = sub i32 %{tag}_low, {low}\n  {name}apart = icmp ugt i32 {name}d, {}\n  {name} = and i1 {ok}, {name}apart",
+                    high - low
+                );
+                ok = name;
+            }
+            return ok;
+        }
         if let Some(Axpy {
             src, dst, bytes, ..
         }) = plan.axpy
@@ -1328,11 +1463,19 @@ impl Lx<'_> {
         let Some(Some(plan)) = self.loops.get(to) else {
             return;
         };
-        let count = self.val(e.args[plan.count as usize]);
+        let input = self.val(e.args[plan.input as usize]);
         let tag = format!("range{to}");
         let fits = match &plan.bounds {
-            Bounds::Streams(streams) => self.stream_check(&tag, streams, &count, Some(e)),
-            Bounds::Shared { root, span } => self.shared_check(&tag, &count, *root, span),
+            Bounds::Streams(streams) => self.stream_check(&tag, streams, &input, Some(e)),
+            Bounds::Shared { root, span } => self.shared_check(&tag, &input, *root, span),
+            Bounds::Stationary { lo, width, .. } => {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}_low = add i32 {input}, {lo}\n  %{tag}_fits = icmp ule i32 %{tag}_low, {}",
+                    u32::MAX - width
+                );
+                format!("%{tag}_fits")
+            }
         };
         let _ = writeln!(
             self.body,
@@ -1485,8 +1628,8 @@ impl Lx<'_> {
         let ops = &self.r.blocks[self.bi].ops;
         if matches!(ops[addr as usize], Op::Const(_)) {
             format!(", !alias.scope !{}", scope.list)
-        } else if self.linear_bases & (1 << 6) != 0
-            && matches!(displacement(ops, addr), Some((6, _)))
+        } else if self.linear_bases & (1 << scope.base) != 0
+            && matches!(displacement(ops, addr), Some((k, _)) if k == scope.base)
         {
             format!(", !noalias !{}", scope.list)
         } else {
