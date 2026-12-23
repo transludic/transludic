@@ -305,7 +305,13 @@ pub(super) fn select<'a>(
     resolve: &dyn Fn(u32) -> Option<String>,
     exact: bool,
 ) -> Vec<&'a Region> {
-    if caller.blocks.len() > 384 {
+    // Large switches kept together past the ordinary split limit can
+    // contain many calls to the same small integer helper. When
+    // doubling the caller limit, admit only the majority target and
+    // cap its total expansion at 1.5 times the ordinary ceiling.
+    let majority_only = caller.blocks.len() > 384;
+    let majority_limit = if majority_only { 49_152 } else { 32_768 };
+    if caller.blocks.len() > 768 || (majority_only && caller.split) {
         return Vec::new();
     }
     let mut sites = std::collections::BTreeMap::new();
@@ -424,7 +430,7 @@ pub(super) fn select<'a>(
             && n >= 8
             && n * 2 > direct_calls
             && cost <= 256
-            && n * cost <= 32768
+            && n * cost <= majority_limit
             && vec_mask(r) == 0
             && eligible(r)
             && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
@@ -540,6 +546,9 @@ pub(super) fn select<'a>(
         if n > 1 || small || math_loop || loop_helper || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
+    }
+    if majority_only {
+        return Vec::new();
     }
     candidates.sort_by_key(|&(n, cost, _, _)| (std::cmp::Reverse(n), cost));
     let mut leaves = Vec::new();

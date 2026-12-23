@@ -3560,10 +3560,20 @@ fn tc_jump_table_block_x87() {
 /// depth bound (including an interrupt), and propagate redirected RETs.
 #[test]
 fn tc_jump_table_large_call() {
+    check_large_dispatcher(1);
+}
+
+#[test]
+fn tc_jump_table_large_inline() {
+    check_large_dispatcher(8);
+}
+
+fn check_large_dispatcher(calls: u32) {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + 0x1000;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    // stc; jmp [ecx*4+TABLE]. Every arm but the last does adc eax,imm8; ret.
+    // stc; jmp [ecx*4+TABLE]. The final arms call the same leaf,
+    // all other arms do adc eax,imm8; ret.
     let mut code = vec![0xf9, 0xff, 0x24, 0x8d];
     code.extend(TABLE.to_le_bytes());
     let mut arms = Vec::new();
@@ -3571,7 +3581,7 @@ fn tc_jump_table_large_call() {
         let pc = CODE + code.len() as u32;
         arms.push(pc);
         ctx.memory.write::<u32>(TABLE + n * 4, pc);
-        if n == 511 {
+        if n >= 512 - calls {
             code.push(0xe8);
             code.extend((LEAF - (pc + 5)).to_le_bytes());
             code.extend([0x83, 0xd7, 0, 0xc3]); // adc edi,0; ret
@@ -3598,6 +3608,7 @@ fn tc_jump_table_large_call() {
         &Default::default(),
     );
     assert!(ll.contains("call i64 @t_2000"));
+    assert_eq!(ll.contains("define internal i64 @t_2000("), calls >= 8);
     assert!(ll.contains("%primary = icmp eq i32 %pc_in, 4096"));
     let resume = ll
         .split_once("resume:\n")
@@ -3618,7 +3629,7 @@ fn tc_jump_table_large_call() {
     ) else {
         return;
     };
-    let last = CODE + 8 + 511 * 4;
+    let last = CODE + 8 + (512 - calls) * 4;
     for (entry, limit, index, redirect, target) in [
         (CODE, 3, 0, 0, DONE),
         (CODE, 3, 510, 0, DONE),
