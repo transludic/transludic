@@ -1988,6 +1988,8 @@ fn tc_x87_directed_sum_sign() {
         (f32::MAX, f32::from_bits(1)),
         (1.0, 1.0),
         (-0.0, 0.0),
+        (f32::from_bits(1), f32::from_bits(1)),
+        (f32::MAX, f32::MAX),
     ];
     let modes = [0x087f, 0x0c7f, 0x0a7f, 0x0e7f];
     let (name, body) = case("directed add, subtract and reverse subtract", |a| {
@@ -2064,7 +2066,8 @@ fn tc_x87_window_wide_product() {
             let (_, tail) = ll.split_once("double:\n").unwrap();
             let (wide, _) = tail.split_once("single:\n").unwrap();
             assert_eq!(wide.matches("call double @llvm.fma.f64").count(), 1);
-            assert_eq!(wide.matches("change = fcmp olt double").count(), 1);
+            assert_eq!(wide.matches("change = fcmp olt <2 x double>").count(), 1);
+            assert_eq!(wide.matches("rounded = extractelement <2 x i64>").count(), 1);
         },
     );
 }

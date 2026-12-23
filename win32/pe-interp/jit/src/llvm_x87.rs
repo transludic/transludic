@@ -2248,10 +2248,12 @@ try24:
             );
             self.label(interior);
         }
-        let _ = writeln!(
-            self.body,
-            "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 %ceil, {me}pos"
-        );
+        if single {
+            let _ = writeln!(
+                self.body,
+                "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 %ceil, {me}pos"
+            );
+        }
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         if add {
             // Reverse operations have already exchanged a and b.
@@ -2309,20 +2311,32 @@ try24:
             }
         }
         if !single {
-            // PC=53 is always on a precision boundary. Rounding up
-            // changes the result iff its residual is positive. Truncation
-            // changes it iff the residual opposes the result's sign.
-            // Use one ordered test so either signed zero leaves it alone.
+            // Keep both comparisons and the one-ULP step in SIMD registers.
+            // Only the low lane is used. Ceil changes a result for positive
+            // error. Chop changes it when the error opposes its sign. Both
+            // modes decrement the encoding, except ceil on a positive value.
+            // Neither signed zero has a correction, so the step for -0 is
+            // unused. Ordered comparison rejects either zero residual and NaNs.
             let _ = writeln!(
                 self.body,
-                r#"  {me}ebits = bitcast double {me}error to i64
-  {me}sign = and i64 {me}bits, -9223372036854775808
-  {me}negate = select i1 %ceil, i64 -9223372036854775808, i64 {me}sign
-  {me}adjbits = xor i64 {me}ebits, {me}negate
-  {me}delta = bitcast i64 {me}adjbits to double
-  {me}change = fcmp olt double {me}delta, 0.0
-  {me}step = select i1 {me}away, i64 1, i64 -1
-  {me}offset = select i1 {me}change, i64 {me}step, i64 0"#
+                r#"  {me}vv = insertelement <2 x double> poison, double {me}r, i64 0
+  {me}ve = insertelement <2 x double> poison, double {me}error, i64 0
+  {me}vbits = bitcast <2 x double> {me}vv to <2 x i64>
+  {me}ebits = bitcast <2 x double> {me}ve to <2 x i64>
+  {me}xorrc = select i1 %ceil, <2 x i64> <i64 -9223372036854775808, i64 poison>, <2 x i64> zeroinitializer
+  {me}sign = and <2 x i64> {me}vbits, <i64 -9223372036854775808, i64 poison>
+  {me}negate = or <2 x i64> {me}xorrc, {me}sign
+  {me}adjbits = xor <2 x i64> {me}ebits, {me}negate
+  {me}delta = bitcast <2 x i64> {me}adjbits to <2 x double>
+  {me}change = fcmp olt <2 x double> {me}delta, zeroinitializer
+  {me}vmask = sext <2 x i1> {me}change to <2 x i64>
+  {me}decr = fcmp olt <2 x double> {me}vv, zeroinitializer
+  {me}d = sext <2 x i1> {me}decr to <2 x i64>
+  {me}rs = select i1 %ceil, <2 x i64> <i64 1, i64 poison>, <2 x i64> <i64 -1, i64 poison>
+  {me}step = or <2 x i64> {me}d, {me}rs
+  {me}offset = and <2 x i64> {me}vmask, {me}step
+  {me}sum = add <2 x i64> {me}vbits, {me}offset
+  {me}rounded = extractelement <2 x i64> {me}sum, i64 0"#
             );
         } else if add {
             let _ = writeln!(
@@ -2343,8 +2357,8 @@ try24:
                 "  {me}offset = select i1 {me}away, i64 536870911, i64 0"
             );
         }
-        let _ = writeln!(self.body, "  {me}rounded = add i64 {me}bits, {me}offset");
         if single {
+            let _ = writeln!(self.body, "  {me}rounded = add i64 {me}bits, {me}offset");
             let _ = writeln!(
                 self.body,
                 "  {me}high = and i64 {me}rounded, -536870912\n  {me}cut = bitcast i64 {me}high to double"
