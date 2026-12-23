@@ -181,6 +181,61 @@ pub(super) fn sum_loop(ops: &[Op], bi: usize) -> bool {
         })
 }
 
+/// A resume edge can hide constant initial values from LLVM's sparse
+/// conditional constant propagation. Look for multiple products carried
+/// around a self loop and initialized just before it, possibly through
+/// a register copy block. These are predictions only. The fast path tests
+/// each value and leaves the original backedge operands in the PHIs.
+fn product_seeds(r: &Region, bi: usize, back: &Edge) -> Vec<(usize, u32)> {
+    let updates = &r.blocks[bi].ops;
+    let product = |k: usize| matches!(updates[back.args[k] as usize], Op::Bin(Bin::Mul, ..));
+    if (0..P_FLAGS as usize)
+        .filter(|&k| product(k))
+        .nth(1)
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let mut to = bi;
+    for _ in 0..2 {
+        let mut incoming = None;
+        for (from, block) in r.blocks.iter().enumerate() {
+            if from == bi {
+                continue;
+            }
+            for op in &block.ops {
+                if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op
+                    && e.to as usize == to
+                    && incoming.replace((from, e)).is_some()
+                {
+                    return Vec::new();
+                }
+            }
+        }
+        let Some((from, edge)) = incoming else {
+            break;
+        };
+        let ops = &r.blocks[from].ops;
+        let mut seeds = Vec::new();
+        let mut forwarded = true;
+        for k in (0..P_FLAGS as usize).filter(|&k| product(k)) {
+            match ops[edge.args[k] as usize] {
+                Op::Const(v) => seeds.push((k, v)),
+                Op::Param(p) if p as usize == k => (),
+                _ => forwarded = false,
+            }
+        }
+        if seeds.len() >= 2 {
+            return seeds;
+        }
+        if !seeds.is_empty() || !forwarded {
+            break;
+        }
+        to = from;
+    }
+    Vec::new()
+}
+
 // A conditional square root can have a chain of differences in the
 // preceding block. Use the same SSE2 quieting there and on intermediate
 // stores, limited to short acyclic leaves with a fixed stack.
@@ -2148,7 +2203,12 @@ impl Lx<'_> {
             return None;
         }
         let id = self.fresh("x87loop");
-        let top = self.window_guard(&w, &id, None);
+        let seeds = if integer {
+            product_seeds(self.r, bi, back)
+        } else {
+            Vec::new()
+        };
+        let top = self.window_guard(&w, &id, None, &seeds);
         self.ops(0..ops.len(), None);
 
         // A transfer may cache a slot across the backedge. A split
@@ -2169,19 +2229,27 @@ impl Lx<'_> {
   br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
             );
             self.fast_suffix = Some("shared");
-            self.balanced_body(&id, &top, &w, branch, true);
+            self.balanced_body(&id, &top, &w, branch, true, &seeds);
             self.fast_suffix = Some("serial");
             self.paired_words = pairs;
-            self.balanced_body(&id, &top, &w, branch, false);
+            self.balanced_body(&id, &top, &w, branch, false, &seeds);
             self.paired_words.clear();
             self.fast_suffix = None;
         } else {
-            self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
+            self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty(), &seeds);
         }
         Some(())
     }
 
-    fn balanced_body(&mut self, guard: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
+    fn balanced_body(
+        &mut self,
+        guard: &str,
+        top: &str,
+        w: &Window,
+        branch: usize,
+        preserve: bool,
+        seeds: &[(usize, u32)],
+    ) {
         let id = &format!("{guard}{}", self.fast_suffix.unwrap_or(""));
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
@@ -2219,6 +2287,8 @@ impl Lx<'_> {
             let next = self.val(v);
             let first = if prefix == Some(k as u32) {
                 format!("%{id}pos")
+            } else if let Some(&(_, value)) = seeds.iter().find(|&&(reg, _)| reg == k) {
+                (value as i32).to_string()
             } else {
                 format!("%b{bi}_p{k}")
             };
@@ -2607,7 +2677,13 @@ precision:
         format!("{me}cut")
     }
 
-    fn window_guard(&mut self, w: &Window, id: &str, pack: Option<&bytes::Pack>) -> String {
+    fn window_guard(
+        &mut self,
+        w: &Window,
+        id: &str,
+        pack: Option<&bytes::Pack>,
+        seeds: &[(usize, u32)],
+    ) -> String {
         let top = self.load_state(S_FTOP);
         let control = w
             .needs_control(&self.r.blocks[self.bi].ops)
@@ -2636,6 +2712,15 @@ precision:
         } else {
             guard
         };
+        let mut guard = std::borrow::Cow::Borrowed(guard);
+        for &(k, value) in seeds {
+            let _ = writeln!(
+                self.body,
+                "  %{id}seed{k} = icmp eq i32 %b{}_p{k}, {}\n  %{id}match{k} = and i1 %{id}{guard}, %{id}seed{k}",
+                self.bi, value as i32
+            );
+            guard = std::borrow::Cow::Owned(format!("match{k}"));
+        }
         let _ = writeln!(
             self.body,
             "  br i1 %{id}{guard}, label %{id}fast, label %{id}slow, !prof !5"
@@ -2698,7 +2783,7 @@ precision:
             .is_empty()
             .then(|| bytes::Pack::find(ops))
             .flatten();
-        let top = self.window_guard(&w, &id, pack.as_ref());
+        let top = self.window_guard(&w, &id, pack.as_ref(), &[]);
         let params = (0..NP)
             .map(|k| format!("%b{}_p{k}", self.bi))
             .collect::<Vec<_>>();
@@ -2852,7 +2937,7 @@ entry:
             return;
         }
 
-        let top = self.window_guard(&w, &id, None);
+        let top = self.window_guard(&w, &id, None, &[]);
         if direct {
             vec_copy(&mut self.body, xmm, false, &format!("{id}xo"));
         }

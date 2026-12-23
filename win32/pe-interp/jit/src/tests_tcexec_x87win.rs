@@ -3360,6 +3360,56 @@ fn tc_balanced_x87_slot_rotation() {
 }
 
 #[test]
+fn tc_balanced_x87_product_seeds() {
+    let mut cases = Vec::new();
+    for (x, y) in [(1, 1), (-2, 3)] {
+        for enter in [0, 1] {
+            let (name, body) = case("integer products feeding FILD", move |a| {
+                let mut again = a.create_label();
+                a.fldcw(word_ptr(esi))?;
+                a.mov(eax, x)?;
+                a.mov(edx, y)?;
+                a.set_label(&mut again)?;
+                a.imul_2(eax, edx)?;
+                a.imul_2(edx, eax)?;
+                a.mov(dword_ptr(esi + 4), eax)?;
+                a.fild(dword_ptr(esi + 4))?;
+                a.fstp(qword_ptr(esi + 8))?;
+                a.dec(ecx)?;
+                a.jnz(again)?;
+                a.ret()
+            });
+            let mut f = fun(&name, body, vec![]);
+            f.enter = enter;
+            cases.push(f);
+        }
+    }
+    // The second pair changes on the backedge. A resume can match both
+    // constants, only one of them, or neither. Compare the entire state.
+    check_ir(
+        "tc_balanced_x87_product_seeds",
+        cases,
+        48,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 3][k / 24];
+                ctx.cpu.regs.ecx = [1, 2, 5][k / 2 % 3];
+                (ctx.cpu.regs.eax, ctx.cpu.regs.edx) =
+                    [(1, 1), (1, 3), (u32::MAX - 1, 3), (0x8000_0001, 9)][k / 6 % 4];
+                ctx.memory.write::<u16>(DATA, 0x027f);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("seed0 = icmp eq i32"));
+            assert!(ll.contains("seed2 = icmp eq i32"));
+            assert!(ll.contains("_p0fast = phi i32 [ -2,"));
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_integer_fill() {
     // The counter value and the first FILD input are independent on entry.
     // Exercise all four tail lengths, including one complete scalar group.
