@@ -16,7 +16,8 @@ fn a_released_segment_leaves_no_trace() {
             let mut m = runtime::Mappings::default();
             m.set_limit(0x40_0000);
             *crate::kernel32::mappings() = m;
-            crate::kernel32::mappings().alloc("first segment".into(), 0x11_0000);
+            // The first segment and some room after it: the next one isn't adjacent.
+            crate::kernel32::mappings().alloc("first segment".into(), 0x12_0000);
             let run = |grow: bool| {
                 let mut mem = Memory::leak_new(0x40_0000);
                 mem.null_page = false;
@@ -37,7 +38,8 @@ fn a_released_segment_leaves_no_trace() {
                 for p in [b, a] {
                     assert!(h.free_live(&mut mem, p));
                 }
-                at.extend([0x40, 0x9000, LARGE_BLOCK, 0x200].map(|n| h.alloc(&mut mem, n)));
+                at.extend([0x40, LARGE_BLOCK, 0x200, 0x9000].map(|n| h.alloc(&mut mem, n)));
+                assert_eq!(h.segments.borrow().len(), 1, "all fit in the first segment");
                 at
             };
             assert_eq!(run(true), run(false));
