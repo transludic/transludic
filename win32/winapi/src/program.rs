@@ -721,11 +721,19 @@ mod tests {
             funcs: &[(3, second), (2, first), (2, second)],
             ..BASE
         };
+        static REPEATED: ModuleData = ModuleData {
+            funcs: &[(1, first), (2, first), (2, second)],
+            ..BASE
+        };
         assert!(std::ptr::eq(function_table(&[&SORTED]), SORTED.funcs));
         let single = function_table(&[&OTHER]);
         assert_eq!(single.len(), 2);
         assert_eq!(single[0].0, 2);
         assert!(std::ptr::fn_addr_eq(single[0].1, first as FuncFn));
+        // Sorted, but with an address twice: not borrowed, the first definition kept.
+        let repeated = function_table(&[&REPEATED]);
+        assert_eq!(repeated.len(), 2);
+        assert!(std::ptr::fn_addr_eq(repeated[1].1, first as FuncFn));
         let merged = function_table(&[&SORTED, &OTHER]);
         assert_eq!(merged.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 2, 3]);
         assert!(std::ptr::fn_addr_eq(merged[2].1, first as FuncFn));

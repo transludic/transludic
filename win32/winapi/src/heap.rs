@@ -452,12 +452,17 @@ impl Heap {
     /// highest block handed out (THESEUS_MEMSTAT, memstat.rs).
     pub fn stats(&self) -> (u32, u32, u32) {
         let f = self.freelist.borrow();
-        let free = f.nodes.iter().map(|n| n.size).sum::<u32>()
-            + f.bins
-                .iter()
-                .enumerate()
-                .map(|(i, v)| i as u32 * ALIGN * v.len() as u32)
-                .sum::<u32>();
+        let binned = f.bins.iter().enumerate().map(|(i, v)| {
+            (i as u32)
+                .saturating_mul(ALIGN)
+                .saturating_mul(v.len() as u32)
+        });
+        let free = f
+            .nodes
+            .iter()
+            .map(|n| n.size)
+            .chain(binned)
+            .fold(0u32, u32::saturating_add);
         (f.size + self.big_blocks().1, free, f.top)
     }
 
@@ -799,6 +804,12 @@ const BINNED: u32 = 1 << 31;
 /// requested size, so that HeapSize is exact.
 const ALIGN: u32 = 8;
 const SLACK: u32 = ALIGN - 1;
+
+/// The bin of blocks of `size` bytes (header included, a multiple of ALIGN).
+fn bin_index(size: u32) -> usize {
+    (size >> ALIGN.trailing_zeros()) as usize
+}
+
 /// Blocks from this size on (with their header) are large blocks: Wine's
 /// HEAP_MIN_LARGE_BLOCK_SIZE on 32-bit (dlls/ntdll/heap.c: 0x10000 * BLOCK_ALIGN - 0x1000),
 /// which Windows and Wine allocate on their own with a 32-byte header, so their data is aligned
@@ -836,11 +847,7 @@ impl FreeList {
     #[inline]
     fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
         let size = requested.checked_add(4 + SLACK)? & !SLACK;
-        let addr = match self
-            .bins
-            .get_mut((size / ALIGN) as usize)
-            .and_then(Vec::pop)
-        {
+        let addr = match self.bins.get_mut(bin_index(size)).and_then(Vec::pop) {
             Some(addr) => addr,
             None => self.take_node(mem, size)?,
         };
@@ -884,7 +891,7 @@ impl FreeList {
             }
             None => return None,
         };
-        let free = &mut self.nodes[i];
+        let free = self.nodes.get_mut(i)?;
         let gap = pad(free.addr);
         // (The fit check above: gap + size <= free.size.)
         let addr = free.addr.wrapping_add(gap);
@@ -904,12 +911,13 @@ impl FreeList {
             }
         } else {
             free.size = rest;
-            free.addr += size;
+            // (size <= free.size: the fit check.)
+            free.addr = free.addr.wrapping_add(size);
             if free.size == 0 {
                 self.nodes.remove(i);
             }
         }
-        let end = addr + size;
+        let end = addr.wrapping_add(size);
         if end > self.top {
             if (end >> 24) != (self.top >> 24) {
                 log::info!(
@@ -979,7 +987,7 @@ impl FreeList {
             if s & SLACK != 0 {
                 return false;
             }
-            let Some(bin) = self.bins.get_mut((s / ALIGN) as usize) else {
+            let Some(bin) = self.bins.get_mut(bin_index(s)) else {
                 return false;
             };
             let Some(pos) = bin.iter().position(|&a| a == cur) else {
@@ -1012,11 +1020,14 @@ impl FreeList {
         let size = header & !SLACK;
         if size <= BIN_MAX {
             mem.write::<u32>(addr, size | BINNED);
-            let i = (size / ALIGN) as usize;
+            // (size <= BIN_MAX: at most BIN_MAX / ALIGN + 1 bins.)
+            let i = bin_index(size);
             if i >= self.bins.len() {
-                self.bins.resize_with(i + 1, Vec::new);
+                self.bins.resize_with(i.saturating_add(1), Vec::new);
             }
-            self.bins[i].push(addr);
+            if let Some(bin) = self.bins.get_mut(i) {
+                bin.push(addr);
+            }
             return;
         }
         self.release(mem, addr);
