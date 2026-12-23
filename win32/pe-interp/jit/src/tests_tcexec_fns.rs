@@ -10499,3 +10499,98 @@ fn tc_recursive_guarded_helpers() {
         }
     }
 }
+
+#[test]
+fn tc_direct_jump_stub() {
+    let _serial = crate::tests_exec::serial();
+    const STUB: u32 = CODE + SPAN;
+    const DEST: u32 = CODE + 2 * SPAN;
+    let caller = lower_leaf(
+        CODE,
+        b(|a| {
+            a.stc()?;
+            a.call(STUB as u64)?;
+            a.ret()
+        }),
+    );
+    let emit = |stub: &ir::Region| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(STUB, stub)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let mut stub = lower_leaf(STUB, b(|a| a.jmp(DEST as u64)));
+    let ll = emit(&stub);
+    assert!(ll.contains(&format!("call i32 @tcir_dispatch(ptr %st, i32 {DEST})")));
+    assert!(!ll.contains("call i64 @t_1200"));
+    stub.split = true;
+    assert!(!emit(&stub).contains("call i32 @tcir_dispatch("));
+    for body in [
+        b(|a| {
+            a.mov(eax, ebx)?;
+            a.jmp(DEST as u64)
+        }),
+        b(|a| {
+            a.mov(dword_ptr(edi), eax)?;
+            a.jmp(DEST as u64)
+        }),
+        b(|a| a.jmp(eax)),
+    ] {
+        let ll = emit(&lower_leaf(STUB, body));
+        assert!(!ll.contains("call i32 @tcir_dispatch("));
+    }
+
+    // Use the real dispatcher. Observe the frame depth, the reset
+    // flags, and whether the target entered the ordinary function cache.
+    let support = stubs(&Default::default())
+        .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
+        + &format!(
+            "define i32 @tcir_dispatch(ptr %st, i32 %pc) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i32 %f(ptr %st, i32 %pc)\n  ret i32 %r\n}}\n",
+            runtime::tcir::tcir_dispatch as *const () as usize
+        );
+    let Some(m) = load(&ll, &support, "tc_direct_jump_stub", &[CODE]) else {
+        return;
+    };
+    fn target(ctx: &mut Context, pc: u32) -> u32 {
+        ctx.cpu.regs.eax = ctx.depth;
+        ctx.cpu.regs.ecx = pc;
+        ctx.cpu.regs.edi = ctx.cpu.flags.bits();
+        let ret = ctx.pop32();
+        if ctx.cpu.regs.edx != 0 { DATA } else { ret }
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(DEST, target)],
+    );
+    for (limit, redirect, result, expected_sp) in [
+        (2, 0, STUB, STACK - 4),
+        (3, 0, DONE, STACK + 4),
+        (3, 1, DATA, STACK),
+    ] {
+        unsafe { *m.limit = limit };
+        ctx.depth = 2;
+        ctx.unwinding = false;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.edx = redirect;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!((ret, ctx.cpu.regs.esp), (result, expected_sp));
+        assert_eq!((ctx.depth, ctx.unwinding), (2, result != DONE));
+        let cached = unsafe { runtime::tcir::cached_leaf((&raw mut ctx.cpu).cast(), DEST, target) };
+        assert_eq!(cached, u32::from(limit > 2));
+        if limit == 2 {
+            assert!(ctx.cpu.flags.contains(runtime::Flags::CF));
+        } else {
+            let r = &ctx.cpu.regs;
+            assert_eq!((r.eax, r.ecx, r.edi), (3, DEST, 0));
+        }
+    }
+}

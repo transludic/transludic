@@ -158,6 +158,28 @@ pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
     call && returns
 }
 
+/// The entire primary entry is a jump with no guest effects. Its
+/// EXIT_JUMP would make tcir_finish dispatch this address verbatim.
+fn jump_stub(r: &Region) -> Option<u32> {
+    let [b] = r.blocks.as_slice() else {
+        return None;
+    };
+    let [body @ .., Op::Br(Target::Out(x))] = b.ops.as_slice() else {
+        return None;
+    };
+    let Op::Const(pc) = b.ops[x.pc as usize] else {
+        return None;
+    };
+    (!r.split
+        && r.entries.contains(&(r.pc, 0))
+        && x.kind == EXIT_JUMP
+        && changed_args(b, &x.state) == 0
+        && body
+            .iter()
+            .all(|op| matches!(op, Op::Param(_) | Op::Const(_))))
+    .then_some(pc)
+}
+
 /// A straight-line wrapper has a single call and a continuation
 /// ending in RET. Unlike a guarded helper this frame is always counted
 /// in the Context depth when we inline it.
@@ -843,17 +865,34 @@ impl Lx<'_> {
                 true,
             );
         }
-        let _ = writeln!(
-            self.body,
-            "  {me}res = call i64 {call}
+        // Keep the stub's real depth, cleared flags and full dispatch
+        // semantics (including cache fills, hooks and redirection).
+        let jump = if !leaf
+            && !self.private_regs
+            && matches!(self.r.blocks[self.bi].ops[c.exit.pc as usize], Op::Const(_))
+        {
+            self.by_pc.and_then(|m| jump_stub(m.get(&pc)?))
+        } else {
+            None
+        };
+        if let Some(target) = jump {
+            let _ = writeln!(
+                self.body,
+                "  {me}ret = call i32 @tcir_dispatch(ptr %st, i32 {target})"
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}res = call i64 {call}
   {me}ret = trunc i64 {me}res to i32"
-        );
+            );
+        }
         if scratch {
             vec_copy_frame(&mut self.body, mask, true, &format!("{}in", &me[1..]), true);
         }
         let mut extra = String::new();
         let mut returned = format!("{me}ret");
-        if leaf {
+        if leaf || jump.is_some() {
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
             // tcir_finish can resume guest execution using the real CPU.
