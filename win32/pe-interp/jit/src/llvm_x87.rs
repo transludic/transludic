@@ -1032,7 +1032,7 @@ impl Lx<'_> {
         let branch = before_exit
             .iter()
             .rposition(|op| matches!(op, Op::BrIf(..)))?;
-        let Op::BrIf(cond, Target::Block(back)) = &before_exit[branch] else {
+        let Op::BrIf(_, Target::Block(back)) = &before_exit[branch] else {
             return None;
         };
         let body = &before_exit[..branch];
@@ -1087,14 +1087,57 @@ impl Lx<'_> {
         // Keeping the integer producer and both exits in the same loop
         // also lets LLVM discard the flags that neither edge needs.
         let integer = body.iter().any(|op| matches!(op, Op::X87(X87::PushI32(_))));
-        if w.delta != 0 || (!integer && !w.needs_control(ops)) {
+        let transfer = !integer && !w.needs_control(ops);
+        // A second loop copy pays off for short rotations with live
+        // slots. Exclude arithmetic helpers and pure push/pop sequences.
+        if w.delta != 0
+            || (transfer
+                && (w.upper == 8
+                    || body.len() > 96
+                    || body
+                        .iter()
+                        .any(|op| matches!(op, Op::X87(X87::Un(_) | X87::Rt(_) | X87::Patan)))))
+        {
             return None;
         }
         let id = self.fresh("x87loop");
         let top = self.window_guard(&w, &id);
         self.ops(0..ops.len(), None);
 
-        let mut stack = self.window_stack(&id, &top);
+        // A transfer can map the same guest slot to itself across a
+        // backedge. Only let LLVM cache that value during serial guest
+        // execution. Keep the TOP proof and stack PHIs in both copies.
+        if transfer {
+            self.label(format!("{id}fast"));
+            let _ = writeln!(
+                self.body,
+                "  %{id}parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %{id}turns = icmp eq i8 %{id}parallel, 0
+  br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
+            );
+            self.transfer = Some("shared");
+            self.balanced_body(&format!("{id}shared"), &top, &w, branch, true);
+            self.transfer = Some("serial");
+            self.balanced_body(&format!("{id}serial"), &top, &w, branch, false);
+            self.transfer = None;
+        } else {
+            self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
+        }
+        Some(())
+    }
+
+    fn balanced_body(&mut self, id: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
+        let bi = self.bi;
+        let ops = &self.r.blocks[bi].ops;
+        let [
+            Op::BrIf(cond, Target::Block(back)),
+            ..,
+            Op::Br(Target::Block(exit)),
+        ] = &ops[branch..]
+        else {
+            unreachable!()
+        };
+        let mut stack = self.window_stack(id, top);
         // The TOP guard proves these incoming slots are occupied. They
         // may carry results between iterations as well as constants.
         let mut initial = Vec::new();
@@ -1105,7 +1148,7 @@ impl Lx<'_> {
                 .insert(k, (format!("%{id}live{k}"), Slot::Clean));
         }
         self.fast = 0..ops.len();
-        if self.local_ranges(&id, *cond, back).is_none() {
+        if self.transfer.is_some() || self.local_ranges(id, *cond, back).is_none() {
             let _ = writeln!(self.body, "  br label %{id}body");
         }
         self.label(format!("{id}body"));
@@ -1113,7 +1156,8 @@ impl Lx<'_> {
             let next = self.val(v);
             let _ = writeln!(
                 self.body,
-                "  %b{bi}_p{k}fast = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
+                "  %b{bi}_p{k}{} = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]",
+                self.transfer.unwrap_or("fast")
             );
         }
         let live_phis = self.body.len();
@@ -1126,8 +1170,8 @@ impl Lx<'_> {
                 );
             }
         }
-        self.preserve_accesses = integer || !tail.is_empty();
-        self.ops(0..body.len(), Some(&mut stack));
+        self.preserve_accesses = preserve;
+        self.ops(0..branch, Some(&mut stack));
         self.preserve_accesses = false;
         let mut phis = String::new();
         for (k, first) in initial.iter().enumerate() {
@@ -1149,11 +1193,10 @@ impl Lx<'_> {
         self.label(format!("{id}done"));
         // Every iteration writes the same slots, and no intervening
         // helper observes them. Commit even the stale slots on exit.
-        stack.flush(self, Some(&top), 0);
-        self.ops(tail, None);
+        stack.flush(self, Some(top), 0);
+        self.ops(branch + 1..ops.len() - 1, None);
         self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
         self.fast = 0..0;
-        Some(())
     }
 
     pub(super) fn windowed_block(&mut self, floating: Option<&recurrence::FloatPlan>) {

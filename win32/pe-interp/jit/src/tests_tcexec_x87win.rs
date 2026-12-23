@@ -1524,6 +1524,58 @@ fn tc_balanced_x87_live_slots() {
 }
 
 #[test]
+fn tc_balanced_x87_slot_rotation() {
+    let (name, body) = case("x87 slot rotation with serial and parallel guests", |a| {
+        let mut again = a.create_label();
+        a.fldcw(word_ptr(esi))?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(edi + 16))?;
+        a.fxch(st0, st1)?;
+        a.fst(qword_ptr(edi + 16))?;
+        a.fxch(st0, st1)?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.fstp(qword_ptr(edi))?;
+        a.fld(qword_ptr(edi + 16))?;
+        a.fld(qword_ptr(edi + 8))?;
+        a.fstp(qword_ptr(edi + 16))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_slot_rotation",
+        vec![fun(&name, body, vec![])],
+        36,
+        &Hooks {
+            prep: &|k, ctx| {
+                // The harness alternates the scheduler each invocation.
+                ctx.cpu.regs.ecx = [1, 5][k / 2 % 2];
+                ctx.cpu.fpu.st_top = [6, 0, 8][k / 4 % 3];
+                ctx.memory
+                    .write::<u16>(DATA, [0x027f, 0x007f, 0x0e7f][k / 12]);
+                ctx.memory.write::<u64>(
+                    ctx.cpu.regs.edi + 16,
+                    [
+                        0x7ff0_0000_0000_0001,
+                        0x7ff8_0000_0000_0002,
+                        (-1.5f64).to_bits(),
+                    ][k / 12],
+                );
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("load atomic i8, ptr @tcir_parallel"));
+            assert!(ll.contains("sharedlive0 = phi double"));
+            assert!(ll.contains("seriallive0 = phi double"));
+            assert_eq!(ll.matches("load volatile double").count(), 3);
+            assert_eq!(ll.matches("store volatile double").count(), 4);
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_integer_transfers() {
     for carry in [false, true] {
         let (name, body) = case("FILD stores with live or masked IMUL flags", move |a| {
