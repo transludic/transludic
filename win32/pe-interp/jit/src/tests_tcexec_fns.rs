@@ -3949,8 +3949,11 @@ fn tc_x87_recurrence() {
 }
 
 fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
-    let code = assemble(&body, pc, "tc_inline_leaf");
-    let blocks = blocks_of(&code, pc, &[]);
+    lower_leaf_code(pc, &assemble(&body, pc, "tc_inline_leaf"))
+}
+
+fn lower_leaf_code(pc: u32, code: &[u8]) -> ir::Region {
+    let blocks = blocks_of(code, pc, &[]);
     let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
     let f = front::tcfn::form(pc, &refs).unwrap();
     let r = front::tcfn::lower(&f).0;
@@ -5298,6 +5301,151 @@ fn tc_leaf_overflow() {
             }
         },
     );
+}
+
+/// Lower exactly the bytes installed for the interpreter.
+fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
+    let code = assemble(&body, pc, "tc_linked_call");
+    assert!(code.len() <= SPAN as usize);
+    ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
+    lower_leaf_code(pc, &code)
+}
+
+/// Compare a linked module with guest execution up to the same boundary,
+/// including a blocked CALL (before the target) or a redirected RET.
+/// Return whether the compiled run used an interpreted dispatch fallback.
+fn check_linked_call(
+    ctx: &mut Context,
+    m: &Loaded,
+    target: u32,
+    prep: impl Fn(&mut Context),
+) -> bool {
+    let reset = |ctx: &mut Context| {
+        init(ctx, 2);
+        ctx.depth = 2;
+        ctx.unwinding = false;
+        prep(ctx);
+    };
+    reset(ctx);
+    let pc = interp_until(ctx, CODE, 10_000, Some(target)).unwrap();
+    assert_eq!(pc, target);
+    let expected = out(ctx, pc);
+    reset(ctx);
+    STEPS.set(0);
+    let pc = runtime::tcir::enter(ctx, CODE, CODE, m.fns[0]);
+    assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
+    let bad = diff(&out(ctx, pc), &expected, ARITH);
+    assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
+    STEPS.get() != 0
+}
+
+#[test]
+fn tc_promoted_method() {
+    let _serial = crate::tests_exec::serial();
+    const METHOD: u32 = CODE + SPAN;
+    const OTHER: u32 = METHOD + SPAN;
+    const VTABLE: u32 = DATA + 64;
+    fn method(ctx: &mut Context, pc: u32) -> u32 {
+        interp(ctx, pc, 100).unwrap()
+    }
+    unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, METHOD, method) }
+    }
+    for table in [false, true] {
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            &[],
+            &[(METHOD, method), (OTHER, method)],
+        );
+        let caller = install_leaf(
+            &mut ctx,
+            CODE,
+            b(move |a| {
+                a.cmp(ecx, 9)?;
+                if table {
+                    a.mov(dword_ptr(edi), VTABLE)?;
+                    a.mov(edx, dword_ptr(esi))?;
+                    a.call(dword_ptr(edx + 4))?;
+                } else {
+                    a.mov(dword_ptr(edi + 8), METHOD)?;
+                    a.call(dword_ptr(esi + 8))?;
+                }
+                a.adc(edi, 0)?;
+                a.ret()
+            }),
+        );
+        let leaf = install_leaf(
+            &mut ctx,
+            METHOD,
+            b(|a| {
+                let mut done = a.create_label();
+                a.test(ebp, ebp)?;
+                a.jz(done)?;
+                a.mov(dword_ptr(esp), ebp)?;
+                a.set_label(&mut done)?;
+                a.add(eax, 3)?;
+                a.ret()
+            }),
+        );
+        install_leaf(
+            &mut ctx,
+            OTHER,
+            b(|a| {
+                a.sub(eax, 3)?;
+                a.ret()
+            }),
+        );
+        ctx.memory.write::<u32>(VTABLE + 4, METHOD);
+        let regions = [caller, leaf];
+        let plan = llvm::Indirect::new(&regions, ctx.memory.bytes, |_| true);
+        assert_eq!(plan.targets(), BTreeSet::from([METHOD]), "table {table}");
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let (ll, _) = llvm::module_tc_linked(
+            &regions[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &plan,
+        );
+        assert!(ll.contains("call i32 @tcic_1200("));
+        assert!(ll.contains("define internal i64 @t_1200("));
+        assert!(ll.contains("call i32 @tcir_dispatch("));
+        let mut support = stubs(&BTreeSet::new());
+        support += &format!(
+            "define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+            cached as *const () as usize
+        );
+        let Some(m) = load(&ll, &support, "tc_promoted_method", &[CODE]) else {
+            return;
+        };
+        // First dispatch fills the binding cache. A warm hit, including
+        // a redirect, must execute without calling the interpreter.
+        for (slot, redirect, limit, target, fallback) in [
+            (METHOD, 0, 3, DONE, true),
+            (METHOD, 0, 3, DONE, false),
+            (METHOD, DONE - 4, 3, DONE - 4, false),
+            (METHOD, 0, 2, METHOD, false),
+            (OTHER, 0, 3, DONE, true),
+        ] {
+            unsafe { *m.limit = limit };
+            let dispatched = check_linked_call(&mut ctx, &m, target, |ctx| {
+                ctx.cpu.regs.eax = u32::MAX - 1;
+                // ESI normally aliases EDI. A different receiver can carry
+                // another callback, or the guest can patch a vtable slot.
+                if table || slot == METHOD {
+                    ctx.cpu.regs.esi = ctx.cpu.regs.edi;
+                } else {
+                    ctx.memory.write::<u32>(DATA + 8, slot);
+                }
+                ctx.cpu.regs.ebp = redirect;
+                ctx.memory.write::<u32>(VTABLE + 4, slot);
+            });
+            assert_eq!(dispatched, fallback);
+        }
+    }
 }
 
 #[test]
