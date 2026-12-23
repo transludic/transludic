@@ -8,7 +8,7 @@ pub(in super::super) struct Remainder {
     dispatch: usize,
     bases: [u32; 2],
     index: u32,
-    terms: Vec<[V; 2]>,
+    count: usize,
 }
 
 fn address(ops: &[Op], v: V) -> Option<(u32, u32, i32)> {
@@ -106,7 +106,6 @@ impl Fixed {
         if arms.contains(&self.entry) {
             return None;
         }
-        let mut terms = Vec::new();
         for (n, i) in arms.clone().enumerate() {
             let b = r.blocks.get(i)?;
             let pair = term(b, i + 1)?;
@@ -115,7 +114,6 @@ impl Fixed {
                     return None;
                 }
             }
-            terms.push(pair);
         }
         // Every way into the suffix must carry the checked bases. Other
         // tables may name these PCs, but a recovery edge exits to windows.
@@ -149,15 +147,55 @@ impl Fixed {
             dispatch: d,
             bases: [x, y],
             index,
-            terms,
+            count,
         })
     }
 }
 
 impl Remainder {
+    /// Put each suffix in a single block so SLP sees adjacent products.
+    /// At most eight terms. Each term restores TOP and passes every
+    /// parameter unchanged, with no poll or other exit between terms.
+    /// Only this fixed copy changes. Public entries still run the original.
+    pub(in super::super) fn expand(&self, r: &Region) -> Region {
+        let mut copy = r.clone();
+        let first = self.dispatch + 1;
+        let end = first + self.count;
+        for i in first..end - 1 {
+            let ops = &mut copy.blocks[i].ops;
+            let Some(Op::Br(Target::Block(mut e))) = ops.pop() else {
+                unreachable!()
+            };
+            for next in &r.blocks[i + 1..end] {
+                let offset = ops.len() as V;
+                for mut op in next.ops.iter().cloned() {
+                    match &mut op {
+                        Op::Param(_) | Op::Const(_) => (),
+                        Op::Bin(_, a, b) => {
+                            *a += offset;
+                            *b += offset;
+                        }
+                        Op::Load { addr: v, .. }
+                        | Op::X87(X87::PushF32(v) | X87::Arith(_, _, FSrc::F32(v))) => *v += offset,
+                        Op::X87(X87::Arith(_, _, FSrc::St(_)) | X87::Pop) => (),
+                        Op::Br(Target::Block(step)) => {
+                            e.to = step.to;
+                            e.count = e.count.saturating_add(step.count);
+                            continue;
+                        }
+                        _ => unreachable!("unrecognized dot term"),
+                    }
+                    ops.push(op);
+                }
+            }
+            ops.push(Op::Br(Target::Block(e)));
+        }
+        copy
+    }
+
     pub(in super::super) fn prepare(&self, l: &mut Lx<'_>) {
         let i = l.bi;
-        let hi = 4 * (self.terms.len() - 1) as i32;
+        let hi = 4 * (self.count - 1) as i32;
         if i == self.dispatch {
             let [x, y] = self.bases;
             let index = self.index;
@@ -178,15 +216,23 @@ impl Remainder {
             l.body +=
                 "  %rem_base0 = zext i32 %rem_x to i64\n  %rem_base1 = zext i32 %rem_y to i64\n";
         } else if let Some(n) = i.checked_sub(self.dispatch + 1)
-            && let Some(pair) = self.terms.get(n)
+            && n < self.count
         {
-            for (k, &v) in pair.iter().enumerate() {
+            for k in 0..2 {
                 let _ = writeln!(
                     l.body,
                     "  %b{i}_row{k} = getelementptr i8, ptr %mem, i64 %rem_base{k}"
                 );
-                l.rows.insert(v, (k, hi - 4 * n as i32));
             }
+            let mut load = 0;
+            for op in &l.r.blocks[i].ops {
+                if let Op::Load { addr, .. } = op {
+                    let off = hi - 4 * (n + load / 2) as i32;
+                    l.rows.insert(*addr, (load % 2, off));
+                    load += 1;
+                }
+            }
+            assert_eq!(load, 2 * (self.count - n));
         }
     }
 }

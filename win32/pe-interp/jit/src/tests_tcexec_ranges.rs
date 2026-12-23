@@ -2576,12 +2576,22 @@ fn counted_dot_with_spilled_trip_count() {
                         ctx.memory
                             .write::<f32>(DATA + i * 4, i as f32 * 0.125 - 2.25);
                     }
-                    ctx.memory.write::<u32>(cell - 8, count);
                     let bits = [0xfff8_1234_5678_9abc, (-0.0f64).to_bits(), 1][k / 2 % 3];
                     ctx.memory.write::<u64>(DATA + 448, bits);
                     if suffix {
                         // Both ordinary modulo arithmetic and a wrap in
                         // the suffix itself. Resume with four live sums.
+                        // Exercise both input positions. Nearest arithmetic
+                        // can propagate either quiet payload for two NaNs.
+                        match k / 2 {
+                            15 => ctx.memory.write::<u32>(DATA + 12, 0x7f80_4321),
+                            16 => ctx.memory.write::<u32>(DATA + 160 + 8, 0xffc0_1234),
+                            17 => {
+                                ctx.memory.write::<u32>(DATA + 4, 0x7f80_4321);
+                                ctx.memory.write::<u32>(DATA + 160 + 4, 0x7fc0_4321);
+                            }
+                            _ => {}
+                        }
                         let origin = match k / 10 % 3 {
                             0 => 0,
                             1 => DATA + 8,
@@ -2591,6 +2601,8 @@ fn counted_dot_with_spilled_trip_count() {
                         ctx.memory.write::<u32>(DATA + 456, index);
                         ctx.memory.write::<u32>(DATA + 460, (k / 2 % 5) as u32);
                     }
+                    // The initial trip count can overlap either input.
+                    ctx.memory.write::<u32>(cell - 8, count);
                 },
                 ..Hooks::none()
             },
@@ -2605,6 +2617,14 @@ fn counted_dot_with_spilled_trip_count() {
                 assert_eq!(hot.contains("%rem_fits"), saved == -40);
                 if saved == -40 {
                     assert_eq!(hot.matches("i64 %rem_base").count(), 8);
+                    // Every arm contains all its own loads, in guest order.
+                    let loads = hot
+                        .lines()
+                        .filter(|l| {
+                            l.contains("_row") && l.contains(", i64 ") && !l.contains("%rem_base")
+                        })
+                        .count();
+                    assert_eq!(loads, 2 * (4 + 3 + 2 + 1));
                 }
                 assert_eq!(hot.contains("streamoffset = phi i64"), counted);
                 if counted {

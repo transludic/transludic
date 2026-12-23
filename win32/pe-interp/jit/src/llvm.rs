@@ -5262,6 +5262,8 @@ windows:"#,
         }
         _ => None,
     };
+    let expanded = remainder.as_ref().map(|suffix| suffix.expand(r));
+    let r = expanded.as_ref().unwrap_or(r);
     let frames = match mode {
         EntryMode::Fixed(plan, _) => ranges::frames(
             r,
