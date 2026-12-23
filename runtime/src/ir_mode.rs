@@ -104,6 +104,9 @@ mod tests {
         for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(Some(f), DOS);
             assert!(!ok && err.contains("ranslate without TC_IR"), "{f}: {err}");
+            // Each refusal names its own reason.
+            let planes = err.contains("VGA planes of the runtime feature vga_planar");
+            assert_eq!(planes, f == "vga_planar", "{f}: {err}");
         }
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(Some(f), CHECK);
