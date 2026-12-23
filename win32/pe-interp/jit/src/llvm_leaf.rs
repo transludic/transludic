@@ -220,6 +220,7 @@ pub(super) fn select<'a>(
     let mut candidates = Vec::new();
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
+    let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
     for (pc, blocks) in sites {
         let n = blocks.len();
         let Some(&r) = by_pc.get(&pc) else { continue };
@@ -305,6 +306,13 @@ pub(super) fn select<'a>(
                 .any(|op| matches!(op, Op::X87(X87::Un(FUn::Round))))
             && eligible(r)
         {
+            candidates.push((n, cost, true, r));
+            continue;
+        }
+        // A recursive loop can call one helper to update an object and
+        // another to undo the update. Keep the guest registers visible
+        // across both calls, including helpers with their own short loops.
+        if recursive && looped && n == 1 && cost <= 384 && vec_mask(r) == 0 && eligible(r) {
             candidates.push((n, cost, true, r));
             continue;
         }

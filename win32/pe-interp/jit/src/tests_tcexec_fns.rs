@@ -4146,6 +4146,79 @@ fn tc_simd_cvt_saturating_use() {
 }
 
 #[test]
+fn tc_recursive_loop_helper() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let caller = b(|a| {
+        let mut entry = a.create_label();
+        let mut again = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut entry)?;
+        a.test(ecx, ecx)?;
+        a.je(done)?;
+        a.mov(ebx, 2)?;
+        a.set_label(&mut again)?;
+        a.call(HELPER as u64)?;
+        a.dec(ebx)?;
+        a.jnz(again)?;
+        a.dec(ecx)?;
+        a.call(entry)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let helper = b(|a| {
+        let mut hit = a.create_label();
+        for i in 0..4 {
+            a.cmp(eax, i)?;
+            a.je(hit)?;
+        }
+        a.add(eax, 1)?;
+        a.ret()?;
+        a.set_label(&mut hit)?;
+        a.add(eax, 3)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
+        for (k, byte) in assemble(body, pc, "tc_recursive_loop_helper")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    let regions = [lower_leaf(CODE, caller), lower_leaf(HELPER, helper)];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let links = llvm::Indirect::new(&regions, &[], |_| true);
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &links).0;
+    assert!(ll.contains("define internal i64 @t_1200("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_recursive_loop_helper",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for k in 0..16 {
+        init(&mut ctx, k);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        let got = out(&ctx, pc);
+        assert_eq!((ctx.depth, ctx.unwinding), (0, false));
+        init(&mut ctx, k);
+        let ret = interp(&mut ctx, CODE, 10_000).unwrap();
+        let bad = diff(&got, &out(&ctx, ret), !0);
+        assert!(bad.is_empty(), "case {k}: {bad:?}");
+    }
+    unsafe { *m.limit = 0 };
+    init(&mut ctx, 0);
+    let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+    assert_eq!((pc, ctx.cpu.regs.esp), (HELPER, STACK - 4));
+    assert_eq!((ctx.depth, ctx.unwinding), (0, true));
+}
+
+#[test]
 fn tc_inline_leaf() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;
