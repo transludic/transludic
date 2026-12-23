@@ -8784,6 +8784,186 @@ fn tc_callback_byte_flags() {
     }
 }
 
+/// A separately built provider with no hint still links. Exercise both
+/// weak fallback and strong binding, including a redirected RET that
+/// must materialize flags even for an otherwise dead continuation.
+#[test]
+fn tc_foreign_profile_callback() {
+    let _serial = crate::tests_exec::serial();
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    const SLOT: u32 = CODE + SPAN;
+    const OTHER: u32 = SLOT + SPAN;
+    const INNER: u32 = OTHER + SPAN;
+    static HITS: AtomicU32 = AtomicU32::new(0);
+    type Primary = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u64) -> u32;
+    fn method(ctx: &mut Context, pc: u32) -> u32 {
+        interp(ctx, pc, 100).unwrap()
+    }
+    // Like tc's generated provider. Count cache hits separately from
+    // calls to the fallback so an unselected fast path cannot pass.
+    unsafe extern "C-unwind" fn owner(
+        st: *mut u8,
+        mem: *mut u8,
+        target: u32,
+        next: u64,
+        t: Primary,
+    ) -> u32 {
+        unsafe {
+            if target == SLOT && runtime::tcir::cached_leaf(st, SLOT, method) != 0 {
+                HITS.fetch_add(1, Relaxed);
+                return runtime::tcir::enter_profiled_dispatch(st, mem, target, next, t);
+            }
+            runtime::tcir::tcir_dispatch(st, target)
+        }
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(SLOT, method), (OTHER, method), (INNER, method)],
+    );
+    let wrappers = [install_leaf(
+        &mut ctx,
+        SLOT,
+        b(|a| {
+            a.call(esi)?;
+            a.add(eax, 1)?;
+            a.ret()
+        }),
+    )];
+    install_leaf(
+        &mut ctx,
+        INNER,
+        b(|a| {
+            let mut done = a.create_label();
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp + 4), edx)?;
+            a.set_label(&mut done)?;
+            a.mov(eax, -1)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        OTHER,
+        b(|a| {
+            a.add(eax, 17)?;
+            a.ret()
+        }),
+    );
+    let mut plan = llvm::Indirect::new(&wrappers, &[], |_| true);
+    plan.bind_dispatch(&wrappers);
+    plan.bind_foreign(
+        &wrappers,
+        &Default::default(),
+        &BTreeSet::new(),
+        &[SLOT].into(),
+    );
+    assert!(plan.foreign_entry(SLOT));
+    let (provider, _) = llvm::module_tc_linked(
+        &wrappers[0],
+        &[(SLOT, &wrappers[0])].into(),
+        &|_| None,
+        false,
+        &plan,
+    );
+    assert!(provider.contains("define hidden i32 @tgp_1200("));
+    assert!(provider.contains("i64 %dead_return"));
+    for dead in [false, true] {
+        let callers = [install_leaf(
+            &mut ctx,
+            CODE,
+            b(move |a| {
+                a.call(ecx)?;
+                if dead {
+                    a.add(eax, ebx)?
+                } else {
+                    a.adc(eax, ebx)?
+                }
+                a.ret()
+            }),
+        )];
+        let mut plan = llvm::Indirect::new(&callers, &[], |_| false);
+        plan.bind_foreign(
+            &callers,
+            &[(CODE, vec![SLOT])].into(),
+            &[CODE].into(),
+            &Default::default(),
+        );
+        let (ll, _) = llvm::module_tc_linked(
+            &callers[0],
+            &[(CODE, &callers[0])].into(),
+            &|_| None,
+            false,
+            &plan,
+        );
+        let call = ll
+            .lines()
+            .find(|l| l.contains("call i32 @tcipa_1200("))
+            .unwrap();
+        assert!(
+            call.ends_with(if dead { "i64 4098)" } else { "i64 -1)" }),
+            "{call}"
+        );
+        for present in [false, true] {
+            ctx.func_cache.fill((0, None));
+            let mut support = stubs(&BTreeSet::new());
+            let mut modules = vec![&ll[..]];
+            if present {
+                support += &format!(
+                    "declare hidden i32 @tgp_1200(ptr,ptr,i64)\ndefine i32 @tcipa_1200(ptr %s, ptr %m,i32 %t,i64 %n) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %s,ptr %m,i32 %t,i64 %n,ptr @tgp_1200)\n  ret i32 %r\n}}\n",
+                    owner as *const () as usize
+                );
+                modules.push(&provider);
+            }
+            modules.push(&support);
+            let Some(m) = load_modules(&modules, "tc_foreign_callback", &[CODE]) else {
+                return;
+            };
+            for (pc, redirect, hit) in [
+                (SLOT, 0, false),
+                (SLOT, 0, true),
+                (SLOT, DONE - 4, true),
+                (OTHER, 0, false),
+            ] {
+                HITS.store(0, Relaxed);
+                check_linked_call(
+                    &mut ctx,
+                    &m,
+                    CODE,
+                    if redirect == 0 { DONE } else { redirect },
+                    |ctx| {
+                        ctx.cpu.regs.ecx = pc;
+                        ctx.cpu.regs.esi = INNER;
+                        ctx.cpu.regs.edx = redirect;
+                    },
+                );
+                assert_eq!(HITS.load(Relaxed), (present && hit) as u32);
+            }
+        }
+    }
+    unsafe extern "C-unwind" fn blocked(_: *mut u8, _: *mut u8, _: u64) -> u32 {
+        panic!("entered while depth blocked")
+    }
+    init(&mut ctx, 2);
+    ctx.depth = runtime::max_depth();
+    let before = out(&ctx, SLOT);
+    let ret = unsafe {
+        runtime::tcir::enter_profiled_dispatch(
+            std::ptr::addr_of_mut!(ctx.cpu).cast(),
+            ctx.memory.base_ptr(),
+            SLOT,
+            u64::MAX,
+            blocked,
+        )
+    };
+    assert_eq!((ctx.depth, ret), (runtime::max_depth(), SLOT));
+    assert!(diff(&out(&ctx, ret), &before, u32::MAX).is_empty());
+}
+
 #[test]
 fn tc_private_callback_latch() {
     let _serial = crate::tests_exec::serial();

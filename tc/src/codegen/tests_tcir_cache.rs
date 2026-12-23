@@ -1130,3 +1130,118 @@ fn late_strength_reduction_is_scoped_and_keyed() {
         assert!(other.for_module(dense.as_bytes(), false).is_none());
     }
 }
+
+#[test]
+fn foreign_profile_guards_filter_stale_and_mixed_predictions() {
+    let module = |stem: &str, base, smc| crate::layout::LayoutModule {
+        file: format!("{stem}.dll"),
+        win_path: format!("C:\\{stem}.dll"),
+        stem: stem.into(),
+        base,
+        size: 0x1000,
+        exports: Default::default(),
+        ordinals: Default::default(),
+        imports: Vec::new(),
+        smc,
+    };
+    let layout = crate::layout::Layout {
+        modules: vec![
+            module("app", 0x1000, false),
+            module("plugin", 0x4000, false),
+            module("mutable", 0x6000, true),
+        ],
+        bits: 32,
+        builtins: Default::default(),
+        layer: Default::default(),
+    };
+    let hints: std::collections::HashMap<_, _> = [
+        (0x4001, vec![0x1000]),
+        (0x4100, vec![0x1000]),
+        (0x4200, vec![0x1001]),         // interior
+        (0x4300, vec![0x1200]),         // cold
+        (0x4400, vec![0x1800]),         // stale
+        (0x4500, vec![0x5000]),         // no module
+        (0x4600, vec![0x6000]),         // mutable code
+        (0x4700, vec![0x1000, 0x1200]), // mixed predictions
+        (0x4800, vec![0x1000]),         // direct CALL
+        (0x6000, vec![0x1400]),         // mutable caller
+        (0x9200, vec![0x1400]),         // no caller
+    ]
+    .into();
+    let part = super::func::Partition {
+        jump_targets: Default::default(),
+        funcs: vec![super::func::Func {
+            entry: 0x1000,
+            blocks: [0x1000, 0x1002].into(),
+        }],
+        owner: [
+            (0x1000, 0x1000),
+            (0x1001, 0x1000),
+            (0x1200, 0x1200),
+            (0x1400, 0x1400),
+        ]
+        .into(),
+        emitted_blocks: 0,
+        split: Default::default(),
+    };
+    let d = std::env::temp_dir().join(format!("tc-ir-foreign-profile-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (mut state, _) = super::tests_tcdos::instrs32(&[]);
+    state.layout = Some((layout, 0));
+    {
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        cg.call_guards = hints.clone();
+        cg.cold.insert(0x1200);
+        cg.finish_ir(d.to_str().unwrap(), &Default::default(), &part)
+            .unwrap();
+        assert!(!cg.buf.contains("tcipa_"));
+        let mut ir = super::tcir::Ir::default();
+        ir.regions
+            .push(region(0x1000, &[0xff, 0xd0, 0x83, 0xc0, 1, 0xc3]));
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+        assert_eq!(cg.buf.matches("fn tcipa_").count(), 1);
+        assert!(cg.buf.contains("fn tcipa_1000("));
+        assert!(
+            cg.buf.contains(
+                "target == 0x1000 && runtime::tcir::cached_leaf(st, 0x1000, f_1000) != 0"
+            )
+        );
+        assert!(
+            cg.buf.contains(
+                "runtime::tcir::enter_profiled_dispatch(st, mem, target, next, tgp_1000)"
+            )
+        );
+        assert!(cg.buf.contains("runtime::tcir::tcir_dispatch(st, target)"));
+    }
+    state.layout.as_mut().unwrap().1 = 1;
+    let part = super::func::Partition {
+        owner: Default::default(),
+        ..part
+    };
+    let mut cg = super::CodeGen::new(&state, false, false, false);
+    cg.call_guards = hints;
+    let mut ir = super::tcir::Ir::default();
+    ir.regions.push(region(0x4000, &[0x90, 0xff, 0xd0, 0xc3]));
+    for i in 1..8 {
+        ir.regions
+            .push(region(0x4000 + 0x100 * i, &[0xff, 0xd0, 0xc3]));
+    }
+    ir.regions
+        .push(region(0x4800, &[0xe8, 0xfb, 0xf7, 0xff, 0xff, 0xc3]));
+    cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+    for (i, pc) in [0x1000, 0x1000, 0x1001, 0x1200, 0x1800, 0, 0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let caller = 0x4000 + 0x100 * i;
+        let text = std::fs::read_to_string(d.join(format!("ir/t_{caller:x}.ll"))).unwrap();
+        if pc == 0 {
+            assert!(!text.contains("tcipa_"), "{caller:x}");
+        } else {
+            assert!(text.contains(&format!("call i32 @tcipa_{pc:x}(ptr %st, ptr %mem, i32 ")));
+            assert!(text.contains(&format!("define weak i32 @tcipa_{pc:x}(")));
+            assert!(text.contains("tail call i32 @tcir_dispatch(ptr %st, i32 %pc)"));
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}

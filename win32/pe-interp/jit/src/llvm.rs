@@ -168,6 +168,7 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     dispatch: Option<u32>,
+    foreign_entry: bool,
     /// Entry count of the original owner before appending sibling entries.
     shared: Option<usize>,
     caller: Option<&'a Region>,
@@ -2867,7 +2868,18 @@ impl Lx<'_> {
                 }
                 None => None,
             };
+            let foreign = target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
             let callee = match direct {
+                Some(sym) if foreign => {
+                    // A separately translated DLL can lack this hint, or
+                    // the predicted address may be cold or not code. Its
+                    // checked Rust entry overrides this weak fallback.
+                    // The two definitions intentionally differ (no ODR).
+                    self.declare(format!(
+                        "define weak i32 @{sym}(ptr %st, ptr %mem, i32 %pc, i64 %next) {{\n  %r = tail call i32 @tcir_dispatch(ptr %st, i32 %pc)\n  ret i32 %r\n}}"
+                    ));
+                    sym
+                }
                 Some(sym) => {
                     self.declare(format!("declare i32 @{sym}(ptr, i32)"));
                     sym
@@ -2889,6 +2901,16 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
+                );
+            } else if foreign {
+                let expected = if c.flags_dead {
+                    i64::from(c.exit.next)
+                } else {
+                    -1
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}r = call i32 @{callee}(ptr %st, ptr %mem, i32 {t}, i64 {expected})"
                 );
             } else {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
@@ -3666,6 +3688,7 @@ pub fn module_tc_linked(
         .unwrap_or_default();
     let links = Links {
         dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
+        foreign_entry: plan.foreign_entry(r.pc),
         shared: wrapper.as_ref().map(|(_, n)| *n),
         reusable: &reusable,
         caller: (!counted).then_some(r),
@@ -3943,7 +3966,7 @@ fn module_tc_inner(
         );
     }
     if let Some(pc) = links.dispatch {
-        indirect::emit_dispatch_entry(&mut s, pc);
+        indirect::emit_dispatch_entry(&mut s, pc, links.foreign_entry);
         let finish = "declare i32 @tcir_finish(ptr, i32, i64) cold".to_string();
         if !decls.contains(&finish) {
             decls.push(finish);
@@ -4761,7 +4784,8 @@ fn emit_with<'a>(
     let guarded_return = (links
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
-        || links.carry_returns.contains(&r.pc))
+        || links.carry_returns.contains(&r.pc)
+        || (links.foreign_entry && links.dispatch == Some(r.pc)))
         && !matches!(mode, EntryMode::Directed(..) | EntryMode::OtherEntry { .. });
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
@@ -5827,11 +5851,12 @@ windows:"#,
             r.pc
         ),
         (true, _) if guarded_return => {
-            let (link, attr) = if leaves.iter().any(|l| l.pc == r.pc) {
-                ("internal ", " alwaysinline")
-            } else {
-                ("", "")
-            };
+            let (link, attr) =
+                if links.dispatch == Some(r.pc) || leaves.iter().any(|l| l.pc == r.pc) {
+                    ("internal ", " alwaysinline")
+                } else {
+                    ("", "")
+                };
             format!(
                 "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
                 r.pc
