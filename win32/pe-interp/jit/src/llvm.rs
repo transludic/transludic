@@ -1745,6 +1745,23 @@ impl Lx<'_> {
                         );
                         continue;
                     }
+                    // A promoted callback has to preserve the whole flags
+                    // word across the next cache probe and possible miss.
+                    if self.callback_body
+                        && self.integer_leaf
+                        && *bo == Bin::Or
+                        && start == 0
+                        && self.fast.is_empty()
+                        && self.copy_flags.is_none()
+                        && let Some(byte) = leaf::byte_flags(&b.ops, *x, *y)
+                    {
+                        let byte = self.val(byte);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}idx = zext i32 {byte} to i64\n  {me}ptr = getelementptr inbounds i8, ptr @tcir_byte_flags, i64 {me}idx\n  {me}bits = load i8, ptr {me}ptr, align 1\n  {me} = zext i8 {me}bits to i32"
+                        );
+                        continue;
+                    }
                     if self.integer_leaf
                         && *bo == Bin::Ne
                         && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
@@ -3845,6 +3862,15 @@ fn module_tc_inner(
         if s.contains(&name) {
             let _ = writeln!(s, "declare {{i32, i1}} {name}(i32, i32)");
         }
+    }
+    if s.contains("ptr @tcir_byte_flags,") {
+        s += "@tcir_byte_flags = private unnamed_addr constant [256 x i8] c\"";
+        for b in 0u8..=255 {
+            let flags =
+                (b & 128) | (u8::from(b == 0) << 6) | (u8::from(b.count_ones() % 2 == 0) << 2);
+            let _ = write!(s, "\\{flags:02x}");
+        }
+        s += "\", align 16\n";
     }
     // rt_f32's tables: one copy a program, whichever modules hold them.
     for (k, tab) in ["tcir_rcp_tab", "tcir_rsqrt_tab"].into_iter().enumerate() {

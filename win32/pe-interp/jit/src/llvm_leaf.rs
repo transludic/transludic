@@ -1397,6 +1397,34 @@ pub(super) fn overflow(ops: &[Op], x: V, y: V) -> Option<(&'static str, V, V)> {
     }
 }
 
+/// The three byte-result flags in front::cur_flags. Only combine the full
+/// SF/ZF/PF expression. In particular, ZF tests the entire result, so a
+/// low-byte parity computation alone cannot justify the table index.
+pub(super) fn byte_flags(ops: &[Op], zs: V, parity: V) -> Option<V> {
+    let imm = |v: V, kind, n| match ops[v as usize] {
+        Op::Bin(k, x, c) if k == kind && matches!(ops[c as usize], Op::Const(m) if m == n) => {
+            Some(x)
+        }
+        _ => None,
+    };
+    let Op::Bin(Bin::Or, zf, sf) = ops[zs as usize] else {
+        return None;
+    };
+    let result = imm(imm(zf, Bin::Shl, 6)?, Bin::Eq, 0)?;
+    imm(result, Bin::And, 255)?;
+    let sign = imm(imm(sf, Bin::Shl, 7)?, Bin::Ne, 0)?;
+    if imm(sign, Bin::And, 128)? != result {
+        return None;
+    }
+    let Op::Eqz(odd) = ops[imm(parity, Bin::Shl, 2)? as usize] else {
+        return None;
+    };
+    let Op::Popcnt(low) = ops[imm(odd, Bin::And, 1)? as usize] else {
+        return None;
+    };
+    (imm(low, Bin::And, 255)? == result).then_some(result)
+}
+
 /// The ADD ESP flags after a call normally depend only on parity. Check
 /// the complete expression for CF, OF, ZF and SF. Pass through the other
 /// term as-is, so even a noncanonical parity computation is preserved.

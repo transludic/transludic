@@ -8468,6 +8468,86 @@ fn tc_callback_loop_entries() {
 }
 
 #[test]
+fn tc_callback_byte_flags() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    fn method(ctx: &mut Context, pc: u32) -> u32 {
+        interp(ctx, pc, 100).unwrap()
+    }
+    unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, LEAF, method) }
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(LEAF, method)],
+    );
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.mov(dword_ptr(edi + 8), LEAF)?;
+            a.call(dword_ptr(esi + 8))?;
+            a.ret()
+        }),
+    );
+    let mut regions = [
+        caller,
+        install_leaf(
+            &mut ctx,
+            LEAF,
+            b(|a| {
+                a.std()?;
+                a.sub(al, cl)?;
+                a.ret()
+            }),
+        ),
+    ];
+    let emit = |regions: &[ir::Region]| {
+        let plan = llvm::Indirect::new(regions, ctx.memory.bytes, |_| true);
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        llvm::module_tc_linked(&regions[0], &by_pc, &|_| None, false, &plan).0
+    };
+    let ll = emit(&regions);
+    assert_eq!(ll.matches("@tcir_byte_flags = private").count(), 1);
+    assert!(ll.contains("ptr @tcir_byte_flags,"));
+    assert!(!llvm::module_tc(&[&regions[1]], &|_| None).contains("@tcir_byte_flags"));
+    // Parity always uses the low byte, even for wider results. Refuse a
+    // different sign mask even when the other parts still look canonical.
+    let sign = regions[1].blocks[0]
+        .ops
+        .iter_mut()
+        .find(|op| matches!(op, ir::Op::Const(128)))
+        .unwrap();
+    *sign = ir::Op::Const(0x8000);
+    assert!(!emit(&regions).contains("@tcir_byte_flags"));
+    let support = format!(
+        "{}define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+        stubs(&BTreeSet::new()),
+        cached as *const () as usize
+    );
+    let Some(m) = load(&ll, &support, "tc_callback_byte_flags", &[CODE]) else {
+        return;
+    };
+    // Prime the cache and exercise all 256 results on the promoted path,
+    // including transitions through carry and signed overflow.
+    for x in 0..=256 {
+        for y in [0, 1, 128] {
+            let dispatched = check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+                ctx.cpu.regs.eax = 0x8000_0000 | (x & 255);
+                ctx.cpu.regs.ecx = 0xffff_0000 | y;
+                ctx.memory.write::<u32>(DATA + 8, LEAF);
+            });
+            assert_eq!(dispatched, x == 0 && y == 0);
+            assert!(ctx.cpu.flags.contains(runtime::Flags::DF));
+        }
+    }
+}
+
+#[test]
 fn tc_private_callback_latch() {
     let _serial = crate::tests_exec::serial();
     const FIRST: u32 = CODE + SPAN;
