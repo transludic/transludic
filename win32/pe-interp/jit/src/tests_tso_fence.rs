@@ -8,6 +8,7 @@ use crate::ir::{Op, Region, V};
 use crate::{front, llvm, tests_ir::tc_blocks};
 
 const EBX: u32 = 3;
+const ESI: u32 = 4;
 
 /// A fencing instruction: its text, its bytes, and whether an op is what it lowers to.
 type Fence = (&'static str, &'static [u8], fn(&Op) -> bool);
@@ -45,6 +46,7 @@ fn lower(code: &[u8]) -> Region {
         code.iter().map(|(p, v)| (*p, &v[..])).collect();
     let f = front::tcfn::form(0x1000, &refs)
         .expect("formed")
+        .with_cpuid(true)
         .with_atomics(true);
     let (r, st) = front::tcfn::lower(&f);
     crate::ir::verify(&r).unwrap();
@@ -98,5 +100,27 @@ fn a_load_is_not_reused_past_a_fence() {
             [1, 1],
             "{name}: [ebx]'s loads before and after it"
         );
+    }
+}
+
+/// cpuid serialises too, but lowers to no op of its own and overwrites ebx, so [esi] and the whole
+/// block: mov dword [esi], 1 / cpuid / mov eax, [esi] / ret, then with a load first instead.
+#[test]
+fn cpuid_ends_forwarding() {
+    for (name, first, want) in [
+        ("after a store", &[0xc7, 0x06, 1, 0, 0, 0][..], 1),
+        ("after a load", &[0x8b, 0x3e], 2),
+    ] {
+        let code = [first, &[0x0f, 0xa2, 0x8b, 0x06, 0xc3]].concat();
+        let r = lower(&code);
+        let ops = &r.blocks[0].ops;
+        let loads = ops
+            .iter()
+            .filter(|o| {
+                matches!(o, Op::Load { size: 4, addr, .. }
+                    if matches!(ops[*addr as usize], Op::Param(ESI)))
+            })
+            .count();
+        assert_eq!(loads, want, "{name}: loads of [esi]");
     }
 }

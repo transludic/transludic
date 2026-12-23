@@ -5439,6 +5439,10 @@ impl Fe<'_> {
             }
             // eax's leaf picks a row of Rust mode's table; the flags stay.
             Cpuid => {
+                // It serialises (SDM vol. 3A 9.3): as after mfence, a load after it reads memory.
+                if self.f.atomics {
+                    self.mem.clear();
+                }
                 let sse = self.f.cpuid.unwrap_or(false);
                 let leaf = self.reg32(Register::EAX);
                 let rows: Vec<(V, [u32; 4])> = runtime::cpuid_leaves(sse)
