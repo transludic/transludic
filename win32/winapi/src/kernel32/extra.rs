@@ -1320,6 +1320,14 @@ pub fn ReadProcessMemory(
         set_last_error(ERROR_NOACCESS);
         return false;
     }
+    // Wine: server/process.c DECL_HANDLER(read_process_memory) (PROCESS_VM_READ)
+    if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_READ) {
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
+            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        }
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     match super::child::suspended_read(hProcess, lpBaseAddress, nSize) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));

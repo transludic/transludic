@@ -163,16 +163,21 @@ fn is_program_module(full: &str) -> bool {
         || super::dll::module_path(0).is_some_and(|p| p.eq_ignore_ascii_case(full))
 }
 
-/// A loaded image whose path is `full` (case-insensitively) or that was read from the same host
-/// file.
+/// A loaded image whose path is `full` (case-insensitively), that was read from the same host
+/// path, or whose file `full` names by another name (a hard link: one file, so one module,
+/// which keeps the path it was first loaded by; kernel32 tests loader.c 1536-1552). Both names
+/// are looked at as they are now: a file deleted since it was loaded matches nothing (Windows
+/// keeps a mapped image's file from being deleted; here it was read whole).
+// Wine: dlls/ntdll/loader.c find_dll_file (after the name lookups, the file's id),
+// find_fileid_module
 fn find_path(images: &[Image], full: &str) -> Option<usize> {
     if images.is_empty() {
         return None;
     }
     let host = super::resolve_path(full);
-    images
-        .iter()
-        .position(|i| i.path.eq_ignore_ascii_case(full) || i.host == host)
+    images.iter().position(|i| {
+        i.path.eq_ignore_ascii_case(full) || i.host == host || host::fs::same_file(&i.host, &host)
+    })
 }
 
 /// GetModuleHandle of `name`: an image loaded from a file, by its full path or, for a bare

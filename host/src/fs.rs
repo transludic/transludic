@@ -200,6 +200,21 @@ pub fn hard_link(from: &Path, to: &Path) -> Result<()> {
     r
 }
 
+/// Whether `a` and `b` are two names of one existing file (a hard link's, `hard_link`), by the
+/// host's file identity. False when either is missing, and where the store has no second names
+/// (the browser's, THESEUS_FS_OVERLAY's in-memory files): there a file is its path.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        imp::same_file(a, b)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 pub fn set_current_dir(path: &Path) -> Result<()> {
     let r = imp::set_current_dir(path);
     changed();
@@ -293,6 +308,10 @@ mod tests_versions;
 #[cfg(test)]
 #[path = "fs_tests_link.rs"]
 mod tests_link;
+
+#[cfg(test)]
+#[path = "fs_tests_same_file.rs"]
+mod tests_same_file;
 
 #[cfg(not(target_family = "wasm"))]
 mod imp {
@@ -698,6 +717,27 @@ mod imp {
             ));
         }
         std::fs::hard_link(from, to)
+    }
+
+    /// `same_file`: the host's device and inode numbers (unix); never on the overlay, whose
+    /// files are per path and can't be linked (`hard_link`), nor on a host without them.
+    pub fn same_file(a: &Path, b: &Path) -> bool {
+        if overlay_on() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata(a), std::fs::metadata(b)) {
+                (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (a, b);
+            false
+        }
     }
 }
 

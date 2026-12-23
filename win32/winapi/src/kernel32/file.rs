@@ -2095,8 +2095,8 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if always_open(raw) {
         return true;
     }
-    if super::console::close_buffer(raw) {
-        return true; // a CreateConsoleScreenBuffer handle
+    if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+        return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
     // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).
