@@ -2046,7 +2046,13 @@ try24:
         let params = (0..NP)
             .map(|k| format!("%b{}_p{k}", self.bi))
             .collect::<Vec<_>>();
-        self.flush_regs(&params);
+        // The guard precedes the entire terminal block. If all its
+        // incoming registers still match the CPU, the outlined return
+        // can load them there directly. Storing them back on the cold
+        // edge makes SLP widen scalar reloads on the hot path too.
+        if self.dirty != 0 || self.private_regs || self.values.is_some() {
+            self.flush_regs(&params);
+        }
         if !clean {
             vec_copy(&mut self.body, self.vmask, false, &id);
         }

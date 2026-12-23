@@ -213,6 +213,55 @@ fn tc_x87_window_return() {
 }
 
 #[test]
+fn tc_x87_window_return_after_call() {
+    for pending in [false, true] {
+        let (name, body) = case("terminal arithmetic after a call", move |a| {
+            a.call((CODE + SPAN) as u64)?;
+            if pending {
+                let mut done = a.create_label();
+                a.add(esi, 8)?;
+                a.jnz(done)?;
+                a.ret()?;
+                a.set_label(&mut done)?;
+            }
+            a.fld(qword_ptr(esi))?;
+            a.fadd(qword_ptr(esi + 8))?;
+            a.fmul(qword_ptr(esi))?;
+            a.fsub(qword_ptr(esi + 8))?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        });
+        let (_, callee) = case("adjust source and set precision", |a| {
+            a.fldcw(word_ptr(esi + 32))?;
+            a.add(esi, 8)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_return_after_call",
+            vec![fun(&name, body, vec![callee])],
+            6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = [8, 0][k % 2];
+                    ctx.memory
+                        .write::<u16>(DATA + 32, [0x027f, 0x0a7f, 0x0e7f][k / 2]);
+                    for i in 0..4 {
+                        ctx.memory.write::<f64>(DATA + i * 8, i as f64 + 0.25);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let before = ll.split_once("tail call i64 @x87_return_").unwrap().0;
+                let guard = before.rsplit_once("slow:\n").unwrap().1;
+                assert_eq!(guard.contains("store i32 %b"), pending);
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_return_pending() {
     let (name, body) = case("terminal arithmetic after a push in another block", |a| {
         let mut done = a.create_label();
