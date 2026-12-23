@@ -284,6 +284,50 @@ fn tc_x87_window_transfers() {
 }
 
 #[test]
+fn tc_x87_window_compare_discard() {
+    for carry in [false, true] {
+        let (name, body) = case("discard the second operand before TEST AH", move |a| {
+            let mut skip = a.create_label();
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fcomp_2(st0, st1)?;
+            a.fnstsw(ax)?;
+            a.fstp(st0)?;
+            if carry {
+                a.test(ah, 1)?;
+                a.jnz(skip)?;
+            } else {
+                a.test(ah, 5)?;
+                a.jp(skip)?;
+            }
+            a.mov(edx, 1)?;
+            a.set_label(&mut skip)?;
+            a.ret()
+        });
+        let values = [-1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
+        check_ir(
+            "tc_x87_window_compare_discard",
+            vec![fun(&name, body, vec![])],
+            values.len() * values.len() * 2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = if k < values.len() * values.len() { 8 } else { 5 };
+                    ctx.memory.write::<f64>(DATA, values[k % values.len()]);
+                    ctx.memory.write::<f64>(DATA + 8, values[k / values.len() % values.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("fcond"));
+                assert!(hot.contains("fcmp olt double"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_comparison_leaf() {
     let (name, body) = case("ordered less-than from the x87 status", |a| {
         let mut no = a.create_label();

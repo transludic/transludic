@@ -60,7 +60,11 @@ fn outcome(ops: &[Op], cmp: usize, value: V, status: u32) -> Option<Bits> {
             Op::Bin(op, x, y) => get(x).binary(op, get(y)),
             Op::Eqz(x) => get(x).binary(Bin::Eq, Bits::exact(0)),
             Op::Popcnt(x) => Bits::exact(get(x).value()?.count_ones()),
-            Op::Param(_) | Op::Const(_) | Op::LoadState(_) | Op::X87(X87::Pop) => Bits::default(),
+            // FSTP ST(i) after FNSTSW can drop another temporary before
+            // TEST AH. The stack assignment and pop leave the FCC intact.
+            Op::Param(_) | Op::Const(_) | Op::LoadState(_) | Op::X87(X87::Pop | X87::SetSt(_)) => {
+                Bits::default()
+            }
             _ => return None,
         };
         values.push(result);
