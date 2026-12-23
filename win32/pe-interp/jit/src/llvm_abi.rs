@@ -75,6 +75,9 @@ pub(super) fn summary(r: &Region) -> Option<Summary> {
                     t
                 }
                 Op::Param(_) | Op::Const(_) => continue,
+                // Clearing a register with XOR or SUB does not consume
+                // its old value. Any other flag uses are explicit SSA.
+                Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => continue,
                 Op::Load { .. }
                 | Op::Store { .. }
                 | Op::Bin(..)
@@ -174,5 +177,210 @@ mod tests {
         r.split = false;
         r.blocks[1].ops.insert(NP, Op::LoadState(S_FLAGS));
         assert!(summary(&r).is_none());
+    }
+}
+
+/// Pass a small set of input words and return one guest result alongside
+/// the actual RET PC. Other clobbers use their normal output slots. This
+/// bounds both the argument list and the size of the aggregate return.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Signature {
+    pub pc: u32,
+    pub entry: usize,
+    pub inputs: u32,
+    pub outputs: u32,
+    pub result: u32,
+    pub pop: i32,
+}
+
+impl Signature {
+    pub fn new(r: &Region, s: Summary) -> Option<Self> {
+        // An output set on only some paths must also be available as an
+        // input for the paths where it is unchanged. CALL clears flags.
+        let inputs = (s.live | (s.may & !s.must) | 1 << 6) & !(1 << P_FLAGS);
+        let results = s.may & GPRS;
+        if results == 0 || inputs.count_ones() > 5 || vec_mask(r) != 0 {
+            return None;
+        }
+        let entry = r.entries.iter().find(|e| e.0 == r.pc)?.1 as usize;
+        let mut offsets = vec![None; r.blocks.len()];
+        offsets[entry] = Some(0i32);
+        let mut todo = vec![entry];
+        let mut pop = None;
+        while let Some(i) = todo.pop() {
+            let ops = &r.blocks[i].ops;
+            for op in ops {
+                let (Op::Br(t) | Op::BrIf(_, t)) = op else {
+                    continue;
+                };
+                let sp = match t {
+                    Target::Block(e) => e.args[6],
+                    Target::Out(x) => x.state[6],
+                };
+                let (6, delta) = ranges::displacement(ops, sp)? else {
+                    return None;
+                };
+                let end = offsets[i]?.wrapping_add(delta);
+                let slot = match t {
+                    Target::Block(e) => {
+                        if offsets[e.to as usize].is_none() {
+                            todo.push(e.to as usize);
+                        }
+                        &mut offsets[e.to as usize]
+                    }
+                    Target::Out(_) => &mut pop,
+                };
+                if *slot.get_or_insert(end) != end {
+                    return None;
+                }
+            }
+        }
+        // Do not emit unreachable secondary entries with unproved exits.
+        if offsets.contains(&None) {
+            return None;
+        }
+        Some(Self {
+            pc: r.pc,
+            entry,
+            inputs,
+            outputs: s.may | 1 << P_FLAGS,
+            result: results.trailing_zeros(),
+            pop: pop?,
+        })
+    }
+
+    pub fn local(self) -> u32 {
+        1 << self.result | 1 << 6
+    }
+
+    pub fn head(self, define: bool) -> String {
+        let mut args = vec!["ptr %st".to_string(), "ptr %mem".to_string()];
+        for k in 0..NP {
+            if self.inputs & (1 << k) != 0 {
+                args.push(format!("i32 %e{k}"));
+            }
+        }
+        args.push("i64 %dead_return".into());
+        let what = if define { "define" } else { "declare" };
+        let suffix = if define { " {" } else { "" };
+        format!(
+            "{what} hidden {{ i32, i32 }} @t_{:x}_fast({}){suffix}",
+            self.pc,
+            args.join(", ")
+        )
+    }
+}
+
+/// An entry used only by inlined callers does not need an external copy.
+/// Check again at emission time against the actual resolver and inline plan.
+pub(super) fn signatures(
+    regions: &[Region],
+    summaries: &HashMap<u32, Summary>,
+    available: &impl Fn(u32) -> bool,
+) -> HashMap<u32, Signature> {
+    let by_pc: HashMap<_, _> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut signatures = HashMap::new();
+    for caller in regions {
+        if !leaf::independent(caller, true) {
+            continue;
+        }
+        let mut selected = None;
+        for b in &caller.blocks {
+            let Some(pc) = candidate(b) else { continue };
+            let Some(&summary) = summaries.get(&pc) else {
+                continue;
+            };
+            if signatures.contains_key(&pc) {
+                continue;
+            }
+            let inline = selected.get_or_insert_with(|| {
+                leaf::select(
+                    caller,
+                    &by_pc,
+                    &|p| available(p).then(|| format!("tcc_{p:x}")),
+                    false,
+                )
+            });
+            if !inline.iter().any(|r| r.pc == pc)
+                && let Some(sig) = Signature::new(by_pc[&pc], summary)
+            {
+                signatures.insert(pc, sig);
+            }
+        }
+    }
+    signatures
+}
+
+pub(super) fn candidate(b: &Block) -> Option<u32> {
+    let Op::Call(c) = b.ops.last()? else {
+        return None;
+    };
+    c.cont?;
+    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+        return None;
+    };
+    // A blocked call returns the target PC. It must not be mistaken
+    // for a successful return to its own continuation.
+    (pc != c.exit.next).then_some(pc)
+}
+
+impl Lx<'_> {
+    pub(super) fn call_values(&mut self, me: &str, c: &Call, sig: Signature) -> Vec<String> {
+        let (run, blocked) = self.depth_guard(me);
+        self.label(blocked);
+        self.commit_masked(&c.exit.state, !(1 << 6));
+        self.store_state(param_off(6), &format!("{me}sp"));
+        vec_copy(
+            &mut self.body,
+            self.vmask,
+            false,
+            &format!("{}blocked", &me[1..]),
+        );
+        self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
+        self.label(run);
+        self.declare(sig.head(false));
+        let mut vals: Vec<_> = c.exit.state.iter().map(|&v| self.val(v)).collect();
+        vals[6] = format!("{me}sp");
+        let mut args = vec!["ptr %st".to_string(), "ptr %mem".to_string()];
+        for (k, v) in vals.iter().enumerate() {
+            if sig.inputs & (1 << k) != 0 {
+                args.push(format!("i32 {v}"));
+            }
+        }
+        let expected = self.dead_return(c, sig.pc).map_or(-1, i64::from);
+        args.push(format!("i64 {expected}"));
+        let _ = writeln!(
+            self.body,
+            "  {me}pair = call {{ i32, i32 }} @t_{:x}_fast({})
+  {me}r = extractvalue {{ i32, i32 }} {me}pair, 0
+  {me}value = extractvalue {{ i32, i32 }} {me}pair, 1
+  {me}popped = add i32 {me}sp, {}",
+            sig.pc,
+            args.join(", "),
+            sig.pop
+        );
+        for (k, v) in vals.iter_mut().enumerate() {
+            if k == 6 {
+                *v = format!("{me}popped");
+            } else if k == sig.result as usize {
+                *v = format!("{me}value");
+            } else if sig.outputs & (1 << k) != 0 {
+                *v = self.load_state(param_off(k as u32));
+            }
+        }
+        vals
+    }
+
+    pub(super) fn return_values(&mut self, sig: Signature, x: &Exit) {
+        assert_eq!(x.kind, EXIT_RET);
+        let name = self.fresh("pair");
+        let pc = self.val(x.pc);
+        let result = self.val(x.state[sig.result as usize]);
+        let _ = writeln!(
+            self.body,
+            "  %{name}pc = insertvalue {{ i32, i32 }} poison, i32 {pc}, 0
+  %{name}out = insertvalue {{ i32, i32 }} %{name}pc, i32 {result}, 1
+  ret {{ i32, i32 }} %{name}out"
+        );
     }
 }

@@ -435,21 +435,30 @@ pub(super) fn select<'a>(
     leaves
 }
 
+/// A string operation explicitly commits all register arguments before
+/// calling its helper. Its following reloads see that commit, even when
+/// a preceding call has kept its outputs in SSA.
+pub(super) fn independent(r: &Region, allow_strings: bool) -> bool {
+    r.blocks.iter().all(|b| {
+        let mut committed = false;
+        b.ops.iter().all(|op| match op {
+            Op::RepStr { .. } if allow_strings => {
+                committed = true;
+                true
+            }
+            Op::LoadState(off) if *off <= S_FLAGS => committed,
+            Op::StoreState(off, _) if *off <= S_FLAGS => false,
+            Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => false,
+            _ => !op.is_helper(),
+        })
+    })
+}
+
 /// A private frame lets SROA forward a pure leaf's outputs to the
 /// continuation. Transfer-loop callbacks also have room for x87 state.
 /// Exclude callers with implicit register observers.
 pub(super) fn forwardable(r: &Region, leaves: &[&Region], with_x87: bool) -> Vec<u32> {
-    if leaves.is_empty()
-        || leaves.iter().any(|l| l.pc == r.pc)
-        || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-            op.is_helper()
-                || matches!(
-                    op,
-                    Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. }
-                )
-                || matches!(op, Op::LoadState(off) | Op::StoreState(off, _) if *off <= S_FLAGS)
-        })
-    {
+    if leaves.is_empty() || leaves.iter().any(|l| l.pc == r.pc) || !independent(r, false) {
         return Vec::new();
     }
     leaves
@@ -464,6 +473,24 @@ impl Lx<'_> {
         for (k, arg) in args.iter().enumerate() {
             self.store_state(param_off(k as u32), arg);
         }
+    }
+
+    pub(super) fn depth_guard(&mut self, me: &str) -> (String, String) {
+        let blocked = self.fresh("blocked");
+        let run = self.fresh("leaf");
+        // The depth and interrupt bound are disjoint from guest bytes and
+        // CPU registers. A volatile monotonic load keeps one interrupt check
+        // per call, including on shared-memory targets.
+        let _ = writeln!(
+            self.body,
+            "  {me}offset = load i64, ptr @tcir_depth_off
+  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
+  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
+  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+  {me}ok = icmp ult i32 {me}depth, {me}limit
+  br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
+        );
+        (run, blocked)
     }
 
     /// The normal call path has pushed the guest return address and
@@ -481,20 +508,8 @@ impl Lx<'_> {
         expected: Option<u32>,
         overwritten: u32,
     ) {
-        let blocked = self.fresh("blocked");
-        let (run, join) = (self.fresh("leaf"), self.fresh("back"));
-        // The depth and interrupt bound are disjoint from guest bytes and
-        // CPU registers. A volatile monotonic load keeps one interrupt check
-        // per call, including on shared-memory targets.
-        let _ = writeln!(
-            self.body,
-            "  {me}offset = load i64, ptr @tcir_depth_off
-  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
-  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
-  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
-  {me}ok = icmp ult i32 {me}depth, {me}limit
-  br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
-        );
+        let (run, blocked) = self.depth_guard(me);
+        let join = self.fresh("back");
         self.label(blocked.clone());
         // A rejected call has not defined any of the callee's outputs.
         if overwritten != 0 {

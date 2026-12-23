@@ -6592,6 +6592,11 @@ fn tc_linked_registers() {
             a.call(TARGET as u64)?;
             a.adc(ebx, edi)?;
             a.add(eax, ebx)?;
+            // The string helper consumes a committed register file
+            // after the direct call has kept its outputs in SSA.
+            a.mov(edi, DATA + 64)?;
+            a.mov(ecx, 1)?;
+            a.rep().stosd()?;
             a.ret()
         }),
     );
@@ -6619,7 +6624,7 @@ fn tc_linked_registers() {
     let emit =
         |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
     let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
-    assert!(caller.contains("call i64 @t_1200("));
+    assert!(caller.contains("call { i32, i32 } @t_1200_fast("));
     assert!(!caller.contains("call i32 @tcir_finish("));
     let Some(m) = load_modules(
         &[&caller, &callee, &stubs(&BTreeSet::new())],

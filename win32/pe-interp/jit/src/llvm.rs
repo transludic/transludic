@@ -158,6 +158,7 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     sites: Option<&'a indirect::Sites<'a>>,
+    signatures: Option<&'a HashMap<u32, abi::Signature>>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
@@ -197,6 +198,8 @@ struct Lx<'a> {
     indirect: &'a [&'a Region],
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
+    values: Option<abi::Signature>,
+    fast_call: Option<abi::Signature>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
@@ -1242,7 +1245,13 @@ impl Lx<'_> {
     }
 
     fn commit_masked(&mut self, state: &[V; NP], mask: u32) {
-        let writes = (self.dirty | changed_args(&self.r.blocks[self.bi], state)) & mask;
+        let writes = if let Some(sig) = self.values {
+            // Some paths pass a result through unchanged. The caller
+            // need not have written its incoming value to the CPU.
+            sig.outputs & !sig.local()
+        } else {
+            self.dirty | changed_args(&self.r.blocks[self.bi], state)
+        } & mask;
         for (k, &v) in state.iter().enumerate() {
             if writes & (1 << k) != 0 {
                 let s = self.val(v);
@@ -1300,6 +1309,9 @@ impl Lx<'_> {
             self.store_state(S_FLAGS, &format!("%{tag}word"));
         } else {
             self.commit_state(&x.state);
+        }
+        if let Some(sig) = self.values {
+            return self.return_values(sig, x);
         }
         if self.tc.is_some() {
             let pc = self.val(x.pc);
@@ -2309,7 +2321,8 @@ impl Lx<'_> {
         let arithmetic = self.forward_arithmetic
             && c.cont.is_some()
             && inline.is_some_and(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
-        let defer = self.vmask != 0 && (integer || callback || arithmetic);
+        let fast = primary.and_then(|r| self.fast_call.filter(|s| s.pc == r.pc));
+        let defer = self.vmask != 0 && (integer || callback || arithmetic || fast.is_some());
         let forward = (self.can_forward && integer) || callback || arithmetic;
         if forward {
             self.private_regs = true;
@@ -2318,6 +2331,8 @@ impl Lx<'_> {
                     self.store_state(param_off(k as u32), &self.val(v));
                 }
             }
+        } else if fast.is_some() {
+            // The depth failure edge will commit the original registers.
         } else if inline.is_some()
             || primary.is_some()
             || self.copy_flags.is_some()
@@ -2335,7 +2350,9 @@ impl Lx<'_> {
             self.body,
             "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
         );
-        self.store_state(param_off(6), &format!("{me}sp"));
+        if fast.is_none() {
+            self.store_state(param_off(6), &format!("{me}sp"));
+        }
         self.fcw_note();
         if !defer {
             vec_copy(
@@ -2346,7 +2363,10 @@ impl Lx<'_> {
             );
         }
         let t = self.val(c.exit.pc);
-        if let Some(leaf) = inline {
+        let mut direct_values = None;
+        if let Some(sig) = fast {
+            direct_values = Some(self.call_values(me, c, sig));
+        } else if let Some(leaf) = inline {
             if !self.reusable.is_empty() && !leaf::eligible(leaf) {
                 self.invalidate_indirect();
             }
@@ -2403,12 +2423,14 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
             }
         }
-        let forwarded = forward.then(|| {
-            let args: Vec<_> = (0..NP as u32)
-                .map(|k| self.load_state(param_off(k)))
-                .collect();
-            self.private_regs = false;
-            args
+        let forwarded = direct_values.or_else(|| {
+            forward.then(|| {
+                let args: Vec<_> = (0..NP as u32)
+                    .map(|k| self.load_state(param_off(k)))
+                    .collect();
+                self.private_regs = false;
+                args
+            })
         });
         let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
         let _ = writeln!(
@@ -3138,6 +3160,7 @@ pub fn module_tc_linked(
     let links = Links {
         sites,
         summaries: (!counted).then_some(&plan.summaries),
+        signatures: (!counted).then_some(&plan.signatures),
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
@@ -3204,6 +3227,21 @@ fn module_tc_inner(
             // tcir_dispatch, which can change the entire Context.
             let _ = writeln!(s, "declare i32 @tcic_{pc:x}(ptr) nounwind memory(read)");
         }
+    }
+    if let Some(&sig) = links.signatures.and_then(|m| m.get(&regions[0].pc)) {
+        emit_with(
+            &mut s,
+            regions[0],
+            Some(resolve),
+            &mut decls,
+            EntryMode::Values(sig),
+            native_sse,
+            &[],
+            Links {
+                dead_returns: links.dead_returns,
+                ..Links::default()
+            },
+        );
     }
     for r in regions {
         let mode = if let Some(entry) = primary_entry(r, leaves) {
@@ -3535,6 +3573,7 @@ enum EntryMode<'a> {
     Fixed(&'a x87win::Fixed, usize),
     Directed(&'a x87win::Fixed),
     Primary(usize),
+    Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
     OtherEntry,
 }
@@ -3554,7 +3593,12 @@ fn changed_args(block: &Block, args: &[V; NP]) -> u32 {
 /// External entries and ordinary call continuations load from the CPU.
 /// Internal edges and private leaf continuations can carry unsaved values.
 /// Invalidate a whole block if it can modify the CPU behind our back.
-fn dirty_params(r: &Region, forwarded: &[u32], callbacks: bool) -> Vec<u32> {
+fn dirty_params(
+    r: &Region,
+    forwarded: &[u32],
+    callbacks: bool,
+    calls: &[Option<abi::Signature>],
+) -> Vec<u32> {
     let mut dirty = vec![0; r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
     let mut work = Vec::new();
@@ -3565,6 +3609,14 @@ fn dirty_params(r: &Region, forwarded: &[u32], callbacks: bool) -> Vec<u32> {
                     let to = e.to as usize;
                     edges[i].push(to);
                     dirty[to] |= changed_args(block, &e.args);
+                }
+                Op::Call(c) if calls.get(i).is_some_and(Option::is_some) => {
+                    let sig = calls[i].unwrap();
+                    let to = c.cont.unwrap() as usize;
+                    // A typed return carries the caller's pending writes,
+                    // a new result register and the computed outgoing ESP.
+                    edges[i].push(to);
+                    dirty[to] |= changed_args(block, &c.exit.state) | sig.local();
                 }
                 Op::Call(c) if !forwarded.is_empty() => {
                     if let Some(to) = c.cont
@@ -3735,8 +3787,20 @@ fn emit_with<'a>(
     if !reusable.is_empty() {
         entry += "  %checked = alloca i32, align 4\n  store i32 0, ptr %checked, align 4\n";
     }
+    let values = match mode {
+        EntryMode::Values(sig) => Some(sig),
+        _ => None,
+    };
     let mut eargs = Vec::new();
     for k in 0..NP as u32 {
+        if let Some(sig) = values {
+            eargs.push(if sig.inputs & (1 << k) != 0 {
+                format!("%e{k}")
+            } else {
+                "0".into()
+            });
+            continue;
+        }
         let off = param_off(k);
         let _ = writeln!(
             entry,
@@ -3821,7 +3885,13 @@ fn emit_with<'a>(
             );
         }
     }
-    if let EntryMode::Primary(b) = mode {
+    if let Some(sig) = values {
+        let _ = writeln!(entry, "  br label %b{}", sig.entry);
+        incoming
+            .entry(sig.entry)
+            .or_default()
+            .push(("entry".into(), eargs));
+    } else if let EntryMode::Primary(b) = mode {
         let _ = writeln!(
             entry,
             "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
@@ -3952,11 +4022,31 @@ fn emit_with<'a>(
         _ => None,
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
+    let calls: Vec<_> = if let Some(abis) = links.signatures
+        && !abis.is_empty()
+        && self_loop.is_none()
+        && tail.is_none()
+        && !leaves.iter().any(|l| l.pc == r.pc)
+        && leaf::independent(r, true)
+    {
+        r.blocks
+            .iter()
+            .map(|b| {
+                let pc = abi::candidate(b)?;
+                (!leaves.iter().any(|l| l.pc == pc))
+                    .then(|| abis.get(&pc).copied())
+                    .flatten()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let dirty = tc.filter(|_| self_loop.is_none()).map(|_| {
         dirty_params(
             r,
             &forwarded,
             callbacks || private_callbacks.iter().any(Option::is_some),
+            &calls,
         )
     });
     let copy = match mode {
@@ -4022,6 +4112,8 @@ fn emit_with<'a>(
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             summaries: links.summaries,
+            values,
+            fast_call: calls.get(bi).copied().flatten(),
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,
@@ -4135,6 +4227,7 @@ fn emit_with<'a>(
         bodies.push((lx.body, lx.cold_flags));
     }
     let head = match (tc.is_some(), r.entries.is_empty()) {
+        (true, _) if values.is_some() => values.unwrap().head(true),
         (true, _) if matches!(mode, EntryMode::Directed(_)) => format!(
             "define internal i64 @t_{:x}_pc24(ptr %st, ptr %mem, i32 %pc_in) {{",
             r.pc

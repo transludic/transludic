@@ -13,6 +13,7 @@ pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
+    pub(super) signatures: HashMap<u32, abi::Signature>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -373,6 +374,7 @@ impl<'a> Indirect<'a> {
                 plan.summaries.insert(r.pc, summary);
             }
         }
+        plan.signatures = abi::signatures(regions, &plan.summaries, &available);
         plan
     }
 
