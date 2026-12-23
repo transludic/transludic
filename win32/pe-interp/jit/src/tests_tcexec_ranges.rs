@@ -2081,16 +2081,41 @@ fn counted_x87_scalar_add_store() {
 
 #[test]
 fn counted_dot_with_spilled_trip_count() {
-    for (other_delta, overwrite, resume) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    use crate::tests_tcexec_fns::Labels;
+    const TABLE: u32 = DATA + 0x400;
+    for (other_delta, overwrite, resume, tables) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
     ] {
+        let labels = Labels::default();
+        let cases = labels.clone();
         let (name, body) = case("two input streams and a memory countdown", move |a| {
             let mut setup = a.create_label();
             let mut reload = a.create_label();
             let mut again = a.create_label();
+            if tables {
+                // Both switches list both arms, at different x87 depths.
+                // A non-owner edge must resume, outside the counted loop.
+                let mut first = a.create_label();
+                let mut deeper = a.create_label();
+                let mut second = a.create_label();
+                let mut start = a.create_label();
+                a.test(eax, eax)?;
+                a.jnz(deeper)?;
+                a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+                a.set_label(&mut first)?;
+                a.jmp(start)?;
+                a.set_label(&mut deeper)?;
+                a.fld1()?;
+                a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+                a.set_label(&mut second)?;
+                a.fstp(st0)?;
+                a.set_label(&mut start)?;
+                cases.borrow_mut().extend([first, second]);
+            }
             if resume {
                 // An untouched x87 slot must survive the cold commit too.
                 a.fld(qword_ptr(DATA + 448))?;
@@ -2149,15 +2174,20 @@ fn counted_dot_with_spilled_trip_count() {
             }
             a.ret()
         });
+        let mut f = fun(&name, body, vec![]);
+        if tables {
+            f.table = Some((TABLE, labels));
+        }
         check_ir(
             "counted_dot_with_spilled_trip_count",
-            vec![fun(&name, body, vec![])],
+            vec![f],
             48,
             &Hooks {
                 prep: &|k, ctx| {
                     let count = [1, 2, 4][k / 2 % 3];
                     ctx.cpu.fpu.st_top = 8;
                     ctx.cpu.fpu.control = if k >= 36 { 0x0e7f } else { 0x027f };
+                    ctx.cpu.regs.eax = (k / 2 % 2) as u32;
                     ctx.cpu.regs.esi = DATA;
                     ctx.cpu.regs.edx = if k / 6 % 4 == 3 { DATA } else { DATA + 160 };
                     let cell = [DATA + 340, DATA + 16, DATA + 181, DATA + 340][k / 6 % 4];
@@ -2176,6 +2206,9 @@ fn counted_dot_with_spilled_trip_count() {
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("call void @x87_commit_slots6("), resume);
+                if tables {
+                    assert!(hot.contains("case"));
+                }
                 assert_eq!(hot.contains("streamapart"), !other_delta && !overwrite);
                 assert_eq!(
                     hot.contains("streamoffset = phi i64"),

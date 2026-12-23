@@ -1039,12 +1039,16 @@ impl Fixed {
         predicate::loop_eax(r, self.entry, header)
     }
 
-    pub(super) fn can_count(&self) -> bool {
-        self.resume.is_empty()
-            && !self.directed
+    // A table recovery edge commits state and leaves the fixed copy.
+    // It cannot enter a loop elsewhere in the same function.
+    pub(super) fn can_count(&self, blocks: [usize; 3]) -> bool {
+        !self.directed
             && !self.recursive
             && self.divide_prefix.is_empty()
             && self.divisors.is_empty()
+            && blocks
+                .iter()
+                .all(|&i| self.resume.get(i).is_none_or(Vec::is_empty))
     }
 
     pub(super) fn relative(&self) -> bool {

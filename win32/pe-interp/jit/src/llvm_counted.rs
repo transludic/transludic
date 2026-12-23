@@ -29,7 +29,13 @@ fn unchanged(ops: &[Op], e: &Edge, reg: u32) -> bool {
     matches!(ops[e.args[reg as usize] as usize], Op::Param(p) if p == reg)
 }
 
-pub(super) fn plan(r: &Region, i: usize, entry: usize, decls: &mut Vec<String>) -> Option<Loop> {
+pub(super) fn plan(
+    r: &Region,
+    i: usize,
+    fixed: &x87win::Fixed,
+    decls: &mut Vec<String>,
+) -> Option<Loop> {
+    let entry = fixed.entry;
     let b = &r.blocks[i];
     let [ops @ .., Op::Br(Target::Block(exit))] = b.ops.as_slice() else {
         return None;
@@ -172,7 +178,7 @@ pub(super) fn plan(r: &Region, i: usize, entry: usize, decls: &mut Vec<String>) 
     }
     let (pred, e) = start?;
     let src = &r.blocks[pred].ops;
-    if e.poll.is_some() || !unchanged(src, e, counter.0) {
+    if !fixed.can_count([pred, i, latch]) || e.poll.is_some() || !unchanged(src, e, counter.0) {
         return None;
     }
     let delta = e.args[diff as usize];

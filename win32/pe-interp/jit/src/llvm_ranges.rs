@@ -885,11 +885,13 @@ fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
 
 pub(super) fn loops(
     r: &Region,
-    entry: usize,
+    fixed: &x87win::Fixed,
     decls: &mut Vec<String>,
-    packed: bool,
-    counted: bool,
+    native_sse: bool,
 ) -> (Vec<Option<Loop>>, Option<Region>) {
+    let entry = fixed.entry;
+    let packed = native_sse && !fixed.directed;
+    let divide = !fixed.directed && fixed.plain_edges(r);
     let mut incoming = vec![None; r.blocks.len()];
     let mut exclude = vec![false; r.blocks.len()];
     exclude[entry] = true;
@@ -919,14 +921,14 @@ pub(super) fn loops(
             }
             let (from, edge) = pred?;
             let mut plan = loop_range(r, i, from, edge).or_else(|| stationary(r, i, from, edge))?;
-            if (packed || counted)
+            if (packed || divide)
                 && plan.scalar.is_none()
                 && let Bounds::Streams(streams) = &plan.bounds
             {
                 let ops = &r.blocks[i].ops;
                 plan.update = if packed && let Some(a) = axpy(ops, streams) {
                     Some(Update::Axpy(a))
-                } else if counted {
+                } else if divide {
                     quotients(ops, streams).map(Update::Divide)
                 } else {
                     None
@@ -936,10 +938,10 @@ pub(super) fn loops(
         })
         .collect();
     let copies = ordinary_copies(r, &mut plans);
-    if counted && copies.is_none() && !r.split {
+    if copies.is_none() && !r.split && !fixed.directed {
         for (i, plan) in plans.iter_mut().enumerate() {
             if plan.is_none() {
-                *plan = counted::plan(r, i, entry, decls);
+                *plan = counted::plan(r, i, fixed, decls);
             }
         }
     }
