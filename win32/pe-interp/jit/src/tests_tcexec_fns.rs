@@ -11564,15 +11564,20 @@ run:
 
 #[test]
 fn tc_x87_register_divisor() {
-    check_x87_divisor(false)
+    check_x87_divisor(false, false)
+}
+
+#[test]
+fn tc_x87_divisor_preheader() {
+    check_x87_divisor(false, true)
 }
 
 #[test]
 fn tc_x87_memory_divisor() {
-    check_x87_divisor(true)
+    check_x87_divisor(true, false)
 }
 
-fn check_x87_divisor(memory: bool) {
+fn check_x87_divisor(memory: bool, setup: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -11581,6 +11586,17 @@ fn check_x87_divisor(memory: bool) {
         a.std()?;
         a.stc()?;
         a.fld1()?;
+        if setup {
+            // Side effects before a possible fault must execute once.
+            // A resumed handler can change TOP before the loop begins.
+            a.not(dword_ptr(esi + 48))?;
+            a.mov(eax, dword_ptr(esi + 4))?;
+            a.cdq()?;
+            a.idiv(ebx)?;
+            a.mov(dword_ptr(esi + 52), edx)?;
+            a.fild(dword_ptr(esi + 52))?;
+            a.fstp(qword_ptr(esi + 64))?;
+        }
         a.set_label(&mut again)?;
         // Invert once per trip without clobbering the previous DEC flags.
         a.not(dword_ptr(esi + 60))?;
@@ -11612,6 +11628,8 @@ fn check_x87_divisor(memory: bool) {
     });
     let tag = if memory {
         "tc_x87_memory_divisor"
+    } else if setup {
+        "tc_x87_divisor_preheader"
     } else {
         "tc_x87_register_divisor"
     };
@@ -11624,6 +11642,9 @@ fn check_x87_divisor(memory: bool) {
     let (hot, cold) = ll.split_once("define internal").unwrap();
     let guard = if memory { "div_fast" } else { "_idiv_biased" };
     assert!(hot.contains(guard));
+    if setup {
+        assert_eq!(hot.matches("_idiv_biased =").count(), 2);
+    }
     assert_eq!(hot.contains("_saved = phi i32"), memory);
     assert_eq!(
         hot.matches("call i32 @tcir_divide_error").count(),
@@ -11631,7 +11652,7 @@ fn check_x87_divisor(memory: bool) {
     );
     assert_eq!(
         cold.matches("call i32 @tcir_divide_error").count(),
-        2 - usize::from(memory)
+        2 - usize::from(memory) + usize::from(setup)
     );
     let mut missing = region.clone();
     let side = region.blocks[1].pc;
