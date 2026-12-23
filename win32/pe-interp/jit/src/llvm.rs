@@ -31,6 +31,8 @@ pub use indirect::Indirect;
 
 #[path = "llvm_abi.rs"]
 mod abi;
+#[path = "llvm_args.rs"]
+mod args;
 #[path = "llvm_div.rs"]
 mod division;
 #[path = "llvm_leaf.rs"]
@@ -199,7 +201,7 @@ struct Lx<'a> {
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
     values: Option<abi::Signature>,
-    fast_call: Option<abi::Signature>,
+    fast_call: Option<abi::Site>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
@@ -1881,6 +1883,13 @@ impl Lx<'_> {
                     }
                 }
                 Op::Load { size, signed, addr } => {
+                    if let Some(sig) = self.values
+                        && self.bi == sig.entry
+                        && let Some(arg) = sig.words.iter().position(|&op| op == Some(v))
+                    {
+                        self.load_argument(&me, *addr, *size, arg);
+                        continue;
+                    }
                     if let Some(value) = self.forwarded_load(v) {
                         let _ = writeln!(self.body, "  {me} = add i32 {value}, 0");
                         continue;
@@ -2321,7 +2330,7 @@ impl Lx<'_> {
         let arithmetic = self.forward_arithmetic
             && c.cont.is_some()
             && inline.is_some_and(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
-        let fast = primary.and_then(|r| self.fast_call.filter(|s| s.pc == r.pc));
+        let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let defer = self.vmask != 0 && (integer || callback || arithmetic || fast.is_some());
         let forward = (self.can_forward && integer) || callback || arithmetic;
         if forward {
@@ -3597,7 +3606,7 @@ fn dirty_params(
     r: &Region,
     forwarded: &[u32],
     callbacks: bool,
-    calls: &[Option<abi::Signature>],
+    calls: &[Option<abi::Site>],
 ) -> Vec<u32> {
     let mut dirty = vec![0; r.blocks.len()];
     let mut edges = vec![Vec::new(); r.blocks.len()];
@@ -3611,7 +3620,7 @@ fn dirty_params(
                     dirty[to] |= changed_args(block, &e.args);
                 }
                 Op::Call(c) if calls.get(i).is_some_and(Option::is_some) => {
-                    let sig = calls[i].unwrap();
+                    let sig = calls[i].unwrap().signature;
                     let to = c.cont.unwrap() as usize;
                     // A typed return carries the caller's pending writes,
                     // a new result register and the computed outgoing ESP.
@@ -3886,6 +3895,9 @@ fn emit_with<'a>(
         }
     }
     if let Some(sig) = values {
+        if sig.words[0].is_some() {
+            entry += "  %parallel_args = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %serial_args = icmp eq i8 %parallel_args, 0\n";
+        }
         let _ = writeln!(entry, "  br label %b{}", sig.entry);
         incoming
             .entry(sig.entry)
@@ -4033,9 +4045,10 @@ fn emit_with<'a>(
             .iter()
             .map(|b| {
                 let pc = abi::candidate(b)?;
-                (!leaves.iter().any(|l| l.pc == pc))
-                    .then(|| abis.get(&pc).copied())
-                    .flatten()
+                if leaves.iter().any(|l| l.pc == pc) {
+                    return None;
+                }
+                abis.get(&pc)?.site(b, links.by_pc?.get(&pc)?)
             })
             .collect()
     } else {

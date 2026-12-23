@@ -6654,6 +6654,70 @@ fn tc_linked_registers() {
 }
 
 #[test]
+fn tc_linked_stack_arguments() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut push = a.create_label();
+            a.test(edx, edx)?;
+            a.jz(push)?;
+            a.xor(eax, edx)?;
+            a.set_label(&mut push)?;
+            a.push(eax)?;
+            a.push(ecx)?;
+            a.call(TARGET as u64)?;
+            a.add(edi, eax)?;
+            a.ret()
+        }),
+    );
+    let callee = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            a.movzx(eax, byte_ptr(esp + 4))?;
+            a.add(eax, dword_ptr(esp + 8))?;
+            a.ret_1(8)
+        }),
+    );
+    let regions = [caller, callee];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit =
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
+    let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
+    assert!(caller.contains("call { i32, i32 } @t_1200_fast("));
+    assert!(callee.contains("i32 %word0, i32 %word1"));
+    assert!(callee.contains("load volatile i8,") && callee.contains("load volatile i32,"));
+    let Some(m) = load_modules(
+        &[&caller, &callee, &stubs(&BTreeSet::new())],
+        "tc_linked_stack_arguments",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for limit in [2, 3] {
+        for parallel in [0, 1] {
+            unsafe {
+                *m.limit = limit;
+                *m.parallel = parallel;
+            }
+            for (i, value) in WVALS.into_iter().enumerate() {
+                let end = if limit == 2 { TARGET } else { DONE };
+                assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                    ctx.cpu.regs.eax = value.rotate_left(16);
+                    ctx.cpu.regs.ecx = value;
+                    ctx.cpu.regs.edx = (i % 2) as u32;
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_linked_primary() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;

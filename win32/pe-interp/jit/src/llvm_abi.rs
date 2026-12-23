@@ -191,6 +191,9 @@ pub(super) struct Signature {
     pub outputs: u32,
     pub result: u32,
     pub pop: i32,
+    /// Load indices in the primary block. Use one shared signature
+    /// per callee, with at most two extra arguments.
+    pub words: [Option<usize>; 2],
 }
 
 impl Signature {
@@ -246,6 +249,7 @@ impl Signature {
             outputs: s.may | 1 << P_FLAGS,
             result: results.trailing_zeros(),
             pop: pop?,
+            words: [None; 2],
         })
     }
 
@@ -259,6 +263,9 @@ impl Signature {
             if self.inputs & (1 << k) != 0 {
                 args.push(format!("i32 %e{k}"));
             }
+        }
+        for (k, _) in self.words.iter().flatten().enumerate() {
+            args.push(format!("i32 %word{k}"));
         }
         args.push("i64 %dead_return".into());
         let what = if define { "define" } else { "declare" };
@@ -302,8 +309,14 @@ pub(super) fn signatures(
                 )
             });
             if !inline.iter().any(|r| r.pc == pc)
-                && let Some(sig) = Signature::new(by_pc[&pc], summary)
+                && let Some(mut sig) = Signature::new(by_pc[&pc], summary)
             {
+                if let Some(inputs) = args::inputs(b, by_pc[&pc]) {
+                    let budget = (6 - sig.inputs.count_ones()) as usize;
+                    for (dst, (i, _)) in sig.words.iter_mut().take(budget).zip(inputs) {
+                        *dst = Some(i);
+                    }
+                }
                 signatures.insert(pc, sig);
             }
         }
@@ -324,8 +337,64 @@ pub(super) fn candidate(b: &Block) -> Option<u32> {
     (pc != c.exit.next).then_some(pc)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    pub signature: Signature,
+    words: [Option<V>; 2],
+}
+
+impl Signature {
+    pub fn site(self, b: &Block, callee: &Region) -> Option<Site> {
+        let mut words = [None; 2];
+        if self.words[0].is_some() {
+            let proven = args::inputs(b, callee)?;
+            for (dst, index) in words.iter_mut().zip(self.words.into_iter().flatten()) {
+                let &(_, value) = proven.iter().find(|&&(i, _)| i == index)?;
+                *dst = Some(value);
+            }
+        }
+        Some(Site {
+            signature: self,
+            words,
+        })
+    }
+}
+
 impl Lx<'_> {
-    pub(super) fn call_values(&mut self, me: &str, c: &Call, sig: Signature) -> Vec<String> {
+    // In parallel mode perform the actual load at the original guest
+    // instruction. The serialized path can consume the caller's word.
+    pub(super) fn load_argument(&mut self, me: &str, addr: V, size: u8, arg: usize) {
+        let current = self.cur.clone();
+        let (shared, join) = (self.fresh("arg_read"), self.fresh("arg_ready"));
+        let _ = writeln!(
+            self.body,
+            "  br i1 %serial_args, label %{join}, label %{shared}, !prof !5"
+        );
+        self.label(shared.clone());
+        let p = self.guest_ptr(addr, me, false);
+        let ty = if size == 4 { "i32" } else { "i8" };
+        let _ = writeln!(
+            self.body,
+            "  {me}read = load volatile {ty}, ptr {p}, align 1, !tbaa !4"
+        );
+        let shared_value = if size == 4 {
+            format!("{me}read")
+        } else {
+            assert_eq!(size, 1);
+            let _ = writeln!(self.body, "  {me}wide = zext i8 {me}read to i32");
+            format!("{me}wide")
+        };
+        let _ = writeln!(self.body, "  br label %{join}");
+        self.label(join);
+        let mask = if size == 4 { -1 } else { 255 };
+        let _ = writeln!(
+            self.body,
+            "  {me}arg = phi i32 [ %word{arg}, %{current} ], [ {shared_value}, %{shared} ]\n  {me} = and i32 {me}arg, {mask}"
+        );
+    }
+
+    pub(super) fn call_values(&mut self, me: &str, c: &Call, site: Site) -> Vec<String> {
+        let sig = site.signature;
         let (run, blocked) = self.depth_guard(me);
         self.label(blocked);
         self.commit_masked(&c.exit.state, !(1 << 6));
@@ -346,6 +415,9 @@ impl Lx<'_> {
             if sig.inputs & (1 << k) != 0 {
                 args.push(format!("i32 {v}"));
             }
+        }
+        for v in site.words.into_iter().flatten() {
+            args.push(format!("i32 {}", self.val(v)));
         }
         let expected = self.dead_return(c, sig.pc).map_or(-1, i64::from);
         args.push(format!("i64 {expected}"));
