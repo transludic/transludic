@@ -2789,6 +2789,11 @@ precision:
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
         if precision == Precision::DoubleChop
+            && self.native_sse
+            && let Some(end) = self.scale_pair(w, &mut stack)
+        {
+            self.ops(end..w.range.end, Some(&mut stack));
+        } else if precision == Precision::DoubleChop
             && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone(), w.upper < 8)
         {
             stack.sums = Some(Vec::new());
@@ -2809,6 +2814,88 @@ precision:
         self.fast_suffix = None;
         self.fast = 0..0;
         self.body.push_str("  ret void\n");
+    }
+
+    // FLD ST(0) duplicates a common scale factor. Both FMULs read
+    // older stack entries, so each can use one lane of a packed
+    // residual. Stop before any conversion or guest store. No state
+    // has been committed if either lane needs the general path.
+    fn scale_pair(&mut self, w: &Window, st: &mut Stack) -> Option<usize> {
+        let ops = &self.r.blocks[self.bi].ops[w.range.clone()];
+        let prefix = ops
+            .iter()
+            .take_while(|op| matches!(op, Op::X87(X87::Xch(_))))
+            .count();
+        let [
+            Op::X87(X87::PushSt(0)),
+            Op::X87(X87::Arith(FOp::Mul, 0, FSrc::St(i))),
+            Op::X87(X87::Xch(1)),
+            Op::X87(X87::Arith(FOp::Mul, 0, FSrc::St(j))),
+            ..,
+        ] = ops[prefix..]
+        else {
+            return None;
+        };
+        // ST(0) and ST(1) refer to the exchange or one of its
+        // operands. A reference there could create a dependency.
+        if i < 2 || j < 2 || i == j {
+            return None;
+        }
+        let start = w.range.start + prefix;
+        self.ops(w.range.start..start, Some(st));
+        let scale = st.get(self, 0);
+        let a = st.get(self, i - 1);
+        let b = st.get(self, j - 1);
+        self.declare(
+            "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)".into(),
+        );
+        self.declare("declare <2 x double> @llvm.fabs.v2f64(<2 x double>)".into());
+        self.declare(r#"define internal <2 x double> @tcir_residual_pair(<2 x double> %a, <2 x double> %b, <2 x double> %r) alwaysinline {
+; tc.residual.pair
+  %neg = fneg <2 x double> %r
+  %error = call <2 x double> @llvm.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %neg)
+  ret <2 x double> %error
+}"#.into());
+        // As in directed_result, only normal or zero products stay
+        // on this path. Chop subtracts one ULP from the encoding if
+        // the nonzero residual and the nearest product disagree in sign.
+        let _ = writeln!(
+            self.body,
+            r#"  %p0 = insertelement <2 x double> poison, double {scale}, i64 0
+  %p = shufflevector <2 x double> %p0, <2 x double> poison, <2 x i32> zeroinitializer
+  %q0 = insertelement <2 x double> poison, double {a}, i64 0
+  %q = insertelement <2 x double> %q0, double {b}, i64 1
+  %r = fmul <2 x double> %p, %q
+  %bits = bitcast <2 x double> %r to <2 x i64>
+  %abs = call <2 x double> @llvm.fabs.v2f64(<2 x double> %r)
+  %tiny = fcmp olt <2 x double> %abs, <double 0x0010000000000000, double 0x0010000000000000>
+  %finite = fcmp olt <2 x double> %abs, <double 0x7FF0000000000000, double 0x7FF0000000000000>
+  %nonzero = fcmp one <2 x double> %r, zeroinitializer
+  %bad = and <2 x i1> %tiny, %nonzero
+  %good = xor <2 x i1> %bad, <i1 true, i1 true>
+  %ok = and <2 x i1> %good, %finite
+  %mask = bitcast <2 x i1> %ok to i2
+  %all = icmp eq i2 %mask, -1
+  br i1 %all, label %vf, label %general, !prof !5"#
+        );
+        self.label("vf".into());
+        self.body.push_str(r#"  %err = call <2 x double> @tcir_residual_pair(<2 x double> %p, <2 x double> %q, <2 x double> %r)
+  %errbits = bitcast <2 x double> %err to <2 x i64>
+  %sgn = and <2 x i64> %bits, <i64 -9223372036854775808, i64 -9223372036854775808>
+  %delta = xor <2 x i64> %errbits, %sgn
+  %diff = bitcast <2 x i64> %delta to <2 x double>
+  %adjust = fcmp olt <2 x double> %diff, zeroinitializer
+  %step = sext <2 x i1> %adjust to <2 x i64>
+  %resbits = add <2 x i64> %bits, %step
+  %res = bitcast <2 x i64> %resbits to <2 x double>
+  %cut0 = extractelement <2 x double> %res, i32 0
+  %cut1 = extractelement <2 x double> %res, i32 1
+"#);
+        // After FXCH, the first product is in ST(1). Both physical
+        // slots remain observable after either or both are popped.
+        st.set(0, "%cut0".into());
+        st.push("%cut1".into(), Slot::Dirty);
+        Some(start + 4)
     }
 
     fn check_bounded_result(&mut self, me: &str) {

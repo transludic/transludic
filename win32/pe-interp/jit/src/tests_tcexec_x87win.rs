@@ -2855,6 +2855,70 @@ fn tc_x87_directed_live_sums() {
 }
 
 #[test]
+fn tc_x87_directed_scale_pair() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let values = [
+        1.0,
+        -1.25,
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::from_bits(1.0f64.to_bits() + 1),
+        -3.1,
+        2_147_483_647.25,
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    ];
+    let modes = [0x027f, 0x0e7f, 0x0a7f, 0x0c7f];
+    for shape in 0..4 {
+        let (name, body) = case("scale two x87 registers before conversion", move |a| {
+            if shape == 1 {
+                a.fxch(st0, st1)?;
+            }
+            a.fld(st0)?;
+            a.fmul_2(st0, st4)?;
+            a.fxch(st0, st1)?;
+            // Using the previous product as an input is dependent.
+            a.fmul_2(st0, if shape == 2 { st1 } else { st3 })?;
+            a.fxch(st0, st1)?;
+            a.fistp(dword_ptr(edi))?;
+            a.fistp(dword_ptr(edi + 4))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_directed_scale_pair",
+            vec![fun(&name, body, vec![])],
+            values.len() * values.len() * modes.len() * 2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let top = [1, 4][k % 2];
+                    let i = (k / 2) % values.len();
+                    let j = (k / 2 / values.len()) % values.len();
+                    ctx.cpu.fpu.control = modes[k / 2 / values.len() / values.len()];
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.fpu.st[top] = values[i];
+                    ctx.cpu.fpu.st[top + 1] = values[i];
+                    ctx.cpu.fpu.st[top + 2] = values[j];
+                    ctx.cpu.fpu.st[top + 3] = values[values.len() - 1 - j];
+                },
+                ..Hooks::none()
+            },
+            shape == 3,
+            cfg!(target_arch = "x86_64"),
+            |ll| {
+                assert_eq!(
+                    ll.matches("call <2 x double> @tcir_residual_pair(").count(),
+                    usize::from(cfg!(target_arch = "x86_64") && shape < 2)
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.

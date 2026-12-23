@@ -186,7 +186,15 @@ fn cargo_features_select_and_key_x86_64_objects() {
 fn residual_module() -> String {
     // FMUL dword [esi], FDIV dword [esi], RET. Both need a PC53 residual.
     let r = region(0x3000, &[0xd8, 0x0e, 0xd8, 0x36, 0xc3]);
-    crate::llvm::module_tc_x87(&[&r], &resolve, false)
+    // FLD ST(0), FMUL ST(4), FXCH, FMUL ST(3), FXCH, two FISTPs.
+    let pair = region(
+        0x4000,
+        &[
+            0xd9, 0xc0, 0xd8, 0xcc, 0xd9, 0xc9, 0xd8, 0xcb, 0xd9, 0xc9, 0xdb, 0x1f, 0xdb, 0x5f, 4,
+            0xc3,
+        ],
+    );
+    crate::llvm::module_tc_target(&[&r, &pair], &resolve, false, true)
 }
 
 #[test]
@@ -199,9 +207,10 @@ fn generic_x86_fma_is_guarded_and_changes_the_cache_key() {
     assert!(dynamic_fma(&mut new));
     assert_ne!(object_key("cfg", old.as_bytes()), object_key("cfg", &new));
     let ir = std::str::from_utf8(&new).unwrap();
-    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 2);
+    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 3);
+    assert_eq!(ir.matches("call <2 x double> @llvm.fma.v2f64").count(), 1);
     assert_eq!(ir.matches("call double @llvm.fma.f64").count(), 2);
-    for instruction in ["vfmsub213sd", "vfnmadd213sd"] {
+    for instruction in ["vfmsub213sd", "vfnmadd213sd", "vfmsub213pd"] {
         assert_eq!(ir.matches(instruction).count(), 1);
     }
     assert!(!dynamic_fma(&mut new));
@@ -225,6 +234,10 @@ fn hardware_fma_requires_target_support_and_an_exact_residual() {
     ] {
         assert!(base.for_module(b"fmul double %a, %b", true).is_none());
         let tuned = base.for_module(call, true).unwrap();
+        let pair = base
+            .for_module(b"call <2 x double> @llvm.fma.v2f64(", true)
+            .unwrap();
+        assert_eq!(pair.key(), tuned.key());
         assert_ne!(base.key(), tuned.key());
         for args in [&tuned.opt_args, &tuned.llc_args] {
             let attrs = args
@@ -415,15 +428,20 @@ define i64 @invoke(ptr %st, ptr %mem) {
         "{}declare double @llvm.fma.f64(double, double, double)\n",
         crate::llvm::FOOTER
     );
-    for kind in ["mul", "div"] {
-        let sig = format!("define internal double @tcir_residual_{kind}");
+    helpers += "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)\n";
+    for (kind, ty) in [
+        ("mul", "double"),
+        ("div", "double"),
+        ("pair", "<2 x double>"),
+    ] {
+        let sig = format!("define internal {ty} @tcir_residual_{kind}");
         let (_, text) = module.split_once(&sig).unwrap();
         let (body, _) = text.split_once("\n}").unwrap();
         helpers += &format!("{sig}{body}\n}}\n");
         helpers += &format!(
-            "define double @probe_{kind}(double %a, double %b, double %r) {{
-  %v = call double @tcir_residual_{kind}(double %a, double %b, double %r)
-  ret double %v
+            "define {ty} @probe_{kind}({ty} %a, {ty} %b, {ty} %r) {{
+  %v = call {ty} @tcir_residual_{kind}({ty} %a, {ty} %b, {ty} %r)
+  ret {ty} %v
 }}\n"
         );
     }
@@ -438,6 +456,8 @@ define i64 @invoke(ptr %st, ptr %mem) {
 _Atomic unsigned char tcir_has_fma;
 extern double probe_mul(double, double, double);
 extern double probe_div(double, double, double);
+typedef double pair __attribute__((vector_size(16)));
+extern pair probe_pair(pair, pair, pair);
 static int check(double got, double want) {
     return isnan(want) ? !isnan(got) : memcmp(&got, &want, sizeof(double));
 }
@@ -454,6 +474,8 @@ int main(void) {
                 double a = vals[i], b = vals[j], p = a*b, q = a/b;
                 if (check(probe_mul(a,b,p), fma(a,b,-p))) return 2;
                 if (check(probe_div(q,b,a), fma(-q,b,a))) return 3;
+                pair e = probe_pair((pair){a,a}, (pair){b,-b}, (pair){p,-p});
+                if (check(e[0], fma(a,b,-p)) || check(e[1], fma(a,-b,p))) return 4;
             }
         }
     }
