@@ -50,6 +50,45 @@ class ScoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hash-every"):
                 rank.samples()
 
+    def test_add_programs_at_fixed_revision(self):
+        base = rank.ROOT / "43376d971-expanded"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rank, "HERE", Path(tmp)):
+            for name in ("samples.tsv", "coverage.tsv"):
+                (rank.HERE / name).write_bytes((rank.ROOT / "bench-cats" / name).read_bytes())
+            rank.main(base=base)
+            def scores(path):
+                return {(x["reference"], x["view"]): x for x in rank.read(path)}
+
+            full = scores("extension-scores.tsv")
+            filtered = scores("all-lowered.tsv")
+            for ref in rank.REFS:
+                before = full[ref, "prior corpus"]
+                added = full[ref, "added at base"]
+                combined = full[ref, "combined at base"]
+                self.assertEqual(added["weight"], "8")
+                w = int(before["weight"])
+                self.assertEqual(int(combined["weight"]), w + 8)
+                self.assertAlmostEqual(float(combined["AM"]),
+                    (w * float(before["AM"]) + 8 * float(added["AM"])) / (w + 8))
+                self.assertAlmostEqual(float(combined["GM"]), math.exp(
+                    (w * math.log(float(before["GM"])) + 8 * math.log(float(added["GM"]))) / (w + 8)))
+                self.assertEqual(filtered[ref, "added at tip"]["programs"], "7")
+
+            # Three weighted strings or engines on the prior VC side, plus Bullet.
+            self.assertEqual(filtered["vc71", "combined at base"]["weight"], "175")
+            self.assertEqual(filtered["rust", "combined at base"]["weight"], "176")
+            self.assertEqual(filtered["clang", "combined at base"]["weight"], "115")
+            self.assertNotIn(("clang32", "combined at base"), full)
+            self.assertEqual(full["previous", "added at tip"]["programs"], "8")
+
+            samples = rank.samples()
+            samples["Cats__jpeg", "previous"][0]["revision"] = "different"
+            with self.assertRaisesRegex(ValueError, "different IR revisions"):
+                rank.extension(base, samples, [])
+            del samples["Cats__jpeg", "previous"]
+            with self.assertRaisesRegex(ValueError, "Missing previous measurement"):
+                rank.extension(base, samples, [])
+
 
 if __name__ == "__main__":
     unittest.main()

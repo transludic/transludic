@@ -1,5 +1,20 @@
 # Independent validation
 
+## Eight additional programs
+
+Keep timberwolf, bullet, jpeg, health, lencod, rijndael, obsequi and nbench
+as independent transfer checks. Their supplied baseline is VC 7.1. Use weight
+one per program. The [comparison](bench-cats/report.md) of `819b3269c` with
+`43376d971` gives **1.00014× AM / 1.00013× GM** on the eight. No group gain
+was demonstrated. Continue generalizing existing analyses before adding rules.
+The programs were selected for losses against VC, so they test transfer to
+difficult cases. They cannot estimate performance on a random application.
+
+For the [fallback audit](bench-cats/fallbacks.md) we checked generated entry
+counts, runtime interpreter counters and whether Bullet reached its single
+Rust entry. No hotspot profiling or tuning used these programs. The three
+reserved final programs remain separate and sealed.
+
 ## Split for the expanded baseline
 
 Every profiled program belongs to tuning, including all ten new string

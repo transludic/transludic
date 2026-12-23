@@ -12,6 +12,14 @@ BenchmarkGame__nsieve-bits	1	Other	yes
 BenchmarkGame__partialsums	1	Floating point and math	no
 BenchmarkGame__puzzle	1	Other	yes
 BenchmarkGame__recursive	1	Calls, recursion and dispatch	yes
+Cats__bullet	1	Floating point and math	yes
+Cats__health	1	Containers, strings and allocation	yes
+Cats__jpeg	1	Array and matrix loops	yes
+Cats__lencod	1	Array and matrix loops	yes
+Cats__nbench	1	Other	yes
+Cats__obsequi	1	Calls, recursion and dispatch	yes
+Cats__rijndael	1	Other	yes
+Cats__timberwolf	1	Floating point and math	yes
 CoyoteBench__almabench	1	Floating point and math	yes
 CoyoteBench__fftbench	1	Floating point and math	yes
 CoyoteBench__huffbench	1	Other	yes

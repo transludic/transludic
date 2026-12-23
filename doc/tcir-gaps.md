@@ -1,5 +1,11 @@
 # What drives the remaining cycle gaps?
 
+## Eight additional programs and the Rust fallback audit
+
+At the fixed translator revision `43376d971`, adding eight programs changes the weighted IR / VC 7.1 mean from **1.29207× AM / 1.16552× GM** to **1.30176× AM / 1.17734× GM**. The target remains 0.98× AM. The new inputs alone measured **1.00014× AM / 1.00013× GM** at `819b3269c` relative to `43376d971`. They show no group speedup. The [comparison report](tcir-gaps/bench-cats/report.md) separates suite growth from compiler changes.
+
+The primary measurements cover the complete translated application. Five guest entries in four programs stayed in Rust mode. See the [fallback handoff](tcir-gaps/bench-cats/fallbacks.md), the [154-program inventory](tcir-gaps/bench-cats/coverage.tsv) and the [sensitivity check excluding those programs](tcir-gaps/bench-cats/all-lowered.tsv). Both comparisons include time in helpers, dispatch and memory management.
+
 ## Expanded baseline at 43376d971
 
 The weighted VC 7.1 score is **1.29207× AM / 1.16552× GM**. The target is 0.98× AM. The same revision on the earlier set, with identical scoring and the new Quake III replay, scores **1.13639× / 1.05495×**. The difference measures the change in workload mix. Each engine counts 20 times, each string program three times, and each other suite program once.

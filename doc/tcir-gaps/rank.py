@@ -36,11 +36,11 @@ def write(name, rows):
                              for k, v in row.items()})
 
 
-def samples(historical=False):
+def samples(historical=False, *, source=None):
     """Each timed program has one selected batch per mode, including round zero."""
     runs = defaultdict(list)
     invalid = set()
-    for row in read("samples.tsv"):
+    for row in read(source / "samples.tsv" if source else "samples.tsv"):
         if not historical and row["id"] == "q3" and row.get("hash_every") != "1000":
             raise ValueError("Quake III needs -hash-every 1000 in every mode. "
                              "Use --historical to reproduce old scores.")
@@ -69,7 +69,7 @@ def samples(historical=False):
         raw = [median(int(r[m]) for r in group) for m in METRICS]
         start = starts[batch, mode]
         med[name, mode] = group[0], raw, [x - y for x, y in zip(raw, start)]
-        if not historical:
+        if not historical and source is None:
             net = raw[0] - start[0]
             sd = stdev(int(r["cycles"]) for r in group)
             dispersion.append(dict(id=name, mode=mode, warm=len(group), net_cycles=net,
@@ -173,8 +173,9 @@ def breakdown(ref, rows):
     # Use the same replay and shortcut policy on both sides of a suite
     # expansion. Each category uses its own denominator.
     groups = defaultdict(list)
+    has_strings = any(x["id"].startswith("Strings__") for x in rows)
     for row in rows:
-        if not row["id"].startswith("Strings__"):
+        if has_strings and not row["id"].startswith(("Strings__", "Cats__")):
             groups["Before adding strings"].append(row)
         groups[category(row)].append(row)
         groups["Family / " + row["family"]].append(row)
@@ -182,7 +183,68 @@ def breakdown(ref, rows):
         yield table(ref, name, [r.copy() for r in members])[0]
 
 
-def main(historical=False):
+def matched(rows, ref):
+    for row in rows:
+        if row["id"] == "qbench_asm":
+            continue
+        if ref == "clang" and (row["clang_output_vs_pe"] != "yes"
+                              or row["id"] == "BenchmarkGame__partialsums"):
+            continue
+        yield row
+
+
+def extension(base, med, workloads):
+    """Measure corpus growth on a fixed translator and transfer on the new inputs."""
+    original = samples(source=base)
+    ids = {name for name, _ in med}
+    if ids.intersection(name for name, _ in original):
+        raise ValueError("The added programs must be distinct from the base snapshot")
+    frozen = med.copy()
+    for name in ids:
+        for mode in ("ir", "previous", *REFS):
+            if (name, mode) not in med:
+                raise ValueError(f"Missing {mode} measurement for {name}")
+        frozen[name, "ir"] = med[name, "previous"]
+    combined = original | frozen
+    revisions = {data[0]["revision"] for (_, mode), data in combined.items() if mode == "ir"}
+    if len(revisions) != 1:
+        raise ValueError("Cannot combine different IR revisions")
+
+    coverage = {row["id"]: row for row in read("coverage.tsv")}
+    scores, details, categories, filtered = [], [], [], []
+    for ref in (*REFS, "clang32", "previous"):
+        for label, data in (("prior corpus", original), ("added at base", frozen),
+                            ("combined at base", combined), ("added at tip", med)):
+            if ref == "previous" and label != "added at tip":
+                continue
+            if ref == "clang32" and label in ("prior corpus", "combined at base"):
+                continue
+            rows = [r for r in matched(movements(data, workloads, ref, True), ref)
+                    if min(r["ir_cycles"], r["ref_cycles"]) >= 1_000_000]
+            if not rows:
+                continue
+            if label.startswith("added") and {x["id"] for x in rows} != ids:
+                raise ValueError(f"Incomplete comparison for {label} against {ref}")
+            scores.append(table(ref, label, rows)[0])
+            # Use the same membership on both sides of a comparison. This is
+            # deliberately conservative even for an unexecuted Rust entry.
+            if any(x["id"] not in coverage for x in rows):
+                raise ValueError(f"Missing translation coverage for {label}")
+            complete = [x.copy() for x in rows if all(
+                int(coverage[x["id"]][k]) == 0 for k in ("rust", "rust_tip"))]
+            if complete:
+                filtered.append(table(ref, label, complete)[0])
+            if label.startswith("added"):
+                details.extend(dict(view=label, **x) for x in rows)
+            if label == "combined at base":
+                categories.extend(breakdown(ref, rows))
+    write("extension-scores.tsv", scores)
+    write("all-lowered.tsv", filtered)
+    write("extension-programs.tsv", details)
+    write("combined-categories.tsv", categories)
+
+
+def main(historical=False, base=None):
     workloads = list(read(ROOT / "workloads.tsv"))
     # Earlier reports used the weights in workloads.tsv. Keep each new
     # snapshot reproducible even when the engine priority changes again.
@@ -207,16 +269,15 @@ def main(historical=False):
         if separate:
             write("shortcuts.tsv", separate)
         string_results(med, workloads)
+        if base:
+            extension(base, med, workloads)
     for ref in REFS:
         for view in ("ranked", "all_positive", "whole", "matched", "matched_positive"):
             rows = list(movements(med, workloads, ref, view != "whole"))
             if view in ("ranked", "matched"):
                 rows = [x for x in rows if min(x["ir_cycles"], x["ref_cycles"]) >= 1_000_000]
             if view.startswith("matched"):
-                rows = [x for x in rows if x["id"] != "qbench_asm"]
-                if ref == "clang":
-                    rows = [x for x in rows if x["clang_output_vs_pe"] == "yes"
-                            and x["id"] != "BenchmarkGame__partialsums"]
+                rows = list(matched(rows, ref))
             summary, grouped = table(ref, view, rows, historical=historical)
             if not historical and view == "matched":
                 categories.extend(breakdown(ref, rows))
@@ -257,8 +318,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", nargs="?", default=".",
                         help="directory of samples relative to rank.py")
-    parser.add_argument("--historical", action="store_true",
-                        help="reproduce older snapshots with the original replay and shortcuts")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--historical", action="store_true",
+                      help="reproduce older snapshots with the original replay and shortcuts")
+    mode.add_argument("--base", help="compare additional workloads with a previous snapshot")
     args = parser.parse_args()
     HERE = ROOT / args.snapshot
-    main(args.historical)
+    main(args.historical, ROOT / args.base if args.base else None)
