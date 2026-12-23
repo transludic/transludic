@@ -153,14 +153,15 @@ fn linked_arguments_follow_the_mode() {
 
 #[test]
 fn linked_callee_overwrites_its_argument() {
+    // One byte: lowering forwards a whole word to the second read, and no load is left.
     let callee = b(|a| {
         a.mov(eax, dword_ptr(esp + 4))?;
-        a.mov(dword_ptr(esp + 4), 0x55)?;
+        a.mov(byte_ptr(esp + 5), 0x77)?;
         a.add(eax, dword_ptr(esp + 4))?;
         a.ret_1(8)
     });
     check("linkargs_overwrite", false, callee, 1, |x, _| {
-        x.wrapping_add(0x55)
+        x.wrapping_add((x & !0xff00) | 0x7700)
     });
 }
 
