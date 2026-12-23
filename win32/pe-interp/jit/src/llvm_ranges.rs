@@ -627,7 +627,7 @@ pub(super) struct Loop {
     scalar: Option<scalar::Scalar>,
     forwarded: BTreeMap<usize, V>,
     spill: Option<(u32, i32)>,
-    pub(super) unroll_bytes: bool,
+    pub(super) unroll: Option<Unroll>,
     update: Option<Update>,
     pub(super) scope: Option<StackScope>,
 }
@@ -642,6 +642,12 @@ impl Loop {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unroll {
+    Bytes,
+    Accumulator,
 }
 
 enum Version {
@@ -1003,6 +1009,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
         if !simple {
             plan.version = Version::Ordinary { source: i };
             plan.update = None;
+            plan.unroll = None;
             plan.scalar = None;
             plan.forwarded.clear();
             plan.spill = None;
@@ -1024,7 +1031,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
             version: Version::Ordinary { source: i },
             scalar: None,
             forwarded: BTreeMap::new(),
-            unroll_bytes: false,
+            unroll: None,
             update: None,
             spill: None,
             scope: None,
@@ -1153,7 +1160,7 @@ fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         scalar: None,
         forwarded: BTreeMap::new(),
         spill: None,
-        unroll_bytes: false,
+        unroll: None,
         update: None,
         scope: None,
     })
@@ -1196,13 +1203,23 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             return None;
         }
         let scalar = scalar::Scalar::analyze(&b.ops, e, &streams);
+        // Only the disjoint copy can discard intermediate stores. A
+        // small fixed number of trips exposes all its products to SLP.
+        // Keep f32 updates and larger bodies rolled to limit register pressure.
+        let short_sum = scalar.is_some()
+            && b.ops.len() <= 192
+            && matches!(
+                from.ops[edge.args[count as usize] as usize],
+                Op::Const(2..=4)
+            )
+            && x87win::sum_loop(&b.ops, i);
         Some(Loop {
             input: count,
             version: Version::Original,
             bounds: Bounds::Streams(streams),
             scalar,
             forwarded: BTreeMap::new(),
-            unroll_bytes: false,
+            unroll: short_sum.then_some(Unroll::Accumulator),
             update: None,
             spill: None,
             scope: None,
@@ -1269,7 +1286,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
             root: root?,
             span: Span { lo, hi, stride },
         },
-        unroll_bytes,
+        unroll: unroll_bytes.then_some(Unroll::Bytes),
         update: None,
         forwarded: BTreeMap::new(),
         spill: None,

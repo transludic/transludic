@@ -6211,6 +6211,9 @@ fn check_loop_accumulator(stack: bool) {
                 a.mov(edi, dword_ptr(esp + 4))?;
                 a.mov(ebx, dword_ptr(esp + 12))?;
             }
+            if !stack {
+                a.mov(ecx, 2)?;
+            }
             a.fldz()?;
             if stack {
                 // An output pointer can still overwrite the last argument.
@@ -6246,6 +6249,11 @@ fn check_loop_accumulator(stack: bool) {
     let entry = format!("define internal i64 @t_{LEAF:x}(");
     assert!(plain.contains(&entry));
     assert!(!emit(true).0.contains(&entry));
+    assert!(!plain.contains("!llvm.loop !16"));
+    assert_eq!(
+        native.as_ref().unwrap().matches("!llvm.loop !16").count(),
+        usize::from(!stack)
+    );
     if stack {
         let callee = |s: &str| s.split_once(&entry).unwrap().1.contains("b0_base6fits");
         assert!(callee(&plain));

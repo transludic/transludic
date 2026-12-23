@@ -1408,13 +1408,22 @@ impl Lx<'_> {
                 && (to as usize) < self.bi
                 && reduce::conditional_pair(self.r, self.bi, to)
         };
+        let unroll = self
+            .loops
+            .get(self.bi)
+            .and_then(Option::as_ref)
+            .and_then(|p| p.unroll);
         // Pack adjacent elements inside the unrolled body. Vectorizing
         // across trips instead would require strided loads and shuffles.
         let hint = if to as usize == self.bi && self.divide_streams() {
             ", !llvm.loop !26"
         } else if self.nested_dot && to as usize == self.bi {
             ", !llvm.loop !16, !tc.nested.dot !{}"
-        } else if self.lookup_loop == Some((self.bi as B, to)) {
+        } else if self.lookup_loop == Some((self.bi as B, to))
+            || self.native_sse
+                && to as usize == self.bi
+                && unroll == Some(ranges::Unroll::Accumulator)
+        {
             ", !llvm.loop !16"
         } else if pair {
             ", !llvm.loop !6"
@@ -1433,10 +1442,7 @@ impl Lx<'_> {
                 ", !llvm.loop !12"
             }
         } else if to as usize == self.bi
-            && (self
-                .loops
-                .get(self.bi)
-                .is_some_and(|plan| plan.as_ref().is_some_and(|p| p.unroll_bytes))
+            && (unroll == Some(ranges::Unroll::Bytes)
                 || !self.fixed_tops.is_empty() && reduce::x87_dot(&self.r.blocks[self.bi].ops, to)
                 // In a private byte scan the next address is independent
                 // of the carried multiply. Keep the test after each load.

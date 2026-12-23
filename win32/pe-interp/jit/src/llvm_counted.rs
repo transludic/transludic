@@ -237,7 +237,7 @@ pub(super) fn plan(r: &Region, i: usize, entry: usize, decls: &mut Vec<String>) 
             scope: StackScope::new(0, decls),
         }),
         spill: None,
-        unroll_bytes: false,
+        unroll: None,
         update: None,
         scope: None,
     })
