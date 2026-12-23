@@ -4794,87 +4794,142 @@ fn check_recursive_loop_helper(checks: i32) {
 fn tc_inline_byte_transfer() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let caller = b(|a| {
-        let mut again = a.create_label();
-        a.set_label(&mut again)?;
-        a.push(dword_ptr(esi + 4))?;
-        a.push(dword_ptr(esi))?;
-        a.call(LEAF as u64)?;
-        a.add(esp, 8)?;
-        a.dec(ecx)?;
-        a.jnz(again)?;
-        a.ret()
-    });
-    let leaf = |stores: i32| {
+    let caller = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.sub(esp, 16)?;
+            a.push(dword_ptr(esi + 4))?;
+            a.push(dword_ptr(esi))?;
+            a.call(LEAF as u64)?;
+            a.add(esp, 24)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        })
+    };
+    let leaf = |stores: i32, extra_read: bool| {
         b(move |a| {
             a.fld(qword_ptr(esp + 4))?;
             a.fstp(qword_ptr(esp + 4))?;
             for i in 0..stores {
-                a.mov(dl, byte_ptr(esp + 11 - i))?;
+                if extra_read && i == 3 {
+                    // Even a load unrelated to the stored values can observe earlier stores.
+                    a.mov(eax, dword_ptr(edi))?;
+                }
+                if stores == 16 {
+                    let lane = 7 - i / 2;
+                    a.mov(edx, dword_ptr(esp + 4 + (lane & 4)))?;
+                    if lane & 3 != 0 {
+                        a.shr(edx, (lane & 3) * 8)?;
+                    }
+                } else {
+                    a.mov(dl, byte_ptr(esp + 11 - i))?;
+                    a.and(dl, 0x3f)?;
+                    a.add(dl, -17)?;
+                }
                 a.xor(dl, 0x5a)?;
                 a.mov(byte_ptr(edi + ebx + i), dl)?;
             }
             a.ret()
         })
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    for (pc, body) in [(CODE, &caller), (LEAF, &leaf(8))] {
-        for (k, byte) in assemble(body, pc, "tc_inline_byte_transfer")
-            .into_iter()
-            .enumerate()
-        {
-            ctx.memory.write::<u8>(pc + k as u32, byte);
+    for width in [8, 16] {
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for (pc, body) in [(CODE, &caller()), (LEAF, &leaf(width, false))] {
+            for (k, byte) in assemble(body, pc, "tc_inline_byte_transfer")
+                .into_iter()
+                .enumerate()
+            {
+                ctx.memory.write::<u8>(pc + k as u32, byte);
+            }
         }
-    }
-    let caller = lower_leaf(CODE, caller);
-    let emit = |n, exact| {
-        let r = lower_leaf(LEAF, leaf(n));
-        llvm::module_tc_linked(
-            &caller,
-            &[(LEAF, &r)].into(),
-            &|pc| Some(format!("tcc_{pc:x}")),
-            exact,
-            &Default::default(),
-        )
-        .0
-    };
-    let ll = emit(8, false);
-    assert!(ll.contains("define internal i64 @t_1200"));
-    assert!(ll.contains("tail call i64 @x87_return_1200"));
-    assert!(!emit(7, false).contains("@x87_return_1200"));
-    assert!(!emit(8, true).contains("@x87_return_1200"));
-    let Some(m) = load(
-        &ll,
-        &stubs(&BTreeSet::new()),
-        "tc_inline_byte_transfer",
-        &[CODE],
-    ) else {
-        return;
-    };
-    for parallel in [0, 1] {
-        unsafe { *m.parallel = parallel };
-        for top in [8, 1, 0] {
-            for dst in [DATA + 0x100, STACK - 8] {
-                for bits in [(-0.0f64).to_bits(), 0x7ff0_0123_4567_89ab] {
-                    let reset = |ctx: &mut Context| {
-                        init(ctx, 0);
-                        ctx.cpu.fpu.st_top = top;
-                        ctx.cpu.fpu.control = 0x0f7f;
-                        ctx.cpu.regs.ecx = 2;
-                        ctx.cpu.regs.edi = dst + 8;
-                        ctx.cpu.regs.ebx = (-8i32) as u32;
-                        ctx.memory.write::<u64>(DATA, bits);
-                    };
-                    reset(&mut ctx);
-                    assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
-                    let got = out(&ctx, DONE);
-                    reset(&mut ctx);
-                    assert_eq!(
-                        interp_until(&mut ctx, CODE, 1000, Some(DONE)).unwrap(),
-                        DONE
-                    );
-                    let bad = diff(&got, &out(&ctx, DONE), !0);
-                    assert!(bad.is_empty(), "{parallel} {top} {dst:x} {bits:x}: {bad:?}");
+        let caller = lower_leaf(CODE, caller());
+        let emit = |n, exact, extra_read| {
+            let r = lower_leaf(LEAF, leaf(n, extra_read));
+            llvm::module_tc_linked(
+                &caller,
+                &[(LEAF, &r)].into(),
+                &|pc| Some(format!("tcc_{pc:x}")),
+                exact,
+                &Default::default(),
+            )
+            .0
+        };
+        let ll = emit(width, false, false);
+        assert!(
+            ll.contains(&format!("store <{width} x i8>")),
+            "width {width}"
+        );
+        assert!(
+            crate::tests_tcexec_parallel::sites(&ll)
+                .iter()
+                .any(|s| s.kind == "bytes")
+        );
+        let cold = ll
+            .split_once("define internal i64 @x87_return_1200")
+            .unwrap()
+            .1
+            .split("\n}")
+            .next()
+            .unwrap();
+        let accesses: Vec<_> = cold.lines().filter(|l| l.contains("!tbaa !4")).collect();
+        assert!(accesses.len() > width as usize);
+        assert!(accesses.iter().all(|l| l.contains(" volatile ")));
+        assert!(!emit(8, false, true).contains("fastbytes"));
+        assert!(ll.contains("define internal i64 @t_1200"));
+        assert!(ll.contains("tail call i64 @x87_return_1200"));
+        assert!(!emit(7, false, false).contains("@x87_return_1200"));
+        assert!(!emit(8, true, false).contains("@x87_return_1200"));
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_inline_byte_transfer",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for parallel in [0, 1] {
+            unsafe { *m.parallel = parallel };
+            for top in [8, 1, 0] {
+                for (stack_at, dst) in [
+                    (STACK, DATA + 0x100),
+                    (STACK, STACK - 24),
+                    (STACK, STACK - 23),
+                    (STACK, STACK - 16),
+                    (STACK, u32::MAX - 4), // crosses the guest address limit
+                    (STACK - 64, STACK - 12),
+                    (STACK + 20, DATA + 0x100),
+                ] {
+                    for bits in [(-0.0f64).to_bits(), 0x7ff0_0123_4567_89ab] {
+                        let reset = |ctx: &mut Context| {
+                            init(ctx, 0);
+                            ctx.cpu.fpu.st_top = top;
+                            ctx.cpu.fpu.control = 0x0f7f;
+                            ctx.cpu.regs.esp = stack_at;
+                            ctx.memory.write::<u32>(stack_at, DONE);
+                            ctx.cpu.regs.ecx = 2;
+                            ctx.cpu.regs.edi = dst.wrapping_add(8);
+                            ctx.cpu.regs.ebx = (-8i32) as u32;
+                            ctx.memory.write::<u64>(DATA, bits);
+                        };
+                        reset(&mut ctx);
+                        assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
+                        let saved: Vec<_> = (0..width as u32)
+                            .map(|i| ctx.memory.read::<u8>(dst.wrapping_add(i)))
+                            .collect();
+                        let got = out(&ctx, DONE);
+                        reset(&mut ctx);
+                        assert_eq!(
+                            interp_until(&mut ctx, CODE, 1000, Some(DONE)).unwrap(),
+                            DONE
+                        );
+                        for (i, b) in saved.iter().enumerate() {
+                            assert_eq!(*b, ctx.memory.read::<u8>(dst.wrapping_add(i as u32)));
+                        }
+                        let bad = diff(&got, &out(&ctx, DONE), !0);
+                        assert!(bad.is_empty(), "{parallel} {top} {dst:x} {bits:x}: {bad:?}");
+                    }
                 }
             }
         }

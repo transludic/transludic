@@ -100,6 +100,14 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         };
                         break (kind, serial.to_string(), parallel.to_string());
                     }
+                    if let Some(id) = v
+                        .strip_prefix('%')
+                        .and_then(|v| v.strip_suffix("fastbytes"))
+                    {
+                        assert_eq!(serial, format!("{id}fast"));
+                        assert_eq!(parallel, format!("{id}slow"));
+                        break ("bytes", serial.to_string(), parallel.to_string());
+                    }
                     // The names the emitters give the two copies.
                     let kind = [
                         ("range", "_serial", "_ordinary"),

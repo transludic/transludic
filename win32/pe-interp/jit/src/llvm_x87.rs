@@ -6,6 +6,8 @@ use super::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+#[path = "llvm_x87_bytes.rs"]
+mod bytes;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
 
@@ -1859,7 +1861,7 @@ impl Lx<'_> {
             return None;
         }
         let id = self.fresh("x87loop");
-        let top = self.window_guard(&w, &id);
+        let top = self.window_guard(&w, &id, None);
         self.ops(0..ops.len(), None);
 
         // A transfer may cache a slot across the backedge. A split
@@ -2231,7 +2233,7 @@ try24:
         format!("{me}cut")
     }
 
-    fn window_guard(&mut self, w: &Window, id: &str) -> String {
+    fn window_guard(&mut self, w: &Window, id: &str, pack: Option<&bytes::Pack>) -> String {
         let top = self.load_state(S_FTOP);
         let control = w
             .needs_control(&self.r.blocks[self.bi].ops)
@@ -2253,6 +2255,12 @@ try24:
             "ok"
         } else {
             "range"
+        };
+        let guard = if let Some(pack) = pack {
+            pack.guard(self, id, guard);
+            "fastbytes"
+        } else {
+            guard
         };
         let _ = writeln!(
             self.body,
@@ -2311,7 +2319,12 @@ try24:
         } else {
             ""
         };
-        let top = self.window_guard(&w, &id);
+        let pack = self
+            .guest_volatile()
+            .is_empty()
+            .then(|| bytes::Pack::find(ops))
+            .flatten();
+        let top = self.window_guard(&w, &id, pack.as_ref());
         let params = (0..NP)
             .map(|k| format!("%b{}_p{k}", self.bi))
             .collect::<Vec<_>>();
@@ -2346,12 +2359,19 @@ entry:
             let v = self.load_state(param_off(k as u32));
             let _ = writeln!(self.body, "  {param} = add i32 {v}, 0");
         }
+        let ordered = self.preserve_accesses;
+        self.preserve_accesses |= pack.is_some();
         self.ops(0..ops.len(), None);
+        self.preserve_accesses = ordered;
         self.slow.push_str(&self.body);
         self.slow.push_str("}\n\n");
         self.body = body;
         let mut stack = self.window_stack(&id, &top);
-        self.ops(0..prefix.len(), Some(&mut stack));
+        if let Some(pack) = pack {
+            pack.emit(self, &mut stack, &id, prefix.len());
+        } else {
+            self.ops(0..prefix.len(), Some(&mut stack));
+        }
         stack.flush(self, Some(&top), 0);
         // Fixed operations write the physical slots directly. With no
         // explicit state stores only a nonzero stack delta changes metadata.
@@ -2458,7 +2478,7 @@ entry:
             return;
         }
 
-        let top = self.window_guard(&w, &id);
+        let top = self.window_guard(&w, &id, None);
         if direct {
             vec_copy(&mut self.body, xmm, false, &format!("{id}xo"));
         }

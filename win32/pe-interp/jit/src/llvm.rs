@@ -809,6 +809,8 @@ impl Lx<'_> {
             X87::LoadF64(addr) | X87::StoreF64(addr) => {
                 let p = self.guest_ptr(addr, me, true);
                 let load = matches!(x, X87::LoadF64(_));
+                let vol = self.guest_volatile();
+                let src = if load {vol} else {""};
                 let from = if load {
                     format!("{p}, align 1, !tbaa !4")
                 } else {
@@ -818,12 +820,15 @@ impl Lx<'_> {
                 // fld and fst m64 quiet signaling NaNs (front.rs quiet_hi).
                 let _ = writeln!(
                     self.body,
-                    "  {me}v = load i64, ptr {from}\n  {me}abs = and i64 {me}v, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}abs, 9218868437227405312\n  {me}q = or i64 {me}v, 2251799813685248\n  {me}w = select i1 {me}nan, i64 {me}q, i64 {me}v"
+                    "  {me}v = load {src}i64, ptr {from}\n  {me}abs = and i64 {me}v, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}abs, 9218868437227405312\n  {me}q = or i64 {me}v, 2251799813685248\n  {me}w = select i1 {me}nan, i64 {me}q, i64 {me}v"
                 );
                 if load {
                     self.x87_push(&format!("{me}w"), &format!("{me}_"));
                 } else {
-                    let _ = writeln!(self.body, "  store i64 {me}w, ptr {p}, align 1, !tbaa !4");
+                    let _ = writeln!(
+                        self.body,
+                        "  store {vol}i64 {me}w, ptr {p}, align 1, !tbaa !4"
+                    );
                 }
             }
             X87::PushF32(v) => {
