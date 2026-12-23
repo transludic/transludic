@@ -1852,6 +1852,56 @@ fn tc_balanced_x87_numeric_helpers() {
 }
 
 #[test]
+fn tc_x87_window_trig() {
+    let (name, body) = case("one stack proof across scalar trigonometric helpers", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fsin()?;
+        a.fld(qword_ptr(esi))?;
+        a.fcos()?;
+        a.fpatan()?;
+        a.fptan()?;
+        a.fstp(st0)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        0.0,
+        -0.0,
+        0.125,
+        -2.5,
+        3.25,
+        std::f64::consts::FRAC_PI_2,
+        f64::from_bits(1),
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0xfff0_0000_0000_0123),
+    ];
+    check_ir(
+        "tc_x87_window_trig",
+        vec![fun(&name, body, vec![])],
+        values.len() * 6,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                ctx.cpu.fpu.st_top = [8, 1][k / 3 % 2];
+                ctx.memory.write::<f64>(DATA, values[k / 6]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 1);
+            for f in ["atan2", "llvm.sin.f64", "llvm.cos.f64", "tan"] {
+                assert!(
+                    ll.lines().any(|line| line.contains("fast")
+                        && line.contains(&format!("call double @{f}(")))
+                );
+            }
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_trig() {
     let (name, body) = case("trigonometry across a loop backedge", |a| {
         let mut again = a.create_label();

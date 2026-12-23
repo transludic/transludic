@@ -779,7 +779,12 @@ fn windows(ops: &[Op]) -> Vec<Window> {
     for (i, op) in ops.iter().enumerate() {
         // These helpers consume only scalar values. Keep their stack
         // operands in SSA and apply the TOP guard to the whole chain.
-        if !barrier(op) || matches!(op, Op::X87(X87::Rt(_))) {
+        if !barrier(op)
+            || matches!(
+                op,
+                Op::X87(X87::Rt(_) | X87::Patan | X87::Un(FUn::Sin | FUn::Cos | FUn::Tan))
+            )
+        {
             continue;
         }
         if let Some(w) = Window::new(ops, start..i) {
