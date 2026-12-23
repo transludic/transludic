@@ -213,6 +213,8 @@ struct Lx<'a> {
     /// A checked CDQ/IDIV operand shared by a loop body.
     divisor_source: Option<division::Checked>,
     repeated_divisor: Option<u32>,
+    /// Signed stream index after the optional 16-byte transfer prefix.
+    copy_index: Option<u32>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
@@ -325,6 +327,9 @@ impl Lx<'_> {
                 format!("%b{bi}_p{k}{}", self.fast_suffix.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
+            Some(Op::Param(k)) if bi == self.bi && self.copy_index == Some(*k) => {
+                format!("%b{bi}_copy16resume")
+            }
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
@@ -4942,6 +4947,7 @@ windows:"#,
                 resumed: 0,
             });
         let mut lx = Lx {
+            copy_index: None,
             integer_leaf,
             repeated_divisor,
             divisor_source: divided.as_ref().and_then(|(source, copy)| {
@@ -5087,6 +5093,9 @@ windows:"#,
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
             }
             _ => {
+                if tc.is_some() && lx.vmask & 0xff != 0 && lx.body.is_empty() {
+                    lx.copy_vector_prefix(ops);
+                }
                 if lx.vmask == 0
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {

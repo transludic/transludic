@@ -6,6 +6,48 @@ use crate::tests_tcexec_parallel::{copies, sites};
 use iced_x86::code_asm::*;
 
 #[test]
+fn signed_vector_copy_prefix() {
+    for (step, extra) in [(16, false), (8, false), (16, true)] {
+        let (name, code) = case("signed vector transfer", move |a| {
+            let mut head = a.create_label();
+            a.set_label(&mut head)?;
+            a.movups(xmm3, xmmword_ptr(ecx + eax))?;
+            a.movups(xmmword_ptr(edx + eax), xmm3)?;
+            if extra {
+                a.inc(esi)?;
+            }
+            a.add(eax, step)?;
+            a.jl(head)?;
+            a.ret()
+        });
+        let starts = [-161i32, -144, -143, -33, -32, -17, -16, -1, 0, 17, i32::MAX];
+        let offsets = [0i32, 1, 7, 16, -1, -17, 192];
+        check_ir(
+            "signed_vector_copy_prefix",
+            vec![fun(&name, code, vec![])],
+            starts.len() * offsets.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    let src = DATA + 35;
+                    let iv = starts[k % starts.len()] as u32;
+                    // The bases can wrap even when the actual streams fit.
+                    ctx.cpu.regs.eax = iv;
+                    ctx.cpu.regs.ecx = src.wrapping_sub(iv);
+                    ctx.cpu.regs.edx = ctx
+                        .cpu
+                        .regs
+                        .ecx
+                        .wrapping_add_signed(offsets[k / starts.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("copy16"), step == 16 && !extra),
+        );
+    }
+}
+
+#[test]
 fn carried_word_bit_test() {
     for (native, bits) in [(false, 31), (true, 31), (true, 7)] {
         let (name, code) = case("test and toggle a variable bit", move |a| {

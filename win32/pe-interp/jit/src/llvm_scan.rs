@@ -196,7 +196,119 @@ fn word_test(block: &Block, to: B, t: &str) -> Option<(usize, String)> {
     Some((ptr, code))
 }
 
+/// [dst+i] = [src+i], i += 16, JL. All parameters except i are
+/// unchanged on the back edge. No XMM state is read, so running the
+/// last iteration normally materializes every live lane and flag.
+fn vector_copy(ops: &[Op], bi: usize) -> Option<(u32, u32, u32)> {
+    let mut load = None;
+    let mut store = None;
+    for (n, op) in ops.iter().enumerate() {
+        match *op {
+            Op::Const(_) | Op::Param(_) | Op::Bin(Bin::Add | Bin::LtS, ..) => {}
+            Op::Load128(addr) if load.is_none() => load = Some((n as V, addr)),
+            Op::PackedLane { of, .. } if of == load?.0 => {}
+            Op::StoreState(off, _) if (S_XMM..S_MM).contains(&off) => {}
+            Op::Store128(addr, lanes) if store.is_none() => {
+                let (of, _) = load?;
+                if lanes[0] != of
+                    || !(1..4).all(|i| {
+                        matches!(ops[lanes[i] as usize], Op::PackedLane { of: x, lane }
+                        if x == of && lane as usize == i)
+                    })
+                {
+                    return None;
+                }
+                store = Some(addr);
+            }
+            Op::BrIf(cond, Target::Block(ref e)) if e.to as usize == bi && e.poll.is_none() => {
+                let Op::Bin(Bin::LtS, iv, limit) = ops[cond as usize] else {
+                    return None;
+                };
+                let Op::Param(k) = ops[iv as usize] else {
+                    return None;
+                };
+                if k >= P_FLAGS
+                    || !matches!(ops[limit as usize], Op::Const(x) if x == (-16i32) as u32)
+                    || !e.args.iter().enumerate().all(|(i, &v)| {
+                        ranges::displacement(ops, v)
+                            == Some((i as u32, if i as u32 == k { 16 } else { 0 }))
+                    })
+                {
+                    return None;
+                }
+                let base = |addr: V| {
+                    let Op::Bin(Bin::Add, a, b) = ops[addr as usize] else {
+                        return None;
+                    };
+                    let (Op::Param(x), Op::Param(y)) = (&ops[a as usize], &ops[b as usize]) else {
+                        return None;
+                    };
+                    let reg = if *x == k {
+                        *y
+                    } else if *y == k {
+                        *x
+                    } else {
+                        return None;
+                    };
+                    (reg != k && reg < P_FLAGS).then_some(reg)
+                };
+                return Some((k, base(load?.1)?, base(store?)?));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl Lx<'_> {
+    pub(super) fn copy_vector_prefix(&mut self, ops: &[Op]) {
+        let Some((index, src, dst)) = vector_copy(ops, self.bi) else {
+            return;
+        };
+        let b = self.bi;
+        let i = format!("%b{b}_p{index}");
+        let tag = format!("b{b}_copy16");
+        let t = format!("%{tag}");
+        let vol = self.guest_volatile();
+        // For i < -16, floor((-i-1)/16) whole iterations precede the
+        // final one. Form each first address modulo 2^32. Prove both
+        // streams fit before stepping in i64. The transfers stay ordered
+        // even for overlapping streams, including a one-byte separation.
+        let _ = writeln!(
+            self.body,
+            r#"  {t}neg = icmp slt i32 {i}, -16
+  {t}limit = xor i32 {i}, -1
+  {t}num = and i32 {t}limit, -16
+  {t}wide = zext i32 {t}num to i64
+  {t}src32 = add i32 %b{b}_p{src}, {i}
+  {t}dst32 = add i32 %b{b}_p{dst}, {i}
+  {t}src = zext i32 {t}src32 to i64
+  {t}dst = zext i32 {t}dst32 to i64
+  {t}sx = add i64 {t}src, {t}wide
+  {t}dx = add i64 {t}dst, {t}wide
+  {t}last = or i64 {t}sx, {t}dx
+  {t}fits = icmp ult i64 {t}last, 4294967296
+  {t}guard = and i1 {t}fits, {t}neg
+  br i1 {t}guard, label {t}, label {t}lastiter, !prof !{{!"branch_weights", i32 64, i32 1}}
+{tag}:
+  {t}iter = phi i64 [ 0, %b{b} ], [ {t}next, {t} ]
+  {t}a = add nuw i64 {t}src, {t}iter
+  {t}b = add nuw i64 {t}dst, {t}iter
+  {t}p = getelementptr i8, ptr %mem, i64 {t}a
+  {t}q = getelementptr i8, ptr %mem, i64 {t}b
+  {t}v = load {vol}<4 x i32>, ptr {t}p, align 1, !tbaa !4
+  store {vol}<4 x i32> {t}v, ptr {t}q, align 1, !tbaa !4
+  {t}next = add nuw i64 {t}iter, 16
+  {t}more = icmp ult i64 {t}next, {t}wide
+  {t}after = add i32 {i}, {t}num
+  br i1 {t}more, label {t}, label {t}lastiter, !llvm.loop !10
+{tag}lastiter:
+  {t}resume = phi i32 [ {i}, %b{b} ], [ {t}after, {t} ]"#
+        );
+        self.cur = format!("{tag}lastiter");
+        self.copy_index = Some(index);
+    }
+
     fn word_prefix(&mut self, to: B, args: &mut [String]) {
         let tag = format!("{}_wordscan", self.cur);
         let t = format!("%{tag}");
