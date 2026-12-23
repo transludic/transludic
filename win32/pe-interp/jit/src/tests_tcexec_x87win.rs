@@ -10,6 +10,49 @@ fn windows(ll: &str) -> usize {
 }
 
 #[test]
+fn tc_x87_window_isolated_sign() {
+    let (name, body) = case("standalone sign operations", |a| {
+        let mut positive = a.create_label();
+        a.test(ebx, 1)?;
+        a.jz(positive)?;
+        a.fchs()?;
+        a.ret()?;
+        a.set_label(&mut positive)?;
+        a.fabs()?;
+        a.ret()
+    });
+    let values = [
+        (-0.0f64).to_bits(),
+        0,
+        (-3.75f64).to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        0xfff0_0000_0000_0007,
+        0x7ff8_0000_0000_0009,
+    ];
+    check_ir(
+        "tc_x87_window_isolated_sign",
+        vec![fun(&name, body, vec![])],
+        2 * 9 * values.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ebx = (k % 2) as u32;
+                let f = &mut ctx.cpu.fpu;
+                f.st_top = (k / 2) % 9;
+                f.control = [0x027f, 0x007f, 0x0a7f, 0x0c7f][(k / 2) % 4];
+                f.st = [f64::from_bits(values[k / 18]); 8];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 0);
+            assert!(!ll.contains("load atomic i16, ptr @tcir_x87_pc_force"));
+            assert!(ll.contains("xor i64") && ll.contains("and i64"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_repeated_inputs() {
     use crate::tests_tcexec_parallel::copies;
     for dynamic in [false, true] {
@@ -516,7 +559,9 @@ fn tc_x87_window_state() {
         &Hooks::none(),
         false,
         |ll| {
-            assert_eq!(windows(ll), 3);
+            // The fallthrough FCHS uses the clamped slot directly.
+            assert_eq!(windows(ll), 2);
+            assert!(ll.contains("xor i64"));
         },
     );
 }
@@ -779,7 +824,8 @@ fn tc_x87_window_argument() {
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
             assert_eq!(windows(hot), 0);
-            assert_eq!(windows(ll), 3);
+            // The general copy guards FLD and FADDP/FST, leaving FCHS direct.
+            assert_eq!(windows(ll), 2);
             assert!(hot.contains("sub i32 %top, 1"));
             assert!(hot.contains("icmp ule i32 %adjusted, 6"));
             assert!(hot.contains("getelementptr double, ptr %origin, i64 -1"));

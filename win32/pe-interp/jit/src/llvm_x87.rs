@@ -1349,7 +1349,15 @@ fn windows(ops: &[Op]) -> Vec<Window> {
         {
             continue;
         }
-        if let Some(w) = Window::new(ops, start..i) {
+        // A lone sign change needs neither rounding nor a stack shift.
+        // The ordinary bit operation already clamps TOP for an empty
+        // stack. Keep it in SSA when it is part of a larger window.
+        if let Some(w) = Window::new(ops, start..i)
+            && !matches!(
+                &ops[w.range.clone()],
+                [Op::X87(X87::Un(FUn::Chs | FUn::Abs))]
+            )
+        {
             list.push(w);
         }
         start = i + 1;
