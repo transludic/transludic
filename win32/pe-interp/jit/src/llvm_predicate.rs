@@ -72,6 +72,15 @@ fn outcome(ops: &[Op], cmp: usize, value: V, status: u32) -> Option<Bits> {
     values.get((value as usize).checked_sub(cmp)?).copied()
 }
 
+/// Prove that a boolean survives packing into and extracting from flags.
+/// Leave all other inputs unconstrained for each of the two values.
+pub(super) fn passes_bit(ops: &[Op], cmp: usize, value: V) -> bool {
+    cmp <= value as usize
+        && [0, 1].into_iter().all(|bit| {
+            outcome(&ops[..=value as usize], cmp, value, bit).and_then(Bits::value) == Some(bit)
+        })
+}
+
 fn comparison(ops: &[Op]) -> Option<(usize, [u32; 4])> {
     let cmp = (ops.len().saturating_sub(128)..ops.len())
         .rev()

@@ -4,6 +4,118 @@
 use super::*;
 use ranges::displacement;
 
+pub(super) fn register_spin(ops: &[Op]) -> bool {
+    ops.len() <= 128
+        && matches!(ops.first(), Some(Op::Spin(false)))
+        && ops[1..].iter().all(|op| {
+            matches!(
+                op,
+                Op::Const(_)
+                    | Op::Param(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Select(..)
+                    | Op::BrIf(_, Target::Block(_))
+                    | Op::Br(Target::Block(_))
+            )
+        })
+}
+
+/// A register pair advanced by ADD low, immediate and ADC high, 0.
+/// LLVM sees separate recurrences through the carry, so neither a final
+/// result nor a periodic handoff is enough to move the sum out of the loop.
+pub(super) struct WideSum {
+    pub parts: [usize; 2],
+    step: u32,
+    back: usize,
+}
+
+impl WideSum {
+    pub(super) fn find(ops: &[Op], bi: usize, inc: &[(String, Vec<String>)]) -> Option<Self> {
+        if inc.len() < 2 || !register_spin(ops) {
+            return None;
+        }
+        let e = ops.iter().find_map(|op| match op {
+            Op::BrIf(_, Target::Block(e)) if e.to as usize == bi && e.poll.is_none() => Some(e),
+            _ => None,
+        })?;
+        for (hi, &next) in e.args[..P_FLAGS as usize].iter().enumerate() {
+            let Op::Bin(Bin::Add, h, carry) = ops[next as usize] else {
+                continue;
+            };
+            if !matches!(ops[h as usize], Op::Param(k) if k as usize == hi) {
+                continue;
+            }
+            for (i, op) in ops[..=carry as usize].iter().enumerate() {
+                let Op::Bin(Bin::LtU, sum, old) = *op else {
+                    continue;
+                };
+                let Op::Bin(Bin::Add, left, imm) = ops[sum as usize] else {
+                    continue;
+                };
+                let (Op::Param(lo), Op::Const(step)) = (&ops[old as usize], &ops[imm as usize])
+                else {
+                    continue;
+                };
+                let lo = *lo as usize;
+                if lo >= P_FLAGS as usize
+                    || lo == hi
+                    || left != old
+                    || e.args[lo] != sum
+                    || !predicate::passes_bit(ops, i, carry)
+                {
+                    continue;
+                }
+                // Only replace an edge carrying those actual SSA values.
+                let low = format!("%b{bi}_v{sum}");
+                let high = format!("%b{bi}_v{next}");
+                let back = inc
+                    .iter()
+                    .position(|(_, a)| a[lo] == low && a[hi] == high)?;
+                return Some(Self {
+                    parts: [lo, hi],
+                    step: *step,
+                    back,
+                });
+            }
+        }
+        None
+    }
+
+    /// Carry the entry registers unchanged and advance a single wrapping
+    /// i64 delta from zero. Reconstruct both registers *before* the body
+    /// so every trip, including the last, still computes its own flags,
+    /// spin check and outgoing arguments. Each other entry resets the delta.
+    pub(super) fn emit(&self, out: &mut String, bi: usize, inc: &[(String, Vec<String>)]) {
+        let p = format!("%b{bi}_wide");
+        for (name, kind, src) in [
+            ("lo", "i32", Some(self.parts[0])),
+            ("hi", "i32", Some(self.parts[1])),
+            ("delta", "i64", None),
+        ] {
+            let _ = write!(out, "  {p}{name} = phi {kind} ");
+            for (i, (label, args)) in inc.iter().enumerate() {
+                let sep = if i == 0 { "" } else { ", " };
+                let val = match (i == self.back, src) {
+                    (true, Some(_)) => format!("{p}{name}"),
+                    (true, None) => format!("{p}next"),
+                    (false, Some(k)) => args[k].clone(),
+                    (false, None) => "0".into(),
+                };
+                let _ = write!(out, "{sep}[ {val}, %{label} ]");
+            }
+            out.push('\n');
+        }
+        let [lo, hi] = self.parts;
+        let step = self.step;
+        let _ = writeln!(
+            out,
+            "  {p}next = add i64 {p}delta, {step}\n  {p}base = zext i32 {p}lo to i64\n  {p}sum = add i64 {p}base, {p}delta\n  {p}carry = lshr i64 {p}sum, 32\n  {p}upper = trunc i64 {p}carry to i32\n  %b{bi}_p{lo} = trunc i64 {p}sum to i32\n  %b{bi}_p{hi} = add i32 {p}hi, {p}upper"
+        );
+    }
+}
+
 /// Short integer dot products can contain a gather (a load selecting
 /// another load). LLVM often leaves the wrapping guest addresses scalar.
 /// Expose independent loads from later iterations without promising any

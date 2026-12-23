@@ -4571,22 +4571,7 @@ windows:"#,
         // A periodic handoff looks costly to LLVM, even in an otherwise
         // register-only loop. Pair iterations to expose short recurrences.
         // Each original handoff test still runs at its original position.
-        let unroll_spin = tc.is_some()
-            && ops.len() <= 128
-            && matches!(ops.first(), Some(Op::Spin(false)))
-            && ops[1..].iter().all(|op| {
-                matches!(
-                    op,
-                    Op::Const(_)
-                        | Op::Param(_)
-                        | Op::Bin(..)
-                        | Op::Eqz(_)
-                        | Op::Popcnt(_)
-                        | Op::Select(..)
-                        | Op::BrIf(_, Target::Block(_))
-                        | Op::Br(Target::Block(_))
-                )
-            });
+        let unroll_spin = tc.is_some() && reduce::register_spin(ops);
         // Extra return blocks have a synthetic predecessor. Commit
         // every register there and let LLVM remove redundant stores.
         let write = writes
@@ -4790,7 +4775,11 @@ windows:"#,
     for (bi, (body, cold_flags)) in bodies.iter().enumerate() {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
+        let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
         for k in 0..NP {
+            if wide.as_ref().is_some_and(|w| w.parts.contains(&k)) {
+                continue;
+            }
             if k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
@@ -4807,6 +4796,9 @@ windows:"#,
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
             let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+        }
+        if let Some(wide) = wide {
+            wide.emit(out, bi, inc);
         }
         if div_merges.contains(&bi) && !late.contains_key(&bi) {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");

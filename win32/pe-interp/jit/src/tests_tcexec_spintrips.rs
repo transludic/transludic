@@ -43,3 +43,66 @@ fn unrolled_spin_trip_counts() {
         |ll| assert_eq!(ll.matches("!llvm.loop !6").count(), n),
     );
 }
+
+#[test]
+fn spin_wide_sum() {
+    let mut cases: Vec<_> = [
+        (1, 1, 0),
+        (2, 3, 0),
+        (4095, -1, 0),
+        (4096, i32::MIN, 1),
+        (8193, 29, 2),
+    ]
+    .into_iter()
+    .map(|(trips, step, calls)| Fun {
+        spin: Some((false, calls)),
+        ..fun(
+            &format!("wide {trips} rounds"),
+            b(move |a| {
+                let mut again = a.create_label();
+                a.mov(ecx, trips)?;
+                a.set_label(&mut again)?;
+                a.add(eax, step)?;
+                a.adc(edx, 0)?;
+                a.dec(ecx)?;
+                a.jnz(again)?;
+                a.ret()
+            }),
+            vec![],
+        )
+    })
+    .collect();
+    let n = cases.len();
+    cases.push(Fun {
+        spin: Some((false, 0)),
+        ..fun(
+            "carry from another comparison",
+            b(|a| {
+                let mut again = a.create_label();
+                a.mov(ecx, 3)?;
+                a.set_label(&mut again)?;
+                a.add(eax, 3)?;
+                a.cmp(ebx, ecx)?;
+                a.adc(edx, 0)?;
+                a.dec(ecx)?;
+                a.jnz(again)?;
+                a.ret()
+            }),
+            vec![],
+        )
+    });
+    check_ir(
+        "spin_wide_sum",
+        cases,
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.eax = [0, 0x7fff_ffff, u32::MAX - 1, u32::MAX][k % 4];
+                ctx.cpu.regs.edx = if k < 4 { u32::MAX } else { 7 };
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("_widedelta = phi i64").count(), n),
+    );
+}
