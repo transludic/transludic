@@ -530,14 +530,13 @@ impl SelfLoop {
   {me}pending = icmp ne i32 {me}, %outer"
         );
         let flags = x.state[P_FLAGS as usize];
-        if self.multiple
-            && self.dead_flags
+        let partial = self.dead_flags
             && lx.guarded_return
             && !matches!(
                 lx.r.blocks[lx.bi].ops[flags as usize],
                 Op::Const(_) | Op::Param(_)
-            )
-        {
+            );
+        if self.multiple && partial {
             // All continuations kill arithmetic flags. A redirected RET
             // and an outer return still need the complete expression.
             // Check before merging their inputs so LLVM can sink the work.
@@ -589,7 +588,20 @@ impl SelfLoop {
                 lx.body,
                 "  {me}parent = sub nuw i32 {me}, 1\n  store i32 {me}parent, ptr %active, align 4"
             );
-            lx.edge(self.cont, x.state.map(|v| lx.val(v)).into());
+            // Only a matching inner RET reaches this continuation. When
+            // it overwrites all arithmetic flags, pass just the other bits
+            // so LLVM can sink flag packing onto the two full exits.
+            let mut args = x.state.map(|v| lx.val(v));
+            if partial {
+                let _ = writeln!(
+                    lx.body,
+                    "  {me}kept = and i32 {}, {}",
+                    lx.val(flags),
+                    !FLAGS as i32
+                );
+                args[P_FLAGS as usize] = format!("{me}kept");
+            }
+            lx.edge(self.cont, args.into());
         }
         lx.label(outer);
     }

@@ -11396,6 +11396,86 @@ fn tc_recursive_compare_merges() {
 }
 
 #[test]
+fn tc_recursive_single_resume_flags() {
+    let _serial = crate::tests_exec::serial();
+    for (live, redirect) in [(false, false), (false, true), (true, false)] {
+        let body = b(move |a| {
+            let mut entry = a.create_label();
+            let mut base = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut entry)?;
+            a.test(ecx, ecx)?;
+            a.jz(base)?;
+            a.dec(ecx)?;
+            a.call(entry)?;
+            if live {
+                a.adc(ebx, 0)?;
+            }
+            a.add(ebx, 1)?;
+            a.jmp(done)?;
+            a.set_label(&mut base)?;
+            if redirect {
+                a.mov(dword_ptr(esp), edx)?;
+            }
+            a.std()?;
+            a.set_label(&mut done)?;
+            a.add(eax, 1)?;
+            a.ret()
+        });
+        let name = "tc_recursive_single_resume_flags";
+        let code = assemble(&body, CODE, name);
+        let mut r = lower_leaf(CODE, body);
+        let emit = |r: &ir::Region| {
+            let resolve = |pc| Some(format!("tcc_{pc:x}"));
+            let links = llvm::Indirect::new(std::slice::from_ref(r), &[], |_| true);
+            llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &links).0
+        };
+        let fast = emit(&r);
+        assert!(fast.contains("%active = alloca") && !fast.contains("%continuations = alloca"));
+        assert_eq!(fast.contains("kept = and i32"), !live);
+        let glue = stubs(&BTreeSet::new());
+        let Some(a) = load(&fast, &glue, name, &[CODE]) else {
+            return;
+        };
+        r.entries.retain(|&(pc, _)| pc == CODE);
+        let Some(ordinary) = load(&emit(&r), &glue, "tc_single_real_frames", &[CODE]) else {
+            return;
+        };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.memory.bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
+        for n in [0, 1, 4] {
+            for input in [0, 0x7fff_ffff, u32::MAX] {
+                let setup = |ctx: &mut Context| {
+                    init(ctx, 0);
+                    ctx.depth = 2;
+                    ctx.unwinding = false;
+                    ctx.cpu.regs.eax = input;
+                    ctx.cpu.regs.ecx = n;
+                    ctx.cpu.regs.edx = DATA;
+                };
+                for limit in [2, 3, 5, u32::MAX] {
+                    let mut run = |m: &Loaded| {
+                        setup(&mut ctx);
+                        unsafe { *m.limit = limit };
+                        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                        (ctx.depth, ctx.unwinding, out(&ctx, pc))
+                    };
+                    let got = run(&a);
+                    assert_eq!(got, run(&ordinary), "n {n}, limit {limit}");
+                    if limit == u32::MAX {
+                        setup(&mut ctx);
+                        let stop = if redirect { DATA } else { DONE };
+                        let ret = interp_until(&mut ctx, CODE, 100_000, Some(stop)).unwrap();
+                        let bad = diff(&got.2, &out(&ctx, ret), !0);
+                        assert!(bad.is_empty(), "n {n} live {live} input {input}: {bad:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_recursive_guarded_helpers() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
