@@ -232,11 +232,11 @@ mod page {
                     let end = ctx.memory.base_ptr() as usize + PAGE as usize;
                     let host = end & !4095;
                     assert!(end - host <= 16);
-                    // One scalar word, a complete vector, then two scalar
+                    // One scalar word, a complete vector, then four scalar
                     // words. A second vector would touch the guard page.
-                    let first = PAGE - 60;
-                    for i in 0..11 {
-                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 10));
+                    let first = PAGE - 68;
+                    for i in 0..13 {
+                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 12));
                     }
                     ctx.cpu.regs.esi = first;
                     assert_eq!(unsafe { mprotect(host as *mut _, 4096, 0) }, 0);

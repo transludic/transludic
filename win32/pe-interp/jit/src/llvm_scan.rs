@@ -203,18 +203,23 @@ impl Lx<'_> {
         };
         let p = &args[ptr];
         let start = &self.cur;
-        // Probe only the page containing the next required scalar load.
-        // No speculative access into another page or in parallel mode.
-        // Pointer advance and the scalar tail retain 32-bit wrapping.
+        // Probe at most once per aligned group. Short strings and
+        // scalar tails normally miss this gate. Leave the final group
+        // of a guest page scalar, including a possible guard boundary
+        // when the guest allocation starts just inside a host page.
         let _ = writeln!(
             self.body,
-            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            r#"  {t}align = and i32 {p}, 31
+  {t}ready = icmp eq i32 {t}align, 0
+  br i1 {t}ready, label {t}check, label {t}done
+{tag}check:
+  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
   {t}serial = icmp eq i8 {t}mode, 0
   br i1 {t}serial, label {t}, label {t}done
 {tag}:
-  {t}at = phi i32 [ {p}, %{start} ], [ {t}next, {t}read ]
+  {t}at = phi i32 [ {p}, {t}check ], [ {t}next, {t}read ]
   {t}off = and i32 {t}at, 4095
-  {t}safe = icmp ule i32 {t}off, 4064
+  {t}safe = icmp ule i32 {t}off, 4032
   br i1 {t}safe, label {t}read, label {t}stop
 {tag}read:
   {t}addr = zext i32 {t}at to i64
@@ -227,7 +232,7 @@ impl Lx<'_> {
 {tag}stop:
   br label {t}done
 {tag}done:
-  {t}resume = phi i32 [ {t}at, {t}stop ], [ {p}, %{start} ]"#
+  {t}resume = phi i32 [ {t}at, {t}stop ], [ {p}, {t}check ], [ {p}, %{start} ]"#
         );
         args[ptr] = format!("{t}resume");
         self.cur = format!("{tag}done");

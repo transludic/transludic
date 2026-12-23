@@ -2474,7 +2474,8 @@ fn word_scan_prefix() {
                 if active {
                     assert!(ll.contains("load <8 x i32>"));
                     assert!(ll.contains("load atomic i8, ptr @tcir_parallel"));
-                    assert!(ll.contains("wordscanoff, 4064"));
+                    assert!(ll.contains("wordscanoff, 4032"));
+                    assert!(ll.contains("wordscanalign, 0"));
                 }
             },
         );
