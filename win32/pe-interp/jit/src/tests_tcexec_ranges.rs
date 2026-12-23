@@ -138,6 +138,60 @@ fn linked_field_prediction() {
 }
 
 #[test]
+fn carried_link_prediction() {
+    const DISP: i32 = 0x10_0100;
+    for (matching, enter) in [(true, 0), (true, 1), (false, 0)] {
+        let (name, code) = case("read ahead through links", move |a| {
+            let mut again = a.create_label();
+            let mut done = a.create_label();
+            a.xor(ebp, ebp)?;
+            a.set_label(&mut again)?;
+            a.test(ecx, ecx)?;
+            a.jz(done)?;
+            a.mov(eax, dword_ptr(esi + DISP))?;
+            a.mov(ebx, dword_ptr(eax + if matching { 8 } else { 12 }))?;
+            a.lea(esi, dword_ptr(eax + (8 - DISP)))?;
+            a.mov(byte_ptr(edi), dl)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let mut f = fun(&name, code, vec![]);
+        f.enter = enter;
+        check_ir(
+            "carried_link_prediction",
+            vec![f],
+            32,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    let first = DATA + 96 + (i & 1) as u32;
+                    let second = first + 32;
+                    let third = first + 64;
+                    ctx.cpu.regs.esi = (first + 8).wrapping_sub(DISP as u32);
+                    ctx.cpu.regs.ecx = [1, 2, 5, 17][i / 4];
+                    // A stale incoming register may not be a valid
+                    // pointer. A byte store can invalidate it again.
+                    ctx.cpu.regs.ebx = u32::MAX - 16;
+                    ctx.cpu.regs.edi = if i & 2 == 0 { second + 8 } else { DATA + 64 };
+                    ctx.cpu.regs.edx = third;
+                    ctx.memory.write::<u32>(first + 8, second);
+                    ctx.memory.write::<u32>(second + 8, first);
+                    ctx.memory.write::<u32>(third + 8, third);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert!(!ll.contains("_link = alloca i32"));
+                assert_eq!(ll.contains("hit = icmp eq i32"), matching);
+            },
+        );
+    }
+}
+
+#[test]
 fn indexed_dword_loop_entries() {
     for (start, enter) in [(8, 0), (8, 1), (8, 2), (8, 3), (16, 0), (9, 0)] {
         let (name, code) = case("conditional indexed update", move |a| {

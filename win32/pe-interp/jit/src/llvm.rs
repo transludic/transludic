@@ -2192,8 +2192,10 @@ impl Lx<'_> {
   %next_word = select i1 %have_word, i32 %last_word, i32 {me}l
   {me} = select i1 %exchange_serial, i32 %next_word, i32 {me}l, !tc.exchange !{{}}"
                         );
-                    } else if self.fast.is_empty() && self.link.is_some_and(|l| l.load == v) {
-                        self.predict_link(&me);
+                    } else if self.fast.is_empty()
+                        && let Some(link) = self.link.filter(|l| l.load == v)
+                    {
+                        self.predict_link(&me, link);
                     } else if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
@@ -2212,7 +2214,9 @@ impl Lx<'_> {
                             self.body,
                             "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{alias}"
                         );
-                        if self.fast.is_empty() && self.link.is_some_and(|l| l.store == v) {
+                        if self.fast.is_empty()
+                            && self.link.and_then(ranges::Link::store) == Some(v)
+                        {
                             let _ = writeln!(
                                 self.body,
                                 "  store i32 {x}, ptr %b{}_link, align 4",
@@ -5206,7 +5210,7 @@ windows:"#,
         tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Windows | EntryMode::Exact);
     for bi in 0..r.blocks.len() {
         let link = predict.then(|| ranges::link(r, bi)).flatten();
-        if link.is_some() {
+        if link.and_then(ranges::Link::store).is_some() {
             link_slots.push(bi);
         }
         let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);

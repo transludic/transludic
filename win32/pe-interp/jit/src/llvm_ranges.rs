@@ -34,14 +34,29 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
     Some((k, offset))
 }
 
-/// A loop reads a link from a header, follows it and stores the
-/// successor back to the same field. Predict the successor on the
-/// next trip to break the store-forwarding dependency. Any store can
-/// overlap the field, so the guest load and equality check are required.
+/// A loop follows a link and retains the successor in a field or
+/// a register. Predict that value to shorten the next dependent load
+/// chain. Arbitrary dispatch entries and aliasing stores require both
+/// the original guest load and the exact equality check.
 #[derive(Clone, Copy)]
 pub(super) struct Link {
     pub load: usize,
-    pub store: usize,
+    source: Prediction,
+}
+
+#[derive(Clone, Copy)]
+enum Prediction {
+    Store(usize),
+    Register(usize),
+}
+
+impl Link {
+    pub(super) fn store(self) -> Option<usize> {
+        match self.source {
+            Prediction::Store(i) => Some(i),
+            Prediction::Register(_) => None,
+        }
+    }
 }
 
 pub(super) fn link(r: &Region, bi: usize) -> Option<Link> {
@@ -60,8 +75,32 @@ pub(super) fn link(r: &Region, bi: usize) -> Option<Link> {
     let (next, Op::Load { addr, size: 4, .. }) = access.next()? else {
         return None;
     };
-    if base_offset(ops, *addr).0 as usize != load {
+    let (base, offset) = base_offset(ops, *addr);
+    if base as usize != load {
         return None;
+    }
+    // A traversal can read the next link to test for the end, then
+    // carry both that address and its contents around the loop.
+    // Predict from the saved register if they reach this load again.
+    // The comparison still catches incoming dispatch, a changed
+    // pointer and writes through aliases between the two loads.
+    let reg = field.0 as usize;
+    for op in ops {
+        if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op
+            && (bi.saturating_sub(1)..=bi).contains(&(e.to as usize))
+            && base_offset(ops, e.args[reg]) == (base, offset.wrapping_sub(field.1))
+            && let Some(k) = e.args[..P_FLAGS as usize]
+                .iter()
+                .position(|&v| v as usize == next)
+        {
+            let middle = &r.blocks[e.to as usize];
+            if e.to as usize == bi || middle.ops.iter().any(|op| {
+                matches!(op, Op::Br(Target::Block(out)) | Op::BrIf(_, Target::Block(out))
+                    if out.to as usize == bi && changed_args(middle, &out.args) & ((1 << reg) | (1 << k)) == 0)
+            }) {
+                return Some(Link { load, source: Prediction::Register(k) });
+            }
+        }
     }
     let (store, _) = access.find(|&(_, op)| {
         matches!(op, Op::Store { addr, size: 4, val }
@@ -75,7 +114,10 @@ pub(super) fn link(r: &Region, bi: usize) -> Option<Link> {
                 && (i.saturating_sub(3)..=bi).contains(&(e.to as usize))
                 && matches!(b.ops[e.args[field.0 as usize] as usize], Op::Param(n) if n == field.0)
             {
-                return Some(Link { load, store });
+                return Some(Link {
+                    load,
+                    source: Prediction::Store(store),
+                });
             }
         }
     }
@@ -83,23 +125,32 @@ pub(super) fn link(r: &Region, bi: usize) -> Option<Link> {
 }
 
 impl Lx<'_> {
-    pub(super) fn predict_link(&mut self, me: &str) {
+    pub(super) fn predict_link(&mut self, me: &str, link: Link) {
         let miss = self.fresh("changed");
         let ready = self.fresh("linked");
         let from = self.cur.clone();
+        let guess = match link.source {
+            Prediction::Register(k) => format!("%b{}_p{k}", self.bi),
+            Prediction::Store(_) => {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}guess = load i32, ptr %b{}_link, align 4",
+                    self.bi
+                );
+                format!("{me}guess")
+            }
+        };
         let _ = writeln!(
             self.body,
-            "  {me}guess = load i32, ptr %b{}_link, align 4
-  {me}hit = icmp eq i32 {me}l, {me}guess
-  br i1 {me}hit, label %{ready}, label %{miss}, !prof !5",
-            self.bi
+            "  {me}hit = icmp eq i32 {me}l, {guess}
+  br i1 {me}hit, label %{ready}, label %{miss}, !prof !5"
         );
         self.label(miss.clone());
         let _ = writeln!(self.body, "  br label %{ready}");
         self.label(ready);
         let _ = writeln!(
             self.body,
-            "  {me} = phi i32 [ {me}guess, %{from} ], [ {me}l, %{miss} ]"
+            "  {me} = phi i32 [ {guess}, %{from} ], [ {me}l, %{miss} ]"
         );
     }
 }
