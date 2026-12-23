@@ -1000,6 +1000,13 @@ fn tc_x87_native_sqrt_memory() {
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
             assert_eq!(hot.matches("ptr elementtype(double) align 1").count(), 1);
+            for line in hot.lines().filter(|l| l.contains("call double asm")) {
+                if line.contains("ptr elementtype(double)") {
+                    assert!(line.ends_with("memory(argmem: read)"));
+                } else {
+                    assert!(line.ends_with("willreturn memory(none)"));
+                }
+            }
             assert!(hot.contains("load volatile double"));
         },
     );
@@ -1108,6 +1115,7 @@ fn tc_x87_native_mixed_updates() {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains(r#"call double asm "subsd "#), distance == 8);
                 assert_eq!(hot.contains(r#"call double asm "addsd "#), distance == 8);
+                assert_eq!(hot.contains("willreturn memory(none)"), distance == 8);
             },
         );
     }

@@ -2207,10 +2207,13 @@ entry:
                     // Plain fmul may return an unquieted SNaN for x * 1.
                     // SSE2 always quiets it, so the following store and
                     // arithmetic need no separate canonicalize operation.
+                    // These single register operations always return and
+                    // cannot observe guest memory. LLVM can then promote
+                    // accumulators across them, even in large loop bodies.
                     let op = &ins[1..];
                     let _ = writeln!(
                         self.body,
-                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,x"(double {a}, double {b})"#
+                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,x"(double {a}, double {b}) willreturn memory(none)"#
                     );
                     st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
                     return;
