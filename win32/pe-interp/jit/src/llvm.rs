@@ -288,6 +288,59 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "{l}:");
         self.cur = l;
     }
+    /// rcpss or rsqrtss of the single's bits `x` (runtime sse.rs): for an input whose result
+    /// comes from the table (normal, and positive for rsqrtss; not within two exponents of
+    /// the top for rcpss), the lookup and the exponent here, as sse.rs writes them; the
+    /// runtime's function for the rest. A call would cost every live vector register a spill.
+    fn rt_f32(&mut self, me: &str, f: RtF32, x: &str) {
+        let (fast, slow, done) = (self.fresh("rtf"), self.fresh("rts"), self.fresh("rtd"));
+        let (name, tab) = match f {
+            RtF32::Rcp => ("tcir_rcpss", "tcir_rcp_tab"),
+            RtF32::Rsqrt => ("tcir_rsqrtss", "tcir_rsqrt_tab"),
+        };
+        let _ = writeln!(self.body, "  {me}e0 = lshr i32 {x}, 23\n  {me}e = and i32 {me}e0, 255");
+        match f {
+            // Exponents 1 to 252, either sign: index mantissa >> 12, exponent 253 - e.
+            RtF32::Rcp => {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}e1 = add i32 {me}e, -1\n  {me}in = icmp ult i32 {me}e1, 252\n  br i1 {me}in, label %{fast}, label %{slow}"
+                );
+                self.label(fast.clone());
+                let _ = writeln!(
+                    self.body,
+                    "  {me}i0 = lshr i32 {x}, 12\n  {me}i = and i32 {me}i0, 2047\n  {me}sg = and i32 {x}, -2147483648\n  {me}x0 = sub i32 253, {me}e\n  {me}x1 = shl i32 {me}x0, 23\n  {me}hi = or i32 {me}sg, {me}x1"
+                );
+            }
+            // Positive, exponents 1 to 254: index the exponent's parity (even first) and
+            // mantissa >> 13, exponent (380 - e) >> 1.
+            RtF32::Rsqrt => {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}e1 = add i32 {x}, -8388608\n  {me}in = icmp ult i32 {me}e1, 2130706432\n  br i1 {me}in, label %{fast}, label %{slow}"
+                );
+                self.label(fast.clone());
+                let _ = writeln!(
+                    self.body,
+                    "  {me}od = and i32 {me}e, 1\n  {me}ev = xor i32 {me}od, 1\n  {me}eh = shl i32 {me}ev, 10\n  {me}i0 = lshr i32 {x}, 13\n  {me}i1 = and i32 {me}i0, 1023\n  {me}i = or i32 {me}eh, {me}i1\n  {me}x0 = sub i32 380, {me}e\n  {me}x2 = lshr i32 {me}x0, 1\n  {me}hi = shl i32 {me}x2, 23"
+                );
+            }
+        }
+        let _ = writeln!(
+            self.body,
+            "  {me}ix = zext i32 {me}i to i64\n  {me}tp = getelementptr inbounds [2048 x i16], ptr @{tab}, i64 0, i64 {me}ix\n  {me}tm = load i16, ptr {me}tp, align 2\n  {me}m = zext i16 {me}tm to i32\n  {me}ms = shl i32 {me}m, 11\n  {me}fv = or i32 {me}hi, {me}ms\n  br label %{done}"
+        );
+        self.label(slow.clone());
+        let _ = writeln!(
+            self.body,
+            "  {me}sv = call i32 @{name}(i32 {x})\n  br label %{done}"
+        );
+        self.label(done);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {me}fv, %{fast} ], [ {me}sv, %{slow} ]"
+        );
+    }
     /// Store `{me}n` (type `t`) at `{me}p` when the i1 `{me}c` holds.
     fn store_on(&mut self, me: &str, t: &str) {
         let (yes, go) = (self.fresh("cxs"), self.fresh("cxg"));
@@ -1902,11 +1955,7 @@ impl Lx<'_> {
                 }
                 Op::RtF32(f, x) => {
                     let x = self.val(*x);
-                    let name = match f {
-                        RtF32::Rcp => "tcir_rcpss",
-                        RtF32::Rsqrt => "tcir_rsqrtss",
-                    };
-                    let _ = writeln!(self.body, "  {me} = call i32 @{name}(i32 {x})");
+                    self.rt_f32(&me, *f, &x);
                 }
                 // irsimd: the packed byte and word forms, on LLVM vectors.
                 Op::Packed { op, wide, a, b } => {
@@ -3196,6 +3245,19 @@ fn module_tc_inner(
     }
     if s.contains("@tcir_movsd_bulk(") {
         s += "declare i32 @tcir_movsd_bulk(ptr, i32)\ndeclare void @tcir_movsd_done(ptr)\n";
+    }
+    // rt_f32's tables: one copy a program, whichever modules hold them.
+    for (k, tab) in ["tcir_rcp_tab", "tcir_rsqrt_tab"].into_iter().enumerate() {
+        if s.contains(&format!("ptr @{tab},")) {
+            let v: Vec<String> = runtime::rcp_tables()[k]
+                .iter()
+                .map(|m| format!("i16 {m}"))
+                .collect();
+            s += &format!(
+                "@{tab} = linkonce_odr hidden unnamed_addr constant [2048 x i16] [{}], align 2\n",
+                v.join(", ")
+            );
+        }
     }
     for (name, sig) in [
         (

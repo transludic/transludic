@@ -1279,3 +1279,64 @@ fn tc_simd_packed_mulw() {
         );
     }
 }
+
+/// rcpps, rsqrtps, rcpss and rsqrtss with the table lookup inline (llvm.rs `rt_f32`): every
+/// exponent at which the inline path begins or ends (0, 1, 2, 126 to 128, 252 to 255), both
+/// signs, and mantissas at both ends of a table entry and of the table.
+fn rt_f32_cases() -> Vec<(String, Asm)> {
+    let mut vals = Vec::new();
+    for sign in [0u32, 0x8000_0000] {
+        for exp in [0u32, 1, 2, 126, 127, 128, 252, 253, 254, 255] {
+            for mant in [0u32, 0xfff, 0x1000, 0x1fff, 0x2000, 0x40_0000, 0x7f_f000, 0x7f_ffff] {
+                vals.push(sign | exp << 23 | mant);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    for (n, part) in vals.chunks(16).enumerate() {
+        let part = part.to_vec();
+        v.push(case(&format!("rcp rsqrt {n}"), move |a| {
+            for (k, x) in part.iter().enumerate() {
+                a.mov(dword_ptr(edi + 0x40 + 4 * k as u32), *x)?;
+            }
+            for q in 0..4u32 {
+                a.movups(xmm0, xmmword_ptr(edi + 0x40 + 16 * q))?;
+                a.rcpps(xmm1, xmm0)?;
+                a.rsqrtps(xmm2, xmm0)?;
+                a.movups(xmmword_ptr(edi + 0x80 + 16 * q), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0xc0 + 16 * q), xmm2)?;
+                a.rcpss(xmm3, xmm0)?;
+                a.rsqrtss(xmm4, dword_ptr(edi + 0x44 + 16 * q))?;
+                a.addps(xmm5, xmm3)?;
+                a.xorps(xmm6, xmm4)?;
+            }
+            a.ret()
+        }));
+    }
+    v
+}
+
+#[test]
+fn tc_simd_rt_f32_inline() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = rt_f32_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_rt_f32_inline",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for t in ["tcir_rcp_tab", "tcir_rsqrt_tab"] {
+                    assert!(ll.contains(&format!("@{t} = linkonce_odr hidden")), "{t}");
+                }
+                assert!(ll.contains("call i32 @tcir_rcpss("));
+                assert!(ll.contains("call i32 @tcir_rsqrtss("));
+            },
+        );
+    }
+}
