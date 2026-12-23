@@ -1659,9 +1659,23 @@ try24:
                 );
             }
         }
-        if add || !single {
-            // The error relative to the magnitude tells us which way to
-            // step at a precision boundary. At PC=53 every value is one.
+        if !single {
+            // PC=53 is always on a precision boundary. Rounding up
+            // changes the result iff its residual is positive. Truncation
+            // changes it iff the residual opposes the result's sign.
+            // Use one ordered test so either signed zero leaves it alone.
+            let _ = writeln!(
+                self.body,
+                r#"  {me}ebits = bitcast double {me}error to i64
+  {me}sign = and i64 {me}bits, -9223372036854775808
+  {me}negate = select i1 %ceil, i64 -9223372036854775808, i64 {me}sign
+  {me}adjbits = xor i64 {me}ebits, {me}negate
+  {me}delta = bitcast i64 {me}adjbits to double
+  {me}change = fcmp olt double {me}delta, 0.0
+  {me}step = select i1 {me}away, i64 1, i64 -1
+  {me}offset = select i1 {me}change, i64 {me}step, i64 0"#
+            );
+        } else if add {
             let _ = writeln!(
                 self.body,
                 r#"  {me}ebits = bitcast double {me}error to i64
@@ -1670,19 +1684,9 @@ try24:
   {me}delta = bitcast i64 {me}relative to double
   {me}above = fcmp olt double {me}delta, 0.0
   {me}below = fcmp ogt double {me}delta, 0.0
-  {me}down = sext i1 {me}above to i64"#
-            );
-            if single {
-                let _ = writeln!(
-                    self.body,
-                    "  {me}up = select i1 {me}below, i64 536870912, i64 536870911"
-                );
-            } else {
-                let _ = writeln!(self.body, "  {me}up = zext i1 {me}below to i64");
-            }
-            let _ = writeln!(
-                self.body,
-                "  {me}offset = select i1 {me}away, i64 {me}up, i64 {me}down"
+  {me}down = sext i1 {me}above to i64
+  {me}up = select i1 {me}below, i64 536870912, i64 536870911
+  {me}offset = select i1 {me}away, i64 {me}up, i64 {me}down"#
             );
         } else {
             let _ = writeln!(

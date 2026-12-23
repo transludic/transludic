@@ -1352,7 +1352,10 @@ fn tc_x87_window_wide_product() {
     // The square fits exactly. The cube of 1 + 2^-23 has a residual
     // of 2^-69. Check all bits of ST(0) before any conversion to f32.
     let x = f32::from_bits(0x3f80_0001);
-    let values = [x, -x, f32::MAX, f32::from_bits(1), -0.0];
+    // Check both directions of the residual for either sign, as well
+    // as exact results and signed zero.
+    let y = f32::from_bits(0x3f80_00ff);
+    let values = [x, -x, y, -y, f32::MAX, f32::from_bits(1), 0.0, -0.0];
     let modes = [0x083f, 0x0c3f, 0x0a3f, 0x0e3f, 0x0b3f, 0x0f3f];
     check_ir(
         "tc_x87_window_wide_product",
@@ -1371,6 +1374,7 @@ fn tc_x87_window_wide_product() {
             let (_, tail) = ll.split_once("double:\n").unwrap();
             let (wide, _) = tail.split_once("single:\n").unwrap();
             assert_eq!(wide.matches("call double @llvm.fma.f64").count(), 1);
+            assert_eq!(wide.matches("change = fcmp olt double").count(), 1);
         },
     );
 }
