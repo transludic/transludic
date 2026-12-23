@@ -130,6 +130,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
+                        ("rows", "_rows", "_ordered"),
                         ("product", "linear", "ordered"),
                     ]
                     .into_iter()

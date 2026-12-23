@@ -2030,14 +2030,20 @@ impl Lx<'_> {
             }) => Some((root as usize, scope)),
             _ => self.counted().map(|c| (bi, c.scope)),
         };
-        if let Some((root, scope)) = separate {
+        let rows = if separate.is_none() {
+            self.check_rows(plan)
+        } else {
+            None
+        };
+        if rows.is_some() || separate.is_some() {
             // Both arms keep the Fixed stack. Parallel guests and low
             // stacks retain the original sequence of memory operations.
-            let bi = self.bi;
-            let _ = writeln!(
-                self.body,
-                "  br i1 %b{root}_separate, label %b{bi}_scoped, label %b{bi}_ordered, !prof !5"
-            );
+            if let Some((root, _)) = separate {
+                let _ = writeln!(
+                    self.body,
+                    "  br i1 %b{root}_separate, label %b{bi}_scoped, label %b{bi}_ordered, !prof !5"
+                );
+            }
             self.label(format!("b{bi}_ordered"));
             self.fast = 0..self.r.blocks[bi].ops.len() - 1;
             self.fast_suffix = Some("ordered");
@@ -2047,7 +2053,8 @@ impl Lx<'_> {
             self.fast_suffix = None;
             self.fast = 0..0;
             self.label(format!("b{bi}_scoped"));
-            self.stack_scope = Some(scope);
+            self.stack_scope = separate.map(|(_, scope)| scope);
+            self.rows = rows.unwrap_or_default();
             if let Some(c) = self.counted() {
                 c.bases(self);
             }

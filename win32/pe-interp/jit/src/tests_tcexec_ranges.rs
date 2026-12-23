@@ -2122,6 +2122,124 @@ fn counted_x87_scalar_add_store() {
 }
 
 #[test]
+fn spilled_matrix_rows() {
+    use crate::tests_tcexec_fns::STACK;
+    for (shift, missing, overwrite, exact) in [
+        (-8i32, false, false, false),
+        (-8, false, false, true),
+        (0x10_0000, false, false, false),
+        (-8, true, false, false),
+        (-8, false, true, false),
+    ] {
+        let (name, body) = case("two register and two spilled float rows", move |a| {
+            let mut setup = a.create_label();
+            let mut again = a.create_label();
+            for _ in 0..4 {
+                a.fld1()?;
+            }
+            if missing {
+                a.mov(dword_ptr(esp - 24), edx)?;
+            }
+            a.jmp(setup)?;
+            a.set_label(&mut setup)?;
+            a.mov(dword_ptr(esp - 20), eax)?;
+            if !missing {
+                a.mov(dword_ptr(esp - 24), edx)?;
+            }
+            a.jmp(again)?;
+            a.set_label(&mut again)?;
+            for (j, acc) in [st1, st2, st3, st4].into_iter().enumerate() {
+                if overwrite && j == 2 {
+                    a.mov(dword_ptr(esp - 24), ebx)?;
+                }
+                for (k, row) in [ebx, ebp, eax, edx].into_iter().enumerate() {
+                    if k >= 2 {
+                        a.mov(row, dword_ptr(esp - (12 + 4 * k as i32)))?;
+                    }
+                    a.fld(dword_ptr(row + shift + 4 * j as i32))?;
+                    a.fmul(dword_ptr(esi + 4 * k as i32))?;
+                    a.fsubp(acc, st0)?;
+                }
+            }
+            a.add(ebx, edi)?;
+            a.add(ebp, edi)?;
+            a.add(dword_ptr(esp - 20), edi)?;
+            a.add(dword_ptr(esp - 24), edi)?;
+            a.add(esi, 16)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            for _ in 0..4 {
+                a.fstp(st0)?;
+            }
+            a.ret()
+        });
+        check_target(
+            "spilled_matrix_rows",
+            [fun(&name, body, vec![])],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let input = |p: u32| p.wrapping_sub(shift as u32);
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.ebx = input(DATA + 65);
+                    ctx.cpu.regs.ebp = input(DATA + 132);
+                    // The input row can also include the pointer slots.
+                    ctx.cpu.regs.eax = input(if shift < 0 && k / 2 % 3 == 0 {
+                        STACK - 24
+                    } else {
+                        DATA + 209
+                    });
+                    ctx.cpu.regs.edx = input(DATA + 282);
+                    ctx.cpu.regs.ecx = 1 + (k / 2 % 3) as u32;
+                    ctx.cpu.regs.edi = [0, 4, 16][k / 6 % 3];
+                    // Use one signaling NaN in default mode. In exact mode
+                    // also test which payload wins a two-NaN operation.
+                    for row in [DATA, DATA + 65, DATA + 132, DATA + 209, DATA + 282] {
+                        for j in 0..12u32 {
+                            let x = (row - DATA + j + k as u32) as f32 / -32.;
+                            ctx.memory.write::<u32>(row + j * 4, x.to_bits());
+                        }
+                    }
+                    if k / 2 % 2 == 0 {
+                        ctx.memory.write::<u32>(DATA + 65, 0x7f80_0005);
+                        if exact {
+                            ctx.memory.write::<u32>(DATA, 0xffc0_0007);
+                        }
+                    }
+                    ctx.cpu.fpu.control = if k >= 36 { 0x0e7f } else { 0x027f };
+                },
+                ..Hooks::none()
+            },
+            exact,
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(
+                    sites(ll).iter().any(|s| s.kind == "rows"),
+                    !exact && !missing && !overwrite
+                );
+                if !exact && !missing && !overwrite {
+                    let (_, tail) = hot.split_once("_ordered:\n").unwrap();
+                    let (ordered, scoped) = tail.split_once("_scoped:\n").unwrap();
+                    let ordered_accesses: Vec<_> = ordered
+                        .lines()
+                        .filter(|line| line.contains("!tbaa !4"))
+                        .collect();
+                    assert!(ordered_accesses.len() >= 4 * 8);
+                    assert!(
+                        ordered_accesses
+                            .iter()
+                            .all(|line| line.contains(" volatile "))
+                    );
+                    assert!(!ordered.contains("_windows("));
+                    assert!(scoped.contains("_row3, i64"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn counted_dot_with_spilled_trip_count() {
     use crate::tests_tcexec_fns::Labels;
     const TABLE: u32 = DATA + 0x400;

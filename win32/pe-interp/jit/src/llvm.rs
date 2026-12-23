@@ -257,6 +257,8 @@ struct Lx<'a> {
     div_merges: &'a mut std::collections::BTreeSet<usize>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
+    /// Checked row number and byte displacement for an address in a serial loop.
+    rows: std::collections::BTreeMap<V, (usize, i32)>,
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
     stack_scope: Option<ranges::StackScope>,
@@ -5135,6 +5137,7 @@ windows:"#,
             self_loop,
             div_merges: &mut div_merges,
             linear_bases: 0,
+            rows: Default::default(),
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
             aligned,

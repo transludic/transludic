@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "llvm_rows.rs"]
+mod rows;
 #[path = "llvm_scalar.rs"]
 mod scalar;
 
@@ -2198,7 +2200,13 @@ impl Lx<'_> {
     /// Keep the short scalar operand names stable in unchanged modules.
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
-        if self.linear_bases != 0
+        if let Some(&(k, offset)) = self.rows.get(&addr) {
+            let _ = writeln!(
+                self.body,
+                "  {me}{ptr} = getelementptr i8, ptr %b{}_row{k}, i64 {offset}",
+                self.bi
+            );
+        } else if self.linear_bases != 0
             && let Some((k, offset)) = self
                 .counted()
                 .and_then(|c| c.pointer(addr))
