@@ -318,12 +318,25 @@ pub(super) fn select<'a>(
             && cost <= 96
             && x87win::arithmetic_leaf(r);
         let single = chain && r.blocks.len() == 1;
-        if !conditional && ((calls < 2 && !single && !math_loop) || !eligible(r)) {
+        // A small scan can feed another loop (e.g. hash then probe).
+        // Forward its live-outs even when the call precedes the loop.
+        // Limit this to a single integer leaf in a modest caller.
+        let loop_helper = calls == 1
+            && !back_edges.is_empty()
+            && caller.blocks.len() <= 48
+            && cost <= 256
+            && vec_mask(r) == 0
+            && r.blocks.iter().enumerate().any(|(i, b)| {
+                b.ops.iter().any(|op| {
+                    matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to as usize <= i)
+                })
+            });
+        if !conditional && ((calls < 2 && !single && !math_loop && !loop_helper) || !eligible(r)) {
             continue;
         }
         let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
         // A lone x87 target also brings its outlined slow path.
-        if n > 1 || small || math_loop || (single && cost <= 96) {
+        if n > 1 || small || math_loop || loop_helper || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
     }

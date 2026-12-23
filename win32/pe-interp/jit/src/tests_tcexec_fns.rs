@@ -4325,6 +4325,79 @@ fn tc_inline_leaf() {
 }
 
 #[test]
+fn tc_inline_leaf_feeds_loop() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let caller = lower_leaf(
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.stc()?;
+            a.call(LEAF as u64)?;
+            a.set_label(&mut again)?;
+            a.add(eax, edx)?;
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let leaf = lower_leaf(
+        LEAF,
+        b(|a| {
+            let mut again = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut again)?;
+            a.add(eax, ecx)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let emit = |r| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, r)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let (ll, plain) = (emit(&leaf), lower_leaf(LEAF, b(|a| a.ret())));
+    assert_eq!(ll.matches("define internal i64 @t_1200(").count(), 1);
+    assert!(!emit(&plain).contains("define internal i64 @t_1200("));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_scan", &[CODE]) else {
+        return;
+    };
+    for (limit, other, expected, target, expected_sp) in [
+        (1, 0, 9, DONE, STACK + 4),
+        (1, DONE - 4, 6, DONE - 4, STACK),
+        (0, 0, 0, LEAF, STACK - 4),
+    ] {
+        unsafe { *m.limit = limit };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.ecx = 3;
+        ctx.cpu.regs.edx = 2;
+        ctx.cpu.regs.ebx = other;
+        ctx.memory.write::<u32>(STACK, DONE);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (target, expected, expected_sp)
+        );
+        assert_eq!(ctx.unwinding, target != DONE);
+        if limit == 0 {
+            assert_ne!(ctx.cpu.flags.bits() & 1, 0);
+        }
+    }
+}
+
+#[test]
 fn tc_inline_mixed_control() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
