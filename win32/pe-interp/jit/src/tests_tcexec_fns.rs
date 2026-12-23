@@ -312,6 +312,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     std::fs::create_dir_all(&dir).unwrap();
     let mut objs = Vec::new();
     for (k, text) in modules.iter().enumerate() {
+        let text = &*crate::tests_tcexec_fma::module_text(text);
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));

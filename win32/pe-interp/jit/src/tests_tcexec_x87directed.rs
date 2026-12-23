@@ -72,7 +72,7 @@ fn window_end(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
 /// (1.5 + d) * 1.9999999 for a d that leaves the product exact (29 bits by 24) or one bit too long
 /// for a double. The windowed case makes the wide factor as the sum of two singles, exactly.
 #[test]
-fn directed_products() {
+pub(crate) fn directed_products() {
     // The factor as a double and as two singles.
     let rows = [
         (
@@ -121,6 +121,41 @@ fn directed_products() {
             mem.write::<[f32; 2]>(DATA + 12, parts);
         },
         |_| (),
+    );
+}
+
+/// Quotients that are exact, or whose bits repeat for ever: 1/3 = 0.0101...b and
+/// 1/10 = 0.000110011...b, cut after 53 significant bits, and one more in the last place upwards.
+#[test]
+pub(crate) fn directed_quotients() {
+    let rows = [
+        ([1f32, 3.], [0x3fd5_5555_5555_5556, 0x3fd5_5555_5555_5555]),
+        ([-1., 3.], [0xbfd5_5555_5555_5555, 0xbfd5_5555_5555_5555]),
+        ([1., 10.], [0x3fb9_9999_9999_999a, 0x3fb9_9999_9999_9999]),
+        ([1., -10.], [0xbfb9_9999_9999_9999, 0xbfb9_9999_9999_9999]),
+        ([-1., -10.], [0x3fb9_9999_9999_999a, 0x3fb9_9999_9999_9999]),
+        ([3., 2.], [0x3ff8_0000_0000_0000, 0x3ff8_0000_0000_0000]),
+    ];
+    let cases = [false, true].map(|windowed| -> Fun {
+        let body: Asm = Box::new(move |a| {
+            a.fld(dword_ptr(esi))?;
+            a.fdiv(dword_ptr(esi + 4))?;
+            if windowed {
+                window_end(a)?;
+            } else {
+                a.fstp(qword_ptr(edi))?;
+            }
+            a.ret()
+        });
+        fun(&format!("fdiv, windowed {windowed}"), body, vec![])
+    });
+    check(
+        "directed_quotients",
+        cases.into(),
+        MODES,
+        &rows,
+        |mem, v| mem.write::<[f32; 2]>(DATA, v),
+        |ll| assert!(ll.contains("call double @tcir_residual_div("), "{ll}"),
     );
 }
 

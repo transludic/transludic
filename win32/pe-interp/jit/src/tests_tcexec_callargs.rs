@@ -2,7 +2,8 @@
 //! takes (deusex-web issue 2942). LLVM accepts a call through an opaque pointer whose arguments
 //! don't match, so opt and llc don't report one, and running it is undefined: `check` compares
 //! the text before a test's module is compiled or run (the loaders of tests_tcexec_fns.rs and
-//! tests_tcexec.rs call it).
+//! tests_tcexec.rs call it). It also names a function that is called but not in the module, and a
+//! value defined twice (issues 2949, 2946), which opt reports without saying what is missing.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -39,7 +40,7 @@ fn arguments(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Each `@t_X(...)` of the module: the word before it that says what it is (define, declare or
+/// Each `@t_X(...)` and `@tcip_X(...)` of the module: the word before it that says what it is (define, declare or
 /// call), the name and the arguments' types.
 fn uses(module: &str) -> Vec<(&str, &str, Vec<&str>)> {
     let mut found = Vec::new();
@@ -55,7 +56,10 @@ fn uses(module: &str) -> Vec<(&str, &str, Vec<&str>)> {
             "define" | "declare" => word,
             _ => "call",
         };
-        for (i, _) in line.match_indices("@t_") {
+        let names = line
+            .match_indices("@t_")
+            .chain(line.match_indices("@tcip_"));
+        for (i, _) in names {
             let name = &module[start + i + 1..];
             let len = name
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -68,14 +72,32 @@ fn uses(module: &str) -> Vec<(&str, &str, Vec<&str>)> {
     found
 }
 
-/// The calls whose arguments aren't the ones their function takes, in count or in type, and the
-/// declarations that differ from another module's definition; and how many calls were compared.
+/// The values and labels that a function of the module defines more than once: opt refuses it.
+pub(crate) fn defined_twice(ll: &str) -> Vec<&str> {
+    let mut twice = Vec::new();
+    for function in ll.split("\ndefine ").skip(1) {
+        let mut seen = BTreeSet::new();
+        for line in function.lines().take_while(|line| *line != "}") {
+            let value = line.trim_start().split_once(" = ").map(|(name, _)| name);
+            let name = value.filter(|name| name.starts_with('%'));
+            let name = name.or_else(|| line.strip_suffix(':'));
+            twice.extend(name.filter(|name| !seen.insert(*name)));
+        }
+    }
+    twice
+}
+
+/// The calls whose arguments aren't the ones their function takes, in count or in type, or whose
+/// function the module doesn't have, the declarations that differ from another module's
+/// definition, and the values defined twice; and how many calls were compared.
 fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     let (mut bad, mut calls) = (Vec::new(), 0);
     let mut own = Vec::new();
     // The definitions another module can link to.
     let mut public = HashMap::new();
     for text in modules {
+        let twice = defined_twice(text).into_iter();
+        bad.extend(twice.map(|name| format!("a function defines {name} twice")));
         let uses = uses(text);
         let signatures: HashMap<_, _> = uses
             .iter()
@@ -96,6 +118,11 @@ fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
                 "declare" => public.get(name),
                 _ => None,
             };
+            if *kind == "call" && want.is_none() {
+                bad.push(format!(
+                    "a call of @{name}, which its module neither defines nor declares"
+                ));
+            }
             calls += usize::from(*kind == "call" && want.is_some());
             if let Some(want) = want
                 && want != args
@@ -111,14 +138,15 @@ fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     (bad, calls)
 }
 
-/// Fails if a call in `modules` doesn't match its function.
+/// Fails if `modules` has one of the mistakes that `mismatches` finds.
 pub(crate) fn check(name: &str, modules: &[&str]) {
     let (bad, _) = mismatches(modules);
     assert!(bad.is_empty(), "{name}: {}", bad.join("; "));
 }
 
 /// The comparison itself, on a call without the third of five arguments (issue 2942's), one with
-/// another type, and a declaration that differs from the other module's definition.
+/// another type, a declaration that differs from the other module's definition, a call of a
+/// function that isn't there (issue 2949's), and a value and a label defined twice.
 #[test]
 fn argument_mismatches_are_found() {
     let caller = "\
@@ -151,6 +179,17 @@ declare { i32, i32 } @t_1300_fast({ i32, i32 }, <4 x float>)
             "@t_1400(ptr, ptr, i32)",
             "@t_1400(ptr, i32)",
             "a declare of @t_1400 has 2 arguments",
+        ),
+        (
+            "= call i64 @t_1200(",
+            "= call i64 @tcip_1200(",
+            "a call of @tcip_1200, which its module neither defines",
+        ),
+        ("  %b = tail", "  %a = tail", "a function defines %a twice"),
+        (
+            "  %b = tail",
+            "one:\none:\n  %b = tail",
+            "a function defines one twice",
         ),
     ] {
         assert_eq!(caller.matches(from).count(), 1, "{from}");

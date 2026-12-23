@@ -1331,10 +1331,10 @@ fn counted_byte_product() {
             a.set_label(&mut again)?;
             for i in 0..bytes {
                 if variant == 4 {
-                    a.movsx(edx, byte_ptr(eax + (off + i)))?;
+                    a.movsx(edx, byte_ptr(eax + i))?;
                 } else {
                     let j = if variant == 5 { bytes - 1 - i } else { i };
-                    a.movzx(edx, byte_ptr(eax + j))?;
+                    a.movzx(edx, byte_ptr(eax + (off + j)))?;
                 }
                 if variant == 2 && i == 1 {
                     a.and(edi, edx)?;
@@ -1870,7 +1870,8 @@ fn inherited_stack_and_double_pair() {
                     ctx.cpu.fpu.st_top = 8;
                     ctx.cpu.fpu.control = 0x027f;
                     for i in 0..6 {
-                        ctx.memory.write::<f64>(ctx.cpu.regs.esi + 8 * i, f64::from(i));
+                        ctx.memory
+                            .write::<f64>(ctx.cpu.regs.esi + 8 * i, f64::from(i));
                     }
                 },
                 ..Hooks::none()
