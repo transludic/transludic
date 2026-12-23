@@ -1,5 +1,5 @@
 //! tc's `rep movs` and `rep stos` (ir::Op::RepStr, runtime `tcir_rep_movs`/`tcir_rep_stos`).
-//! The interpreter runs them through the same runtime functions, so what they must do is held
+//! The interpreter shares the general runtime path, so what they must do is held
 //! to a model of the Intel SDM's here (vol. 2B MOVS, STOS, REP), and what they do beyond
 //! registers and memory (noting copied code, runtime code_copy.rs) to calls through the copy.
 
@@ -39,7 +39,7 @@ fn put(m: &mut [u8], a: u32, size: u32, v: u32) {
 
 type Rep = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
-/// Counts 0 to 7, up and down, source and destination apart and overlapping by less than and
+/// Counts 0 to 9, up and down, source and destination apart and overlapping by less than and
 /// by whole elements both ways (a smear or a move, as the element loop gives), repne as rep.
 /// Around it: a load from the destination before and after, a register set just before, and a
 /// compare whose carry is read after.
@@ -81,9 +81,9 @@ fn tc_rep_bulk() {
                     ctx.memory.write::<u8>(DATA + n, v);
                 }
                 let r = &mut ctx.cpu.regs;
-                r.ecx = k as u32 % 8;
+                r.ecx = k as u32 % 10;
                 r.esi = DATA + 0x80;
-                r.edi = r.esi.wrapping_add_signed(DELTA[k / 8 % 8]);
+                r.edi = r.esi.wrapping_add_signed(DELTA[k / 10]);
                 r.ebx = r.edi;
                 let regs = [r.esi, r.edi, r.ecx, r.edx];
                 let m = (0..DATA_LEN).map(|n| ctx.memory.read::<u8>(DATA + n));
@@ -130,9 +130,65 @@ fn tc_rep_bulk() {
                 prep: &prep,
                 oracle: &oracle,
             };
-            check_hooked("tc_rep_bulk", vec![fun(&name, body, vec![])], 64, &hooks);
+            check_hooked(
+                "tc_rep_bulk",
+                vec![fun(&name, body, vec![])],
+                10 * DELTA.len(),
+                &hooks,
+            );
         }
     }
+}
+
+/// A word copy followed by a byte tail uses the updated indices and
+/// copies from the state left by the first instruction, even on overlap.
+#[test]
+fn tc_rep_movs_tail() {
+    let (name, body) = case("dynamic movsd + movsb", |a| {
+        a.mov(edx, ecx)?;
+        a.shr(ecx, 2)?;
+        a.rep().movsd()?;
+        a.mov(ecx, edx)?;
+        a.and(ecx, 3)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    let src = DATA + 0x83;
+    let dst = |k: usize| src.wrapping_add_signed([-3, -1, 0, 1, 3, 4, 32][k / 16]);
+    let initial = |i: usize| (i * 37 + 13) as u8;
+    let prep = |k: usize, ctx: &mut Context| {
+        for i in 0..DATA_LEN {
+            ctx.memory.write::<u8>(DATA + i, initial(i as usize));
+        }
+        ctx.cpu.regs.esi = src;
+        ctx.cpu.regs.edi = dst(k);
+        ctx.cpu.regs.ecx = (k % 16) as u32;
+    };
+    let oracle = |_: &str, k: usize, c: &crate::tests_tcexec_fns::Out, _: &_| {
+        let mut mem: Vec<u8> = (0..DATA_LEN as usize).map(initial).collect();
+        let n = (k % 16) as u32;
+        let mut off = 0;
+        while off < n {
+            let width = if n - off >= 4 { 4 } else { 1 };
+            let v = get(&mem, src + off, width);
+            put(&mut mem, dst(k) + off, width, v);
+            off += width;
+        }
+        assert_eq!(&c.mem[..DATA_LEN as usize], &mem);
+        assert_eq!(c.regs[ESI], src + n);
+        assert_eq!(c.regs[EDI], dst(k) + n);
+        assert_eq!(c.regs[ECX], 0);
+        Vec::new()
+    };
+    check_hooked(
+        "tc_rep_movs_tail",
+        vec![fun(&name, body, vec![])],
+        7 * 16,
+        &Hooks {
+            prep: &prep,
+            oracle: &oracle,
+        },
+    );
 }
 
 /// The fixed-size copy must also work with unaligned addresses. Positive

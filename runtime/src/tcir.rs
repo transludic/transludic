@@ -533,6 +533,34 @@ pub unsafe extern "C-unwind" fn tcir_maskmov(st: *mut u8, addr: u32, v: u32, mas
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) {
     let ctx = unsafe { ctx_of(st) };
+    // A variable-size copy often ends in a short REP MOVSB. Keep the
+    // CPU committed to the start of the instruction through the copy.
+    // Test the full product before narrowing, including on 32-bit hosts.
+    let len = u64::from(ctx.cpu.regs.ecx) * u64::from(size);
+    if (1..=8).contains(&len) && flat_copy(ctx, len as u32) {
+        let (src, dst) = (ctx.cpu.regs.esi, ctx.cpu.regs.edi);
+        let p = ctx.memory.bytes.as_mut_ptr();
+        // Both ranges fit within single pages. A lower destination can
+        // overlap the source, so each case uses memmove semantics.
+        unsafe {
+            let (s, d) = (p.add(src as usize), p.add(dst as usize));
+            match len {
+                1 => std::ptr::copy(s, d, 1),
+                2 => std::ptr::copy(s, d, 2),
+                3 => std::ptr::copy(s, d, 3),
+                4 => std::ptr::copy(s, d, 4),
+                5 => std::ptr::copy(s, d, 5),
+                6 => std::ptr::copy(s, d, 6),
+                7 => std::ptr::copy(s, d, 7),
+                _ => std::ptr::copy(s, d, 8),
+            }
+        }
+        ctx.note_copy(dst, len as u32, src);
+        ctx.cpu.regs.esi = src.wrapping_add(len as u32);
+        ctx.cpu.regs.edi = dst.wrapping_add(len as u32);
+        ctx.cpu.regs.ecx = 0;
+        return;
+    }
     let seg = ctx.get_sreg(seg as u8);
     ctx.rep_movs32(size, seg);
 }
@@ -552,6 +580,11 @@ pub unsafe extern "C" fn tcir_movsd_bulk(st: *mut u8, count: u32) -> u32 {
 
 #[inline]
 fn movsd_bulk(ctx: &Context, count: u32) -> bool {
+    ctx.cpu.regs.ecx == count && (1..=16).contains(&count) && flat_copy(ctx, 4 * count)
+}
+
+#[inline]
+fn flat_copy(ctx: &Context, bytes: u32) -> bool {
     let r = &ctx.cpu.regs;
     if cfg!(any(
         feature = "seg-bases",
@@ -559,12 +592,9 @@ fn movsd_bulk(ctx: &Context, count: u32) -> bool {
         feature = "guest-fold"
     )) || ctx.cpu.real_mode
         || ctx.cpu.flags.contains(crate::Flags::DF)
-        || r.ecx != count
-        || !(1..=16).contains(&count)
     {
         return false;
     }
-    let bytes = 4 * count;
     let base = ctx.memory.bytes.as_ptr() as usize;
     let valid = |addr: u32| {
         addr >= 0x1000
