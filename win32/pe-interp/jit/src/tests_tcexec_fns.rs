@@ -11925,6 +11925,139 @@ fn tc_x87_chop_products() {
 }
 
 #[test]
+fn tc_x87_chop_quotient() {
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let r = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            let mut scale = a.create_label();
+            a.mov(ecx, 2)?;
+            a.set_label(&mut again)?;
+            a.fild(dword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 4))?;
+            a.fild(dword_ptr(esi + 8))?;
+            a.fmul(dword_ptr(esi + 12))?;
+            a.faddp(st1, st0)?;
+            a.fst(dword_ptr(edi))?;
+            a.fdivr(dword_ptr(esi + 16))?;
+            a.fst(qword_ptr(edi + 8))?;
+            a.jmp(scale)?;
+            a.set_label(&mut scale)?;
+            a.fmul(dword_ptr(esi + 20))?;
+            a.fst(dword_ptr(edi + 16))?;
+            a.fistp(dword_ptr(edi + 20))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let emit = |r: &ir::Region, exact, native| {
+        llvm::module_tc_target(&[r], &|pc| Some(format!("tcc_{pc:x}")), exact, native)
+    };
+    let marker = "_chop(";
+    assert!(!emit(&r, true, false).contains(marker));
+    // Squaring the quotient exceeds the conservative exponent budget.
+    let mut wide = r.clone();
+    let last = wide
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.ops)
+        .rev()
+        .find(|op| matches!(op, ir::Op::X87(ir::X87::Arith(ir::FOp::Mul, ..))))
+        .unwrap();
+    *last = ir::Op::X87(ir::X87::Arith(ir::FOp::Mul, 0, ir::FSrc::St(0)));
+    assert!(!emit(&wide, false, false).contains(marker));
+    for native in [false, true]
+        .into_iter()
+        .filter(|n| !n || cfg!(target_arch = "x86_64"))
+    {
+        let ll = emit(&r, false, native);
+        assert!(ll.contains(marker));
+        let hot = ll
+            .split(marker)
+            .nth(2)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(hot.contains("@tcir_residual_div("));
+        let ll = ll.replace("truncating:\n", "truncating:\n  call void @tcir_spin()\n");
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_x87_chop_quotient",
+            &[CODE],
+        ) else {
+            return;
+        };
+        let tiny = f32::from_bits(1);
+        let nan = f32::from_bits(0xff80_0123);
+        for pc24 in [false, true] {
+            let _scope = crate::tests_exec::pc_scope(pc24);
+            unsafe { *m.pc_force = runtime::x87_pc_force() };
+            for (i, (x, y, z)) in [
+                (1., 1., 1.),
+                (-1., 1., 2.),
+                (0., -0., 1.),
+                (-0., -0., 1.),
+                (0., 0., 0.),
+                (tiny, 0., f32::MAX),
+                (f32::MAX, tiny, -tiny),
+                (f32::INFINITY, 0., 1.),
+                (-1., 0., f32::INFINITY),
+                (nan, 0., 1.),
+                (2., 1., nan),
+                (nan, 0., f32::from_bits(0x7fc0_0345)),
+                (1., 1., -0.),
+                (3.5, 2., 1.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (entry, cw, top) in [
+                    (CODE, 0x0c7f, 8),
+                    (CODE, 0x0e7f, 8),
+                    (CODE, 0x0f7f, 7),
+                    (CODE, 0x027f, 8),
+                    (r.blocks[1].pc, 0x0e7f, 8),
+                ] {
+                    // The nearest path permits either quiet NaN payload.
+                    if cw == 0x027f && x.is_nan() && z.is_nan() {
+                        continue;
+                    }
+                    unsafe {
+                        *m.parallel = (i & 1) as u8;
+                        *m.spins = 0;
+                    }
+                    check_linked_call(&mut ctx, &m, entry, DONE, |ctx| {
+                        ctx.cpu.regs.ecx = 2;
+                        // Alias the stored denominator with the dividend.
+                        if x == 3.5 {
+                            ctx.cpu.regs.edi = DATA + 16;
+                        }
+                        ctx.cpu.fpu.control = cw;
+                        ctx.cpu.fpu.st_top = top;
+                        ctx.memory.write::<i32>(DATA, 0x7123_4567);
+                        ctx.memory.write::<f32>(DATA + 4, x);
+                        ctx.memory.write::<i32>(DATA + 8, 1);
+                        ctx.memory.write::<f32>(DATA + 12, y);
+                        ctx.memory.write::<f32>(DATA + 16, z);
+                        ctx.memory.write::<f32>(DATA + 20, -1.0000001);
+                    });
+                    let fast = entry == CODE
+                        && top == 8
+                        && (cw | runtime::x87_pc_force()) & 0xe00 == 0xe00;
+                    assert_eq!(unsafe { *m.spins }, u32::from(fast));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_x87_fraction_leaf() {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
