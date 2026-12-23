@@ -2771,7 +2771,9 @@ impl Lx<'_> {
         let conditional = self.vmask == 0
             && c.cont.is_some()
             && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
-        let forward = (self.can_forward && (integer || conditional)) || callback || arithmetic;
+        let loop_leaf = primary.is_some_and(|r| self.loop_primary == Some(r.pc));
+        let forward =
+            (self.can_forward && (integer || conditional || loop_leaf)) || callback || arithmetic;
         if forward {
             self.private_regs = true;
             for (k, &v) in c.exit.state.iter().enumerate() {
@@ -4774,12 +4776,23 @@ fn emit_with<'a>(
     // for divide-fault reloads on paths leading to these callbacks.
     let guarded_compare = vec_mask(r) == 0
         && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
-    let forwarded = leaf::forwardable(
+    let mut forwarded = leaf::forwardable(
         r,
         leaves,
         transfer || arithmetic,
         popping || guarded_compare,
     );
+    // An integer caller already carrying a private leaf frame can also
+    // keep GPRs in SSA through its local fixed x87 entry. Include that
+    // continuation in dirty_params so later exits publish all outputs.
+    let loop_primary = links.loop_primary.filter(|_| {
+        matches!(mode, EntryMode::Primary(_)) && links.caller.is_some_and(|c| c.pc == r.pc)
+    });
+    if !forwarded.is_empty()
+        && let Some(pc) = loop_primary
+    {
+        forwarded.push(pc);
+    }
     let resumed = if tc.is_some()
         && sites.is_none()
         && matches!(mode, EntryMode::Windows | EntryMode::Exact)
@@ -4850,7 +4863,8 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
-    let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let guarded_regs = links.loop_primary == Some(r.pc)
+        || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
     let borrowed_check = links.reusable.contains(&r.pc)
         && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
@@ -5193,12 +5207,12 @@ windows:"#,
         // The private entry has not run guest code at the guard. A miss
         // can call the ordinary checked symbol with the original arguments.
         let fallback = if links.loop_primary == Some(r.pc) {
+            leaf::loop_fallback(r.pc)
+        } else {
             format!(
-                "@t_{:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)",
+                "  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)",
                 r.pc
             )
-        } else {
-            format!("@t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)", r.pc)
         };
         // Only a primary guard hit can enter the private body. Fixed
         // excludes CW writes, PC_FORCE is set before guest execution,
@@ -5224,7 +5238,7 @@ windows:"#,
         };
         let _ = writeln!(
             wrapper,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 {fallback}\n  ret i64 %ret"
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}{fallback}\n  ret i64 %ret"
         );
         if split_guard {
             let _ = writeln!(
@@ -5525,9 +5539,7 @@ windows:"#,
             borrowed_check,
             copy_flags: None,
             private_regs: guarded_regs,
-            loop_primary: links.loop_primary.filter(|_| {
-                matches!(mode, EntryMode::Primary(_)) && links.caller.is_some_and(|c| c.pc == r.pc)
-            }),
+            loop_primary,
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             summaries: links.summaries,
@@ -5755,7 +5767,7 @@ windows:"#,
             r.pc
         ),
         (true, _) if links.loop_primary == Some(r.pc) => format!(
-            "define internal i64 @tcip_{:x}(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
+            "define internal i64 @tcip_{:x}({params}, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
             r.pc
         ),
         (true, _) if links.shared.is_some() => format!(

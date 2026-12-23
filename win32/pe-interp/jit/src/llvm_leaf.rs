@@ -275,6 +275,31 @@ pub(super) fn loop_primary<'a>(
     None
 }
 
+/// A fixed x87 entry keeps the actual FPU and depth on the Context.
+/// A guard miss must materialize the incoming GPRs for the ordinary
+/// public entry, then return its live registers even on redirection.
+pub(super) fn loop_fallback(pc: u32) -> String {
+    let mut out = String::new();
+    for k in 0..NP as u32 {
+        let off = param_off(k);
+        let _ = writeln!(
+            out,
+            "  %cpu{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %e{k}, ptr %cpu{k}, align 4, !tbaa !2"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  %ret = call i64 @t_{pc:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)"
+    );
+    for k in 0..NP {
+        let _ = writeln!(
+            out,
+            "  %out{k} = load i32, ptr %cpu{k}, align 4, !tbaa !2\n  store i32 %out{k}, ptr %e_p{k}, align 4, !tbaa !2"
+        );
+    }
+    out
+}
+
 const GUARDED_BLOCKS: usize = 10;
 
 /// Some small integer helpers call out on only one path, e.g. a
@@ -1256,8 +1281,8 @@ impl Lx<'_> {
             Some(ret) if self.checked_self && pc == self.r.pc && !leaf && !self.private_regs => {
                 format!("@t_{pc:x}_recur(ptr %st, ptr %mem, i64 {ret})")
             }
-            Some(ret) if self.loop_primary == Some(pc) && !leaf && !self.private_regs => {
-                format!("@tcip_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 {ret})")
+            Some(ret) if self.loop_primary == Some(pc) && !leaf => {
+                format!("@tcip_{pc:x}(ptr %st, ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})")
             }
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),

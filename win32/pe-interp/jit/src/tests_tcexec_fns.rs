@@ -10035,10 +10035,14 @@ fn tc_loop_fixed_primary() {
     let caller = emit(&regions, 0, false, true);
     let callee = emit(&regions, 1, false, true);
     assert_eq!(caller.matches(marker).count(), 1);
-    assert!(caller.contains("define internal i64 @tcip_1200("));
+    // No other selected leaf means the caller has no private frame.
+    // Pass the CPU for both parameters in that configuration.
+    let shared = emit(&regions[..2], 0, false, true);
+    assert!(shared.contains("call i64 @tcip_1200(ptr %st, ptr %st, ptr %mem,"));
+    assert!(caller.contains("call i64 @tcip_1200(ptr %st, ptr %leaf_regs, ptr %mem,"));
+    assert!(caller.contains("define internal i64 @tcip_1200(ptr %st, ptr %leaf_regs,"));
     assert!(
-        caller
-            .contains("tail call i64 @t_1200_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)")
+        caller.contains("call i64 @t_1200_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)")
     );
     assert!(!caller.contains("@t_1200_windows"));
     let Some(m) = load_modules(
@@ -10058,6 +10062,8 @@ fn tc_loop_fixed_primary() {
                     ctx.cpu.fpu.st_top = top;
                     ctx.cpu.fpu.control = cw;
                     ctx.cpu.regs.edx = if end == DATA { u32::MAX } else { 19 };
+                    ctx.cpu.regs.esi = 0x8000_0007;
+                    ctx.cpu.regs.edi = 0x7fff_fff9;
                     ctx.memory.write::<f64>(DATA, -0.25);
                     ctx.memory.write::<f64>(DATA + 8, 0.375);
                 }));
