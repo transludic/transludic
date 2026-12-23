@@ -254,6 +254,25 @@ fn wrappers<'a>(
     None
 }
 
+/// A straight-line helper can read the thread base to link or unlink
+/// an exception frame. Keep it out of the private-register classifiers:
+/// they copy the GPRs and flags, but do not populate S_FS.
+fn thread_leaf(r: &Region) -> bool {
+    let [block] = r.blocks.as_slice() else {
+        return false;
+    };
+    let [body @ .., Op::Br(Target::Out(x))] = block.ops.as_slice() else {
+        return false;
+    };
+    !r.split
+        && r.entries.iter().any(|&(p, i)| p == r.pc && i == 0)
+        && x.kind == EXIT_RET
+        && body.iter().any(|op| matches!(op, Op::LoadState(S_FS)))
+        && body
+            .iter()
+            .all(|op| integer_op(op) || matches!(op, Op::LoadState(S_FS)))
+}
+
 /// Inline repeated direct targets and small integer leaves. Include a
 /// guarded helper when a backward edge spans its call, as in a character
 /// output loop. Bound the cloned IR, and break ties by guest PC
@@ -314,6 +333,17 @@ pub(super) fn select<'a>(
         let looped = blocks
             .iter()
             .any(|i| back_edges.iter().any(|range| range.contains(i)));
+        // Use the real CPU for both the thread base and the depth
+        // check. Charge the clone to the ordinary extra-leaf budget.
+        if !caller.split
+            && n == 1
+            && cost <= 192
+            && matches!(caller.blocks[blocks[0]].ops.last(), Some(Op::Call(c)) if c.cont.is_some())
+            && thread_leaf(r)
+        {
+            extra.push((n, cost, r));
+            continue;
+        }
         // Keep nontrivial integer leaves available even at one site.
         // Leave more heavily repeated sites to the dispatcher rule.
         if !caller.split

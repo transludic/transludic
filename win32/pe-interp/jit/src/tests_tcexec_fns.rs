@@ -7336,6 +7336,73 @@ fn check_linked_call(
 }
 
 #[test]
+fn tc_inline_thread_base() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.stc()?;
+            a.call(HELPER as u64)?;
+            a.adc(edx, eax)?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            a.mov(eax, dword_ptr(esi).fs())?;
+            a.mov(dword_ptr(esi).fs(), edi)?;
+            a.add(eax, ebx)?;
+            a.ret()
+        }),
+    );
+    let emit = |target: &ir::Region| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(HELPER, target)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let mut split = helper.clone();
+    split.split = true;
+    assert!(!emit(&split).contains("define internal i64 @t_1200("));
+    let ll = emit(&helper);
+    assert!(ll.contains("define internal i64 @t_1200("), "{ll}");
+    assert!(!ll.contains("%leaf_regs"), "{ll}");
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_thread_base",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, base, index, target) in [
+        (2, DATA, 4, HELPER),
+        (4, DATA, 4, DONE),
+        (4, 0xffff_fff0, DATA + 16, DONE),
+        (4, STACK - 8, 4, DATA),
+    ] {
+        // An alias with the return PC redirects execution from the helper.
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.fs_base = base;
+            ctx.cpu.regs.esi = index;
+            ctx.cpu.regs.edi = DATA;
+            ctx.cpu.regs.ebx = u32::MAX;
+        }));
+        assert_eq!(ctx.cpu.regs.fs_base, base);
+    }
+}
+
+#[test]
 fn tc_promoted_method() {
     let _serial = crate::tests_exec::serial();
     const METHOD: u32 = CODE + SPAN;
