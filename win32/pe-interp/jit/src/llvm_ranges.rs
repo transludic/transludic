@@ -681,6 +681,23 @@ impl Lx<'_> {
             .is_some_and(|slot| slot.redundant_store(i))
     }
 
+    // Only fold checked stream reads on the serial copy. The ordinary
+    // version preserves each guest access, and a load reused by another
+    // operation must still define its SSA value.
+    pub(super) fn fold_x87_read(&self, i: usize, addr: V) -> bool {
+        let Some(Some(plan)) = self.loops.get(self.bi) else {
+            return false;
+        };
+        matches!(plan.version, Version::Reuse { .. })
+            && plan.scalar.is_none()
+            && self.guest_volatile().is_empty()
+            && !plan.forwarded.contains_key(&i)
+            && !plan.forwarded.values().any(|&v| v as usize == i)
+            && !self.paired_words.iter().any(|&(op, _, _)| op == i)
+            && displacement(&self.r.blocks[self.bi].ops, addr)
+                .is_some_and(|(k, _)| self.linear_bases & (1 << k) != 0)
+    }
+
     pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
         let plan = self.loops.get(self.bi)?.as_ref()?;
         if let Some(value) = plan

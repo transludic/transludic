@@ -2153,6 +2153,34 @@ entry:
                 // chosen by the host. Quiet it when it becomes visible,
                 // keeping the extra operation off the FLD dependency chain.
                 let (mut a, state) = st.operand(self, d);
+                let ins = match op {
+                    FOp::Add => "fadd",
+                    FOp::Sub | FOp::SubR => "fsub",
+                    FOp::Mul => "fmul",
+                    FOp::Div | FOp::DivR => "fdiv",
+                };
+                let sqrt_input = i < self.native_sqrt
+                    && state == Slot::QuietOnRead
+                    && matches!(src, FSrc::Mem64(_));
+                if sqrt_input
+                    && st.directed.is_none()
+                    && !st.guard_nan
+                    && d == 0
+                    && !matches!(op, FOp::SubR | FOp::DivR)
+                    && let FSrc::Mem64(addr) = src
+                    && self.fold_x87_read(i, addr)
+                {
+                    // A register-only asm operand forces a separate load.
+                    // Let the SSE2 instruction read the unaligned double.
+                    let p = self.guest_ptr(addr, me, true);
+                    let op = &ins[1..];
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,*m"(double {a}, ptr elementtype(double) align 1 {p}) memory(argmem: read)"#
+                    );
+                    st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
+                    return;
+                }
                 let mut b = match src {
                     FSrc::St(k) if k == d => a.clone(),
                     // The destination already requires quieting before
@@ -2164,15 +2192,6 @@ entry:
                 if matches!(op, FOp::SubR | FOp::DivR) {
                     std::mem::swap(&mut a, &mut b);
                 }
-                let ins = match op {
-                    FOp::Add => "fadd",
-                    FOp::Sub | FOp::SubR => "fsub",
-                    FOp::Mul => "fmul",
-                    FOp::Div | FOp::DivR => "fdiv",
-                };
-                let sqrt_input = i < self.native_sqrt
-                    && state == Slot::QuietOnRead
-                    && matches!(src, FSrc::Mem64(_));
                 if st.directed.is_none()
                     && !st.guard_nan
                     && d == 0

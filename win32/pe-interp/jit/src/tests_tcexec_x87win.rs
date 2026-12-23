@@ -958,6 +958,55 @@ fn tc_x87_window_transfer_call() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_sqrt_memory() {
+    let (name, body) = case("fold an unaligned load into a square-root input", |a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 16)?;
+        a.set_label(&mut top)?;
+        a.fld(qword_ptr(esi))?;
+        a.fsub(qword_ptr(esi + 8))?;
+        a.fmul_2(st0, st0)?;
+        // This load can use the first subtraction's original source.
+        a.fld(qword_ptr(esi + 8))?;
+        a.fsub(qword_ptr(esi + 16))?;
+        a.fmul_2(st0, st0)?;
+        a.faddp(st1, st0)?;
+        a.fsqrt()?;
+        a.fstp(qword_ptr(esi))?;
+        a.add(esi, 24)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    crate::tests_tcexec_fns::check_target(
+        "tc_x87_native_sqrt_memory",
+        vec![fun(&name, body, vec![])],
+        16,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                let base = DATA + (k / 2) as u32;
+                ctx.cpu.regs.esi = base;
+                for i in 0..48 {
+                    ctx.memory.write::<f64>(base + 8 * i, 1.0 + f64::from(i));
+                }
+                ctx.memory.write::<f64>(base + 16, f64::from_bits(0x7ff0_0000_0000_0042));
+            },
+            ..Hooks::none()
+        },
+        false,
+        true,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(hot.matches("ptr elementtype(double) align 1").count(), 1);
+            assert!(hot.contains("load volatile double"));
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_sqrt_inputs() {
     for native in [false, true] {
         let (name, body) = case("square root of summed squared differences", |a| {
