@@ -81,14 +81,19 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
-                    if matches!(mode, "%ext_parallel" | "%dot_parallel") {
+                    if matches!(
+                        mode,
+                        "%ext_parallel" | "%dot_parallel" | "%aligned_parallel"
+                    ) {
                         assert!(
                             serial
                                 .strip_prefix('b')
                                 .is_some_and(|s| s.parse::<usize>().is_ok())
                         );
                         assert_eq!(parallel, "other");
-                        let kind = if mode == "%ext_parallel" {
+                        let kind = if mode == "%aligned_parallel" {
+                            "aligned"
+                        } else if mode == "%ext_parallel" {
                             "extrema"
                         } else {
                             "dot"

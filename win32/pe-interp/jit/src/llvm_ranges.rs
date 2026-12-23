@@ -282,9 +282,10 @@ fn absolute_end(b: &Block) -> Option<u32> {
     end
 }
 
-/// Each dynamic execution of the successful guard starts a fresh scope.
-/// Absolute accesses may alias each other, as may accesses to the frame.
-/// The guard establishes disjointness only between those two groups.
+/// Each guarded execution starts a fresh scope separating two groups
+/// of accesses. Members of the same group can still alias each other.
+/// The absolute-address guard uses end. Aligned frames use a static
+/// displacement proof and need only the scope metadata.
 #[derive(Clone, Copy)]
 pub(super) struct StackScope {
     end: u32,
@@ -309,6 +310,101 @@ impl StackScope {
             "  call void @llvm.experimental.noalias.scope.decl(metadata !{})",
             self.list
         );
+    }
+}
+
+/// The primary prologue establishes EBP = esp_in - 4 and
+/// ESP = (esp_in - n) & -align. Thus [ESP, ESP + n - 4) cannot
+/// overlap the saved EBP or the pushed return PC, even at a 32-bit
+/// wrap. The maximum separation is n + align + 3, far below 2^32.
+/// Nothing here asserts that two locals or two saved words differ.
+#[derive(Clone, Copy)]
+pub(super) struct Aligned {
+    entry: usize,
+    base: V,
+    bytes: i32,
+}
+
+impl Aligned {
+    pub(super) fn plan(r: &Region) -> Option<Self> {
+        let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
+        let mut base = None;
+        for (i, b) in r.blocks.iter().enumerate() {
+            for op in &b.ops {
+                let e = match op {
+                    Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => e,
+                    Op::Call(_) => return None,
+                    _ => continue,
+                };
+                if e.to as usize == entry || e.poll.is_some() {
+                    return None;
+                }
+                if i == entry {
+                    if *base.get_or_insert(e.args[6]) != e.args[6]
+                        || displacement(&b.ops, e.args[7]) != Some((6, -4))
+                    {
+                        return None;
+                    }
+                } else if displacement(&b.ops, e.args[6]) != Some((6, 0))
+                    || displacement(&b.ops, e.args[7]) != Some((7, 0))
+                {
+                    return None;
+                }
+            }
+        }
+        let ops = &r.blocks[entry].ops;
+        let base = base?;
+        let Op::Bin(Bin::And, sp, mask) = ops[base as usize] else {
+            return None;
+        };
+        let Op::Const(mask) = ops[mask as usize] else {
+            return None;
+        };
+        let align = mask.wrapping_neg();
+        if !align.is_power_of_two() || !(8..=4096).contains(&align) {
+            return None;
+        }
+        let (6, d @ -4096..=-8) = displacement(ops, sp)? else {
+            return None;
+        };
+        Some(Self {
+            entry,
+            base,
+            bytes: -d - 4,
+        })
+    }
+
+    pub(super) fn begin(
+        r: &Region,
+        entry: &mut String,
+        decls: &mut Vec<String>,
+    ) -> Option<(Self, StackScope)> {
+        // Check the actual emitted CFG again after splitting shared returns.
+        let plan = Self::plan(r)?;
+        let scope = StackScope::new(0, decls);
+        scope.declare(entry);
+        Some((plan, scope))
+    }
+
+    fn alias(&self, ops: &[Op], bi: usize, addr: V, width: u8, scope: StackScope) -> String {
+        let (base, off) = base_offset(ops, addr);
+        let saved = if bi == self.entry {
+            matches!(ops[base as usize], Op::Param(6)) && off == -4
+        } else {
+            matches!(ops[base as usize], Op::Param(7)) && matches!(off, 0 | 4)
+        };
+        if saved && width <= 4 {
+            return format!(", !alias.scope !{}", scope.list);
+        }
+        let local = if bi == self.entry {
+            base == self.base
+        } else {
+            matches!(ops[base as usize], Op::Param(6))
+        };
+        if local && off >= 0 && off <= self.bytes - i32::from(width) {
+            return format!(", !noalias !{}", scope.list);
+        }
+        String::new()
     }
 }
 
@@ -1262,7 +1358,10 @@ impl Lx<'_> {
         );
     }
 
-    pub(super) fn stack_alias(&self, addr: V) -> String {
+    pub(super) fn stack_alias(&self, addr: V, width: u8) -> String {
+        if let Some((layout, scope)) = self.aligned {
+            return layout.alias(&self.r.blocks[self.bi].ops, self.bi, addr, width, scope);
+        }
         let Some(scope) = self.stack_scope else {
             return String::new();
         };
@@ -1290,6 +1389,22 @@ impl Lx<'_> {
                 self.body,
                 "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
                 self.bi
+            );
+        } else if let Some((layout, _)) = self.aligned
+            && self.bi == layout.entry
+            && let ops = &self.r.blocks[self.bi].ops
+            && let Op::Bin(Bin::Add, lo, four) = ops[addr as usize]
+            && matches!(ops[four as usize], Op::Const(4))
+            && let (base, off) = base_offset(ops, lo)
+            && base == layout.base
+            && off & 7 == 0
+        {
+            // A dword at +4 from an eight-byte-aligned guest address
+            // cannot wrap. Keep the two stores and their order intact.
+            let a = self.val(lo);
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 {a} to i64\n  {me}lo = getelementptr i8, ptr %mem, i64 {me}{index}\n  {me}{ptr} = getelementptr i8, ptr {me}lo, i64 4"
             );
         } else {
             let a = self.val(addr);

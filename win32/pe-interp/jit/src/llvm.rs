@@ -162,6 +162,8 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     caller: Option<&'a Region>,
+    /// Private helper whose fixed copy is reachable only in serial mode.
+    aligned_leaf: Option<u32>,
     sites: Option<&'a indirect::Sites<'a>>,
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
@@ -242,6 +244,8 @@ struct Lx<'a> {
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
     stack_scope: Option<ranges::StackScope>,
+    aligned: Option<(ranges::Aligned, ranges::StackScope)>,
+    ordered_leaf: Option<u32>,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -2003,7 +2007,7 @@ impl Lx<'_> {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
-                    let alias = self.stack_alias(*addr);
+                    let alias = self.stack_alias(*addr, *size);
                     let _ = writeln!(
                         self.body,
                         "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{alias}"
@@ -2020,7 +2024,7 @@ impl Lx<'_> {
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
-                    let alias = self.stack_alias(*addr);
+                    let alias = self.stack_alias(*addr, *size);
                     if *size == 4 {
                         let _ = writeln!(
                             self.body,
@@ -3300,6 +3304,7 @@ pub fn module_tc_linked(
     }
     let links = Links {
         caller: (!counted).then_some(r),
+        aligned_leaf: None,
         sites,
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
@@ -3410,6 +3415,7 @@ fn module_tc_inner(
             },
         );
     }
+    let mut links = links;
     for r in regions {
         let mode = if let Some(entry) = primary_entry(r, leaves) {
             emit_with(
@@ -3426,6 +3432,24 @@ fn module_tc_inner(
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
         } else if let Some(plan) = x87win::fixed_stack(r, leaves) {
+            // Test the scheduler once in the caller. Only its fixed
+            // body can reach the scoped helper. The ordinary caller
+            // uses the helper's ordinary entry directly, including
+            // on resume or in parallel.
+            if links.caller.is_some_and(|c| c.pc == r.pc)
+                && sites.is_none()
+                && vec_mask(r) == TC_X87
+                && !plan.relative()
+                && !plan.directed
+                && !plan.transfer_call
+                && let [l] = leaves
+                && leaf::eligible(l)
+                && x87win::popping_leaf(l)
+                && ranges::Aligned::plan(l).is_some()
+                && !leaf::forwardable(r, leaves, true, true).is_empty()
+            {
+                links.aligned_leaf = Some(l.pc);
+            }
             let expanded = links
                 .dead_returns
                 .filter(|pcs| pcs.contains(&r.pc))
@@ -3455,7 +3479,7 @@ fn module_tc_inner(
                 }
             }
             EntryMode::OtherEntry {
-                preserve: plan.serial_only(),
+                preserve: plan.serial_only() || links.aligned_leaf == Some(r.pc),
             }
         } else {
             EntryMode::Windows
@@ -4268,6 +4292,14 @@ fn emit_with<'a>(
             "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
         );
     }
+    let aligned = if matches!(mode, EntryMode::Fixed(..)) && links.aligned_leaf == Some(r.pc) {
+        ranges::Aligned::begin(r, &mut entry, decls)
+    } else {
+        None
+    };
+    let ordered_leaf = links
+        .aligned_leaf
+        .filter(|&leaf| leaf != r.pc && matches!(mode, EntryMode::OtherEntry { .. }));
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan, _) = mode
         && !plan.relative()
@@ -4388,7 +4420,7 @@ fn emit_with<'a>(
         // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
         let pc = r.pc as i32;
-        let guard = plan.guard();
+        let guard = plan.guard(links.aligned_leaf.is_some_and(|leaf| leaf != r.pc));
         let control = if plan.comparison || plan.transfer_call {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
@@ -4683,6 +4715,8 @@ windows:"#,
             linear_bases: 0,
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
+            aligned,
+            ordered_leaf,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),

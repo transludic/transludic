@@ -760,6 +760,10 @@ impl Lx<'_> {
             format!("ptr {regs}")
         };
         let call = match expected {
+            _ if self.ordered_leaf == Some(pc) => {
+                debug_assert!(!self.private_regs);
+                format!("@t_{pc:x}_windows(ptr %st, ptr %mem, i32 {pc})")
+            }
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
         };

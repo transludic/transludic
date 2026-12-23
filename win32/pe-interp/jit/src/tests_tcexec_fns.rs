@@ -9157,3 +9157,163 @@ fn tc_x87_divisor_eligibility() {
         assert!(!emit(false).contains("div_fast"));
     }
 }
+
+#[test]
+fn tc_x87_aligned_leaf_frame() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let caller = b(move |a| {
+        let mut again = a.create_label();
+        let mut next = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(DATA))?;
+        a.call(HELPER as u64)?;
+        a.xor(edx, edx)?;
+        a.jmp(next)?;
+        a.set_label(&mut next)?;
+        a.fadd(qword_ptr(DATA + 8))?;
+        a.fld1()?;
+        a.call(HELPER as u64)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fstp(qword_ptr(DATA + 16))?;
+        a.ret()
+    });
+    let helper = b(move |a| {
+        let mut positive = a.create_label();
+        let mut leave = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 32)?;
+        a.and(esp, -16)?;
+        a.fld(st0)?;
+        a.fistp(qword_ptr(esp + 16))?;
+        a.test(edi, edi)?;
+        a.jnz(positive)?;
+        // These writes start inside the locals or use their base, but
+        // can overlap saved EBP and the pushed PC, respectively.
+        a.mov(dword_ptr(esp + 31), 0x1122_3344)?;
+        a.mov(dword_ptr(esp + 36), DONE)?;
+        a.fchs()?;
+        a.jmp(leave)?;
+        a.set_label(&mut positive)?;
+        a.fadd(qword_ptr(DATA + 8))?;
+        a.set_label(&mut leave)?;
+        a.fstp(qword_ptr(esp + 8))?;
+        a.mov(eax, dword_ptr(esp + 16))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
+        for (k, byte) in assemble(body, pc, "tc_x87_aligned_leaf_frame")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    let regions = [lower_leaf(CODE, caller), lower_leaf(HELPER, helper)];
+    let emit = |regions: &[ir::Region]| {
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let links = llvm::Indirect::new(regions, &[], |_| true);
+        llvm::module_tc_linked(
+            &regions[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &links,
+        )
+    };
+    for changed in [6, 7] {
+        let mut other = regions.clone();
+        let edge = other[1]
+            .blocks
+            .iter_mut()
+            .skip(1)
+            .flat_map(|b| &mut b.ops)
+            .find_map(|op| match op {
+                ir::Op::Br(ir::Target::Block(e)) => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        edge.args[changed] = edge.args[0];
+        assert!(!emit(&other).0.contains("%aligned_parallel"));
+    }
+    let (ll, native) = emit(&regions);
+    for ir in std::iter::once(&ll).chain(native.iter().filter(|_| cfg!(target_arch = "x86_64"))) {
+        assert!(
+            crate::tests_tcexec_parallel::sites(ir)
+                .iter()
+                .any(|s| s.kind == "aligned")
+        );
+        let cold = ir
+            .split(&format!("define internal i64 @t_{CODE:x}_windows"))
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert_eq!(
+            cold.matches(&format!("call i64 @t_{HELPER:x}_windows("))
+                .count(),
+            2
+        );
+        assert!(!cold.contains("!alias.scope"));
+        let ordered = ir
+            .split(&format!("define internal i64 @t_{HELPER:x}_windows"))
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(!ordered.contains("!alias.scope"));
+        assert!(ordered.contains("load volatile i32") && ordered.contains("store volatile i32"));
+        assert!(ir.contains("!alias.scope") && ir.contains("!noalias"));
+        assert!(ir.contains("lo, i64 4"));
+        let Some(m) = load(
+            ir,
+            &stubs(&BTreeSet::new()),
+            "tc_x87_aligned_leaf_frame",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for parallel in [0, 1] {
+            unsafe { *m.parallel = parallel };
+            for (offset, cw, redirect) in [
+                (0, 0x027f, false),
+                (3, 0x027f, false),
+                (8, 0x027f, true),
+                (8, 0x0f7f, true),
+            ] {
+                let reset = |ctx: &mut Context| {
+                    init(ctx, 0);
+                    ctx.cpu.regs.esp = STACK - offset;
+                    ctx.memory.write::<u32>(STACK - offset, DONE);
+                    ctx.cpu.regs.ecx = 3;
+                    ctx.cpu.regs.edi = u32::from(!redirect);
+                    ctx.cpu.fpu.control = cw;
+                    ctx.memory.write::<f64>(DATA, -10.625);
+                    ctx.memory.write::<f64>(DATA + 8, 0.125);
+                    ctx.unwinding = false;
+                };
+                reset(&mut ctx);
+                assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), DONE);
+                let got = out(&ctx, DONE);
+                reset(&mut ctx);
+                assert_eq!(
+                    interp_until(&mut ctx, CODE, 1000, Some(DONE)).unwrap(),
+                    DONE
+                );
+                let bad = diff(&got, &out(&ctx, DONE), !0);
+                assert!(
+                    bad.is_empty(),
+                    "{parallel} {cw:x} {offset} {redirect}: {bad:?}"
+                );
+            }
+        }
+    }
+}

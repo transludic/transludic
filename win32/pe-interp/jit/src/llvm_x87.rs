@@ -827,9 +827,11 @@ impl Fixed {
         !self.extrema.is_empty() || self.nested_dot.is_some()
     }
 
-    pub(super) fn guard(&self) -> String {
-        if self.serial_only() {
-            let kind = if self.nested_dot.is_some() {
+    pub(super) fn guard(&self, aligned_leaf: bool) -> String {
+        if self.serial_only() || aligned_leaf {
+            let kind = if aligned_leaf {
+                "aligned"
+            } else if self.nested_dot.is_some() {
                 "dot"
             } else {
                 "ext"
@@ -2545,7 +2547,7 @@ entry:
                     self.guest_ptr(a, me, true)
                 };
                 let vol = self.guest_volatile();
-                let alias = self.stack_alias(a);
+                let alias = self.stack_alias(a, 8);
                 let _ = writeln!(
                     self.body,
                     "  {me}src = load {vol}double, ptr {p}, align 1, !tbaa !4{alias}"
@@ -2759,7 +2761,7 @@ entry:
                     self.guest_ptr(a, me, true)
                 };
                 let vol = self.guest_volatile();
-                let alias = self.stack_alias(a);
+                let alias = self.stack_alias(a, 8);
                 let _ = writeln!(
                     self.body,
                     "  store {vol}double {v}, ptr {p}, align 1, !tbaa !4{alias}"
