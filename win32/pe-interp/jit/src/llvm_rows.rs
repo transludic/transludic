@@ -63,6 +63,8 @@ fn plan(l: &Lx<'_>, fixed: &x87win::Fixed) -> Option<Rows> {
         || back.poll.is_some()
         || exit.poll.is_some()
         || exit.to == back.to
+        // Both copies branch to the exit, whose loop checks would be written twice.
+        || l.loops.get(exit.to as usize)?.is_some()
         || !stationary_stack(&l.r.blocks[i], back)
         || !body.iter().all(ordinary)
         || !before_exit[branch + 1..]
