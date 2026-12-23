@@ -92,7 +92,7 @@ fn helper_matches_the_hardware_by_default_and_with_pc_on() {
     assert!(pc24 >= 1500, "{pc24} PC = 24 vectors with a PC = 53 twin");
 
     // PC = 24 on: the vectors themselves.
-    runtime::set_x87_pc(true);
+    let _pc = runtime::x87_pc_scope(true);
     let (mut bad, mut ran) = (Vec::new(), 0);
     for &(op, cw, a, b, want) in VECTORS {
         if cw & 0x300 == 0x300 {

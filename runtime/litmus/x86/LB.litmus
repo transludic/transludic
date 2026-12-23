@@ -1,0 +1,7 @@
+X86_64 LB
+"load buffering; mapping x86: the guest: x86-TSO"
+{ }
+ P0            | P1            ;
+ movl (x),%ebx | movl (y),%ebx ;
+ movl $1,(y)   | movl $1,(x)   ;
+exists (0:rbx=1 /\ 1:rbx=1)

@@ -76,7 +76,7 @@ fn shape(op: &'static str) -> Option<(String, crate::tests_exec::Asm)> {
 
 #[test]
 fn tc_x87_windows_match_the_hardware() {
-    runtime::set_x87_pc(true);
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let twin: HashMap<(&str, u16, u64, u64), u64> = VECTORS
         .iter()

@@ -1,0 +1,8 @@
+AArch64 SB
+"store buffering, no fence: allowed on x86; mapping wasm-arm-tso: wasm with tso-atomic on ARM: every plain access an i32.atomic (ldar/stlr, assumed)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0            | P1            ;
+ MOV W4,#1     | MOV W4,#1     ;
+ STLR W4,[X1]  | STLR W4,[X1]  ;
+ LDAR W20,[X2] | LDAR W20,[X2] ;
+exists (0:X20=0 /\ 1:X20=0)

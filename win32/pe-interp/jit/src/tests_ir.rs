@@ -62,6 +62,7 @@ pub(crate) fn both(r: &Region, name: &str) {
                 log_stores,
                 names: log_stores,
                 code_map,
+                chain: None,
             },
         );
         let engine = wasmtime::Engine::default();
@@ -1080,6 +1081,7 @@ fn smc_span_guard() {
                 log_stores: false,
                 names: false,
                 code_map: Some(0xffe0_0000),
+                chain: None,
             },
         );
         let k = width - 1;

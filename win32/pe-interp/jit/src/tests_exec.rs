@@ -66,18 +66,89 @@ thread_local! {
 /// (a non-local exit past its frame: a panic unwinding through compiled code) must not fail
 /// every later test: the lock is taken over once its holder's thread has exited, and the wait
 /// on a live holder is bounded and names it.
+/// Within a `pc_scope` (which holds SERIAL) it is that scope's, and the guard frees nothing. A
+/// holder that exited in a `pc_scope` without dropping it left the x87 PC force it set: it is
+/// put back first.
 pub(crate) fn serial() -> Bounded<'static> {
-    lock_bounded(&SERIAL_HOLDER, SERIAL_WAIT)
+    if PC_SERIAL.with(std::cell::Cell::get) {
+        return Bounded {
+            holder: &SERIAL_HOLDER,
+            id: std::thread::current().id(),
+            nested: true,
+        };
+    }
+    let b = lock_bounded(&SERIAL_HOLDER, SERIAL_WAIT);
+    if let Some(prev) = PC_PREV.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        eprintln!(
+            "test lock: x87 PC force {:#x} left by a holder that exited in a pc_scope: put back \
+             to {prev:#x}",
+            runtime::x87_pc_force()
+        );
+        runtime::set_x87_pc(prev == 0);
+    }
+    b
 }
 
-/// A `lock_bounded` lock held: dropping it frees the lock if this thread still holds it.
+thread_local! {
+    /// Set while this thread is in a `pc_scope`: its serial() calls are nested in the scope's.
+    static PC_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The x87 PC force (runtime x87_pc_force) a live `pc_scope` replaced, until it drops; one left
+/// here by a holder that exited without dropping it is put back by the next serial().
+static PC_PREV: Mutex<Option<u16>> = Mutex::new(None);
+
+/// The process-wide x87 PC force (runtime set_x87_pc: on, PC = 24 honoured; off, the default)
+/// for a test, with SERIAL held from before the force changes until after it is put back, so no
+/// other JIT test (they hold SERIAL) runs under it. Take it first: the test's own serial()
+/// calls, and its helpers', are nested in it. jit tests use this, never runtime::x87_pc_scope
+/// (that mutex taken before SERIAL would invert the order; tests_pc_scope.rs checks).
+pub(crate) fn pc_scope(on: bool) -> PcScope {
+    assert!(
+        !PC_SERIAL.with(std::cell::Cell::get),
+        "pc_scope taken again on this thread"
+    );
+    let me = std::thread::current().id();
+    let mine = SERIAL_HOLDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|t| t.id == me);
+    let serial = (!mine).then(serial);
+    let prev = runtime::x87_pc_force();
+    *PC_PREV.lock().unwrap_or_else(|e| e.into_inner()) = Some(prev);
+    PC_SERIAL.with(|p| p.set(true));
+    runtime::set_x87_pc(on);
+    PcScope { _serial: serial }
+}
+
+/// A `pc_scope`: dropping it puts the force back, then frees SERIAL (if it took it).
+pub(crate) struct PcScope {
+    _serial: Option<Bounded<'static>>,
+}
+
+impl Drop for PcScope {
+    fn drop(&mut self) {
+        if let Some(prev) = PC_PREV.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            runtime::set_x87_pc(prev == 0);
+        }
+        PC_SERIAL.with(|p| p.set(false));
+    }
+}
+
+/// A `lock_bounded` lock held: dropping it frees the lock if this thread still holds it (not a
+/// guard nested in a `pc_scope`'s).
 pub(crate) struct Bounded<'a> {
     holder: &'a Holder,
     id: std::thread::ThreadId,
+    nested: bool,
 }
 
 impl Drop for Bounded<'_> {
     fn drop(&mut self) {
+        if self.nested {
+            return;
+        }
         let mut h = self.holder.lock().unwrap_or_else(|e| e.into_inner());
         if h.as_ref().is_some_and(|t| t.id == self.id) {
             *h = None;
@@ -127,6 +198,7 @@ pub(crate) fn lock_bounded(holder: &Holder, limit: std::time::Duration) -> Bound
             return Bounded {
                 holder,
                 id: me.id(),
+                nested: false,
             };
         }
         drop(h);

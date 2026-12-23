@@ -1,0 +1,12 @@
+AArch64 SB+lockadds
+"Dekker with lock add [private], 0 as the fence; mapping a64-interp-tso: interpreter on M1 with runtime/tso-atomic"
+{ 0:X1=x; 0:X2=z0; 0:X3=y; 1:X1=y; 1:X2=z1; 1:X3=x; }
+ P0               | P1               ;
+ MOV W4,#1        | MOV W4,#1        ;
+ STLR W4,[X1]     | STLR W4,[X1]     ;
+ LDAR W6,[X2]     | LDAR W6,[X2]     ;
+ MOV W7,W6        | MOV W7,W6        ;
+ CASAL W7,W6,[X2] | CASAL W7,W6,[X2] ;
+ SUB W9,W7,W6     | SUB W9,W7,W6     ;
+ LDAPR W20,[X3]   | LDAPR W20,[X3]   ;
+exists (0:X20=0 /\ 1:X20=0 /\ 0:X9=0 /\ 1:X9=0)

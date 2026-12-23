@@ -1,0 +1,7 @@
+X86_64 MP
+"message passing: data, then flag; mapping x86: the guest: x86-TSO"
+{ }
+ P0          | P1            ;
+ movl $1,(x) | movl (y),%ebx ;
+ movl $1,(y) | movl (x),%esi ;
+exists (1:rbx=1 /\ 1:rsi=0)

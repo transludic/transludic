@@ -66,7 +66,7 @@ fn hw(cw: u16, src: u64) -> u32 {
 #[test]
 fn fst_m32_rounds_by_rc() {
     // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
-    runtime::set_x87_pc(true);
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let name = "fld m64; fstp m32";
     let f = case(name, |a| {
@@ -219,7 +219,7 @@ const PAIRS: [(u64, u64); 13] = [
 #[test]
 fn arith_m64_rounds_by_pc_and_rc() {
     // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
-    runtime::set_x87_pc(true);
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let mut bad = Vec::new();
     let mut n = 0;
@@ -362,7 +362,7 @@ fn mine() -> Vec<String> {
 #[test]
 fn fldcw_notice_fires_under_the_jit() {
     // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
-    runtime::set_x87_pc(true);
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     let name = "fldcw; fld m64; fstp m64; fldcw";
     let f = case(name, |a| {
@@ -440,7 +440,7 @@ fn fldcw_notice_fires_under_the_jit() {
 #[test]
 fn fst_m32_llvm_rounds_by_rc() {
     // PC = 24 is opt-in (THESEUS_X87_PC=1; runtime fpu_pc.rs).
-    runtime::set_x87_pc(true);
+    let _pc = crate::tests_exec::pc_scope(true);
     use crate::ir::{S_FCW, S_FTOP, STATE_SIZE};
     use crate::llvm;
     use std::process::Command;

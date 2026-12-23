@@ -122,7 +122,7 @@ fn helpers_p(op: &str, p: bool, cw: u16, x: f64, y: f64, y32: f64) -> Option<u64
 #[test]
 fn x87_precision_and_rounding_control_match_the_hardware() {
     // PC = 24 is opt-in (THESEUS_X87_PC=1); the vectors are the hardware's with it.
-    crate::set_x87_pc(true);
+    let _pc = crate::x87_pc_scope(true);
     let mut bad = Vec::new();
     for &(op, cw, a, b, want) in VECTORS {
         let got = interp(op, cw, a, b);

@@ -1,0 +1,8 @@
+X86_64 2+2W+xchgs
+"2+2W, second stores by xchg; mapping x86: the guest: x86-TSO"
+{ }
+ P0             | P1             ;
+ movl $2,(x)    | movl $2,(y)    ;
+ movl $1,%ecx   | movl $1,%ecx   ;
+ xchgl %ecx,(y) | xchgl %ecx,(x) ;
+exists (x=2 /\ y=2)

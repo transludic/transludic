@@ -24,6 +24,7 @@ pub type B = u32;
 /// Block parameters: eax ecx edx ebx esi edi esp ebp (the state struct's first eight words, as
 /// runtime::Regs lays them out), then the flags word.
 pub const NP: usize = 9;
+pub const P_ESP: u32 = 6;
 pub const P_FLAGS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -898,13 +899,26 @@ pub const S_NEXT: u32 = 72;
 pub const S_POLL: u32 = 76;
 /// `Op::Ext`: the address the builtin returned to.
 pub const S_RES: u32 = 80;
-/// The x87 operation the host runs for a region (wasm.rs X87_EXT): its operands' bits (f64), and
-/// the result in S_X87A.
-pub const S_X87A: u32 = 96;
-pub const S_X87B: u32 = 104;
 /// Nonzero once the region stored into a page of compiled code (wasm.rs, Options::code_map):
 /// the host moves runtime::code_epoch on and clears it (lib.rs `exec`).
 pub const S_CW: u32 = 84;
+/// Chaining (chain.rs). The code epoch (8 bytes, runtime::code_epoch) a chain compares its
+/// targets' last checks with: the host sets it before a region runs, and again after each call
+/// out of one.
+pub const S_EPOCH: u32 = 88;
+/// The vector registers the state struct holds (front.rs Stats::xmm).
+pub const S_HAVE: u32 = 96;
+/// The transfers left before the chain comes back to the host (0: none is made).
+pub const S_LEFT: u32 = 100;
+/// The chain's open calls: their return addresses are S_RETS[..S_SP], outermost first.
+pub const S_SP: u32 = 104;
+/// The running region's index (lib.rs Jit::regions), which each region stores as it starts.
+pub const S_CUR: u32 = 108;
+/// The x87 operation the host runs for a region (wasm.rs X87_EXT): its operands' bits (f64), and
+/// the result in S_X87A. After the chain's words: none of the state struct's fields overlap
+/// (tests_state_layout.rs).
+pub const S_X87A: u32 = 112;
+pub const S_X87B: u32 = 120;
 /// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
 /// the registers such a region uses in and out around it (front.rs Stats::xmm).
 pub const S_XMM: u32 = 128;
@@ -925,7 +939,10 @@ pub const S_FCW: u32 = 392;
 /// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
 /// fldcw instead (front.rs EXIT_NOTE).
 pub const S_FCWNOTE: u32 = 396;
-pub const STATE_SIZE: u32 = 400;
+/// The return addresses of a chain's open calls (S_SP).
+pub const S_RETS: u32 = 400;
+pub const RETS: u32 = 16;
+pub const STATE_SIZE: u32 = S_RETS + 4 * RETS;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
 /// are 8-15.

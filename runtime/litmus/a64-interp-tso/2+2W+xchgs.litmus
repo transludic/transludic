@@ -1,0 +1,12 @@
+AArch64 2+2W+xchgs
+"2+2W, second stores by xchg; mapping a64-interp-tso: interpreter on M1 with runtime/tso-atomic"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0               | P1               ;
+ MOV W4,#2        | MOV W4,#2        ;
+ STLR W4,[X1]     | STLR W4,[X1]     ;
+ MOV W5,#1        | MOV W5,#1        ;
+ LDAR W6,[X2]     | LDAR W6,[X2]     ;
+ MOV W7,W6        | MOV W7,W6        ;
+ CASAL W7,W5,[X2] | CASAL W7,W5,[X2] ;
+ SUB W9,W7,W6     | SUB W9,W7,W6     ;
+exists (x=2 /\ y=2 /\ 0:X9=0 /\ 1:X9=0)

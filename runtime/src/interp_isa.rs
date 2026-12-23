@@ -855,19 +855,37 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         // selector's dword. Flat code segments only: in a flat DOS program every selector is
         // flat and the popped one is ignored (tc func.rs); elsewhere a selector other than cs
         // is a failure (`retf_far`).
+        //
+        // 2875: with a 66 prefix (66 CB / 66 CA iw, iced Retfw/Retfw_imm16) the operand size
+        // is 16. Intel SDM vol. 2B RET, far return, OperandSize = 16: EIP <- Pop() AND
+        // 0000FFFFH; CS <- Pop() (16-bit); then ESP <- ESP + SRC (imm16). So eip is the
+        // zero-extended IP, the selector is the word after it, and the pops take 4 bytes.
         Retf => {
+            let o16 = matches!(
+                i.code(),
+                iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16
+            );
             let esp = ctx.cpu.regs.esp;
-            let sel = ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16;
+            let sel = if o16 {
+                ctx.memory.read::<u16>(esp.wrapping_add(2))
+            } else {
+                ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16
+            };
             if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
                 retf_far(ctx, i, sel);
             }
-            let t = ctx.pop32();
+            let t = if o16 {
+                ctx.pop16_flat() as u32
+            } else {
+                ctx.pop32()
+            };
             let n = if i.op_count() == 1 {
                 i.immediate16() as u32
             } else {
                 0
             };
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4).wrapping_add(n);
+            let cs_slot = if o16 { 2 } else { 4 };
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(cs_slot).wrapping_add(n);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {

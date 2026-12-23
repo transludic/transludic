@@ -121,6 +121,8 @@ fn tc_x87_window_return_pending() {
 
 #[test]
 fn tc_x87_window_transfers() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case(
         "transfers and comparisons ignore precision and rounding",
         |a| {
@@ -490,6 +492,8 @@ fn tc_x87_window_status() {
 
 #[test]
 fn tc_x87_window_after_call() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("guard loop state after a call", |a| {
         let mut again = a.create_label();
         a.call((CODE + SPAN) as u64)?;
@@ -701,6 +705,8 @@ fn tc_x87_window_scalar_addresses() {
 
 #[test]
 fn tc_x87_window_chop() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case(
         "PC=24 directed rounding, products and sums of singles",
         |a| {
@@ -752,6 +758,8 @@ fn tc_x87_window_chop() {
 
 #[test]
 fn tc_x87_window_chop_live() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("PC=24, values left on the stack across fldcw", |a| {
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
@@ -799,6 +807,8 @@ fn tc_x87_window_chop_live() {
 
 #[test]
 fn tc_x87_window_directed_integer() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("PC=24, signed integer inputs", |a| {
         a.fild(dword_ptr(esi))?;
         a.fmul(dword_ptr(esi + 4))?;

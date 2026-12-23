@@ -1,0 +1,12 @@
+C 2+2W
+"two writers; mapping c11-tso: language level with tso-atomic (Rust Acquire/Release; wasm makes them seq_cst)"
+{  }
+P0 (atomic_int* x, atomic_int* y) {
+  atomic_store_explicit(x, 2, memory_order_release);
+  atomic_store_explicit(y, 1, memory_order_release);
+}
+P1 (atomic_int* x, atomic_int* y) {
+  atomic_store_explicit(y, 2, memory_order_release);
+  atomic_store_explicit(x, 1, memory_order_release);
+}
+exists (x=2 /\ y=2)

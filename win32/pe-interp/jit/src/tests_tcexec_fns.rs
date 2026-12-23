@@ -2356,7 +2356,14 @@ fn tc_rotate() {
 
 #[test]
 fn jit_rotate() {
-    crate::tests_exec::check(rotate_cases(), true);
+    // xchg with memory is tc only (jit_supported, issue 2880: its implied lock): a JIT region
+    // runs it through the interpreter, so that case is checked with its fallbacks.
+    let (xchg, rest): (Vec<_>, Vec<_>) = rotate_cases()
+        .into_iter()
+        .partition(|(n, _)| n.starts_with("xchg [esp]"));
+    assert_eq!(xchg.len(), 1);
+    crate::tests_exec::check(rest, true);
+    crate::tests_exec::check(xchg, false);
 }
 
 fn imul1_cases() -> Vec<(String, Asm)> {
@@ -3239,6 +3246,8 @@ fn tc_overlapping_jump_tables() {
 
 #[test]
 fn tc_x87_recurrence() {
+    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
+    let _pc = crate::tests_exec::pc_scope(false);
     let cases = (0..3)
         .map(|variant| {
             let body = b(move |a| {

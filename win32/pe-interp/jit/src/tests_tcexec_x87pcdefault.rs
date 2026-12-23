@@ -81,7 +81,7 @@ pub(crate) fn pc_tests(ll: &str) -> (usize, usize) {
 fn tc_x87_pc_default() {
     // The helper's PC = 24 result needs the runtime's own force off (process-wide; the jit tests
     // only ever turn PC = 24 on). The compiled code's force is the stubs' copy, set per run.
-    runtime::set_x87_pc(true);
+    let _pc = crate::tests_exec::pc_scope(true);
     let _serial = crate::tests_exec::serial();
     // (case, the control word at entry, how many divides; whether it's a leaf loop whose
     // window guard is hoisted to the entry.)

@@ -43,7 +43,7 @@ fn precision_control_is_ignored_by_default_and_reported() {
     );
 
     // Opted in: the hardware's 24-bit result.
-    runtime::set_x87_pc(true);
+    let _pc = runtime::x87_pc_scope(true);
     assert!(!runtime::x87_cw_plain(0x007f));
     assert_eq!(runtime::x87_div(0x007f, 1.0, 3.0).to_bits(), THIRD_PC24);
 }

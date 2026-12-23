@@ -1,0 +1,9 @@
+AArch64 SB+mfences
+"Dekker with mfence; mapping a64-interp: interpreter (and the JIT, which leaves locked ops and mfence to it) on M1"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0           | P1           ;
+ MOV W4,#1    | MOV W4,#1    ;
+ STR W4,[X1]  | STR W4,[X1]  ;
+ DMB ISH      | DMB ISH      ;
+ LDR W20,[X2] | LDR W20,[X2] ;
+exists (0:X20=0 /\ 1:X20=0)

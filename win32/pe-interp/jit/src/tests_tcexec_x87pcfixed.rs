@@ -32,8 +32,9 @@ extern "C" fn x87_default(op: u32, cw: u32, a: f64, b: f64) -> f64 {
 
 #[test]
 fn tc_x87_pc_fixed_directed_default() {
-    runtime::set_x87_pc(true);
-    let _serial = crate::tests_exec::serial();
+    // The interpreter and the harness honour PC = 24; the module's own force and helper below are
+    // the default's. Holds the test lock.
+    let _pc = crate::tests_exec::pc_scope(true);
     // tests_tcexec_x87win's tc_x87_window_directed_branch shape (no guest write, so the fixed
     // entry gets its PC = 24 copy).
     let (name, body) = case(

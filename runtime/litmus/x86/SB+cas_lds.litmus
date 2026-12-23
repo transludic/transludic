@@ -1,0 +1,9 @@
+X86_64 SB+cas_lds
+"Dekker reading the other flag with InterlockedCompareExchange(p,0,0); mapping x86: the guest: x86-TSO"
+{ }
+ P0                     | P1                     ;
+ movl $1,(x)            | movl $1,(y)            ;
+ movl $0,%eax           | movl $0,%eax           ;
+ movl $0,%edx           | movl $0,%edx           ;
+ lock cmpxchgl (y),%edx | lock cmpxchgl (x),%edx ;
+exists (0:rax=0 /\ 1:rax=0)

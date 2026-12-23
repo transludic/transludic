@@ -33,6 +33,7 @@
 //! control-word tests it emits).
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// The bits OR'd into the control word before its precision control is read: 0x200 (PC = 53)
 /// while PC = 24 is ignored (the default), 0 with THESEUS_X87_PC=1. Exported as
@@ -42,9 +43,37 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
 static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
 
 /// Whether precision control applies (THESEUS_X87_PC=1): set once at startup, before any code
-/// runs or is compiled (the JIT bakes it into its regions). Tests of PC = 24 set it on.
+/// runs or is compiled (the JIT bakes it into its regions). Tests use `x87_pc_scope` instead
+/// (theseus-jit's: its tests_exec::pc_scope, which holds its test lock too).
 pub fn set_x87_pc(on: bool) {
     PC_FORCE.store(if on { 0 } else { 0x200 }, Ordering::Relaxed);
+}
+
+/// Tests only: the force set to `on` (as `set_x87_pc`) until the scope is dropped, which puts the
+/// previous value back. The force is process-wide and cargo runs a binary's tests on parallel
+/// threads, so a scope holds a lock for its life: tests that set the force, or whose results
+/// depend on it, take one (before any other test lock) and never see another's value.
+#[doc(hidden)]
+pub fn x87_pc_scope(on: bool) -> X87PcScope {
+    static LOCK: Mutex<()> = Mutex::new(());
+    // A test that panicked in its scope poisons the lock; its value was put back on unwinding.
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = x87_pc_force();
+    set_x87_pc(on);
+    X87PcScope { prev, _lock: lock }
+}
+
+/// `x87_pc_scope`'s guard: dropping it restores the force, then frees the lock.
+#[doc(hidden)]
+pub struct X87PcScope {
+    prev: u16,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for X87PcScope {
+    fn drop(&mut self) {
+        PC_FORCE.store(self.prev, Ordering::Relaxed);
+    }
 }
 
 /// Whether precision control applies (`set_x87_pc`).

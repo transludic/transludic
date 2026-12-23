@@ -1,0 +1,9 @@
+AArch64 2+2W
+"two writers; mapping wasm-arm-tso: wasm with tso-atomic on ARM: every plain access an i32.atomic (ldar/stlr, assumed)"
+{ 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
+ P0           | P1           ;
+ MOV W4,#2    | MOV W4,#2    ;
+ STLR W4,[X1] | STLR W4,[X1] ;
+ MOV W4,#1    | MOV W4,#1    ;
+ STLR W4,[X2] | STLR W4,[X2] ;
+exists (x=2 /\ y=2)

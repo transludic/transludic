@@ -382,6 +382,11 @@ pub fn set_entry_hook(f: EntryHookFn) {
     ENTRY_HOOK.store(f as *mut (), Ordering::Relaxed);
 }
 
+/// Whether an entry hook is set.
+pub fn entry_hooked() -> bool {
+    !ENTRY_HOOK.load(Ordering::Relaxed).is_null()
+}
+
 /// Every address entered so far (process-wide), and how many.
 static ENTERED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
@@ -1341,6 +1346,8 @@ mod tests_real;
 mod tests_real_hlt;
 #[cfg(test)]
 mod tests_regs;
+#[cfg(test)]
+mod tests_retfw;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]

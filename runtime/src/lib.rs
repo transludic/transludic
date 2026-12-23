@@ -59,8 +59,8 @@ pub mod interp_api {
     /// The block hook (JIT spike): only with the interpreter.
     #[cfg(feature = "interp")]
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume,
-        resumed, set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, entry_hooked,
+        resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
@@ -119,10 +119,10 @@ pub use fpu::{
     ldmxcsr, set_faked,
 };
 pub use fpu_pc::{
-    NoticeFn, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw, set_x87_notice,
-    set_x87_pc, sqrt_slow, x87_add, x87_add_p, x87_cw_plain, x87_div, x87_div_p, x87_mul,
-    x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_sqrt, x87_sqrt_p, x87_sub,
-    x87_sub_p, x87_to_f32, x87_to_f32_p,
+    NoticeFn, X87PcScope, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw,
+    set_x87_notice, set_x87_pc, sqrt_slow, x87_add, x87_add_p, x87_cw_plain, x87_div, x87_div_p,
+    x87_mul, x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_pc_scope,
+    x87_sqrt, x87_sqrt_p, x87_sub, x87_sub_p, x87_to_f32, x87_to_f32_p,
 };
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
@@ -484,6 +484,9 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
         eprintln!("abi: call at {ip:#x} changed {changed:?}");
     }
 }
+
+#[cfg(test)]
+mod litmus_tests;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]

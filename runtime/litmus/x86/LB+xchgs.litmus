@@ -1,0 +1,8 @@
+X86_64 LB+xchgs
+"LB, stores by xchg; mapping x86: the guest: x86-TSO"
+{ }
+ P0             | P1             ;
+ movl (x),%ebx  | movl (y),%ebx  ;
+ movl $1,%ecx   | movl $1,%ecx   ;
+ xchgl %ecx,(y) | xchgl %ecx,(x) ;
+exists (0:rbx=1 /\ 1:rbx=1)

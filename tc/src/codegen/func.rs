@@ -2626,12 +2626,14 @@ impl<'a> CodeGen<'a> {
             }
             // irops: a far return in a Win32 program, to cs itself (Intel SDM vol. 2B RET):
             // eip popped, then the selector's dword. Another selector is a translation gap,
-            // whose interpreter step reports it (runtime interp_isa.rs retf_far).
+            // whose interpreter step reports it (runtime interp_isa.rs retf_far). 32-bit code
+            // only: a 64-bit function's regs is a Regs64 (no esp or cs, and pop32 takes Regs),
+            // so there a retf (o32 by default) stays a translation gap (2876).
             FlowControl::Return
                 if matches!(
                     last.iced.code(),
                     iced_x86::Code::Retfd | iced_x86::Code::Retfd_imm16
-                ) =>
+                ) && !long_mode() =>
             {
                 let n = if last.iced.op_count() == 1 {
                     last.iced.immediate16() as u32
