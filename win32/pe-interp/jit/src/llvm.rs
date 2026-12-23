@@ -1493,6 +1493,8 @@ impl Lx<'_> {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
         let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
             ", !prof !18"
+        } else if let Some(plan) = self.self_loop {
+            plan.branch_hint(self.bi, t)
         } else {
             ""
         };

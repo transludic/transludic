@@ -311,6 +311,7 @@ pub(super) struct SelfLoop {
     next: i32,
     multiple: bool,
     dead_flags: bool,
+    repeat: Option<(B, B, B)>,
 }
 
 // A full chunk takes a real call, never a synthetic trampoline exit.
@@ -349,6 +350,7 @@ pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<
                         next: c.exit.next as i32,
                         multiple: sites.len() > 1,
                         dead_flags,
+                        repeat: None,
                     });
                 }
                 // A return-only integer leaf cannot observe private depth.
@@ -371,10 +373,55 @@ pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<
     }
     // A redirected helper return can resume the one continuation
     // below. Leave several possible destinations to ordinary calls.
-    plan.filter(|p| !helper || !p.multiple)
+    let mut plan = plan.filter(|p| !helper || !p.multiple)?;
+    if !plan.multiple {
+        plan.repeat = inner_loop(r, plan.cont);
+    }
+    Some(plan)
+}
+
+// A loop containing a recursive call can exit at either the header
+// or the latch. Once RET itself has become a backedge, LLVM may put
+// the shared epilogue in the middle of the loop's ordinary path.
+fn inner_loop(r: &Region, cont: B) -> Option<(B, B, B)> {
+    let branches = |b: &Block| {
+        let Op::Br(Target::Block(fall)) = b.ops.last()? else {
+            return None;
+        };
+        b.ops.iter().find_map(|op| match op {
+            Op::BrIf(_, Target::Block(e)) => Some((e.to, fall.to)),
+            _ => None,
+        })
+    };
+    for (i, b) in r.blocks.iter().enumerate().skip(cont as usize) {
+        if let Some((head, exit)) = branches(b)
+            && head < cont
+            && exit as usize > i
+            && let Some((end, body)) = branches(&r.blocks[head as usize])
+            && end == exit
+            && body > head
+            && body < cont
+            && matches!(r.blocks[exit as usize].ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET)
+        {
+            return Some((head, i as B, exit));
+        }
+    }
+    None
 }
 
 impl SelfLoop {
+    pub(super) fn branch_hint(self, bi: usize, t: &Target) -> &'static str {
+        match (self.repeat, t) {
+            (Some((head, _, exit)), Target::Block(e)) if bi == head as usize && e.to == exit => {
+                ", !prof !18"
+            }
+            (Some((head, latch, _)), Target::Block(e)) if bi == latch as usize && e.to == head => {
+                ", !prof !{!\"branch_weights\", i32 16, i32 1}"
+            }
+            _ => "",
+        }
+    }
+
     pub(super) fn init(self, out: &mut String) {
         *out += "  %active = alloca i32, align 4
   %depth_off = load i64, ptr @tcir_depth_off
