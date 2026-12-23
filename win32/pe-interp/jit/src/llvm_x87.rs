@@ -1170,6 +1170,29 @@ fn fixed_barrier(op: &Op, prefixes: &BTreeMap<usize, DividePrefix>, bi: usize) -
             && prefixes.contains_key(&bi))
 }
 
+/// A counted spin at the end of a function still needs its ordinary
+/// counter and yield. Permit it as a barrier only if no branch can get
+/// back to the x87 work or reach a call from this point.
+fn integer_spin_suffix(r: &Region, i: usize) -> bool {
+    r.blocks[i..].iter().flat_map(|b| &b.ops).all(|op| match op {
+        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+            e.to as usize >= i && e.poll.is_none()
+        }
+        Op::Br(Target::Out(_))
+        | Op::BrIf(_, Target::Out(_))
+        | Op::Param(_)
+        | Op::Const(_)
+        | Op::Bin(..)
+        | Op::Eqz(_)
+        | Op::Popcnt(_)
+        | Op::Select(..)
+        | Op::Load { .. }
+        | Op::Store { .. }
+        | Op::Spin(false) => true,
+        _ => false,
+    })
+}
+
 fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
@@ -1188,6 +1211,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut callback = false;
     let mut predicted = 0;
     let mut forwarded_result = false;
+    let mut spin = false;
     let mut delta = None;
     let mut consistent = true;
     let mut divisors = BTreeMap::new();
@@ -1215,6 +1239,13 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // fnstsw observes the preceding compare and its pops. Keep it
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
+                Op::Spin(false)
+                    if j == 0 && !hints.is_empty() && r.blocks.len() <= 64
+                        && integer_spin_suffix(r, i) =>
+                {
+                    spin = true;
+                    None
+                }
                 // REP helpers update only the GPRs and guest memory.
                 Op::RepStr { .. } => None,
                 Op::DivError { .. }
@@ -1393,6 +1424,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         && r.blocks.len() <= 128;
     // Several conversions in straight-line code can reuse the same
     // private frame. Bound the number of return checks and the cold copy.
+    if spin && !forwarded_result {
+        return None;
+    }
     if forwarded_result
         && (callback || r.blocks.len() > 64 || calls > 12 || predicted < 2
             || windows < 2 || !needs_control)

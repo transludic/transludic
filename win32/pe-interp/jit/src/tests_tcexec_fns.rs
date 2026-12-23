@@ -9172,28 +9172,60 @@ fn tc_inline_two_x87_calls() {
 
 #[test]
 fn tc_inline_returned_x87_value() {
+    check_returned_x87(false);
+}
+
+#[test]
+fn tc_inline_returned_x87_spin() {
+    check_returned_x87(true);
+}
+
+fn check_returned_x87(spin: bool) {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const PRODUCER: u32 = HELPER + SPAN;
     const REDIRECT: u32 = DATA + 96;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    let caller = install_leaf(
-        &mut ctx,
-        CODE,
-        b(|a| {
-            a.fld1()?;
-            a.fstp(qword_ptr(DATA + 48))?;
-            a.call(PRODUCER as u64)?;
-            a.add(ebx, eax)?;
-            a.call(HELPER as u64)?;
-            a.add(ebx, eax)?;
-            a.fild(dword_ptr(DATA + 8))?;
-            a.fmul(qword_ptr(DATA + 16))?;
-            a.call(HELPER as u64)?;
-            a.add(ebx, eax)?;
-            a.ret()
-        }),
-    );
+    let body = b(move |a| {
+        a.fld1()?;
+        a.fstp(qword_ptr(DATA + 48))?;
+        a.call(PRODUCER as u64)?;
+        a.add(ebx, eax)?;
+        a.call(HELPER as u64)?;
+        a.add(ebx, eax)?;
+        a.fild(dword_ptr(DATA + 8))?;
+        a.fmul(qword_ptr(DATA + 16))?;
+        a.call(HELPER as u64)?;
+        a.add(ebx, eax)?;
+        if spin {
+            let mut again = a.create_label();
+            a.mov(ecx, 4097)?;
+            a.set_label(&mut again)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+        }
+        a.ret()
+    });
+    let caller = if spin {
+        let bytes = assemble(&body, CODE, "tc_inline_returned_x87_spin");
+        ctx.memory.bytes[CODE as usize..][..bytes.len()].copy_from_slice(&bytes);
+        let blocks = blocks_of(&bytes, CODE, &[]);
+        let head = blocks
+            .iter()
+            .find(|(_, b)| b[0].mnemonic() == iced_x86::Mnemonic::Dec)
+            .unwrap()
+            .0;
+        let refs = blocks
+            .iter()
+            .map(|(pc, b)| (*pc, &b[..]))
+            .collect::<Vec<_>>();
+        let form = front::tcfn::form(CODE, &refs)
+            .unwrap()
+            .with_spins([(head, false)].into());
+        front::tcfn::lower(&form).0
+    } else {
+        install_leaf(&mut ctx, CODE, body)
+    };
     // Keep the producer out of the inline set. It can change the CW
     // or return with two live values instead of one.
     install_leaf(
@@ -9212,17 +9244,42 @@ fn tc_inline_returned_x87_value() {
         }),
     );
     let leaf = install_conversion_leaf(&mut ctx, HELPER, REDIRECT);
-    let (ll, _) = llvm::module_tc_linked(
-        &caller,
-        &[(HELPER, &leaf)].into(),
-        &|pc| Some(format!("tcc_{pc:x}")),
-        false,
-        &Default::default(),
-    );
+    let emit = |r: &ir::Region| {
+        llvm::module_tc_linked(
+            r,
+            &[(HELPER, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    if spin {
+        // A genuine wait or a suffix needing x87 state cannot pass
+        // the integer-only suffix proof.
+        for wait in [false, true] {
+            let mut blocked = caller.clone();
+            let ops = &mut blocked
+                .blocks
+                .iter_mut()
+                .find(|b| matches!(b.ops.first(), Some(ir::Op::Spin(false))))
+                .unwrap()
+                .ops;
+            if wait {
+                ops[0] = ir::Op::Spin(true);
+            } else {
+                ops.insert(ops.len() - 1, ir::Op::LoadState(ir::S_FTOP));
+            }
+            ir::verify(&blocked).unwrap();
+            assert!(!emit(&blocked).contains("%leaf_regs"));
+        }
+    }
+    let ll = emit(&caller);
     let hot = ll.split("define internal").next().unwrap();
     let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
     assert_eq!(hot.matches(&private).count(), 2);
     assert_eq!(hot.matches("result_top = icmp eq").count(), 1);
+    assert_eq!(hot.contains("call void @tcir_spin()"), spin);
     let Some(m) = load(
         &ll,
         &stubs(&[PRODUCER].into()),
@@ -9234,6 +9291,7 @@ fn tc_inline_returned_x87_value() {
     for (limit, stop) in [(3, DONE), (2, HELPER), (3, REDIRECT)] {
         unsafe { *m.limit = limit };
         for (cw, extra) in [(0x027f, 0), (0x027f, 1), (0x067f, 0), (0x0f7f, 0)] {
+            unsafe { *m.spins = 0 };
             check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
                 ctx.cpu.fpu.st_top = 8;
                 ctx.cpu.fpu.control = 0x027f;
@@ -9244,6 +9302,7 @@ fn tc_inline_returned_x87_value() {
                 ctx.memory.write::<f64>(DATA + 16, 1.5);
                 ctx.memory.write::<u16>(DATA + 56, cw);
             });
+            assert_eq!(unsafe { *m.spins }, u32::from(spin && stop == DONE));
         }
     }
 }
