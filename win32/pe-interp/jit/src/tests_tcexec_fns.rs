@@ -9384,18 +9384,30 @@ fn install_conversion_leaf(ctx: &mut Context, helper: u32, redirect: u32) -> ir:
 #[test]
 fn tc_inline_two_x87_calls() {
     let _serial = crate::tests_exec::serial();
+    check_x87_conversion_loop(true);
+}
+
+#[test]
+fn tc_inline_x87_loop_call() {
+    let _serial = crate::tests_exec::serial();
+    check_x87_conversion_loop(false);
+}
+
+fn check_x87_conversion_loop(setup: bool) {
     const HELPER: u32 = CODE + SPAN;
     const REDIRECT: u32 = DATA + 96;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let caller = install_leaf(
         &mut ctx,
         CODE,
-        b(|a| {
+        b(move |a| {
             let mut again = a.create_label();
             a.fld1()?;
             a.fadd(qword_ptr(DATA))?;
-            a.call(HELPER as u64)?;
-            a.mov(ebx, eax)?;
+            if setup {
+                a.call(HELPER as u64)?;
+                a.mov(ebx, eax)?;
+            }
             a.set_label(&mut again)?;
             a.fild(dword_ptr(DATA + 8))?;
             a.fmul(qword_ptr(DATA + 16))?;
@@ -9403,6 +9415,9 @@ fn tc_inline_two_x87_calls() {
             a.add(ebx, eax)?;
             a.dec(ecx)?;
             a.jnz(again)?;
+            if !setup {
+                a.fstp(qword_ptr(DATA + 80))?;
+            }
             a.ret()
         }),
     );
@@ -9416,15 +9431,20 @@ fn tc_inline_two_x87_calls() {
     );
     let hot = ll.split("define internal").next().unwrap();
     let private = format!("(ptr %leaf_regs, ptr %mem, i32 {HELPER}");
-    assert_eq!(hot.matches(&private).count(), 2);
+    let calls = 1 + usize::from(setup);
+    assert_eq!(hot.matches(&private).count(), calls);
     assert_eq!(
         hot.matches("rest = tail call i64 @t_1000_windows").count(),
-        2
+        calls
     );
     let Some(m) = load(
         &ll,
         &stubs(&BTreeSet::new()),
-        "tc_inline_two_x87_calls",
+        if setup {
+            "tc_inline_two_x87_calls"
+        } else {
+            "tc_inline_x87_loop_call"
+        },
         &[CODE],
     ) else {
         return;

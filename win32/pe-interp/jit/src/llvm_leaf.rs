@@ -581,9 +581,17 @@ pub(super) fn select<'a>(
         }
         // A terminal window keeps its exact path in a cold function.
         // Byte stores carry temporary register and flag ops that fold away.
-        let math_loop = math_site
+        let arithmetic = math_site
             && (cost <= 96 || r.blocks.len() == 1 && x87win::byte_transfer(&r.blocks[0].ops))
             && x87win::arithmetic_leaf(r);
+        // A loop can pass ST(0) to a conversion leaf on each trip.
+        // Let a single call site reuse the same guarded private frame
+        // that a repeated target gets. Charge the ordinary clone budget.
+        let loop_pop = math_site
+            && cost <= 384
+            && vec_mask(caller) & TC_X87 != 0
+            && x87win::popping_leaf(r);
+        let math_loop = arithmetic || loop_pop;
         let single = chain && r.blocks.len() == 1;
         // A small scan can feed another loop (e.g. hash then probe).
         // Forward its live-outs even when the call precedes the loop.
