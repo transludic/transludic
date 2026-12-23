@@ -1355,10 +1355,15 @@ impl Lx<'_> {
         } else if self.move_loop == Some((to, self.bi as B)) {
             ", !llvm.loop !12"
         } else if to as usize == self.bi
-            && self
+            && (self
                 .loops
                 .get(self.bi)
                 .is_some_and(|plan| plan.as_ref().is_some_and(|p| p.unroll_bytes))
+                // In a private byte scan the next address is independent
+                // of the carried multiply. Keep the test after each load.
+                || self.integer_leaf
+                    && self.leaves.iter().any(|l| l.pc == self.r.pc)
+                    && ranges::byte_product(&self.r.blocks[self.bi], to))
         {
             ", !llvm.loop !10"
         } else {

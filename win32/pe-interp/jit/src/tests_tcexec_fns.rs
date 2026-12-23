@@ -4739,6 +4739,10 @@ fn tc_inline_byte_product() {
     assert!(ll.contains("define internal i64 @t_1200("));
     assert!(ll.contains("define internal i64 @t_1000_windows("));
     assert!(!other.contains("define internal i64 @t_1000_windows("));
+    let hint = "br label %b1, !llvm.loop !10";
+    assert!(ll.contains(hint));
+    assert!(!other.contains(hint));
+    assert!(!llvm::module_tc(&[&leaf], &|_| None).contains(hint));
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_byte_product", &[CODE]) else {
         return;
     };
