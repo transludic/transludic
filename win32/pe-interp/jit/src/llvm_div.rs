@@ -309,6 +309,9 @@ impl Lx<'_> {
         let low = self.val(b.q);
         let rem = self.val(b.rem);
         let (hi, lo, d) = (self.val(a.low), self.val(b.low), self.val(a.divisor));
+        // The successful first check proves a nonzero u32 divisor.
+        // With a zero high limb the quotient and remainder also fit in
+        // u32. Keep each pair together so one native DIV produces both.
         let _ = writeln!(
             self.body,
             "  %{name}h = zext i32 {hi} to i64
@@ -316,8 +319,26 @@ impl Lx<'_> {
   %{name}l = zext i32 {lo} to i64
   %{name}x = or i64 %{name}s, %{name}l
   %{name}d = zext i32 {d} to i64
-  %{name}q = udiv i64 %{name}x, %{name}d
-  %{name}r = urem i64 %{name}x, %{name}d
+  %{name}small = icmp ule i64 %{name}x, 4294967295
+  br i1 %{name}small, label %{name}short, label %{name}divide
+{name}short:
+  %{name}n = trunc i64 %{name}x to i32
+  %{name}d32 = trunc i64 %{name}d to i32
+  %{name}q32 = udiv i32 %{name}n, %{name}d32
+  %{name}r32 = urem i32 %{name}n, %{name}d32
+  %{name}shortq = zext i32 %{name}q32 to i64
+  %{name}shortr = zext i32 %{name}r32 to i64
+  br label %{name}done
+{name}divide:
+  %{name}bigq = udiv i64 %{name}x, %{name}d
+  %{name}bigr = urem i64 %{name}x, %{name}d
+  br label %{name}done"
+        );
+        self.label(format!("{name}done"));
+        let _ = writeln!(
+            self.body,
+            "  %{name}q = phi i64 [ %{name}shortq, %{name}short ], [ %{name}bigq, %{name}divide ]
+  %{name}r = phi i64 [ %{name}shortr, %{name}short ], [ %{name}bigr, %{name}divide ]
   %{name}up = lshr i64 %{name}q, 32
   %{name}high = trunc i64 %{name}up to i32
   {ok} = add i32 0, 1

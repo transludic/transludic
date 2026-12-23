@@ -1941,13 +1941,24 @@ fn tc_divide_wide_quotient() {
     check_ir(
         "tc_divide_wide_quotient",
         vec![fun("wide unsigned quotient", body, vec![])],
-        16,
-        &Hooks::none(),
+        32,
+        &Hooks {
+            prep: &|k, ctx| {
+                if k >= 16 {
+                    ctx.cpu.regs.eax = [0, 1][(k / 8) % 2];
+                    ctx.cpu.regs.ecx = [1, 3, 0x8000_0000, u32::MAX][k % 4];
+                    ctx.memory.write::<u32>(DATA, [0, u32::MAX][(k / 4) % 2]);
+                }
+            },
+            ..Hooks::none()
+        },
         false,
         |ll| {
             let (hot, cold) = ll.split_once("define internal").unwrap();
             assert_eq!(hot.matches("call i32 @tcir_divide_error").count(), 2);
-            assert!(hot.contains("wide") && hot.contains("q = udiv i64 %b"));
+            assert!(hot.contains("wide") && hot.contains("bigq = udiv i64 %b"));
+            assert!(hot.contains("small = icmp ule i64"));
+            assert!(hot.contains("q32 = udiv i32") && hot.contains("r32 = urem i32"));
             // Both the direct result and the handler continuation restore
             // EDI from the stack and commit the new frame register.
             assert_eq!(hot.matches("store i32 19088743,").count(), 2);
@@ -2237,6 +2248,8 @@ fn tc_divide_pair_product() {
         (7, 2, 1),
         (1, 0, 3),
         (0, 19, 10),
+        (0, u32::MAX, 1),
+        (0, u32::MAX - 1, u32::MAX),
         (u32::MAX, u32::MAX, u32::MAX - 1),
         (0x8000_0000, 1, 0x8000_0001),
         (1, 8, 0),
