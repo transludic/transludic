@@ -230,8 +230,10 @@ struct Lx<'a> {
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
-    /// Separate SSA names for the serial and parallel transfer loops.
-    transfer: Option<&'static str>,
+    /// Separate SSA names for the serial and parallel x87 loops.
+    loop_copy: Option<&'static str>,
+    /// (x87 read, low dword, high dword) in the serial copy only.
+    paired_words: Vec<(usize, V, V)>,
     /// Keep the original guest accesses on a loop with no scheduler check.
     preserve_accesses: bool,
     spill_slow: bool,
@@ -278,7 +280,7 @@ impl Lx<'_> {
             Some(Op::Const(c)) => format!("{}", *c as i32),
             // A whole-block fast loop has its own backedge and PHIs.
             Some(Op::Param(k)) if bi == self.bi && self.fast.len() == ops.len() => {
-                format!("%b{bi}_p{k}{}", self.transfer.unwrap_or("fast"))
+                format!("%b{bi}_p{k}{}", self.loop_copy.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
             Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
@@ -286,7 +288,7 @@ impl Lx<'_> {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
             _ if bi == self.bi && self.fast.contains(&(v as usize)) => {
-                format!("%b{bi}_v{v}{}", self.transfer.unwrap_or("fast"))
+                format!("%b{bi}_v{v}{}", self.loop_copy.unwrap_or("fast"))
             }
             _ => format!("%b{bi}_v{v}"),
         }
@@ -4045,7 +4047,8 @@ fn emit_with<'a>(
             vmask,
             fcwnote,
             fast: 0..0,
-            transfer: None,
+            loop_copy: None,
+            paired_words: Vec::new(),
             preserve_accesses: false,
             spill_slow: false,
             slow,

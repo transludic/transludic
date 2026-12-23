@@ -1524,6 +1524,67 @@ fn tc_balanced_x87_live_slots() {
 }
 
 #[test]
+fn tc_balanced_x87_dword_pairs() {
+    use crate::tests_tcexec_fns::STACK;
+    let (name, body) = case("two halves of a stack double", |a| {
+        let mut again = a.create_label();
+        a.fldcw(word_ptr(esi))?;
+        a.mov(ebp, esp)?;
+        a.mov(esp, ebx)?;
+        a.set_label(&mut again)?;
+        a.mov(eax, dword_ptr(esi + 8))?;
+        a.mov(dword_ptr(esp + 0x10000), eax)?;
+        a.mov(eax, dword_ptr(esi + 12))?;
+        a.mov(dword_ptr(esp + 0x10004), eax)?;
+        a.fld(qword_ptr(esp + 0x10000))?;
+        a.fadd(qword_ptr(esp + 0x10000))?;
+        a.fstp(qword_ptr(esp + 0x10010))?;
+        // A partial store straddles both words. An unknown destination
+        // may or may not alias either half on the next load.
+        a.mov(word_ptr(esp + 0x10003), 0x1234)?;
+        a.fld(qword_ptr(esp + 0x10000))?;
+        a.fstp(qword_ptr(edi))?;
+        a.mov(dword_ptr(esp + 0x10000), eax)?;
+        a.mov(dword_ptr(esp + 0x10004), eax)?;
+        a.mov(dword_ptr(edx), 0x40810000)?;
+        a.fld(qword_ptr(esp + 0x10000))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.fld(qword_ptr(esp + 0x10010))?;
+        a.fstp(qword_ptr(edi + 16))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.mov(esp, ebp)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_dword_pairs",
+        vec![fun(&name, body, vec![])],
+        48,
+        &Hooks {
+            prep: &|k, ctx| {
+                let base = if k / 2 % 2 == 0 { STACK - 128 } else { 0xfff0 };
+                ctx.cpu.regs.ebx = base.wrapping_sub(0x10000);
+                ctx.cpu.regs.edx = [base, base + 4, DATA + 32][k / 4 % 3];
+                ctx.cpu.regs.ecx = [1, 5][k / 12 % 2];
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<u16>(DATA, 0x027f);
+                ctx.memory.write::<u64>(
+                    DATA + 8,
+                    [(-1.25f64).to_bits(), 0x7ff0_0000_0000_0001][k / 24],
+                );
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(ll.matches("serialupper = shl i64").count(), 2);
+            assert!(ll.contains("stream6fits = icmp ule i64"));
+            assert!(ll.contains("load volatile double"));
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_slot_rotation() {
     let (name, body) = case("x87 slot rotation with serial and parallel guests", |a| {
         let mut again = a.create_label();

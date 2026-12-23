@@ -847,6 +847,44 @@ enum Slot {
     QuietOnRead,
 }
 
+// A double is often copied through two dword stores to stack temporaries.
+// Track only writes from this trip. An unknown destination can alias any
+// slot. The caller guards the ESP displacements and excludes other threads.
+fn paired_words(ops: &[Op]) -> Vec<(usize, V, V)> {
+    let mut words = BTreeMap::<i32, V>::new();
+    let mut pairs = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let (addr, size, word) = match *op {
+            Op::Store { addr, size, val } => (addr, size, Some(val)),
+            Op::X87(X87::StoreF64(a)) => (a, 8, None),
+            Op::X87(X87::LoadF64(a) | X87::Arith(_, _, FSrc::Mem64(a))) => {
+                if let Some((6, off)) = ranges::displacement(ops, a)
+                    && let Some(&lo) = words.get(&off)
+                    && let Some(&hi) = off.checked_add(4).and_then(|d| words.get(&d))
+                {
+                    pairs.push((i, lo, hi));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some((6, off)) = ranges::displacement(ops, addr) {
+            words.retain(|&d, _| {
+                i64::from(d) + 4 <= i64::from(off)
+                    || i64::from(d) >= i64::from(off) + i64::from(size)
+            });
+            if size == 4
+                && let Some(v) = word
+            {
+                words.insert(off, v);
+            }
+        } else {
+            words.clear();
+        }
+    }
+    pairs
+}
+
 impl Stack {
     fn operand(&mut self, lx: &mut Lx, k: u32) -> (String, Slot) {
         let i = self.delta + k as i32;
@@ -1104,10 +1142,16 @@ impl Lx<'_> {
         let top = self.window_guard(&w, &id);
         self.ops(0..ops.len(), None);
 
-        // A transfer can map the same guest slot to itself across a
-        // backedge. Only let LLVM cache that value during serial guest
-        // execution. Keep the TOP proof and stack PHIs in both copies.
-        if transfer {
+        // A transfer may cache a slot across the backedge. A split
+        // spill may bypass a guest load in the same iteration. Only
+        // do either when guest threads run serially. Keep the TOP proof
+        // and stack PHIs for parallel guests, with ordinary accesses.
+        let pairs = if transfer {
+            Vec::new()
+        } else {
+            paired_words(body)
+        };
+        if transfer || (pairs.len() >= 2 && ranges::stationary_stack(&self.r.blocks[bi], back)) {
             self.label(format!("{id}fast"));
             let _ = writeln!(
                 self.body,
@@ -1115,18 +1159,21 @@ impl Lx<'_> {
   %{id}turns = icmp eq i8 %{id}parallel, 0
   br i1 %{id}turns, label %{id}serialfast, label %{id}sharedfast, !prof !5"
             );
-            self.transfer = Some("shared");
-            self.balanced_body(&format!("{id}shared"), &top, &w, branch, true);
-            self.transfer = Some("serial");
-            self.balanced_body(&format!("{id}serial"), &top, &w, branch, false);
-            self.transfer = None;
+            self.loop_copy = Some("shared");
+            self.balanced_body(&id, &top, &w, branch, true);
+            self.loop_copy = Some("serial");
+            self.paired_words = pairs;
+            self.balanced_body(&id, &top, &w, branch, false);
+            self.paired_words.clear();
+            self.loop_copy = None;
         } else {
             self.balanced_body(&id, &top, &w, branch, integer || !tail.is_empty());
         }
         Some(())
     }
 
-    fn balanced_body(&mut self, id: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
+    fn balanced_body(&mut self, guard: &str, top: &str, w: &Window, branch: usize, preserve: bool) {
+        let id = &format!("{guard}{}", self.loop_copy.unwrap_or(""));
         let bi = self.bi;
         let ops = &self.r.blocks[bi].ops;
         let [
@@ -1148,16 +1195,17 @@ impl Lx<'_> {
                 .insert(k, (format!("%{id}live{k}"), Slot::Clean));
         }
         self.fast = 0..ops.len();
-        if self.transfer.is_some() || self.local_ranges(id, *cond, back).is_none() {
+        let check_ranges = self.loop_copy.is_none() || !self.paired_words.is_empty();
+        if !check_ranges || self.local_ranges(id, guard, *cond, back).is_none() {
             let _ = writeln!(self.body, "  br label %{id}body");
         }
         self.label(format!("{id}body"));
+        let suffix = self.loop_copy.unwrap_or("fast");
         for (k, &v) in back.args.iter().enumerate() {
             let next = self.val(v);
             let _ = writeln!(
                 self.body,
-                "  %b{bi}_p{k}{} = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]",
-                self.transfer.unwrap_or("fast")
+                "  %b{bi}_p{k}{suffix} = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
             );
         }
         let live_phis = self.body.len();
@@ -1165,7 +1213,7 @@ impl Lx<'_> {
             if self.linear_bases & (1 << k) != 0 {
                 let _ = writeln!(
                     self.body,
-                    "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k}fast to i64
+                    "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k}{suffix} to i64
   %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
                 );
             }
@@ -1558,6 +1606,21 @@ entry:
         match src {
             FSrc::St(k) => return st.get(self, k),
             FSrc::Mem64(a) => {
+                if self.linear_bases & (1 << 6) != 0
+                    && let Some(&(_, lo, hi)) =
+                        self.paired_words.iter().find(|&&(op, _, _)| op == i)
+                {
+                    let (lo, hi) = (self.val(lo), self.val(hi));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}lo = zext i32 {lo} to i64
+  {me}hi = zext i32 {hi} to i64
+  {me}upper = shl i64 {me}hi, 32
+  {me}bits = or i64 {me}lo, {me}upper
+  {me}src = bitcast i64 {me}bits to double"
+                    );
+                    return format!("{me}src");
+                }
                 if let Some(value) = self.forwarded_load(i) {
                     return value;
                 }

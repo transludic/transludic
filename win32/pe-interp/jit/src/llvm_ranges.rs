@@ -73,6 +73,11 @@ pub(super) fn stack_frame(b: &Block) -> bool {
     ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
 }
 
+/// Will local_ranges guard every ESP-relative access for the whole loop?
+pub(super) fn stationary_stack(b: &Block, back: &Edge) -> bool {
+    displacement(&b.ops, back.args[6]) == Some((6, 0)) && ranges(b).contains_key(&6)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Frame {
     Check { lo: i32, hi: i32 },
@@ -525,7 +530,13 @@ impl Lx<'_> {
     /// On a balanced x87 fast loop there is a preheader and an exact
     /// fallback in the same function. For a countdown, guard each
     /// advancing stream once, with the same biased span as check_loop_entry.
-    pub(super) fn local_ranges(&mut self, id: &str, cond: V, back: &Edge) -> Option<()> {
+    pub(super) fn local_ranges(
+        &mut self,
+        id: &str,
+        guard: &str,
+        cond: V,
+        back: &Edge,
+    ) -> Option<()> {
         let bi = self.bi;
         let block = &self.r.blocks[bi];
         let ops = &block.ops;
@@ -567,7 +578,7 @@ impl Lx<'_> {
         }
         let _ = writeln!(
             self.body,
-            "  br i1 {ok}, label %{id}body, label %{id}slow, !prof !5"
+            "  br i1 {ok}, label %{id}body, label %{guard}slow, !prof !5"
         );
         Some(())
     }
