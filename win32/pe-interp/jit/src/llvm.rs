@@ -207,6 +207,7 @@ struct Lx<'a> {
     integer_leaf: bool,
     /// A checked CDQ/IDIV operand shared by a loop body.
     divisor_source: Option<division::Checked>,
+    repeated_divisor: Option<u32>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
@@ -810,7 +811,7 @@ impl Lx<'_> {
                 let p = self.guest_ptr(addr, me, true);
                 let load = matches!(x, X87::LoadF64(_));
                 let vol = self.guest_volatile();
-                let src = if load {vol} else {""};
+                let src = if load { vol } else { "" };
                 let from = if load {
                     format!("{p}, align 1, !tbaa !4")
                 } else {
@@ -3374,6 +3375,9 @@ pub fn module_tc_linked(
         || cvt
         || chain
         || masks
+        || regions
+            .iter()
+            .any(|r| division::repeated_divisor(r).is_some())
         || ll.contains("@tcir_result32(")
         || ll.contains("@tcir_result4("))
     .then(|| emit(true));
@@ -4615,6 +4619,7 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
     };
+    let repeated_divisor = native_sse.then(|| division::repeated_divisor(r)).flatten();
     let lookup_loop = match mode {
         EntryMode::Primary(entry) if vmask == 0 => ranges::lookup_loop(r, entry),
         _ => None,
@@ -4683,6 +4688,7 @@ windows:"#,
             });
         let mut lx = Lx {
             integer_leaf,
+            repeated_divisor,
             divisor_source: divided.as_ref().and_then(|(source, copy)| {
                 (bi + 1 == copy.blocks.len()).then_some(division::Checked::Copy(*source))
             }),

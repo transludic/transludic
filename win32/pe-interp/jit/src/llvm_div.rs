@@ -44,7 +44,72 @@ pub(super) enum Checked {
     Input(u32),
 }
 
+/// A full-width positive multiplier costs a register on x86-64. Amortize
+/// it only across repeated IDIVs where rounding up at the shorter shift
+/// does not give the required error bound.
+pub(super) fn repeated_divisor(r: &Region) -> Option<u32> {
+    let mut prev = None;
+    for b in &r.blocks {
+        for op in &b.ops {
+            let Op::Div {
+                signed: true,
+                part: DivPart::Rem,
+                d,
+                ..
+            } = *op
+            else {
+                continue;
+            };
+            let Op::Const(d @ 3..=0x7fff_ffff) = b.ops[d as usize] else {
+                continue;
+            };
+            let high = 1u64 << d.ilog2();
+            let den = u64::from(d);
+            if d.is_power_of_two() || den - ((high << 31) % den) <= high {
+                continue;
+            }
+            if prev.replace(d) == Some(d) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 impl Lx<'_> {
+    /// For positive non-powers of two, m = ceil(2^p / d) is strictly
+    /// between 2^31 and 2^32. Its product with any signed dword fits i64.
+    /// The quotient error is strictly below 2^31 / 2^p < 1/d, so it
+    /// cannot cross an integer except at an exact negative multiple.
+    /// Arithmetic shift rounds down, and adding the input sign bit
+    /// therefore gives truncation toward zero even for exact multiples.
+    fn constant_div32(&mut self, me: &str, part: DivPart, x: &str, d: u32) {
+        if part == DivPart::Ok {
+            let _ = writeln!(self.body, "  {me} = add i32 0, 1");
+            return;
+        }
+        let shift = 32 + d.ilog2();
+        let m = (1u64 << shift).div_ceil(u64::from(d));
+        let _ = writeln!(
+            self.body,
+            "  {me}x = sext i32 {x} to i64
+  {me}prod = mul nsw i64 {me}x, {m}
+  {me}high = ashr i64 {me}prod, {shift}
+  {me}base = trunc i64 {me}high to i32
+  {me}sign = lshr i32 {x}, 31"
+        );
+        if part == DivPart::Quot {
+            let _ = writeln!(self.body, "  {me} = add i32 {me}base, {me}sign");
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}quot = add i32 {me}base, {me}sign
+  {me}scaled = mul i32 {me}quot, -{d}
+  {me} = add i32 {me}scaled, {x}"
+            );
+        }
+    }
+
     /// CDQ sign-extends the low half. The only quotient overflow is
     /// INT_MIN / -1. Never feed that pair or zero to sdiv or srem:
     /// on the exceptional path keep the old wrapped quotient and zero
@@ -66,6 +131,12 @@ impl Lx<'_> {
                 }
             };
             let _ = writeln!(self.body, "  {me} = {op} i32 {x}, {d}");
+            return;
+        }
+        if let Some(den) = self.repeated_divisor
+            && matches!(self.r.blocks[self.bi].ops[d as usize], Op::Const(n) if n == den)
+        {
+            self.constant_div32(me, part, &x, den);
             return;
         }
         let d = self.val(d);

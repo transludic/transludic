@@ -2182,6 +2182,63 @@ fn tc_divide_preserved_registers() {
 }
 
 #[test]
+fn tc_divide_repeated_positive() {
+    for (native, d, wide) in [
+        (true, 7i32, true),
+        (true, 255, true),
+        (true, 1021, true),
+        (true, 259200, true),
+        (true, 1_800_000_000, true),
+        (true, 32, false),
+        (true, 10, false),
+        (true, -7, false),
+        (false, 255, false),
+    ] {
+        let body = b(move |a| {
+            a.mov(ebx, eax)?;
+            a.mov(ecx, d)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(edi, eax)?;
+            a.mov(esi, edx)?;
+            a.lea(eax, ptr(ebx + 1))?;
+            a.mov(ecx, d)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.ret()
+        });
+        let largest = i32::MAX / d * d;
+        let xs = [
+            i32::MIN,
+            i32::MAX,
+            -largest,
+            largest,
+            -d - 1,
+            -d,
+            -d + 1,
+            -1,
+            0,
+            1,
+            d - 1,
+            d,
+            d + 1,
+        ];
+        check_target(
+            "tc_divide_repeated_positive",
+            [fun("two signed dividends", body, vec![])],
+            xs.len(),
+            &Hooks {
+                prep: &|k, ctx| ctx.cpu.regs.eax = xs[k] as u32,
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| assert_eq!(ll.contains("prod = mul nsw i64"), wide),
+        );
+    }
+}
+
+#[test]
 fn tc_divide_signed_constant() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     for (d, changed) in [
