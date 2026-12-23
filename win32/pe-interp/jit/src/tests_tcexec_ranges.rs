@@ -1041,3 +1041,90 @@ fn counted_x87_unrolled_inputs() {
         );
     }
 }
+
+#[test]
+fn fixed_stack_frame() {
+    use crate::tests_tcexec_fns::{CODE, SPAN, STACK};
+    for (name, split, call, start, slots) in [
+        ("affine_frame", false, false, 5, 5),
+        ("single_slot", false, false, 5, 1),
+        ("small_prologue", false, false, 1, 5),
+        ("different_esp", true, false, 5, 5),
+        ("callee_pops", false, true, 5, 5),
+    ] {
+        let (_, body) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            for i in 0..start {
+                a.fadd(qword_ptr(esp + 0x4000 + i * 8))?;
+            }
+            a.fstp(qword_ptr(edi))?;
+            if call {
+                a.call((CODE + SPAN) as u64)?;
+            }
+            a.sub(esp, 0x2000)?;
+            a.mov(ecx, 2)?;
+            a.test(eax, eax)?;
+            a.jz(again)?;
+            if split {
+                a.add(esp, 8)?;
+            } else {
+                a.inc(esi)?;
+            }
+            a.set_label(&mut again)?;
+            a.fld1()?;
+            for i in 0..slots {
+                a.fadd(qword_ptr(esp + 0x6000 + i * 8))?;
+            }
+            a.fstp(qword_ptr(edi + 8))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.mov(esp, ebx)?;
+            a.ret()
+        });
+        let callees = if call {
+            vec![case("pop one argument", |a| a.ret_1(8)).1]
+        } else {
+            vec![]
+        };
+        check_ir(
+            name,
+            vec![fun(name, body, callees)],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f][k / 4];
+                    ctx.cpu.regs.eax = (k % 2) as u32;
+                    ctx.cpu.regs.ebx = STACK;
+                    // The lower base wraps during SUB ESP. All guest
+                    // addresses, including the return slots, remain valid.
+                    ctx.cpu.regs.esp = [0x6000, 0x1000][k / 2 % 2];
+                    for j in 0..6u32 {
+                        let address = ctx.cpu.regs.esp + 0x4000 + j * 8;
+                        ctx.memory.write::<f64>(address, j as f64 + 0.5);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, slow) = ll
+                    .split_once("define internal i64 @t_1000_windows")
+                    .unwrap();
+                assert!(hot.contains("%primary = icmp eq i32 %pc_in"));
+                assert!(slow.contains("switch i32 %pc_in"));
+                assert!(!slow.contains("_base6fits"));
+                assert_eq!(
+                    hot.matches("_base6fits = icmp").count(),
+                    if split || call { 2 } else { 1 },
+                    "{name}"
+                );
+                assert_eq!(
+                    hot.contains("getelementptr i8, ptr %b0_base6, i64 -8192"),
+                    !split && !call
+                );
+            },
+        );
+    }
+}

@@ -215,6 +215,7 @@ struct Lx<'a> {
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     loops: &'a [Option<ranges::Loop>],
+    frame: Option<ranges::Frame>,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -3909,6 +3910,10 @@ fn emit_with<'a>(
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
+    let frames = match mode {
+        EntryMode::Fixed(plan, _) => ranges::frames(r, plan.entry, &loops),
+        _ => Vec::new(),
+    };
     let divided = match mode {
         EntryMode::Windows | EntryMode::Exact if tc.is_some() => division::loop_copy(r),
         _ => None,
@@ -3987,6 +3992,7 @@ fn emit_with<'a>(
             div_merges: &mut div_merges,
             linear_bases: 0,
             loops: &loops,
+            frame: frames.get(bi).copied().flatten(),
             native_sse,
             // Extra return blocks have a synthetic predecessor. Commit
             // every register there and let LLVM remove redundant stores.
