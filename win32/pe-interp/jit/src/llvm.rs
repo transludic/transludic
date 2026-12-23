@@ -198,6 +198,7 @@ struct Lx<'a> {
     native_stores: bool,
     native_sqrt: usize,
     native_branch_sqrt: bool,
+    native_sums: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
     /// The original loop block dominates its nonfaulting copy.
@@ -3312,6 +3313,7 @@ pub fn module_tc_linked(
                     x87win::store_chain(&b.ops)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
+                        || x87win::parallel_sums(&b.ops, i)
                 })
         });
     let native =
@@ -4632,6 +4634,7 @@ windows:"#,
             frame: frames.get(bi).copied().flatten(),
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
+            native_sums: native_sse && x87win::parallel_sums(ops, bi),
             native_stores: native_sse && x87win::store_chain(ops),
             native_branch_sqrt,
             native_sqrt: if native_sse {

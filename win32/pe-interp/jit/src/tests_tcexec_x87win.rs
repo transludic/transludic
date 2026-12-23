@@ -3042,3 +3042,82 @@ fn tc_x87_window_extrema() {
         );
     }
 }
+
+#[test]
+fn tc_x87_independent_sums() {
+    for (step, exact) in [(0, false), (8, false), (0, true)] {
+        let (name, body) = case("several sums carried through memory", move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.mov(ecx, 4)?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(esi))?;
+            a.fsub_2(st0, st1)?;
+            for i in 0..3 {
+                a.fld(st0)?;
+                if i == 0 {
+                    a.fabs()?;
+                } else {
+                    a.fmul_2(st0, st1)?;
+                }
+                a.fadd(qword_ptr(edi + 8 * i))?;
+                a.fstp(qword_ptr(edi + 8 * i))?;
+            }
+            a.fstp(st0)?;
+            a.add(esi, 8)?;
+            if step != 0 {
+                a.add(edi, step)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(st0)?;
+            a.ret()
+        });
+        let snan = f64::from_bits(0x7ff0_0000_0000_0012);
+        let qnan = f64::from_bits(0x7ff8_0000_0000_0700);
+        let pairs = [
+            (0.25, -1.75),
+            (1.0, -0.0),
+            (1.0, f64::from_bits(1)),
+            (snan, 2.0),
+            (0.0, snan),
+            (qnan, 4.0),
+            // Arithmetic can propagate either quiet payload when both
+            // operands are NaN. Use the same payload for bitwise checks.
+            (f64::from_bits(snan.to_bits() | (1 << 51)), snan),
+            (f64::INFINITY, -2.0),
+            (-1.0, f64::INFINITY),
+            (1.0, qnan),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_independent_sums",
+            vec![fun(&name, body, vec![])],
+            pairs.len() * 6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (x, y) = pairs[k / 6];
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    if k / 3 % 2 != 0 {
+                        ctx.cpu.regs.edi = DATA + 8;
+                    }
+                    for i in 0..4 {
+                        ctx.memory.write::<f64>(DATA + 8 * i, x);
+                    }
+                    for i in 0..6 {
+                        ctx.memory.write::<f64>(ctx.cpu.regs.edi + 8 * i, y);
+                    }
+                },
+                ..Hooks::none()
+            },
+            exact,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let native = step == 0 && !exact;
+                assert_eq!(hot.contains(r#"call double asm "addsd "#), native);
+                assert_eq!(hot.contains(r#"call double asm "subsd "#), native);
+            },
+        );
+    }
+}

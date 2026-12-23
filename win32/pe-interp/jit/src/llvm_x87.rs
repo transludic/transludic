@@ -103,6 +103,41 @@ fn accumulator_updates(ops: &[Op]) -> bool {
     false
 }
 
+// When several scalar sums are updated on every trip, keeping the sum in
+// the destination register avoids a copy and a separate quieting multiply
+// on each recurrence. Require distinct fields of one stationary base. This
+// selects instructions only. The guest loads and stores stay in order.
+fn sum_field(ops: &[Op], i: usize) -> Option<(u32, i32)> {
+    let Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(src))) = ops[i] else {
+        return None;
+    };
+    let Op::X87(X87::StoreF64(dst)) = following(ops, i).next()? else {
+        return None;
+    };
+    let slot = ranges::displacement(ops, src)?;
+    (ranges::displacement(ops, *dst) == Some(slot)).then_some(slot)
+}
+
+pub(super) fn parallel_sums(ops: &[Op], bi: usize) -> bool {
+    let Some(back) = ops.iter().find_map(|op| match op {
+        Op::BrIf(_, Target::Block(e)) if e.to as usize == bi => Some(e),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let mut fields = (0..ops.len()).filter_map(|i| sum_field(ops, i));
+    let Some((base, first)) = fields.next() else {
+        return false;
+    };
+    if ranges::displacement(ops, back.args[base as usize]) != Some((base, 0)) {
+        return false;
+    }
+    let mut others = fields.filter(|&(reg, off)| reg == base && off != first);
+    others
+        .next()
+        .is_some_and(|second| others.any(|field| field != second))
+}
+
 // Repeated memory arithmetic feeding a square root is a long latency
 // path. On x86-64, use the SSE2 operation itself to quiet the inputs,
 // keeping canonicalization multiplies out of the dependency chain.
@@ -2503,10 +2538,18 @@ entry:
                 if matches!(op, FOp::SubR | FOp::DivR) {
                     std::mem::swap(&mut a, &mut b);
                 }
+                // Chained updates already have a native lowering that keeps
+                // intermediate results available to their following uses.
+                let sums = self.native_sums && !self.native_stores;
+                let sum = sums && sum_field(&self.r.blocks[self.bi].ops, i).is_some();
+                let difference = sums
+                    && op == FOp::Sub
+                    && matches!(src, FSrc::St(_))
+                    && state == Slot::QuietOnRead;
                 // After the intermediate stores have been removed, the
                 // final FSTP feeds the next trip. Let ADDSD quiet its own
                 // result instead of adding a multiply to that dependency.
-                let sum = self.native_sse
+                let reduction = self.native_sse
                     && state == Slot::QuietOnRead
                     && op == FOp::Add
                     && matches!(src, FSrc::St(1))
@@ -2528,7 +2571,7 @@ entry:
                             && matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
                     } else {
                         d == 0
-                            && (self.native_branch_sqrt || self.native_stores || sum)
+                            && (self.native_branch_sqrt || self.native_stores || reduction)
                             && matches!(
                                 following(&self.r.blocks[self.bi].ops, i).next(),
                                 Some(Op::X87(X87::StoreF64(_)))
@@ -2536,8 +2579,16 @@ entry:
                     };
                 if st.directed.is_none()
                     && !st.guard_nan
-                    && ((d == 0 && (sqrt_input || duplicate)) || stored)
+                    && ((d == 0 && (sqrt_input || duplicate || sum || difference)) || stored)
                 {
+                    if sum {
+                        // Commute this addition so the accumulated value stays
+                        // in its register on the loop backedge. In default
+                        // f64 mode either NaN may supply the quiet result's
+                        // payload and sign when both operands are NaNs
+                        // (see runtime/src/sse.rs).
+                        std::mem::swap(&mut a, &mut b);
+                    }
                     // Plain fmul may return an unquieted SNaN for x * 1.
                     // SSE2 always quiets it, so the following store and
                     // arithmetic need no separate canonicalize operation.
