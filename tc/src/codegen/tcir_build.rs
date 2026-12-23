@@ -1,7 +1,7 @@
 // Written by tc (IR mode) from tc/src/codegen/tcir_build.rs, verbatim; edit it there.
 //
 // The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
-// rustup's llvm-tools (`opt -O2 | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
+// rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
 // also enable SSE4 rounding and integer bit operations in translated functions.
@@ -78,7 +78,17 @@ impl Config {
         ) {
             llc_args.push("-fixup-byte-word-insts=false".into());
         }
-        let mut opt_args = vec!["-O2".to_string(), format!("-mtriple={triple}")];
+        // A compare can feed both a branch and the packed flags of a
+        // later call. After O2 the latter use often lives in a PHI at a
+        // join. Split critical edges so sink can put parity and the other
+        // flag calculations on just the edge that needs them. Fold back
+        // the empty splits. Keep this to the target measured so far.
+        let pipeline = if target.starts_with("x86_64-") {
+            "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)"
+        } else {
+            "-O2"
+        };
+        let mut opt_args = vec![pipeline.to_string(), format!("-mtriple={triple}")];
         if target.starts_with("x86_64-") {
             // Use the deployment target exposed by Cargo, even for local builds.
             // Keep a stable order for the cache. Only pass known LLVM spellings
@@ -254,7 +264,7 @@ impl Cache {
     }
 }
 
-/// `opt -O2 <ll> | llc <llc_args> -o <obj>`.
+/// `opt <opt_args> <ll> | llc <llc_args> -o <obj>`.
 fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path) {
     let _ = std::fs::remove_file(obj);
     let mut opt = Command::new(bin.join("opt"))
