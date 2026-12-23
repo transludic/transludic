@@ -2229,7 +2229,7 @@ entry:
                 // In default f64 mode the payload of a NaN result is
                 // chosen by the host. Quiet it when it becomes visible,
                 // keeping the extra operation off the FLD dependency chain.
-                let (mut a, state) = st.operand(self, d);
+                let (mut a, mut state) = st.operand(self, d);
                 let ins = match op {
                     FOp::Add => "fadd",
                     FOp::Sub | FOp::SubR => "fsub",
@@ -2264,6 +2264,25 @@ entry:
                     // observation. A second FLD need not be quieted just
                     // to feed it. Its own slot still carries that check.
                     FSrc::St(k) if state == Slot::QuietOnRead => st.operand(self, k).0,
+                    // FADDP can carry an FLD's deferred quieting into an
+                    // accumulator. Keep the original obligation on ST(0)
+                    // too, since the popped slot can be observed on exit.
+                    FSrc::St(0)
+                        if d != 0
+                            && op == FOp::Add
+                            && st.directed.is_none()
+                            && !st.guard_nan
+                            && matches!(
+                                following(&self.r.blocks[self.bi].ops, i).next(),
+                                Some(Op::X87(X87::Pop))
+                            ) =>
+                    {
+                        let (term, pending) = st.operand(self, 0);
+                        if pending == Slot::QuietOnRead {
+                            state = pending;
+                        }
+                        term
+                    }
                     _ => self.fast_src(st, src, me, i),
                 };
                 if matches!(op, FOp::SubR | FOp::DivR) {

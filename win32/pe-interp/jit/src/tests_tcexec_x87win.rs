@@ -2558,6 +2558,56 @@ fn tc_x87_deferred_fld() {
 }
 
 #[test]
+fn tc_x87_deferred_accumulator() {
+    let (name, body) = case("carry quieting across a stack reduction", |a| {
+        a.fld1()?;
+        for off in [0, 8, 16, 24] {
+            a.fld(qword_ptr(esi + off))?;
+            a.faddp(st1, st0)?;
+        }
+        a.fst(qword_ptr(edi))?;
+        a.ret()
+    });
+    let inputs = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff0_1111_2222_3333,
+        0x7ff8_5555_6666_7777,
+        (-0.0f64).to_bits(),
+        f64::INFINITY.to_bits(),
+        1,
+        0.25f64.to_bits(),
+    ];
+    check_ir(
+        "tc_x87_deferred_accumulator",
+        vec![fun(&name, body, vec![])],
+        inputs.len() * 16,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 1][k % 2];
+                ctx.cpu.fpu.control = [0x027f, 0x007f][k / 2 % 2];
+                for i in 0..4 {
+                    let bits = if i == k / 4 % 4 {
+                        inputs[k / 16]
+                    } else {
+                        1.5f64.to_bits()
+                    };
+                    ctx.memory.write::<u64>(DATA + i as u32 * 8, bits);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            let (chain, rest) = hot.rsplit_once("fadd double").unwrap();
+            assert_eq!(chain.matches("fadd double").count(), 3);
+            assert!(!chain.contains("call double @llvm.canonicalize.f64"));
+            assert!(rest.contains("call double @llvm.canonicalize.f64"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_deferred_second_register() {
     let (name, body) = case("second FLD feeding a multiply and pop", |a| {
         a.fld(qword_ptr(esi))?;
