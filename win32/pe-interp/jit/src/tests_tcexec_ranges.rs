@@ -1228,7 +1228,16 @@ fn counted_x87_scalar_store() {
         });
         // Alias either stream, including one byte in its final element.
         // Each shape runs with and without the scheduler guard.
-        let offsets = [size, 0x100 + 3 * size, 12 * size - 1, 0x100 + 12 * size];
+        let offsets = [
+            size,
+            12 * size - 1,
+            12 * size,
+            0x100 - size,
+            0x101 - size,
+            0x100 + 3 * size,
+            0x100 + 12 * size - 1,
+            0x100 + 12 * size,
+        ];
         check_fixed(
             name,
             fun(name, code, vec![]),
@@ -1252,6 +1261,10 @@ fn counted_x87_scalar_store() {
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(copies(hot, "range"), usize::from(!reread));
+                assert_eq!(
+                    hot.matches("apart = icmp ugt i64").count(),
+                    if reread { 0 } else { 2 }
+                );
                 assert!(!hot.contains("_held = load"));
                 let stores = hot
                     .lines()
