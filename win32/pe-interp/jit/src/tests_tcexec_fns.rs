@@ -8801,3 +8801,130 @@ run:
         }
     }
 }
+
+#[test]
+fn tc_x87_register_divisor() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let body = b(|a| {
+        let mut again = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        a.inc(dword_ptr(esi + 60))?;
+        for j in 0..2i32 {
+            a.mov(eax, dword_ptr(esi + 4 * j))?;
+            a.cdq()?;
+            a.idiv(ebx)?;
+            a.mov(dword_ptr(esi + 16), edx)?;
+            a.fild(dword_ptr(esi + 16))?;
+            a.fadd_2(st0, st1)?;
+            a.fstp(qword_ptr(esi + 24 + 8 * j))?;
+        }
+        a.dec(ebx)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fstp(qword_ptr(esi + 40))?;
+        a.ret()
+    });
+    for (k, byte) in assemble(&body, CODE, "tc_x87_register_divisor")
+        .into_iter()
+        .enumerate()
+    {
+        ctx.memory.write::<u8>(CODE + k as u32, byte);
+    }
+    let region = lower_leaf(CODE, body);
+    let emit = |r| llvm::module_tc_target(&[r], &|_| None, false, false);
+    let ll = emit(&region);
+    let (hot, cold) = ll.split_once("define internal").unwrap();
+    assert_eq!(hot.matches("_idiv_biased = ").count(), 1);
+    assert!(!hot.contains("call i32 @tcir_divide_error"));
+    assert_eq!(cold.matches("call i32 @tcir_divide_error").count(), 2);
+    let mut missing = region.clone();
+    let side = region.blocks[1].pc;
+    missing.entries.retain(|&(pc, _)| pc != side);
+    assert!(!emit(&missing).contains("_idiv_biased"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_x87_register_divisor",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (mode, divisor, stop) in [
+        (DivMode::Default, 3, DONE),
+        (DivMode::Default, -3, DONE),
+        (DivMode::Default, i32::MIN, DONE),
+        (DivMode::Resume, 0, DONE),
+        (DivMode::Resume, -1, DONE), // INT_MIN / -1 in the second divide.
+        (DivMode::Resume, 1, DONE),  // Zero on the second trip.
+        (DivMode::Push, 0, DONE),
+        (DivMode::Unwind(DATA), -1, DATA),
+    ] {
+        for (pc, cw) in [(CODE, 0x027f), (CODE, 0x0f7f), (side, 0x027f)] {
+            for parallel in [0, 1] {
+                unsafe { *m.parallel = parallel };
+                let reset = |ctx: &mut Context| {
+                    init(ctx, 0);
+                    ctx.depth = 3;
+                    ctx.unwinding = false;
+                    ctx.cpu.fpu.control = cw;
+                    ctx.cpu.fpu.st_top = 8;
+                    if pc == side {
+                        ctx.cpu.fpu.push(1.0);
+                    }
+                    ctx.cpu.regs.ebx = divisor as u32;
+                    ctx.cpu.regs.ecx = 2;
+                    ctx.memory.write::<i32>(DATA, -25);
+                    ctx.memory.write::<i32>(DATA + 4, i32::MIN);
+                };
+                reset(&mut ctx);
+                let calls = with_div_mode(mode, || {
+                    assert_eq!(runtime::tcir::enter(&mut ctx, pc, CODE, m.fns[0]), stop);
+                });
+                assert_eq!((ctx.depth, ctx.unwinding), (3, stop != DONE));
+                let got = out(&ctx, stop);
+                reset(&mut ctx);
+                let expected = with_div_mode(mode, || {
+                    assert_eq!(interp_until(&mut ctx, pc, 1000, Some(stop)).unwrap(), stop);
+                });
+                assert_eq!(calls, expected);
+                let bad = diff(&got, &out(&ctx, stop), !0);
+                assert!(bad.is_empty(), "{mode:?} {divisor} {pc:x} {cw:x}: {bad:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tc_x87_divisor_eligibility() {
+    for change in 0..4 {
+        let body = b(move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            a.cdq()?;
+            a.idiv(ebx)?;
+            a.fadd(qword_ptr(esi))?;
+            a.cdq()?;
+            match change {
+                0 => a.idiv(ebx)?,
+                1 => a.idiv(ebp)?,
+                2 => a.idiv(dword_ptr(esi))?,
+                _ => {
+                    a.inc(eax)?;
+                    a.idiv(ebx)?;
+                }
+            }
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(st0)?;
+            a.ret()
+        });
+        let region = lower_leaf(CODE, body);
+        let emit = |exact| llvm::module_tc_target(&[&region], &|_| None, exact, false);
+        assert_eq!(emit(false).contains("_idiv_biased"), change == 0);
+        assert!(!emit(true).contains("_idiv_biased"));
+    }
+}

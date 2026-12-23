@@ -1119,17 +1119,7 @@ impl Lx<'_> {
                 "  br i1 {ok}, label %b{bi}_linear, label %b{bi}_wrap, !prof !5"
             );
             self.label(format!("b{bi}_wrap"));
-            for k in 0..NP as u32 {
-                if self.dirty & (1 << k) != 0 {
-                    self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
-                }
-            }
-            vec_copy(&mut self.body, self.vmask, false, &format!("wrap{bi}"));
-            let _ = writeln!(
-                self.body,
-                "  %b{bi}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %b{bi}_resume",
-                self.r.pc, b.pc
-            );
+            self.resume_block(&format!("b{bi}"), &format!("wrap{bi}"));
             self.label(format!("b{bi}_linear"));
             if let Some(Frame::Check {
                 lo,
@@ -1149,6 +1139,22 @@ impl Lx<'_> {
         for &k in ranges.keys() {
             self.linear_base(k);
         }
+    }
+
+    pub(super) fn resume_block(&mut self, name: &str, tag: &str) {
+        let bi = self.bi;
+        let b = &self.r.blocks[bi];
+        for k in 0..NP as u32 {
+            if self.dirty & (1 << k) != 0 {
+                self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
+            }
+        }
+        vec_copy(&mut self.body, self.vmask, false, tag);
+        let _ = writeln!(
+            self.body,
+            "  %{name}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
+            self.r.pc, b.pc
+        );
     }
 
     fn linear_base(&mut self, k: u32) {

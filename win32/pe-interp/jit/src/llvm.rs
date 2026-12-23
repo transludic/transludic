@@ -202,8 +202,8 @@ struct Lx<'a> {
     native_sums: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
-    /// The original loop block dominates its nonfaulting copy.
-    divisor_source: Option<usize>,
+    /// A checked CDQ/IDIV operand shared by a loop body.
+    divisor_source: Option<division::Checked>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
@@ -4607,9 +4607,9 @@ windows:"#,
             });
         let mut lx = Lx {
             integer_leaf,
-            divisor_source: divided
-                .as_ref()
-                .and_then(|(source, copy)| (bi + 1 == copy.blocks.len()).then_some(*source)),
+            divisor_source: divided.as_ref().and_then(|(source, copy)| {
+                (bi + 1 == copy.blocks.len()).then_some(division::Checked::Copy(*source))
+            }),
             reusable: &reusable,
             copy_flags: None,
             private_regs: guarded_regs,

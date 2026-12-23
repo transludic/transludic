@@ -745,6 +745,7 @@ pub(super) struct Fixed {
     /// Net TOP change if every return under this plan agrees.
     delta: Option<i32>,
     resume: Vec<Vec<B>>,
+    divisors: BTreeMap<usize, u32>,
     lower: i32,
     upper: i32,
 }
@@ -916,6 +917,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut predicted = 0;
     let mut delta = None;
     let mut consistent = true;
+    let mut divisors = BTreeMap::new();
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
         let mut top = tops[i]?;
@@ -942,8 +944,14 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // REP helpers update only the GPRs and guest memory.
                 Op::RepStr { .. } => None,
                 Op::DivError { .. }
-                    if !hints.is_empty()
-                        && *division.get_or_insert_with(|| divide_resume(r, ops)) =>
+                    if *division.get_or_insert_with(|| {
+                        if let Some(k) = division::x87_divisor(r, i) {
+                            divisors.insert(i, k);
+                            true
+                        } else {
+                            !hints.is_empty() && divide_resume(r, ops)
+                        }
+                    }) =>
                 {
                     None
                 }
@@ -1023,6 +1031,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 }
             }
         }
+    }
+    if !divisors.is_empty() && (calls != 0 || !resume.is_empty() || r.blocks.len() > 64) {
+        return None;
     }
     // A call can move TOP. Only specialize loops using absolute slots,
     // where call_tc rechecks the expected depth. Avoid cloning large
@@ -1143,6 +1154,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             Vec::new()
         },
         resume,
+        divisors,
         delta: if consistent && calls == 0 {
             delta
         } else {
@@ -1437,8 +1449,25 @@ impl Lx<'_> {
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
     pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: Option<Precision>) {
+        let bi = self.bi;
+        let source = self.ordinary_source().unwrap_or(bi);
+        if let Some(k) = plan.divisors.get(&source) {
+            // A sign-extended dividend can fault only for divisors 0 or
+            // -1. Resume the full block before the first guest access.
+            let name = format!("b{bi}_idiv");
+            let _ = writeln!(
+                self.body,
+                "  %{name}_biased = add i32 %b{bi}_p{k}, 1
+  %{name}_ok = icmp ugt i32 %{name}_biased, 1
+  br i1 %{name}_ok, label %{name}_safe, label %{name}_retry, !prof !5"
+            );
+            self.label(format!("{name}_retry"));
+            self.resume_block(&name, &name);
+            self.label(format!("{name}_safe"));
+            self.divisor_source = Some(division::Checked::Input(*k));
+        }
         self.check_displacements();
-        if plan.resume.is_empty() && self.spill_loop().is_some() {
+        if plan.resume.is_empty() && self.divisor_source.is_none() && self.spill_loop().is_some() {
             return;
         }
         if let Some(ranges::Frame::Offset {
@@ -1486,7 +1515,9 @@ impl Lx<'_> {
             Op::DivError { bad, .. } => Some(*bad),
             _ => None,
         });
-        if let Some(first) = errors.next() {
+        if self.divisor_source.is_none()
+            && let Some(first) = errors.next()
+        {
             debug_assert!(divide_resume(self.r, ops));
             let [body @ .., Op::Br(Target::Block(edge))] = ops.as_slice() else {
                 unreachable!()
@@ -1539,7 +1570,9 @@ impl Lx<'_> {
             let initial = top;
             top = stack.delta;
             stack.flush(self, origin, initial);
-            if let Some((first, call)) = deferred {
+            if matches!(op, Op::DivError { .. }) {
+                debug_assert!(plan.divisors.contains_key(&source));
+            } else if let Some((first, call)) = deferred {
                 let name = self.val(i as V);
                 self.copy_flags = Some(first as V);
                 self.call_tc(call, &name);

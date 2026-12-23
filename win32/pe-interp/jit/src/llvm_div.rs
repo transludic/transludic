@@ -38,6 +38,12 @@ pub(super) fn resumed_registers(block: &Block, index: usize) -> u32 {
     clean
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Checked {
+    Copy(usize),
+    Input(u32),
+}
+
 impl Lx<'_> {
     /// CDQ sign-extends the low half. The only quotient overflow is
     /// INT_MIN / -1. Never feed that pair or zero to sdiv or srem:
@@ -46,12 +52,18 @@ impl Lx<'_> {
     pub(super) fn signed_div32(&mut self, me: &str, part: DivPart, lo: V, d: V) {
         let x = self.val(lo);
         if let Some(source) = self.divisor_source {
-            // Use exactly the SSA value tested on entry to the copy.
-            let d = self.val_at(source, d);
+            // Use exactly the SSA value tested on the dominating edge.
+            let d = match source {
+                Checked::Copy(block) => self.val_at(block, d),
+                Checked::Input(k) => format!("%b{}_p{k}", self.bi),
+            };
             let op = match part {
                 DivPart::Quot => "sdiv",
                 DivPart::Rem => "srem",
-                DivPart::Ok => unreachable!("loop_copy replaced the fault predicate"),
+                DivPart::Ok => {
+                    let _ = writeln!(self.body, "  {me} = add i32 0, 1");
+                    return;
+                }
             };
             let _ = writeln!(self.body, "  {me} = {op} i32 {x}, {d}");
             return;
@@ -373,6 +385,67 @@ impl Lx<'_> {
         self.ops(a.fault..ops.len(), None);
         Some(())
     }
+}
+
+/// All divide errors in a mixed x87 self-loop can be excluded together
+/// when their predicates test CDQ/IDIV with the same incoming register.
+/// Follow only success arms whose earlier errors have already been proved
+/// impossible. A guest load is never a substitute for the register.
+pub(super) fn x87_divisor(r: &Region, i: usize) -> Option<u32> {
+    let b = &r.blocks[i];
+    let ops = &b.ops;
+    if r.split
+        || r.slots != 0
+        || !r.entries.contains(&(b.pc, i as B))
+        || !ops.iter().any(|op| matches!(op, Op::X87(_)))
+        || !ops
+            .iter()
+            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == i))
+    {
+        return None;
+    }
+    let mut divisor = None;
+    let mut flags = Vec::new();
+    for op in ops {
+        match *op {
+            Op::Div {
+                signed, hi, lo, d, ..
+            } => {
+                let Op::Bin(Bin::ShrS, x, n) = ops[hi as usize] else {
+                    return None;
+                };
+                let Op::Param(k) = ops[normal(ops, d, &flags) as usize] else {
+                    return None;
+                };
+                if !signed
+                    || x != lo
+                    || !matches!(ops[n as usize], Op::Const(31))
+                    || *divisor.get_or_insert(k) != k
+                {
+                    return None;
+                }
+            }
+            Op::DivError { bad, op, .. } => {
+                let Op::Eqz(ok) = ops[bad as usize] else {
+                    return None;
+                };
+                if op != 0x104
+                    || !matches!(
+                        ops[ok as usize],
+                        Op::Div {
+                            part: DivPart::Ok,
+                            ..
+                        }
+                    )
+                {
+                    return None;
+                }
+                flags.push(bad);
+            }
+            _ => {}
+        }
+    }
+    divisor
 }
 
 /// A read-only self-loop can keep its divide-error edges outside the
