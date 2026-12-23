@@ -326,7 +326,7 @@ pub enum Op {
     /// The base address wraps at 32 bits once, before accessing any lane.
     /// Load128 returns dword 0, with the rest read through PackedLane. tc only.
     Load128(V),
-    /// Eight bytes at the address as one access (movlps, movhps, movsd, their pd forms): dword
+    /// Eight bytes at the address as one access (movq, movlps, movhps, movsd, their pd forms): dword
     /// 0, with dword 1 read through PackedLane. tc only.
     Load64(V),
     /// One unaligned eight-byte store at the wrapped base address, low dword first.

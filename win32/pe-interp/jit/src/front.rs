@@ -3415,6 +3415,12 @@ impl Fe<'_> {
             }
             // movntq: a store as movq's (the hint is no-op in the model).
             Movq_mm_mmm64 | Movq_mmm64_mm | Movq_xmm_xmmm64 | Movq_xmmm64_xmm | Movntq_m64_mm => {
+                if i.op1_kind() == OpKind::Memory
+                    && let Some(lanes) = self.load64(addr.expect("memory operand"))
+                {
+                    put(self, &lanes);
+                    return;
+                }
                 let (lo, hi) = (get(self, 1, 0), get(self, 1, 1));
                 if i.op0_kind() == OpKind::Memory {
                     let a = addr.expect("memory operand");

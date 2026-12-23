@@ -1472,6 +1472,15 @@ fn load64_cases() -> Vec<(String, Asm)> {
             a.movups(xmmword_ptr(edi + 0xa0), xmm4)?;
             a.ret()
         }),
+        case("movq unaligned and forwarded loads", |a| {
+            a.movq(xmm0, qword_ptr(edi + 3))?;
+            a.movq(mm0, qword_ptr(edi + 13))?;
+            a.mov(dword_ptr(edi + 7), 0x7fc0_1234u32)?;
+            a.movq(xmm1, qword_ptr(edi + 3))?;
+            a.mov(dword_ptr(edi + 13), 0xffff_1234u32)?;
+            a.movq(mm1, qword_ptr(edi + 13))?;
+            a.ret()
+        }),
         case("load64 after stores", |a| {
             a.mov(eax, 0x1234_5678u32)?;
             a.movd(xmm7, eax)?;
@@ -1507,8 +1516,8 @@ fn tc_simd_load64() {
             false,
             native,
             |ll| {
-                // The five of the first function and the one after the 16-byte store.
-                assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 6);
+                // Five half-register loads, two MOVQs and one after the 16-byte store.
+                assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 8);
             },
         );
     }
