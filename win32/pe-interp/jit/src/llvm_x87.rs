@@ -861,7 +861,12 @@ impl Lx<'_> {
                         | Op::X87(
                             X87::LoadF64(_)
                                 | X87::StoreF64(_)
-                                | X87::Arith(_, _, FSrc::Mem64(_))
+                                | X87::PushF32(_)
+                                | X87::St0F32
+                                | X87::PushSt(_)
+                                | X87::SetSt(_)
+                                | X87::Xch(_)
+                                | X87::Arith(_, _, FSrc::Mem64(_) | FSrc::F32(_) | FSrc::St(_))
                                 | X87::Pop
                         )
                 )

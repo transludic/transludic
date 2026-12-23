@@ -1366,3 +1366,52 @@ fn codexrev4_comparison_recursive_top() {
         },
     );
 }
+
+#[test]
+fn tc_balanced_x87_registers() {
+    let (name, body) = case("register and f32 operands in a balanced loop", |a| {
+        let mut again = a.create_label();
+        a.xor(edx, edx)?;
+        a.div(ebx)?;
+        a.set_label(&mut again)?;
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fld(st0)?;
+        a.fsub(qword_ptr(edi))?;
+        a.fxch(st0, st1)?;
+        a.faddp(st1, st0)?;
+        a.fst(qword_ptr(edi + 16))?;
+        a.fld(dword_ptr(esi + 8))?;
+        a.fst(st1)?;
+        a.faddp(st1, st0)?;
+        a.fstp(dword_ptr(edi + 8))?;
+        a.add(esi, 4)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_registers",
+        vec![fun(&name, body, vec![])],
+        18,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 5][k % 2];
+                ctx.cpu.regs.ebx = 3;
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 2 % 3];
+                ctx.cpu.fpu.st_top = [8, 3, 0][k / 6];
+                for j in 0..8 {
+                    ctx.memory.write::<f32>(DATA + 4 * j, 1.2 + j as f32);
+                }
+                ctx.memory.write::<f64>(ctx.cpu.regs.edi, 2.5);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("x87loop"));
+            assert!(ll.contains("_p1fast = phi i32"));
+        },
+    );
+}
