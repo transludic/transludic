@@ -1420,7 +1420,8 @@ impl Lx<'_> {
 /// after the PHIs. LLVM can now sink it to a failed call or divide guard.
 pub(super) struct LateFlags {
     pub(super) returning: bool,
-    edge: String,
+    // The original edge and any copies of the same callback latch.
+    edges: Vec<(String, String)>,
     source: usize,
     input: Option<String>,
     masked: Option<String>,
@@ -1454,12 +1455,9 @@ impl LateFlags {
         let mut raw = Vec::new();
         let mut edges = Vec::new();
         for (from, args) in inc {
-            let replay = from == &self.edge;
-            let value = if replay {
-                format!("%b{}_p{P_FLAGS}", self.source)
-            } else {
-                args[P_FLAGS as usize].clone()
-            };
+            let saved = self.edges.iter().find(|(edge, _)| edge == from);
+            let replay = saved.is_some();
+            let value = saved.map_or(&args[P_FLAGS as usize], |(_, v)| v);
             raw.push(format!("[ {value}, %{from} ]"));
             edges.push(format!("[ {replay}, %{from} ]"));
         }
@@ -1473,7 +1471,7 @@ impl LateFlags {
             let args = inc
                 .iter()
                 .map(|(from, args)| {
-                    let v = if from == &self.edge {
+                    let v = if self.edges.iter().any(|(edge, _)| edge == from) {
                         masked
                     } else {
                         &args[P_FLAGS as usize]
@@ -1487,7 +1485,7 @@ impl LateFlags {
             let args = inc
                 .iter()
                 .map(|(from, _)| {
-                    let v = if from == &self.edge {
+                    let v = if self.edges.iter().any(|(edge, _)| edge == from) {
                         input.as_str()
                     } else {
                         "0"
@@ -1585,6 +1583,27 @@ impl Lx<'_> {
         // private callback loop executes its latch on every iteration.
         // Keep the preheader plan unless the latch also passes replay.
         let latch = self.private_callbacks.get(to).copied().flatten() == Some(self.bi as B);
+        let bi = self.bi;
+        let suffix = if latch && self.fast.len() == self.r.blocks[bi].ops.len() {
+            self.fast_suffix.unwrap_or("")
+        } else {
+            ""
+        };
+        let raw = || format!("%b{bi}_p{P_FLAGS}{suffix}");
+        // Share the expression only for genuine copies of the same
+        // backedge. Each copy supplies its own unmodified input flags.
+        if latch
+            && e.poll.is_none()
+            && e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned())
+            && let Some(plan) = self.late.get_mut(&to)
+            && plan.source == self.bi
+            && plan.back.args == e.args
+            && plan.input.is_none()
+            && plan.masked.is_none()
+        {
+            plan.edges.push((self.cur.clone(), raw()));
+            return;
+        }
         if self.tail.is_some()
             || e.poll.is_some()
             || self
@@ -1668,7 +1687,7 @@ impl Lx<'_> {
                 to,
                 LateFlags {
                     returning,
-                    edge: self.cur.clone(),
+                    edges: vec![(self.cur.clone(), raw())],
                     source: self.bi,
                     input: input.map(|v| self.val(v)),
                     masked,

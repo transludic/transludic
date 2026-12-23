@@ -8425,6 +8425,144 @@ fn tc_callback_loop_entries() {
 }
 
 #[test]
+fn tc_private_callback_latch() {
+    let _serial = crate::tests_exec::serial();
+    const FIRST: u32 = CODE + SPAN;
+    const SECOND: u32 = FIRST + SPAN;
+    const OTHER: u32 = SECOND + SPAN;
+    fn method(ctx: &mut Context, pc: u32) -> u32 {
+        interp(ctx, pc, 100).unwrap()
+    }
+    unsafe extern "C" fn cached<const PC: u32>(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, PC, method) }
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(FIRST, method), (SECOND, method), (OTHER, method)],
+    );
+    let caller = |write| {
+        b(move |a| {
+            let mut again = a.create_label();
+            a.mov(dword_ptr(edi + 8), FIRST)?;
+            a.mov(dword_ptr(ebp + 8), SECOND)?;
+            a.set_label(&mut again)?;
+            a.call(dword_ptr(esi + 8))?;
+            a.dec(ecx)?;
+            a.mov(al, byte_ptr(eax + 4))?;
+            if write {
+                a.mov(byte_ptr(edi + 4), al)?;
+            }
+            a.jnz(again)?;
+            a.ret()
+        })
+    };
+    let first = install_leaf(
+        &mut ctx,
+        FIRST,
+        b(|a| {
+            let mut done = a.create_label();
+            a.mov(eax, edi)?;
+            a.not(byte_ptr(eax + 4))?;
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            // A redirect must not evaluate the following guest load.
+            a.mov(eax, -32)?;
+            a.set_label(&mut done)?;
+            a.stc()?;
+            a.ret()
+        }),
+    );
+    let second = install_leaf(
+        &mut ctx,
+        SECOND,
+        b(|a| {
+            a.mov(eax, ebp)?;
+            a.xor(byte_ptr(eax + 4), 31)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        OTHER,
+        b(|a| {
+            a.mov(eax, edx)?;
+            a.ret()
+        }),
+    );
+    let emit = |r: ir::Region| {
+        let regions = [r, first.clone(), second.clone()];
+        let plan = llvm::Indirect::new(&regions, &[], |_| true);
+        assert_eq!(plan.targets(), BTreeSet::from([FIRST, SECOND]));
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        llvm::module_tc_linked(
+            &regions[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &plan,
+        )
+        .0
+    };
+    assert!(!emit(lower_leaf(CODE, caller(true))).contains("callback_latch"));
+    let r = install_leaf(&mut ctx, CODE, caller(false));
+    let resume = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last()? {
+            ir::Op::Call(c) => Some(c.exit.next),
+            _ => None,
+        })
+        .unwrap();
+    let ll = emit(r);
+    assert_eq!(ll.matches("label %b1_callback_latch").count(), 2);
+    let mut support = stubs(&BTreeSet::new());
+    for (pc, f) in [
+        (FIRST, cached::<FIRST> as *const ()),
+        (SECOND, cached::<SECOND> as *const ()),
+    ] {
+        support += &format!(
+            "define i32 @tcic_{pc:x}(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+            f as usize
+        );
+    }
+    let Some(m) = load(&ll, &support, "tc_private_callback_latch", &[CODE]) else {
+        return;
+    };
+    for (entry, slot, redirect, limit, target, fallback) in [
+        (CODE, FIRST, 0, 3, DONE, true),
+        (CODE, FIRST, 0, 3, DONE, false),
+        (resume, FIRST, 0, 3, DONE, false),
+        (CODE, FIRST, DONE - 4, 3, DONE - 4, false),
+        (CODE, FIRST, 0, 2, FIRST, false),
+        (CODE, SECOND, 0, 3, DONE, true),
+        (CODE, SECOND, 0, 3, DONE, false),
+        (CODE, OTHER, 0, 3, DONE, true),
+    ] {
+        unsafe { *m.limit = limit };
+        let dispatched = check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.eax = if entry == CODE {
+                u32::MAX - 32
+            } else {
+                DATA + 64
+            };
+            ctx.cpu.regs.ecx = 4;
+            ctx.cpu.regs.edi = DATA + 16;
+            ctx.cpu.regs.ebp = DATA + 32;
+            ctx.cpu.regs.esi = DATA;
+            ctx.cpu.regs.edx = DATA + 48;
+            ctx.cpu.regs.ebx = redirect;
+            ctx.memory.write::<u32>(DATA + 8, slot);
+        });
+        assert_eq!(dispatched, fallback, "call to {slot:#x}, limit {limit}");
+    }
+}
+
+#[test]
 fn tc_installed_callback() {
     check_installed_callback(false);
 }
