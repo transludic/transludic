@@ -211,6 +211,107 @@ fn x87_status_parity_branch() {
     }
 }
 
+fn word_fill(stride: i32) -> Fun {
+    let (name, code) = case("fill from a word", move |a| {
+        let mut again = a.create_label();
+        a.mov(eax, edi)?;
+        a.set_label(&mut again)?;
+        a.mov(ebp, dword_ptr(edx))?;
+        a.mov(dword_ptr(eax), ebp)?;
+        a.add(eax, stride)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.test(ebp, ebp)?;
+        a.ret()
+    });
+    fun(&name, code, vec![])
+}
+
+#[test]
+fn counted_word_fill() {
+    for (name, step) in [("continuous", 4), ("holes", 8)] {
+        check_ir(
+            name,
+            vec![word_fill(step)],
+            80,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    let dst = DATA + 64 + (i / 10) as u32 % 2;
+                    // Both scheduler modes, aligned and unaligned destinations,
+                    // short tails, partial aliases and a read in the scalar tail.
+                    let offsets = [-4, -3, -1, 0, 1, 15, 17, 31, 32, 256];
+                    ctx.cpu.regs.ecx = if i < 20 { 9 } else { (i - 19) as u32 };
+                    ctx.cpu.regs.edi = dst;
+                    ctx.cpu.regs.edx = dst.wrapping_add_signed(offsets[i % 10]);
+                    ctx.memory.write::<u32>(ctx.cpu.regs.edx, 0xabad_cafe);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("store volatile <4 x i32>"), step == 4);
+                if step == 4 {
+                    assert!(ll.contains("load volatile i32,"));
+                    assert!(ll.contains("store volatile i32 "));
+                    assert!(ll.contains("load atomic i8, ptr @tcir_parallel"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn word_fill_guards() {
+    for wrap in [false, true] {
+        check_target(
+            if wrap { "fill_wrap" } else { "fill_shared" },
+            [word_fill(4)],
+            2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ecx = 9;
+                    ctx.cpu.regs.edi = DATA + 64;
+                    // A one-byte overlap on the serial run. The second run
+                    // would be safe to widen except that guests run in parallel.
+                    ctx.cpu.regs.edx = if !wrap && k == 0 { DATA + 95 } else { DATA };
+                },
+                ..Hooks::none()
+            },
+            false,
+            false,
+            |ll| {
+                let branch = ll
+                    .lines()
+                    .find(|l| l.contains("_fill") && l.contains("can, label %"))
+                    .unwrap();
+                let read = branch
+                    .split("label %")
+                    .nth(1)
+                    .unwrap()
+                    .trim_end_matches(", ");
+                let tag = read.strip_suffix("read").unwrap().to_owned();
+                // Any attempt to take the vector path must fail, even if
+                // repeating the same store happens to give the right bytes.
+                *ll = ll.replace(&format!("label %{tag}read,"), "label %unexpected,");
+                *ll = ll.replace(
+                    &format!("\n{tag}read:\n"),
+                    &format!("\nunexpected:\n  ret i64 -1\n{tag}read:\n"),
+                );
+                if wrap {
+                    // Test a wrap at 4 GiB without mapping 4 GiB. Substitute
+                    // only the checked destination. The scalar one stays valid.
+                    let start = ll
+                        .lines()
+                        .find(|l| l.contains(&format!("{tag}out = zext i32")))
+                        .unwrap();
+                    *ll = ll.replace(start, &format!("  %{tag}out = zext i32 -16 to i64"));
+                }
+            },
+        );
+    }
+}
+
 #[test]
 fn counted_indirect_dot_product() {
     for (name, store) in [("gather_product", false), ("gather_store", true)] {

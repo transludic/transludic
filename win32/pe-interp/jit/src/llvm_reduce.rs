@@ -1,6 +1,6 @@
-//! Hint short dot products and recover contiguous reductions from guest
-//! loops unrolled by the source compiler. Widen only the checked prefix
-//! of a contiguous reduction. LLVM chooses the host width and the tail.
+//! Hint short dot products, vectorize repeated word fills, and recover
+//! contiguous reductions from guest loops unrolled by the source compiler.
+//! A checked prefix leaves a scalar tail to restore guest state.
 use super::*;
 use ranges::displacement;
 
@@ -63,9 +63,8 @@ fn series(ops: &[Op], edge: &Edge, entries: &mut [(u32, i32)], width: i32) -> Op
     (displacement(ops, edge.args[reg as usize])? == (reg, step)).then_some((reg, first))
 }
 
-fn recognize(block: &Block, to: B) -> Option<Reduction> {
-    let ops = &block.ops;
-    let [body @ .., Op::BrIf(c, Target::Block(edge)), Op::Br(_)] = &ops[..] else {
+fn countdown(ops: &[Op], to: B) -> Option<(u32, &[Op], &Edge)> {
+    let [body @ .., Op::BrIf(c, Target::Block(edge)), Op::Br(_)] = ops else {
         return None;
     };
     if edge.to != to || edge.poll.is_some() || body.len() > 256 {
@@ -80,6 +79,12 @@ fn recognize(block: &Block, to: B) -> Option<Reduction> {
     if !matches!(ops[zero as usize], Op::Const(0)) || edge.args[count as usize] != next {
         return None;
     }
+    Some((count, body, edge))
+}
+
+fn recognize(block: &Block, to: B) -> Option<Reduction> {
+    let ops = &block.ops;
+    let (count, body, edge) = countdown(ops, to)?;
     let mut loads = Vec::new();
     for (v, op) in body.iter().enumerate() {
         match op {
@@ -173,6 +178,10 @@ impl Lx<'_> {
         if self.tc.is_none() || to as usize == self.bi {
             return;
         }
+        if let Some(plan) = fill(&self.r.blocks[to as usize], to) {
+            self.fill_prefix(plan, args);
+            return;
+        }
         let Some(Reduction {
             count,
             acc,
@@ -260,4 +269,113 @@ impl Lx<'_> {
         }
         self.cur = format!("{tag}join");
     }
+
+    /// Skip only full, aligned vectors in a serial guest. Keep the word
+    /// reads and writes in order on every other path, including a final
+    /// scalar trip to rebuild the architectural state. No vector crosses
+    /// a page and the source must not overlap even one byte of a store.
+    fn fill_prefix(&mut self, plan: Fill, args: &mut [String]) {
+        let tag = self.fresh("fill");
+        let t = format!("%{tag}");
+        let start = &self.cur;
+        let src = &args[plan.src as usize];
+        let dst = &args[plan.dst as usize];
+        let count = &args[plan.count as usize];
+        let _ = writeln!(
+            self.body,
+            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}serial = icmp eq i8 {t}mode, 0
+  {t}in = zext i32 {src} to i64
+  {t}last = add i64 {t}in, 4
+  {t}out = zext i32 {dst} to i64
+  {t}n = sub i32 {count}, 1
+  {t}words = and i32 {t}n, -4
+  {t}n64 = zext i32 {t}words to i64
+  {t}bytes = shl i64 {t}n64, 2
+  {t}end = add i64 {t}out, {t}bytes
+  {t}fit = icmp ule i64 {t}end, 4294967296
+  {t}left = icmp ule i64 {t}last, {t}out
+  {t}right = icmp ule i64 {t}end, {t}in
+  {t}apart = or i1 {t}left, {t}right
+  {t}range = and i1 {t}apart, {t}fit
+  {t}low = and i32 {dst}, 15
+  {t}aligned = icmp eq i32 {t}low, 0
+  {t}enough = icmp ugt i32 {count}, 4
+  {t}long = and i1 {t}aligned, {t}enough
+  {t}safe = and i1 {t}long, {t}range
+  {t}srcfits = icmp ule i32 {src}, -4
+  {t}valid = and i1 {t}safe, {t}srcfits
+  {t}can = and i1 {t}serial, {t}valid
+  br i1 {t}can, label {t}read, label {t}done
+{tag}read:
+  {t}input = getelementptr i8, ptr %mem, i64 {t}in
+  {t}v = load volatile i32, ptr {t}input, align 1, !tbaa !4
+  {t}lane = insertelement <4 x i32> poison, i32 {t}v, i32 0
+  {t}all = shufflevector <4 x i32> {t}lane, <4 x i32> poison, <4 x i32> zeroinitializer
+  br label {t}
+{tag}:
+  {t}pos = phi i64 [ {t}out, {t}read ], [ {t}next, {t} ]
+  {t}target = getelementptr i8, ptr %mem, i64 {t}pos
+  store volatile <4 x i32> {t}all, ptr {t}target, align 1, !tbaa !4
+  {t}next = add i64 {t}pos, 16
+  {t}again = icmp ne i64 {t}next, {t}end
+  br i1 {t}again, label {t}, label {t}done
+{tag}done:
+  {t}skip = phi i32 [ 0, %{start} ], [ {t}words, {t} ]
+  {t}step = shl i32 {t}skip, 2
+  {t}ptr = add i32 {dst}, {t}step
+  {t}rest = sub i32 {count}, {t}skip"#
+        );
+        args[plan.dst as usize] = format!("{t}ptr");
+        args[plan.count as usize] = format!("{t}rest");
+        self.cur = format!("{tag}done");
+    }
+}
+
+pub(super) struct Fill {
+    src: u32,
+    dst: u32,
+    count: u32,
+}
+
+/// A repeated read of a fixed word followed by a store at an advancing
+/// pointer. Only the pointer and count may change among live inputs. The
+/// original scalar tail reconstructs the last loaded value and flags.
+pub(super) fn fill(block: &Block, to: B) -> Option<Fill> {
+    let ops = &block.ops;
+    let (count, body, edge) = countdown(ops, to)?;
+    let mut load = None;
+    let mut store = None;
+    for (v, op) in body.iter().enumerate() {
+        match *op {
+            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) => {}
+            Op::Load { size: 4, addr, .. } if load.is_none() => load = Some((v as V, addr)),
+            Op::Store { size: 4, addr, val } if store.is_none() && load?.0 == val => {
+                store = Some(addr)
+            }
+            _ => return None,
+        }
+    }
+    let Op::Param(src) = ops[load?.1 as usize] else {
+        return None;
+    };
+    let Op::Param(dst) = ops[store? as usize] else {
+        return None;
+    };
+    if [src, dst, count].iter().any(|&p| p >= P_FLAGS)
+        || [dst, count].contains(&src)
+        || displacement(ops, edge.args[dst as usize])? != (dst, 4)
+    {
+        return None;
+    }
+    for op in body {
+        if let Op::Param(k) = *op
+            && k != count
+            && k != dst
+            && !matches!(ops[edge.args[k as usize] as usize], Op::Param(p) if p == k)
+        {
+            return None;
+        }
+    }
+    Some(Fill { src, dst, count })
 }
