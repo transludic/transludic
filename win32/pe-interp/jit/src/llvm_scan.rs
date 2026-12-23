@@ -306,7 +306,7 @@ impl Lx<'_> {
   {t}resume = phi i32 [ {i}, %b{b} ], [ {t}after, {t} ]"#
         );
         self.cur = format!("{tag}lastiter");
-        self.copy_index = Some(index);
+        self.index_alias = Some((index, "copy16resume"));
     }
 
     fn word_prefix(&mut self, to: B, args: &mut [String]) {

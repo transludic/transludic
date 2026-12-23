@@ -168,6 +168,7 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     dispatch: Option<u32>,
+    foreign_entry: bool,
     /// Entry count of the original owner before appending sibling entries.
     shared: Option<usize>,
     caller: Option<&'a Region>,
@@ -176,6 +177,7 @@ struct Links<'a> {
     /// Direct loop callee whose fixed entry has a private copy.
     loop_primary: Option<u32>,
     sites: Option<&'a indirect::Sites<'a>>,
+    profiled: Option<&'a HashMap<u32, String>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
@@ -225,12 +227,13 @@ struct Lx<'a> {
     /// A checked CDQ/IDIV operand shared by a loop body.
     divisor_source: Option<division::Checked>,
     repeated_divisor: Option<u32>,
-    /// Signed stream index after the optional 16-byte transfer prefix.
-    copy_index: Option<u32>,
+    /// A stream index advanced by a prefix or reconstructed on a cold exit.
+    index_alias: Option<(u32, &'static str)>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
+    profiled: Option<&'a HashMap<u32, String>>,
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
     values: Option<abi::Signature>,
@@ -261,6 +264,7 @@ struct Lx<'a> {
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
+    byte_bases: Option<ranges::ByteBases>,
     grow: Option<B>,
     grow_flags: &'a mut HashMap<String, (String, String)>,
     /// Only set on a primary path with exactly one proven self call.
@@ -274,6 +278,7 @@ struct Lx<'a> {
     rows: std::collections::BTreeMap<V, (usize, i32)>,
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
+    ebp_frame: Option<ranges::EbpFrame>,
     stack_scope: Option<ranges::StackScope>,
     aligned: Option<(ranges::Aligned, ranges::StackScope)>,
     ordered_leaf: Option<u32>,
@@ -358,10 +363,16 @@ impl Lx<'_> {
                 format!("%b{bi}_p{k}{}", self.fast_suffix.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
-            Some(Op::Param(k)) if bi == self.bi && self.copy_index == Some(*k) => {
-                format!("%b{bi}_copy16resume")
+            Some(Op::Param(k)) => {
+                if bi == self.bi
+                    && let Some((p, alias)) = self.index_alias
+                    && p == *k
+                {
+                    format!("%b{bi}_{alias}")
+                } else {
+                    format!("%b{bi}_p{k}")
+                }
             }
-            Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
@@ -1531,6 +1542,7 @@ impl Lx<'_> {
                 }
                 self.scan_prefix(e.to, &mut args);
                 self.reduce_prefix(e.to, &mut args);
+                self.check_byte_bases(e.to, &args);
                 self.delay_flags(e, &args);
                 self.edge(e.to, args);
             }
@@ -2494,15 +2506,20 @@ impl Lx<'_> {
                             break;
                         }
                         let old = if *off == S_FLAGS
-                            && self.vmask == 0
                             && self.tc.is_some()
-                            && matches!(ops[*value as usize], Op::Param(P_FLAGS))
                             && division::masked_flags(
                                 &self.r.blocks[self.bi].ops,
                                 (merged_until + 1) as V,
                             ) {
-                            self.div_merges.insert(self.bi);
-                            format!("%b{}_preserved", self.bi)
+                            if self.vmask == 0 && matches!(ops[*value as usize], Op::Param(P_FLAGS))
+                            {
+                                self.div_merges.insert(self.bi);
+                                format!("%b{}_preserved", self.bi)
+                            } else {
+                                // Do not keep flag packing live on a successful divide
+                                // solely for this PHI. The handler gets the full word.
+                                self.val(division::preserved_part(ops, *value).unwrap_or(*value))
+                            }
                         } else {
                             self.val(*value)
                         };
@@ -2851,8 +2868,25 @@ impl Lx<'_> {
             self.call_indirect(me, &t, self.indirect, c);
         } else {
             self.invalidate_indirect();
-            let direct = target.and_then(|k| self.tc.and_then(|f| f(k)));
+            let direct = match target {
+                Some(k) => self.tc.and_then(|f| f(k)),
+                None if !nested && self.tail.is_none() && c.cont.is_some() => {
+                    self.profiled.and_then(|m| m.get(&c.exit.at)).cloned()
+                }
+                None => None,
+            };
+            let foreign = target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
             let callee = match direct {
+                Some(sym) if foreign => {
+                    // A separately translated DLL can lack this hint, or
+                    // the predicted address may be cold or not code. Its
+                    // checked Rust entry overrides this weak fallback.
+                    // The two definitions intentionally differ (no ODR).
+                    self.declare(format!(
+                        "define weak i32 @{sym}(ptr %st, ptr %mem, i32 %pc, i64 %next) {{\n  %r = tail call i32 @tcir_dispatch(ptr %st, i32 %pc)\n  ret i32 %r\n}}"
+                    ));
+                    sym
+                }
                 Some(sym) => {
                     self.declare(format!("declare i32 @{sym}(ptr, i32)"));
                     sym
@@ -2874,6 +2908,16 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
+                );
+            } else if foreign {
+                let expected = if c.flags_dead {
+                    i64::from(c.exit.next)
+                } else {
+                    -1
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}r = call i32 @{callee}(ptr %st, ptr %mem, i32 {t}, i64 {expected})"
                 );
             } else {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
@@ -3651,12 +3695,14 @@ pub fn module_tc_linked(
         .unwrap_or_default();
     let links = Links {
         dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
+        foreign_entry: plan.foreign_entry(r.pc),
         shared: wrapper.as_ref().map(|(_, n)| *n),
         reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
         loop_primary: None,
         sites,
+        profiled: (!plan.profiled.is_empty()).then_some(&plan.profiled),
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
         carry_returns: &carry_returns,
@@ -3937,7 +3983,7 @@ fn module_tc_inner(
         emit_local(&mut s, &mut decls, r, &plan);
     }
     if let Some(pc) = links.dispatch {
-        indirect::emit_dispatch_entry(&mut s, pc);
+        indirect::emit_dispatch_entry(&mut s, pc, links.foreign_entry);
         let finish = "declare i32 @tcir_finish(ptr, i32, i64) cold".to_string();
         if !decls.contains(&finish) {
             decls.push(finish);
@@ -4335,7 +4381,7 @@ fn conditional_move_loop(r: &Region) -> Option<MoveLoop> {
 /// supply arbitrary upper bits. In the primary copy LLVM sees the
 /// original index initialization and can remove the masks and merges
 /// on each successive lookup. This is a cost hint only.
-fn byte_index_loop(r: &Region) -> bool {
+fn byte_index_loop(r: &Region) -> Option<usize> {
     for (i, b) in r.blocks.iter().enumerate() {
         let partial = |index: V| {
             matches!(b.ops[index as usize], Op::Bin(Bin::Or, keep, _)
@@ -4353,13 +4399,13 @@ fn byte_index_loop(r: &Region) -> bool {
                     }
                 }
                 Op::BrIf(_, Target::Block(ref edge)) if edge.to as usize <= i && lookups >= 4 => {
-                    return true;
+                    return Some(i);
                 }
                 _ => {}
             }
         }
     }
-    false
+    None
 }
 
 /// The dispatch switch supplies arbitrary input registers to every loop
@@ -4384,7 +4430,7 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && (conditional_move_loop(r).is_some()
             || ranges::lookup_loop(r, entry).is_some()
             || reduce::Exchange::find(r, entry).is_some()
-            || byte_index_loop(r))
+            || byte_index_loop(r).is_some())
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -4755,7 +4801,8 @@ fn emit_with<'a>(
     let guarded_return = (links
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
-        || links.carry_returns.contains(&r.pc))
+        || links.carry_returns.contains(&r.pc)
+        || (links.foreign_entry && links.dispatch == Some(r.pc)))
         && !matches!(mode, EntryMode::Directed(..) | EntryMode::OtherEntry { .. });
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
@@ -5454,6 +5501,25 @@ windows:"#,
         EntryMode::Primary(entry) if vmask == 0 => ranges::lookup_loop(r, entry),
         _ => None,
     };
+    // A primary integer lookup can contain several already-unrolled
+    // accesses per pointer. Check the displacements once at the header.
+    let byte_latch = match mode {
+        EntryMode::Primary(_)
+            if vmask == 0
+                && !guarded_regs
+                && !borrowed_check
+                && !r.split
+                && r.blocks
+                    .iter()
+                    .all(|b| !matches!(b.ops.last(), Some(Op::Call(_)))) =>
+        {
+            byte_index_loop(r)
+        }
+        _ => None,
+    };
+    let byte_bases = lookup_loop
+        .filter(|_| !guarded_regs && !borrowed_check)
+        .and_then(|edge| ranges::ByteBases::find(r, edge));
     let move_loop = match mode {
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
@@ -5489,6 +5555,12 @@ windows:"#,
     };
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
+    let ebp_frames = match mode {
+        EntryMode::Fixed(plan, end) if loops.iter().flatten().any(ranges::Loop::counted_dot) => {
+            ranges::ebp_frames(r, plan, end, &loops)
+        }
+        _ => Vec::new(),
+    };
     // Repeated two-limb divides can fault, so they need the actual CPU
     // even when inlined. Avoid round trips through the x87 locals in
     // integer stretches. Fixed and private plans keep their own protocol.
@@ -5548,7 +5620,7 @@ windows:"#,
                 resumed: 0,
             });
         let mut lx = Lx {
-            copy_index: None,
+            index_alias: None,
             integer_leaf,
             repeated_divisor,
             divisor_source: divided.as_ref().and_then(|(source, copy)| {
@@ -5593,6 +5665,7 @@ windows:"#,
             forward_arithmetic: arithmetic,
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
+            profiled: links.profiled,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             exchange,
@@ -5600,6 +5673,7 @@ windows:"#,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
             lookup_loop,
+            byte_bases,
             grow: append.get(&bi).copied(),
             grow_flags: &mut grow_flags,
             tail,
@@ -5609,6 +5683,7 @@ windows:"#,
             rows: Default::default(),
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
+            ebp_frame: ebp_frames.get(bi).copied().flatten(),
             aligned,
             ordered_leaf,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
@@ -5672,15 +5747,16 @@ windows:"#,
                 vec_copy(&mut lx.body, lx.vmask, true, &format!("b{bi}_vin"));
             }
         }
-        if matches!(mode, EntryMode::Primary(i) if i == bi)
-            && r.blocks.len() == 2
-            && lx.vmask == 0
-            && lx.tail.is_none()
-            && recurrence.is_none()
-            // A wrap can resume the multi-entry copy only at native
-            // depth. It cannot abandon pending local continuations.
-            && self_loop.is_none()
-            && ranges::stack_frame(&r.blocks[bi])
+        if byte_latch == Some(bi)
+            || (matches!(mode, EntryMode::Primary(i) if i == bi)
+                && r.blocks.len() == 2
+                && lx.vmask == 0
+                && lx.tail.is_none()
+                && recurrence.is_none()
+                // A wrap can resume the multi-entry copy only at native
+                // depth. It cannot abandon pending local continuations.
+                && self_loop.is_none()
+                && ranges::stack_frame(&r.blocks[bi]))
         {
             lx.check_displacements();
         }
@@ -5704,9 +5780,9 @@ windows:"#,
                 if let Some(suffix) = &remainder {
                     suffix.prepare(&mut lx);
                 }
-                lx.fixed_block(plan, None)
+                lx.fixed_block(plan, None, remainder.as_ref())
             }
-            EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
+            EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision), None),
             EntryMode::Exact
                 if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
             EntryMode::Windows if lx.balanced_loop().is_some() => {}
@@ -5794,11 +5870,12 @@ windows:"#,
             r.pc
         ),
         (true, _) if guarded_return => {
-            let (link, attr) = if leaves.iter().any(|l| l.pc == r.pc) {
-                ("internal ", " alwaysinline")
-            } else {
-                ("", "")
-            };
+            let (link, attr) =
+                if links.dispatch == Some(r.pc) || leaves.iter().any(|l| l.pc == r.pc) {
+                    ("internal ", " alwaysinline")
+                } else {
+                    ("", "")
+                };
             format!(
                 "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
                 r.pc

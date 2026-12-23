@@ -2866,6 +2866,70 @@ fn tc_x87_directed_live_sums() {
 }
 
 #[test]
+fn tc_x87_directed_scale_pair() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let values = [
+        1.0,
+        -1.25,
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::from_bits(1.0f64.to_bits() + 1),
+        -3.1,
+        2_147_483_647.25,
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    ];
+    let modes = [0x027f, 0x0e7f, 0x0a7f, 0x0c7f];
+    for shape in 0..4 {
+        let (name, body) = case("scale two x87 registers before conversion", move |a| {
+            if shape == 1 {
+                a.fxch(st0, st1)?;
+            }
+            a.fld(st0)?;
+            a.fmul_2(st0, st4)?;
+            a.fxch(st0, st1)?;
+            // Using the previous product as an input is dependent.
+            a.fmul_2(st0, if shape == 2 { st1 } else { st3 })?;
+            a.fxch(st0, st1)?;
+            a.fistp(dword_ptr(edi))?;
+            a.fistp(dword_ptr(edi + 4))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_directed_scale_pair",
+            vec![fun(&name, body, vec![])],
+            values.len() * values.len() * modes.len() * 2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let top = [1, 4][k % 2];
+                    let i = (k / 2) % values.len();
+                    let j = (k / 2 / values.len()) % values.len();
+                    ctx.cpu.fpu.control = modes[k / 2 / values.len() / values.len()];
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.fpu.st[top] = values[i];
+                    ctx.cpu.fpu.st[top + 1] = values[i];
+                    ctx.cpu.fpu.st[top + 2] = values[j];
+                    ctx.cpu.fpu.st[top + 3] = values[values.len() - 1 - j];
+                },
+                ..Hooks::none()
+            },
+            shape == 3,
+            cfg!(target_arch = "x86_64"),
+            |ll| {
+                assert_eq!(
+                    ll.matches("call <2 x double> @tcir_residual_pair(").count(),
+                    usize::from(cfg!(target_arch = "x86_64") && shape < 2)
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.
@@ -3123,10 +3187,65 @@ fn tc_x87_window_single_bounds() {
 }
 
 #[test]
+fn tc_x87_window_chop_division_sign() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let tiny = f64::from_bits(1);
+    let cases = [
+        (1., 3.),  // nearest below
+        (1., 10.), // nearest above
+        (1., 4.),  // exact
+        (0., 2.),
+        (tiny, 4.), // rounded to zero, nonzero remainder
+        (tiny, 2.), // tie with zero
+        (f64::MIN_POSITIVE, 2.),
+        (1., f64::INFINITY),
+        (1., 0.),
+        (f64::MAX, 0.5),
+        (1., f64::from_bits(0x7ff0_0000_0000_0012)),
+    ];
+    let modes = [0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f];
+    for reverse in [false, true] {
+        let (name, body) = case("both signs of a directed x87 quotient", move |a| {
+            if reverse {
+                a.fdivr_2(st0, st1)?;
+            } else {
+                a.fdiv_2(st0, st1)?;
+            }
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_chop_division_sign",
+            vec![fun(&name, body, vec![])],
+            4 * cases.len() * modes.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (a, b) = cases[k / 4 % cases.len()];
+                    let f = &mut ctx.cpu.fpu;
+                    f.st_top = 6;
+                    f.control = modes[k / 4 / cases.len()];
+                    f.st[6 + reverse as usize] = if k & 1 == 0 { a } else { -a };
+                    f.st[7 - reverse as usize] = if k & 2 == 0 { b } else { -b };
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, wide) = ll.split_once("chop53:\n").unwrap();
+                let (chop, ceil) = wide.split_once("ceil53:\n").unwrap();
+                assert!(chop.contains("widechopnumbits"));
+                assert!(!chop.contains("widechopminus"));
+                assert!(ceil.contains("wideupminus"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_chop_live() {
-    // Control words with PC = 24: the default force (tests_exec::pc_scope), whatever other tests set.
-    let _pc = crate::tests_exec::pc_scope(false);
-    let (name, body) = case("PC=24, values left on the stack across fldcw", |a| {
+    // Exercise the full direction and precision matrix with and without
+    // enough stack operands. Other tests cover the default PC force.
+    let _pc = crate::tests_exec::pc_scope(true);
+    let (name, body) = case("values left on the stack across fldcw", |a| {
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
         a.fadd(dword_ptr(esi + 4))?;
@@ -3145,12 +3264,12 @@ fn tc_x87_window_chop_live() {
     check_ir(
         "tc_x87_window_chop_live",
         vec![fun(&name, body, vec![])],
-        pairs.len() * 4,
+        pairs.len() * 2 * 16,
         &Hooks {
             prep: &|k, ctx| {
                 let (a, b) = pairs[k % pairs.len()];
                 let f = &mut ctx.cpu.fpu;
-                f.control = [0x0c7f, 0x087f][k / (pairs.len() * 2)];
+                f.control = 0x007f | (((k / (pairs.len() * 2)) as u16) << 8);
                 f.st_top = if k % (pairs.len() * 2) < pairs.len() {
                     6
                 } else {
@@ -3165,6 +3284,9 @@ fn tc_x87_window_chop_live() {
         },
         false,
         |ll| {
+            assert!(ll.contains("%masked = and i32 %dcwf, 3584"));
+            assert!(ll.contains("%fullchop = and i1 %room, %toward"));
+            assert!(ll.contains("br i1 %fullchop, label %chop53, label %other_mode"));
             assert!(ll.contains("%narrow = icmp eq"));
             assert!(ll.contains("inside = icmp ne"));
         },

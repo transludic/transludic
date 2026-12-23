@@ -747,3 +747,54 @@ pub(super) fn masked_flags(ops: &[Op], selected: V) -> bool {
     }
     seen
 }
+
+/// Dropping the arithmetic part of a packed word also requires a proof
+/// about its producer. In particular an OR can set DF or other live bits.
+/// Accept the bounded tree of shifted predicates used by SUB/CMP.
+pub(super) fn preserved_part(ops: &[Op], value: V) -> Option<V> {
+    fn subset(ops: &[Op], v: V, mask: u32, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match ops[v as usize] {
+            Op::Bin(Bin::Or, a, b) => {
+                subset(ops, a, mask, depth - 1) && subset(ops, b, mask, depth - 1)
+            }
+            Op::Bin(Bin::Shl, a, k) => {
+                matches!(ops[k as usize], Op::Const(n) if n < 32 && subset(ops, a, mask >> n, depth - 1))
+            }
+            Op::Eqz(_) | Op::Bin(Bin::Eq | Bin::Ne | Bin::LtU, ..) => mask & 1 != 0,
+            Op::Const(c) => c & !mask == 0,
+            _ => false,
+        }
+    }
+    let Op::Bin(Bin::Or, kept, set) = ops[value as usize] else {
+        return None;
+    };
+    let Op::Bin(Bin::And, _, mask) = ops[kept as usize] else {
+        return None;
+    };
+    (matches!(ops[mask as usize], Op::Const(m) if m == !ARITHMETIC_FLAGS)
+        && subset(ops, set, ARITHMETIC_FLAGS, 7))
+    .then_some(kept)
+}
+
+#[test]
+fn tc_divide_nonarithmetic_update() {
+    // An OR is not by itself enough to identify a flag update in hand-written IR.
+    let mut ops = [
+        Op::Param(P_FLAGS),
+        Op::Const(!ARITHMETIC_FLAGS),
+        Op::Bin(Bin::And, 0, 1),
+        Op::Eqz(0),
+        Op::Const(11),
+        Op::Bin(Bin::Shl, 3, 4),
+        Op::Bin(Bin::Or, 2, 5),
+    ];
+    assert_eq!(preserved_part(&ops, 6), Some(2)); // OF
+    ops[4] = Op::Const(10); // DF
+    assert_eq!(preserved_part(&ops, 6), None);
+    ops[4] = Op::Const(11);
+    ops[3] = Op::Param(0); // Can affect bits above OF.
+    assert_eq!(preserved_part(&ops, 6), None);
+}
