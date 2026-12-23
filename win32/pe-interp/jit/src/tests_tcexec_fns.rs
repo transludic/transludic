@@ -4983,7 +4983,9 @@ fn tc_recursive_continuations_vs_interpreter() {
             a.jz(done)?;
             a.mov(dword_ptr(esp), ebx)?;
             a.set_label(&mut done)?;
-            a.stc()?;
+            if !repeated {
+                a.stc()?;
+            }
             a.ret()
         });
         let code = assemble(&body, CODE, "tc_recursive_continuations");
@@ -5004,6 +5006,11 @@ fn tc_recursive_continuations_vs_interpreter() {
         assert!(ll.contains("%continuations = alloca"));
         assert_eq!(ll.contains("store i32 %outer, ptr %active"), repeated);
         assert_eq!(ll.contains("quick = and i1"), !live);
+        if repeated {
+            // Both recursive arms compute flags. The base RET takes its
+            // flags unchanged from its incoming edge.
+            assert_eq!(ll.matches("quick = and i1").count(), sites as usize + 1);
+        }
         assert_eq!(ll.contains("popped = sub nuw i32"), !live);
         let name = format!("tc_recursive_continuations_{sites}_{live}");
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), &name, &[CODE]) else {
