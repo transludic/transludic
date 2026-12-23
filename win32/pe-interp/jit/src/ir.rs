@@ -172,6 +172,9 @@ pub struct Call {
     /// The normal continuation kills all modeled arithmetic flags before
     /// any read, fault check or exit. Other return addresses can use them.
     pub flags_dead: bool,
+    /// The only modeled arithmetic bit live at the normal continuation
+    /// is CF (e.g. an INC or DEC before a branch back to another call).
+    pub flags_carry_only: bool,
     /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
     /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
     pub after: u32,

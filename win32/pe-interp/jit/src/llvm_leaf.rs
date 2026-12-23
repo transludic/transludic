@@ -741,11 +741,15 @@ impl Lx<'_> {
             // the comparison. A handler can change every bit on resume.
             let masked = masked_exit.then(|| {
                 let value = format!("%{}", self.fresh("preserved"));
+                let keep = if returning {
+                    self.return_flags_mask()
+                } else {
+                    !division::ARITHMETIC_FLAGS as i32
+                };
                 let _ = writeln!(
                     self.body,
                     "  {value} = and i32 {}, {}",
-                    args[P_FLAGS as usize],
-                    !division::ARITHMETIC_FLAGS as i32
+                    args[P_FLAGS as usize], keep
                 );
                 value
             });

@@ -5829,10 +5829,24 @@ fn tc_cached_leaf() {
                 a.ret()
             }),
         );
+        if !paired {
+            plain[1] = lower(
+                LEAF,
+                b(|a| {
+                    let mut done = a.create_label();
+                    a.add(ecx, 1)?;
+                    a.mov(dword_ptr(edi), ebx)?;
+                    a.jz(done)?;
+                    a.nop()?;
+                    a.set_label(&mut done)?;
+                    a.ret()
+                }),
+            );
+        }
         let plan = llvm::Indirect::new(&plain, &image, |_| true);
         let by_pc = plain.iter().map(|r| (r.pc, r)).collect();
         let (ll, _) = llvm::module_tc_linked(&plain[0], &by_pc, &resolve, false, &plan);
-        assert!(ll.contains("@t_1200(ptr %leaf_regs,"));
+
         assert!(ll.contains("_cold0_old"), "{ll}");
         assert!(ll.contains("_cold2_old"));
         if paired {
@@ -5840,11 +5854,14 @@ fn tc_cached_leaf() {
                 ll.lines()
                     .any(|l| l.contains("_cold0_old") && l.ends_with("_p6, -8"))
             );
+            assert_eq!(ll.matches("@t_1200(ptr %leaf_regs,").count(), 2);
+        } else {
+            assert!(ll.contains("@t_1200_ret(ptr %leaf_regs,"));
+            assert!(
+                ll.lines()
+                    .any(|l| l.contains("test_return") && l.ends_with(", -2245"))
+            );
         }
-        assert_eq!(
-            ll.matches("@t_1200(ptr %leaf_regs,").count(),
-            1 + paired as usize
-        );
         let Some(module) = load(&ll, &support, "tc_cached_int", &[CODE]) else {
             return;
         };
@@ -5863,6 +5880,7 @@ fn tc_cached_leaf() {
             ctx.cpu.regs.esp = STACK;
             ctx.cpu.regs.eax = 0;
             ctx.cpu.regs.edx = 3;
+            ctx.cpu.regs.edi = DATA;
             ctx.memory.write::<u32>(TABLE + 3 * 4, LEAF);
             // The second case sees the signed overflow from DEC
             // immediately before an indirect call that redirects.
@@ -5889,7 +5907,29 @@ fn tc_cached_leaf() {
                 assert_eq!(ctx.cpu.flags & mask, Flags::OF | Flags::PF);
             }
         }
-        if paired {
+        if !paired {
+            // A normal return leaves CF set for the loop's DEC. An
+            // overwritten return address must expose every arithmetic bit.
+            for (dest, expected) in [(DATA, DONE), (STACK - 4, DONE - 4)] {
+                ctx.unwinding = false;
+                ctx.cpu.regs.esp = STACK;
+                ctx.cpu.regs.eax = 0;
+                ctx.cpu.regs.ebx = DONE - 4;
+                ctx.cpu.regs.ecx = if dest == DATA { u32::MAX } else { 0x7fff_ffff };
+                ctx.cpu.regs.edi = dest;
+                ctx.cpu.regs.esi = 1;
+                ctx.lookup_func(LEAF).unwrap();
+                assert_eq!(
+                    runtime::tcir::enter(&mut ctx, CODE, CODE, module.fns[0]),
+                    expected
+                );
+                if dest == DATA {
+                    assert_eq!(ctx.cpu.flags & mask, Flags::CF | Flags::ZF | Flags::PF);
+                } else {
+                    assert_eq!(ctx.cpu.flags & mask, Flags::SF | Flags::OF | Flags::PF);
+                }
+            }
+        } else {
             // Redirect from the second call. Both arguments remain on
             // the stack and the first callback's result is visible.
             ctx.unwinding = false;

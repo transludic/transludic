@@ -1358,6 +1358,8 @@ impl Fe<'_> {
                     stack_adj: None,
                     exit,
                     flags_dead: cont.is_some_and(|b| self.live.get(b as usize) == Some(&0)),
+                    flags_carry_only: cont
+                        .is_some_and(|b| self.live.get(b as usize) == Some(&RflagsBits::CF)),
                     cont,
                     after,
                 })));

@@ -432,6 +432,7 @@ fn op_call() {
             },
             cont,
             flags_dead: false,
+            flags_carry_only: false,
             after: EXIT_NEXT,
         })));
         let mut blocks = vec![Block {

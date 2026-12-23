@@ -155,6 +155,7 @@ enum IntInput<'a> {
 struct Links<'a> {
     sites: Option<&'a indirect::Sites<'a>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
+    carry_returns: &'a [u32],
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
 }
@@ -190,6 +191,7 @@ struct Lx<'a> {
     indirect: &'a [&'a Region],
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
+    carry_returns: &'a [u32],
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -1206,8 +1208,7 @@ impl Lx<'_> {
                 self.val(flags)
             };
             let pc = self.val(x.pc);
-            // EFLAGS bit positions for CF, PF, ZF, SF and OF.
-            let keep = !((1i32 << 0) | (1 << 2) | (1 << 6) | (1 << 7) | (1 << 11));
+            let keep = self.return_flags_mask();
             let _ = writeln!(
                 self.body,
                 "  %{tag}pc = zext i32 {pc} to i64\n  %{tag}ok = icmp eq i64 %{tag}pc, %dead_return\n  %{tag}base = and i32 {word}, {keep}\n  br i1 %{tag}ok, label %{join}, label %{cold}, !prof !5"
@@ -2173,9 +2174,17 @@ impl Lx<'_> {
         }
     }
 
+    /// A private callback shared by dead and carry-only users keeps CF
+    /// on both. Only the latter can observe it. Apply the same mask on
+    /// edges into a merged RET as on a local flag result.
+    fn return_flags_mask(&self) -> i32 {
+        !division::ARITHMETIC_FLAGS as i32 | i32::from(self.carry_returns.contains(&self.r.pc))
+    }
+
     fn dead_return(&self, c: &Call, pc: u32) -> Option<u32> {
-        (c.flags_dead && c.cont.is_some() && self.dead_returns.is_some_and(|s| s.contains(&pc)))
-            .then_some(c.exit.next)
+        let dead = c.flags_dead && self.dead_returns.is_some_and(|s| s.contains(&pc));
+        let carry = self.private_regs && c.flags_carry_only && self.carry_returns.contains(&pc);
+        (c.cont.is_some() && (dead || carry)).then_some(c.exit.next)
     }
 
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
@@ -3022,8 +3031,27 @@ pub fn module_tc_linked(
         .iter()
         .flat_map(|b| &b.ops)
         .any(|op| matches!(op, Op::Count(_)));
+    // These are private copies in this module only. Keep the public
+    // entry and all calls through the dispatch cache on the full ABI.
+    let mut carry_returns = Vec::new();
+    if !counted
+        && let Some(sites) = sites
+        && vec_mask(r) == 0
+    {
+        for (&i, bodies) in sites {
+            if matches!(r.blocks[i].ops.last(), Some(Op::Call(c)) if c.flags_carry_only) {
+                carry_returns.extend(
+                    bodies
+                        .iter()
+                        .filter(|l| leaf::eligible(l) && vec_mask(l) == 0)
+                        .map(|l| l.pc),
+                );
+            }
+        }
+    }
     let links = Links {
         sites,
+        carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
     };
@@ -3454,9 +3482,10 @@ fn emit_with<'a>(
     // The ordinary symbol passes -1, which cannot match a zero-extended
     // guest PC. Resumes, other entries and recursive slow paths can
     // always return a complete flag word.
-    let guarded_return = links
+    let guarded_return = (links
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
+        || links.carry_returns.contains(&r.pc))
         && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
     let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
     let transfer = sites.is_some()
@@ -3821,6 +3850,7 @@ fn emit_with<'a>(
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             dead_returns: links.dead_returns,
+            carry_returns: links.carry_returns,
             guarded_return,
             forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
