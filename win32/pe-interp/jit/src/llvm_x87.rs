@@ -250,28 +250,38 @@ fn scaled_recurrence(ops: &[Op]) -> bool {
 // An unrolled update scales an independent term by a live stack value,
 // adds the destination element and writes it back. Select a memory ADDSD
 // only for the last add, retaining the original order of all operations.
-fn scaled_update(ops: &[Op], i: usize) -> bool {
+fn scaled_update(ops: &[Op], i: usize) -> Option<FSrc> {
     let Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(a))) = ops[i] else {
-        return false;
+        return None;
     };
     let mut uses = following(ops, i);
     let Some(Op::X87(X87::StoreF64(out))) = uses.next() else {
-        return false;
+        return None;
     };
-    matches!(uses.next(), Some(Op::X87(X87::Pop)))
-        && ranges::displacement(ops, a)
-            .is_some_and(|dst| Some(dst) == ranges::displacement(ops, *out))
-        && matches!(
-            ops[..i].iter().rev().find(|op| matches!(op, Op::X87(_))),
-            Some(Op::X87(X87::Arith(FOp::Mul, 0, FSrc::St(1..))))
-        )
+    if !matches!(uses.next(), Some(Op::X87(X87::Pop)))
+        || ranges::displacement(ops, a)? != ranges::displacement(ops, *out)?
+    {
+        return None;
+    }
+    // The live scale may be either the source of FMUL or the value
+    // duplicated by FLD ST(i) immediately before multiplying by memory.
+    let mut previous = ops[..i].iter().rev().filter(|op| matches!(op, Op::X87(_)));
+    match previous.next()? {
+        Op::X87(X87::Arith(FOp::Mul, 0, src @ FSrc::St(1..))) => Some(*src),
+        Op::X87(X87::Arith(FOp::Mul, 0, src @ FSrc::Mem64(_)))
+            if matches!(previous.next(), Some(Op::X87(X87::PushSt(_)))) =>
+        {
+            Some(*src)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn scaled_updates(ops: &[Op], bi: usize) -> bool {
     ops.iter()
         .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
         && (0..ops.len())
-            .filter(|&i| scaled_update(ops, i))
+            .filter_map(|i| scaled_update(ops, i))
             .nth(2)
             .is_some()
 }
@@ -2901,10 +2911,12 @@ entry:
                     || (self.native_branch_sqrt && self.bi == 0))
                     && state == Slot::QuietOnRead
                     && matches!(src, FSrc::Mem64(_));
-                let update = self.native_updates
-                    && state == Slot::QuietOnRead
-                    && st.inputs.is_none()
-                    && scaled_update(&self.r.blocks[self.bi].ops, i);
+                let scale = if self.native_updates && st.inputs.is_none() {
+                    scaled_update(&self.r.blocks[self.bi].ops, i)
+                        .filter(|src| state == Slot::QuietOnRead || matches!(src, FSrc::Mem64(_)))
+                } else {
+                    None
+                };
                 // A balanced window without a range plan can consume the
                 // original memory operand directly. Keep its wrapping
                 // address and alignment. No volatile access, saved pair,
@@ -2920,13 +2932,13 @@ entry:
                         following(&self.r.blocks[self.bi].ops, i).next(),
                         Some(Op::X87(X87::StoreF64(_)))
                     );
-                if (sqrt_input || update || paired)
+                if (sqrt_input || scale.is_some() || paired)
                     && st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
                     && !matches!(op, FOp::SubR | FOp::DivR)
                     && let FSrc::Mem64(addr) = src
-                    && (paired || self.fold_x87_read(i, addr, update))
+                    && (paired || self.fold_x87_read(i, addr, scale))
                 {
                     // A register-only asm operand forces a separate load.
                     // Let the SSE2 instruction read the unaligned double.

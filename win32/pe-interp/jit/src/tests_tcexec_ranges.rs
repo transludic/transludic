@@ -2108,11 +2108,13 @@ fn x87_reversed_comparison_status() {
 #[test]
 fn scaled_x87_updates() {
     use crate::tests_tcexec_fns::{CODE, lower_leaf};
-    for (name, stride, shifted, in_memory, folds) in [
-        ("strided_update", 16, false, false, 4),
-        ("local_update", 16, false, true, 4),
-        ("gathered_update", 8, false, false, 0),
-        ("different_dest", 16, true, false, 0),
+    for (name, stride, shifted, in_memory, scale_first, folds) in [
+        ("strided_update", 16, false, false, false, 4),
+        ("local_update", 16, false, true, false, 4),
+        ("gathered_update", 8, false, false, false, 0),
+        ("different_dest", 16, true, false, false, 0),
+        ("scale_first", 8, false, false, true, 4),
+        ("scale_first_shifted", 8, true, false, true, 0),
     ] {
         let make = || {
             case(name, move |a| {
@@ -2121,9 +2123,14 @@ fn scaled_x87_updates() {
                 a.mov(ecx, 3)?;
                 a.set_label(&mut again)?;
                 for j in 0..4i32 {
-                    a.fld(qword_ptr(esi + stride * j))?;
-                    a.fmul(qword_ptr(ebx))?;
-                    a.fmul_2(st0, st1)?;
+                    if scale_first {
+                        a.fld(st0)?;
+                        a.fmul(qword_ptr(esi + stride * j))?;
+                    } else {
+                        a.fld(qword_ptr(esi + stride * j))?;
+                        a.fmul(qword_ptr(ebx))?;
+                        a.fmul_2(st0, st1)?;
+                    }
                     a.fadd(qword_ptr(edi + 8 * j))?;
                     a.fstp(qword_ptr(edi + 8 * j + if shifted { 8 } else { 0 }))?;
                 }

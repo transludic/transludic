@@ -1089,10 +1089,15 @@ impl Lx<'_> {
     // Preserve all volatile accesses and the SSA values of reused
     // loads. An element update can use a block-local displacement check
     // when the loop has no separate serial and ordinary copies.
-    pub(super) fn fold_x87_read(&self, i: usize, addr: V, update: bool) -> bool {
+    pub(super) fn fold_x87_read(&self, i: usize, addr: V, scale: Option<FSrc>) -> bool {
+        let update = scale.is_some();
         let checked = match self.loops.get(self.bi) {
             Some(Some(plan)) => {
-                matches!(plan.version, Version::Reuse { .. })
+                // A duplicated scale times a memory term also occurs in
+                // plain advancing streams. Keep the same reuse checks.
+                (matches!(plan.version, Version::Reuse { .. })
+                    || matches!(plan.version, Version::Original)
+                        && matches!(scale, Some(FSrc::Mem64(_))))
                     && plan
                         .scalar
                         .as_ref()
