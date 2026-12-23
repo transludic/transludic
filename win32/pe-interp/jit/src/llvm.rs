@@ -247,6 +247,7 @@ struct Lx<'a> {
     decls: Vec<String>,
     /// tc: the vector and x87 state the function uses (`vec_mask`).
     vmask: u32,
+    x87_live: Option<&'a [bool]>,
     /// tc: an fldcw records its control word (ir::S_FCWNOTE) for the notice at the exit
     /// (`fcw_note`).
     fcwnote: bool,
@@ -2429,7 +2430,16 @@ impl Lx<'_> {
                 leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
             });
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
-        let defer = self.vmask != 0 && (integer || callback || arithmetic || fast.is_some());
+        // Inactive integer continuations use the CPU's x87 state. At a
+        // boundary, flush only the active caller or reload only the active
+        // continuation. A redirect always leaves the callee's state intact.
+        let live = |i: usize| self.x87_live.is_none_or(|mask| mask[i]);
+        let send = live(self.bi);
+        let receive = c.cont.is_none_or(|to| live(to as usize));
+        let defer = send
+            && receive
+            && self.vmask != 0
+            && (integer || callback || arithmetic || fast.is_some());
         let conditional = self.vmask == 0
             && c.cont.is_some()
             && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
@@ -2464,7 +2474,7 @@ impl Lx<'_> {
             self.store_state(param_off(6), &format!("{me}sp"));
         }
         self.fcw_note();
-        if !defer {
+        if send && !defer {
             vec_copy(
                 &mut self.body,
                 self.vmask,
@@ -2568,7 +2578,7 @@ impl Lx<'_> {
         }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
-        if !defer {
+        if receive && !defer {
             vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
         }
         match c.cont {
@@ -4551,6 +4561,17 @@ windows:"#,
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
+    // Repeated two-limb divides can fault, so they need the actual CPU
+    // even when inlined. Avoid round trips through the x87 locals in
+    // integer stretches. Fixed and private plans keep their own protocol.
+    let x87_live = (vmask == TC_X87
+        && !fcwnote
+        && matches!(
+            mode,
+            EntryMode::Windows | EntryMode::Exact | EntryMode::OtherEntry
+        )
+        && leaves.iter().any(|leaf| division::inline_pair(leaf)))
+    .then(|| x87win::call_state(r));
     let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
     for bi in 0..r.blocks.len() {
         let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
@@ -4657,6 +4678,7 @@ windows:"#,
             tc,
             decls: std::mem::take(decls),
             vmask,
+            x87_live: x87_live.as_deref(),
             fcwnote,
             fast: 0..0,
             fast_suffix: None,

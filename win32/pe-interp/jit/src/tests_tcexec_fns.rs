@@ -1807,6 +1807,119 @@ fn check_inline_divide_pair(looped: bool) {
 }
 
 #[test]
+fn tc_divide_chain_x87() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    let _serial = crate::tests_exec::serial();
+    const DIV: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for join in [false, true] {
+        let mut lower = |pc, body| {
+            let bytes = assemble(&body, pc, "tc_divide_chain_x87");
+            for (i, &v) in bytes.iter().enumerate() {
+                ctx.memory.write::<u8>(pc + i as u32, v);
+            }
+            lower_leaf_code(pc, &bytes)
+        };
+        let caller = lower(
+            CODE,
+            b(move |a| {
+                a.fld1()?;
+                a.call(DIV as u64)?;
+                if join {
+                    let mut next = a.create_label();
+                    a.test(ebp, ebp)?;
+                    a.jz(next)?;
+                    a.fld1()?;
+                    a.set_label(&mut next)?;
+                }
+                a.mov(eax, 1)?;
+                a.call(DIV as u64)?;
+                a.fstp(qword_ptr(esi))?;
+                a.fnstcw(word_ptr(esi + 16))?;
+                a.ret()
+            }),
+        );
+        let helper = lower(
+            DIV,
+            b(|a| {
+                let mut done = a.create_label();
+                a.test(esi, esi)?;
+                a.jz(done)?;
+                a.xor(edx, edx)?;
+                a.div(ecx)?;
+                a.mov(eax, dword_ptr(esi + 0x34))?;
+                a.div(ecx)?;
+                a.set_label(&mut done)?;
+                a.ret()
+            }),
+        );
+        let ll = llvm::module_tc_linked(
+            &caller,
+            &[(DIV, &helper)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0;
+        let main = ll.split("define internal").next().unwrap();
+        assert!(ll.contains("q = udiv i64 %b"));
+        // An x87 operation on even one predecessor makes the whole
+        // joined continuation require the local state.
+        let count = if join { 2 } else { 1 };
+        assert_eq!(main.matches("vo_fpcc = ").count(), count);
+        assert_eq!(main.matches("vi_fpcc = ").count(), count);
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_divide_chain_x87",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for (mode, d, stop, calls) in [
+            (DivMode::Default, 3, DONE, 0),
+            (DivMode::Resume, 0, DONE, 4),
+            (DivMode::Push, 0, DONE, 4),
+            (DivMode::Unwind(DATA), 0, DATA, 1),
+        ] {
+            for pc in [CODE, caller.blocks[1].pc] {
+                let reset = |ctx: &mut Context| {
+                    init(ctx, 0);
+                    ctx.depth = 3;
+                    ctx.unwinding = false;
+                    ctx.cpu.fpu.control = 0x027f;
+                    if pc != CODE {
+                        ctx.cpu.fpu.push(4.0);
+                    }
+                    ctx.cpu.regs.ecx = d;
+                    ctx.cpu.regs.ebp = u32::from(d == 0);
+                };
+                reset(&mut ctx);
+                let got = with_div_mode(mode, || {
+                    assert_eq!(runtime::tcir::enter(&mut ctx, pc, CODE, m.fns[0]), stop)
+                });
+                assert_eq!(
+                    got,
+                    if pc == CODE || stop != DONE {
+                        calls
+                    } else {
+                        calls / 2
+                    }
+                );
+                let state = out(&ctx, stop);
+                reset(&mut ctx);
+                let want = with_div_mode(mode, || {
+                    assert_eq!(interp_until(&mut ctx, pc, 1000, Some(stop)).unwrap(), stop)
+                });
+                assert_eq!(got, want);
+                let bad = diff(&state, &out(&ctx, stop), !0);
+                assert!(bad.is_empty(), "{mode:?} {pc:x} {join}: {bad:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_divide_wide_quotient() {
     let body = b(|a| {
         let mut finish = a.create_label();

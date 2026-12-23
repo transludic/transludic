@@ -512,6 +512,48 @@ fn terminal_arithmetic(ops: &[Op]) -> Option<(Window, &Exit, &[Op])> {
     Some((w, exit, prefix))
 }
 
+/// Branches pass the local x87 state without a copy. Join their endpoints
+/// in both directions so every predecessor and successor agrees where it
+/// lives, including backedges and secondary entries. A component containing
+/// only integer computations and calls can leave the state in the CPU.
+/// Mark all other operations, including exits and fault paths, as local.
+pub(super) fn call_state(r: &Region) -> Vec<bool> {
+    let mut branches = vec![Vec::new(); r.blocks.len()];
+    let mut local = vec![false; r.blocks.len()];
+    for (i, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    local[i] |= e.poll.is_some();
+                    let to = e.to as usize;
+                    branches[i].push(to);
+                    branches[to].push(i);
+                }
+                Op::Param(_)
+                | Op::Const(_)
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Store { .. }
+                | Op::Call(_) => {}
+                _ => local[i] = true,
+            }
+        }
+    }
+    let mut work: Vec<_> = (0..local.len()).filter(|&i| local[i]).collect();
+    while let Some(i) = work.pop() {
+        for &to in &branches[i] {
+            if !local[to] {
+                local[to] = true;
+                work.push(to);
+            }
+        }
+    }
+    local
+}
+
 pub(super) fn arithmetic_leaf(r: &Region) -> bool {
     matches!(r.blocks.as_slice(), [b] if r.slots == 0 && vec_mask(r) == TC_X87 && terminal_arithmetic(&b.ops).is_some())
 }
