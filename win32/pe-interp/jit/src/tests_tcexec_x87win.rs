@@ -2021,6 +2021,61 @@ fn tc_x87_directed_sum_max() {
 }
 
 #[test]
+fn tc_x87_directed_double_memory() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let values = [
+        1.0 + f64::EPSILON,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        -0.0,
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0123),
+    ];
+    let modes = [0x0a7f, 0x0e7f, 0x087f, 0x0c7f, 0x067f, 0x027f];
+    for op in 0..6 {
+        let (name, body) = case("mixed single and double arithmetic", move |a| {
+            a.fld(dword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 4))?;
+            match op {
+                0 => a.fdivr(qword_ptr(esi + 8))?,
+                1 => a.fdiv(qword_ptr(esi + 8))?,
+                2 => a.fadd(qword_ptr(esi + 8))?,
+                3 => a.fsubr(qword_ptr(esi + 8))?,
+                4 => a.fsub(qword_ptr(esi + 8))?,
+                _ => a.fmul(qword_ptr(esi + 8))?,
+            }
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_directed_double_memory",
+            vec![fun(&name, body, vec![])],
+            values.len() * modes.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let x = values[k / 4 % values.len()];
+                    ctx.cpu.fpu.control = modes[k / 4 / values.len()];
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.memory
+                        .write::<f32>(DATA, if k & 1 == 0 { 3.0 } else { -3.0 });
+                    ctx.memory.write::<f32>(DATA + 4, 1.0);
+                    ctx.memory
+                        .write::<f64>(DATA + 8, if k & 2 == 0 { x } else { -x });
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, body) = ll.split_once("double:\n").unwrap();
+                let (wide, _) = body.split_once("general:\n").unwrap();
+                assert!(wide.contains("src = load double, ptr"));
+                assert!(ll.contains("br i1 %wide, label %double, label %general"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.

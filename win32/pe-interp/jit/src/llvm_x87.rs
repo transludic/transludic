@@ -721,6 +721,7 @@ impl Window {
 
     fn directed_ops<'a>(ops: impl Iterator<Item = &'a Op>, whole: bool) -> bool {
         let mut count = 0;
+        let mut double_input = false;
         let mut stored = false;
         for op in ops {
             match *op {
@@ -754,8 +755,15 @@ impl Window {
                 Op::X87(X87::Arith(
                     FOp::Add | FOp::Sub | FOp::SubR | FOp::Mul | FOp::Div | FOp::DivR,
                     _,
-                    FSrc::F32(_) | FSrc::St(_) | FSrc::I32(_),
-                )) if !stored => count += 1,
+                    src,
+                )) if !stored => match src {
+                    FSrc::F32(_) | FSrc::St(_) | FSrc::I32(_) => count += 1,
+                    // Let an isolated m64 operand stay in a longer
+                    // mixed-precision window. Do not clone double-only
+                    // kernels or entire functions for this case.
+                    FSrc::Mem64(_) if !whole && !double_input => double_input = true,
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -2123,6 +2131,12 @@ impl Lx<'_> {
     // The ordinary nearest path stays outside this outlined helper. Only
     // retry the suffix after the last guest store if a math check fails.
     fn directed_window(&mut self, w: &Window, outputs: &[V]) {
+        // An arbitrary m64 arithmetic operand breaks the 24-bit product
+        // width proof. The PC53 copy already handles unbounded inputs.
+        let single = !self.r.blocks[self.bi].ops[w.range.clone()]
+            .iter()
+            .any(|op| matches!(op, Op::X87(X87::Arith(_, _, FSrc::Mem64(_)))));
+        let narrow = if single { "try24" } else { "general" };
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
         let _ = writeln!(
@@ -2144,13 +2158,16 @@ precision:
   %base = getelementptr double, ptr %vst, i64 %idx
   %pc = and i32 %mode, 768
   %wide = icmp uge i32 %pc, 512
-  br i1 %wide, label %double, label %try24
-try24:
-  %pc24 = icmp eq i32 %pc, 0
-  br i1 %pc24, label %single, label %general"#,
+  br i1 %wide, label %double, label %{narrow}"#,
             w.lower,
             w.upper - w.lower
         );
+        if single {
+            self.label("try24".into());
+            self.body.push_str(
+                "  %pc24 = icmp eq i32 %pc, 0\n  br i1 %pc24, label %single, label %general\n",
+            );
+        }
         self.label("double".into());
         // The control word is stable through this straight-line window.
         // Choose the 53-bit rounding direction once so LLVM can remove
@@ -2161,8 +2178,10 @@ try24:
         self.directed_copy(w, outputs, &top, Precision::DoubleChop);
         self.label("ceil53".into());
         self.directed_copy(w, outputs, &top, Precision::DoubleCeil);
-        self.label("single".into());
-        self.directed_copy(w, outputs, &top, Precision::Single);
+        if single {
+            self.label("single".into());
+            self.directed_copy(w, outputs, &top, Precision::Single);
+        }
         self.label("general".into());
     }
 
