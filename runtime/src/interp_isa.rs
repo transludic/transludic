@@ -834,6 +834,13 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         _ => get(ctx, i, 0),
     };
     Some(match i.mnemonic() {
+        // irops: a far jump through memory (`jmp m16:32`, ff /5) in a Windows program: to the
+        // pointer's offset dword. The selector word after it is not read, as translated code
+        // doesn't (tc codegen func.rs indirect_target; issue 2968). A flat DOS program's is
+        // not taken (the operand read below names it); real mode has its own (interp/real.rs).
+        Jmp if i.code() == iced_x86::Code::Jmp_m1632 && !crate::dos::installed() => {
+            Flow::Jump(ctx.memory.read::<u32>(ea(ctx, i)))
+        }
         Jmp => Flow::Jump(target(ctx)),
         Call => Flow::Call(target(ctx)),
         Ret => {

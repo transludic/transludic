@@ -7174,6 +7174,11 @@ pub mod tcfn {
             FlowControl::IndirectBranch if ind_operand_ok(i) && i.mnemonic() == Mnemonic::Jmp => {
                 End::JmpInd
             }
+            // irops: a far jump through memory (`jmp m16:32`), to the pointer's offset: the
+            // dword `ind_target` loads at the operand's address. The selector is not read, as
+            // in Rust mode and the interpreter (tc codegen func.rs indirect_target; runtime
+            // interp_isa.rs control_flow).
+            FlowControl::IndirectBranch if i.code() == Code::Jmp_m1632 && mem_ok(i) => End::JmpInd,
             FlowControl::Return
                 if i.mnemonic() == Mnemonic::Ret
                     && matches!(i.op_count(), 0 | 1)
