@@ -1833,7 +1833,14 @@ fn counted_x87_dot_product() {
 fn append_growth_hint() {
     use crate::tests_tcexec_fns::{CODE, SPAN};
     // A different stride disqualifies an otherwise identical shared call.
-    for (name, step) in [("append_element", 8), ("strided_store", 12)] {
+    for (name, step, left, right, shifts) in [
+        ("append_element", 8, 0, 0, (false, false)),
+        ("strided_store", 12, 3, 3, (false, false)),
+        ("signed_counts", 8, 3, 3, (false, false)),
+        ("unsigned_counts", 8, 31, 31, (true, true)),
+        ("different_shifts", 8, 3, 2, (false, false)),
+        ("mixed_shifts", 8, 3, 3, (true, false)),
+    ] {
         let (_, code) = case(name, move |a| {
             let mut again = a.create_label();
             let mut grow = a.create_label();
@@ -1846,7 +1853,23 @@ fn append_growth_hint() {
             a.fstp(qword_ptr(DATA + 16))?;
             a.test(edi, edi)?;
             a.je(grow)?;
-            a.cmp(esi, edx)?;
+            if left == 0 {
+                a.cmp(esi, edx)?;
+            } else {
+                a.mov(eax, dword_ptr(DATA + 40))?;
+                a.mov(ebx, edx)?;
+                if shifts.0 {
+                    a.shr(eax, left)?;
+                } else {
+                    a.sar(eax, left)?;
+                }
+                if shifts.1 {
+                    a.shr(ebx, right)?;
+                } else {
+                    a.sar(ebx, right)?;
+                }
+                a.cmp(eax, ebx)?;
+            }
             a.jae(grow)?;
             a.fld(qword_ptr(DATA + 16))?;
             a.fstp(qword_ptr(esi))?;
@@ -1874,7 +1897,7 @@ fn append_growth_hint() {
         check_ir(
             name,
             vec![fun(name, code, vec![callee])],
-            8,
+            16,
             &Hooks {
                 prep: &|k, ctx| {
                     ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 6 };
@@ -1882,7 +1905,22 @@ fn append_growth_hint() {
                     ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::DF;
                     ctx.cpu.regs.edi = if k % 4 == 0 { 0 } else { DATA + 64 };
                     ctx.cpu.regs.esi = DATA + 64;
-                    ctx.cpu.regs.edx = DATA + [256, 64, 80, 63][k % 4];
+                    if left == 0 {
+                        ctx.cpu.regs.edx = DATA + [256, 64, 80, 63][k % 4];
+                    } else {
+                        let (a, b) = [
+                            (0, 0),
+                            (0, 7),
+                            (7, 8),
+                            (8, 7),
+                            (0, u32::MAX),
+                            (u32::MAX, 0),
+                            (0x7fff_ffff, 0x8000_0000),
+                            (0x8000_0000, 0x7fff_ffff),
+                        ][k % 8];
+                        ctx.memory.write::<u32>(DATA + 40, a);
+                        ctx.cpu.regs.edx = b;
+                    }
                     ctx.memory.write::<u32>(DATA, 25);
                     ctx.memory.write::<u32>(DATA + 24, DATA + 64);
                 },
@@ -1896,6 +1934,10 @@ fn append_growth_hint() {
                 );
                 assert_eq!(ll.contains("!18 = "), step == 8);
                 assert_eq!(ll.contains("_keep = and i32"), step == 8);
+                assert_eq!(
+                    ll.contains("span = or i32"),
+                    step == 8 && left > 0 && left == right && shifts.0 == shifts.1
+                );
             },
         );
     }

@@ -1614,6 +1614,29 @@ impl Lx<'_> {
                         );
                         continue;
                     }
+                    // Compare element counts before shifting both byte spans.
+                    // Equal SARs, like equal SHRs, order the high bits as
+                    // unsigned integers in this test. Set the low bits of
+                    // the left span to accept the entire equal-count bucket.
+                    // Keep the actual shifts for live results and CMP flags.
+                    if *bo == Bin::GeU
+                        && self.grow.is_some()
+                        && start == 0
+                        && self.fast.is_empty()
+                        && self.copy_flags.is_none()
+                        && let Op::Bin(shift @ (Bin::ShrS | Bin::ShrU), a, s) = b.ops[*x as usize]
+                        && let Op::Bin(other, z, t) = b.ops[*y as usize]
+                        && shift == other
+                        && let Op::Const(n @ 1..=31) = b.ops[s as usize]
+                        && matches!(b.ops[t as usize], Op::Const(k) if k == n)
+                    {
+                        let (a, z, mask) = (self.val(a), self.val(z), (1u32 << n) - 1);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}span = or i32 {a}, {mask}\n  {me}c = icmp uge i32 {me}span, {z}\n  {me} = zext i1 {me}c to i32"
+                        );
+                        continue;
+                    }
                     if self.integer_leaf
                         && *bo == Bin::Ne
                         && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
