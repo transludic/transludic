@@ -1477,7 +1477,7 @@ fn tc_x87_window_chop() {
 }
 
 #[test]
-fn tc_x87_window_wide_product() {
+pub(crate) fn tc_x87_window_wide_product() {
     let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("directed product of a wide intermediate", |a| {
         a.fld(dword_ptr(esi))?;

@@ -314,9 +314,10 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
         let obj = dir.join(format!("m{k}.o"));
+        let (opt_args, llc_args) = crate::tests_tcexec_fma::tool_args(text);
         let r = run_cmd(
             std::process::Command::new(&opt)
-                .args(crate::tests_tcexec_opt::opt_args(text))
+                .args(opt_args)
                 .arg("-o")
                 .arg(&bc)
                 .arg(&src),
@@ -325,7 +326,8 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         .and_then(|_| {
             run_cmd(
                 std::process::Command::new(&llc)
-                    .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                    .args(llc_args)
+                    .arg("-o")
                     .arg(&obj)
                     .arg(&bc),
                 "llc",
@@ -334,6 +336,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         if let Err(e) = r {
             panic!("{name}: {e}\n{text}");
         }
+        crate::tests_tcexec_fma::check_object(text, &obj);
         objs.push(obj);
     }
     let so = dir.join("t.so");
@@ -8185,6 +8188,10 @@ fn check_x87_leaf_top(arithmetic: bool) {
     let emit =
         |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &links).0;
     let ll = emit(&regions[0]);
+    // Every control word test ORs in the runtime's PC force, also the one after a private call:
+    // with arithmetic there are the entry's and at least one after a call.
+    let (_, windows) = crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
+    assert!(!arithmetic || windows >= 2, "{windows} tests\n{ll}");
     assert_eq!(
         ll.lines()
             .filter(|s| s.contains("result_top = icmp eq") && s.ends_with(", 7"))
