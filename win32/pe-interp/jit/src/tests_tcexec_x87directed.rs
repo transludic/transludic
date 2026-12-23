@@ -1,0 +1,153 @@
+//! Products and sums rounded up and towards zero with a 53-bit significand (deusex-web issue 2444,
+//! codexrev12). The expected values are the exact results (rational arithmetic) rounded as the
+//! Intel SDM vol. 1 4.8.4 says, never the interpreter's: it takes the direction from the same
+//! residual as the compiled code, so a mistake in both would go unseen.
+
+use iced_x86::code_asm::*;
+
+use crate::tests_exec::{Asm, case, pc_scope};
+use crate::tests_tcexec_fns::{DATA, Fun, Hooks, Out, check_ir, fun};
+
+/// PC = 53 bits; RC = up, towards zero.
+const MODES: [u16; 2] = [0x0a7f, 0x0e7f];
+
+/// What a row's run finds at ESI, and the double it leaves at EDI in each of MODES.
+type Row<T> = (T, [u64; 2]);
+
+/// Runs each case on every row, both ways, in both modes of the scheduler's test (`check_ir`
+/// changes that with each run). `put` writes a row's operands at DATA.
+fn check<T: Copy>(name: &str, cases: Vec<Fun>, rows: &[Row<T>], put: fn(&mut runtime::Memory, T)) {
+    let _pc = pc_scope(true);
+    let pick = |k: usize| (rows[k / 4], k / 2 % 2);
+    check_ir(
+        name,
+        cases,
+        4 * rows.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                let ((operands, _), mode) = pick(k);
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = MODES[mode];
+                put(&mut ctx.memory, operands);
+            },
+            oracle: &|_, k, c: &Out, _| {
+                let ((_, want), mode) = pick(k);
+                let got = u64::from_le_bytes(c.mem[0x100..0x108].try_into().unwrap());
+                let (cw, want) = (MODES[mode], want[mode]);
+                if got == want {
+                    return Vec::new();
+                }
+                vec![format!(
+                    "row {}, control word {cw:#06x}: {got:#018x}, exactly rounded {want:#018x}",
+                    k / 4
+                )]
+            },
+        },
+        false,
+        // The windows' own copy for these modes. An operation outside it goes to the runtime.
+        |ll| assert!(ll.contains("%directed = or i1 %ceil, %chop"), "{ll}"),
+    );
+}
+
+/// The end of a window that has a copy for the directed modes: the result stays in ST(0) while it
+/// is stored as a single and compared.
+fn window_end(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
+    a.fst(dword_ptr(edi + 16))?;
+    a.fcom(dword_ptr(edi + 16))?;
+    a.fnstsw(ax)?;
+    a.fstp(qword_ptr(edi))
+}
+
+/// (1.5 + d) * 1.9999999 for a d that leaves the product exact (29 bits by 24) or one bit too long
+/// for a double. The windowed case makes the wide factor as the sum of two singles, exactly.
+#[test]
+fn directed_products() {
+    // The factor as a double and as two singles.
+    let rows = [
+        (
+            (0x3ff8_0000_0100_0000u64, [1.5f32, 2f32.powi(-28)]),
+            [0x4007_ffff_e8ff_ffff, 0x4007_ffff_e8ff_ffff],
+        ),
+        (
+            (0x3ff8_0000_0080_0000, [1.5, 2f32.powi(-29)]),
+            [0x4007_ffff_e880_0000, 0x4007_ffff_e87f_ffff],
+        ),
+        (
+            (0x3ff8_0000_0180_0000, [1.5, 3. * 2f32.powi(-29)]),
+            [0x4007_ffff_e97f_ffff, 0x4007_ffff_e97f_fffe],
+        ),
+        (
+            (0xbff8_0000_0080_0000, [-1.5, -2f32.powi(-29)]),
+            [0xc007_ffff_e87f_ffff, 0xc007_ffff_e87f_ffff],
+        ),
+    ];
+    for ((wide, [a, b]), _) in rows {
+        assert_eq!((a as f64 + b as f64).to_bits(), wide);
+    }
+    let cases = [
+        case("double by single", |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 8))?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }),
+        case("windowed sum by single", |a| {
+            a.fld(dword_ptr(esi + 12))?;
+            a.fadd(dword_ptr(esi + 16))?;
+            a.fmul(dword_ptr(esi + 8))?;
+            window_end(a)?;
+            a.ret()
+        }),
+    ];
+    check(
+        "directed_products",
+        cases.map(|(n, body)| fun(&n, body, vec![])).into(),
+        &rows,
+        |mem, (wide, parts)| {
+            mem.write::<u64>(DATA, wide);
+            mem.write::<u32>(DATA + 8, 0x3fff_ffff);
+            mem.write::<[f32; 2]>(DATA + 12, parts);
+        },
+    );
+}
+
+/// 1 and 2^-60 added and subtracted: the sum is 1 with a residual on either side.
+#[test]
+fn directed_sums() {
+    let t = 2f32.powi(-60);
+    let above = [0x3ff0_0000_0000_0001, 0x3ff0_0000_0000_0000]; // 1 + 2^-60
+    let below = [0x3ff0_0000_0000_0000, 0x3fef_ffff_ffff_ffff]; // 1 - 2^-60
+    let minus = [0xbfef_ffff_ffff_ffff, 0xbfef_ffff_ffff_ffff]; // 2^-60 - 1
+    for (add, rows) in [
+        (
+            true,
+            [([1., t], above), ([1., -t], below), ([t, -1.], minus)],
+        ),
+        (
+            false,
+            [([1., -t], above), ([1., t], below), ([t, 1.], minus)],
+        ),
+    ] {
+        let cases = [false, true].map(|windowed| -> Fun {
+            let op = if add { "fadd" } else { "fsub" };
+            let body: Asm = Box::new(move |a| {
+                a.fld(dword_ptr(esi))?;
+                if add {
+                    a.fadd(dword_ptr(esi + 4))?;
+                } else {
+                    a.fsub(dword_ptr(esi + 4))?;
+                }
+                if windowed {
+                    window_end(a)?;
+                } else {
+                    a.fstp(qword_ptr(edi))?;
+                }
+                a.ret()
+            });
+            fun(&format!("{op}, windowed {windowed}"), body, vec![])
+        });
+        check("directed_sums", cases.into(), &rows, |mem, v| {
+            mem.write::<[f32; 2]>(DATA, v)
+        });
+    }
+}

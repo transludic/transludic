@@ -536,14 +536,25 @@ extern "C" fn on_segv(_: c_int) {
     // written prefix with the original runtime, whatever order it used.
     let dst = FAULT_DST.load(Ordering::Relaxed);
     let bytes: [u8; 32] = std::array::from_fn(|i| unsafe { dst.add(i).read_volatile() });
+    let at = unsafe { (*FAULTING.load(Ordering::Relaxed)).memory.base_ptr() } as usize;
+    // EDI from the start of the destination.
+    let past = (at + r.edi as usize).wrapping_sub(dst as usize) as isize;
     let s = format!(
-        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} bytes {bytes:02x?}\n",
+        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} past {past} bytes {bytes:02x?}\n",
         r.esi, r.edi, r.ecx, r.eax, r.edx, r.ebx, r.ebp, r.esp
     );
     unsafe {
         write(1, s.as_ptr() as *const c_void, s.len());
         _exit(7)
     }
+}
+
+/// The FAULT line of `test` run again as `mode`.
+fn fault_line(test: &str, mode: &str) -> String {
+    let (_, text) = child(test, mode);
+    let line = text.lines().find(|l| l.starts_with("FAULT"));
+    line.unwrap_or_else(|| panic!("{mode}: no fault: {text}"))
+        .to_string()
 }
 
 /// `rep movsd` into a read-only page, across a page, within it or down (the element loop): at the
@@ -554,12 +565,7 @@ fn tc_rep_movs_fault() {
     const NAME: &str = "tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
         for (way, done) in [("up", 0), ("within", 0), ("down", 3)] {
-            let at = |who: &str| {
-                let (_, text) = child(NAME, &format!("{who} {way}"));
-                let line = text.lines().find(|l| l.starts_with("FAULT"));
-                line.unwrap_or_else(|| panic!("{who} {way}: no fault: {text}"))
-                    .to_string()
-            };
+            let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
             // The bulk copy counts at its end; the loop has counted the elements it stored. Only
@@ -573,19 +579,47 @@ fn tc_rep_movs_fault() {
         }
         return;
     };
+    fault_in(NAME, mode);
+}
+
+/// `rep movsb` of 5 bytes, a count the translator doesn't see (tcir_rep_movs then makes one short
+/// move): nothing was stored, so the registers are as before the instruction (Intel SDM vol. 2B
+/// REP: ECX, ESI and EDI at a fault are those before the iteration that faults).
+#[test]
+fn tc_rep_movsb_short_fault() {
+    const NAME: &str = "tc_rep_movsb_short_fault";
+    let Ok(mode) = std::env::var(CHILD) else {
+        let (rust, ir) = (fault_line(NAME, "rust short"), fault_line(NAME, "ir short"));
+        assert_eq!(ir, rust);
+        let start = format!("FAULT esi {:#x} edi ", DATA + 0x80);
+        assert!(ir.starts_with(&start), "{ir}");
+        let end = format!(" past 0 bytes {:02x?}", [0xccu8; 32]);
+        assert!(ir.contains(" ecx 5 ") && ir.ends_with(&end), "{ir}");
+        return;
+    };
+    fault_in(NAME, mode);
+}
+
+/// The process that faults (`CHILD`'s mode) in `name`.
+fn fault_in(name: &str, mode: String) {
     let down = mode.ends_with("down");
+    let short = mode.ends_with("short");
+    let (count, size) = if short { (5, 1) } else { (8, 4) };
     let prep = |_: usize, ctx: &mut Context| {
         const PAGE: usize = 4096;
         let base = ctx.memory.base_ptr() as usize;
         let host = (base + 0xD_4000).next_multiple_of(PAGE);
         let page = (host - base) as u32;
         let r = &mut ctx.cpu.regs;
-        r.ecx = 8;
+        r.ecx = count;
         r.esi = DATA + 0x80;
+        if short {
+            r.edx = count;
+        }
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008
-        } else if mode.ends_with("within") {
+        } else if short || mode.ends_with("within") {
             page + 0x80
         } else {
             page - 8
@@ -614,12 +648,17 @@ fn tc_rep_movs_fault() {
             r.ebx = 0x5eed;
             ctx.cpu.flags.set(Flags::DF, down);
             let ds_sel = ctx.cpu.regs.ds;
-            ctx.rep_movs32(4, ds_sel);
+            ctx.rep_movs32(size, ds_sel);
         }
     };
-    let (name, body) = case(mode.clone(), move |a| {
+    let (case_name, body) = case(mode.clone(), move |a| {
         a.lea(eax, dword_ptr(edx + 0x77))?;
         a.mov(ebx, 0x5eed)?;
+        if short {
+            a.mov(ecx, edx)?;
+            a.rep().movsb()?;
+            return a.ret();
+        }
         a.mov(ecx, 8)?;
         if down {
             a.std()?;
@@ -631,6 +670,6 @@ fn tc_rep_movs_fault() {
         prep: &prep,
         oracle: &|_, _, _, _| Vec::new(),
     };
-    check_hooked(NAME, vec![fun(&name, body, vec![])], 1, &hooks);
+    check_hooked(name, vec![fun(&case_name, body, vec![])], 1, &hooks);
     panic!("no fault (stack {STACK:#x})");
 }

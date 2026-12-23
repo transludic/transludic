@@ -133,6 +133,8 @@ mod tests_tcexec_wrapper;
 #[cfg(test)]
 mod tests_tcexec_x87deferred;
 #[cfg(test)]
+mod tests_tcexec_x87directed;
+#[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
 mod tests_tcexec_x87pcdefault;

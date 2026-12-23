@@ -151,6 +151,31 @@ fn divide_error_after_an_integer_leaf() {
     }
 }
 
+/// Pops ST(0), and writes 1 to EAX and MOVED to ESI. With `bit`, ESI only if that register is odd.
+fn x87_leaf(bit: Option<AsmRegister32>) -> Asm {
+    b(move |a| {
+        let mut keep = a.create_label();
+        let mut skip = a.create_label();
+        a.fld(st0)?;
+        a.fadd(qword_ptr(DATA + 8))?;
+        a.fistp(qword_ptr(DATA + 32))?;
+        a.mov(eax, dword_ptr(DATA + 32))?;
+        // Not here (EDI is 1): a leaf of three x87 windows gets a private frame.
+        a.test(edi, edi)?;
+        a.jnz(keep)?;
+        a.fchs()?;
+        a.set_label(&mut keep)?;
+        if let Some(r) = bit {
+            a.test(r, 1)?;
+            a.jz(skip)?;
+        }
+        a.mov(esi, MOVED)?;
+        a.set_label(&mut skip)?;
+        a.fstp(qword_ptr(DATA + 24))?;
+        a.ret()
+    })
+}
+
 /// A caller and leaf like tc_x87_leaf_divide's. Its calls keep the leaf's registers in a frame of
 /// their own until something needs them in the CPU: here the leaf writes ESI as well.
 #[test]
@@ -177,28 +202,8 @@ fn divide_error_after_a_private_leaf() {
             a.fstp(qword_ptr(DATA + 16))?;
             a.ret()
         });
-        let leaf = b(move |a| {
-            let mut keep = a.create_label();
-            let mut skip = a.create_label();
-            a.fld(st0)?;
-            a.fadd(qword_ptr(DATA + 8))?;
-            a.fistp(qword_ptr(DATA + 32))?;
-            a.mov(eax, dword_ptr(DATA + 32))?;
-            // Not here (EDI is 1): a leaf of three x87 windows gets a private frame.
-            a.test(edi, edi)?;
-            a.jnz(keep)?;
-            a.fchs()?;
-            a.set_label(&mut keep)?;
-            if !always {
-                // The loop's last trip only.
-                a.test(ecx, 1)?;
-                a.jz(skip)?;
-            }
-            a.mov(esi, MOVED)?;
-            a.set_label(&mut skip)?;
-            a.fstp(qword_ptr(DATA + 24))?;
-            a.ret()
-        });
+        // Or the loop's last trip only.
+        let leaf = x87_leaf((!always).then_some(ecx));
         let run = |c, frame, faults, at| Run {
             c,
             d: 0,
@@ -213,5 +218,52 @@ fn divide_error_after_a_private_leaf() {
             run(2, 3, 0, [false, false]),
         ];
         check("divide_error_after_a_private_leaf", caller, leaf, 2, &runs);
+    }
+}
+
+/// The same leaf, then one divide right before the return, which stores only what the CPU doesn't
+/// have yet (llvm_div.rs `resumed_registers`). ESI must be in the CPU by then, so no call keeps the
+/// leaf's registers in a frame: only a function with fixed x87 slots does that for an x87 leaf, and
+/// llvm_x87.rs `divide_resume` gives none to one whose block returns after a divide.
+#[test]
+fn divide_error_before_the_return_after_an_x87_leaf() {
+    const NAME: &str = "divide_error_before_the_return_after_an_x87_leaf";
+    // The div is 33 bytes in: the handler's eax (tests_tcexec.rs).
+    const FAULT: u32 = 0x600d_0000 | (CODE + 33);
+    for always in [true, false] {
+        let caller = b(|a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.set_label(&mut again)?;
+            a.fld1()?;
+            a.call(LEAF as u64)?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(qword_ptr(DATA + 16))?;
+            a.fld1()?;
+            a.call(LEAF as u64)?;
+            a.xor(edx, edx)?;
+            a.div(ebp)?;
+            a.ret()
+        });
+        let mut runs = Vec::new();
+        for d in [0, 1] {
+            let moved = always || d == 1;
+            let at = if moved { MOVED } else { DATA };
+            let run = |frame, faults, quotient| Run {
+                c: 2,
+                d,
+                frame,
+                faults,
+                at: [faults == 1 && !moved, faults == 1 && moved],
+                end: Some((quotient, at)),
+            };
+            runs.push(run(0, 1, FAULT));
+            // The leaf's 1 by 3.
+            runs.push(run(3, 0, 0));
+        }
+        let leaf = x87_leaf((!always).then_some(edx));
+        check(NAME, caller, leaf, 0, &runs);
     }
 }

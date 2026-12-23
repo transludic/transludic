@@ -255,7 +255,7 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 pub(crate) struct Loaded {
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
-    spins: *mut u32,
+    pub(crate) spins: *mut u32,
     /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
     pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
@@ -337,6 +337,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
             panic!("{name}: {e}\n{text}");
         }
         crate::tests_tcexec_fma::check_object(text, &obj);
+        crate::tests_tcexec_sincos::check_object(text, &obj);
         objs.push(obj);
     }
     let so = dir.join("t.so");
