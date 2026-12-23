@@ -4768,7 +4768,15 @@ fn tc_recursive_leaf_redirect() {
 #[test]
 fn tc_recursive_continuations_vs_interpreter() {
     let _serial = crate::tests_exec::serial();
-    for (sites, live) in [(5, false), (3, true), (3, false), (4, true), (4, false)] {
+    for (sites, live) in [
+        (5, false),
+        (2, true),
+        (2, false),
+        (3, true),
+        (3, false),
+        (4, true),
+        (4, false),
+    ] {
         let body = b(move |a| {
             let mut entry = a.create_label();
             let mut base = a.create_label();
@@ -4824,6 +4832,7 @@ fn tc_recursive_continuations_vs_interpreter() {
         }
         assert!(ll.contains("%continuations = alloca"));
         assert_eq!(ll.contains("quick = and i1"), !live);
+        assert_eq!(ll.contains("popped = sub nuw i32"), !live);
         let name = format!("tc_recursive_continuations_{sites}_{live}");
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), &name, &[CODE]) else {
             return;

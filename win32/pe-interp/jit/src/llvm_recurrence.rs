@@ -580,8 +580,14 @@ impl SelfLoop {
                 !FLAGS as i32
             );
             args[P_FLAGS as usize] = format!("{me}kept");
-            args.push(pc.clone());
-            lx.edge(lx.r.blocks.len() as B, args);
+            // This edge already checked both the logical depth and the
+            // parent's saved PC. Pop exactly one frame and resume directly,
+            // leaving the unwinder to handle chunk returns and redirects.
+            let _ = writeln!(
+                lx.body,
+                "  {me}popped = sub nuw i32 {me}, 1\n  store i32 {me}popped, ptr %active, align 4"
+            );
+            Self::matched(lx, &pc, &args);
             lx.label(full);
         }
         let _ = writeln!(
@@ -706,6 +712,12 @@ impl SelfLoop {
             lx.r.pc
         );
         lx.label(found);
+        Self::matched(lx, &pc, regs);
+    }
+
+    // Multiple-site loops have no helper calls and every continuation
+    // PC is unique. Both callers have checked the expected PC already.
+    fn matched(lx: &mut Lx<'_>, pc: &str, regs: &[String]) {
         let mut targets = Vec::new();
         for b in &lx.r.blocks {
             if let Some(Op::Call(c)) = b.ops.last() {
