@@ -880,6 +880,59 @@ fn tc_x87_window_transfer_call() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_mixed_updates() {
+    use crate::tests_tcexec_fns::check_target;
+
+    // Independent accumulators. The second reads its divisor after
+    // the first store, including cases where the two addresses alias.
+    for distance in [8, 16] {
+        let (name, body) = case("mixed accumulator updates", move |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fsub(qword_ptr(edi))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fdiv(qword_ptr(esi + 16))?;
+            a.fadd(qword_ptr(edi + distance))?;
+            a.fstp(qword_ptr(edi + distance))?;
+            a.ret()
+        });
+        let inputs = [
+            3.25,
+            -0.0,
+            f64::INFINITY,
+            f64::from_bits(1),
+            f64::from_bits(0x7ff0_0000_0000_0012),
+        ];
+        check_target(
+            "tc_x87_native_mixed_updates",
+            vec![fun(&name, body, vec![])],
+            inputs.len() * 6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edi = DATA + [16, 32][k / 3 % 2];
+                    for i in 0..7 {
+                        ctx.memory.write::<f64>(DATA + i * 8, 1.0 + i as f64);
+                    }
+                    ctx.memory.write::<f64>(DATA, inputs[k / 6]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "subsd "#), distance == 8);
+                assert_eq!(hot.contains(r#"call double asm "addsd "#), distance == 8);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_intermediates() {
     let values = [
         1.25,
