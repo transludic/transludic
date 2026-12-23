@@ -270,6 +270,10 @@ fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
 
 /// opt + llc each module, cc -shared, dlopen; None when the tools are missing.
 fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
+    load_modules(&[ll, stubs], name, entries)
+}
+
+fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -292,7 +296,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
         std::env::temp_dir().join(format!("theseus-tcexec-{}-{n}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut objs = Vec::new();
-    for (k, text) in [ll, stubs].iter().enumerate() {
+    for (k, text) in modules.iter().enumerate() {
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
@@ -6567,6 +6571,83 @@ fn tc_cached_leaf() {
 /// A linked direct call runs at caller depth + 1. A blocked call preserves
 /// the pre-call flags, a primary entry clears them, and even a redirected
 /// return to the expected PC must process EXIT_UNWIND.
+#[test]
+fn tc_linked_registers() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            // Skip the small wrapper inliner and force a real module boundary.
+            let mut invoke = a.create_label();
+            a.mov(eax, 0x31415926)?;
+            a.mov(ebx, 0x17181920)?;
+            a.mov(edi, 0xabcd)?;
+            a.test(ecx, ecx)?;
+            a.jz(invoke)?;
+            a.mov(edi, 0xcdef)?;
+            a.set_label(&mut invoke)?;
+            a.call(TARGET as u64)?;
+            a.adc(ebx, edi)?;
+            a.add(eax, ebx)?;
+            a.ret()
+        }),
+    );
+    let callee = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            let mut keep = a.create_label();
+            let mut ordinary = a.create_label();
+            a.test(ecx, ecx)?;
+            a.jz(keep)?;
+            a.mov(ebx, edx)?;
+            a.set_label(&mut keep)?;
+            a.mov(eax, edx)?;
+            a.cmp(ecx, 2)?;
+            a.jne(ordinary)?;
+            a.mov(dword_ptr(esp), DATA)?;
+            a.set_label(&mut ordinary)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, callee];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit =
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
+    let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
+    assert!(caller.contains("call i64 @t_1200("));
+    assert!(!caller.contains("call i32 @tcir_finish("));
+    let Some(m) = load_modules(
+        &[&caller, &callee, &stubs(&BTreeSet::new())],
+        "tc_linked_registers",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for limit in [2, 3] {
+        unsafe { *m.limit = limit };
+        for choice in 0..4 {
+            for input in [0, 1, 0x8000_0000, u32::MAX] {
+                let end = if limit == 2 {
+                    TARGET
+                } else if choice == 2 {
+                    DATA
+                } else {
+                    DONE
+                };
+                assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                    ctx.cpu.regs.ecx = choice;
+                    ctx.cpu.regs.edx = input;
+                }));
+            }
+        }
+    }
+}
+
 #[test]
 fn tc_linked_primary() {
     let _serial = crate::tests_exec::serial();

@@ -476,9 +476,10 @@ impl Lx<'_> {
         &mut self,
         me: &str,
         pc: u32,
-        flags: V,
+        c: &Call,
         leaf: bool,
         expected: Option<u32>,
+        overwritten: u32,
     ) {
         let blocked = self.fresh("blocked");
         let (run, join) = (self.fresh("leaf"), self.fresh("back"));
@@ -495,7 +496,11 @@ impl Lx<'_> {
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
         self.label(blocked.clone());
-        self.restore_call_flags(flags);
+        // A rejected call has not defined any of the callee's outputs.
+        if overwritten != 0 {
+            self.commit_masked(&c.exit.state, overwritten);
+        }
+        self.restore_call_flags(c.exit.state[P_FLAGS as usize]);
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(run.clone());
         self.store_state(S_FLAGS, "0");

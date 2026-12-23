@@ -29,6 +29,8 @@ use crate::ir::*;
 mod indirect;
 pub use indirect::Indirect;
 
+#[path = "llvm_abi.rs"]
+mod abi;
 #[path = "llvm_div.rs"]
 mod division;
 #[path = "llvm_leaf.rs"]
@@ -156,6 +158,7 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     sites: Option<&'a indirect::Sites<'a>>,
+    summaries: Option<&'a HashMap<u32, abi::Summary>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
     /// Only a linked tc translation can call another LLVM definition.
@@ -194,6 +197,7 @@ struct Lx<'a> {
     indirect: &'a [&'a Region],
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
+    summaries: Option<&'a HashMap<u32, abi::Summary>>,
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
@@ -2285,6 +2289,11 @@ impl Lx<'_> {
                         .flat_map(|b| &b.ops)
                         .any(|op| matches!(op, Op::Count(_)))
             });
+        let summary = primary
+            .filter(|_| c.cont.is_some())
+            .and_then(|r| self.summaries?.get(&r.pc).copied());
+        let overwritten = summary.map_or(0, abi::Summary::overwritten);
+        let preserved = summary.map_or(0, abi::Summary::preserved);
         // A return-only integer leaf cannot observe or change vector or
         // x87 state. Keep it local across the call. Any exit before the
         // continuation must still write the caller's pending values.
@@ -2316,7 +2325,7 @@ impl Lx<'_> {
         {
             // A primary entry clears flags. Only a rejected call or
             // dispatch fallback needs the guest flags at CALL.
-            self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
+            self.commit_masked(&c.exit.state, !(1 << P_FLAGS | overwritten));
         } else {
             self.commit_state(&c.exit.state);
         }
@@ -2345,9 +2354,10 @@ impl Lx<'_> {
             self.call_primary(
                 me,
                 leaf.pc,
-                c.exit.state[P_FLAGS as usize],
+                c,
                 leaf::eligible(leaf) || leaf::guarded(leaf),
                 expected,
+                0,
             );
         } else if let Some(r) = primary {
             self.invalidate_indirect();
@@ -2362,9 +2372,10 @@ impl Lx<'_> {
             self.call_primary(
                 me,
                 r.pc,
-                c.exit.state[P_FLAGS as usize],
-                leaf::eligible(r),
+                c,
+                summary.is_some() || leaf::eligible(r),
                 expected,
+                overwritten,
             );
         } else if !nested && target.is_none() && self.tail.is_none() && !self.indirect.is_empty() {
             self.call_indirect(me, &t, self.indirect, c);
@@ -2468,7 +2479,13 @@ impl Lx<'_> {
                 }
                 let mut args: Vec<_> = forwarded.unwrap_or_else(|| {
                     (0..NP as u32)
-                        .map(|k| self.load_state(param_off(k)))
+                        .map(|k| {
+                            if preserved & (1 << k) != 0 {
+                                self.val(c.exit.state[k as usize])
+                            } else {
+                                self.load_state(param_off(k))
+                            }
+                        })
                         .collect()
                 });
                 if self.tail.is_some() {
@@ -3120,6 +3137,7 @@ pub fn module_tc_linked(
     }
     let links = Links {
         sites,
+        summaries: (!counted).then_some(&plan.summaries),
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
@@ -4003,6 +4021,7 @@ fn emit_with<'a>(
             private_regs: false,
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
+            summaries: links.summaries,
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,

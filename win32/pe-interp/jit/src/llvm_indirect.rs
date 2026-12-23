@@ -12,6 +12,7 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
     pub(super) dead_returns: BTreeSet<u32>,
+    pub(super) summaries: HashMap<u32, abi::Summary>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -176,6 +177,7 @@ impl<'a> Indirect<'a> {
         // through a stack argument by a small wrapper.
         let mut callbacks = HashMap::<u32, BTreeSet<u32>>::new();
         let mut forwards = Vec::new();
+        let mut direct = BTreeSet::new();
         for r in regions {
             let mut fields = Vec::new();
             if r.blocks.len() <= 64 {
@@ -194,6 +196,9 @@ impl<'a> Indirect<'a> {
                 let Some(dst) = constant(b, c.exit.pc) else {
                     continue;
                 };
+                if c.cont.is_some() {
+                    direct.insert(dst);
+                }
                 for &(offset, pc) in &fields {
                     if pc != dst {
                         installed.entry((dst, offset)).or_default().insert(pc);
@@ -358,6 +363,14 @@ impl<'a> Indirect<'a> {
                 }
                 let bodies = candidates.into_iter().map(|pc| pool[&pc].1).collect();
                 plan.sites.entry(r.pc).or_default().insert(bi, bodies);
+            }
+        }
+        for r in regions {
+            if direct.contains(&r.pc)
+                && available(r.pc)
+                && let Some(summary) = abi::summary(r)
+            {
+                plan.summaries.insert(r.pc, summary);
             }
         }
         plan
@@ -574,7 +587,7 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, pc);
-            self.call_primary(&name, pc, flags, leaf || leaf::guarded(body), expected);
+            self.call_primary(&name, pc, c, leaf || leaf::guarded(body), expected, 0);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let _ = writeln!(self.body, "  br label %{join}");
         }
