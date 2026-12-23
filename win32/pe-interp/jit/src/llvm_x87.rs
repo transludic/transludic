@@ -886,7 +886,6 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
 fn windows(ops: &[Op]) -> Vec<Window> {
     let mut start = 0;
     let mut list = Vec::new();
-    let mut owner = vec![None; ops.len()];
     for (i, op) in ops.iter().enumerate() {
         // These helpers consume only scalar values. Keep their stack
         // operands in SSA and apply the TOP guard to the whole chain.
@@ -899,13 +898,43 @@ fn windows(ops: &[Op]) -> Vec<Window> {
             continue;
         }
         if let Some(w) = Window::new(ops, start..i) {
-            owner[w.range.clone()].fill(Some(list.len()));
             list.push(w);
         }
         start = i + 1;
     }
+    connect(ops, list)
+}
+
+// A directed window can restart only after the last guest write. Split
+// earlier arithmetic at stores in the outlined helper, keeping a single
+// TOP/precision guard and uninterrupted load reuse on the nearest path.
+fn prefixes(ops: &[Op], range: Range<usize>) -> Vec<Window> {
+    let mut parts = Vec::new();
+    let Some(last) = ops[range.clone()]
+        .iter()
+        .rposition(|op| matches!(op, Op::X87(X87::Arith(..))))
+    else {
+        return parts;
+    };
+    let mut start = range.start;
+    for i in range.start..range.start + last {
+        if matches!(ops[i], Op::Store { .. }) {
+            if let Some(part) = Window::new(ops, start..i).and_then(|w| w.directed_suffix(ops)) {
+                parts.push(part);
+            }
+            start = i + 1;
+        }
+    }
+    connect(ops, parts)
+}
+
+fn connect(ops: &[Op], mut list: Vec<Window>) -> Vec<Window> {
     if list.is_empty() {
         return list;
+    }
+    let mut owner = vec![None; ops.len()];
+    for (i, w) in list.iter().enumerate() {
+        owner[w.range.clone()].fill(Some(i));
     }
     for (i, op) in ops.iter().enumerate() {
         inputs(op, |v| {
@@ -1436,7 +1465,7 @@ impl Lx<'_> {
         for w in windows(ops) {
             self.ops(start..w.range.start, None);
             start = w.range.end;
-            self.window(w);
+            self.window(w, false);
         }
         if let Some(plan) = floating {
             self.ops(start..ops.len() - 1, None);
@@ -1800,7 +1829,7 @@ entry:
         Some(())
     }
 
-    fn window(&mut self, w: Window) {
+    fn window(&mut self, w: Window, prefix: bool) {
         let id = self.fresh("x87");
         let name = format!("x87_slow_{:x}_{id}", self.r.pc);
         let mut args = String::from("ptr %st, ptr %mem, ptr %vs, ptr %vst");
@@ -1827,6 +1856,23 @@ entry:
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
         let mut exact = w.range.clone();
+        if !prefix && !direct {
+            let parts = prefixes(&self.r.blocks[self.bi].ops, exact.clone());
+            // Each child returns any cross-window SSA values through the
+            // same scratch buffer. If the caller has no outputs of its own,
+            // make the buffer local to this helper.
+            if w.outputs.is_empty()
+                && let Some(n) = parts.iter().map(|p| p.outputs.len()).max()
+                && n != 0
+            {
+                let _ = writeln!(self.body, "  %x87out = alloca [{n} x i32], align 4");
+            }
+            for part in parts {
+                self.ops(exact.start..part.range.start, None);
+                exact.start = part.range.end;
+                self.window(part, true);
+            }
+        }
         if let Some(tail) = w.directed_suffix(&self.r.blocks[self.bi].ops) {
             self.ops(exact.start..tail.range.start, None);
             self.directed_window(&tail, &w.outputs);
@@ -1834,9 +1880,14 @@ entry:
         }
         self.ops(exact, None);
         self.vmask = saved;
+        let attr = if prefix {
+            "alwaysinline"
+        } else {
+            "noinline cold"
+        };
         let _ = writeln!(
             self.slow,
-            "define internal void @{name}({args}) noinline cold {{\nentry:\n{}",
+            "define internal void @{name}({args}) {attr} {{\nentry:\n{}",
             self.body
         );
         self.body = body;
@@ -1849,6 +1900,18 @@ entry:
             );
         }
         self.slow.push_str("  ret void\n}\n\n");
+
+        if prefix {
+            let _ = writeln!(self.body, "  call void @{name}({args})");
+            for (i, &v) in w.outputs.iter().enumerate() {
+                let val = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  %{id}p{i} = getelementptr i32, ptr %x87out, i64 {i}\n  {val} = load i32, ptr %{id}p{i}, align 4"
+                );
+            }
+            return;
+        }
 
         let top = self.window_guard(&w, &id);
         if direct {

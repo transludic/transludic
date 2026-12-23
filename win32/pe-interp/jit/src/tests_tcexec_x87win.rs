@@ -1636,6 +1636,49 @@ fn tc_x87_directed_retry_after_compare() {
 }
 
 #[test]
+fn tc_x87_directed_retry_after_stores() {
+    // An earlier store feeds the next group. A failed final division
+    // must retry from the saved TOP without repeating the first store.
+    let modes = [0x023f, 0x083f, 0x0c3f, 0x0a3f, 0x0e3f];
+    let divisors = [3.0, 0.0, -3.0, f32::NAN];
+    for pc in [false, true] {
+        let _pc = crate::tests_exec::pc_scope(pc);
+        let (name, body) = case("directed arithmetic between guest stores", |a| {
+            a.fld(dword_ptr(esi))?;
+            for off in [0, 4] {
+                a.fmul(dword_ptr(esi + 4))?;
+                a.fadd(dword_ptr(esi + 8))?;
+                a.fsub(dword_ptr(esi + 12))?;
+                a.fst(dword_ptr(esi + off))?;
+                a.fadd(dword_ptr(esi + off))?;
+            }
+            a.fdiv(dword_ptr(esi + 16))?;
+            a.fnstsw(ax)?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_directed_retry_after_stores",
+            vec![fun(&name, body, vec![])],
+            modes.len() * divisors.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = modes[k % modes.len()];
+                    let d = divisors[k / modes.len()];
+                    for (i, v) in [1.25, 0.2, 3.0, 1.0, d].into_iter().enumerate() {
+                        ctx.memory.write::<f32>(DATA + 4 * i as u32, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert!(ll.matches("%dpf = load atomic").count() >= 3),
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_directed_suffix() {
     let (name, body) = case("PC=24 restart after a guest store", |a| {
         a.fild(dword_ptr(esi))?;
