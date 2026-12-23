@@ -6354,13 +6354,14 @@ fn tc_inline_round_leaf() {
 
 #[test]
 fn tc_inline_loop_accumulator() {
-    check_loop_accumulator(false, false);
-    check_loop_accumulator(false, true);
-    check_loop_accumulator(true, false);
-    check_loop_accumulator(true, true);
+    for single in [false, true] {
+        check_loop_accumulator(false, single, false);
+        check_loop_accumulator(true, single, false);
+        check_loop_accumulator(true, single, true);
+    }
 }
 
-fn check_loop_accumulator(stack: bool, single: bool) {
+fn check_loop_accumulator(stack: bool, single: bool, windowed: bool) {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -6369,6 +6370,10 @@ fn check_loop_accumulator(stack: bool, single: bool) {
         CODE,
         b(move |a| {
             let mut again = a.create_label();
+            if windowed {
+                a.fld1()?;
+                a.fstp(st0)?;
+            }
             a.mov(edx, 2)?;
             a.set_label(&mut again)?;
             a.mov(ecx, 2)?;
@@ -6449,6 +6454,14 @@ fn check_loop_accumulator(stack: bool, single: bool) {
     let entry = format!("define internal i64 @t_{LEAF:x}(");
     assert!(plain.contains(&entry));
     assert!(!emit(true).0.contains(&entry));
+    assert_eq!(
+        plain.contains(&format!("call i64 @t_{LEAF:x}(ptr %leaf_regs,")),
+        windowed
+    );
+    assert_eq!(
+        plain.contains(&format!("call i64 @t_{LEAF:x}_resume(ptr %shadow,")),
+        windowed
+    );
     assert!(!plain.contains("!llvm.loop !16"));
     assert_eq!(
         native
@@ -6471,9 +6484,39 @@ fn check_loop_accumulator(stack: bool, single: bool) {
         ) else {
             return;
         };
+        if windowed && single {
+            // Output aliases the leaf's return PC. Six products of one
+            // redirect both a fixed entry and a guard miss to 6.0f's bits.
+            unsafe { *m.limit = 3 };
+            for cw in [0x027f, 0x0a7f] {
+                assert!(!check_linked_call(
+                    &mut ctx,
+                    &m,
+                    CODE,
+                    6.0f32.to_bits(),
+                    |ctx| {
+                        ctx.cpu.fpu.st_top = 8;
+                        ctx.cpu.fpu.control = cw;
+                        ctx.cpu.regs.esi = DATA;
+                        ctx.cpu.regs.ebx = DATA;
+                        ctx.cpu.regs.edi = STACK - 24;
+                        for i in 0..6 {
+                            ctx.memory.write::<f32>(DATA + i * 4, 1.0);
+                        }
+                    }
+                ));
+            }
+        }
         for (limit, stop) in [(2, LEAF), (3, DONE)] {
             unsafe { *m.limit = limit };
-            for (top, cw) in [(8, 0x027f), (6, 0x027f), (0, 0x027f), (8, 0x0a7f)] {
+            for (top, cw) in [
+                (8, 0x027f),
+                (6, 0x027f),
+                (0, 0x027f),
+                (8, 0x0a7f),
+                (8, 0x007f),
+                (8, 0x0c7f),
+            ] {
                 for dst in [
                     DATA + 8,
                     DATA + 101,

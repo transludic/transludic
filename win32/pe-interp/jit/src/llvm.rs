@@ -2689,7 +2689,11 @@ impl Lx<'_> {
         let arithmetic = self.forward_arithmetic
             && c.cont.is_some()
             && inline.is_some_and(|l| {
-                leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+                if self.vmask == TC_X87 {
+                    !self.block_x87 && self.x87_live.is_none() && leaf::accumulator(l)
+                } else {
+                    leaf::eligible(l) && (x87win::arithmetic_leaf(l) || x87win::popping_leaf(l))
+                }
             });
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         // Inactive integer continuations use the CPU's x87 state. At a
@@ -4562,8 +4566,9 @@ fn emit_with<'a>(
     let transfer = sites.is_some()
         && matches!(mode, EntryMode::Fixed(plan, _) if plan.transfer_call)
         && vec_mask(r) == TC_X87;
-    // Like comparison callbacks, a direct arithmetic leaf can use
-    // private registers. Require a fixed caller with a CW guard.
+    // Only fixed arithmetic callers may specialize a leaf's control word.
+    // A windowed caller can also forward a loop accumulator, passing the
+    // actual control word and all eight slots to the leaf's own guard.
     let fixed_caller = sites.is_none()
         && matches!(mode, EntryMode::Fixed(plan, _) if !plan.relative() && !plan.transfer_call)
         && vec_mask(r) == TC_X87;
@@ -4572,6 +4577,10 @@ fn emit_with<'a>(
             .iter()
             .any(|l| leaf::eligible(l) && x87win::popping_leaf(l));
     let arithmetic = popping
+        || sites.is_none()
+            && matches!(mode, EntryMode::Windows)
+            && vec_mask(r) == TC_X87
+            && leaves.iter().any(|l| leaf::accumulator(l))
         || fixed_caller
             && leaves
                 .iter()
@@ -4637,7 +4646,7 @@ fn emit_with<'a>(
             "  %leaf_regs = alloca [{} x i8], align 8
   %leaf_top = getelementptr inbounds i8, ptr %leaf_regs, i64 {TC_FPU_TOP}
   %leaf_fcc = getelementptr inbounds ptr, ptr %leaf_top, i32 1",
-            TC_FPU_TOP + 8 + 4
+            leaf::FRAME_SIZE
         );
     } else if !forwarded.is_empty() {
         let _ = writeln!(
@@ -5453,6 +5462,17 @@ windows:"#,
             r.pc,
             precision.bits()
         ),
+        (true, EntryMode::OtherEntry { .. })
+            if links.sites.is_none()
+                && links
+                    .caller
+                    .is_some_and(|c| c.pc != r.pc && vec_mask(c) == TC_X87)
+                && leaves.iter().any(|l| l.pc == r.pc)
+                && leaf::accumulator(r) =>
+        {
+            assert_eq!(params, "ptr %st");
+            leaf::isolated_windows(r.pc)
+        }
         (true, EntryMode::OtherEntry { .. }) => format!(
             "define internal i64 @t_{:x}_windows({params}, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
