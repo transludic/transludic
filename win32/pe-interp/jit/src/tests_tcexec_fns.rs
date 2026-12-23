@@ -12173,6 +12173,21 @@ fn tc_nearest_integer_helper() {
         }
         assert!(!emit(&other).1.unwrap().contains(marker));
     }
+    // Keep the low result, but feed a different borrow to the high word.
+    let mut changed = regions.clone();
+    let ops = &mut changed[1].blocks[3].ops;
+    let (i, lo) = ops
+        .iter()
+        .enumerate()
+        .find_map(|(i, op)| match *op {
+            ir::Op::Bin(ir::Bin::LtU, x, _) if matches!(ops[x as usize], ir::Op::Param(0)) => {
+                Some((i, x))
+            }
+            _ => None,
+        })
+        .unwrap();
+    ops[i] = ir::Op::Bin(ir::Bin::LtU, lo, lo);
+    assert!(!emit(&changed).1.unwrap().contains(marker));
     // Even a one-byte overlap with the saved high word invalidates the proof.
     let mut overlap = regions.clone();
     overlap[1] = lower_leaf(HELPER, nearest_integer_helper(17));

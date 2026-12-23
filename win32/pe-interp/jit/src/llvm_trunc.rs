@@ -98,15 +98,17 @@ fn correction(b: &[Op], edge: &Edge, high: i32, kind: Bin) -> Option<()> {
     // The second ADC/SBB receives the carry out of the first. Check
     // the actual SSA values used by both comparisons and by the edge.
     (0..next).find_map(|v| {
+        // SBB by zero compares the old low word directly with CF.
+        if kind == Bin::Sub {
+            return (binary(b, v, Bin::LtU)? == (lo, cf)
+                && predicate::passes_bit(b, v as usize, next))
+            .then_some(());
+        }
         let (lt, more) = binary(b, v, Bin::Or)?;
         let (x, y) = binary(b, lt, Bin::LtU)?;
         let (eq, c) = binary(b, more, Bin::And)?;
-        let carry = if kind == Bin::Add {
-            x == edge.args[0] && y == lo
-        } else {
-            x == lo && matches!(b[y as usize], Op::Const(0))
-        };
-        (carry
+        (x == edge.args[0]
+            && y == lo
             && c == cf
             && binary(b, eq, Bin::Eq)? == (x, y)
             && predicate::passes_bit(b, v as usize, next))
