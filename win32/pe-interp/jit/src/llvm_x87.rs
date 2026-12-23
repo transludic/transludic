@@ -2229,6 +2229,7 @@ try24:
         precision: Precision,
         raw_f32: (bool, bool),
     ) -> String {
+        let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         let single = precision == Precision::Single;
         let ceil = precision.ceil();
         let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
@@ -2242,12 +2243,19 @@ try24:
   br i1 {me}finite, label %{good}, label %general, !prof !5"#
                 );
             } else {
+                // Reuse the exponent guard for TwoSum. Below 2^1022 a
+                // sum with either operand >= 2^1023 in magnitude has
+                // exact cancellation by Sterbenz. Otherwise subtracting
+                // either operand from the sum stays below 3 * 2^1022,
+                // and recovering the other differs only by rounding.
+                // Retry the top two bins where recovery could overflow.
+                let limit = if !single && add { 2044 } else { 2046 };
                 let _ = writeln!(
                     self.body,
                     r#"  {me}exp = lshr i64 {me}bits, 52
   {me}e = and i64 {me}exp, 2047
   {me}bias = sub i64 {me}e, 1
-  {me}normal = icmp ult i64 {me}bias, 2046
+  {me}normal = icmp ult i64 {me}bias, {limit}
   {me}zero = fcmp oeq double {me}r, 0.0
   {me}ok = or i1 {me}normal, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
@@ -2297,7 +2305,6 @@ try24:
                 "  {me}pos = icmp sge i64 {me}bits, 0\n  {me}away = and i1 {ceil}, {me}pos"
             );
         }
-        let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         if add {
             // Reverse operations have already exchanged a and b.
             let rhs = if op == FOp::Add {
@@ -2329,17 +2336,6 @@ try24:
   {me}db = fsub double {rhs}, {me}bb
   {me}error = fadd double {me}da, {me}db"#
             );
-            // In the unbounded TwoSum case, x - a can overflow even
-            // when x is finite. A NaN residual has no ordered sign.
-            // Replay through round_cw for its exact tie handling.
-            if !single && bounds.is_none() {
-                let valid = self.fresh("residual");
-                let _ = writeln!(
-                    self.body,
-                    "  {me}valid = fcmp ord double {me}error, {me}error\n  br i1 {me}valid, label %{valid}, label %general, !prof !5"
-                );
-                self.label(valid);
-            }
         } else if !single {
             // Match fpu_pc::{mul_slow,div_slow}. PC=53 intermediates can
             // have 53 significant bits even when every input was an f32.

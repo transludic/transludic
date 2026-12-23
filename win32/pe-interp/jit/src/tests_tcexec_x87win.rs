@@ -1982,25 +1982,41 @@ fn tc_x87_directed_sum_max() {
         a.ret()
     });
     let modes = [0x0a7f, 0x0e7f, 0x0b7f, 0x0f7f];
+    let pairs = [
+        // The nearest sum is one ulp below MAX. Subtracting
+        // the small operand then hits the overflow midpoint.
+        (-1.5 * 2f64.powi(971), f64::MAX),
+        // Exact cancellation and both sides of the exponent guard.
+        (-f64::from_bits(f64::MAX.to_bits() - 1), f64::MAX),
+        (-2f64.powi(969), 2f64.powi(1022)),
+        (2f64.powi(969), 2f64.powi(1022)),
+    ];
     check_ir(
         "tc_x87_directed_sum_max",
         vec![fun(&name, body, vec![])],
-        modes.len() * 4,
+        modes.len() * pairs.len() * 4,
         &Hooks {
             prep: &|i, ctx| {
                 let sign = if i & 1 == 0 { 1.0 } else { -1.0 };
+                let (a, b) = pairs[i / 4 % pairs.len()];
                 let f = &mut ctx.cpu.fpu;
-                f.control = modes[i / 4];
+                f.control = modes[i / 4 / pairs.len()];
                 f.st_top = 6;
-                // The nearest sum is one ulp below MAX. Subtracting
-                // the small operand then hits the overflow midpoint.
-                f.st[6 + (i % 4) / 2] = -sign * 1.5 * 2f64.powi(971);
-                f.st[7 - (i % 4) / 2] = sign * f64::MAX;
+                f.st[6 + (i % 4) / 2] = sign * a;
+                f.st[7 - (i % 4) / 2] = sign * b;
             },
             ..Hooks::none()
         },
         false,
-        |ll| assert!(ll.contains("double:\n")),
+        |ll| {
+            let (_, body) = ll.split_once("double:\n").unwrap();
+            let (wide, _) = body.split_once("single:\n").unwrap();
+            assert!(
+                wide.lines()
+                    .any(|l| { l.contains("normal = icmp ult") && l.ends_with(", 2044") })
+            );
+            assert!(!wide.contains("valid = fcmp ord"));
+        },
     );
 }
 
