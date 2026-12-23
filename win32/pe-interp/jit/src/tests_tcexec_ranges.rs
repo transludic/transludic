@@ -446,6 +446,7 @@ fn counted_conditional_exchange() {
         let (_, code) = case(name, move |a| {
             let mut again = a.create_label();
             let mut step = a.create_label();
+            a.mov(ebx, esi)?;
             a.set_label(&mut again)?;
             a.mov(eax, dword_ptr(esi + 4))?;
             a.mov(edx, dword_ptr(esi))?;
@@ -479,7 +480,77 @@ fn counted_conditional_exchange() {
                 ..Hooks::none()
             },
             false,
-            |ll| assert_eq!(ll.contains("!llvm.loop !6"), second),
+            |ll| {
+                assert_eq!(ll.contains("!llvm.loop !6"), second);
+                assert_eq!(ll.contains("!tc.exchange "), second);
+            },
+        );
+    }
+}
+
+#[test]
+fn indexed_exchange_requires_the_previous_word_on_both_paths() {
+    for (name, step, dst, side) in [
+        ("exchange_restarts", 1, 4, false),
+        ("unequal_stride", 2, 4, false),
+        ("wrong_destination", 1, 8, false),
+        ("extra_predecessor", 1, 4, true),
+    ] {
+        let (_, code) = case(name, move |a| {
+            let mut outer = a.create_label();
+            let mut again = a.create_label();
+            let mut advance = a.create_label();
+            a.mov(ebx, 2)?;
+            a.set_label(&mut outer)?;
+            a.xor(edx, edx)?;
+            a.mov(ecx, esi)?;
+            if side {
+                a.test(ecx, ecx)?;
+                a.je(advance)?;
+            }
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(edx * 4 + DATA as i32 + 4))?;
+            a.mov(edi, dword_ptr(edx * 4 + DATA as i32))?;
+            a.cmp(edi, eax)?;
+            a.jle(advance)?;
+            a.mov(dword_ptr(edx * 4 + DATA as i32), eax)?;
+            a.mov(dword_ptr(edx * 4 + DATA as i32 + dst), edi)?;
+            a.set_label(&mut advance)?;
+            a.add(edx, step)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.dec(ebx)?;
+            a.jnz(outer)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            32,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = (k / 2 + 1) as u32;
+                    for i in 0..36 {
+                        let words = [7, 7, i32::MIN, 9, i32::MAX, -1];
+                        ctx.memory
+                            .write::<i32>(DATA + 4 * i, words[(i as usize + k / 2) % words.len()]);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(
+                    ll.contains("!tc.exchange "),
+                    step == 1 && dst == 4 && !side,
+                    "{name}"
+                );
+                if let Some((_, cold)) =
+                    ll.split_once("_windows(ptr %st, ptr %mem, i32 %pc_in) noinline")
+                {
+                    assert!(!cold.contains("!tc.exchange "));
+                }
+            },
         );
     }
 }

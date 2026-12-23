@@ -245,6 +245,7 @@ struct Lx<'a> {
     copy_flags: Option<V>,
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
+    exchange: Option<reduce::Exchange>,
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
@@ -1402,6 +1403,17 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "  ret i32 {pc}");
     }
     fn edge(&mut self, to: B, mut args: Vec<String>) {
+        if self
+            .exchange
+            .is_some_and(|p| p.preheader == self.bi && p.head == to as usize)
+        {
+            // Seed both PHIs. Leaving the first word undefined lets the
+            // previous outer iteration's value stay live across the reset.
+            self.body += "  %exchange_mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %exchange_serial = icmp eq i8 %exchange_mode, 0
+  store i32 0, ptr %exchange_slot, align 4
+  store i1 false, ptr %exchange_valid, align 1\n";
+        }
         if let Some(repeat) = self.repeat {
             repeat.guard(self, to, &mut args);
         }
@@ -2162,7 +2174,21 @@ impl Lx<'_> {
                         self.body,
                         "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{alias}"
                     );
-                    if *size == 4 {
+                    if self
+                        .exchange
+                        .is_some_and(|p| p.head == self.bi && p.load == v)
+                    {
+                        // Keep the first load and every parallel load. The
+                        // separate invariant select lets LLVM unswitch the
+                        // loop without changing either guest store.
+                        let _ = writeln!(
+                            self.body,
+                            "  %have_word = load i1, ptr %exchange_valid, align 1
+  %last_word = load i32, ptr %exchange_slot, align 4
+  %next_word = select i1 %have_word, i32 %last_word, i32 {me}l
+  {me} = select i1 %exchange_serial, i32 %next_word, i32 {me}l, !tc.exchange !{{}}"
+                        );
+                    } else if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
                         let e = if *signed { "sext" } else { "zext" };
@@ -2521,6 +2547,16 @@ impl Lx<'_> {
                 Op::BrIf(c, t) => {
                     let c = self.val(*c);
                     let _ = writeln!(self.body, "  {me}c = icmp ne i32 {c}, 0");
+                    if let Some(p) = self.exchange.filter(|p| p.head == self.bi) {
+                        let _ = writeln!(
+                            self.body,
+                            "  %exchange_word = select i1 {me}c, i32 {}, i32 {}
+  store i32 %exchange_word, ptr %exchange_slot, align 4
+  store i1 true, ptr %exchange_valid, align 1",
+                            self.val(p.unchanged),
+                            self.val(p.stored)
+                        );
+                    }
                     self.branch_if(&format!("{me}c"), t, None);
                 }
                 Op::Br(t) => self.target(t, None),
@@ -4135,7 +4171,9 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     if mask == 0
         && !r.split
         && ops <= 1024
-        && (conditional_move_loop(r).is_some() || ranges::lookup_loop(r, entry).is_some())
+        && (conditional_move_loop(r).is_some()
+            || ranges::lookup_loop(r, entry).is_some()
+            || reduce::Exchange::find(r, entry).is_some())
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -5010,6 +5048,12 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
     };
+    let exchange = match mode {
+        EntryMode::Primary(entry) if vmask == 0 && self_loop.is_none() => {
+            reduce::Exchange::find(r, entry)
+        }
+        _ => None,
+    };
     let mut grow_flags = HashMap::new();
     let append = match mode {
         EntryMode::Fixed(..) | EntryMode::Primary(_) => append_guards(r),
@@ -5128,6 +5172,7 @@ windows:"#,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
+            exchange,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
             lookup_loop,
@@ -5306,6 +5351,9 @@ windows:"#,
         ),
     };
     let _ = writeln!(out, "{head}\nentry:");
+    if exchange.is_some() {
+        *out += "  %exchange_slot = alloca i32, align 4\n  %exchange_valid = alloca i1, align 1\n";
+    }
     if scratch != 0 {
         let _ = writeln!(out, "  %x87out = alloca [{scratch} x i32], align 4");
     }

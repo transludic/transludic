@@ -309,8 +309,9 @@ fn machine_passes_only_change_native_x86_llc() {
 }
 
 #[test]
-fn unswitch_only_scoped_frames_and_key_the_pass() {
+fn unswitch_scoped_frames_and_conditional_exchanges_and_key_the_pass() {
     let ir = b"br i1 %b4_separate, label %b6_scoped, label %b6_ordered, !prof !5";
+    let exchange = b"select i1 %serial, i32 %carried, i32 %read, !tc.exchange !{}";
     let pass = "-enable-nontrivial-unswitch";
     for mut base in [cfg(), cfg().native_sse()] {
         for thin in [false, true] {
@@ -320,6 +321,7 @@ fn unswitch_only_scoped_frames_and_key_the_pass() {
             let ordinary = b"br i1 %guard, label %range7_serial, label %range7_ordinary";
             assert!(base.for_module(ordinary, false).is_none());
             let tuned = base.for_module(ir, false).unwrap();
+            assert_eq!(base.for_module(exchange, false).unwrap().key(), tuned.key());
             assert_eq!(tuned.opt_args.last().unwrap(), pass);
             assert_eq!(tuned.llc_args, base.llc_args);
             assert_ne!(object_key(&tuned.key(), ir), object_key(&base.key(), ir));
@@ -336,6 +338,7 @@ fn unswitch_only_scoped_frames_and_key_the_pass() {
     for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(ir, false).is_none());
+        assert!(other.for_module(exchange, false).is_none());
     }
 }
 

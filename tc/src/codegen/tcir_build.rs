@@ -128,9 +128,9 @@ pub fn quotient_pass(ir: &str) -> Option<&'static str> {
 /// A Fixed frame guard selects scoped or ordered memory accesses. Move
 /// its invariant branch outside the loop so that LICM can promote the
 /// scoped accumulators separately from the volatile ordered accesses.
-/// Limit this extra loop cloning to modules with that branch.
+/// The serial exchange select needs the same invariant splitting.
 pub fn frame_pass(ir: &str) -> Option<&'static str> {
-    ir.contains("_scoped, label %b")
+    (ir.contains("_scoped, label %b") || ir.contains("!tc.exchange "))
         .then_some("-enable-nontrivial-unswitch")
 }
 

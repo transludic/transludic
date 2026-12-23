@@ -144,6 +144,17 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                 }
                 let (def, rhs) = l.split_once(" = ").unwrap_or((l, ""));
                 if rhs.starts_with(&format!("select i1 {v}, i32 ")) {
+                    if mode == "%exchange_mode" {
+                        let load = rhs
+                            .strip_prefix(&format!("select i1 {v}, i32 %next_word, i32 "))
+                            .and_then(|s| s.strip_suffix(", !tc.exchange !{}"))
+                            .expect("only serial guests can select the carried word");
+                        assert!(func.contains(&format!("{load} = load i32, ptr ")));
+                        assert!(func.contains(&format!(
+                            "%next_word = select i1 %have_word, i32 %last_word, i32 {load}"
+                        )));
+                        break ("exchange", String::new(), String::new());
+                    }
                     if mode.contains("_repeat") {
                         assert!(
                             rhs.starts_with(&format!("select i1 {v}, i32 1, i32 %")),
