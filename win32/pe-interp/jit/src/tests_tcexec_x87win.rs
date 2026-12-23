@@ -892,6 +892,61 @@ fn tc_x87_window_transfer_call() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_sqrt_inputs() {
+    for native in [false, true] {
+        let (name, body) = case("square root of summed squared differences", |a| {
+            let mut top = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut top)?;
+            a.fld(qword_ptr(esi))?;
+            a.fsub(qword_ptr(esi + 8))?;
+            a.fmul_2(st0, st0)?;
+            a.fld(qword_ptr(esi + 16))?;
+            a.fsubr(qword_ptr(esi + 24))?;
+            a.fmul_2(st0, st0)?;
+            a.faddp(st1, st0)?;
+            a.fsqrt()?;
+            a.fstp(qword_ptr(edi))?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        let values = [
+            3.25,
+            -0.0,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0012),
+            f64::from_bits(0xfff0_0000_0000_1289),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_sqrt_inputs",
+            vec![fun(&name, body, vec![])],
+            values.len() * 24,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    for i in 0..4 {
+                        ctx.memory.write::<f64>(DATA + 8 * i, 2.0 + f64::from(i));
+                    }
+                    let off = (k / 6 % 4) as u32 * 8;
+                    ctx.memory.write::<f64>(DATA + off, values[k / 24]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "subsd "#), native);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_mixed_updates() {
     use crate::tests_tcexec_fns::check_target;
 

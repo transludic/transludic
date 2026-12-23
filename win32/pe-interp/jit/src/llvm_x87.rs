@@ -64,6 +64,29 @@ fn mixed_updates(ops: &[Op]) -> bool {
     false
 }
 
+// Repeated memory arithmetic feeding a square root is a long latency
+// path. On x86-64, use the SSE2 operation itself to quiet the inputs,
+// keeping canonicalization multiplies out of the dependency chain.
+// Limit this to self loops to retain SLP for independent vector updates.
+pub(super) fn sqrt_prefix(ops: &[Op], bi: usize) -> usize {
+    let Some(end) = ops
+        .iter()
+        .position(|op| matches!(op, Op::X87(X87::Un(FUn::Sqrt))))
+    else {
+        return 0;
+    };
+    if !ops[end..]
+        .iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+    {
+        return 0;
+    }
+    let inputs = ops[..end]
+        .iter()
+        .filter(|op| matches!(op, Op::X87(X87::Arith(_, 0, FSrc::Mem64(_)))));
+    if inputs.take(2).count() == 2 { end } else { 0 }
+}
+
 pub(super) fn store_chain(ops: &[Op]) -> bool {
     ops.iter()
         .enumerate()
@@ -2102,14 +2125,18 @@ entry:
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                if self.native_stores
-                    && st.directed.is_none()
+                let sqrt_input = i < self.native_sqrt
+                    && state == Slot::QuietOnRead
+                    && matches!(src, FSrc::Mem64(_));
+                if st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
-                    && matches!(
-                        following(&self.r.blocks[self.bi].ops, i).next(),
-                        Some(Op::X87(X87::StoreF64(_)))
-                    )
+                    && (sqrt_input
+                        || (self.native_stores
+                            && matches!(
+                                following(&self.r.blocks[self.bi].ops, i).next(),
+                                Some(Op::X87(X87::StoreF64(_)))
+                            )))
                 {
                     // Plain fmul may return an unquieted SNaN for x * 1.
                     // SSE2 always quiets it, so the following store and
