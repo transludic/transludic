@@ -225,8 +225,8 @@ struct Lx<'a> {
     /// A checked CDQ/IDIV operand shared by a loop body.
     divisor_source: Option<division::Checked>,
     repeated_divisor: Option<u32>,
-    /// Signed stream index after the optional 16-byte transfer prefix.
-    copy_index: Option<u32>,
+    /// A stream index advanced by a prefix or reconstructed on a cold exit.
+    index_alias: Option<(u32, &'static str)>,
     /// Internal copies of proven direct leaves.
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
@@ -360,10 +360,16 @@ impl Lx<'_> {
                 format!("%b{bi}_p{k}{}", self.fast_suffix.unwrap_or("fast"))
             }
             Some(Op::Param(k)) if bi == self.bi && self.spill_slow => format!("%b{bi}_p{k}slow"),
-            Some(Op::Param(k)) if bi == self.bi && self.copy_index == Some(*k) => {
-                format!("%b{bi}_copy16resume")
+            Some(Op::Param(k)) => {
+                if bi == self.bi
+                    && let Some((p, alias)) = self.index_alias
+                    && p == *k
+                {
+                    format!("%b{bi}_{alias}")
+                } else {
+                    format!("%b{bi}_p{k}")
+                }
             }
-            Some(Op::Param(k)) => format!("%b{bi}_p{k}"),
             _ if bi == self.bi && self.copy_flags.is_some_and(|first| v >= first) => {
                 format!("%b{}_v{v}.{}", self.bi, self.cur)
             }
@@ -5562,7 +5568,7 @@ windows:"#,
                 resumed: 0,
             });
         let mut lx = Lx {
-            copy_index: None,
+            index_alias: None,
             integer_leaf,
             repeated_divisor,
             divisor_source: divided.as_ref().and_then(|(source, copy)| {
@@ -5721,9 +5727,9 @@ windows:"#,
                 if let Some(suffix) = &remainder {
                     suffix.prepare(&mut lx);
                 }
-                lx.fixed_block(plan, None)
+                lx.fixed_block(plan, None, remainder.as_ref())
             }
-            EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
+            EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision), None),
             EntryMode::Exact
                 if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
             EntryMode::Windows if lx.balanced_loop().is_some() => {}

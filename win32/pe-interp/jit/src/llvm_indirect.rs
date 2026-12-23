@@ -718,7 +718,7 @@ impl Lx<'_> {
             || self.r.split
             || self.div_merges.contains(&caller)
             || self.spill_slow
-            || self.copy_index.is_some()
+            || self.index_alias.is_some()
             || self.vmask != 0
             || c.cont != Some(latch as B)
             || self.private_callbacks.get(caller) != Some(&c.cont)

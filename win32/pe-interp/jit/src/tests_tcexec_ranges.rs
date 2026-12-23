@@ -2831,6 +2831,109 @@ fn counted_dot_with_spilled_trip_count() {
 }
 
 #[test]
+fn counted_dot_remainder_dispatch() {
+    use crate::tests_tcexec_fns::{CODE, Labels, SPAN};
+    const TABLE: u32 = DATA + 0x400;
+    for different in [false, true] {
+        let labels = Labels::default();
+        let cases = labels.clone();
+        let (name, code) = case(
+            "dot suffix sharing a table with a shallower entry",
+            move |a| {
+                let mut main = a.create_label();
+                let mut foreign = a.create_label();
+                let mut setup = a.create_label();
+                let mut dispatch = a.create_label();
+                a.test(eax, eax)?;
+                a.jz(main)?;
+                a.fld1()?;
+                a.jmp(dword_ptr(ecx * 4 + TABLE as i32))?;
+                a.set_label(&mut foreign)?;
+                cases.borrow_mut().push(foreign);
+                a.lahf()?;
+                a.seto(bl)?;
+                a.ret()?;
+                a.set_label(&mut main)?;
+                for _ in 0..4 {
+                    a.fld1()?;
+                }
+                a.jmp(setup)?;
+                a.set_label(&mut setup)?;
+                memory_countdown(a, -40, false, false, 0)?;
+                a.mov(edi, dword_ptr(DATA + 456))?;
+                a.mov(ebx, edi)?;
+                a.jmp(dispatch)?;
+                a.set_label(&mut dispatch)?;
+                a.mov(ecx, dword_ptr(DATA + 460))?;
+                a.sub(ecx, if different { ebx } else { edi })?;
+                a.jmp(dword_ptr(ecx * 4 + TABLE as i32))?;
+                for off in [12, 8, 4, 0] {
+                    let mut arm = a.create_label();
+                    a.set_label(&mut arm)?;
+                    cases.borrow_mut().push(arm);
+                    a.fld(dword_ptr(esi + edi * 4 + off))?;
+                    a.fmul(dword_ptr(edx + edi * 4 + off))?;
+                    a.faddp(st2, st0)?;
+                }
+                let mut end = a.create_label();
+                a.set_label(&mut end)?;
+                cases.borrow_mut().push(end);
+                for i in 0..4 {
+                    a.fstp(qword_ptr(DATA + 384 + i * 8))?;
+                }
+                a.ret()
+            },
+        );
+        let (_, other) = case("unlisted target", |a| a.ret());
+        let mut f = fun(&name, code, vec![other]);
+        f.table = Some((TABLE, labels));
+        f.leaves = true;
+        check_ir(
+            "counted_dot_remainder_dispatch",
+            vec![f],
+            64,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = if k >= 48 { 0x0e7f } else { 0x027f };
+                    ctx.cpu.regs.eax = u32::from(k % 8 == 7);
+                    ctx.cpu.regs.ecx = 0;
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edx = DATA + 160;
+                    ctx.cpu.regs.ebp = DATA + 376;
+                    for i in 0..80 {
+                        ctx.memory
+                            .write::<f32>(DATA + i * 4, i as f32 * 0.125 - 3.5);
+                    }
+                    ctx.memory.write::<u32>(DATA + 332, 1 + k as u32 % 3);
+                    let index = [0u32, 0x7fff_ffff, 0x4000_0001, u32::MAX][k / 8 % 4];
+                    let left = if k % 8 == 6 { 2 } else { (k % 8 % 6) as u32 };
+                    ctx.memory.write::<u32>(DATA + 456, index);
+                    ctx.memory
+                        .write::<u32>(DATA + 460, index.wrapping_add(left));
+                    if k % 8 == 6 {
+                        // Guest rewrote the table. The index and SUB flags
+                        // must survive an unknown-PC exit, even when n wrapped.
+                        ctx.memory.write::<u32>(TABLE + 4 * left, CODE + SPAN);
+                    } else if k % 8 == 0 && k >= 32 {
+                        // The first slot now points at a local target.
+                        let dst = ctx.memory.read::<u32>(TABLE + 8);
+                        ctx.memory.write::<u32>(TABLE, dst);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("rem_fits"));
+                assert_eq!(hot.contains("_rem_index = sub i32"), !different);
+            },
+        );
+    }
+}
+
+#[test]
 fn counted_nested_x87_dot_product() {
     // A checked displacement wraps into DATA. The result can overlap
     // the next input or the seed by as little as one byte.

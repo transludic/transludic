@@ -2130,9 +2130,26 @@ impl Lx<'_> {
         );
     }
 
+    fn conditional_resume(&mut self, cond: V, edge: &Edge) {
+        let (yes, no) = (self.fresh("resume"), self.fresh("case"));
+        let value = self.val(cond);
+        let _ = writeln!(
+            self.body,
+            "  %{no}c = icmp eq i32 {value}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
+        );
+        self.label(yes.clone());
+        self.resume_windows(edge, &yes);
+        self.label(no);
+    }
+
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
-    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: Option<Precision>) {
+    pub(super) fn fixed_block(
+        &mut self,
+        plan: &Fixed,
+        directed: Option<Precision>,
+        suffix: Option<&remainder::Remainder>,
+    ) {
         let bi = self.bi;
         let source = self.ordinary_source().unwrap_or(bi);
         if let Some(k) = plan.divisors.get(&source) {
@@ -2151,6 +2168,9 @@ impl Lx<'_> {
             self.divisor_source = Some(division::Checked::Input(*k));
         }
         self.check_displacements();
+        if suffix.and_then(|s| s.local_cases(self, plan)).is_some() {
+            return;
+        }
         if let Some(prefix) = plan.divide_prefix.get(&source) {
             self.divide_start(prefix);
             self.fixed_ops(plan, directed, prefix.fault + 1);
@@ -2335,15 +2355,7 @@ impl Lx<'_> {
             } else if let Op::BrIf(cond, Target::Block(edge)) = op
                 && plan.resumes(self.bi, edge.to)
             {
-                let (yes, no) = (self.fresh("resume"), self.fresh("case"));
-                let value = self.val(*cond);
-                let _ = writeln!(
-                    self.body,
-                    "  %{no}c = icmp eq i32 {value}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
-                );
-                self.label(yes.clone());
-                self.resume_windows(edge, &yes);
-                self.label(no);
+                self.conditional_resume(*cond, edge);
             } else if let Op::BrIf(cond, target) = op
                 && let Some((bit, fcc, other)) = self.predicate(i, *cond, target)
             {
