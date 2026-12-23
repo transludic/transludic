@@ -447,6 +447,22 @@ fn tc_rep_movs_code_copy() {
             1,
         ),
         (
+            case("one immediate byte overwritten from a data page", move |a| {
+                copy(a, SRC)?;
+                a.call(ebp)?;
+                a.mov(edx, eax)?;
+                a.mov(esi, DATA + 1)?;
+                a.lea(edi, dword_ptr(ebp + 1))?;
+                a.mov(ecx, 1)?;
+                a.rep().movsb()?;
+                a.call(ebp)?;
+                a.ret()
+            }),
+            0x1144,
+            Some(0x1111),
+            1,
+        ),
+        (
             case("first dword overwritten from a data page", move |a| {
                 copy(a, SRC)?;
                 a.call(ebp)?;

@@ -597,7 +597,11 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
                 _ => std::ptr::copy(s, d, 8),
             }
         }
-        ctx.note_copy(dst, len as u32, src);
+        // Keep the short data-copy path free of calls. A copy that
+        // needs bookkeeping still has its original CPU state here.
+        if !ctx.untracked_copy(dst, len as u32, src) {
+            return finish_movs(ctx, len as u32);
+        }
         ctx.cpu.regs.esi = src.wrapping_add(len as u32);
         ctx.cpu.regs.edi = dst.wrapping_add(len as u32);
         ctx.cpu.regs.ecx = 0;
@@ -656,8 +660,12 @@ fn flat_copy(ctx: &Context, bytes: u32) -> bool {
 #[inline(never)]
 pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
     let ctx = unsafe { ctx_of(st) };
+    finish_movs(ctx, 4 * ctx.cpu.regs.ecx);
+}
+
+#[inline(never)]
+fn finish_movs(ctx: &mut Context, bytes: u32) {
     let r = &ctx.cpu.regs;
-    let bytes = 4 * r.ecx;
     ctx.note_copy(r.edi, bytes, r.esi);
     let r = &mut ctx.cpu.regs;
     r.esi = r.esi.wrapping_add(bytes);
