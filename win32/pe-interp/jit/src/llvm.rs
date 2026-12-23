@@ -51,8 +51,12 @@ mod reduce;
 mod repeat;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_shared.rs"]
+mod shared;
 #[path = "llvm_spill.rs"]
 mod spill;
+#[path = "llvm_trunc.rs"]
+mod trunc;
 #[path = "llvm_x87.rs"]
 mod x87win;
 
@@ -164,6 +168,8 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     dispatch: Option<u32>,
+    /// Entry count of the original owner before appending sibling entries.
+    shared: Option<usize>,
     caller: Option<&'a Region>,
     /// Private helper whose fixed copy is reachable only in serial mode.
     aligned_leaf: Option<u32>,
@@ -234,6 +240,8 @@ struct Lx<'a> {
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
     guarded_return: bool,
+    scalar_saves: bool,
+    checked_self: bool,
     private_return: bool,
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
@@ -322,6 +330,19 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
         }
     }
     selected
+}
+
+/// The CPU belongs to one executing thread. Unordered loads keep the
+/// individual width of its nonvolatile GPRs without adding a fence or
+/// ordering other accesses. A widened reload can span two separate
+/// dword stores from the caller and stall until both reach the cache.
+/// Never change the loads from guest memory or a private inline frame.
+fn state_load_qualifiers(off: u32, scalar_saves: bool) -> (&'static str, &'static str) {
+    if scalar_saves && matches!(off, 12 | 16 | 20 | 28) {
+        (" atomic", " unordered")
+    } else {
+        ("", "")
+    }
 }
 
 impl Lx<'_> {
@@ -1239,9 +1260,10 @@ impl Lx<'_> {
             format!("%b{}_l{}", self.bi, self.n),
         );
         let (base, off) = self.sbase(off);
+        let (atomic, order) = state_load_qualifiers(off, self.scalar_saves && base == "%st");
         let _ = writeln!(
             self.body,
-            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {v} = load i32, ptr {p}, align 4, !tbaa !2"
+            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {v} = load{atomic} i32, ptr {p}{order}, align 4, !tbaa !2"
         );
         v
     }
@@ -1665,6 +1687,7 @@ impl Lx<'_> {
         let mut merged_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
+        let mut fist_high = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
             let op = &b.ops[v];
@@ -1712,6 +1735,9 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                 }
                 Op::Bin(bo, x, y) => {
+                    if *bo == Bin::Mul && self.zero_product(v as V, &me).is_some() {
+                        continue;
+                    }
                     if let Some((m, index)) = mask
                         && v == m as usize
                     {
@@ -1742,6 +1768,23 @@ impl Lx<'_> {
                         let _ = writeln!(
                             self.body,
                             "  {me}span = or i32 {a}, {mask}\n  {me}c = icmp uge i32 {me}span, {z}\n  {me} = zext i1 {me}c to i32"
+                        );
+                        continue;
+                    }
+                    // A promoted callback has to preserve the whole flags
+                    // word across the next cache probe and possible miss.
+                    if self.callback_body
+                        && self.integer_leaf
+                        && *bo == Bin::Or
+                        && start == 0
+                        && self.fast.is_empty()
+                        && self.copy_flags.is_none()
+                        && let Some(byte) = leaf::byte_flags(&b.ops, *x, *y)
+                    {
+                        let byte = self.val(byte);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}idx = zext i32 {byte} to i64\n  {me}ptr = getelementptr inbounds i8, ptr @tcir_byte_flags, i64 {me}idx\n  {me}bits = load i8, ptr {me}ptr, align 1\n  {me} = zext i8 {me}bits to i32"
                         );
                         continue;
                     }
@@ -2203,11 +2246,30 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  {me} = {e} {t} {me}l to i32");
                     }
                 }
+                Op::Store { .. } if fist_high == Some(v) => {}
                 Op::Store { size, addr, val } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    if self.native_sse
+                        && vol.is_empty()
+                        && let Some((frame, _)) = self.aligned
+                        && let Some(hi) = frame.paired_fist(&b.ops[..end], self.bi, v)
+                    {
+                        let alias = self.stack_alias(*addr, 8);
+                        let hi = self.val(hi);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}low = zext i32 {x} to i64
+  {me}high = zext i32 {hi} to i64
+  {me}shift = shl i64 {me}high, 32
+  {me}fist = or i64 {me}low, {me}shift
+  store i64 {me}fist, ptr {p}, align 8, !tbaa !4{alias}"
+                        );
+                        fist_high = Some(v + 3);
+                        continue;
+                    }
                     let alias = self.stack_alias(*addr, *size);
                     if *size == 4 {
                         let _ = writeln!(
@@ -2716,7 +2778,9 @@ impl Lx<'_> {
         let conditional = vec_mask(self.r) == 0
             && c.cont.is_some()
             && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
-        let forward = (self.can_forward && (integer || conditional)) || callback || arithmetic;
+        let loop_leaf = primary.is_some_and(|r| self.loop_primary == Some(r.pc));
+        let forward =
+            (self.can_forward && (integer || conditional || loop_leaf)) || callback || arithmetic;
         if forward {
             self.private_regs = true;
             for (k, &v) in c.exit.state.iter().enumerate() {
@@ -3533,7 +3597,8 @@ pub fn tc_return_leaf(r: &Region) -> bool {
     leaf::eligible(r)
 }
 
-/// A tc module with one public function and optional internal leaves.
+/// A tc module with one public function, optional internal leaves and
+/// at most one hidden function shared by a group of sibling entries.
 /// Both variants include the same dependencies for the object cache.
 pub fn module_tc_linked(
     r: &Region,
@@ -3542,6 +3607,12 @@ pub fn module_tc_linked(
     exact: bool,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
+    let shared = (!exact).then(|| plan.shared.wrapper(r, by_pc)).flatten();
+    let (r, wrapper) = match shared {
+        None => (r, None),
+        Some((stub, None)) => return (stub, None),
+        Some((stub, Some(body))) => (body, Some((stub, r.entries.len()))),
+    };
     let mut regions = leaf::select(r, by_pc, resolve, exact);
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
@@ -3580,6 +3651,7 @@ pub fn module_tc_linked(
         .unwrap_or_default();
     let links = Links {
         dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
+        shared: wrapper.as_ref().map(|(_, n)| *n),
         reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
@@ -3591,7 +3663,13 @@ pub fn module_tc_linked(
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
     };
-    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
+    let emit = |native| {
+        let mut ll = module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
+        if let Some((stub, _)) = &wrapper {
+            ll += stub;
+        }
+        ll
+    };
     let ll = emit(false);
     // An inlined body can introduce FIST even if the caller has none.
     let fist = !exact
@@ -3630,7 +3708,7 @@ pub fn module_tc_linked(
                 || r.blocks.iter().enumerate().any(|(i, b)| {
                     x87win::store_chain(&b.ops, i)
                         || x87win::scaled_updates(&b.ops, i)
-                        || balanced && x87win::paired_outputs(&b.ops, i)
+                        || x87win::paired_outputs(&b.ops, i, balanced)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
                         || !nested && reduce::dot_tail(&b.ops, i).is_some()
@@ -3702,11 +3780,21 @@ fn module_tc_inner(
     let mut links = links;
     let mut local = None;
     for r in regions {
-        let primary = primary_entry(r, leaves).or_else(|| {
-            let sites = sites.filter(|_| r.pc == regions[0].pc)?;
-            indirect::callback_entry(r, sites, leaves)
-        });
-        let mode = if let Some(entry) = primary {
+        let primary = primary_entry(r, leaves)
+            .or_else(|| {
+                let sites = sites.filter(|_| r.pc == regions[0].pc)?;
+                indirect::callback_entry(r, sites, leaves)
+            })
+            .or_else(|| {
+                (!exact
+                    && sites.is_none()
+                    && !leaves.iter().any(|l| l.pc == r.pc)
+                    && mixed_xmm_primary(r))
+                .then_some(0)
+            });
+        let mode = if links.shared.is_some() {
+            EntryMode::Windows
+        } else if let Some(entry) = primary {
             if !exact && links.caller.is_some_and(|c| c.pc == r.pc) {
                 local = leaf::loop_primary(links, leaves, resolve);
                 links.loop_primary = local.as_ref().map(|(r, _)| r.pc);
@@ -3745,6 +3833,10 @@ fn module_tc_inner(
                 && !leaf::forwardable(r, leaves, true, true).is_empty()
             {
                 links.aligned_leaf = Some(l.pc);
+                // A chop copy uses the ordinary helper entry, with the
+                // original FCW. Keep private nearest-mode register
+                // forwarding confined to EntryMode::Fixed.
+                plan.chop = x87win::Chop::plan(r, &plan);
             }
             let expanded = links
                 .dead_returns
@@ -3852,6 +3944,15 @@ fn module_tc_inner(
         if s.contains(&name) {
             let _ = writeln!(s, "declare {{i32, i1}} {name}(i32, i32)");
         }
+    }
+    if s.contains("ptr @tcir_byte_flags,") {
+        s += "@tcir_byte_flags = private unnamed_addr constant [256 x i8] c\"";
+        for b in 0u8..=255 {
+            let flags =
+                (b & 128) | (u8::from(b == 0) << 6) | (u8::from(b.count_ones() % 2 == 0) << 2);
+            let _ = write!(s, "\\{flags:02x}");
+        }
+        s += "\", align 16\n";
     }
     // rt_f32's tables: one copy a program, whichever modules hold them.
     for (k, tab) in ["tcir_rcp_tab", "tcir_rsqrt_tab"].into_iter().enumerate() {
@@ -4220,6 +4321,37 @@ fn conditional_move_loop(r: &Region) -> Option<MoveLoop> {
     })
 }
 
+/// Repeated byte lookups through partial registers. A cold entry can
+/// supply arbitrary upper bits. In the primary copy LLVM sees the
+/// original index initialization and can remove the masks and merges
+/// on each successive lookup. This is a cost hint only.
+fn byte_index_loop(r: &Region) -> bool {
+    for (i, b) in r.blocks.iter().enumerate() {
+        let partial = |index: V| {
+            matches!(b.ops[index as usize], Op::Bin(Bin::Or, keep, _)
+                if matches!(b.ops[keep as usize], Op::Bin(Bin::And, _, mask)
+                    if matches!(b.ops[mask as usize], Op::Const(0xffff_ff00 | 0xffff_00ff))))
+        };
+        let mut lookups = 0;
+        for op in &b.ops {
+            match *op {
+                Op::Load { size: 1, addr, .. } => {
+                    if let Op::Bin(Bin::Add, base, index) = b.ops[addr as usize]
+                        && (partial(index) || partial(base))
+                    {
+                        lookups += 1;
+                    }
+                }
+                Op::BrIf(_, Target::Block(ref edge)) if edge.to as usize <= i && lookups >= 4 => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// The dispatch switch supplies arbitrary input registers to every loop
 /// header, hiding constant trip counts and pointer relationships. Keep a
 /// single-entry version for selected loops and direct recursion. Bound
@@ -4241,7 +4373,8 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && ops <= 1024
         && (conditional_move_loop(r).is_some()
             || ranges::lookup_loop(r, entry).is_some()
-            || reduce::Exchange::find(r, entry).is_some())
+            || reduce::Exchange::find(r, entry).is_some()
+            || byte_index_loop(r))
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -4511,6 +4644,58 @@ fn xmm_paths(r: &Region) -> XmmPaths {
     }
 }
 
+/// Acyclic XMM helpers can branch to a separate x87 implementation.
+/// Keep its entry switch, calls and register inputs out of the primary
+/// XMM path. The latter only transfers values onto the x87 stack.
+fn mixed_xmm_primary(r: &Region) -> bool {
+    if r.split
+        || !(12..=64).contains(&r.blocks.len())
+        || r.slots != 0
+        || r.entries.len() != r.blocks.len()
+        || r.entries[0] != (r.pc, 0)
+        || r.blocks
+            .iter()
+            .enumerate()
+            .any(|(i, b)| r.entries[i] != (b.pc, i as B))
+    {
+        return false;
+    }
+    let mask = vec_mask(r);
+    if mask & TC_MM != 0 || mask & TC_X87 == 0 || mask & 0xff == 0 {
+        return false;
+    }
+    let paths = xmm_paths(r);
+    let mut size = 0;
+    let mut blocks = 0;
+    let mut side = false;
+    for (i, b) in r.blocks.iter().enumerate() {
+        if paths.live[i] == 0 {
+            continue;
+        }
+        blocks += 1;
+        size += b.ops.len();
+        for op in &b.ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    side |= paths.live[e.to as usize] == 0;
+                }
+                Op::X87(X87::LoadF64(_) | X87::PushF64(..) | X87::PushF32(_)) => {}
+                // No pending control-word notification at a scalar re-entry.
+                Op::StoreState(S_FCWNOTE, _) | Op::X87(_) | Op::FpuImage(..) | Op::Count(_) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    paths.acyclic
+        && side
+        && paths.live[0] != 0
+        && blocks <= 24
+        && size <= 1536
+        && r.blocks.len() - blocks >= 8
+}
+
 /// Only a call that receives the flag parameter unchanged can
 /// reconstruct it exclusively on the depth or dispatch failure.
 fn call_flag_only(ops: &[Op], c: &Call) -> bool {
@@ -4553,6 +4738,7 @@ fn emit_with<'a>(
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
     let mut entry = String::new();
+    let mut checked_entry = None;
     // The ordinary symbol passes -1, which cannot match a zero-extended
     // guest PC. Resumes, other entries and recursive slow paths can
     // always return a complete flag word.
@@ -4597,12 +4783,23 @@ fn emit_with<'a>(
     // for divide-fault reloads on paths leading to these callbacks.
     let guarded_compare = vec_mask(r) == 0
         && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
-    let forwarded = leaf::forwardable(
+    let mut forwarded = leaf::forwardable(
         r,
         leaves,
         transfer || arithmetic,
         popping || guarded_compare,
     );
+    // An integer caller already carrying a private leaf frame can also
+    // keep GPRs in SSA through its local fixed x87 entry. Include that
+    // continuation in dirty_params so later exits publish all outputs.
+    let loop_primary = links.loop_primary.filter(|_| {
+        matches!(mode, EntryMode::Primary(_)) && links.caller.is_some_and(|c| c.pc == r.pc)
+    });
+    if !forwarded.is_empty()
+        && let Some(pc) = loop_primary
+    {
+        forwarded.push(pc);
+    }
     let resumed = if tc.is_some()
         && sites.is_none()
         && matches!(mode, EntryMode::Windows | EntryMode::Exact)
@@ -4629,9 +4826,9 @@ fn emit_with<'a>(
         private_callbacks = callbacks.private;
         guarded_sites = callbacks.guarded;
         late_call_flags = callbacks.late;
-    } else if arithmetic {
-        // A fixed x87 loop also has cold flag consumers. A direct
-        // call to a private leaf needs the flags only on rejection.
+    } else if arithmetic || !forwarded.is_empty() && vec_mask(r) == 0 {
+        // Private integer and x87 leaves clear the flags on entry.
+        // A direct call needs the incoming word only on rejection.
         late_call_flags = r
             .blocks
             .iter()
@@ -4673,7 +4870,8 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
-    let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let guarded_regs = links.loop_primary == Some(r.pc)
+        || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
     let borrowed_check = links.reusable.contains(&r.pc)
         && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
@@ -4685,6 +4883,22 @@ fn emit_with<'a>(
     } else {
         ("ptr %st", "%st")
     };
+    // Direct-call x87 transfer loops and large dispatchers tend to
+    // carry addresses in the saved registers across calls. Preserve
+    // packed loads for inlined copies and arithmetic kernels.
+    const LARGE_X87_ENTRIES: usize = 24;
+    let scalar_saves = guarded_return
+        && !guarded_regs
+        && !callback_body
+        && links.loop_primary != Some(r.pc)
+        && !leaves.iter().any(|l| l.pc == r.pc)
+        && match mode {
+            EntryMode::Fixed(plan, _) => plan.transfer_call,
+            EntryMode::Windows => r.entries.len() >= LARGE_X87_ENTRIES,
+            _ => false,
+        }
+        && vec_mask(r) == TC_X87
+        && r.blocks.first().is_some_and(|b| leaf::saves_pair(b, true));
     let mut eargs = Vec::new();
     for k in 0..NP as u32 {
         if let Some(sig) = values {
@@ -4696,9 +4910,10 @@ fn emit_with<'a>(
             continue;
         }
         let off = param_off(k);
+        let (atomic, order) = state_load_qualifiers(off, scalar_saves);
         let _ = writeln!(
             entry,
-            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load{atomic} i32, ptr %e_p{k}{order}, align 4, !tbaa !2"
         );
         eargs.push(format!("%e{k}"));
     }
@@ -4719,6 +4934,12 @@ fn emit_with<'a>(
         ranges::Aligned::begin(r, &mut entry, decls)
     } else {
         None
+    };
+    let truncate = match mode {
+        EntryMode::Fixed(plan, _) if aligned.is_some() && native_sse && plan.fraction => {
+            trunc::plan(r, plan.entry)
+        }
+        _ => None,
     };
     let ordered_leaf = links
         .aligned_leaf
@@ -4747,7 +4968,10 @@ fn emit_with<'a>(
         && vmask & 0xff != 0
         && matches!(
             mode,
-            EntryMode::Windows | EntryMode::OtherEntry { .. } | EntryMode::Exact
+            EntryMode::Windows
+                | EntryMode::OtherEntry { .. }
+                | EntryMode::Exact
+                | EntryMode::Primary(_)
         ))
     .then(|| xmm_paths(r));
     let split_xmm = r.entries.len() > 1
@@ -4801,7 +5025,7 @@ fn emit_with<'a>(
         && !fcwnote
         && !r.split
         && matches!(mode, EntryMode::Windows | EntryMode::Exact)
-        && r.entries.len() >= 24
+        && r.entries.len() >= LARGE_X87_ENTRIES
         && r.entries[0] == (r.pc, 0)
         && !r
             .blocks
@@ -4902,7 +5126,10 @@ fn emit_with<'a>(
         // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
         let pc = r.pc as i32;
-        let guard = plan.guard(links.aligned_leaf.is_some_and(|leaf| leaf != r.pc));
+        let guard = plan.guard(
+            links.aligned_leaf.is_some_and(|leaf| leaf != r.pc),
+            native_sse,
+        );
         let control = if plan.comparison || plan.transfer_call {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
@@ -4987,17 +5214,47 @@ windows:"#,
         // The private entry has not run guest code at the guard. A miss
         // can call the ordinary checked symbol with the original arguments.
         let fallback = if links.loop_primary == Some(r.pc) {
+            leaf::loop_fallback(r.pc)
+        } else {
             format!(
-                "@t_{:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)",
+                "  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)",
                 r.pc
             )
+        };
+        // Only a primary guard hit can enter the private body. Fixed
+        // excludes CW writes, PC_FORCE is set before guest execution,
+        // and call_tc checks TOP and CW again after calls that could
+        // change them. The unchecked integer epilogues cannot recurse.
+        // A truncating copy has a separate entry and still calls the
+        // dispatcher on recursion. Only the nearest body can bypass it.
+        let split_guard = plan.balanced_self
+            && guarded_return
+            && fixed_caller
+            && !callback_body
+            && !guarded_regs
+            && !plan.serial_only()
+            && (directed.is_empty() || plan.chop.is_some())
+            && vmask == (TC_X87 | TC_CHECK_CW)
+            && links.aligned_leaf.is_none()
+            && links.loop_primary.is_none()
+            && !leaves.iter().any(|l| l.pc == r.pc);
+        let wrapper = if split_guard {
+            checked_entry.insert(entry.clone())
         } else {
-            format!("@t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)", r.pc)
+            &mut entry
         };
         let _ = writeln!(
-            entry,
-            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 {fallback}\n  ret i64 %ret"
+            wrapper,
+            "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}{fallback}\n  ret i64 %ret"
         );
+        if split_guard {
+            let _ = writeln!(
+                wrapper,
+                "b{b}:\n  %nearest = tail call i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return)\n  ret i64 %nearest\n}}\ndefine internal i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return) noinline {{",
+                r.pc
+            );
+            let _ = writeln!(entry, "  br label %b{b}");
+        }
         incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if r.entries.is_empty() {
         let _ = writeln!(entry, "  br label %b0");
@@ -5046,9 +5303,14 @@ windows:"#,
             && entries[0] == (r.pc, 0)
             && !leaves.iter().any(|l| l.pc == r.pc)
         {
-            entry.push_str(", !prof !{!\"branch_weights\", i32 1, i32 2000");
-            for _ in &entries[1..] {
-                entry.push_str(", i32 1");
+            entry.push_str(", !prof !{!\"branch_weights\", i32 1");
+            for i in 0..entries.len() {
+                let weight = match links.shared {
+                    Some(n) if i == 0 || i >= n => 128,
+                    None if i == 0 => 2000,
+                    _ => 1,
+                };
+                let _ = write!(entry, ", i32 {weight}");
             }
             entry.push('}');
         }
@@ -5117,6 +5379,14 @@ windows:"#,
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
+    let remainder = match mode {
+        EntryMode::Fixed(plan, _) if loops.iter().flatten().any(ranges::Loop::counted_dot) => {
+            plan.dot_remainder(r)
+        }
+        _ => None,
+    };
+    let expanded = remainder.as_ref().map(|suffix| suffix.expand(r));
+    let r = expanded.as_ref().unwrap_or(r);
     let frames = match mode {
         EntryMode::Fixed(plan, _) => ranges::frames(
             r,
@@ -5220,7 +5490,12 @@ windows:"#,
         )
         && leaves.iter().any(|leaf| division::inline_pair(leaf)))
     .then(|| x87win::call_state(r, false));
-    let xmm = xmm.filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
+    let primary_xmm = xmm
+        .as_ref()
+        .filter(|_| matches!(mode, EntryMode::Primary(_)));
+    let xmm = xmm
+        .as_ref()
+        .filter(|_| !direct_xmm && divided.is_none() && floating.is_none());
     let mut link_slots = Vec::new();
     let predict =
         tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Windows | EntryMode::Exact);
@@ -5271,9 +5546,7 @@ windows:"#,
             borrowed_check,
             copy_flags: None,
             private_regs: guarded_regs,
-            loop_primary: links.loop_primary.filter(|_| {
-                matches!(mode, EntryMode::Primary(_)) && links.caller.is_some_and(|c| c.pc == r.pc)
-            }),
+            loop_primary,
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
             summaries: links.summaries,
@@ -5282,6 +5555,8 @@ windows:"#,
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,
+            scalar_saves,
+            checked_self: checked_entry.is_some(),
             private_return: matches!(mode,
                 EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) | EntryMode::Chop(_, n) if (n..epilogue_end).contains(&bi)),
             repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),
@@ -5398,6 +5673,11 @@ windows:"#,
             lx.check_displacements();
         }
         match mode {
+            // All scalar-side blocks are public entries. Commit their
+            // incoming state and resume before executing the first op.
+            _ if primary_xmm.is_some_and(|p| p.live[bi] == 0) => {
+                lx.resume_block(&format!("b{bi}"), &format!("xmmside{bi}"))
+            }
             EntryMode::Primary(_) if lx.vmask == 0 && lx.pair_divide(copied_return).is_some() => {}
             EntryMode::Primary(_) if recurrence.as_ref().is_some_and(|p| p.first == bi) => {
                 let Some(Op::Call(c)) = ops.last() else {
@@ -5409,6 +5689,9 @@ windows:"#,
             }
             _ if lx.private_return => lx.ops(0..ops.len(), None),
             EntryMode::Fixed(plan, _) | EntryMode::Fraction(plan, _) | EntryMode::Chop(plan, _) => {
+                if let Some(suffix) = &remainder {
+                    suffix.prepare(&mut lx);
+                }
                 lx.fixed_block(plan, None)
             }
             EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
@@ -5449,7 +5732,13 @@ windows:"#,
         scratch = lx.scratch;
         *decls = lx.decls;
         late = lx.late;
-        for (k, v) in lx.incoming {
+        for (k, mut v) in lx.incoming {
+            if truncate.as_ref().is_some_and(|p| p.sources.contains(&bi)) {
+                for (_, args) in &mut v {
+                    args[0] = "%trunc_lo".into();
+                    args[2] = "%trunc_hi".into();
+                }
+            }
             incoming.entry(k).or_default().extend(v);
         }
         bodies.push((lx.body, lx.cold_flags));
@@ -5485,7 +5774,11 @@ windows:"#,
             r.pc
         ),
         (true, _) if links.loop_primary == Some(r.pc) => format!(
-            "define internal i64 @tcip_{:x}(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
+            "define internal i64 @tcip_{:x}({params}, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
+            r.pc
+        ),
+        (true, _) if links.shared.is_some() => format!(
+            "define hidden i64 @t_{:x}_shared(ptr %st, ptr %mem, i32 %pc_in) {{",
             r.pc
         ),
         (true, _) if guarded_return => {
@@ -5516,6 +5809,9 @@ windows:"#,
         ),
     };
     let _ = writeln!(out, "{head}\nentry:");
+    if let Some(wrapper) = checked_entry {
+        let _ = writeln!(out, "{wrapper}entry:");
+    }
     for bi in link_slots {
         let _ = writeln!(
             out,
@@ -5573,6 +5869,15 @@ windows:"#,
         }
         if div_merges.contains(&bi) && !late.contains_key(&bi) {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
+        }
+        if truncate.as_ref().is_some_and(|p| p.entry == bi) {
+            *out += "  %trunc_value = load double, ptr %origin, align 8, !tbaa !2
+  %trunc_vec = insertelement <2 x double> zeroinitializer, double %trunc_value, i32 0
+  %trunc_result = call i64 @llvm.x86.sse2.cvttsd2si64(<2 x double> %trunc_vec)
+  %trunc_lo = trunc i64 %trunc_result to i32
+  %trunc_shift = lshr i64 %trunc_result, 32
+  %trunc_hi = trunc i64 %trunc_shift to i32
+";
         }
         let mut start = 0;
         for (i, &at) in cold_flags.iter().enumerate() {

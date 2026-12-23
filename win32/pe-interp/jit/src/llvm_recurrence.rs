@@ -569,16 +569,21 @@ impl SelfLoop {
             self.initial()
         );
         let flags = x.state[P_FLAGS as usize];
-        let partial = self.dead_flags
-            && lx.guarded_return
+        let discard = self.dead_flags && lx.guarded_return;
+        let partial = discard
             && !matches!(
                 lx.r.blocks[lx.bi].ops[flags as usize],
                 Op::Const(_) | Op::Param(_)
             );
-        if self.multiple && partial {
+        // With a looping call site and a separate base RET, avoid
+        // joining the base case to the general unwinder. A single shared
+        // epilogue already does the comparison once.
+        let base = self.multiple && !self.relative && discard && lx.r.blocks.iter().enumerate().any(|(i, b)| {
+            i != lx.bi && matches!(b.ops.last(), Some(Op::Br(Target::Out(exit))) if exit.kind == EXIT_RET)
+        });
+        if self.multiple && (partial || base) {
             // All continuations kill arithmetic flags. A redirected RET
             // and an outer return still need the complete expression.
-            // Check before merging their inputs so LLVM can sink the work.
             let (quick, full) = (lx.fresh("quick"), lx.fresh("full"));
             let _ = writeln!(
                 lx.body,

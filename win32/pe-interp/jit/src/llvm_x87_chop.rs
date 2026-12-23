@@ -3,26 +3,43 @@
 //! so prove the finite exponent bounds on *every* path before emission.
 use super::*;
 
-const UNKNOWN: u8 = 7;
+// One unit bounds both magnitude and spacing by 8 powers of two.
+// A finite value is strictly below 2^(8*n) in magnitude, on the
+// 2^(-8*n) grid. All f32 values and i32 inputs fit n=19. Zero
+// denotes this same bound and at most 24 significant bits. Reserve
+// seven units for a quotient. Even 2*UNKNOWN + 7 fits in one byte.
+const INPUT: u8 = 19;
+const UNKNOWN: u8 = 124;
 
 pub(in super::super) struct Chop {
     exact: std::collections::BTreeSet<(usize, usize)>,
 }
 
-// 0 means at most 24 significant bits. As in Stack::single_result, n>0
-// bounds the magnitude by 2^(128*n) and the grid step by 2^(-149*n).
-// The bounds only concern finite values. Infinities and NaNs can never
-// produce a finite result through addition, subtraction or multiplication.
 fn integer(ops: &[Op], v: V) -> u8 {
     match ops[v as usize] {
         Op::Load { size: 1 | 2, .. } => 0,
         Op::Bin(Bin::ShrS | Bin::ShrU, _, k) if matches!(ops[k as usize], Op::Const(8..=31)) => 0,
         Op::Const(n) if (n as i32).unsigned_abs() <= 1 << 24 => 0,
-        _ => 1,
+        _ => INPUT,
     }
 }
 
 impl Chop {
+    pub(in super::super) fn transform(ops: &[Op]) -> bool {
+        let mut integers = 0;
+        let mut multiplies = 0;
+        let mut outputs = 0;
+        for op in ops {
+            match op {
+                Op::X87(X87::PushI32(_)) => integers += 1,
+                Op::X87(X87::Arith(FOp::Mul, _, FSrc::F32(_))) => multiplies += 1,
+                Op::X87(X87::St0F32) => outputs += 1,
+                _ => {}
+            }
+        }
+        integers >= 6 && multiplies >= 6 && outputs >= 2
+    }
+
     pub(in super::super) fn plan(r: &Region, plan: &Fixed) -> Option<Self> {
         if plan.relative()
             || plan.directed
@@ -38,22 +55,42 @@ impl Chop {
         {
             return None;
         }
-        // Limit code growth to repeated mixed integer/f32 products
-        // followed by comparisons. Shorter runs use ordinary windows.
+        // Require two mixed integer/f32 comparisons, a reciprocal
+        // projection, or a register divide and two 3D dot products.
+        // Ordinary matrix products do not warrant another body.
+        let products = |ops: &[Op]| {
+            ops.iter()
+                .filter(|o| matches!(o, Op::X87(X87::Arith(FOp::Mul, _, FSrc::F32(_)))))
+                .count()
+        };
         let dots = r.blocks.iter().filter(|b| {
-            b.ops.iter().any(|o| matches!(o, Op::X87(X87::Com(_))))
-                && b.ops
-                    .iter()
-                    .filter(|o| matches!(o, Op::X87(X87::PushI32(_))))
-                    .count()
-                    >= 2
-                && b.ops
-                    .iter()
-                    .filter(|o| matches!(o, Op::X87(X87::Arith(FOp::Mul, _, FSrc::F32(_)))))
-                    .count()
-                    >= 2
+            b.ops
+                .iter()
+                .filter(|o| matches!(o, Op::X87(X87::PushI32(_))))
+                .count()
+                >= 2
+                && products(&b.ops) >= 2
         });
-        if dots.take(2).count() < 2 {
+        let projection = dots.clone().any(|b| {
+            b.ops
+                .iter()
+                .any(|o| matches!(o, Op::X87(X87::Arith(FOp::DivR, _, FSrc::F32(_)))))
+        });
+        let interpolation = r.blocks.iter().any(|b| products(&b.ops) >= 6)
+            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                matches!(
+                    op,
+                    Op::X87(X87::Arith(FOp::Div | FOp::DivR, _, FSrc::St(_)))
+                )
+            });
+        if !interpolation
+            && !projection
+            && !r.blocks.iter().any(|b| Self::transform(&b.ops))
+            && dots
+                .filter(|b| b.ops.iter().any(|o| matches!(o, Op::X87(X87::Com(_)))))
+                .nth(1)
+                .is_none()
+        {
             return None;
         }
 
@@ -88,7 +125,7 @@ impl Chop {
                             X87::Pop => top += 1,
                             X87::Xch(k) => slots.swap(top, top + k as usize),
                             X87::SetSt(k) => slots[top + k as usize] = slots[top],
-                            X87::Com(_) | X87::St0I32 | X87::StoreF64(_) => {}
+                            X87::Com(_) | X87::St0I32 | X87::St0F32 | X87::StoreF64(_) => {}
                             X87::Arith(op, d, src) => {
                                 let dst = top + d as usize;
                                 let a = slots[dst];
@@ -99,19 +136,31 @@ impl Chop {
                                     _ => return None,
                                 };
                                 let width = match op {
-                                    FOp::Add | FOp::Sub | FOp::SubR => a.max(b).max(1) + 1,
+                                    FOp::Add | FOp::Sub | FOp::SubR => a.max(b).max(INPUT) + 1,
                                     FOp::Mul => {
                                         if a == 0 && b == 0 {
                                             exact.insert((bi, i));
                                         } else {
                                             exact.remove(&(bi, i));
                                         }
-                                        a.max(1) + b.max(1)
+                                        a.max(INPUT) + b.max(INPUT)
+                                    }
+                                    // A finite quotient of nonzero finite
+                                    // operands is between the product grid
+                                    // and its reciprocal. Reserve another
+                                    // 56 bits for the rounded significand.
+                                    // Dividing by infinity can produce zero.
+                                    FOp::Div | FOp::DivR
+                                        if matches!(src, FSrc::St(_))
+                                            || matches!((op, src), (FOp::DivR, FSrc::F32(_))) =>
+                                    {
+                                        a.max(INPUT) + b.max(INPUT) + 7
                                     }
                                     _ => return None,
                                 };
-                                // Through six units, every nonzero result
-                                // and intermediate in TwoSum remains normal.
+                                // Up to 123 units (984 bits), all finite
+                                // arithmetic stays clear of overflow and
+                                // nonzero results stay normal.
                                 if width >= UNKNOWN {
                                     return None;
                                 }
@@ -127,13 +176,12 @@ impl Chop {
                         e.to as usize
                     }
                     Op::Call(c) => {
-                        // The normal post-call checks must establish an
-                        // empty stack and the same rounding mode afresh.
+                        // The normal post-call checks re-establish TOP
+                        // and the rounding mode. Even an unchanged depth
+                        // tells us nothing about the values in those slots.
                         let to = c.cont? as usize;
-                        if plan.tops[to] != 0 {
-                            return None;
-                        }
-                        top = 8;
+                        top = (8 + plan.tops[to]) as usize;
+                        slots.fill(UNKNOWN);
                         to
                     }
                     Op::Br(Target::Out(_))
@@ -169,19 +217,29 @@ impl Lx<'_> {
         };
         let a = st.get(self, d);
         let b = self.fast_src(st, src, me, i);
-        let (a, b) = if op == FOp::SubR { (b, a) } else { (a, b) };
+        let reverse = matches!(op, FOp::SubR | FOp::DivR);
+        let (a, b) = if reverse { (b, a) } else { (a, b) };
         let ins = match op {
             FOp::Add => "fadd",
             FOp::Sub | FOp::SubR => "fsub",
             FOp::Mul => "fmul",
-            _ => unreachable!(),
+            FOp::Div | FOp::DivR => "fdiv",
         };
         let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
+        if matches!(op, FOp::Div | FOp::DivR) {
+            let _ = writeln!(self.body, "  {me}zero = fcmp oeq double {me}r, 0.0");
+        }
         let result = if self.chop.unwrap().exact.contains(&(self.bi, i)) {
             format!("{me}r")
         } else {
             // Bounds proved above. For infinite results the residual
             // is NaN, so the ordered correction predicate is false.
+            // A zero divisor gives the same exact infinity or NaN as
+            // div_slow. A quotient of either signed zero is unchanged.
+            // Most converted i32 factors have at most 29 significant
+            // bits. Check that on the live value before computing a
+            // residual for a product with an f32 memory operand.
+            let check = matches!(src, FSrc::F32(_)) && st.integer(FSrc::St(d));
             self.directed_result(
                 me,
                 op,
@@ -189,7 +247,7 @@ impl Lx<'_> {
                 &b,
                 Some((6, false)),
                 Precision::DoubleChop,
-                (false, false),
+                (false, check),
             )
         };
         // A directed window retries the original operation on NaN. Here
@@ -201,7 +259,7 @@ impl Lx<'_> {
             "  {me}ord = fcmp ord double {result}, {result}\n  br i1 {me}ord, label %{join}, label %{nan}, !prof !5"
         );
         self.label(nan.clone());
-        for (side, value, memory) in [("left", a, op == FOp::SubR), ("right", b, op != FOp::SubR)] {
+        for (side, value, memory) in [("left", a, reverse), ("right", b, !reverse)] {
             if memory && let FSrc::F32(v) = src {
                 self.widen_raw32(&self.val(v), &format!("{me}{side}"));
             } else {

@@ -188,7 +188,7 @@ fn return_body(r: &Region, integer: bool) -> bool {
 /// makes SLP load the pair as one i64. A caller publishing each i32
 /// independently then blocks store forwarding on almost every iteration.
 /// This is only a profitability test. All guest reads and writes remain.
-fn saves_pair(b: &Block) -> bool {
+pub(super) fn saves_pair(b: &Block, nonvolatile: bool) -> bool {
     let mut first = None;
     for op in &b.ops {
         if matches!(op, Op::BrIf(..)) {
@@ -201,7 +201,9 @@ fn saves_pair(b: &Block) -> bool {
             continue;
         };
         let (base, off) = ranges::base_offset(&b.ops, addr);
-        if reg % 2 != 0 && first == Some((reg, base, off)) {
+        // ESI and EDI are the one aligned pair of nonvolatile GPRs.
+        let second = if nonvolatile { reg == 5 } else { reg % 2 != 0 };
+        if second && first == Some((reg, base, off)) {
             return true;
         }
         if matches!(b.ops[base as usize], Op::Param(P_ESP))
@@ -265,12 +267,37 @@ pub(super) fn loop_primary<'a>(
             && !plan.directed
             && !plan.transfer_call
             && !plan.serial_only()
-            && saves_pair(&r.blocks[plan.entry])
+            && saves_pair(&r.blocks[plan.entry], false)
         {
             return Some((r, plan));
         }
     }
     None
+}
+
+/// A fixed x87 entry keeps the actual FPU and depth on the Context.
+/// A guard miss must materialize the incoming GPRs for the ordinary
+/// public entry, then return its live registers even on redirection.
+pub(super) fn loop_fallback(pc: u32) -> String {
+    let mut out = String::new();
+    for k in 0..NP as u32 {
+        let off = param_off(k);
+        let _ = writeln!(
+            out,
+            "  %cpu{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %e{k}, ptr %cpu{k}, align 4, !tbaa !2"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  %ret = call i64 @t_{pc:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)"
+    );
+    for k in 0..NP {
+        let _ = writeln!(
+            out,
+            "  %out{k} = load i32, ptr %cpu{k}, align 4, !tbaa !2\n  store i32 %out{k}, ptr %e_p{k}, align 4, !tbaa !2"
+        );
+    }
+    out
 }
 
 const GUARDED_BLOCKS: usize = 10;
@@ -1251,8 +1278,11 @@ impl Lx<'_> {
                 debug_assert!(!self.private_regs);
                 format!("@t_{pc:x}_windows(ptr %st, ptr %mem, i32 {pc})")
             }
-            Some(ret) if self.loop_primary == Some(pc) && !leaf && !self.private_regs => {
-                format!("@tcip_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 {ret})")
+            Some(ret) if self.checked_self && pc == self.r.pc && !leaf && !self.private_regs => {
+                format!("@t_{pc:x}_recur(ptr %st, ptr %mem, i64 {ret})")
+            }
+            Some(ret) if self.loop_primary == Some(pc) && !leaf => {
+                format!("@tcip_{pc:x}(ptr %st, ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})")
             }
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
@@ -1397,6 +1427,34 @@ pub(super) fn overflow(ops: &[Op], x: V, y: V) -> Option<(&'static str, V, V)> {
     }
 }
 
+/// The three byte-result flags in front::cur_flags. Only combine the full
+/// SF/ZF/PF expression. In particular, ZF tests the entire result, so a
+/// low-byte parity computation alone cannot justify the table index.
+pub(super) fn byte_flags(ops: &[Op], zs: V, parity: V) -> Option<V> {
+    let imm = |v: V, kind, n| match ops[v as usize] {
+        Op::Bin(k, x, c) if k == kind && matches!(ops[c as usize], Op::Const(m) if m == n) => {
+            Some(x)
+        }
+        _ => None,
+    };
+    let Op::Bin(Bin::Or, zf, sf) = ops[zs as usize] else {
+        return None;
+    };
+    let result = imm(imm(zf, Bin::Shl, 6)?, Bin::Eq, 0)?;
+    imm(result, Bin::And, 255)?;
+    let sign = imm(imm(sf, Bin::Shl, 7)?, Bin::Ne, 0)?;
+    if imm(sign, Bin::And, 128)? != result {
+        return None;
+    }
+    let Op::Eqz(odd) = ops[imm(parity, Bin::Shl, 2)? as usize] else {
+        return None;
+    };
+    let Op::Popcnt(low) = ops[imm(odd, Bin::And, 1)? as usize] else {
+        return None;
+    };
+    (imm(low, Bin::And, 255)? == result).then_some(result)
+}
+
 /// The ADD ESP flags after a call normally depend only on parity. Check
 /// the complete expression for CF, OF, ZF and SF. Pass through the other
 /// term as-is, so even a noncanonical parity computation is preserved.
@@ -1411,7 +1469,9 @@ fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
     };
     let (sum, sp) = bin(carry, Bin::LtU)?;
     let (a, imm) = bin(sum, Bin::Add)?;
-    if a != sp || !matches!(ops[sp as usize], Op::Param(6)) {
+    // An epilogue can pop saved registers before releasing its locals.
+    // Check the actual i32 input to ADD, including any preceding wrap.
+    if a != sp || !matches!(ranges::displacement(ops, sp), Some((P_ESP, 0..))) {
         return None;
     }
     let Op::Const(delta @ 1..=0x7fff_ffff) = ops[imm as usize] else {

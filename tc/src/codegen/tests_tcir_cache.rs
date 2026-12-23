@@ -1008,6 +1008,26 @@ fn serial_quotient_tuning_is_scoped_and_keyed() {
 }
 
 #[test]
+fn late_gvn_only_for_counted_streams() {
+    let ir = b"  %b1_streamoffset = phi i64 [ 0, %entry ], [ %next, %step ]\n";
+    for thin in [false, true] {
+        let mut base = cfg();
+        if thin {
+            base.enable_thinlto();
+        }
+        let tuned = base.for_module(ir, false).unwrap();
+        assert!(tuned.opt_args[0].ends_with(",gvn)"));
+        assert_eq!(tuned.llc_args, base.llc_args);
+        assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
+        assert!(base.for_module(b"%b1_offset = phi i64 ", false).is_none());
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let base = Config::for_target(target, "", String::new());
+        assert!(base.for_module(ir, false).is_none());
+    }
+}
+
+#[test]
 fn late_strength_reduction_is_scoped_and_keyed() {
     let product = "  %z = mul i32 %x, %y\n";
     let sparse = product.repeat(15);

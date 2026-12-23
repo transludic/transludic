@@ -352,6 +352,134 @@ pub(super) fn byte_product(b: &Block, id: B) -> bool {
             .any(|&v| matches!(b.ops[v as usize], Op::Bin(Bin::Mul, ..)))
 }
 
+impl Lx<'_> {
+    /// Give LLVM the opportunity to combine four adjacent, nonvolatile
+    /// byte reads. This is only used as a zero test, so the order of the
+    /// lanes in the bitcast is immaterial. Keep the original byte values
+    /// and the exact read addresses for the ordinary arithmetic.
+    fn byte_word(&mut self, me: &str, bytes: &[V]) -> Option<String> {
+        let bytes = bytes.first_chunk::<4>()?;
+        let ops = &self.r.blocks[self.bi].ops;
+        let address = |v: V| match ops[v as usize] {
+            Op::Load { size: 1, addr, .. } => displacement(ops, addr),
+            _ => None,
+        };
+        let (base, offset) = address(bytes[0])?;
+        for (lane, &v) in bytes.iter().enumerate().skip(1) {
+            if address(v)? != (base, offset.checked_add(lane as i32)?) {
+                return None;
+            }
+        }
+        let mut lanes = "poison".to_owned();
+        for (i, &v) in bytes.iter().enumerate() {
+            let _ = writeln!(
+                self.body,
+                "  {me}byte{i} = trunc i32 {} to i8\n  {me}lane{i} = insertelement <4 x i8> {lanes}, i8 {me}byte{i}, i32 {i}",
+                self.val(v)
+            );
+            lanes = format!("{me}lane{i}");
+        }
+        let _ = writeln!(self.body, "  {me}word = bitcast <4 x i8> {lanes} to i32");
+        Some(format!("{me}word"))
+    }
+
+    /// In a long read-only byte loop, a run of zeros turns
+    /// `((acc ^ byte0) * k0 ^ byte1) * k1 ...` into `acc * (k0 * k1 * ...)`.
+    /// Match one iteration at a time, so the scalar prologue, remainder
+    /// and alternate loop entries keep exactly the original trip count.
+    /// Test the original SSA loads. There are no extra reads, even on
+    /// unaligned inputs, and no change to guest addresses, flags or polls.
+    pub(super) fn zero_product(&mut self, result: V, me: &str) -> Option<()> {
+        if self.loops.get(self.bi)?.as_ref()?.unroll != Some(Unroll::Bytes)
+            || !self.guest_volatile().is_empty()
+            || !self.fast.is_empty()
+            || self.copy_flags.is_some()
+        {
+            return None;
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let back = ops.iter().find_map(|op| match op {
+            Op::BrIf(_, Target::Block(e)) if e.to as usize == self.bi => Some(e),
+            _ => None,
+        })?;
+        if !back.args[..P_FLAGS as usize].contains(&result) {
+            return None;
+        }
+        let load = |v: V| matches!(ops[v as usize], Op::Load { size: 1, .. });
+        let mut inputs = Vec::new();
+        let mut scale = 1u32;
+        let mut seed = result;
+        while let Op::Bin(Bin::Mul, x, k) = ops[seed as usize] {
+            let Op::Const(k) = ops[k as usize] else {
+                return None;
+            };
+            let Op::Bin(Bin::Xor, a, b) = ops[x as usize] else {
+                return None;
+            };
+            let (byte, rest) = if load(a) { (a, b) } else { (b, a) };
+            if !load(byte) || inputs.len() == 8 {
+                return None;
+            }
+            inputs.push(byte);
+            scale = scale.wrapping_mul(k);
+            seed = rest;
+        }
+        // Pay for a branch only to break a long dependency chain.
+        let Op::Param(p) = ops[seed as usize] else {
+            return None;
+        };
+        if inputs.len() < 5 || back.args[p as usize] != result {
+            return None;
+        }
+        let Op::Bin(_, x, y) = ops[result as usize] else {
+            return None;
+        };
+        let _ = writeln!(
+            self.body,
+            "  {me}full = mul i32 {}, {}",
+            self.val(x),
+            self.val(y)
+        );
+        inputs.reverse();
+        let (mut any, tail) = if let Some(word) = self.byte_word(me, &inputs) {
+            (word, &inputs[4..])
+        } else {
+            (self.val(inputs[0]), &inputs[1..])
+        };
+        for (i, &byte) in tail.iter().enumerate() {
+            let _ = writeln!(self.body, "  {me}or{i} = or i32 {any}, {}", self.val(byte));
+            any = format!("{me}or{i}");
+        }
+        let zero = self.fresh("zero_bytes");
+        let other = self.fresh("nonzero_bytes");
+        let done = self.fresh("product");
+        let _ = writeln!(
+            self.body,
+            "  {me}clear = icmp eq i32 {any}, 0\n  br i1 {me}clear, label %{zero}, label %{other}"
+        );
+        self.label(zero.clone());
+        let _ = writeln!(
+            self.body,
+            "  {me}short = mul i32 {}, {scale}\n  br label %{done}",
+            self.val(seed)
+        );
+        self.label(other.clone());
+        // Keep this diamond as control flow. A select would make the
+        // next iteration depend on all multiplies even for zero bytes.
+        self.declare("declare void @llvm.sideeffect()".into());
+        let _ = writeln!(
+            self.body,
+            "  call void @llvm.sideeffect()\n  br label %{done}"
+        );
+        self.label(done);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {me}short, %{zero} ], [ {me}full, %{other} ]"
+        );
+        Some(())
+    }
+}
+
 const MIN_ACCESSES: usize = 5;
 
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
@@ -514,6 +642,44 @@ impl Aligned {
         let scope = StackScope::new(0, decls);
         scope.declare(entry);
         Some((plan, scope))
+    }
+
+    /// Adjacent halves of an aligned FIST m64 in the same straight-line
+    /// range. The serial caller also checked the host base, so neither the
+    /// guest nor the host can fault on just one of the two dwords.
+    pub(super) fn paired_fist(self, ops: &[Op], bi: usize, v: usize) -> Option<V> {
+        if bi != self.entry {
+            return None;
+        }
+        let [
+            Op::X87(X87::St0I64Lo),
+            Op::X87(X87::St0I64Hi),
+            Op::Store {
+                size: 4,
+                addr,
+                val: lo,
+            },
+            Op::Const(4),
+            Op::Bin(Bin::Add, base, step),
+            Op::Store {
+                size: 4,
+                addr: upper,
+                val: hi,
+            },
+        ] = ops.get(v.checked_sub(2)?..v + 4)?
+        else {
+            return None;
+        };
+        let (root, offset) = base_offset(ops, *addr);
+        (root == self.base
+            && offset & 7 == 0
+            && (0..=self.bytes - 8).contains(&offset)
+            && base == addr
+            && *step as usize == v + 1
+            && *upper as usize == v + 2
+            && *lo as usize == v - 2
+            && *hi as usize == v - 1)
+            .then_some(*hi)
     }
 
     fn alias(&self, ops: &[Op], bi: usize, addr: V, width: u8, scope: StackScope) -> String {
@@ -760,8 +926,20 @@ pub(super) struct Loop {
 }
 
 impl Loop {
+    /// An instruction that reads the guest operand directly must not
+    /// bypass a promoted slot or remove a load used by a later operation.
+    pub(super) fn plain_reads(&self) -> bool {
+        matches!(self.version, Version::Original)
+            && self.scalar.is_none()
+            && self.forwarded.is_empty()
+    }
+
+    pub(super) fn counted_dot(&self) -> bool {
+        matches!(self.bounds, Bounds::Counted(_))
+    }
+
     pub(super) fn stream_phi(&self, out: &mut String, bi: usize) {
-        if matches!(self.bounds, Bounds::Counted(_)) {
+        if self.counted_dot() {
             let tag = format!("b{bi}_stream");
             let _ = writeln!(
                 out,
@@ -2216,11 +2394,7 @@ impl Lx<'_> {
         let depth = (self.vmask & TC_DEPTH_MASK) >> TC_DEPTH;
         if depth < 3
             || self.vmask & !(TC_X87 | TC_CHECK_CW | TC_DEPTH_MASK) != 0
-            || !self
-                .loops
-                .iter()
-                .flatten()
-                .any(|p| matches!(p.bounds, Bounds::Counted(_)))
+            || !self.loops.iter().flatten().any(Loop::counted_dot)
         {
             vec_copy(&mut self.body, self.vmask, false, tag);
             return;

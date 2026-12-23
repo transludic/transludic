@@ -63,11 +63,21 @@ pub struct Config {
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
 
+/// A counted dot product shares two widened stream addresses. SLP packs
+/// the main loop, but the scalar tail can extract the same lane again at
+/// several joins. A late GVN can reuse extracts on the incoming edges.
+pub fn module_pipeline(ir: &str) -> Option<&'static str> {
+    product_pipeline(ir).or_else(|| {
+        ir.contains("_streamoffset = phi i64 ")
+            .then_some("-passes=default<O2>,function(break-crit-edges,sink,simplifycfg,gvn)")
+    })
+}
+
 /// Late straight-line strength reduction can share address products
 /// after the main pipeline has simplified guest register arithmetic.
 /// Reserve it for blocks with many variable strides. Running it on
 /// sparse products can increase register pressure in unrelated loops.
-pub fn product_pipeline(ir: &str) -> Option<&'static str> {
+fn product_pipeline(ir: &str) -> Option<&'static str> {
     const MIN_PRODUCTS: usize = 16;
     let mul = " = mul i32 %";
     ir.match_indices(mul).nth(MIN_PRODUCTS - 1)?;
@@ -267,7 +277,7 @@ impl Config {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
-        let pipeline = product_pipeline(text);
+        let pipeline = module_pipeline(text);
         let slp = if self.opt_args.iter().any(|a| a == LARGE_SLP_TREES) {
             None
         } else {

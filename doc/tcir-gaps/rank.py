@@ -120,6 +120,16 @@ def table(ref, view, rows):
 
 def main():
     workloads = list(read(ROOT / "workloads.tsv"))
+    # Earlier reports used the weights in workloads.tsv. Keep each new
+    # snapshot reproducible even when the engine priority changes again.
+    weight_file = HERE / "engine-weight.txt"
+    if weight_file.is_file():
+        engine_weight = int(weight_file.read_text())
+        if engine_weight <= 0:
+            raise ValueError("engine weight must be positive")
+        for workload in workloads:
+            if workload["id"] in {"d3simd", "q3", "qbench", "qbench_asm"}:
+                workload["weight"] = engine_weight
     summaries, families, details, counters = [], [], [], []
     med = samples()
     for ref in REFS:

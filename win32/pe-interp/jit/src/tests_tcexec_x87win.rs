@@ -1258,9 +1258,63 @@ fn tc_x87_window_taken_fcc() {
             let known = hot
                 .lines()
                 .filter(|s| s.contains("known_fcc") && s.contains("keep = and i32"));
-            assert_eq!(known.count(), 4);
+            // Four uniquely taken edges and one uniquely greater fallthrough.
+            assert_eq!(known.count(), 5);
         },
     );
+}
+
+#[test]
+fn tc_x87_window_fallthrough_fcc() {
+    for overwrite in [false, true] {
+        let (name, body) = case("ordered less on fallthrough with live flags", move |a| {
+            let mut done = a.create_label();
+            a.fld(dword_ptr(esi))?;
+            a.fcomp(dword_ptr(esi + 4))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            if overwrite {
+                a.mov(eax, edx)?;
+            }
+            a.jp(done)?;
+            a.mov(ecx, eax)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::from_bits(0x8000_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        check_ir(
+            "tc_x87_window_fallthrough_fcc",
+            vec![fun(&name, body, vec![])],
+            2 * values.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.eax = 0x1234_ffff;
+                    ctx.cpu.regs.edx = 0x5a5a_ffff;
+                    ctx.cpu.fpu.st_top = if k % 2 == 0 { 8 } else { 5 };
+                    ctx.memory.write::<f32>(DATA, values[k / 2]);
+                    ctx.memory.write::<f32>(DATA + 4, 0.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let known = hot
+                    .lines()
+                    .filter(|s| s.contains("known_fcc") && s.contains("keep = and i32"));
+                assert_eq!(known.count(), usize::from(!overwrite));
+            },
+        );
+    }
 }
 
 #[test]
@@ -2023,6 +2077,66 @@ fn tc_x87_native_paired_outputs() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_indexed_row_updates() {
+    for native in [false, true] {
+        let (name, body) = case("update an indexed f64 row in order", |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            for i in 0..4 {
+                a.fld(qword_ptr(esi + 8 * i))?;
+                a.fmul(qword_ptr(edx))?;
+                a.fadd(qword_ptr(edi + ebx))?;
+                a.fstp(qword_ptr(edi + ebx))?;
+                a.add(edi, 8)?;
+            }
+            a.add(esi, 32)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let values = [
+            1.25,
+            -0.0,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0042),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_indexed_row_updates",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let variant = k / values.len();
+                    let base = DATA + (k % 2) as u32;
+                    // A store may overwrite the next input or the multiplier.
+                    let dest = base + [96, 8, 64][variant % 3];
+                    ctx.cpu.regs.esi = base;
+                    ctx.cpu.regs.edx = base + 64;
+                    ctx.cpu.regs.edi = u32::MAX - 23;
+                    ctx.cpu.regs.ebx = dest + 24;
+                    ctx.cpu.regs.ecx = 2;
+                    ctx.cpu.fpu.st_top = [8, 3, 8, 8][variant / 3];
+                    ctx.cpu.fpu.control = [0x027f, 0x027f, 0x007f, 0x0e7f][variant / 3];
+                    for i in 0..20 {
+                        ctx.memory.write::<f64>(base + i * 8, i as f64 - 4.5);
+                    }
+                    ctx.memory.write::<f64>(dest, values[k % values.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains("asm \"addsd $2, $0\", \"=x,0,*m\""), native);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_mixed_updates() {
     use crate::tests_tcexec_fns::check_target;
 
@@ -2566,13 +2680,26 @@ fn tc_x87_directed_exact_sums() {
         (f32::INFINITY, 1.0, 1.0, 1.0),
         (1.0, 1.0, f32::from_bits(0x7f80_0012), 1.0),
         (1.0, 1.0, f32::from_bits(0x7fc0_0012), 1.0),
+        (1.0, 1.0, 1.0, f32::INFINITY),
     ];
     let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
-    for shape in 0..8 {
+    for shape in 0..11 {
         let (name, body) = case(
             "check dependent directed sums before observing them",
             move |a| {
-                if shape == 6 {
+                if shape == 9 {
+                    // A mixed product must be corrected even if a following
+                    // integer times integer ends the group before any sums.
+                    a.fld(dword_ptr(esi + 12))?;
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmulp(st1, st0)?;
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmul_2(st0, st0)?;
+                } else if shape == 10 {
+                    // This independent product does not feed an inverse check.
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmul(dword_ptr(esi + 12))?;
+                } else if shape == 6 {
                     // Unconsumed nonfinite products still affect stale slots.
                     a.fld(dword_ptr(esi + 28))?;
                     a.fmul(dword_ptr(esi + 32))?;
@@ -2583,7 +2710,13 @@ fn tc_x87_directed_exact_sums() {
                 a.fmul(dword_ptr(esi + 12))?;
                 a.faddp(st1, st0)?;
                 a.fld(st0)?;
-                if shape == 7 {
+                if shape == 8 {
+                    // This product is independent of the pending sum
+                    // and can require its own directed correction.
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmul(dword_ptr(esi + 12))?;
+                    a.fsubp(st1, st0)?;
+                } else if shape == 7 {
                     a.fadd(dword_ptr(esi + 16))?;
                 } else {
                     a.fsub(dword_ptr(esi + 16))?;
@@ -2626,6 +2759,13 @@ fn tc_x87_directed_exact_sums() {
                     ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
                     ctx.memory.write::<f32>(DATA + 28, f32::INFINITY);
                     ctx.memory.write::<f32>(DATA + 32, 0.0);
+                    let d = if shape >= 8 && k & 2 != 0 {
+                        1.0000001
+                    } else {
+                        d
+                    };
+                    let n = [17, i32::MIN, -(1 << 29) - 3, i32::MAX][k % 4];
+                    ctx.memory.write::<i32>(DATA + 36, n);
                     for (n, v) in [if k & 1 == 0 { a } else { -a }, b, c, d, y, 1.0, -y]
                         .into_iter()
                         .enumerate()
@@ -2638,26 +2778,89 @@ fn tc_x87_directed_exact_sums() {
             shape == 4,
             |ll| {
                 // In shape 3 the first four adds precede the split at
-                // FST. Splitting after just two in shape 5 is too short.
-                let eligible = matches!(shape, 0 | 1 | 3 | 6 | 7);
+                // FST. Shape 5 checks three live sums after the split.
+                let eligible = matches!(shape, 0 | 1 | 3 | 5..=10);
                 assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
                 if eligible {
                     assert_eq!(
                         ll.contains("widechopsamea = fcmp oeq <2 x double>"),
                         shape == 7
                     );
-                    assert_eq!(ll.contains("widechopsamea = fcmp oeq double"), shape != 7);
+                    assert_eq!(
+                        ll.contains("widechopsamea = fcmp oeq double"),
+                        !matches!(shape, 7 | 9)
+                    );
                     assert!(!ll.contains("wideupsamea"));
                     let fast = ll
-                        .split_once("chop53:")
-                        .unwrap()
-                        .1
                         .split_once("_correct_sums")
                         .unwrap()
-                        .0;
-                    assert_eq!(fast.contains("widechopfinite"), shape == 6);
+                        .0
+                        .rsplit_once("chop53:")
+                        .unwrap()
+                        .1;
+                    assert_eq!(
+                        fast.contains("widechopfinite"),
+                        matches!(shape, 6 | 9 | 10),
+                        "shape {shape}"
+                    );
+                    assert_eq!(fast.contains("_small"), shape >= 8);
+                    assert!(!fast.contains("@tcir_residual_mul("));
                 }
             },
+        );
+    }
+}
+
+#[test]
+fn tc_x87_directed_live_sums() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let cases = [
+        (1.5, 0.25),
+        (1.0, -2f32.powi(-55)),
+        (1.0, -2f32.powi(-53)),
+        (f64::MIN_POSITIVE, 0.0),
+        (f64::from_bits(1), -0.0),
+        (-0.0, 0.0),
+        (f64::MAX, 0.0),
+        (f64::MAX, -f32::MAX),
+        (f64::INFINITY, -1.0),
+        (f64::from_bits(0x7ff0_0000_0000_0001), 1.0),
+        (1.0, f32::from_bits(0x7f80_0001)),
+    ];
+    let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
+    for exact in [false, true] {
+        let (name, body) = case("check live x87 inputs before rounding a group", |a| {
+            a.fadd(dword_ptr(esi))?;
+            a.fxch(st0, st1)?;
+            a.fsubr(dword_ptr(esi + 4))?;
+            a.fxch(st0, st2)?;
+            a.fadd_2(st0, st1)?;
+            a.fstp(dword_ptr(edi))?;
+            a.fnstsw(ax)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_directed_live_sums",
+            vec![fun(&name, body, vec![])],
+            cases.len() * modes.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (x, y) = cases[k / 4 % cases.len()];
+                    let top = if k & 1 == 0 { 5 } else { 3 };
+                    ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.fpu.st[top] = x;
+                    ctx.cpu.fpu.st[top + 1] = -x;
+                    // Keep identical NaN signs and payloads if both sources
+                    // of the last add are NaNs. Either operand may propagate.
+                    ctx.cpu.fpu.st[top + 2] = if k & 2 == 0 || x.is_nan() { x } else { -x };
+                    ctx.memory.write::<f32>(DATA, y);
+                    ctx.memory.write::<f32>(DATA + 4, -y);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            |ll| assert_eq!(ll.contains("_correct_sums"), !exact),
         );
     }
 }

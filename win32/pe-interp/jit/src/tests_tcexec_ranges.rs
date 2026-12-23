@@ -1320,6 +1320,89 @@ fn counted_byte_loop() {
 }
 
 #[test]
+fn counted_byte_product() {
+    for variant in 0..6 {
+        let bytes = if variant == 1 { 7 } else { 6 };
+        let off = if variant == 1 { 0x100000u32 } else { 0 };
+        let (name, code) = case("counted byte products and live carry", move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.mov(ecx, 19)?;
+            a.set_label(&mut again)?;
+            for i in 0..bytes {
+                if variant == 4 {
+                    a.movsx(edx, byte_ptr(eax + (off + i)))?;
+                } else {
+                    let j = if variant == 5 { bytes - 1 - i } else { i };
+                    a.movzx(edx, byte_ptr(eax + j))?;
+                }
+                if variant == 2 && i == 1 {
+                    a.and(edi, edx)?;
+                } else {
+                    a.xor(edi, edx)?;
+                }
+                if variant == 3 && i == 3 {
+                    a.imul_2(edi, ebx)?;
+                } else {
+                    a.imul_3(edi, edi, [31, -61, 65539, 17][(i % 4) as usize])?;
+                }
+            }
+            a.lea(eax, ptr(eax + bytes))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fadd(qword_ptr(esi))?;
+            a.ret()
+        });
+        check_ir(
+            "counted_byte_product",
+            vec![fun(&name, code, vec![])],
+            64,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let total = 19 * bytes;
+                    let base = match k % 4 {
+                        0 => DATA,
+                        1 => DATA + 7,
+                        2 => DATA - 3,
+                        _ => (1 << 20) - total, // last byte of guest memory
+                    };
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = if k % 13 == 0 { 0x007f } else { 0x027f };
+                    ctx.cpu.flags = runtime::Flags::OF | runtime::Flags::CF | runtime::Flags::DF;
+                    ctx.cpu.regs.esi = DATA + 256;
+                    ctx.cpu.regs.eax = base.wrapping_sub(off);
+                    ctx.cpu.regs.edi = [u32::MAX, 0, 1, 0x8000_0000][(k / 3) % 4];
+                    for i in 0..total {
+                        let v = match k / 4 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 1 + (i.wrapping_mul(171) % 255) as u8,
+                            3 => u8::from(i == 0 || i == total - 1),
+                            n if i / bytes % 3 == 0 && i % bytes == n as u32 % bytes => 0x80,
+                            _ => 0,
+                        };
+                        ctx.memory.write::<u8>(base + i, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, ordinary) = ll.split_once("define internal").unwrap();
+                assert_eq!(
+                    hot.contains("_zero_bytes"),
+                    variant < 2 || variant == 5,
+                    "variant {variant}"
+                );
+                assert!(!ordinary.contains("_zero_bytes"));
+                assert_eq!(hot.contains("word = bitcast <4 x i8>"), variant < 2);
+                assert_eq!(hot.matches(" = load i8, ptr ").count(), bytes as usize);
+            },
+        );
+    }
+}
+
+#[test]
 fn primary_wrapper_stack_offsets() {
     use crate::tests_tcexec_fns::{CODE, SPAN};
     let (name, code) = case("stack stores and loads on both sides of esp", |a| {
@@ -2433,9 +2516,11 @@ fn counted_dot_with_spilled_trip_count() {
         (-32, false, false, false, true),
         (-48, false, false, false, false),
         (-40, false, false, false, false),
+        (-52, false, false, false, false),
         (-33, false, false, false, false),
     ] {
         let overlap = saved == -33;
+        let suffix = matches!(saved, -40 | -52);
         let counted = !other_delta && !overwrite && !overlap;
         let labels = Labels::default();
         let cases = labels.clone();
@@ -2509,6 +2594,29 @@ fn counted_dot_with_spilled_trip_count() {
                 }
             }
             a.jnz(reload)?;
+            if suffix {
+                let mut dispatch = a.create_label();
+                a.mov(edi, dword_ptr(DATA + 456))?;
+                a.mov(ebx, dword_ptr(DATA + 460))?;
+                a.jmp(dispatch)?;
+                a.set_label(&mut dispatch)?;
+                if saved == -52 {
+                    // Changing the index invalidates the proof at entry.
+                    a.inc(edi)?;
+                }
+                a.jmp(dword_ptr(ebx * 4 + TABLE as i32))?;
+                for off in [12, 8, 4, 0] {
+                    let mut arm = a.create_label();
+                    a.set_label(&mut arm)?;
+                    cases.borrow_mut().push(arm);
+                    a.fld(dword_ptr(esi + edi * 4 + off))?;
+                    a.fmul(dword_ptr(edx + edi * 4 + off))?;
+                    a.faddp(st2, st0)?;
+                }
+                let mut end = a.create_label();
+                a.set_label(&mut end)?;
+                cases.borrow_mut().push(end);
+            }
             if resume {
                 // The displaced address wraps into DATA, forcing a
                 // resume with all four accumulators and the last product.
@@ -2526,7 +2634,7 @@ fn counted_dot_with_spilled_trip_count() {
             a.ret()
         });
         let mut f = fun(&name, body, vec![]);
-        if tables {
+        if tables || suffix {
             f.table = Some((TABLE, labels));
         }
         check_ir(
@@ -2553,9 +2661,33 @@ fn counted_dot_with_spilled_trip_count() {
                         ctx.memory
                             .write::<f32>(DATA + i * 4, i as f32 * 0.125 - 2.25);
                     }
-                    ctx.memory.write::<u32>(cell - 8, count);
                     let bits = [0xfff8_1234_5678_9abc, (-0.0f64).to_bits(), 1][k / 2 % 3];
                     ctx.memory.write::<u64>(DATA + 448, bits);
+                    if suffix {
+                        // Both ordinary modulo arithmetic and a wrap in
+                        // the suffix itself. Resume with four live sums.
+                        // Exercise both input positions. Nearest arithmetic
+                        // can propagate either quiet payload for two NaNs.
+                        match k / 2 {
+                            15 => ctx.memory.write::<u32>(DATA + 12, 0x7f80_4321),
+                            16 => ctx.memory.write::<u32>(DATA + 160 + 8, 0xffc0_1234),
+                            17 => {
+                                ctx.memory.write::<u32>(DATA + 4, 0x7f80_4321);
+                                ctx.memory.write::<u32>(DATA + 160 + 4, 0x7fc0_4321);
+                            }
+                            _ => {}
+                        }
+                        let origin = match k / 10 % 3 {
+                            0 => 0,
+                            1 => DATA + 8,
+                            _ => ctx.cpu.regs.edx + 4,
+                        };
+                        let index = origin.wrapping_neg() >> 2;
+                        ctx.memory.write::<u32>(DATA + 456, index);
+                        ctx.memory.write::<u32>(DATA + 460, (k / 2 % 5) as u32);
+                    }
+                    // The initial trip count can overlap either input.
+                    ctx.memory.write::<u32>(cell - 8, count);
                 },
                 ..Hooks::none()
             },
@@ -2567,6 +2699,18 @@ fn counted_dot_with_spilled_trip_count() {
                     assert!(hot.contains("case"));
                 }
                 assert_eq!(hot.contains("streamapart"), counted);
+                assert_eq!(hot.contains("%rem_fits"), saved == -40);
+                if saved == -40 {
+                    assert_eq!(hot.matches("i64 %rem_base").count(), 8);
+                    // Every arm contains all its own loads, in guest order.
+                    let loads = hot
+                        .lines()
+                        .filter(|l| {
+                            l.contains("_row") && l.contains(", i64 ") && !l.contains("%rem_base")
+                        })
+                        .count();
+                    assert_eq!(loads, 2 * (4 + 3 + 2 + 1));
+                }
                 assert_eq!(hot.contains("streamoffset = phi i64"), counted);
                 if counted {
                     assert_eq!(hot.matches("z = add nuw i64 %b").count(), 2);
