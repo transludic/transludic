@@ -1805,7 +1805,11 @@ impl Lx<'_> {
                     }
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
-                    let _ = writeln!(self.body, "  {me}l = load {t}, ptr {p}, align 1, !tbaa !4");
+                    let vol = self.guest_volatile();
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4"
+                    );
                     if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
                     } else {
@@ -1817,12 +1821,16 @@ impl Lx<'_> {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
+                    let vol = self.guest_volatile();
                     if *size == 4 {
-                        let _ = writeln!(self.body, "  store i32 {x}, ptr {p}, align 1, !tbaa !4");
+                        let _ = writeln!(
+                            self.body,
+                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4"
+                        );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {p}, align 1, !tbaa !4"
+                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4"
                         );
                     }
                 }
@@ -3753,9 +3761,9 @@ fn emit_with<'a>(
     } else {
         None
     };
-    let loops = match mode {
+    let (loops, ordinary) = match mode {
         EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
-        _ => Vec::new(),
+        _ => (Vec::new(), None),
     };
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
@@ -3782,6 +3790,7 @@ fn emit_with<'a>(
     };
     let mut late = HashMap::new();
     let mut div_merges = std::collections::BTreeSet::new();
+    let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
     for bi in 0..r.blocks.len() {

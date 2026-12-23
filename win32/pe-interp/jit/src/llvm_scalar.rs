@@ -152,18 +152,8 @@ impl Scalar {
         );
     }
 
-    pub(super) fn check(&self, lx: &mut Lx, tag: &str, e: &Edge, fits: String) -> String {
+    pub(super) fn check(&self, lx: &mut Lx, tag: &str, e: &Edge, mut fits: String) -> String {
         let reg = lx.val(e.args[self.reg as usize]);
-        // Only use the fast path when guest threads take turns and
-        // no call or spin check can hand the turn to another writer.
-        // In parallel mode a disjoint guest store is not enough.
-        let _ = writeln!(
-            lx.body,
-            "  %{tag}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
-  %{tag}_turns = icmp eq i8 %{tag}_parallel, 0
-  %{tag}_serial = and i1 %{tag}_turns, {fits}"
-        );
-        let mut fits = format!("%{tag}_serial");
         // Wrap the starting address exactly as the guest does, then test
         // closed byte intervals in i64 so an unaligned tail cannot wrap.
         let _ = writeln!(

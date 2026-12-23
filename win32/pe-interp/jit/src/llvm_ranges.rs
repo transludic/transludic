@@ -71,6 +71,7 @@ pub(super) fn stack_frame(b: &Block) -> bool {
 /// with a long, statically known trip count.
 pub(super) struct Loop {
     count: u32,
+    version: Version,
     bounds: Bounds,
     scalar: Option<scalar::Scalar>,
     forwarded: BTreeMap<usize, V>,
@@ -78,6 +79,13 @@ pub(super) struct Loop {
     pub(super) unroll_bytes: bool,
 }
 
+enum Version {
+    Original,
+    Reuse { ordinary: B },
+    Ordinary { source: usize },
+}
+
+#[derive(Clone)]
 enum Bounds {
     // A single envelope, relative to the predecessor's register.
     Shared { root: u32, span: Span },
@@ -85,6 +93,7 @@ enum Bounds {
     Streams(BTreeMap<u32, Span>),
 }
 
+#[derive(Clone)]
 struct Span {
     lo: i32,
     hi: i32,
@@ -108,7 +117,7 @@ fn advancing(block: &Block, back: &Edge, minimum: usize) -> BTreeMap<u32, Span> 
         .collect()
 }
 
-pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
+pub(super) fn loops(r: &Region, entry: usize) -> (Vec<Option<Loop>>, Option<Region>) {
     let mut incoming = vec![None; r.blocks.len()];
     let mut exclude = vec![false; r.blocks.len()];
     exclude[entry] = true;
@@ -129,7 +138,7 @@ pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
             }
         }
     }
-    incoming
+    let mut plans: Vec<_> = incoming
         .into_iter()
         .enumerate()
         .map(|(i, pred)| {
@@ -139,7 +148,60 @@ pub(super) fn loops(r: &Region, entry: usize) -> Vec<Option<Loop>> {
             let (from, edge) = pred?;
             loop_range(r, i, from, edge)
         })
-        .collect()
+        .collect();
+    let copies = ordinary_copies(r, &mut plans);
+    (plans, copies)
+}
+
+/// A guest load is not invariant across another thread's writes. Keep the
+/// address proof and the fixed x87 stack in both versions, but issue each
+/// memory operation in guest order in the ordinary version. Copy only the
+/// loop block, not the surrounding graph or the multi-entry fallback.
+fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> {
+    let mut copies = None;
+    for (i, b) in r.blocks.iter().enumerate() {
+        let Some(plan) = &plans[i] else { continue };
+        if plan.scalar.is_none() && plan.forwarded.is_empty() {
+            continue;
+        }
+        // Never duplicate a second guard's unique incoming edge, a call
+        // continuation or a jump-table dispatch with per-edge recovery.
+        let simple = b.ops.iter().all(|op| match op {
+            Op::BrIf(_, Target::Block(e)) => e.to as usize == i && e.poll.is_none(),
+            Op::Br(Target::Block(e)) => plans[e.to as usize].is_none(),
+            Op::BrIf(..) | Op::Call(_) => false,
+            _ => true,
+        });
+        let plan = plans[i].as_mut().unwrap();
+        if !simple {
+            plan.version = Version::Ordinary { source: i };
+            plan.scalar = None;
+            plan.forwarded.clear();
+            plan.spill = None;
+            continue;
+        }
+        let copy = copies.get_or_insert_with(|| r.clone());
+        let ordinary = copy.blocks.len() as B;
+        let mut block = b.clone();
+        for op in &mut block.ops {
+            if let Op::BrIf(_, Target::Block(e)) = op {
+                e.to = ordinary;
+            }
+        }
+        copy.blocks.push(block);
+        plan.version = Version::Reuse { ordinary };
+        let plain = Loop {
+            count: plan.count,
+            bounds: plan.bounds.clone(),
+            version: Version::Ordinary { source: i },
+            scalar: None,
+            forwarded: BTreeMap::new(),
+            unroll_bytes: false,
+            spill: None,
+        };
+        plans.push(Some(plain));
+    }
+    copies
 }
 
 fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
@@ -181,6 +243,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
         let scalar = scalar::Scalar::analyze(&b.ops, e, &streams);
         Some(Loop {
             count,
+            version: Version::Original,
             bounds: Bounds::Streams(streams),
             scalar,
             forwarded: BTreeMap::new(),
@@ -243,6 +306,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
     }
     let mut plan = Loop {
         count,
+        version: Version::Original,
         scalar: None,
         bounds: Bounds::Shared {
             root: root?,
@@ -436,6 +500,23 @@ impl Lx<'_> {
         ok
     }
 
+    pub(super) fn ordinary_source(&self) -> Option<usize> {
+        match self.loops.get(self.bi)?.as_ref()?.version {
+            Version::Ordinary { source } => Some(source),
+            _ => None,
+        }
+    }
+
+    /// Preserve the original accesses through LLVM's own LICM, DSE and
+    /// vectorization as well. CPU-private state needs no such restriction.
+    pub(super) fn guest_volatile(&self) -> &'static str {
+        if self.ordinary_source().is_some() {
+            "volatile "
+        } else {
+            ""
+        }
+    }
+
     pub(super) fn redundant_store(&self, i: usize) -> bool {
         self.loops
             .get(self.bi)
@@ -471,43 +552,56 @@ impl Lx<'_> {
     /// Bias wrap itself gives a value above the allowed interval. The
     /// last trip has unsigned index (count - 1) mod 2^32, even for count
     /// zero. The widened product plus the bias always fits in u64.
-    fn shared_check(
-        &mut self,
-        e: &Edge,
-        tag: &str,
-        count: &str,
-        root: u32,
-        span: &Span,
-        spill: Option<(u32, i32)>,
-    ) -> String {
+    fn shared_check(&mut self, tag: &str, count: &str, root: u32, span: &Span) -> String {
         let base = format!("%b{}_p{}", self.bi, root);
         let bias = if span.stride < 0 {
             format!("sub i32 {}, {base}", !span.hi)
         } else {
             format!("add i32 {base}, {}", span.lo)
         };
-        let width = span.hi.abs_diff(span.lo) + if spill.is_some() { 15 } else { 0 };
+        let width = span.hi.abs_diff(span.lo);
         let limit = u32::MAX - width;
         let step = span.stride.unsigned_abs();
         let _ = writeln!(
             self.body,
             "  %{tag}_n = sub i32 {count}, 1\n  %{tag}_last = zext i32 %{tag}_n to i64\n  %{tag}_low = {bias}\n  %{tag}_base = zext i32 %{tag}_low to i64\n  %{tag}_delta = mul i64 %{tag}_last, {step}\n  %{tag}_end = add i64 %{tag}_base, %{tag}_delta\n  %{tag}_fits = icmp ule i64 %{tag}_end, {limit}"
         );
-        let mut fits = "fits";
-        if let Some((k, offset)) = spill {
+        format!("%{tag}_fits")
+    }
+
+    fn reuse_check(&mut self, plan: &Loop, tag: &str, e: &Edge) -> String {
+        let _ = writeln!(
+            self.body,
+            "  %{tag}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
+        );
+        let turns = format!("%{tag}_turns");
+        if let Some(slot) = &plan.scalar {
+            return slot.check(self, tag, e, turns);
+        }
+        if let (Some((k, offset)), Bounds::Shared { span, .. }) = (plan.spill, &plan.bounds) {
             // A qword can overlap a store of up to eight bytes when its
             // start lies in [low - 7, high + delta + 7]. The biased unsigned
             // distance tests both ends, including wrap. The tighter limit
-            // above guarantees delta + width fits u32 on the fast path.
+            // guarantees delta + width fits u32 before truncation.
             let ptr = self.val(e.args[k as usize]);
             let last = offset.wrapping_add(7);
+            let width = span.hi.abs_diff(span.lo) + 15;
+            let limit = u32::MAX - width;
             let _ = writeln!(
                 self.body,
-                "  %{tag}_spill = add i32 {ptr}, {last}\n  %{tag}_dist = sub i32 %{tag}_spill, %{tag}_low\n  %{tag}_span = add i64 %{tag}_delta, {width}\n  %{tag}_size = trunc i64 %{tag}_span to i32\n  %{tag}_apart = icmp uge i32 %{tag}_dist, %{tag}_size\n  %{tag}_safe = and i1 %{tag}_fits, %{tag}_apart"
+                "  %{tag}_spill = add i32 {ptr}, {last}
+  %{tag}_dist = sub i32 %{tag}_spill, %{tag}_low
+  %{tag}_span = add i64 %{tag}_delta, {width}
+  %{tag}_size = trunc i64 %{tag}_span to i32
+  %{tag}_apart = icmp uge i32 %{tag}_dist, %{tag}_size
+  %{tag}_room = icmp ule i64 %{tag}_end, {limit}
+  %{tag}_safe = and i1 %{tag}_room, %{tag}_apart
+  %{tag}_reuse = and i1 %{tag}_safe, {turns}"
             );
-            fits = "safe";
+            return format!("%{tag}_reuse");
         }
-        format!("%{tag}_{fits}")
+        turns
     }
 
     pub(super) fn check_loop_entry(&mut self, e: &Edge) {
@@ -522,13 +616,7 @@ impl Lx<'_> {
         let tag = format!("range{to}");
         let fits = match &plan.bounds {
             Bounds::Streams(streams) => self.stream_check(&tag, streams, &count, Some(e)),
-            Bounds::Shared { root, span } => {
-                self.shared_check(e, &tag, &count, *root, span, plan.spill)
-            }
-        };
-        let fits = match &plan.scalar {
-            Some(scalar) => scalar.check(self, &tag, e, fits),
-            None => fits,
+            Bounds::Shared { root, span } => self.shared_check(&tag, &count, *root, span),
         };
         let _ = writeln!(
             self.body,
@@ -543,6 +631,16 @@ impl Lx<'_> {
             self.r.pc, self.r.blocks[to].pc as i32
         );
         self.label(format!("{tag}_ok"));
+        if let Version::Reuse { ordinary } = plan.version {
+            let reuse = self.reuse_check(plan, &tag, e);
+            let _ = writeln!(
+                self.body,
+                "  br i1 {reuse}, label %{tag}_serial, label %{tag}_ordinary, !prof !5"
+            );
+            self.label(format!("{tag}_ordinary"));
+            self.edge(ordinary, e.args.iter().map(|&a| self.val(a)).collect());
+            self.label(format!("{tag}_serial"));
+        }
         if let Some(slot) = &plan.scalar {
             slot.load(&mut self.body, &tag);
         }
@@ -572,10 +670,13 @@ impl Lx<'_> {
             return;
         }
         let ranges = ranges(b);
-        if ranges.is_empty() || !self.r.entries.contains(&(b.pc, bi as B)) {
+        if ranges.is_empty() {
             return;
         }
         if !matches!(self.loops.get(bi), Some(Some(_))) {
+            if !self.r.entries.contains(&(b.pc, bi as B)) {
+                return;
+            }
             let mut ok = "true".to_string();
             for (&k, &(lo, hi, _)) in &ranges {
                 let (lo, hi) = (lo.min(0), hi.max(0));

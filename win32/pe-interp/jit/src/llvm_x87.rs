@@ -759,10 +759,11 @@ impl Lx<'_> {
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
     pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: bool) {
+        let source = self.ordinary_source().unwrap_or(self.bi);
         let (base, origin, mut top) = if plan.relative() {
-            ("%origin", Some("%top"), plan.tops[self.bi])
+            ("%origin", Some("%top"), plan.tops[source])
         } else {
-            ("%vst", None, 8 + plan.tops[self.bi])
+            ("%vst", None, 8 + plan.tops[source])
         };
         self.check_displacements();
         let ops = &self.r.blocks[self.bi].ops;
@@ -1285,9 +1286,10 @@ entry:
                     return value;
                 }
                 let p = self.guest_ptr(a, me, true);
+                let vol = self.guest_volatile();
                 let _ = writeln!(
                     self.body,
-                    "  {me}src = load double, ptr {p}, align 1, !tbaa !4"
+                    "  {me}src = load {vol}double, ptr {p}, align 1, !tbaa !4"
                 );
             }
             FSrc::I32(v) => {
@@ -1366,7 +1368,11 @@ entry:
                 let v = st.get(self, 0);
                 let v = self.quiet64(me, &v);
                 let p = self.guest_ptr(a, me, true);
-                let _ = writeln!(self.body, "  store double {v}, ptr {p}, align 1, !tbaa !4");
+                let vol = self.guest_volatile();
+                let _ = writeln!(
+                    self.body,
+                    "  store {vol}double {v}, ptr {p}, align 1, !tbaa !4"
+                );
             }
             X87::St0F32 => {
                 let v = st.get(self, 0);

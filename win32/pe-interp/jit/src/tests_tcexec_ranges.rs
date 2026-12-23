@@ -1,7 +1,7 @@
 //! Verify the optimized loop and its recovery edges against the interpreter.
 
 use crate::tests_exec::case;
-use crate::tests_tcexec_fns::{DATA, Hooks, check_ir, fun};
+use crate::tests_tcexec_fns::{DATA, Fun, Hooks, check_ir, check_target, fun};
 use iced_x86::code_asm::*;
 
 #[test]
@@ -248,6 +248,19 @@ fn counted_reduction_preserves_final_state() {
     }
 }
 
+// These inputs fit their address bounds and start with the expected TOP
+// and control word. Return an invalid exit from the fallback so the oracle
+// also detects an accidental handoff to it in either scheduler mode.
+fn check_fixed(name: &str, case: Fun, runs: usize, hooks: &Hooks, inspect: impl FnOnce(&str)) {
+    check_target(name, [case], runs, hooks, false, false, |ll| {
+        inspect(ll);
+        let signature = "_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {";
+        let start = ll.find(signature).unwrap() + signature.len();
+        let end = start + ll[start..].find("\n}").unwrap();
+        ll.replace_range(start..end, "\n  ret i64 -1");
+    });
+}
+
 #[test]
 fn counted_loop_memory_overlap() {
     // The second pointer starts well above the first. Only the ascending
@@ -272,9 +285,9 @@ fn counted_loop_memory_overlap() {
             a.jnz(again)?;
             a.ret()
         });
-        check_ir(
+        check_fixed(
             name,
-            vec![fun(name, code, vec![])],
+            fun(name, code, vec![]),
             8,
             &Hooks {
                 prep: &|k, ctx| {
@@ -288,10 +301,14 @@ fn counted_loop_memory_overlap() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert!(hot.contains("mul i64 %range"));
+                assert_eq!(hot.contains("@tcir_parallel"), stride > 0);
+                assert_eq!(
+                    hot.matches("src = load volatile double").count(),
+                    if stride > 0 { 6 } else { 0 }
+                );
                 assert_eq!(
                     hot.matches("src = load double").count(),
                     if stride > 0 { 4 } else { 6 }
@@ -660,27 +677,30 @@ fn counted_loop_invariant_spill() {
             a.ret()
         });
         let offsets = [-8, -7, 0, 16, 376, 383, 384];
-        check_ir(
+        check_fixed(
             name,
-            vec![fun(name, code, vec![])],
-            offsets.len(),
+            fun(name, code, vec![]),
+            2 * offsets.len(),
             &Hooks {
                 prep: &|k, ctx| {
                     ctx.cpu.fpu.st_top = 8;
                     ctx.cpu.fpu.control = 0x027f;
                     ctx.cpu.regs.eax = DATA + 32;
-                    ctx.cpu.regs.edi = (DATA + 24).wrapping_add_signed(offsets[k]);
+                    ctx.cpu.regs.edi = (DATA + 24).wrapping_add_signed(offsets[k / 2]);
                     for i in 0..60 {
                         ctx.memory.write::<f64>(DATA + i * 8, (i + 1) as f64);
                     }
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 let guarded = !moving && !clobber;
                 assert_eq!(hot.contains("_apart = icmp uge"), guarded);
+                // Even without spill reuse, the second [eax+8] load was
+                // forwarded on the serial path.
+                assert!(hot.contains("@tcir_parallel"));
+                assert_eq!(hot.matches("src = load volatile double").count(), 5);
                 assert_eq!(
                     hot.matches("src = load double").count(),
                     if guarded { 2 } else { 4 }
@@ -731,9 +751,9 @@ fn counted_x87_scalar_load() {
         // Include a one-byte overlap on either end, an exact alias in
         // a later iteration and disjoint intervals on both sides.
         let offsets = [-size, 1 - size, 0, 4 * size, 12 * size - 1, 12 * size];
-        check_ir(
+        check_fixed(
             name,
-            vec![fun(name, code, vec![])],
+            fun(name, code, vec![]),
             2 * offsets.len(),
             &Hooks {
                 prep: &|k, ctx| {
@@ -751,7 +771,6 @@ fn counted_x87_scalar_load() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("_held = load"), !moving && !clobber);
@@ -807,9 +826,9 @@ fn counted_x87_scalar_store() {
         // Alias either stream, including one byte in its final element.
         // Each shape runs with and without the scheduler guard.
         let offsets = [size, 0x100 + 3 * size, 12 * size - 1, 0x100 + 12 * size];
-        check_ir(
+        check_fixed(
             name,
-            vec![fun(name, code, vec![])],
+            fun(name, code, vec![]),
             2 * offsets.len(),
             &Hooks {
                 prep: &|k, ctx| {
@@ -827,7 +846,6 @@ fn counted_x87_scalar_store() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("@tcir_parallel"), !reread);
@@ -836,7 +854,9 @@ fn counted_x87_scalar_store() {
                     .lines()
                     .filter(|l| l.trim_start().starts_with("store ") && l.contains("!tbaa !4"))
                     .count();
-                assert_eq!(stores, if reread { 4 } else { 1 });
+                let ordinary = hot.matches("store volatile ").count();
+                assert_eq!(ordinary, if reread { 0 } else { 4 });
+                assert_eq!(stores - ordinary, if reread { 4 } else { 1 });
             },
         );
     }
@@ -881,9 +901,9 @@ fn counted_x87_unrolled_inputs() {
         // Disjoint, one byte of overlap at either end, a cascading
         // overlap within a trip and between trips, and a wrong index.
         let delta = [128, 1 - 4 * size, 4 * size - 1, size, 4 * size, 128];
-        check_ir(
+        check_fixed(
             name,
-            vec![fun(name, code, vec![])],
+            fun(name, code, vec![]),
             2 * delta.len(),
             &Hooks {
                 prep: &|k, ctx| {
@@ -905,11 +925,12 @@ fn counted_x87_unrolled_inputs() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let hot = ll.split("define internal").next().unwrap();
                 assert_eq!(hot.contains("_group = and i1"), !observed);
                 assert_eq!(hot.contains("_related = and i1"), derived);
+                assert_eq!(hot.matches("load volatile ").count(), 12);
+                assert_eq!(hot.matches("store volatile ").count(), 4);
             },
         );
     }
