@@ -8,12 +8,13 @@ use crate::tests_tcexec_fns::{Hooks, check_ir, fun};
 
 /// ST(0), ST(1), and the double that fstp stores after fscale. All but the last from a CPU, at
 /// PC=53 and round to nearest; the last from the SDM (the factor's exponent truncates to 0).
-const ROWS: [(f64, f64, u64); 9] = [
+const ROWS: [(f64, f64, u64); 10] = [
     (1.5, 1023.5, 0x7fe8_0000_0000_0000),
     (1.5, -1022.75, 0x0018_0000_0000_0000),
     (1.5, -1023.0, 0x000c_0000_0000_0000),
     (f64::MAX, -0.75, 0x7fef_ffff_ffff_ffff),
     (1.5, 1024.0, 0x7ff0_0000_0000_0000),
+    (1.5, 1025.0, 0x7ff0_0000_0000_0000),
     (1.5, f64::NEG_INFINITY, 0),
     (f64::INFINITY, f64::NEG_INFINITY, 0xfff8_0000_0000_0000),
     (-0.0, f64::INFINITY, 0xfff8_0000_0000_0000),
