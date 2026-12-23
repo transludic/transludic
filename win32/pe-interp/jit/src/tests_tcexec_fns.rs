@@ -3223,6 +3223,52 @@ fn jit_string1() {
     crate::tests_exec::check(string1_cases(), true);
 }
 
+#[test]
+fn tc_weighted_entry() {
+    // A large x87 switch and short integer switches on both sides of
+    // the cutoff. Include direct calls and resumes into later blocks.
+    let cases = [(16, 0), (16, 7), (16, 23), (2, 0), (2, 4), (1, 0)]
+        .into_iter()
+        .map(|(n, enter)| {
+            let mut f = fun(
+                "primary and secondary entries into a sparse switch",
+                b(move |a| {
+                    if n == 16 {
+                        a.fld1()?;
+                    }
+                    for i in 0..n {
+                        let mut next = a.create_label();
+                        a.test(ebx, 1 << i)?;
+                        a.jz(next)?;
+                        a.add(eax, i + 1)?;
+                        a.set_label(&mut next)?;
+                    }
+                    a.ret()
+                }),
+                vec![],
+            );
+            f.enter = enter;
+            f
+        })
+        .collect();
+    check_ir("tc_weighted_entry", cases, 8, &Hooks::none(), false, |ll| {
+        let mut weighted = 0;
+        for switch in ll.lines().filter(|s| s.contains("switch i32 %pc_in")) {
+            let Some((cases, weights)) = switch.split_once(", !prof ") else {
+                assert!(switch.matches("label %b").count() < 4);
+                continue;
+            };
+            assert!(weights.starts_with("!{!\"branch_weights\", i32 1, i32 2000,"));
+            assert_eq!(
+                cases.matches("label %").count(),
+                weights.matches("i32 ").count()
+            );
+            weighted += 1;
+        }
+        assert_eq!(weighted, 5);
+    });
+}
+
 /// A jump table: every index (ebx & 7) through `cmp; ja; jmp [eax*4+table]`, cases that return,
 /// fall into the next, run x87 code, jump back to the dispatch (back edges into the table's
 /// block) or to the default; one target twice in the table.

@@ -4715,11 +4715,29 @@ windows:"#,
             .iter()
             .map(|&(pc, b)| format!("i32 {}, label %b{b}", pc as i32))
             .collect();
-        let _ = writeln!(
+        let _ = write!(
             entry,
             "  switch i32 %pc_in, label %noentry [ {} ]",
             cases.join(" ")
         );
+        // A sparse switch can put several comparisons before every
+        // ordinary call. Prefer the primary PC when the switch also
+        // has several resume PCs. Skip inlined copies, which already
+        // have a constant PC. The first weight belongs to the default.
+        if tc.is_some()
+            && !r.split
+            && matches!(mode, EntryMode::Windows | EntryMode::Exact)
+            && entries.len() >= 4
+            && entries[0] == (r.pc, 0)
+            && !leaves.iter().any(|l| l.pc == r.pc)
+        {
+            entry.push_str(", !prof !{!\"branch_weights\", i32 1, i32 2000");
+            for _ in &entries[1..] {
+                entry.push_str(", i32 1");
+            }
+            entry.push('}');
+        }
+        entry.push('\n');
         for &(_, b) in entries {
             incoming
                 .entry(b as usize)
