@@ -1,0 +1,57 @@
+# Independent validation
+
+## Reserved for the final comparison
+
+Keep `Extra__lua_match`, `Extra__url_parser` and `Extra__vorbis_imdct` sealed until
+the main targets are met. Run the same IR, Rust and native comparisons then.
+Report every ratio separately. These cases contribute no weight to the
+optimization score. Do not profile them or inspect source, IR or assembly.
+Investigate build failures and incorrect output as correctness bugs. If a case
+is ever used for tuning, disclose that and retire it from the holdout set.
+
+## Earlier validation set at 43376d971
+
+The six MultiSource cases together took **1.00266× AM and 1.00262× GM**
+the cycles of `fb0819f96`. The gains on the main workloads did not carry over
+to this set. All runs matched VC 7.1 output and exit status after the suite's
+normalization, including merging the output streams for fourinarow.
+
+The [paired samples](validation-pairs.tsv) include round zero for auditing.
+The table excludes it. Alternate the order of the two builds on one core.
+Divide the newer build's user cycles by the older build's in each round.
+SD is the sample standard deviation of those ratios. Use equal weights here.
+The MultiSource ratios include startup. The UT99 counters cover simulated
+play after warmup. UT99 is separate because the host and timing method differ.
+
+| Workload | Warm pairs | AM | GM | SD | Old .text bytes | New .text bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| FreeBench__fourinarow | 7 | 1.00167 | 1.00167 | 0.00051 | 3,610,034 | 3,614,034 |
+| MiBench__telecomm-FFT | 7 | 1.01525 | 1.01523 | 0.00664 | 3,445,666 | 3,447,746 |
+| Olden__bisort | 7 | 1.00031 | 1.00031 | 0.00432 | 3,312,818 | 3,314,402 |
+| Olden__treeadd | 7 | 1.00361 | 1.00361 | 0.00151 | 3,303,746 | 3,305,250 |
+| Olden__tsp | 7 | 0.99775 | 0.99771 | 0.00960 | 3,450,034 | 3,452,114 |
+| Ptrdist__ft | 7 | 0.99738 | 0.99733 | 0.01111 | 3,350,754 | 3,352,818 |
+| UT99 | 5 | 1.00713 | 1.00448 | 0.08157 | 30,037,682 | 30,142,690 |
+
+The MultiSource revision is `95bd44e2419211961568c2df158db7c40f015595`.
+In table order, arguments were `test.in`, `8 32768 -i`, `700000`, `20`,
+`102400` and `1500 100000`. Both translations consumed the same VC builds.
+On UT99, the match on `DM-Deck16][` with 16 bots, rate 20, 10 seconds of
+warmup and 600 measured virtual seconds produced identical 136,568-byte
+ngStats logs and 12,245 ticks in all twelve runs. The cycle spread is too
+large to infer a speed difference.
+
+### Compiler resource use
+
+These are single timed builds with concurrent work and reused caches. They
+show resource consumption only. The two UT99 builds shared a target directory
+and the newer revision ran first. Peak RSS is the high-water mark reported
+by GNU time for a process in the command, in KiB. Parallel workers can use
+more memory in total.
+
+| Workload | Revision | Translate seconds | Peak RSS | Build seconds | Peak RSS |
+|---|---|---:|---:|---:|---:|
+| MultiSource, six programs | fb0819f96 | 54.95 | 36,000 | 493.41 | 846,452 |
+| MultiSource, six programs | 43376d971 | 27.92 | 35,844 | 298.48 | 847,624 |
+| UT99 | fb0819f96 | 266.73 | 306,000 | 283.85 | 4,673,380 |
+| UT99 | 43376d971 | 294.41 | 305,528 | 835.90 | 4,694,224 |

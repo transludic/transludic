@@ -6,6 +6,8 @@ Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource progra
 
 The [hot-loop comparisons](tcir-gaps/hot-loop-comparisons.md) and [earlier paired trials](tcir-gaps/recent-codegen.md) isolate individual changes.
 
+[Independent validation](tcir-gaps/validation.md) tracks transfer to other programs and keeps the final holdouts separate.
+
 ## Full sweep at fb0819f96
 
 The 107 matched suite programs above the VC cutoff reached 0.97120× AM and 0.87751× GM. The three engines reached 1.22344× AM and 1.22274× GM. At 20× weight per engine the total still exceeds the target of 0.98× AM. Ratios compare tc user cycles with the reference. Lower is faster.
