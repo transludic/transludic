@@ -3,23 +3,29 @@
 
 use super::*;
 
+fn integer_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Const(_)
+            | Op::Param(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::Load { .. }
+            | Op::Store { .. }
+    )
+}
+
 /// Scalar operations with no side exits or Context observers.
 fn scalar(op: &Op) -> bool {
     match op {
-        Op::Const(_)
-        | Op::Param(_)
-        | Op::Bin(..)
-        | Op::Eqz(_)
-        | Op::Popcnt(_)
-        | Op::Select(..)
-        | Op::Load { .. }
-        | Op::Store { .. } => true,
         Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => true,
         // X87::Rt calls only x87_fns with numeric operands. None
         // inspects the Context, invokes guest code, or changes depth.
         Op::X87(X87::Rt(_)) => true,
         Op::X87(_) if !op.is_helper() => true,
-        _ => false,
+        _ => integer_op(op),
     }
 }
 
@@ -38,6 +44,26 @@ pub(super) fn eligible(r: &Region) -> bool {
     {
         return false;
     }
+    return_body(r, false)
+}
+
+/// Branchy integer leaves often inline to very little code once ordinary
+/// entry values and the consumed return address are visible together.
+/// Allow a larger private copy without widening the public entry policy.
+fn integer_leaf(r: &Region) -> bool {
+    !r.split
+        && r.blocks.len() <= 32
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
+        && r.entries.iter().any(|&(pc, _)| pc == r.pc)
+        && return_body(r, true)
+}
+
+pub(super) fn inline_return(r: &Region) -> bool {
+    eligible(r) || integer_leaf(r)
+}
+
+fn return_body(r: &Region, integer: bool) -> bool {
+    let allowed = if integer { integer_op } else { scalar };
     let mut returns = false;
     let mut terminal_spin = false;
     for (b, op) in r
@@ -46,12 +72,13 @@ pub(super) fn eligible(r: &Region) -> bool {
         .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
     {
         match op {
-            _ if scalar(op) => {}
+            _ if allowed(op) => {}
             // A backward jump to a shared RET can insert a loop counter.
             // A single counter in a terminal block can run at most once
             // per invocation, so it cannot reach the spin helper.
             Op::Spin(false)
-                if !terminal_spin
+                if !integer
+                    && !terminal_spin
                     && !b.ops.iter().any(|op| {
                         matches!(op, Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)))
                     }) =>
@@ -94,14 +121,7 @@ pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
-                Op::Const(_)
-                | Op::Param(_)
-                | Op::Bin(..)
-                | Op::Eqz(_)
-                | Op::Popcnt(_)
-                | Op::Select(..)
-                | Op::Load { .. }
-                | Op::Store { .. } => {}
+                _ if integer_op(op) => {}
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
                     if e.poll.is_none() && e.to as usize > i =>
                 {
@@ -263,9 +283,8 @@ pub(super) fn select<'a>(
     if chain && let Some(wrappers) = wrappers(caller, by_pc, resolve) {
         return wrappers;
     }
-    if !chain && calls < 2 && back_edges.is_empty() {
-        return Vec::new();
-    }
+    let single_call = !chain && calls < 2 && back_edges.is_empty();
+    let mut extra = Vec::new();
     let mut candidates = Vec::new();
     let mut forwarding = None;
     let mut budget = 3072;
@@ -281,6 +300,21 @@ pub(super) fn select<'a>(
         let looped = blocks
             .iter()
             .any(|i| back_edges.iter().any(|range| range.contains(i)));
+        // Keep nontrivial integer leaves available even at one site.
+        // Leave more heavily repeated sites to the dispatcher rule.
+        if !caller.split
+            && n <= 16
+            && (n > 1 || looped || r.blocks.len() > 1)
+            && blocks.iter().all(
+                |&i| matches!(caller.blocks[i].ops.last(), Some(Op::Call(c)) if c.cont.is_some()),
+            )
+            && integer_leaf(r)
+        {
+            extra.push((n, cost, r));
+        }
+        if single_call {
+            continue;
+        }
         // DivError and register reloads inflate a two-limb divide
         // helper, but LLVM can remove most of them from a chain of
         // divisions or a loop over digits. A single loop site costs
@@ -427,6 +461,25 @@ pub(super) fn select<'a>(
             break;
         }
     }
+    // Preserve the choices above (including guarded and FP helpers).
+    // Charge each additional copy at every call site because the internal
+    // definition is alwaysinline. Break remaining ties in guest PC order.
+    let limit = leaves.len() + 4;
+    let mut remaining = 4096;
+    extra.sort_by_key(|&(n, cost, _)| (std::cmp::Reverse(n), cost));
+    for (n, cost, r) in extra {
+        if n * cost > remaining
+            || leaves.iter().any(|l| l.pc == r.pc)
+            || resolve(r.pc) != Some(format!("tcc_{:x}", r.pc))
+        {
+            continue;
+        }
+        remaining -= n * cost;
+        leaves.push(r);
+        if leaves.len() == limit {
+            break;
+        }
+    }
     // Keep one such wrapper alone. This also rules out cycles of
     // alwaysinline wrappers even with mutually recursive guest calls.
     if leaves.is_empty()
@@ -474,7 +527,7 @@ pub(super) fn forwardable(r: &Region, leaves: &[&Region], with_x87: bool) -> Vec
     leaves
         .iter()
         .filter(|l| {
-            (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && eligible(l)
+            (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && inline_return(l)
                 || vec_mask(r) == 0 && guarded_regs(l, leaves)
         })
         .map(|l| l.pc)

@@ -4564,6 +4564,121 @@ fn tc_inline_leaf() {
     }
 }
 
+fn branchy_body(checks: i32) -> Asm {
+    b(move |a| {
+        let mut hit = a.create_label();
+        let mut done = a.create_label();
+        for i in 0..checks {
+            a.cmp(ecx, i)?;
+            a.je(hit)?;
+        }
+        a.mov(dword_ptr(esi), eax)?;
+        a.set_label(&mut hit)?;
+        a.test(ebp, ebp)?;
+        a.jz(done)?;
+        a.mov(dword_ptr(esp), ebp)?;
+        a.set_label(&mut done)?;
+        a.add(eax, edx)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn tc_inline_branchy_integer() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.pxor(xmm0, xmm1)?;
+            a.stc()?;
+            a.call(LEAF as u64)?;
+            a.adc(edi, 0)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(&mut ctx, LEAF, branchy_body(12));
+    // Leave public entry and cache policy alone. Only the private copy
+    // can omit the frame and forward the guest registers.
+    assert!(leaf.blocks.len() > 10);
+    assert!(!llvm::tc_return_leaf(&leaf));
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &leaf)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i64 @t_1200(ptr %leaf_regs,"));
+    assert!(!ll.contains("call i32 @tcir_finish("));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_branchy", &[CODE]) else {
+        return;
+    };
+    for (limit, value, redirect, target) in [
+        (3, 0, 0, DONE),
+        (3, 11, 0, DONE),
+        (3, 17, 0, DONE),
+        (3, 17, DONE - 4, DONE - 4),
+        (2, 17, 0, LEAF),
+    ] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.eax = u32::MAX - 1;
+            ctx.cpu.regs.edx = 3;
+            ctx.cpu.regs.ecx = value;
+            ctx.cpu.regs.ebp = redirect;
+        }));
+    }
+}
+
+#[test]
+fn tc_inline_branchy_limits() {
+    const LEAF: u32 = CODE + SPAN;
+    let selected = |r: &ir::Region, sites: usize, resolved: bool| {
+        let caller = lower_leaf(
+            CODE,
+            b(move |a| {
+                for _ in 0..sites {
+                    a.call(LEAF as u64)?;
+                }
+                a.ret()
+            }),
+        );
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, r)].into(),
+            &|pc| resolved.then(|| format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+        .contains("define internal i64 @t_1200(")
+    };
+    let mut leaf = lower_leaf(LEAF, branchy_body(20));
+    let cost = leaf.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    let sites = (4096 / cost).min(16);
+    assert!(selected(&leaf, sites, true));
+    assert!(!selected(&leaf, sites + 1, true));
+    assert!(!selected(&leaf, 1, false));
+    assert!(!selected(&lower_leaf(LEAF, branchy_body(32)), 1, true));
+    leaf.split = true;
+    assert!(!selected(&leaf, 1, true));
+    leaf.split = false;
+    let mut jump = leaf.clone();
+    for op in jump.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+        if let ir::Op::Br(ir::Target::Out(x)) = op {
+            x.kind = ir::EXIT_JUMP;
+        }
+    }
+    assert!(!selected(&jump, 1, true));
+    let b = &mut leaf.blocks[0];
+    b.ops.insert(b.ops.len() - 1, ir::Op::Spin(true));
+    assert!(!selected(&leaf, 1, true));
+}
+
 #[test]
 fn tc_inline_leaf_feeds_loop() {
     let _serial = crate::tests_exec::serial();
@@ -6737,11 +6852,10 @@ fn tc_linked_registers() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    let caller = install_leaf(
+    let mut caller = install_leaf(
         &mut ctx,
         CODE,
         b(|a| {
-            // Skip the small wrapper inliner and force a real module boundary.
             let mut invoke = a.create_label();
             a.mov(eax, 0x31415926)?;
             a.mov(ebx, 0x17181920)?;
@@ -6761,6 +6875,9 @@ fn tc_linked_registers() {
             a.ret()
         }),
     );
+    // A split caller cannot absorb an extra decision tree. Exercise
+    // the cross-module entry even when the callee fits the clone budget.
+    caller.split = true;
     let callee = install_leaf(
         &mut ctx,
         TARGET,

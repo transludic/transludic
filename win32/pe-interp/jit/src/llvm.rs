@@ -2327,8 +2327,8 @@ impl Lx<'_> {
         // x87 state. Keep it local across the call. Any exit before the
         // continuation must still write the caller's pending values.
         // A guarded helper may call out, even when its own mask is zero.
-        let integer =
-            c.cont.is_some() && inline.is_some_and(|r| vec_mask(r) == 0 && leaf::eligible(r));
+        let returns = inline.is_some_and(leaf::inline_return);
+        let integer = c.cont.is_some() && returns && inline.is_some_and(|r| vec_mask(r) == 0);
         let callback = self.forward_callbacks
             && !self.indirect.is_empty()
             && c.cont.is_some()
@@ -2387,7 +2387,7 @@ impl Lx<'_> {
         if let Some(sig) = fast {
             direct_values = Some(self.call_values(me, c, sig));
         } else if let Some(leaf) = inline {
-            if !self.reusable.is_empty() && !leaf::eligible(leaf) {
+            if !self.reusable.is_empty() && !returns {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, leaf.pc);
@@ -2395,7 +2395,7 @@ impl Lx<'_> {
                 me,
                 leaf.pc,
                 c,
-                leaf::eligible(leaf) || leaf::guarded(leaf),
+                returns || leaf::guarded(leaf),
                 expected,
                 0,
             );
