@@ -2875,7 +2875,8 @@ impl Lx<'_> {
                 }
                 None => None,
             };
-            let foreign = target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
+            let foreign =
+                target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
             let callee = match direct {
                 Some(sym) if foreign => {
                     // A separately translated DLL can lack this hint, or
@@ -4929,8 +4930,8 @@ fn emit_with<'a>(
     };
     let guarded_regs = links.loop_primary == Some(r.pc)
         || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
-    let borrowed_check = links.reusable.contains(&r.pc)
-        && (guarded_regs || callback_body && !leaf::eligible(r));
+    let borrowed_check =
+        links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
         ("ptr %st, ptr %checked", "%st")
     } else if borrowed_check {

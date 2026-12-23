@@ -22,9 +22,9 @@ fn integer_op(op: &Op) -> bool {
 pub(super) fn integer_epilogue(r: &Region, index: usize) -> bool {
     matches!(r.blocks[index].ops.as_slice(), [body @ .., Op::Br(Target::Out(x))]
         if x.kind == EXIT_RET && body.iter().all(integer_op))
-        && r.blocks.iter().any(|b| {
-            matches!(b.ops.last(), Some(Op::Call(c)) if c.cont == Some(index as B))
-        })
+        && r.blocks
+            .iter()
+            .any(|b| matches!(b.ops.last(), Some(Op::Call(c)) if c.cont == Some(index as B)))
 }
 
 /// Scalar operations with no side exits or Context observers.
@@ -877,10 +877,8 @@ pub(super) fn select<'a>(
         // A loop can pass ST(0) to a conversion leaf on each trip.
         // Let a single call site reuse the same guarded private frame
         // that a repeated target gets. Charge the ordinary clone budget.
-        let loop_pop = math_site
-            && cost <= 384
-            && vec_mask(caller) & TC_X87 != 0
-            && x87win::popping_leaf(r);
+        let loop_pop =
+            math_site && cost <= 384 && vec_mask(caller) & TC_X87 != 0 && x87win::popping_leaf(r);
         let math_loop = arithmetic || loop_pop;
         let single = chain && r.blocks.len() == 1;
         // A small scan can feed another loop (e.g. hash then probe).

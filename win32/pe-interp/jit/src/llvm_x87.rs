@@ -1359,23 +1359,26 @@ fn fixed_barrier(op: &Op, prefixes: &BTreeMap<usize, DividePrefix>, bi: usize) -
 /// counter and yield. Permit it as a barrier only if no branch can get
 /// back to the x87 work or reach a call from this point.
 fn integer_spin_suffix(r: &Region, i: usize) -> bool {
-    r.blocks[i..].iter().flat_map(|b| &b.ops).all(|op| match op {
-        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
-            e.to as usize >= i && e.poll.is_none()
-        }
-        Op::Br(Target::Out(_))
-        | Op::BrIf(_, Target::Out(_))
-        | Op::Param(_)
-        | Op::Const(_)
-        | Op::Bin(..)
-        | Op::Eqz(_)
-        | Op::Popcnt(_)
-        | Op::Select(..)
-        | Op::Load { .. }
-        | Op::Store { .. }
-        | Op::Spin(false) => true,
-        _ => false,
-    })
+    r.blocks[i..]
+        .iter()
+        .flat_map(|b| &b.ops)
+        .all(|op| match op {
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                e.to as usize >= i && e.poll.is_none()
+            }
+            Op::Br(Target::Out(_))
+            | Op::BrIf(_, Target::Out(_))
+            | Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::Spin(false) => true,
+            _ => false,
+        })
 }
 
 /// A leaf can extract the fractional part by subtracting its own
@@ -1488,7 +1491,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
                 Op::Spin(false)
-                    if j == 0 && !hints.is_empty() && r.blocks.len() <= 64
+                    if j == 0
+                        && !hints.is_empty()
+                        && r.blocks.len() <= 64
                         && integer_spin_suffix(r, i) =>
                 {
                     spin = true;
@@ -1561,7 +1566,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                         // continuation if this prediction was wrong.
                         if !hints.is_empty()
                             && let [body @ .., Op::Call(consume)] = next.ops.as_slice()
-                            && !body.iter().any(|op| barrier(op) || matches!(op, Op::X87(_)))
+                            && !body
+                                .iter()
+                                .any(|op| barrier(op) || matches!(op, Op::X87(_)))
                             && let Some(Op::Const(pc)) = body.get(consume.exit.pc as usize)
                             && hints.contains(&(*pc, 1))
                         {
@@ -1689,8 +1696,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         return None;
     }
     if forwarded_result
-        && (callback || r.blocks.len() > 64 || calls > 12 || predicted < 2
-            || windows < 2 || !needs_control)
+        && (callback
+            || r.blocks.len() > 64
+            || calls > 12
+            || predicted < 2
+            || windows < 2
+            || !needs_control)
     {
         return None;
     }
