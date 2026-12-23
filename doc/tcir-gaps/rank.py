@@ -5,13 +5,21 @@ import csv
 import math
 from collections import defaultdict
 from pathlib import Path
-from statistics import median
+from statistics import median, stdev
 
 ROOT = Path(__file__).resolve().parent
 HERE = ROOT
 MAIN = "68974e5c7"
 METRICS = ("cycles", "instructions")
 REFS = ("rust", "vc71", "clang")
+ENGINES = {"d3simd", "q3", "qbench", "qbench_asm"}
+SHORTCUTS = {
+    "Misc-C++__mandel-text": "Repeated identical passes",
+    "Misc__whetstone": "Early stop at a fixed point",
+    "Shootout__fib2": "Fibonacci rewrite",
+    "Shootout-C++__fibo": "Fibonacci rewrite",
+    "BenchmarkGame__recursive": "Fibonacci rewrite",
+}
 
 
 def read(name):
@@ -28,11 +36,14 @@ def write(name, rows):
                              for k, v in row.items()})
 
 
-def samples():
+def samples(historical=False):
     """Each timed program has one selected batch per mode, including round zero."""
     runs = defaultdict(list)
     invalid = set()
     for row in read("samples.tsv"):
+        if not historical and row["id"] == "q3" and row.get("hash_every") != "1000":
+            raise ValueError("Quake III needs -hash-every 1000 in every mode. "
+                             "Use --historical to reproduce old scores.")
         key = row["batch"], row["id"], row["mode"]
         if row["mode"] == "rust":
             assert row["revision"] == MAIN
@@ -46,6 +57,7 @@ def samples():
             assert (batch, name, mode) not in invalid
             starts[batch, mode] = [median(int(r[m]) for r in group) for m in METRICS]
     med = {}
+    dispersion = []
     for (batch, name, mode), group in runs.items():
         if name == "startup" or (batch, name, mode) in invalid:
             continue
@@ -57,12 +69,22 @@ def samples():
         raw = [median(int(r[m]) for r in group) for m in METRICS]
         start = starts[batch, mode]
         med[name, mode] = group[0], raw, [x - y for x, y in zip(raw, start)]
+        if not historical:
+            net = raw[0] - start[0]
+            sd = stdev(int(r["cycles"]) for r in group)
+            dispersion.append(dict(id=name, mode=mode, warm=len(group), net_cycles=net,
+                                   sd_cycles=sd, sd_over_net=sd / net if net > 0 else None,
+                                   short=int(net < 1_000_000), noisy=int(sd > 0.02 * net)))
+    if dispersion:
+        write("dispersion.tsv", dispersion)
     return med
 
 
 def movements(med, workloads, ref, net):
     for row in workloads:
         name = row["id"]
+        if name == "Strings__gawk" and ref != "vc71":  # Rust issue 2950
+            continue
         # The self-calibrating flops driver changed work and output. The
         # object-instantiation loops are missing from the Clang controls.
         if name.endswith("__objinst") or name == "Misc__flops":
@@ -87,7 +109,10 @@ def movements(med, workloads, ref, net):
         )
 
 
-def table(ref, view, rows):
+def table(ref, view, rows, *, historical=False):
+    # Keep raw ratios in the per-program reports. Wins against Clang
+    # contribute parity to either mean, including the separate i386 group.
+    floor = 1.0 if not historical and ref in ("clang", "clang32") else 0.0
     weight = sum(x["weight"] for x in rows)
     a = sum(x["am_gap"] for x in rows)
     g = sum(x["log_gap"] for x in rows)
@@ -98,8 +123,8 @@ def table(ref, view, rows):
     summary = dict(
         reference=ref, view=view, programs=len(rows), weight=weight,
         slower=sum(map(len, groups.values())), over_10pct=sum(x["ratio"] > 1.1 for x in rows),
-        AM=sum(x["weight"] * x["ratio"] for x in rows) / weight,
-        GM=math.exp(sum(x["weight"] * math.log(x["ratio"]) for x in rows) / weight),
+        AM=sum(x["weight"] * max(floor, x["ratio"]) for x in rows) / weight,
+        GM=math.exp(sum(x["weight"] * math.log(max(floor, x["ratio"])) for x in rows) / weight),
         AM_penalty=a / weight, GM_factor=math.exp(g / weight),
     )
     families = []
@@ -118,20 +143,70 @@ def table(ref, view, rows):
     return summary, sorted(families, key=lambda t: -t["AM_share_pct"])
 
 
-def main():
+def string_results(med, workloads):
+    # The supplied x86-64 Clang build enters the ordinary Clang comparison.
+    # The i386 build has its own control and must not double the weight.
+    group = [x for x in workloads if x["id"].startswith("Strings__")]
+    scores, details = [], []
+    for ref in (*REFS, "clang32"):
+        rows = list(movements(med, group, ref, True))
+        if rows:
+            score, _ = table(ref, "strings", rows)
+            scores.append(score)
+            details.extend(rows)
+    if scores:
+        write("string-scores.tsv", scores)
+        write("strings.tsv", details)
+
+
+def category(row):
+    if row["id"] in ENGINES:
+        return "Engines"
+    if row["family"] in {"Array and matrix loops", "Floating point and math"}:
+        return "Numerical loops"
+    if row["family"] in {"Containers, strings and allocation", "Branch-heavy strings"}:
+        return "Strings and data structures"
+    return "Integer control flow and calls"
+
+
+def breakdown(ref, rows):
+    # Use the same replay and shortcut policy on both sides of a suite
+    # expansion. Each category uses its own denominator.
+    groups = defaultdict(list)
+    for row in rows:
+        if not row["id"].startswith("Strings__"):
+            groups["Before adding strings"].append(row)
+        groups[category(row)].append(row)
+        groups["Family / " + row["family"]].append(row)
+    for name, members in sorted(groups.items()):
+        yield table(ref, name, [r.copy() for r in members])[0]
+
+
+def main(historical=False):
     workloads = list(read(ROOT / "workloads.tsv"))
     # Earlier reports used the weights in workloads.tsv. Keep each new
     # snapshot reproducible even when the engine priority changes again.
     weight_file = HERE / "engine-weight.txt"
-    if weight_file.is_file():
-        engine_weight = int(weight_file.read_text())
+    if weight_file.is_file() or not historical:
+        engine_weight = int(weight_file.read_text()) if weight_file.is_file() else 20
         if engine_weight <= 0:
             raise ValueError("engine weight must be positive")
         for workload in workloads:
-            if workload["id"] in {"d3simd", "q3", "qbench", "qbench_asm"}:
+            if workload["id"] in ENGINES:
                 workload["weight"] = engine_weight
-    summaries, families, details, counters = [], [], [], []
-    med = samples()
+    summaries, families, details, counters, categories = [], [], [], [], []
+    med = samples(historical)
+    if not historical:
+        skipped = [w for w in workloads if w["id"] in SHORTCUTS]
+        workloads = [w for w in workloads if w["id"] not in SHORTCUTS]
+        separate = [
+            dict(view=view, reason=SHORTCUTS[x["id"]], **x)
+            for view in ("net", "whole") for ref in REFS
+            for x in movements(med, skipped, ref, view == "net")
+        ]
+        if separate:
+            write("shortcuts.tsv", separate)
+        string_results(med, workloads)
     for ref in REFS:
         for view in ("ranked", "all_positive", "whole", "matched", "matched_positive"):
             rows = list(movements(med, workloads, ref, view != "whole"))
@@ -142,7 +217,9 @@ def main():
                 if ref == "clang":
                     rows = [x for x in rows if x["clang_output_vs_pe"] == "yes"
                             and x["id"] != "BenchmarkGame__partialsums"]
-            summary, grouped = table(ref, view, rows)
+            summary, grouped = table(ref, view, rows, historical=historical)
+            if not historical and view == "matched":
+                categories.extend(breakdown(ref, rows))
             summaries.append(summary)
             families.extend(grouped)
             if view == "ranked":
@@ -172,11 +249,16 @@ def main():
     write("counters.tsv", counters)
     write("families.tsv", families)
     write("programs.tsv", details)
+    if categories:
+        write("categories.tsv", categories)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", nargs="?", default=".",
                         help="directory of samples relative to rank.py")
-    HERE = ROOT / parser.parse_args().snapshot
-    main()
+    parser.add_argument("--historical", action="store_true",
+                        help="reproduce older snapshots with the original replay and shortcuts")
+    args = parser.parse_args()
+    HERE = ROOT / args.snapshot
+    main(args.historical)

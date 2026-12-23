@@ -1,5 +1,48 @@
 # Independent validation
 
+## Split for the expanded baseline
+
+Every profiled program belongs to tuning, including all ten new string
+programs. Keep the following validation programs out of code inspection,
+profiling, site counts and optimization choices. Replace a program if it
+becomes a tuning example.
+
+| Category | Tuning examples | Independent checks |
+|---|---|---|
+| Engines | Quake III, Quake C, Doom 3 SIMD | UT99 |
+| Numerical loops | N-body, PolyBench | MiBench telecomm-FFT |
+| Integer control flow and calls | Richards, Dhrystone | FreeBench fourinarow, Olden treeadd |
+| Strings and data structures | The ten string programs, lists | Olden bisort, Olden tsp, Ptrdist ft |
+
+The data-structure checks cover pointers and trees. This split still lacks
+an independent text scanner. Keep the sealed final cases separate. Use small
+extracted functions for game code generation checks and avoid full game builds.
+Halo, Crysis and Hitman have supplied examples and count as tuning.
+
+## Transfer from 43376d971 to dc09548f6
+
+The six MultiSource programs measured **1.00149× AM and 1.00145× GM**
+across 30 warm pairs on X1 CPU 3. The ratio of medians per program gives
+1.00262× AM and 1.00259× GM. [Every output and exit status matched](43376d971-expanded/validation.tsv).
+The timing includes startup. Four programs had effectively unchanged
+instruction counts. The group showed no speedup. The next step is to
+generalize the recent work and check transfer before adding new rules.
+
+The six translations took 31.24 seconds with 36,440 KiB peak process RSS.
+The release build used 532.41 seconds and 4,753,300 KiB peak process RSS
+under concurrent load. The UT99 build was stopped when the scope changed
+to selected game functions. No new UT99 score is available.
+
+## Transfer of the paired byte scan change
+
+Retranslating all six independent inputs took 23.12 seconds with 35,928 KiB
+peak process RSS. SHA-256 comparisons by relative path found all 955 LLVM
+modules and 36 generated Rust files identical to the `dc09548f6` translations.
+No executable code changed for these inputs. The earlier measured results
+therefore apply and no new timing samples were collected. The spiff speedup
+has no demonstrated benefit on this validation set. Keep the next work focused
+on generalizing existing analyses. The reserved final programs remain sealed.
+
 ## Reserved for the final comparison
 
 Keep `Extra__lua_match`, `Extra__url_parser` and `Extra__vorbis_imdct` sealed until
