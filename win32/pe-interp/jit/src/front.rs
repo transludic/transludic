@@ -969,13 +969,17 @@ impl Fe<'_> {
                 // Both operands are zero extended from the instruction width.
                 // a < b + carry (without wrapping) iff a < b or a == b and
                 // carry. In particular SBB r,r propagates CF unchanged.
-                let lt = self.bin(Bin::LtU, p.a, p.b);
-                let cf = if p.kind == Fk::Sbb {
+                let cf = if p.kind == Fk::Sub {
+                    self.bin(Bin::LtU, p.a, p.b)
+                } else if self.const_of(p.b) == Some(0) {
+                    // CF is already 0 or 1. A direct borrow comparison lets
+                    // LLVM keep the host carry across a chain of SBBs.
+                    self.bin(Bin::LtU, p.a, p.c)
+                } else {
+                    let lt = self.bin(Bin::LtU, p.a, p.b);
                     let eq = self.bin(Bin::Eq, p.a, p.b);
                     let tie = self.bin(Bin::And, eq, p.c);
                     self.bin(Bin::Or, lt, tie)
-                } else {
-                    lt
                 };
                 let x1 = self.bin(Bin::Xor, p.a, p.b);
                 let x2 = self.bin(Bin::Xor, p.a, p.r);

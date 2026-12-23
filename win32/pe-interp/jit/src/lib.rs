@@ -111,6 +111,8 @@ mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
 mod tests_tcexec_linkargs;
 #[cfg(test)]
+mod tests_tcexec_loopcall;
+#[cfg(test)]
 mod tests_tcexec_loopplans;
 #[cfg(test)]
 mod tests_tcexec_native;

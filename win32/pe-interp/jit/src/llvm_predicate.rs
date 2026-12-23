@@ -255,7 +255,8 @@ impl Lx<'_> {
         // An ordered <= branch splits the four outcomes into two
         // pairs. Each path needs one select. Require adjacent branches
         // and prove both the stored condition code and AX on both edges.
-        let next = self.r.blocks[self.bi].ops.get(end + 1);
+        let tail = &self.r.blocks[self.bi].ops[end + 1..];
+        let next = tail.first();
         let (status, other) = match (matching.next(), matching.next(), next) {
             (Some((code, _)), None, _) => (
                 taken_status(ops, cmp, target, code).map(Status::Known),
@@ -277,7 +278,31 @@ impl Lx<'_> {
                 };
                 (pair(taken[0]), pair(!taken[0]))
             }
-            _ => (None, None),
+            _ => {
+                // A branch on three outcomes determines the fourth on
+                // fallthrough. The frontend can materialize integer flags
+                // between the two branches. Require FCC and the AX value
+                // to come from before the split, with no intervening effects.
+                let mut missed = codes.into_iter().zip(taken).filter(|&(_, yes)| !yes);
+                let other = match (missed.next(), missed.next(), tail) {
+                    (Some((code, _)), None, [flags @ .., Op::Br(other)])
+                        if flags.iter().all(|op| {
+                            matches!(
+                                op,
+                                Op::Param(_)
+                                    | Op::Const(_)
+                                    | Op::Bin(..)
+                                    | Op::Eqz(_)
+                                    | Op::Popcnt(_)
+                            )
+                        }) =>
+                    {
+                        taken_status(ops, cmp, other, code).map(Status::Known)
+                    }
+                    _ => None,
+                };
+                (None, other)
+            }
         };
         if !invert {
             return Some((value, status, other));

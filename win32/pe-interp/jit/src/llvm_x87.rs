@@ -13,6 +13,8 @@ mod chop;
 pub(super) use chop::Chop;
 #[path = "llvm_x87_fill.rs"]
 mod fill;
+#[path = "llvm_x87_remainder.rs"]
+mod remainder;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
 #[path = "llvm_x87_sums.rs"]
@@ -351,7 +353,7 @@ pub(super) fn scaled_updates(ops: &[Op], bi: usize) -> bool {
 // Butterfly updates store both differences and sums. A separate
 // quieting multiply for each store doubles the number of multiplies.
 // Select only the lowering, preserving every intervening memory access.
-pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
+pub(super) fn paired_outputs(ops: &[Op], bi: usize, butterfly: bool) -> bool {
     if !ops
         .iter()
         .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
@@ -373,7 +375,7 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
         }
     }
     if differences != 0 || sums < 3 {
-        return sums >= 2 && differences >= 2;
+        return butterfly && sums >= 2 && differences >= 2;
     }
     // A second common shape is a row of destination += x * y.
     // The final ADDSD already quiets the result. Keep both loads of
@@ -393,8 +395,13 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
         else {
             return false;
         };
-        if !ranges::displacement(ops, add)
-            .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
+        // A register-indexed accumulator can have distinct SSA names
+        // for the two evaluations of the same effective address.
+        let indexed = matches!((&ops[add as usize], &ops[store as usize]),
+            (Op::Bin(Bin::Add, a, b), Op::Bin(Bin::Add, c, d)) if a == c && b == d);
+        if !indexed
+            && !ranges::displacement(ops, add)
+                .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
         {
             return false;
         }
@@ -1017,6 +1024,8 @@ pub(super) struct Fixed {
     pub transfer_call: bool,
     /// Local slots are costly across repeated recursive calls.
     recursive: bool,
+    /// Every direct self call starts with TOP at its checked entry value.
+    pub(super) balanced_self: bool,
     pub(super) tops: Vec<i32>,
     pub(super) extrema: Vec<Option<predicate::Extremum>>,
     pub(super) nested_dot: Option<usize>,
@@ -1030,6 +1039,11 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    /// Taken BrIf edges handled by resume_windows leave this fixed copy.
+    fn resumes(&self, from: usize, to: B) -> bool {
+        self.resume.get(from).is_some_and(|v| v.contains(&to))
+    }
+
     // Only ordinary edges and call continuations may enter other blocks.
     pub(super) fn plain_edges(&self, r: &Region) -> bool {
         self.resume.is_empty()
@@ -1083,7 +1097,7 @@ impl Fixed {
         !self.extrema.is_empty() || self.nested_dot.is_some()
     }
 
-    pub(super) fn guard(&self, aligned_leaf: bool) -> String {
+    pub(super) fn guard(&self, aligned_leaf: bool, native_sse: bool) -> String {
         if self.serial_only() || aligned_leaf {
             let kind = if aligned_leaf {
                 "aligned"
@@ -1092,8 +1106,20 @@ impl Fixed {
             } else {
                 "ext"
             };
+            // A native private leaf may join two dword stores at an
+            // eight-byte guest alignment. Check the host base once too.
+            let ready = if aligned_leaf && native_sse {
+                "%aligned_host = ptrtoint ptr %mem to i64
+  %aligned_bits = and i64 %aligned_host, 7
+  %aligned_base = icmp eq i64 %aligned_bits, 0
+  %aligned_ready = and i1 %aligned_empty, %aligned_base
+  %valid_top = and i1 %aligned_serial, %aligned_ready"
+                    .to_owned()
+            } else {
+                format!("%valid_top = and i1 %{kind}_serial, %{kind}_empty")
+            };
             return format!(
-                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %{kind}_serial, %{kind}_empty"
+                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  {ready}"
             );
         }
         if !self.relative() {
@@ -1424,6 +1450,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut multiblock_loop = false;
     let mut compare_branch = false;
     let mut recursive = false;
+    let mut balanced_self = true;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
     let mut comparisons = 0;
@@ -1509,6 +1536,11 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             start = j + 1;
             match op {
                 Op::Call(c) => {
+                    // Use the depth *before* replacing it with the prediction
+                    // for the continuation. Only direct self calls qualify.
+                    if matches!(ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
+                        balanced_self &= top == 0;
+                    }
                     let change = match ops[c.exit.pc as usize] {
                         Op::Const(pc) => hints.iter().find(|(p, _)| *p == pc),
                         _ => None,
@@ -1635,14 +1667,22 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // Repeated floating-point calls can lead into a long acyclic
     // computation. Bound the cold copy and require enough windows
     // to amortize the continuation checks.
+    // A single call can also follow a dense block of integer-to-float
+    // transforms. Keep this exception small and acyclic.
+    let transform = calls == 1
+        && windows >= 3
+        && r.blocks.len() <= 12
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
+        && r.blocks.iter().any(|b| Chop::transform(&b.ops));
     let dense_tail = !back_edge
         && !callback
         && !r.split
         && needs_control
-        && predicted >= 2
-        && calls <= 12
-        && windows >= (4 * calls).max(16)
-        && r.blocks.len() <= 128;
+        && (transform
+            || predicted >= 2
+                && calls <= 12
+                && windows >= (4 * calls).max(16)
+                && r.blocks.len() <= 128);
     // Several conversions in straight-line code can reuse the same
     // private frame. Bound the number of return checks and the cold copy.
     if spin && !forwarded_result {
@@ -1719,6 +1759,13 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         // Only arithmetic additionally needs the control-word check.
         transfer_call: calls > 0 && !needs_control,
         recursive,
+        balanced_self: recursive
+            && balanced_self
+            && !r.split
+            && resume.is_empty()
+            && hints.is_empty()
+            && divisors.is_empty()
+            && prefixes.is_empty(),
         comparison,
         directed,
         chop: None,
@@ -1910,6 +1957,8 @@ enum Slot {
     // In either directed copy, track finite values on a bounded binary grid.
     // Zero denotes a raw f32 which could still be infinite or NaN.
     Single(u8),
+    // A locally converted i32, preserved by x87 stack moves.
+    Integer,
     Dirty,
     // Either a converted integer or an SSE2 arithmetic result. FST can
     // use its bits directly until another operation replaces the slot.
@@ -1959,6 +2008,17 @@ fn paired_words(ops: &[Op]) -> Vec<(usize, V, V)> {
 }
 
 impl Stack {
+    fn integer(&self, src: FSrc) -> bool {
+        match src {
+            FSrc::I32(_) => true,
+            FSrc::St(k) => self
+                .slots
+                .get(&(self.delta + k as i32))
+                .is_some_and(|slot| slot.1 == Slot::Integer),
+            _ => false,
+        }
+    }
+
     fn single(&self, src: FSrc) -> Option<u8> {
         match src {
             FSrc::F32(_) => Some(0),
@@ -1989,7 +2049,9 @@ impl Stack {
     }
 
     fn moved(&self, k: u32) -> Slot {
-        if self.directed.is_some()
+        if self.integer(FSrc::St(k)) {
+            Slot::Integer
+        } else if self.directed.is_some()
             && let Some(n) = self.single(FSrc::St(k))
         {
             Slot::Single(n)
@@ -2137,8 +2199,7 @@ impl Lx<'_> {
         // Retain the same paired SSE2 stores a balanced loop used
         // before its containing function gained a fixed stack.
         self.native_pairs = self.native_sse
-            && !plan.divide_prefix.is_empty()
-            && paired_outputs(&self.r.blocks[bi].ops, bi);
+            && paired_outputs(&self.r.blocks[bi].ops, bi, !plan.divide_prefix.is_empty());
         self.fixed_ops(plan, directed, 0);
         self.native_pairs = false;
     }
@@ -2272,10 +2333,7 @@ impl Lx<'_> {
                 self.copy_flags = Some(first as V);
                 self.call_tc(call, &name);
             } else if let Op::BrIf(cond, Target::Block(edge)) = op
-                && plan
-                    .resume
-                    .get(self.bi)
-                    .is_some_and(|v| v.contains(&edge.to))
+                && plan.resumes(self.bi, edge.to)
             {
                 let (yes, no) = (self.fresh("resume"), self.fresh("case"));
                 let value = self.val(*cond);
@@ -2501,7 +2559,7 @@ impl Lx<'_> {
             }
         }
         self.preserve_accesses = preserve;
-        self.native_pairs = self.native_sse && paired_outputs(ops, bi);
+        self.native_pairs = self.native_sse && paired_outputs(ops, bi, true);
         self.ops(0..branch, Some(&mut stack));
         self.native_pairs = false;
         self.preserve_accesses = false;
@@ -2731,8 +2789,7 @@ precision:
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
         if precision == Precision::DoubleChop
-            && w.upper == 8
-            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone())
+            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone(), w.upper < 8)
         {
             stack.sums = Some(Vec::new());
             self.ops(w.range.start..end, Some(&mut stack));
@@ -2754,6 +2811,18 @@ precision:
         self.body.push_str("  ret void\n");
     }
 
+    fn check_bounded_result(&mut self, me: &str) {
+        let good = self.fresh("finite");
+        let _ = writeln!(
+            self.body,
+            r#"  {me}bits = bitcast double {me}r to i64
+  {me}twice = shl i64 {me}bits, 1
+  {me}finite = icmp ult i64 {me}twice, -9007199254740992
+  br i1 {me}finite, label %{good}, label %general, !prof !5"#
+        );
+        self.label(good);
+    }
+
     /// PC=24 keeps the exponent range. A product of two 24-bit operands
     /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
     /// which case the sign of its residual decides (runtime round_cw).
@@ -2771,17 +2840,12 @@ precision:
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         let single = precision == Precision::Single;
         let ceil = precision.ceil();
-        let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
-        if !matches!(bounds, Some((_, false))) {
-            let good = self.fresh("finite");
-            if bounds.is_some() {
-                let _ = writeln!(
-                    self.body,
-                    r#"  {me}twice = shl i64 {me}bits, 1
-  {me}finite = icmp ult i64 {me}twice, -9007199254740992
-  br i1 {me}finite, label %{good}, label %general, !prof !5"#
-                );
-            } else {
+        if matches!(bounds, Some((_, true))) {
+            self.check_bounded_result(me);
+        } else {
+            let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
+            if bounds.is_none() {
+                let good = self.fresh("finite");
                 // Reuse the exponent guard for TwoSum. Below 2^1022 a
                 // sum with either operand >= 2^1023 in magnitude has
                 // exact cancellation by Sterbenz. Otherwise subtracting
@@ -2799,8 +2863,8 @@ precision:
   {me}ok = or i1 {me}normal, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
                 );
+                self.label(good);
             }
-            self.label(good);
         }
         // A widened f32 times a value with at most 29 significant bits
         // fits in f64. A finite, normal product then needs no correction.
@@ -3559,6 +3623,8 @@ entry:
                     && let Some(n) = st.single(src)
                 {
                     Slot::Single(n)
+                } else if self.chop.is_some() && st.integer(src) {
+                    Slot::Integer
                 } else if matches!(src, FSrc::I32(_)) {
                     Slot::Quiet
                 } else {
@@ -3584,7 +3650,7 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let (v, state) = st.operand(self, 0);
-                let v = if state == Slot::Quiet {
+                let v = if matches!(state, Slot::Quiet | Slot::Integer) {
                     v
                 } else {
                     self.quiet64(me, &v)
@@ -3670,15 +3736,18 @@ entry:
                 } else {
                     None
                 };
-                // A balanced window without a range plan can consume the
-                // original memory operand directly. Keep its wrapping
-                // address and alignment. No volatile access, saved pair,
-                // forwarded SSA value or preloaded input can be skipped.
+                // A range check may change the address calculation while
+                // leaving the actual reads in place. Keep the same guest
+                // pointer and alignment, including for wrapped indices.
                 let paired = self.native_pairs
                     && op == FOp::Add
                     && matches!(src, FSrc::Mem64(_))
                     && st.inputs.is_none()
-                    && self.loops.get(self.bi).is_none_or(Option::is_none)
+                    && self
+                        .loops
+                        .get(self.bi)
+                        .and_then(Option::as_ref)
+                        .is_none_or(ranges::Loop::plain_reads)
                     && self.paired_words.is_empty()
                     && self.guest_volatile().is_empty()
                     && matches!(
@@ -3835,11 +3904,14 @@ entry:
                 let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
                     let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
-                    if let Some(sums) = &mut st.sums
-                        && let Some(bounds) = bounds
-                    {
-                        debug_assert!(op != FOp::Mul || raw_f32 == (true, true));
+                    if let Some(sums) = &mut st.sums {
+                        let factor = match (op, raw_f32) {
+                            (FOp::Mul, (true, false)) => Some(b.clone()),
+                            (FOp::Mul, (false, true)) => Some(a.clone()),
+                            _ => None,
+                        };
                         sums.push(sums::Sum {
+                            factor,
                             me: me.to_owned(),
                             a,
                             b,
@@ -3848,7 +3920,10 @@ entry:
                         });
                         st.slots.insert(
                             st.delta + d as i32,
-                            (format!("{me}r"), Slot::Single(bounds.0)),
+                            (
+                                format!("{me}r"),
+                                bounds.map_or(Slot::Dirty, |(n, _)| Slot::Single(n)),
+                            ),
                         );
                         return;
                     }

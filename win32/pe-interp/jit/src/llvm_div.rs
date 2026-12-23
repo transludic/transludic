@@ -530,13 +530,24 @@ impl Lx<'_> {
 pub(super) fn x87_divisor(r: &Region, i: usize) -> Option<u32> {
     let b = &r.blocks[i];
     let ops = &b.ops;
+    // Initialization can compute several remainders before entering
+    // the inner loop. Guard this block at its own entry, before any
+    // effects. The loop still checks its actual incoming divisor on
+    // every iteration, even when the setup used the same register.
+    let self_loop = |index: usize| {
+        r.blocks[index]
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == index))
+    };
+    let setup = matches!(ops.last(), Some(Op::Br(Target::Block(e)))
+        if e.poll.is_none() && e.to as usize != i && self_loop(e.to as usize))
+        && !ops.iter().any(|op| matches!(op, Op::BrIf(..)));
     if r.split
         || r.slots != 0
         || !r.entries.contains(&(b.pc, i as B))
         || !ops.iter().any(|op| matches!(op, Op::X87(_)))
-        || !ops
-            .iter()
-            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == i))
+        || !(setup || self_loop(i))
     {
         return None;
     }

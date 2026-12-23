@@ -10,6 +10,7 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 /// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
+    pub(super) shared: shared::Groups<'a>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
     dispatch: BTreeSet<u32>,
     pub(super) dead_returns: BTreeSet<u32>,
@@ -376,6 +377,7 @@ impl<'a> Indirect<'a> {
             }
         }
         plan.signatures = abi::signatures(regions, &plan.summaries, &available);
+        plan.shared = shared::Groups::new(regions, &plan);
         plan
     }
 
@@ -681,7 +683,6 @@ impl Lx<'_> {
         // cold use so it can receive its own flag expression once that
         // edge is known. Sharing one expression hoists it above the switch.
         let direct = self.private_regs
-            && self.forward_arithmetic
             && self.late_call_flags.get(self.bi) == Some(&true)
             && self.late.contains_key(&self.bi);
         let indirect = (self.private_regs || self.delayed_indirect())
