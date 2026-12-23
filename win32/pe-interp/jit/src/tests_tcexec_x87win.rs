@@ -1068,6 +1068,85 @@ fn tc_x87_native_sqrt_memory() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_branch_sqrt() {
+    for native in [false, true] {
+        let (name, body) = case("stored sum of differences before conditional sqrt", |a| {
+            let mut negative = a.create_label();
+            let mut done = a.create_label();
+            a.fld(qword_ptr(esi))?;
+            a.fsub(qword_ptr(esi + 8))?;
+            a.fld(qword_ptr(esi + 16))?;
+            a.fsubr(qword_ptr(esi + 24))?;
+            a.faddp(st1, st0)?;
+            a.fst(qword_ptr(edi))?;
+            a.fcom(qword_ptr(esi + 32))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            a.jnp(negative)?;
+            a.fsqrt()?;
+            a.fadd(qword_ptr(esi + 40))?;
+            a.fst(qword_ptr(edi + 8))?;
+            a.fcom(qword_ptr(esi + 48))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 0x41)?;
+            a.jz(done)?;
+            a.fmul(qword_ptr(esi + 8))?;
+            a.jmp(done)?;
+            a.set_label(&mut negative)?;
+            a.fchs()?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let values = [
+            -9.0,
+            -0.0,
+            0.1,
+            4.0,
+            9.0,
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0042),
+            f64::from_bits(0xfff0_0000_0000_0013),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_branch_sqrt",
+            vec![fun(&name, body, vec![])],
+            values.len() * 8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = [8, 3, 8, 8][k / 16];
+                    ctx.cpu.fpu.control = [0x027f, 0x027f, 0x007f, 0x0a7f][k / 16];
+                    if k / 8 % 2 == 1 {
+                        // A store can alias a subsequent input.
+                        ctx.cpu.regs.edi = DATA + 40;
+                    }
+                    for (i, v) in [values[k % 8], 3.0, 1.0, 4.0, 0.0, 1.0, 2.0]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctx.memory.write::<f64>(DATA + i as u32 * 8, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("%fixed = and i1 %initial, %plain"));
+                assert!(hot.contains("call double @llvm.sqrt.f64"));
+                for op in ["subsd", "addsd"] {
+                    assert_eq!(
+                        hot.matches(&format!("call double asm \"{op} ")).count(),
+                        if native { 2 } else { 0 }
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_sqrt_inputs() {
     for native in [false, true] {
         let (name, body) = case("square root of summed squared differences", |a| {

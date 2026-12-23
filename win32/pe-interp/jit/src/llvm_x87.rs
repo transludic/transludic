@@ -142,6 +142,42 @@ pub(super) fn sum_loop(ops: &[Op], bi: usize) -> bool {
         })
 }
 
+// A conditional square root can have a chain of differences in the
+// preceding block. Use the same SSE2 quieting there and on intermediate
+// stores, limited to short acyclic leaves with a fixed stack.
+pub(super) fn branch_sqrt(r: &Region) -> bool {
+    if r.split || !(3..=12).contains(&r.blocks.len()) {
+        return false;
+    }
+    let ops = &r.blocks[0].ops;
+    let [.., Op::BrIf(_, yes), Op::Br(no)] = ops.as_slice() else {
+        return false;
+    };
+    let sqrt = |t: &Target| {
+        matches!(t, Target::Block(e)
+            if matches!(r.blocks[e.to as usize].ops.first(), Some(Op::X87(X87::Un(FUn::Sqrt)))))
+    };
+    (sqrt(yes) || sqrt(no))
+        && ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::X87(X87::Arith(FOp::Sub | FOp::SubR, 0, FSrc::Mem64(_)))
+                )
+            })
+            .nth(1)
+            .is_some()
+        && ops.iter().any(|op| matches!(op, Op::X87(X87::StoreF64(_))))
+        && r.blocks.iter().enumerate().all(|(i, b)| {
+            b.ops.iter().all(|op| match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => e.to as usize > i,
+                Op::Call(_) => false,
+                _ => true,
+            })
+        })
+}
+
 pub(super) fn store_chain(ops: &[Op]) -> bool {
     ops.iter()
         .enumerate()
@@ -2398,7 +2434,8 @@ entry:
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                let sqrt_input = i < self.native_sqrt
+                let sqrt_input = (i < self.native_sqrt
+                    || (self.native_branch_sqrt && self.bi == 0))
                     && state == Slot::QuietOnRead
                     && matches!(src, FSrc::Mem64(_));
                 if sqrt_input
@@ -2483,16 +2520,23 @@ entry:
                         following(&self.r.blocks[self.bi].ops, i).next(),
                         Some(Op::X87(X87::PushSt(0)))
                     );
-                if st.directed.is_none()
-                    && !st.guard_nan
-                    && d == 0
-                    && (sqrt_input
-                        || duplicate
-                        || ((self.native_stores || sum)
+                let stored =
+                    if self.native_branch_sqrt && d == 1 && op == FOp::Add && src == FSrc::St(0) {
+                        // FADDP followed by FST writes the result from ST(1).
+                        let mut uses = following(&self.r.blocks[self.bi].ops, i);
+                        matches!(uses.next(), Some(Op::X87(X87::Pop)))
+                            && matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
+                    } else {
+                        d == 0
+                            && (self.native_branch_sqrt || self.native_stores || sum)
                             && matches!(
                                 following(&self.r.blocks[self.bi].ops, i).next(),
                                 Some(Op::X87(X87::StoreF64(_)))
-                            )))
+                            )
+                    };
+                if st.directed.is_none()
+                    && !st.guard_nan
+                    && ((d == 0 && (sqrt_input || duplicate)) || stored)
                 {
                     // Plain fmul may return an unquieted SNaN for x * 1.
                     // SSE2 always quiets it, so the following store and
@@ -2505,7 +2549,8 @@ entry:
                         self.body,
                         r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,x"(double {a}, double {b}) willreturn memory(none)"#
                     );
-                    st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
+                    st.slots
+                        .insert(st.delta + d as i32, (format!("{me}r"), Slot::Quiet));
                     return;
                 }
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");

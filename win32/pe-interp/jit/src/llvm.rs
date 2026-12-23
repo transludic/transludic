@@ -197,6 +197,7 @@ struct Lx<'a> {
     native_sse: bool,
     native_stores: bool,
     native_sqrt: usize,
+    native_branch_sqrt: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
     /// The original loop block dominates its nonfaulting copy.
@@ -3293,16 +3294,16 @@ pub fn module_tc_linked(
             )
         });
     // Reserve an additional native module for repeated intermediate
-    // stores or memory operations on a loop's square-root path.
+    // stores or memory operations on a square-root path.
     let chain = !exact
-        && regions
-            .iter()
-            .flat_map(|r| r.blocks.iter().enumerate())
-            .any(|(i, b)| {
-                x87win::store_chain(&b.ops)
-                    || x87win::sqrt_prefix(&b.ops, i) != 0
-                    || x87win::sum_loop(&b.ops, i)
-            });
+        && regions.iter().any(|r| {
+            x87win::branch_sqrt(r)
+                || r.blocks.iter().enumerate().any(|(i, b)| {
+                    x87win::store_chain(&b.ops)
+                        || x87win::sqrt_prefix(&b.ops, i) != 0
+                        || x87win::sum_loop(&b.ops, i)
+                })
+        });
     let native =
         (fist || cvt || chain || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
             .then(|| emit(true));
@@ -4523,6 +4524,8 @@ windows:"#,
     // Cloned integer returns end here. Later copies of loop blocks
     // must still use the fixed stack of their original block.
     let epilogue_end = r.blocks.len();
+    let native_branch_sqrt =
+        native_sse && matches!(mode, EntryMode::Fixed(..)) && x87win::branch_sqrt(r);
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
@@ -4620,6 +4623,7 @@ windows:"#,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
             native_stores: native_sse && x87win::store_chain(ops),
+            native_branch_sqrt,
             native_sqrt: if native_sse {
                 x87win::sqrt_prefix(ops, bi)
             } else {
