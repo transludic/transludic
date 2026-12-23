@@ -4328,7 +4328,9 @@ fn tc_inline_leaf() {
 fn tc_inline_leaf_feeds_loop() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let caller = lower_leaf(
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
         CODE,
         b(|a| {
             let mut again = a.create_label();
@@ -4341,7 +4343,8 @@ fn tc_inline_leaf_feeds_loop() {
             a.ret()
         }),
     );
-    let leaf = lower_leaf(
+    let leaf = install_leaf(
+        &mut ctx,
         LEAF,
         b(|a| {
             let mut again = a.create_label();
@@ -4373,27 +4376,14 @@ fn tc_inline_leaf_feeds_loop() {
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_scan", &[CODE]) else {
         return;
     };
-    for (limit, other, expected, target, expected_sp) in [
-        (1, 0, 9, DONE, STACK + 4),
-        (1, DONE - 4, 6, DONE - 4, STACK),
-        (0, 0, 0, LEAF, STACK - 4),
-    ] {
+    for (limit, other, target) in [(3, 0, DONE), (3, DONE - 4, DONE - 4), (2, 0, LEAF)] {
         unsafe { *m.limit = limit };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-        ctx.cpu.regs.esp = STACK;
-        ctx.cpu.regs.ecx = 3;
-        ctx.cpu.regs.edx = 2;
-        ctx.cpu.regs.ebx = other;
-        ctx.memory.write::<u32>(STACK, DONE);
-        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
-        assert_eq!(
-            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
-            (target, expected, expected_sp)
-        );
-        assert_eq!(ctx.unwinding, target != DONE);
-        if limit == 0 {
-            assert_ne!(ctx.cpu.flags.bits() & 1, 0);
-        }
+        assert!(!check_linked_call(&mut ctx, &m, target, |ctx| {
+            ctx.cpu.regs.eax = 0;
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.edx = 2;
+            ctx.cpu.regs.ebx = other;
+        }));
     }
 }
 
