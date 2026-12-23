@@ -4812,7 +4812,7 @@ windows:"#,
             plan.entry,
             &loops,
             decls,
-            native_sse && leaves.iter().any(|l| l.pc == r.pc),
+            leaves.iter().any(|l| l.pc == r.pc),
         ),
         _ => Vec::new(),
     };

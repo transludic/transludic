@@ -6171,6 +6171,7 @@ fn tc_inline_loop_accumulator() {
     check_loop_accumulator(false, false);
     check_loop_accumulator(false, true);
     check_loop_accumulator(true, false);
+    check_loop_accumulator(true, true);
 }
 
 fn check_loop_accumulator(stack: bool, single: bool) {
@@ -6218,7 +6219,11 @@ fn check_loop_accumulator(stack: bool, single: bool) {
             a.fldz()?;
             if stack {
                 // An output pointer can still overwrite the last argument.
-                a.fst(qword_ptr(edi))?;
+                if single {
+                    a.fst(dword_ptr(edi))?;
+                } else {
+                    a.fst(qword_ptr(edi))?;
+                }
                 a.mov(eax, dword_ptr(esp + 20))?;
             }
             a.set_label(&mut inner)?;
@@ -6267,8 +6272,8 @@ fn check_loop_accumulator(stack: bool, single: bool) {
     );
     if stack {
         let callee = |s: &str| s.split_once(&entry).unwrap().1.contains("b0_base6fits");
-        assert!(callee(&plain));
-        assert!(!callee(native.as_ref().unwrap()));
+        assert!(!callee(&plain));
+        assert!(!native.as_ref().is_some_and(|ir| callee(ir)));
     }
     for ll in std::iter::once(&plain).chain(native.iter().filter(|_| cfg!(target_arch = "x86_64")))
     {
