@@ -479,6 +479,12 @@ impl Heap {
         self.big.borrow().values().cloned().collect()
     }
 
+    /// Tests: how many separate free ranges the free list holds (binned blocks not counted).
+    #[cfg(test)]
+    pub(crate) fn free_range_count(&self) -> usize {
+        self.freelist.borrow().nodes.len()
+    }
+
     /// The heap's segments with the bytes free in each (THESEUS_MEMSTAT; bins not counted).
     pub fn segments(&self) -> Vec<(std::ops::Range<u32>, u32)> {
         let f = self.freelist.borrow();
