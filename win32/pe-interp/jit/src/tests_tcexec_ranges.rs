@@ -403,6 +403,112 @@ fn primary_loop_with_multiple_calls() {
 }
 
 #[test]
+fn paired_word_scan() {
+    for (signed, inclusive, modified, counted) in [
+        (true, true, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+    ] {
+        let (name, code) = case("short-circuit pair of word tests", move |a| {
+            let mut head = a.create_label();
+            let mut latch = a.create_label();
+            let mut hit = a.create_label();
+            a.mov(ecx, esi)?;
+            a.mov(edx, edi)?;
+            a.set_label(&mut head)?;
+            a.cmp(dword_ptr(ecx), 0)?;
+            a.je(latch)?;
+            a.cmp(dword_ptr(edx), 0)?;
+            a.jne(hit)?;
+            a.set_label(&mut latch)?;
+            a.inc(eax)?;
+            a.add(ecx, 4)?;
+            a.add(edx, 4)?;
+            if modified {
+                a.inc(ebp)?;
+            }
+            a.cmp(eax, ebx)?;
+            match (signed, inclusive) {
+                (true, true) => a.jle(head)?,
+                (true, false) => a.jl(head)?,
+                (false, true) => a.jbe(head)?,
+                (false, false) => a.jb(head)?,
+            }
+            a.ret()?;
+            a.set_label(&mut hit)?;
+            a.xor(ebx, ebx)?;
+            a.ret()
+        });
+        let mut f = fun(&name, code, vec![]);
+        f.count = counted.then_some(0);
+        check_ir(
+            "paired_word_scan",
+            vec![f],
+            288,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // The harness alternates serial and parallel mode.
+                    let k = k / 2;
+                    let (index, limit) = match k / 16 {
+                        0 => (0, 29),
+                        1 => (u32::MAX - 10, 20), // crosses signed zero
+                        2 => (0x7fff_fff0, 0x8000_0007),
+                        3 => (3, 11),
+                        4 => (5, 5),
+                        6 => (0x8000_0000, 0x7fff_ffff),
+                        7 => (0, u32::MAX),
+                        _ => (0, 31),
+                    };
+                    let a = match k / 16 {
+                        3 => DATA + 0x1000 - 32,
+                        4 => DATA + 0x1000 - 1,
+                        5 => DATA + 0x1000 - 35,
+                        8 => u32::MAX - 12, // first pointer would wrap inside a vector
+                        _ => DATA + (k as u32 & 3),
+                    };
+                    let b = if k / 16 == 5 {
+                        u32::MAX - 15 // second pointer wraps inside a vector
+                    } else {
+                        DATA + 0x100
+                    };
+                    let hit = k as u32 % 16;
+                    ctx.cpu.regs.eax = index;
+                    ctx.cpu.regs.ebx = limit;
+                    ctx.cpu.regs.esi = a;
+                    ctx.cpu.regs.edi = b;
+                    for i in 0..36 {
+                        let left = k / 16 != 8 && (i == hit || i % 3 == 1);
+                        // Even an inclusive maximum bound terminates on a hit.
+                        let right = i >= hit && (k / 16 >= 6 || hit != 15);
+                        ctx.memory.write::<u32>(
+                            a.wrapping_add(4 * i),
+                            if left { 0x8000_0000 } else { 0 },
+                        );
+                        ctx.memory
+                            .write::<u32>(b.wrapping_add(4 * i), u32::from(right));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let vector = !modified && !counted;
+                assert_eq!(
+                    ll.contains("load <8 x i32>"),
+                    vector,
+                    "{name}: {signed} {inclusive}"
+                );
+                assert_eq!(ll.contains("load atomic i8, ptr @tcir_parallel"), vector);
+                assert_eq!(ll.contains("call i32 @llvm.cttz.i32"), vector);
+            },
+        );
+    }
+}
+
+#[test]
 fn zero_byte_scan() {
     let (name, code) = case("find NUL and preserve the high bytes of ecx", |a| {
         let mut again = a.create_label();
