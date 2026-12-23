@@ -2204,3 +2204,113 @@ fn scaled_x87_updates() {
         }
     }
 }
+
+#[test]
+fn bounded_copy_prefix() {
+    // Use a wrapping frame displacement and a transfer crossing the low
+    // byte of the pointer. A match expands to two output bytes.
+    const D: i32 = 0x10_0000;
+    for (extra, enter, counted) in [
+        (false, 0, false),
+        (false, 1, false),
+        (true, 0, false),
+        (false, 0, true),
+    ] {
+        let (name, code) = case("bounded copy with an escape byte", move |a| {
+            let mut head = a.create_label();
+            let mut write = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut head)?;
+            a.cmp(ecx, dword_ptr(ebp + (D + 24)))?;
+            a.jae(done)?;
+            a.mov(edx, dword_ptr(ebp + (D - 8)))?;
+            a.inc(dword_ptr(ebp + (D - 8)))?;
+            a.mov(dl, byte_ptr(edx))?;
+            a.inc(ecx)?;
+            a.cmp(dl, 0x21)?;
+            a.jne(write)?;
+            a.mov(byte_ptr(eax), 0x26)?;
+            a.inc(eax)?;
+            a.inc(edi)?;
+            a.set_label(&mut write)?;
+            a.mov(ebx, dword_ptr(ebp + (D - 40)))?;
+            if extra {
+                a.inc(dword_ptr(ebp + (D - 12)))?;
+            }
+            a.mov(byte_ptr(eax), dl)?;
+            a.inc(eax)?;
+            a.inc(edi)?;
+            a.cmp(edi, 64)?;
+            a.jl(head)?;
+            a.set_label(&mut done)?;
+            a.test(ebx, ebx)?;
+            a.ret()
+        });
+        let mut transfer = fun(&name, code, vec![]);
+        transfer.enter = enter; // also enter at the read, bypassing the length check
+        transfer.count = counted.then_some(0);
+        check_ir(
+            "bounded_copy_prefix",
+            vec![transfer],
+            72,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let k = k / 2; // each case in both scheduler modes
+                    let frame = if k == 28 { DATA + 10 } else { DATA + 176 };
+                    let src = match k {
+                        26 => frame - 16, // read through the updated cursor
+                        27 => DATA - 8,   // source crosses a page
+                        _ => DATA + 240,
+                    };
+                    let dst = match k {
+                        19 => src - 1,
+                        20 => src,
+                        21 => src + 1,
+                        22 => src + 16, // the next group depends on this one
+                        23 => frame - 40,
+                        24 => frame - 8 - 15,
+                        25 => frame + 24 - 15,
+                        29 => DATA - 12,
+                        _ => DATA + 352,
+                    };
+                    let size = match k {
+                        0..=10 => [0, 1, 15, 16, 17, 31, 32, 47, 63, 64, 65][k],
+                        23..=25 => 16,
+                        30 => 32,
+                        _ => 56,
+                    };
+                    let count = match k {
+                        31 => 47,
+                        32 => 48,
+                        33 => 49,
+                        34 => u32::MAX - 8,
+                        _ => 0,
+                    };
+                    let index = if k == 30 { u32::MAX - 32 } else { 3 };
+                    for i in 0..80 {
+                        let hit =
+                            (11..=18).contains(&k) && [0, 1, 15, 16, 17, 31, 47, 55][k - 11] == i;
+                        ctx.memory
+                            .write::<u8>(src + i, if hit { 0x21 } else { 0x40 + i as u8 });
+                    }
+                    ctx.memory.write::<u32>(frame - 8, src);
+                    let end = index + size;
+                    ctx.memory.write::<u32>(frame + 24, end);
+                    ctx.memory.write::<u32>(frame - 40, 0xd324_5678);
+                    ctx.cpu.regs.ebp = frame.wrapping_sub(D as u32);
+                    ctx.cpu.regs.ecx = if k == 35 { u32::MAX } else { index };
+                    ctx.cpu.regs.edi = count;
+                    ctx.cpu.regs.eax = dst;
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("_bounded"), !extra && !counted, "{ll}");
+                if !extra && !counted {
+                    assert!(sites(ll).iter().any(|s| s.kind == "copy"));
+                }
+            },
+        );
+    }
+}

@@ -1,6 +1,9 @@
-//! Recognize zero-terminated byte scans and pairs of word scans. Only accelerate
-//! edges entering a scan or a copy. A side entry still runs the scalar loop.
+//! Recognize zero-terminated scans, pairs of word scans, and byte copies.
+//! Only accelerate edges with a checked prefix. Keep scalar side entries.
 use super::*;
+
+#[path = "llvm_bounded_copy.rs"]
+mod bounded;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
@@ -110,6 +113,8 @@ impl Lx<'_> {
         let Some((ptr, copy)) = scan(&self.r.blocks[to as usize], to) else {
             if let Some(p) = pair(self.r, self.bi as B, to) {
                 self.pair_prefix(p, args);
+            } else {
+                bounded::prefix(self, to, args);
             }
             return;
         };
