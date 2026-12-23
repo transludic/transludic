@@ -51,6 +51,8 @@ mod reduce;
 mod repeat;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_shared.rs"]
+mod shared;
 #[path = "llvm_spill.rs"]
 mod spill;
 #[path = "llvm_x87.rs"]
@@ -164,6 +166,8 @@ enum IntInput<'a> {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     dispatch: Option<u32>,
+    /// Entry count of the original owner before appending sibling entries.
+    shared: Option<usize>,
     caller: Option<&'a Region>,
     /// Private helper whose fixed copy is reachable only in serial mode.
     aligned_leaf: Option<u32>,
@@ -3543,7 +3547,8 @@ pub fn tc_return_leaf(r: &Region) -> bool {
     leaf::eligible(r)
 }
 
-/// A tc module with one public function and optional internal leaves.
+/// A tc module with one public function, optional internal leaves and
+/// at most one hidden function shared by a group of sibling entries.
 /// Both variants include the same dependencies for the object cache.
 pub fn module_tc_linked(
     r: &Region,
@@ -3552,6 +3557,12 @@ pub fn module_tc_linked(
     exact: bool,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
+    let shared = (!exact).then(|| plan.shared.wrapper(r, by_pc)).flatten();
+    let (r, wrapper) = match shared {
+        None => (r, None),
+        Some((stub, None)) => return (stub, None),
+        Some((stub, Some(body))) => (body, Some((stub, r.entries.len()))),
+    };
     let mut regions = leaf::select(r, by_pc, resolve, exact);
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
@@ -3590,6 +3601,7 @@ pub fn module_tc_linked(
         .unwrap_or_default();
     let links = Links {
         dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
+        shared: wrapper.as_ref().map(|(_, n)| *n),
         reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
@@ -3601,7 +3613,13 @@ pub fn module_tc_linked(
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
     };
-    let emit = |native| module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
+    let emit = |native| {
+        let mut ll = module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
+        if let Some((stub, _)) = &wrapper {
+            ll += stub;
+        }
+        ll
+    };
     let ll = emit(false);
     // An inlined body can introduce FIST even if the caller has none.
     let fist = !exact
@@ -3716,7 +3734,9 @@ fn module_tc_inner(
             let sites = sites.filter(|_| r.pc == regions[0].pc)?;
             indirect::callback_entry(r, sites, leaves)
         });
-        let mode = if let Some(entry) = primary {
+        let mode = if links.shared.is_some() {
+            EntryMode::Windows
+        } else if let Some(entry) = primary {
             if !exact && links.caller.is_some_and(|c| c.pc == r.pc) {
                 local = leaf::loop_primary(links, leaves, resolve);
                 links.loop_primary = local.as_ref().map(|(r, _)| r.pc);
@@ -5097,9 +5117,14 @@ windows:"#,
             && entries[0] == (r.pc, 0)
             && !leaves.iter().any(|l| l.pc == r.pc)
         {
-            entry.push_str(", !prof !{!\"branch_weights\", i32 1, i32 2000");
-            for _ in &entries[1..] {
-                entry.push_str(", i32 1");
+            entry.push_str(", !prof !{!\"branch_weights\", i32 1");
+            for i in 0..entries.len() {
+                let weight = match links.shared {
+                    Some(n) if i == 0 || i >= n => 128,
+                    None if i == 0 => 2000,
+                    _ => 1,
+                };
+                let _ = write!(entry, ", i32 {weight}");
             }
             entry.push('}');
         }
@@ -5537,6 +5562,10 @@ windows:"#,
         ),
         (true, _) if links.loop_primary == Some(r.pc) => format!(
             "define internal i64 @tcip_{:x}(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return) alwaysinline {{",
+            r.pc
+        ),
+        (true, _) if links.shared.is_some() => format!(
+            "define hidden i64 @t_{:x}_shared(ptr %st, ptr %mem, i32 %pc_in) {{",
             r.pc
         ),
         (true, _) if guarded_return => {

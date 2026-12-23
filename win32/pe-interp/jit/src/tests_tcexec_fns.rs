@@ -4589,6 +4589,107 @@ fn tc_recursive_decision_tree() {
     }
 }
 
+/// Short alternative entries reach a shared x87 tail. A jump to a
+/// sibling's private entry or an earlier part of its tail is still a
+/// miss for the current function.
+#[test]
+fn tc_shared_tail_entries() {
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let starts = [CODE, CODE + 8, CODE + 16];
+    let first = CODE + 32;
+    let mut suffix = [0xeb, 0].repeat(18); // jumps to successive common blocks
+    // fld dword [esi]; fmul dword [esi+4]; fstp qword [edi]; ret
+    suffix.extend([0xd9, 0x06, 0xd8, 0x4e, 4, 0xdd, 0x1f, 0xc3]);
+    let mut regions = Vec::new();
+    for (i, &pc) in starts.iter().enumerate() {
+        let target = first + 2 * i as u32;
+        // mov eax, i; jmp target
+        let head = [0xb8, i as u8, 0, 0, 0, 0xeb, (target - pc - 7) as u8];
+        ctx.memory.bytes[pc as usize..][..head.len()].copy_from_slice(&head);
+        let mut blocks = blocks_of(&head, pc, &[]);
+        blocks.extend(blocks_of(&suffix[2 * i..], target, &[]));
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let f = front::tcfn::form(pc, &refs).unwrap();
+        regions.push(front::tcfn::lower(&f).0);
+    }
+    ctx.memory.bytes[first as usize..][..suffix.len()].copy_from_slice(&suffix);
+    let generate = |rs: &[ir::Region], exact| {
+        let by_pc = rs.iter().map(|r| (r.pc, r)).collect();
+        let plan = llvm::Indirect::new(rs, &[], |_| true);
+        rs.iter()
+            .map(|r| llvm::module_tc_linked(r, &by_pc, &|_| None, exact, &plan).0)
+            .collect::<Vec<_>>()
+    };
+    let ll = generate(&regions, false);
+    assert!(ll[0].contains("define hidden i64 @t_1000_shared"));
+    assert!(
+        ll.iter()
+            .all(|s| s.contains("tail call i64 @t_1000_shared"))
+    );
+    assert!(
+        generate(&regions, true)
+            .iter()
+            .all(|s| !s.contains("_shared"))
+    );
+    let mut different = regions.clone();
+    let Some(ir::Op::Br(ir::Target::Block(edge))) = different[1].blocks[3].ops.last_mut() else {
+        unreachable!()
+    };
+    edge.count += 1;
+    assert!(
+        generate(&different, false)
+            .iter()
+            .all(|s| !s.contains("_shared"))
+    );
+
+    let mut split = regions.clone();
+    split[0].split = true;
+    assert!(
+        generate(&split, false)
+            .iter()
+            .all(|s| !s.contains("_shared"))
+    );
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let only_child = [(starts[1], &regions[1])].into();
+    let child = llvm::module_tc_linked(&regions[1], &only_child, &|_| None, false, &plan).0;
+    assert!(!child.contains("_shared"));
+    let stubs = stubs(&Default::default());
+    let mut modules: Vec<_> = ll.iter().map(String::as_str).collect();
+    modules.push(&stubs);
+    let Some(m) = load_modules(&modules, "shared_tail", &starts) else {
+        return;
+    };
+    let mem = ctx.memory.base_ptr();
+    let cpu = std::ptr::addr_of_mut!(ctx.cpu).cast();
+    for (i, &pc) in starts.iter().enumerate() {
+        for entry in [
+            pc,
+            first + 2 * i as u32,
+            first + 36,
+            starts[(i + 1) % 3],
+            first,
+        ] {
+            for k in 0..8 {
+                init(&mut ctx, k);
+                let unchanged = out(&ctx, entry);
+                let got = unsafe { m.fns[i](cpu, mem, entry) };
+                if !regions[i].entries.iter().any(|e| e.0 == entry) {
+                    assert_eq!(got, (u64::from(ir::EXIT_ENTRY) << 32) | u64::from(entry));
+                    assert!(diff(&out(&ctx, entry), &unchanged, ARITH).is_empty());
+                    continue;
+                }
+                assert_eq!(got >> 32, u64::from(ir::EXIT_RET));
+                let compiled = out(&ctx, got as u32);
+                init(&mut ctx, k);
+                let ret = interp(&mut ctx, entry, 100).unwrap();
+                let changes = diff(&compiled, &out(&ctx, ret), ARITH);
+                assert!(changes.is_empty(), "{pc:x}/{entry:x} k={k}: {changes:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn tc_recursive_stack_guard() {
     let _serial = crate::tests_exec::serial();
