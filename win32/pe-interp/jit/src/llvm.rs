@@ -2445,6 +2445,7 @@ fn packed(
     // Lanes: bytes, words or singles.
     let (m, e) = match op {
         AddPs | SubPs | MulPs | DivPs | SqrtPs => (n, "float"),
+        And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
     };
@@ -2489,6 +2490,23 @@ fn packed(
                 "  {me}v = call {dv} @tcir_result4({t} {me}r, {args})\n  {me} = extractelement {dv} {me}v, i32 0"
             );
             return;
+        }
+        And | Or | Xor | AddD | SubD => {
+            let o = match op {
+                And => "and",
+                Or => "or",
+                Xor => "xor",
+                AddD => "add",
+                _ => "sub",
+            };
+            let _ = writeln!(s, "  {me}r = {o} {t} {p}, {q}");
+        }
+        AndN => {
+            let ones = splat(m, e, -1);
+            let _ = writeln!(
+                s,
+                "  {me}n = xor {t} {p}, {ones}\n  {me}r = and {t} {me}n, {q}"
+            );
         }
         AddB | SubB => {
             let o = if op == AddB { "add" } else { "sub" };

@@ -413,6 +413,14 @@ pub enum Packed {
     MulPs,
     DivPs,
     SqrtPs,
+    /// pand, por, pxor, pandn (!a & b) and the ps and pd forms, which are the same on the bits;
+    /// paddd, psubd: wrapping dwords.
+    And,
+    Or,
+    Xor,
+    AndN,
+    AddD,
+    SubD,
     /// paddb, psubb: wrapping.
     AddB,
     SubB,

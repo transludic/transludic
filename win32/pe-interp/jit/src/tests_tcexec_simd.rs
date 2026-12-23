@@ -943,3 +943,95 @@ fn tc_simd_cvt_native() {
         );
     }
 }
+
+/// pand, por, pxor, pandn, paddd, psubd and the ps and pd forms of the first four as whole
+/// registers (ir::Packed::And ..): xmm and mm, register and memory sources, a register with
+/// itself (which stays on the lanes), results feeding one another and single lanes.
+fn bits_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("andps andnps orps xorps", |a| {
+            a.andps(xmm0, xmm1)?;
+            a.andnps(xmm1, xmm2)?;
+            a.orps(xmm2, xmmword_ptr(esi))?;
+            a.xorps(xmm3, xmmword_ptr(esi + 16))?;
+            a.xorps(xmm4, xmm4)?;
+            a.andnps(xmm5, xmm5)?;
+            a.orps(xmm6, xmm6)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.ret()
+        }),
+        case("andpd andnpd orpd xorpd", |a| {
+            a.andpd(xmm0, xmmword_ptr(esi + 0x80))?;
+            a.andnpd(xmm1, xmm0)?;
+            a.orpd(xmm2, xmm1)?;
+            a.xorpd(xmm3, xmm2)?;
+            a.movupd(xmmword_ptr(edi + 16), xmm3)?;
+            a.ret()
+        }),
+        case("pand pandn por pxor paddd psubd xmm", |a| {
+            a.pand(xmm0, xmm1)?;
+            a.pandn(xmm1, xmmword_ptr(esi))?;
+            a.por(xmm2, xmm0)?;
+            a.pxor(xmm3, xmm1)?;
+            a.paddd(xmm4, xmm3)?;
+            a.psubd(xmm5, xmmword_ptr(esi + 0x20))?;
+            a.paddd(xmm6, xmm6)?;
+            a.psubd(xmm7, xmm7)?;
+            a.movdqu(xmmword_ptr(edi + 0x20), xmm4)?;
+            a.ret()
+        }),
+        case("pand pandn por pxor paddd psubd mm", |a| {
+            a.pand(mm0, mm1)?;
+            a.pandn(mm1, qword_ptr(esi))?;
+            a.por(mm2, mm0)?;
+            a.pxor(mm3, mm1)?;
+            a.paddd(mm4, mm3)?;
+            a.psubd(mm5, qword_ptr(esi + 8))?;
+            a.pxor(mm6, mm6)?;
+            a.movq(qword_ptr(edi + 0x30), mm4)?;
+            a.ret()
+        }),
+        // The sign mask and a single lane taken from the result: abs and negate as SSE
+        // code writes them, around arithmetic.
+        case("masks around arithmetic and single lanes", |a| {
+            a.mov(dword_ptr(edi + 0x40), 0x7fff_ffffu32)?;
+            a.mov(dword_ptr(edi + 0x44), 0x8000_0000u32)?;
+            a.mov(dword_ptr(edi + 0x48), 0x7fff_ffffu32)?;
+            a.mov(dword_ptr(edi + 0x4c), 0xffff_ffffu32)?;
+            a.mulps(xmm0, xmm1)?;
+            a.andps(xmm0, xmmword_ptr(edi + 0x40))?;
+            a.addps(xmm0, xmm2)?;
+            a.xorps(xmm3, xmm0)?;
+            a.movss(dword_ptr(edi + 0x50), xmm3)?;
+            a.movd(eax, xmm0)?;
+            a.andnps(xmm2, xmm3)?;
+            a.subps(xmm2, xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x60), xmm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_packed_bits() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = bits_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_packed_bits",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                for op in ["and", "or", "xor", "add", "sub"] {
+                    assert!(ll.contains(&format!(" = {op} <4 x i32> ")), "{op}");
+                    assert!(ll.contains(&format!(" = {op} <2 x i32> ")), "{op} mm");
+                }
+            },
+        );
+    }
+}

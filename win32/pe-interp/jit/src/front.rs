@@ -3385,6 +3385,41 @@ impl Fe<'_> {
         let each = |f: &mut Self, op: &dyn Fn(&mut Self, V, V) -> V| -> Vec<V> {
             (0..n).map(|l| op(f, d[l], s[l])).collect()
         };
+        // tc: the whole register's operation at once (ir::Op::Packed), which the x86-64 module
+        // (whose lanes LLVM won't pack on its own) keeps in the register. A register with
+        // itself stays on the lanes, where it folds (pxor's zero).
+        if self.f.tc && d != s {
+            let op = match c {
+                Por_mm_mmm64 | Por_xmm_xmmm128 | Orps_xmm_xmmm128 | Orpd_xmm_xmmm128 => {
+                    Some(Packed::Or)
+                }
+                Pand_mm_mmm64 | Pand_xmm_xmmm128 | Andps_xmm_xmmm128 | Andpd_xmm_xmmm128 => {
+                    Some(Packed::And)
+                }
+                Pxor_mm_mmm64 | Pxor_xmm_xmmm128 | Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128 => {
+                    Some(Packed::Xor)
+                }
+                Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128
+                | Andnpd_xmm_xmmm128 => Some(Packed::AndN),
+                Paddd_mm_mmm64 | Paddd_xmm_xmmm128 => Some(Packed::AddD),
+                Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
+                _ => None,
+            };
+            if let Some(op) = op {
+                let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
+                let of = self.emit(Op::Packed {
+                    op,
+                    wide: n == 4,
+                    a: four(d),
+                    b: four(s),
+                });
+                let mut r = vec![of];
+                for lane in 1..n as u8 {
+                    r.push(self.emit(Op::PackedLane { of, lane }));
+                }
+                return r;
+            }
+        }
         match c {
             Por_mm_mmm64 | Por_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Or, a, b)),
             Pand_mm_mmm64 | Pand_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::And, a, b)),
