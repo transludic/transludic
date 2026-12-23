@@ -2,9 +2,25 @@
 
 Three engines beat main Rust over the measured runs. Quake assembly has the largest weighted difference, and its image hashes differ across implementations. The most useful comparisons for this engine are controlled changes that preserve its translated output. The scores below show the effect of excluding it.
 
-All 132 SingleSource programs and four engines use IR at `833c4bad1`. Rust is pinned to main at `68974e5c7`. A separate table reports changes measured after that snapshot. The primary rankings do not substitute isolated speedups for whole-program measurements.
+Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
-## Scores and coverage
+## Follow-up sweep at bd54f5901
+
+These are weighted cycle ratios on the X1. Each engine gets weight 10 and each suite program gets 1. The first run is discarded. Each ratio uses the medians of warm user cycles after subtracting the corresponding startup median. The first view requires at least one million cycles left on both sides. The second includes every positive pair. Both require comparable output, so Quake assembly is excluded. There is no Clang control for the engines.
+
+| Reference | At least 1M cycles | Slower | AM / GM | All positive pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 112 | 42 | 0.8708 / 0.8285 | 132 | 47 | 0.8545 / 0.7063 |
+| VC 7.1 | 111 | 73 | 1.2579 / 1.1508 | 130 | 88 | 1.5300 / 1.0750 |
+| Clang 21 | 86 | 70 | 2.5817 / 1.7488 | 106 | 80 | 2.3760 / 1.2867 |
+
+The VC comparison remains above the 1.0 target in both views. For example, `Misc__revertBits` has 46,262 IR cycles and only 1,542 VC cycles left after startup subtraction. Its 30.0× ratio alone adds about 0.185 to the all-positive AM above parity. Among the longer programs, the three matched engines account for about 0.116 of the AM above parity. The comparable-output filters below also apply here.
+
+The translator was frozen at `bd54f5901`. Runtime builds overlapped changes to copy handling in `cf22882a4` and `5c6ee9ca5`, so the revision in this sweep identifies the translator. The engine rows use the O2 controls from the optimization-level experiment below and the original VC replays. See the [warm and cold samples](tcir-gaps/bd54f5901/samples.tsv), [individual ratios](tcir-gaps/bd54f5901/programs.tsv), [summary](tcir-gaps/bd54f5901/scores.tsv) and [family rankings](tcir-gaps/bd54f5901/families.tsv). Run `python3 doc/tcir-gaps/rank.py bd54f5901` to regenerate the tables. In the summary the two views above are `matched` and `matched_positive`.
+
+## Original sweep at 833c4bad1
+
+### Scores and coverage
 
 Each pair is cycle **AM / GM**, the weighted arithmetic and geometric means of IR divided by the reference. Lower is faster. Each engine weighs 10 and each suite program weighs 1. The ranked view subtracts startup and requires at least one million remaining cycles on both sides. The all-positive view shows the effect of keeping short cases. Both exclude the two objinst programs and the self-calibrating flops driver. The numbered flops kernels stay in the data.
 
