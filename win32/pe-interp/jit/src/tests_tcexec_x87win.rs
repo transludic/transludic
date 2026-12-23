@@ -2602,3 +2602,61 @@ fn tc_x87_deferred_second_register() {
         },
     );
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_stack_updates() {
+    // Only an update that reuses the same stack slot carries the sum
+    // from one arithmetic expression to the next.
+    for offset in [0, 8] {
+        let (name, body) = case("repeated stack updates", move |a| {
+            a.sub(esp, 16)?;
+            a.fld(qword_ptr(esi))?;
+            a.fst(qword_ptr(esp))?;
+            a.fstp(qword_ptr(esp + 8))?;
+            for i in 1..=3 {
+                a.fld(qword_ptr(esi + 8 * i))?;
+                if i == 1 {
+                    a.fld(qword_ptr(esi + 32))?;
+                    a.fdivp(st1, st0)?;
+                } else {
+                    a.fmul(qword_ptr(esi + 32))?;
+                }
+                a.fadd(qword_ptr(esp + offset))?;
+                a.fstp(qword_ptr(esp))?;
+            }
+            a.add(esp, 16)?;
+            a.ret()
+        });
+        let inputs = [
+            -0.0,
+            1.25,
+            f64::from_bits(1),
+            f64::from_bits(0x7ff0_0000_0000_0012),
+            f64::INFINITY,
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_stack_updates",
+            vec![fun(&name, body, vec![])],
+            inputs.len() * 6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    for i in 0..5 {
+                        ctx.memory.write::<f64>(DATA + 8 * i, 0.25 + f64::from(i));
+                    }
+                    ctx.memory
+                        .write::<f64>(DATA + (k / 3 % 2) as u32 * 8, inputs[k / 6]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "addsd "#), offset == 0);
+            },
+        );
+    }
+}

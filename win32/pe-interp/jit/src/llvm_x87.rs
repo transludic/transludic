@@ -32,12 +32,14 @@ fn following(ops: &[Op], i: usize) -> impl Iterator<Item = &Op> {
 // Adjacent sums and differences can lead SLP to compute *both* packed
 // operations and blend the lanes. With a divide between updates, that
 // also serializes the independent accumulator on the slow quotient.
+// On repeated updates to one stack slot, a separate multiply to quiet
+// each stored result would delay the following addition.
 // This selects a lowering only. It never permits memory forwarding.
-fn mixed_updates(ops: &[Op]) -> bool {
+fn accumulator_updates(ops: &[Op]) -> bool {
     let mut previous: Option<(u32, i32, bool)> = None;
     let mut divided = false;
     for (i, op) in ops.iter().enumerate() {
-        let Op::X87(X87::Arith(op, 0, _)) = op else {
+        let Op::X87(X87::Arith(op, 0, src)) = op else {
             continue;
         };
         let add = match op {
@@ -52,13 +54,19 @@ fn mixed_updates(ops: &[Op]) -> bool {
         if let Some(Op::X87(X87::StoreF64(addr))) = following(ops, i).next()
             && let Some((base, offset)) = ranges::displacement(ops, *addr)
         {
-            if divided
-                && let Some((p, off, was_add)) = previous
+            if let Some((p, off, was_add)) = previous
                 && p == base
-                && add != was_add
-                && off.abs_diff(offset) == 8
             {
-                return true;
+                if divided && add != was_add && off.abs_diff(offset) == 8 {
+                    return true;
+                }
+                if base == 6
+                    && off == offset
+                    && let FSrc::Mem64(input) = src
+                    && ranges::displacement(ops, *input) == Some((base, offset))
+                {
+                    return true;
+                }
             }
             previous = Some((base, offset, add));
             divided = false;
@@ -103,7 +111,7 @@ pub(super) fn store_chain(ops: &[Op]) -> bool {
         })
         .nth(1)
         .is_some()
-        || mixed_updates(ops)
+        || accumulator_updates(ops)
 }
 
 pub(super) fn trig_function(op: FUn) -> &'static str {
