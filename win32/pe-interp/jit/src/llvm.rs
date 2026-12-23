@@ -189,6 +189,8 @@ struct Lx<'a> {
     leaves: &'a [&'a Region],
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
+    /// Nested calls from promoted callbacks use their ordinary shims.
+    callback_body: bool,
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
@@ -2202,8 +2204,8 @@ impl Lx<'_> {
         // entry and can use the next inlined target directly.
         // Neither kind of guarded helper may inline another helper:
         // mutual calls would introduce a cycle of alwaysinline bodies.
-        let guarded =
-            self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::guarded_body(self.r, true);
+        let guarded = self.callback_body
+            || self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::guarded_body(self.r, true);
         let nested = guarded && leaf::guarded(self.r);
         let inline = target
             .filter(|_| !guarded && self.tail.is_none())
@@ -3500,7 +3502,15 @@ fn emit_with<'a>(
         .is_some_and(|targets| targets.contains(&r.pc))
         || links.carry_returns.contains(&r.pc))
         && !matches!(mode, EntryMode::Directed(_) | EntryMode::OtherEntry);
-    let sites = sites.filter(|_| !leaves.iter().any(|l| l.pc == r.pc));
+    let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
+    // Keep large callback copies out of the cold resume dispatcher.
+    let sites = sites.filter(|s| {
+        !leaves.iter().any(|l| l.pc == r.pc)
+            && (!matches!(mode, EntryMode::OtherEntry)
+                || s.values()
+                    .flatten()
+                    .all(|l| leaf::eligible(l) || leaf::guarded(l)))
+    });
     let transfer = sites.is_some()
         && matches!(mode, EntryMode::Fixed(plan) if plan.transfer_call)
         && vec_mask(r) == TC_X87;
@@ -3869,6 +3879,7 @@ fn emit_with<'a>(
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
             forward_arithmetic: arithmetic,
+            callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             leaves,
             unroll_packed,

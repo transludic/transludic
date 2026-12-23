@@ -5646,6 +5646,132 @@ fn tc_promoted_method() {
 }
 
 #[test]
+fn tc_installed_callback() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    const CHILD: u32 = TARGET + SPAN;
+    const INIT: u32 = CHILD + SPAN;
+    fn slow(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.eax += 100;
+        ctx.pop32()
+    }
+    fn rebound(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.eax += 1000;
+        ctx.pop32()
+    }
+    fn child(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.eax += ctx.depth;
+        let pc = ctx.pop32();
+        match ctx.cpu.regs.edx {
+            1 => DATA,
+            2 => {
+                ctx.func_cache.fill((0, None));
+                ctx.funcs = &[(TARGET, rebound), (CHILD, child)];
+                pc
+            }
+            _ => pc,
+        }
+    }
+    unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        unsafe { runtime::tcir::cached_leaf(st, TARGET, slow) }
+    }
+    let mut regions = [
+        lower_leaf(
+            CODE,
+            b(|a| {
+                let mut again = a.create_label();
+                a.set_label(&mut again)?;
+                a.cmp(dword_ptr(esp - 4), 7)?;
+                a.call(dword_ptr(esi + 12))?;
+                a.add(ebx, -1)?;
+                a.jnz(again)?;
+                a.ret()
+            }),
+        ),
+        lower_leaf(
+            TARGET,
+            b(|a| {
+                a.call(CHILD as u64)?;
+                a.ret()
+            }),
+        ),
+        lower_leaf(
+            INIT,
+            b(|a| {
+                a.mov(dword_ptr(eax + 12), TARGET as i32)?;
+                a.call(CODE as u64)?;
+                a.ret()
+            }),
+        ),
+    ];
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    assert_eq!(plan.targets(), BTreeSet::from([TARGET]));
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
+    assert!(ll.contains("call i32 @tcic_1200("));
+    assert!(ll.contains("call i32 @tcc_1400("));
+    assert!(!ll.contains("%checked = alloca"));
+    regions[1].split = true;
+    assert!(
+        llvm::Indirect::new(&regions, &[], |_| true)
+            .targets()
+            .is_empty()
+    );
+
+    let glue = format!(
+        "{}define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
+        stubs(&[CHILD].into()),
+        cached as *const () as usize
+    );
+    let Some(m) = load(&ll, &glue, "tc_installed_callback", &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(TARGET, slow), (CHILD, child)],
+    );
+    let funcs = ctx.funcs;
+    // Cold dispatch fills the cache. A hit sees a real callback frame.
+    // Rebinding inside a nested call must be visible on the next iteration.
+    for (warm, mode, limit, target, amount, expected_sp) in [
+        (false, 0, 3, DONE, 103, STACK + 4),
+        (true, 0, 3, DONE, 6, STACK + 4),
+        (true, 2, 3, DONE, 1003, STACK + 4),
+        (true, 1, 3, DATA, 3, STACK - 4),
+        (true, 0, 2, TARGET, 0, STACK - 4),
+    ] {
+        init(&mut ctx, 0);
+        ctx.funcs = funcs;
+        ctx.func_cache.fill((0, None));
+        if warm {
+            ctx.lookup_func(TARGET).unwrap();
+        }
+        unsafe { *m.limit = limit };
+        ctx.depth = 2;
+        ctx.unwinding = false;
+        ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.ebx = 2;
+        ctx.cpu.regs.edx = mode;
+        ctx.memory.write::<u32>(DATA + 12, TARGET);
+        ctx.memory.write::<u32>(STACK - 4, 0);
+        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(
+            (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+            (target, amount, expected_sp)
+        );
+        assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
+        if target == TARGET {
+            assert_eq!(ctx.cpu.flags.bits() & 0x8c5, 0x85);
+        }
+    }
+}
+
+#[test]
 fn tc_cached_leaf() {
     let _serial = crate::tests_exec::serial();
     use runtime::Flags;
