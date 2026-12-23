@@ -523,7 +523,10 @@ impl<'a> Indirect<'a> {
                     continue;
                 }
                 let name = shims.entry(pcs).or_insert_with_key(|pcs| {
-                    let mut s = String::from("tcip");
+                    // Not `tcip`: with one target that is the name of a loop's own copy of
+                    // the callee (`@tcip_X`, llvm.rs), which the same module can have, and
+                    // opt refuses a module that has a name twice (deusex-web issue 2965).
+                    let mut s = String::from("tcig");
                     for pc in pcs {
                         let _ = write!(s, "_{pc:x}");
                     }

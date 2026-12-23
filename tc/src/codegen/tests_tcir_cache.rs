@@ -903,7 +903,7 @@ fn profiled_ir_dispatch() {
     .into();
     let shims = plan.bind_profile(&entries, &hints, |a| matches!(a, 0x1000 | 0x3000));
     assert_eq!(shims.len(), 1);
-    assert_eq!(shims[&vec![0x3000, 0x1000]], "tcip_3000_1000");
+    assert_eq!(shims[&vec![0x3000, 0x1000]], "tcig_3000_1000");
     let ordinary: std::collections::HashMap<_, _> = modules(
         &entries,
         &resolve,
@@ -912,7 +912,7 @@ fn profiled_ir_dispatch() {
     .collect();
     for (name, ll) in modules(&entries, &resolve, plan) {
         if name == "t_4000.ll" || name == "t_5000.ll" {
-            assert!(ll.contains("call i32 @tcip_3000_1000(ptr %st, i32"));
+            assert!(ll.contains("call i32 @tcig_3000_1000(ptr %st, i32"));
             assert!(!ll.contains("call i32 @tcir_dispatch("));
             assert!(ordinary[&name].contains("call i32 @tcir_dispatch("));
         } else {
