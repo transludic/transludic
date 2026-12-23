@@ -236,6 +236,7 @@ struct Lx<'a> {
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
     grow: Option<B>,
+    grow_flags: &'a mut HashMap<String, (String, String)>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
     self_loop: Option<recurrence::SelfLoop>,
@@ -1646,6 +1647,17 @@ impl Lx<'_> {
                     } else {
                         self.val(*y)
                     };
+                    if self.grow.is_some()
+                        && *bo == Bin::Or
+                        && self.fast.is_empty()
+                        && self.copy_flags.is_none()
+                        && let Op::Bin(Bin::And, raw, mask) = b.ops[*x as usize]
+                        && matches!(b.ops[raw as usize], Op::Param(P_FLAGS))
+                        && matches!(b.ops[mask as usize], Op::Const(m) if m == !division::ARITHMETIC_FLAGS)
+                    {
+                        self.grow_flags
+                            .insert(me.clone(), (self.val(raw), y.clone()));
+                    }
                     let x = if high_eax {
                         "%e0".to_owned()
                     } else {
@@ -3758,6 +3770,33 @@ fn append_guards(r: &Region) -> HashMap<usize, B> {
     guards
 }
 
+/// Both capacity failures can pack EFLAGS for the same call. LLVM
+/// hoists the common mask onto the successful path. Merge the unmasked
+/// word and the new bits separately, then pack them at the slow join.
+/// Every incoming SSA name must have the same proven decomposition.
+fn grow_flag_phi(
+    out: &mut String,
+    bi: usize,
+    inc: &[(String, Vec<String>)],
+    parts: &HashMap<String, (String, String)>,
+) -> Option<()> {
+    let mut saved = Vec::new();
+    let mut bits = Vec::new();
+    for (label, args) in inc {
+        let (raw, set) = parts.get(&args[P_FLAGS as usize])?;
+        saved.push(format!("[ {raw}, %{label} ]"));
+        bits.push(format!("[ {set}, %{label} ]"));
+    }
+    let _ = writeln!(
+        out,
+        "  %b{bi}_old = phi i32 {}\n  %b{bi}_bits = phi i32 {}\n  %b{bi}_keep = and i32 %b{bi}_old, {}\n  %b{bi}_p{P_FLAGS} = or i32 %b{bi}_keep, %b{bi}_bits",
+        saved.join(", "),
+        bits.join(", "),
+        !division::ARITHMETIC_FLAGS as i32
+    );
+    Some(())
+}
+
 fn advances_cursor(ops: &[Op]) -> bool {
     let mut cursor = None;
     for op in ops {
@@ -4741,6 +4780,7 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
     };
+    let mut grow_flags = HashMap::new();
     let append = match mode {
         EntryMode::Fixed(..) | EntryMode::Primary(_) => append_guards(r),
         _ => HashMap::new(),
@@ -4840,6 +4880,7 @@ windows:"#,
             move_loop,
             lookup_loop,
             grow: append.get(&bi).copied(),
+            grow_flags: &mut grow_flags,
             tail,
             self_loop,
             div_merges: &mut div_merges,
@@ -5023,6 +5064,14 @@ windows:"#,
                 && let Some(plan) = late.get(&bi)
             {
                 plan.emit(out, bi, inc, cold_flags.is_empty());
+                continue;
+            }
+            if k == P_FLAGS as usize
+                && wide.is_none()
+                && inc.len() > 1
+                && !grow_flags.is_empty()
+                && grow_flag_phi(out, bi, inc, &grow_flags).is_some()
+            {
                 continue;
             }
             if inc.is_empty() {

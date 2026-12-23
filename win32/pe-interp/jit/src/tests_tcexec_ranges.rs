@@ -1863,6 +1863,9 @@ fn append_growth_hint() {
             a.ret()
         });
         let callee = case("expand capacity", |a| {
+            // Keep the incoming flags observable on both failure edges.
+            a.pushfd()?;
+            a.pop(dword_ptr(DATA + 32))?;
             a.mov(edi, DATA + 64)?;
             a.mov(edx, DATA + 256)?;
             a.ret()
@@ -1876,9 +1879,10 @@ fn append_growth_hint() {
                 prep: &|k, ctx| {
                     ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 6 };
                     ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::DF;
                     ctx.cpu.regs.edi = if k % 4 == 0 { 0 } else { DATA + 64 };
                     ctx.cpu.regs.esi = DATA + 64;
-                    ctx.cpu.regs.edx = DATA + [256, 64, 80, 256][k % 4];
+                    ctx.cpu.regs.edx = DATA + [256, 64, 80, 63][k % 4];
                     ctx.memory.write::<u32>(DATA, 25);
                     ctx.memory.write::<u32>(DATA + 24, DATA + 64);
                 },
@@ -1891,6 +1895,7 @@ fn append_growth_hint() {
                     if step == 8 { 2 } else { 0 }
                 );
                 assert_eq!(ll.contains("!18 = "), step == 8);
+                assert_eq!(ll.contains("_keep = and i32"), step == 8);
             },
         );
     }
