@@ -4,7 +4,7 @@ Three engines beat main Rust over the measured runs. Quake assembly has the larg
 
 Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
-The [paired trials and hot-function comparisons](tcir-gaps/recent-codegen.md) isolate later changes.
+The [hot-loop comparisons](tcir-gaps/hot-loop-comparisons.md) and [earlier paired trials](tcir-gaps/recent-codegen.md) isolate individual changes.
 
 ## Full sweep at eeb5a9cb8 with engines at 37330ce33
 
