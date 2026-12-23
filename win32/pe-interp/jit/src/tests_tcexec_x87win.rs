@@ -1381,12 +1381,14 @@ fn tc_balanced_x87_registers() {
         a.fxch(st0, st1)?;
         a.faddp(st1, st0)?;
         a.fst(qword_ptr(edi + 16))?;
+        a.fadd(qword_ptr(edi + 16))?;
+        a.fst(qword_ptr(edi + 24))?;
         a.fld(dword_ptr(esi + 8))?;
         a.fst(st1)?;
         a.faddp(st1, st0)?;
         a.fstp(dword_ptr(edi + 8))?;
         a.add(esi, 4)?;
-        a.dec(ecx)?;
+        a.sub(ecx, 2)?;
         a.jnz(again)?;
         a.xor(eax, eax)?;
         a.ret()
@@ -1397,7 +1399,7 @@ fn tc_balanced_x87_registers() {
         18,
         &Hooks {
             prep: &|k, ctx| {
-                ctx.cpu.regs.ecx = [1, 5][k % 2];
+                ctx.cpu.regs.ecx = [2, 10][k % 2];
                 ctx.cpu.regs.ebx = 3;
                 ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 2 % 3];
                 ctx.cpu.fpu.st_top = [8, 3, 0][k / 6];
@@ -1411,6 +1413,8 @@ fn tc_balanced_x87_registers() {
         false,
         |ll| {
             assert!(ll.contains("x87loop"));
+            assert!(ll.contains("stream5fits = icmp ule i64"));
+            assert!(ll.contains("_base5, i64 24"));
             assert!(ll.contains("_p1fast = phi i32"));
         },
     );

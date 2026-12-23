@@ -359,20 +359,38 @@ impl Lx<'_> {
         let bi = self.bi;
         let block = &self.r.blocks[bi];
         let ops = &block.ops;
-        let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
-            return None;
-        };
-        let (counter, -1) = displacement(ops, next)? else {
-            return None;
-        };
-        if !matches!(ops[zero as usize], Op::Const(0)) || back.args[counter as usize] != next {
-            return None;
+        let counted = (|| {
+            let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
+                return None;
+            };
+            let (counter, -1) = displacement(ops, next)? else {
+                return None;
+            };
+            (matches!(ops[zero as usize], Op::Const(0)) && back.args[counter as usize] == next)
+                .then_some(counter)
+        })();
+        let mut streams = BTreeMap::new();
+        if counted.is_some() {
+            streams = advancing(block, back, 4);
         }
-        let streams = advancing(block, back, 4);
+        // A stationary base, e.g. the stack pointer for local spills,
+        // needs no trip-count proof. Guard once for all iterations.
+        for (k, (lo, hi, _)) in ranges(block) {
+            if displacement(ops, back.args[k as usize]) == Some((k, 0)) {
+                streams.insert(
+                    k,
+                    Span {
+                        lo: lo.min(0),
+                        hi: hi.max(0),
+                        stride: 0,
+                    },
+                );
+            }
+        }
         if streams.is_empty() {
             return None;
         }
-        let count = format!("%b{bi}_p{counter}");
+        let count = counted.map_or_else(|| "1".to_string(), |k| format!("%b{bi}_p{k}"));
         let ok = self.stream_check(id, &streams, &count, None);
         for &k in streams.keys() {
             self.linear_bases |= 1 << k;
