@@ -246,6 +246,11 @@ fn tc_x87_window_comparison_leaf() {
             assert!(hot.contains("fcmp ult double"));
             assert!(hot.contains("fcmp ueq double"));
             assert!(hot.contains("fcmp olt double"));
+            // No conditional reload here. Compare the raw memory operand.
+            assert!(
+                hot.lines()
+                    .any(|l| l.contains("fcmp olt double") && l.ends_with("src"))
+            );
             assert!(!hot.contains("%pc_rc"));
             assert_eq!(windows(hot), 0);
             assert_eq!(windows(cold), 1);
@@ -593,6 +598,57 @@ fn tc_x87_window_status() {
             assert!(hot.contains("fcmp olt double"));
             assert_eq!(windows(hot), 0);
             assert_eq!(windows(ll), 3);
+        },
+    );
+}
+
+#[test]
+fn tc_x87_window_compare_reload() {
+    let (name, body) = case("ordered maximum keeps the first operand on a tie", |a| {
+        let mut skip = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fcom(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 5)?;
+        a.jp(skip)?;
+        a.fstp(st0)?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.set_label(&mut skip)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff8_1111_2222_3333,
+        (-0.0f64).to_bits(),
+        0,
+        1,
+        (-1.0f64).to_bits(),
+        1.0f64.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::INFINITY.to_bits(),
+    ];
+    check_ir(
+        "tc_x87_window_compare_reload",
+        vec![fun(&name, body, vec![])],
+        values.len() * values.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.memory.write::<u64>(DATA, values[k / values.len()]);
+                ctx.memory.write::<u64>(DATA + 8, values[k % values.len()]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(
+                hot.lines()
+                    .any(|l| l.contains("fcmp olt double") && l.ends_with("quiet"))
+            );
+            assert_eq!(windows(hot), 0);
         },
     );
 }

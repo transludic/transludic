@@ -1764,6 +1764,33 @@ entry:
         format!("{me}quiet")
     }
 
+    /// FCOM m64 followed by a conditional FSTP ST(0), FLD m64 often
+    /// implements a min/max reduction. This is only a cost hint. Keep
+    /// both loads and let LLVM prove whether it can reuse the value.
+    fn compare_reload(&self, addr: V) -> bool {
+        let ops = &self.r.blocks[self.bi].ops;
+        let [
+            ..,
+            Op::BrIf(_, Target::Block(yes)),
+            Op::Br(Target::Block(no)),
+        ] = &ops[..]
+        else {
+            return false;
+        };
+        let Some(base) = ranges::displacement(ops, addr) else {
+            return false;
+        };
+        [yes, no].iter().any(|edge| {
+            let next = &self.r.blocks[edge.to as usize].ops;
+            let mut seq = next.iter().filter(|op| {
+                !matches!(op, Op::Param(_) | Op::Const(_) | Op::Bin(..))
+            });
+            matches!(seq.next(), Some(Op::X87(X87::SetSt(0))))
+                && matches!(seq.next(), Some(Op::X87(X87::Pop)))
+                && matches!(seq.next(), Some(Op::X87(X87::LoadF64(a))) if ranges::displacement(next, *a) == Some(base))
+        })
+    }
+
     /// FSCALE multiplies ST(0) by 2^trunc(ST(1)). For a normal
     /// factor its bits are exactly the biased exponent. Keep both
     /// NaN inputs and exceptional factors in the shared runtime helper.
@@ -2003,6 +2030,17 @@ entry:
                 };
                 let a = st.get(self, 0);
                 let b = self.fast_src(st, src, me, i);
+                // Quieting cannot change a comparison outcome, including
+                // unordered. Match the FLD value so the ordered comparison
+                // and select can become a single MAXSD or MINSD.
+                let b = if let FSrc::Mem64(addr) = src
+                    && !self.fixed_tops.is_empty()
+                    && self.compare_reload(addr)
+                {
+                    self.quiet64(me, &b)
+                } else {
+                    b
+                };
                 // Keep lt/eq ordered for predicate and flag_update. The
                 // final unordered select overrides both packed results,
                 // so use the hardware carry and zero tests for those.
