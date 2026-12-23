@@ -427,6 +427,29 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
     if !looped {
         return vec![];
     }
+    // When a single indirect site owns all private copies, an ordinary
+    // integer callback can borrow the mask too. These bodies retain
+    // their real depth. Their only possible observers are direct calls
+    // through normal shims, which clear the mask before any transfer.
+    // The cold resume dispatcher omits these larger copies.
+    if sites.len() == 1
+        && !r.split
+        && vec_mask(r) == 0
+        && let Some(bodies) = sites.values().next()
+        && bodies.len() == leaves.len()
+        && bodies.iter().all(|l| {
+            object_callback(l).is_some()
+                && l.blocks
+                    .iter()
+                    .flat_map(|b| &b.ops)
+                    .any(|op| matches!(op, Op::BrIf(..)))
+                && !leaf::inline_return(l)
+                && !leaf::guarded(l)
+                && !leaf::guarded_regs(l, leaves)
+        })
+    {
+        return bodies.iter().map(|l| l.pc).collect();
+    }
     // A guarded callback can borrow its caller's mask when the
     // private copy has exactly one possible call out. Keep every
     // resume entry on the same signature as the primary path.

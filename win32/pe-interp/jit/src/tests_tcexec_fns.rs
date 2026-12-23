@@ -8127,6 +8127,19 @@ fn tc_callback_loop_entries() {
 
 #[test]
 fn tc_installed_callback() {
+    check_installed_callback(false);
+}
+
+#[test]
+fn tc_cached_object_callback() {
+    check_installed_callback(true);
+}
+
+fn check_installed_callback(conditional: bool) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static PROBES: AtomicU32 = AtomicU32::new(0);
+    // Occupies the same runtime slot as TARGET.
+    const COLLIDE: u32 = 0x2c6d;
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
     const CHILD: u32 = TARGET + SPAN;
@@ -8145,6 +8158,10 @@ fn tc_installed_callback() {
         let pc = ctx.pop32();
         match ctx.cpu.regs.edx {
             1 => DATA,
+            5 => {
+                ctx.lookup_func(COLLIDE).unwrap();
+                pc
+            }
             2 => {
                 ctx.func_cache.fill((0, None));
                 ctx.funcs = &[(TARGET, rebound), (CHILD, child)];
@@ -8154,33 +8171,54 @@ fn tc_installed_callback() {
         }
     }
     unsafe extern "C" fn cached(st: *mut u8) -> u32 {
+        PROBES.fetch_add(1, Relaxed);
         unsafe { runtime::tcir::cached_leaf(st, TARGET, slow) }
     }
+    let caller = b(|a| {
+        let mut again = a.create_label();
+        a.set_label(&mut again)?;
+        // The CALL overwrites this comparison's memory input.
+        let mut invoke = a.create_label();
+        a.cmp(dword_ptr(esp - 4), 7)?;
+        a.jne(invoke)?;
+        a.stc()?;
+        a.set_label(&mut invoke)?;
+        a.call(dword_ptr(esi + 12))?;
+        a.add(ebx, -1)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let body = b(move |a| {
+        if conditional {
+            // Neither the public nor the private copy qualifies
+            // as a one-call guarded leaf. Keep the real depth.
+            let mut call = a.create_label();
+            let mut second = a.create_label();
+            a.cmp(edx, 4)?;
+            a.jne(call)?;
+            a.inc(eax)?;
+            a.ret()?;
+            a.set_label(&mut call)?;
+            a.test(edx, edx)?;
+            a.jz(second)?;
+            a.call(CHILD as u64)?;
+            a.ret()?;
+            a.set_label(&mut second)?;
+        }
+        a.call(CHILD as u64)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(TARGET, slow), (CHILD, child), (COLLIDE, rebound)],
+    );
     let mut regions = [
-        lower_leaf(
-            CODE,
-            b(|a| {
-                let mut again = a.create_label();
-                a.set_label(&mut again)?;
-                // The CALL overwrites this comparison's memory input.
-                let mut invoke = a.create_label();
-                a.cmp(dword_ptr(esp - 4), 7)?;
-                a.jne(invoke)?;
-                a.stc()?;
-                a.set_label(&mut invoke)?;
-                a.call(dword_ptr(esi + 12))?;
-                a.add(ebx, -1)?;
-                a.jnz(again)?;
-                a.ret()
-            }),
-        ),
-        lower_leaf(
-            TARGET,
-            b(|a| {
-                a.call(CHILD as u64)?;
-                a.ret()
-            }),
-        ),
+        install_leaf(&mut ctx, CODE, caller),
+        install_leaf(&mut ctx, TARGET, body),
         lower_leaf(
             INIT,
             b(|a| {
@@ -8197,7 +8235,14 @@ fn tc_installed_callback() {
     let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
     assert!(ll.contains("call i32 @tcic_1200("));
     assert!(ll.contains("call i32 @tcc_1400("));
-    assert!(!ll.contains("%checked = alloca"));
+    assert_eq!(ll.contains("%checked = alloca"), conditional);
+    assert_eq!(ll.contains("@t_1200(ptr %st, ptr %checked"), conditional);
+    if conditional {
+        let mut split = regions[0].clone();
+        split.split = true;
+        let resume = llvm::module_tc_linked(&split, &by_pc, &resolve, false, &plan).0;
+        assert!(!resume.contains("%checked = alloca"));
+    }
     assert!(ll.contains("_saved = phi i32"));
     assert!(ll.contains("_cold0_late"));
     regions[1].split = true;
@@ -8215,14 +8260,18 @@ fn tc_installed_callback() {
     let Some(m) = load(&ll, &glue, "tc_installed_callback", &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(
-        CPU::default(),
-        0,
-        0,
-        Memory::leak_new(1 << 20),
-        &[],
-        &[(TARGET, slow), (CHILD, child)],
-    );
+    if conditional {
+        // Positive hits can skip the probe, never the depth check.
+        unsafe { *m.limit = 3 };
+        PROBES.store(0, Relaxed);
+        assert!(!check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+            ctx.lookup_func(TARGET).unwrap();
+            ctx.cpu.regs.ebx = 3;
+            ctx.cpu.regs.edx = 4;
+            ctx.memory.write::<u32>(DATA + 12, TARGET);
+        }));
+        assert_eq!(PROBES.load(Relaxed), 1);
+    }
     let funcs = ctx.funcs;
     // Cold dispatch fills the cache. A hit sees a real callback frame.
     // Rebinding inside a nested call must be visible on the next iteration.
@@ -8231,6 +8280,7 @@ fn tc_installed_callback() {
         (true, 0, 3, DONE, 6, STACK + 4),
         (true, 2, 3, DONE, 1003, STACK + 4),
         (true, 1, 3, DATA, 3, STACK - 4),
+        (true, 5, 3, DONE, 103, STACK + 4),
         (true, 0, 2, TARGET, 0, STACK - 4),
         (true, 3, 2, TARGET, 0, STACK - 4),
     ] {
@@ -8249,7 +8299,9 @@ fn tc_installed_callback() {
         ctx.memory.write::<u32>(DATA + 12, TARGET);
         ctx.memory
             .write::<u32>(STACK - 4, if mode == 3 { 7 } else { 0 });
+        PROBES.store(0, Relaxed);
         let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        assert_eq!(PROBES.load(Relaxed), if target == DONE { 2 } else { 1 });
         assert_eq!(
             (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
             (target, amount, expected_sp)

@@ -4426,8 +4426,11 @@ fn emit_with<'a>(
         _ => None,
     };
     let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
-    let borrowed_check = guarded_regs && links.reusable.contains(&r.pc);
-    let (params, regs) = if borrowed_check {
+    let borrowed_check = links.reusable.contains(&r.pc)
+        && (guarded_regs || callback_body && !leaf::eligible(r));
+    let (params, regs) = if borrowed_check && !guarded_regs {
+        ("ptr %st, ptr %checked", "%st")
+    } else if borrowed_check {
         ("ptr %st, ptr %leaf_regs, ptr %checked", "%leaf_regs")
     } else if guarded_regs {
         ("ptr %st, ptr %leaf_regs", "%leaf_regs")

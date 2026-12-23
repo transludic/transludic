@@ -1097,6 +1097,9 @@ impl Lx<'_> {
             } else {
                 format!("ptr %st, ptr {regs}")
             }
+        } else if !leaf && self.reusable.contains(&pc) {
+            debug_assert!(!self.private_regs && self.indirect.iter().any(|l| l.pc == pc));
+            "ptr %st, ptr %checked".into()
         } else {
             format!("ptr {regs}")
         };
