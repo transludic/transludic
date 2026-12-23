@@ -2693,8 +2693,15 @@ impl<'a> CodeGen<'a> {
             // eflags pushed, and restores the flags itself (runtime::dos).
             // A far return in a flat DOS program (Watcom's _chain_intr jumps to the previous
             // interrupt handler with one): the code selector is popped and ignored, as every
-            // selector is flat.
+            // selector is flat. With a 66 prefix (retfw) ip and cs are words, 4 bytes in all,
+            // and eip is ip zero-extended (Intel SDM vol. 2B RET; runtime interp_isa.rs Retf).
             FlowControl::Return if m == Mnemonic::Retf && self.module.is_flat_dos() => {
+                let ip = match last.iced.code() {
+                    iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16 => {
+                        "mem.read::<u16>(regs.esp) as u32"
+                    }
+                    _ => "pop32(&mut regs, &mem)",
+                };
                 let n = if last.iced.op_count() == 1 {
                     last.iced.immediate16() as u32
                 } else {
@@ -2704,7 +2711,7 @@ impl<'a> CodeGen<'a> {
                     self.line(Self::fpu_to_ctx(d));
                 }
                 self.line(format!(
-                    "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({}); \
+                    "let ret = {ip}; regs.esp = regs.esp.wrapping_add({}); \
                      {spill} {spill_df} return ret;",
                     4 + n
                 ));

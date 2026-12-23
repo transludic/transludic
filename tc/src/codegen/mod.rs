@@ -50,6 +50,8 @@ mod tests_plain_locks;
 #[cfg(test)]
 mod tests_realmode;
 #[cfg(test)]
+mod tests_retfw;
+#[cfg(test)]
 mod tests_smc;
 #[cfg(test)]
 mod tests_smcflow;
