@@ -87,18 +87,22 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
     SPAN_HI.fetch_max(dst.saturating_add(len), Ordering::Release);
 }
 
+#[inline]
+fn touches_span(dst: u32, len: u32) -> bool {
+    len != 0
+        && dst.wrapping_add(len) > SPAN_LO.load(Ordering::Acquire)
+        && dst < SPAN_HI.load(Ordering::Acquire)
+}
+
 /// Something other than code was copied over `len` bytes at `dst`: a copy record there may be
 /// stale (issue 905). It is kept but compared again at its next dispatch (copied_code), which
 /// hands it to the interpreter if its bytes no longer match the original's: a program that
 /// patches an address into copied code (rep movsd of a few bytes) keeps running.
 #[inline]
 fn recheck(dst: u32, len: u32) {
-    let end = dst.wrapping_add(len);
-    if len == 0 || end <= SPAN_LO.load(Ordering::Acquire) || dst >= SPAN_HI.load(Ordering::Acquire)
-    {
-        return;
+    if touches_span(dst, len) {
+        recheck_overlaps(dst, dst.wrapping_add(len));
     }
-    recheck_overlaps(dst, end);
 }
 
 #[cold]
@@ -146,6 +150,20 @@ impl Context {
         Some(c.src.wrapping_add(pc.wrapping_sub(c.dst)))
     }
 
+    #[inline]
+    fn data_page(&self, src: u32) -> bool {
+        CODE_PAGES.get().is_some_and(|pages| {
+            pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src)
+        })
+    }
+
+    /// True only when a completed copy requires no bookkeeping. The
+    /// destination span must be read after the bytes have landed.
+    #[inline]
+    pub(crate) fn untracked_copy(&self, dst: u32, len: u32, src: u32) -> bool {
+        self.data_page(src) && !touches_span(dst, len)
+    }
+
     /// `rep movs` copying `len` bytes from `src` to `dst`: record the copy if `src` is the
     /// entry of a translated function.
     #[inline]
@@ -153,10 +171,7 @@ impl Context {
         if len == 0 {
             return;
         }
-        if let Some(pages) = CODE_PAGES.get()
-            && pages.table == self.funcs.as_ptr() as usize
-            && !pages.has_code(src)
-        {
+        if self.data_page(src) {
             recheck(dst, len);
             return;
         }

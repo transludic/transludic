@@ -1476,6 +1476,13 @@ impl Lx<'_> {
     /// generic targets that lower memmove to scalar copies. Commit state
     /// first so a fault handler sees the pre-instruction CPU.
     fn small_movsd(&mut self, state: &[V; NP], count: u32, me: &str) {
+        // A whole number of 16-byte vectors has a dedicated runtime
+        // entry with a constant extent and no size dispatch.
+        if matches!(count, 4 | 8 | 12 | 16) {
+            self.declare(format!("declare void @tcir_movsd_{count}(ptr)"));
+            let _ = writeln!(self.body, "  call void @tcir_movsd_{count}(ptr %st)");
+            return;
+        }
         let src = self.val(state[4]);
         let dst = self.val(state[5]);
         let fast = self.fresh("copy");
