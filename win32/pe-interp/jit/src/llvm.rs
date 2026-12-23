@@ -206,6 +206,7 @@ struct Lx<'a> {
     forward_arithmetic: bool,
     native_sse: bool,
     native_stores: bool,
+    fraction: bool,
     native_updates: bool,
     native_pairs: bool,
     native_sqrt: usize,
@@ -3729,6 +3730,18 @@ fn module_tc_inner(
                 leaves,
                 links,
             );
+            if plan.fraction {
+                emit_with(
+                    &mut s,
+                    expanded.as_ref().unwrap_or(r),
+                    Some(resolve),
+                    &mut decls,
+                    EntryMode::Fraction(&plan, r.blocks.len()),
+                    native_sse,
+                    leaves,
+                    links,
+                );
+            }
             if plan.directed {
                 for precision in [x87win::Precision::Double, x87win::Precision::Single] {
                     emit_with(
@@ -4292,6 +4305,8 @@ enum EntryMode<'a> {
     /// Original blocks use the x87 plan. Added epilogues are pure integer code.
     Fixed(&'a x87win::Fixed, usize),
     Directed(&'a x87win::Fixed, x87win::Precision),
+    /// Bounded, truncating conversion followed by its exact residual.
+    Fraction(&'a x87win::Fixed, usize),
     Primary(usize),
     Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
@@ -4811,6 +4826,13 @@ fn emit_with<'a>(
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Fraction(plan, _) = mode {
+        let b = plan.entry;
+        let _ = writeln!(
+            entry,
+            "  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  %slot = zext i32 %top to i64\n  %origin = getelementptr double, ptr %vst, i64 %slot\n  br label %b{b}"
+        );
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if let EntryMode::Directed(plan, _) = mode {
         let b = plan.entry;
         // Only the guarded primary entry reaches this copy. A failed math
@@ -4843,6 +4865,31 @@ fn emit_with<'a>(
             )
         };
         let mut directed = String::new();
+        if plan.fraction && links.loop_primary != Some(r.pc) {
+            // Keep arbitrary dispatch and invalid TOP away from %origin.
+            // Check the value before the first guest access. This copy
+            // commits stores and cannot restart on an arithmetic miss.
+            let dead = if guarded_return { "%dead_return" } else { "-1" };
+            let _ = writeln!(
+                directed,
+                r#"  %chop = icmp eq i32 %pc_rc, 3584
+  %eligible = and i1 %initial, %chop
+  br i1 %eligible, label %bound, label %windows
+bound:
+  %input = load double, ptr %origin, align 8, !tbaa !2
+  %magnitude = call double @llvm.fabs.f64(double %input)
+  %small = fcmp olt double %magnitude, 0x4330000000000000
+  %fraction_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  %serial = icmp eq i8 %fraction_parallel, 0
+  %use = and i1 %small, %serial
+  br i1 %use, label %fraction, label %windows, !prof !5
+fraction:
+  %result = tail call i64 @t_{:x}_fraction({params}, ptr %mem, i32 %pc_in, i64 {dead})
+  ret i64 %result
+windows:"#,
+                r.pc
+            );
+        }
         if plan.directed {
             // The control-free comparison and transfer entries do not
             // define the %cw and %initial operands consumed below.
@@ -5160,7 +5207,8 @@ windows:"#,
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,
-            private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            private_return: matches!(mode,
+                EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) if (n..epilogue_end).contains(&bi)),
             repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),
             loop_eax: match mode {
                 EntryMode::Fixed(plan, _) => plan.loop_eax(r, bi),
@@ -5203,6 +5251,7 @@ windows:"#,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
+            fraction: matches!(mode, EntryMode::Fraction(..)),
             native_stores: native_sse && x87win::store_chain(ops, bi),
             native_pairs: false,
             native_updates: native_sse
@@ -5278,8 +5327,8 @@ windows:"#,
                 recurrence.as_ref().unwrap().emit(&mut lx, c);
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
-            EntryMode::Fixed(..) if lx.private_return => lx.ops(0..ops.len(), None),
-            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, None),
+            _ if lx.private_return => lx.ops(0..ops.len(), None),
+            EntryMode::Fixed(plan, _) | EntryMode::Fraction(plan, _) => lx.fixed_block(plan, None),
             EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
             EntryMode::Exact
                 if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
@@ -5325,6 +5374,10 @@ windows:"#,
     }
     let head = match (tc.is_some(), &mode) {
         (true, _) if values.is_some() => values.unwrap().head(true),
+        (true, EntryMode::Fraction(..)) => format!(
+            "define internal i64 @t_{:x}_fraction({params}, ptr %mem, i32 %pc_in, i64 %dead_return) noinline {{",
+            r.pc
+        ),
         (true, EntryMode::Directed(_, precision)) => format!(
             "define internal i64 @t_{:x}_pc{}(ptr %st, ptr %mem, i32 %pc_in) {{",
             r.pc,

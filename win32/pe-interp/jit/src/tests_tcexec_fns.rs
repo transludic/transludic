@@ -11316,6 +11316,133 @@ fn tc_x87_divisor_eligibility() {
 }
 
 #[test]
+fn tc_x87_fraction_leaf() {
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let r = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut subtract = a.create_label();
+            let mut skip = a.create_label();
+            let mut store = a.create_label();
+            a.fld(st0)?;
+            a.fst(dword_ptr(edi + 8))?;
+            a.fistp(qword_ptr(edi))?;
+            a.fild(qword_ptr(edi))?;
+            a.test(eax, eax)?;
+            a.jz(skip)?;
+            a.set_label(&mut subtract)?;
+            a.fsubp(st1, st0)?;
+            a.jmp(store)?;
+            a.set_label(&mut skip)?;
+            a.test(edx, edx)?;
+            a.js(subtract)?;
+            a.fstp(dword_ptr(edi + 12))?;
+            a.set_label(&mut store)?;
+            a.fstp(dword_ptr(edi + 16))?;
+            a.ret()
+        }),
+    );
+    let emit =
+        |r: &ir::Region, exact, native| llvm::module_tc_target(&[r], &|_| None, exact, native);
+    let marker = "_fraction(";
+    assert!(!emit(&r, true, false).contains(marker));
+    for change in 0..3 {
+        let mut reject = r.clone();
+        for op in reject.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+            match op {
+                ir::Op::X87(ir::X87::PushI64(lo, hi)) if change == 0 => *lo = *hi,
+                ir::Op::X87(ir::X87::Arith(op, _, _)) if change == 1 => {
+                    *op = ir::FOp::Add;
+                }
+                ir::Op::X87(ir::X87::Arith(_, d, _)) if change == 2 => *d = 0,
+                _ => {}
+            }
+        }
+        assert!(!emit(&reject, false, false).contains(marker));
+    }
+    let side = r.blocks[1].pc;
+    for native in [false, true]
+        .into_iter()
+        .filter(|n| !n || cfg!(target_arch = "x86_64"))
+    {
+        let ll = emit(&r, false, native);
+        assert!(ll.contains(marker), "{:?}", r.blocks[0].ops);
+        assert!(
+            crate::tests_tcexec_parallel::sites(&ll)
+                .iter()
+                .any(|s| s.kind == "fraction")
+        );
+        let ll = ll.replace("fraction:\n", "fraction:\n  call void @tcir_spin()\n");
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_x87_fraction_leaf",
+            &[CODE],
+        ) else {
+            return;
+        };
+        let limit = (1u64 << 52) as f64;
+        for pc24 in [false, true] {
+            let _scope = crate::tests_exec::pc_scope(pc24);
+            unsafe { *m.pc_force = runtime::x87_pc_force() };
+            for (i, x) in [
+                0.0,
+                -0.0,
+                -f64::from_bits(1),
+                1.0e-40,
+                -0.5,
+                0.5,
+                -7.75,
+                6.999999999,
+                limit - 0.5,
+                -limit,
+                limit,
+                1.0e20,
+                f64::INFINITY,
+                f64::NAN,
+                f64::from_bits(0x7ff0_0000_0000_0001),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for cw in [0x0c7f, 0x0e7f, 0x0f7f, 0x027f, 0x0a7f] {
+                    for (entry, parallel, top) in [
+                        (CODE, 0, 7),
+                        (CODE, 0, 1),
+                        (CODE, 1, 4),
+                        (CODE, 0, 0),
+                        (side, 0, 4),
+                    ] {
+                        unsafe {
+                            *m.parallel = parallel;
+                            *m.spins = 0;
+                        }
+                        assert!(!check_linked_call(&mut ctx, &m, entry, DONE, |ctx| {
+                            ctx.cpu.regs.eax = ((i + top / 2) & 1) as u32;
+                            ctx.cpu.regs.edx = (i as u32) << 30;
+                            ctx.cpu.fpu.control = cw;
+                            ctx.cpu.fpu.st_top = top;
+                            ctx.cpu.fpu.st[top] = x;
+                            if entry == side {
+                                ctx.cpu.fpu.st[top + 1] = -2.5;
+                            }
+                        }));
+                        let fast = entry == CODE
+                            && top != 0
+                            && parallel == 0
+                            && x.abs() < limit
+                            && (cw | runtime::x87_pc_force()) & 0xe00 == 0xe00;
+                        assert_eq!(unsafe { *m.spins }, u32::from(fast));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_x87_aligned_leaf_frame() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;

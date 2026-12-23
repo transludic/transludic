@@ -81,6 +81,10 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
+                    if mode == "%fraction_parallel" {
+                        assert_eq!((serial, parallel), ("fraction", "windows"));
+                        break ("fraction", serial.to_string(), parallel.to_string());
+                    }
                     if matches!(
                         mode,
                         "%ext_parallel" | "%dot_parallel" | "%aligned_parallel"

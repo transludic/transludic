@@ -1006,6 +1006,7 @@ impl Window {
 pub(super) struct Fixed {
     pub entry: usize,
     pub directed: bool,
+    pub fraction: bool,
     /// Small comparison leaves use slots relative to the incoming TOP.
     pub comparison: bool,
     /// Skip the control-word guard for calls surrounded by transfers.
@@ -1347,6 +1348,68 @@ fn integer_spin_suffix(r: &Region, i: usize) -> bool {
     })
 }
 
+/// A leaf can extract the fractional part by subtracting its own
+/// FISTP/FILD integer. Require the two actual SSA halves, never infer
+/// that a read from the same guest address returns what was stored.
+/// At entry to the guarded copy, x is finite and |x| < 2^52. With
+/// RC=chop, FILD returns trunc(x) exactly. For |x| < 1 it is zero.
+/// Otherwise x and trunc(x) differ in magnitude by at most a factor
+/// of two, so their subtraction is exact by Sterbenz's lemma. Exact
+/// cancellation has the same zero sign under nearest and chop.
+fn fraction_leaf(r: &Region, entry: usize, tops: &[i32]) -> bool {
+    let mut subtract = false;
+    for (bi, b) in r.blocks.iter().enumerate() {
+        // Original slot 0 holds x. The entry block forms trunc(x)
+        // in slot -1 before any branch. All later blocks can only
+        // pop slots or consume that pair in one subtraction and pop.
+        let mut top = tops[bi];
+        let mut ready = bi != entry;
+        let mut lo = None;
+        let mut hi = None;
+        for (i, op) in b.ops.iter().enumerate() {
+            let Op::X87(x) = *op else {
+                if barrier(op) {
+                    let (Op::Br(t) | Op::BrIf(_, t)) = op else {
+                        return false;
+                    };
+                    // Block order need not be topological. Equal-depth
+                    // joins prevent cycles through a pop. Only entry
+                    // can push, so exclude all edges back to entry.
+                    if !ready
+                        || matches!(t, Target::Block(e) if e.to as usize == entry || e.poll.is_some())
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            };
+            match x {
+                X87::PushSt(0) if !ready && top == 0 => top -= 1,
+                X87::St0I64Lo if !ready && top <= 0 => lo = Some(i as V),
+                X87::St0I64Hi if !ready && top <= 0 => hi = Some(i as V),
+                X87::PushI64(a, h) if !ready && top == 0 && lo == Some(a) && hi == Some(h) => {
+                    top -= 1;
+                    ready = true;
+                }
+                X87::St0F32 => {}
+                X87::Pop => top += 1,
+                X87::Arith(FOp::Sub | FOp::SubR, 1, FSrc::St(0))
+                    if ready
+                        && top == -1
+                        && matches!(b.ops.get(i + 1), Some(Op::X87(X87::Pop))) =>
+                {
+                    subtract = true;
+                }
+                _ => return false,
+            }
+        }
+        if !ready {
+            return false;
+        }
+    }
+    subtract
+}
+
 fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
@@ -1646,7 +1709,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     {
         return None;
     }
-    let tops = tops.into_iter().collect::<Option<_>>()?;
+    let tops = tops.into_iter().collect::<Option<Vec<_>>>()?;
     Some(Fixed {
         // A call with a static stack plan checks TOP on return.
         // Only arithmetic additionally needs the control-word check.
@@ -1654,6 +1717,13 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         recursive,
         comparison,
         directed,
+        fraction: upper == 7
+            && resume.is_empty()
+            && !r.split
+            && r.blocks.len() <= 8
+            && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 512
+            && vec_mask(r) == TC_X87
+            && fraction_leaf(r, entry, &tops),
         entry,
         tops,
         nested_dot: if back_edge
@@ -3458,6 +3528,11 @@ entry:
             }
             return;
         }
+        let conversion = if self.fraction {
+            Some(Precision::DoubleChop)
+        } else {
+            st.directed
+        };
         match x {
             X87::LoadF64(a) => {
                 let v = self.fast_src(st, FSrc::Mem64(a), me, i);
@@ -3523,7 +3598,7 @@ entry:
             X87::St0F32 => {
                 let v = st.get(self, 0);
                 let _ = writeln!(self.body, "  {me}f = fptrunc double {v} to float");
-                if let Some(precision) = st.directed {
+                if let Some(precision) = conversion {
                     let ceil = precision.ceil();
                     // Handle overflow and the single subnormal range too.
                     // As in fpu_pc::f32_slow, correct an inexact cast by
@@ -3557,7 +3632,7 @@ entry:
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
                 let v = st.get(self, 0);
-                let input = if let Some(precision) = st.directed {
+                let input = if let Some(precision) = conversion {
                     IntInput::Directed(&v, precision)
                 } else {
                     IntInput::Nearest(&v)
