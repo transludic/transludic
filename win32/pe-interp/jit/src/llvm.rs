@@ -161,6 +161,7 @@ enum IntInput<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
+    caller: Option<&'a Region>,
     sites: Option<&'a indirect::Sites<'a>>,
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
@@ -3238,6 +3239,7 @@ pub fn module_tc_linked(
         }
     }
     let links = Links {
+        caller: (!counted).then_some(r),
         sites,
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
@@ -3473,6 +3475,9 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
+    }
+    if s.contains("!llvm.loop !16") {
+        s += "!16 = distinct !{!16, !17}\n!17 = !{!\"llvm.loop.unroll.full\"}\n";
     }
     if s.contains("!llvm.loop !10") {
         s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
@@ -4531,6 +4536,8 @@ windows:"#,
             EntryMode::Fixed(..) if lx.private_return => lx.ops(0..ops.len(), None),
             EntryMode::Fixed(plan, _) => lx.fixed_block(plan, None),
             EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
+            EntryMode::Exact
+                if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
             EntryMode::Windows if lx.balanced_loop().is_some() => {}
             EntryMode::Windows | EntryMode::OtherEntry
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>

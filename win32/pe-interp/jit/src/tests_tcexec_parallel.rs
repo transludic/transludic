@@ -89,6 +89,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("copy", "read", "done"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
+                        ("product", "linear", "ordered"),
                     ]
                     .into_iter()
                     .find(|(_, s, p)| {
@@ -140,6 +141,10 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
                     s.between(&s.serial, &end),
                     s.between(&s.parallel, &s.serial),
                 )
+            }
+            "product" => {
+                let copy = |l: &str| s.between(l, &format!("{l}done"));
+                (copy(&s.serial), copy(&s.parallel))
             }
             "x87" => {
                 let copy =

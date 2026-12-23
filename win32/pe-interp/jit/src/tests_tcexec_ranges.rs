@@ -357,6 +357,105 @@ fn counted_conditional_exchange() {
 }
 
 #[test]
+fn counted_private_products() {
+    use crate::tests_tcexec_fns::{CODE, SPAN, assemble, b, blocks_of};
+    use crate::{front, ir, llvm};
+
+    let lower = |at, body: &crate::tests_exec::Asm| {
+        let code = assemble(body, at, "counted_private_products");
+        let blocks = blocks_of(&code, at, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let (r, _) = front::tcfn::lower(&front::tcfn::form(at, &refs).unwrap());
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    let target = CODE + SPAN;
+    for (name, hint, step, gather) in [
+        ("word_product", 5, 0, false),
+        ("gathered_product", 5, 0, true),
+        ("word_gap", 5, 4, false),
+        ("long_product", 64, 0, false),
+    ] {
+        let caller = b(move |a| {
+            a.push(hint)?;
+            a.call(target as u64)?;
+            a.lea(esp, ptr(esp + 4))?;
+            a.ret()
+        });
+        let leaf = b(move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            // The argument is a hint only. EBX adjusts it before the loop.
+            a.add(ecx, ebx)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi))?;
+            if gather {
+                a.movzx(eax, al)?;
+                a.mov(eax, dword_ptr(edx + eax))?;
+            }
+            a.imul_2(eax, dword_ptr(esi + edi))?;
+            a.add(ebp, eax)?;
+            a.add(esi, 4)?;
+            if step != 0 {
+                a.add(edi, step)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let root = lower(CODE, &caller);
+        let body = lower(target, &leaf);
+        let (linked, _) = llvm::module_tc_linked(
+            &root,
+            &[(target, &body)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        );
+        let fast = step == 0 && hint == 5;
+        assert_eq!(copies(&linked, "product"), usize::from(fast));
+        assert_eq!(linked.contains("llvm.loop.unroll.full"), fast);
+        check_target(
+            name,
+            vec![fun(name, caller, vec![leaf])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Both scheduling modes, mismatched counts, coincident
+                    // and overlapping inputs, and either stream crossing zero.
+                    let k = k / 2;
+                    let unaligned = DATA + 33;
+                    let (x, y) = match k / 8 {
+                        0 => (unaligned, unaligned),
+                        1 => (unaligned, unaligned + 2),
+                        2 => (u32::MAX - 15, DATA),
+                        3 => (DATA, u32::MAX - 15),
+                        4 => (u32::MAX - 12, u32::MAX - 7),
+                        _ => (DATA, DATA + 64),
+                    };
+                    let n = [1u32, 4, 5, 5, 6, 8, 9, 5][k % 8];
+                    ctx.cpu.regs.ebx = n.wrapping_sub(hint as u32);
+                    ctx.cpu.regs.edx = DATA + 80;
+                    ctx.cpu.regs.esi = x;
+                    ctx.cpu.regs.edi = y.wrapping_sub(x);
+                    for i in 0..n {
+                        ctx.memory
+                            .write::<u32>(x.wrapping_add(i * 4), (i + 1).wrapping_mul(0x80000013));
+                        ctx.memory
+                            .write::<u32>(y.wrapping_add(i * (4 + step as u32)), i.wrapping_sub(5));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            false,
+            |ll| *ll = linked,
+        );
+    }
+}
+
+#[test]
 fn counted_indirect_dot_product() {
     for (name, store) in [("gather_product", false), ("gather_store", true)] {
         let (_, code) = case(name, move |a| {

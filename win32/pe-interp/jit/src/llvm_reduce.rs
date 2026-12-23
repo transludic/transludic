@@ -105,6 +105,183 @@ pub(super) fn conditional_pair(r: &Region, latch: usize, head: B) -> bool {
     loads.next().is_none() && stores.next().is_none()
 }
 
+/// Direct addresses that advance by four modulo 2^32 on the only backedge.
+/// The second stream may be a wrapping sum of an advancing pointer and
+/// an invariant delta. An indirect load in the same product still uses
+/// the original i32 address on every trip.
+fn stream(ops: &[Op], back: &Edge, addr: V) -> Option<(u32, Option<u32>)> {
+    let stride = |k: u32| {
+        let (reg, step) = displacement(ops, back.args[k as usize])?;
+        (reg == k).then_some(step)
+    };
+    match ops[addr as usize] {
+        Op::Param(k) if stride(k) == Some(4) => Some((k, None)),
+        Op::Bin(Bin::Add, a, b) => {
+            let (Op::Param(x), Op::Param(y)) = (&ops[a as usize], &ops[b as usize]) else {
+                return None;
+            };
+            match (stride(*x)?, stride(*y)?) {
+                (0, 4) | (4, 0) => Some((*x, Some(*y))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A direct caller can pass a small constant length on the stack.
+/// Treat this as a hint since the callee may change the length or use an
+/// unrelated argument. Check the header register on every entry and keep
+/// the original loop on a mismatch. Bound the fully unrolled copy to 32
+/// trips and decline conflicting constant arguments.
+fn suggested_count(caller: &Region, leaf: &Region) -> Option<u32> {
+    let mut hint = None;
+    for b in &caller.blocks {
+        if let Some(inputs) = args::inputs(b, leaf) {
+            for (_, v) in inputs {
+                if let Op::Const(n @ 2..=32) = b.ops[v as usize]
+                    && hint.replace(n).is_some_and(|old| old != n)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    hint
+}
+
+impl Lx<'_> {
+    /// Give LLVM a single host-width induction variable for two streams.
+    /// Duplicate only the loop, keeping its original register, flag and
+    /// control-flow computations in both copies. Each first address wraps
+    /// as usual. A full byte-range check makes subsequent offsets linear.
+    pub(super) fn product_loop(&mut self, caller: &Region) -> Option<()> {
+        let bi = self.bi;
+        let b = &self.r.blocks[bi];
+        if caller.pc == self.r.pc || self.values.is_some() || !load_product(b, bi as B) {
+            return None;
+        }
+        let ops = &b.ops;
+        let branch = ops.iter().position(|op| matches!(op, Op::BrIf(..)))?;
+        let [
+            Op::BrIf(cond, Target::Block(back)),
+            ..,
+            Op::Br(Target::Block(exit)),
+        ] = &ops[branch..]
+        else {
+            return None;
+        };
+        let Op::Bin(Bin::Ne, next, zero) = ops[*cond as usize] else {
+            return None;
+        };
+        let (count, -1) = displacement(ops, next)? else {
+            return None;
+        };
+        if !matches!(ops[zero as usize], Op::Const(0)) || back.args[count as usize] != next {
+            return None;
+        }
+        let mut streams = Vec::new();
+        for (v, op) in ops[..branch].iter().enumerate() {
+            if let Op::Load { addr, .. } = *op
+                && let Some((x, y)) = stream(ops, back, addr)
+            {
+                streams.push((v, x, y));
+            }
+        }
+        if streams.len() != 2 {
+            return None;
+        }
+        let hint = suggested_count(caller, self.r)?;
+        let tag = self.fresh("product");
+        let t = format!("%{tag}");
+        let _ = writeln!(
+            self.body,
+            "  {t}n = zext i32 %b{bi}_p{count} to i64
+  {t}bytes = shl i64 {t}n, 2
+  {t}match = icmp eq i64 {t}n, {hint}"
+        );
+        let mut checked = format!("{t}match");
+        for &(v, x, y) in &streams {
+            let q = y.map_or_else(|| "0".to_string(), |k| format!("%b{bi}_p{k}"));
+            let _ = writeln!(
+                self.body,
+                "  {t}s{v} = add i32 %b{bi}_p{x}, {q}
+  {t}a{v} = zext i32 {t}s{v} to i64
+  {t}end{v} = add i64 {t}a{v}, {t}bytes
+  {t}fits{v} = icmp ule i64 {t}end{v}, 4294967296
+  {t}ok{v} = and i1 {t}fits{v}, {checked}
+  {t}mem{v} = getelementptr i8, ptr %mem, i64 {t}a{v}"
+            );
+            checked = format!("{t}ok{v}");
+        }
+        let _ = writeln!(
+            self.body,
+            "  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}serial = icmp eq i8 {t}mode, 0
+  {t}safe = and i1 {t}serial, {checked}
+  br i1 {t}safe, label {t}linear, label {t}ordered, !prof !5"
+        );
+        let entry = self.cur.clone();
+        self.fast = 0..ops.len();
+        for (suffix, linear) in [("ordered", false), ("linear", true)] {
+            let id = format!("{tag}{suffix}");
+            self.fast_suffix = Some(suffix);
+            self.label(id.clone());
+            for (k, &v) in back.args.iter().enumerate() {
+                let next = self.val(v);
+                let first = if linear && k == count as usize {
+                    hint.to_string()
+                } else {
+                    format!("%b{bi}_p{k}")
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  %b{bi}_p{k}{suffix} = phi i32 [ {first}, %{entry} ], [ {next}, %{id}back ]"
+                );
+            }
+            let unroll = if linear {
+                let _ = writeln!(
+                    self.body,
+                    "  {t}i = phi i64 [ 0, %{entry} ], [ {t}next, %{id}back ]
+  {t}next = add i64 {t}i, 1"
+                );
+                let mut start = 0;
+                for &(v, ..) in &streams {
+                    self.ops(start..v, None);
+                    let me = self.val(v as V);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}p = getelementptr i32, ptr {t}mem{v}, i64 {t}i
+  {me} = load i32, ptr {me}p, align 1, !tbaa !4"
+                    );
+                    start = v + 1;
+                }
+                self.ops(start..branch, None);
+                ", !llvm.loop !16"
+            } else {
+                self.preserve_accesses = true;
+                self.ops(0..branch, None);
+                ""
+            };
+            let test = self.val(*cond);
+            let _ = writeln!(
+                self.body,
+                "  %{id}again = icmp ne i32 {test}, 0
+  br i1 %{id}again, label %{id}back, label %{id}done
+{id}back:
+  br label %{id}{unroll}"
+            );
+            self.label(format!("{id}done"));
+            self.ops(branch + 1..ops.len() - 1, None);
+            self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
+            self.preserve_accesses = false;
+        }
+        self.fast = 0..0;
+        self.fast_suffix = None;
+        Some(())
+    }
+}
+
 struct Reduction {
     count: u32,
     acc: u32,
