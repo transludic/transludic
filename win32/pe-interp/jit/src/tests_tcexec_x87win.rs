@@ -2788,7 +2788,7 @@ fn tc_x87_window_directed_branch() {
 
 #[test]
 fn tc_x87_directed_inline_limit() {
-    for count in [4, 5] {
+    for count in [4, 5, 16, 17] {
         let (name, body) = case("bounded directed arithmetic", move |a| {
             a.fld(dword_ptr(esi))?;
             for _ in 1..count {
@@ -2818,8 +2818,8 @@ fn tc_x87_directed_inline_limit() {
                 let (_, window) = ll.split_once("define internal void @x87_slow_").unwrap();
                 let signature = window.lines().next().unwrap();
                 assert!(window.contains("%dpf = load atomic"));
-                assert_eq!(signature.contains("alwaysinline"), count == 4);
-                assert_eq!(signature.contains("noinline cold"), count == 5);
+                assert_eq!(signature.contains("alwaysinline"), count <= 16);
+                assert_eq!(signature.contains("noinline cold"), count > 16);
             },
         );
     }
