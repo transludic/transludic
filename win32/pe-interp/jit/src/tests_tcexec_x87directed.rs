@@ -274,3 +274,131 @@ fn directed_sums_at_the_exponent_guard() {
         },
     );
 }
+
+/// Products and quotients whose rounding error lies below the smallest subnormal, so that an FMA
+/// residual rounds to zero (issue 2937): the windows leave them to the runtime (llvm_x87.rs
+/// `directed_result`). E.g. (1 + 2^-52)^2 * 2^-1000 = (1 + 2^-51 + 2^-104) * 2^-1000.
+#[test]
+fn directed_products_and_quotients_near_the_bottom() {
+    const MODES: [u16; 3] = [0x0a7f, 0x067f, 0x0e7f];
+    // The operands, then the result up, down and towards zero.
+    let products = [
+        (
+            [0x20b0_0000_0000_0001, 0x20b0_0000_0000_0001],
+            [
+                0x0170_0000_0000_0003,
+                0x0170_0000_0000_0002,
+                0x0170_0000_0000_0002,
+            ],
+        ),
+        (
+            [0xa0b0_0000_0000_0001, 0x20b0_0000_0000_0001],
+            [
+                0x8170_0000_0000_0002,
+                0x8170_0000_0000_0003,
+                0x8170_0000_0000_0002,
+            ],
+        ),
+        (
+            [0x20b8_0000_0000_0000, 0x1f50_0000_0000_0001],
+            [
+                0x0018_0000_0000_0002,
+                0x0018_0000_0000_0001,
+                0x0018_0000_0000_0001,
+            ],
+        ),
+        // (2^53 - 1) * 2^-1075, half a unit below the smallest normal double.
+        (
+            [0x227a_530d_9f00_0000, 0x1d83_731a_1000_0000],
+            [
+                0x0010_0000_0000_0000,
+                0x000f_ffff_ffff_ffff,
+                0x000f_ffff_ffff_ffff,
+            ],
+        ),
+        // In range of the windows' own residual.
+        (
+            [0x21f0_0000_0000_0001, 0x21f0_0000_0000_0001],
+            [
+                0x03f0_0000_0000_0003,
+                0x03f0_0000_0000_0002,
+                0x03f0_0000_0000_0002,
+            ],
+        ),
+    ];
+    let quotients = [
+        // A quotient of ordinary size.
+        (
+            [0x0010_0000_0000_0001, 0x0018_0000_0000_0000],
+            [
+                0x3fe5_5555_5555_5557,
+                0x3fe5_5555_5555_5556,
+                0x3fe5_5555_5555_5556,
+            ],
+        ),
+        (
+            [0x0010_0000_0000_0001, 0x8018_0000_0000_0000],
+            [
+                0xbfe5_5555_5555_5556,
+                0xbfe5_5555_5555_5557,
+                0xbfe5_5555_5555_5556,
+            ],
+        ),
+        (
+            [0x0800_0000_0000_0000, 0x4008_0000_0000_0000],
+            [
+                0x07e5_5555_5555_5556,
+                0x07e5_5555_5555_5555,
+                0x07e5_5555_5555_5555,
+            ],
+        ),
+    ];
+    for (divide, rows) in [(false, &products[..]), (true, &quotients[..])] {
+        let memory: Asm = Box::new(move |a| {
+            a.fld(qword_ptr(esi))?;
+            if divide {
+                a.fdiv(qword_ptr(esi + 8))?;
+            } else {
+                a.fmul(qword_ptr(esi + 8))?;
+            }
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        });
+        let window: Asm = Box::new(move |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            // As in directed_sums_at_the_exponent_guard: the window starts after this store.
+            a.mov(dword_ptr(edi + 24), 0)?;
+            if divide {
+                a.fdivp(st1, st0)?;
+            } else {
+                a.fmulp(st1, st0)?;
+            }
+            window_end(a)?;
+            a.ret()
+        });
+        check(
+            if divide {
+                "directed_quotients_near_the_bottom"
+            } else {
+                "directed_products_near_the_bottom"
+            },
+            vec![
+                fun("a double in memory", memory, vec![]),
+                fun("two registers in a window", window, vec![]),
+            ],
+            MODES,
+            rows,
+            |mem, v| mem.write::<[u64; 2]>(DATA, v),
+            if divide {
+                |ll| assert!(ll.contains("large = icmp uge i64"), "{ll}")
+            } else {
+                |ll| {
+                    let guard =
+                        |l: &str| l.contains("normal = icmp ult i64") && l.ends_with(", 1983");
+                    assert!(ll.lines().any(guard), "{ll}");
+                }
+            },
+        );
+    }
+}

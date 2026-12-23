@@ -2967,15 +2967,41 @@ precision:
                 // either operand from the sum stays below 3 * 2^1022,
                 // and recovering the other differs only by rounding.
                 // Retry the top two bins where recovery could overflow.
-                let limit = if !single && add { 2044 } else { 2046 };
+                //
+                // The FMA residual of a product or quotient has bits down
+                // to 2^-105 of the product (the dividend) and rounds to
+                // zero if they lie below the subnormals. Leave those under
+                // 2^-959 to the runtime, which scales them (issue 2937).
+                let (low, limit) = match op {
+                    _ if single => (1, 2046),
+                    FOp::Mul => (64, 1983),
+                    _ if add => (1, 2044),
+                    _ => (1, 2046),
+                };
                 let _ = writeln!(
                     self.body,
                     r#"  {me}exp = lshr i64 {me}bits, 52
   {me}e = and i64 {me}exp, 2047
-  {me}bias = sub i64 {me}e, 1
+  {me}bias = sub i64 {me}e, {low}
   {me}normal = icmp ult i64 {me}bias, {limit}
-  {me}zero = fcmp oeq double {me}r, 0.0
-  {me}ok = or i1 {me}normal, {me}zero
+  {me}zero = fcmp oeq double {me}r, 0.0"#
+                );
+                let mut fits = format!("{me}normal");
+                if !single && matches!(op, FOp::Div | FOp::DivR) {
+                    // The dividend's biased exponent is 64 or more.
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}abits = bitcast double {a} to i64
+  {me}atwice = shl i64 {me}abits, 1
+  {me}large = icmp uge i64 {me}atwice, {}
+  {me}sized = and i1 {fits}, {me}large"#,
+                        64u64 << 53
+                    );
+                    fits = format!("{me}sized");
+                }
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}ok = or i1 {fits}, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
                 );
                 self.label(good);
@@ -2983,10 +3009,9 @@ precision:
         }
         // A widened f32 times a value with at most 29 significant bits
         // fits in f64. A finite, normal product then needs no correction.
-        // At the lowest normal boundary the only possible inexact case
-        // is a half-subnormal tie. Its FMA residual rounds to zero, as it
-        // also does for a product that rounded to zero. The checks above
-        // already sent nonzero subnormal and nonfinite results to general.
+        // The checks above already sent nonfinite and small nonzero results
+        // to general. A product that rounded to zero keeps it: its FMA
+        // residual rounds to zero too.
         let exact = if !single && op == FOp::Mul && (raw_f32.0 || raw_f32.1) {
             if raw_f32.0 && raw_f32.1 {
                 return format!("{me}r");
