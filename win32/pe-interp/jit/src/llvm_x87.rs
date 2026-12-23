@@ -876,7 +876,7 @@ impl Lx<'_> {
             return None;
         }
         let w = Window::new(ops, 0..body.len())?;
-        if w.upper != 8 || w.delta != 0 || !w.needs_control(ops) {
+        if w.delta != 0 || !w.needs_control(ops) {
             return None;
         }
         let id = self.fresh("x87loop");
@@ -884,6 +884,13 @@ impl Lx<'_> {
         self.ops(0..ops.len(), None);
 
         let mut stack = self.window_stack(&id, &top);
+        // The TOP guard proves these incoming slots are occupied. They
+        // may carry results between iterations as well as constants.
+        let mut initial = Vec::new();
+        for k in 0..8 - w.upper {
+            initial.push(stack.get(self, k as u32));
+            stack.slots.insert(k, (format!("%{id}live{k}"), false));
+        }
         self.fast = 0..ops.len();
         if self.local_ranges(&id, *cond, back).is_none() {
             let _ = writeln!(self.body, "  br label %{id}body");
@@ -896,6 +903,7 @@ impl Lx<'_> {
                 "  %b{bi}_p{k}fast = phi i32 [ %b{bi}_p{k}, %{id}fast ], [ {next}, %{id}back ]"
             );
         }
+        let live_phis = self.body.len();
         for k in 0..NP {
             if self.linear_bases & (1 << k) != 0 {
                 let _ = writeln!(
@@ -906,6 +914,15 @@ impl Lx<'_> {
             }
         }
         self.ops(0..body.len(), Some(&mut stack));
+        let mut phis = String::new();
+        for (k, first) in initial.iter().enumerate() {
+            let next = &stack.slots[&(k as i32)].0;
+            let _ = writeln!(
+                phis,
+                "  %{id}live{k} = phi double [ {first}, %{id}fast ], [ {next}, %{id}back ]"
+            );
+        }
+        self.body.insert_str(live_phis, &phis);
         let test = self.val(*cond);
         let _ = writeln!(
             self.body,
@@ -915,8 +932,8 @@ impl Lx<'_> {
   br label %{id}body"
         );
         self.label(format!("{id}done"));
-        // No incoming slot is read, every iteration writes the same slots
-        // and no intervening op can observe them. Keep the last stale values.
+        // Every iteration writes the same slots, and no intervening
+        // helper observes them. Commit even the stale slots on exit.
         stack.flush(self, Some(&top), 0);
         self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
         self.fast = 0..0;

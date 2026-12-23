@@ -1419,3 +1419,51 @@ fn tc_balanced_x87_registers() {
         },
     );
 }
+
+#[test]
+fn tc_balanced_x87_live_slots() {
+    let (name, body) = case("two live slots across a local x87 loop", |a| {
+        let mut again = a.create_label();
+        a.xor(edx, edx)?;
+        a.div(ebx)?;
+        a.fld(qword_ptr(edi))?;
+        a.fld(qword_ptr(edi + 8))?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(esi))?;
+        a.fmul_2(st0, st1)?;
+        a.faddp(st2, st0)?;
+        a.fxch(st0, st1)?;
+        a.fst(qword_ptr(edi + 16))?;
+        a.add(esi, 8)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fstp(qword_ptr(edi + 24))?;
+        a.fstp(qword_ptr(edi + 32))?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_live_slots",
+        vec![fun(&name, body, vec![])],
+        18,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 5][k % 2];
+                ctx.cpu.regs.ebx = 3;
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 2 % 3];
+                ctx.cpu.fpu.st_top = [8, 5, 2][k / 6];
+                for j in 0..8 {
+                    ctx.memory.write::<f64>(DATA + 8 * j, 1.2 + j as f64);
+                }
+                ctx.memory.write::<f64>(ctx.cpu.regs.edi, 2.5);
+                ctx.memory.write::<f64>(ctx.cpu.regs.edi + 8, -0.2);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("live0 = phi double"));
+            assert!(ll.contains("live1 = phi double"));
+        },
+    );
+}
