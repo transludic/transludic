@@ -1019,6 +1019,8 @@ pub(super) struct Fixed {
     pub transfer_call: bool,
     /// Local slots are costly across repeated recursive calls.
     recursive: bool,
+    /// Every direct self call starts with TOP at its checked entry value.
+    pub(super) balanced_self: bool,
     pub(super) tops: Vec<i32>,
     pub(super) extrema: Vec<Option<predicate::Extremum>>,
     pub(super) nested_dot: Option<usize>,
@@ -1443,6 +1445,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut multiblock_loop = false;
     let mut compare_branch = false;
     let mut recursive = false;
+    let mut balanced_self = true;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
     let mut comparisons = 0;
@@ -1528,6 +1531,11 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             start = j + 1;
             match op {
                 Op::Call(c) => {
+                    // Use the depth *before* replacing it with the prediction
+                    // for the continuation. Only direct self calls qualify.
+                    if matches!(ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
+                        balanced_self &= top == 0;
+                    }
                     let change = match ops[c.exit.pc as usize] {
                         Op::Const(pc) => hints.iter().find(|(p, _)| *p == pc),
                         _ => None,
@@ -1738,6 +1746,13 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         // Only arithmetic additionally needs the control-word check.
         transfer_call: calls > 0 && !needs_control,
         recursive,
+        balanced_self: recursive
+            && balanced_self
+            && !r.split
+            && resume.is_empty()
+            && hints.is_empty()
+            && divisors.is_empty()
+            && prefixes.is_empty(),
         comparison,
         directed,
         chop: None,

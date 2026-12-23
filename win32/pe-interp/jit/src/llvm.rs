@@ -241,6 +241,7 @@ struct Lx<'a> {
     carry_returns: &'a [u32],
     guarded_return: bool,
     scalar_saves: bool,
+    checked_self: bool,
     private_return: bool,
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
@@ -4721,6 +4722,7 @@ fn emit_with<'a>(
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
     let mut entry = String::new();
+    let mut checked_entry = None;
     // The ordinary symbol passes -1, which cannot match a zero-extended
     // guest PC. Resumes, other entries and recursive slow paths can
     // always return a complete flag word.
@@ -5191,10 +5193,39 @@ windows:"#,
         } else {
             format!("@t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)", r.pc)
         };
+        // Only a primary guard hit can enter the private body. Fixed
+        // excludes CW writes, PC_FORCE is set before guest execution,
+        // and call_tc checks TOP and CW again after calls that could
+        // change them. The unchecked integer epilogues cannot recurse.
+        // Keep all other entry paths on the ordinary dispatcher.
+        let split_guard = plan.balanced_self
+            && guarded_return
+            && fixed_caller
+            && !callback_body
+            && !guarded_regs
+            && !plan.serial_only()
+            && directed.is_empty()
+            && vmask == (TC_X87 | TC_CHECK_CW)
+            && links.aligned_leaf.is_none()
+            && links.loop_primary.is_none()
+            && !leaves.iter().any(|l| l.pc == r.pc);
+        let wrapper = if split_guard {
+            checked_entry.insert(entry.clone())
+        } else {
+            &mut entry
+        };
         let _ = writeln!(
-            entry,
+            wrapper,
             "  %primary = icmp eq i32 %pc_in, {pc}\n  %top_p = getelementptr i8, ptr %vs, i64 {S_FTOP}\n  %top = load i32, ptr %top_p, align 4\n  {guard}\n{control}\n  br i1 %fixed, label %b{b}, label %other, !prof !5\nother:\n{directed}  %ret = tail call i64 {fallback}\n  ret i64 %ret"
         );
+        if split_guard {
+            let _ = writeln!(
+                wrapper,
+                "b{b}:\n  %result = tail call i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return)\n  ret i64 %result\n}}\ndefine internal i64 @t_{0:x}_recur(ptr %st, ptr %mem, i64 %dead_return) noinline {{",
+                r.pc
+            );
+            let _ = writeln!(entry, "  br label %b{b}");
+        }
         incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if r.entries.is_empty() {
         let _ = writeln!(entry, "  br label %b0");
@@ -5498,6 +5529,7 @@ windows:"#,
             carry_returns: links.carry_returns,
             guarded_return,
             scalar_saves,
+            checked_self: checked_entry.is_some(),
             private_return: matches!(mode,
                 EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) | EntryMode::Chop(_, n) if (n..epilogue_end).contains(&bi)),
             repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),
@@ -5750,6 +5782,9 @@ windows:"#,
         ),
     };
     let _ = writeln!(out, "{head}\nentry:");
+    if let Some(wrapper) = checked_entry {
+        let _ = writeln!(out, "{wrapper}entry:");
+    }
     for bi in link_slots {
         let _ = writeln!(
             out,

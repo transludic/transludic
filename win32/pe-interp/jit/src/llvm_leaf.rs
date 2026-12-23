@@ -1253,6 +1253,9 @@ impl Lx<'_> {
                 debug_assert!(!self.private_regs);
                 format!("@t_{pc:x}_windows(ptr %st, ptr %mem, i32 {pc})")
             }
+            Some(ret) if self.checked_self && pc == self.r.pc && !leaf && !self.private_regs => {
+                format!("@t_{pc:x}_recur(ptr %st, ptr %mem, i64 {ret})")
+            }
             Some(ret) if self.loop_primary == Some(pc) && !leaf && !self.private_regs => {
                 format!("@tcip_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 {ret})")
             }

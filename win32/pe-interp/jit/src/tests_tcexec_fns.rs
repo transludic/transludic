@@ -13107,3 +13107,116 @@ fn tc_saved_register_loads() {
         });
     }
 }
+
+#[test]
+fn tc_x87_balanced_self_calls() {
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let emit = |r: &ir::Region| {
+        let links = llvm::Indirect::new(std::slice::from_ref(r), &[], |_| true);
+        llvm::module_tc_linked(
+            r,
+            &[(CODE, r)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &links,
+        )
+        .0
+    };
+    for balanced in [false, true] {
+        let body = b(move |a| {
+            let mut entry = a.create_label();
+            let mut base = a.create_label();
+            let mut done = a.create_label();
+            let mut redirect = a.create_label();
+            a.set_label(&mut entry)?;
+            for bit in 0..6 {
+                let mut skip = a.create_label();
+                a.fld(qword_ptr(DATA))?;
+                a.fadd(qword_ptr(DATA + 8))?;
+                a.fstp(qword_ptr(DATA))?;
+                a.test(ecx, 1 << bit)?;
+                a.jz(skip)?;
+                a.add(esi, 1)?;
+                a.set_label(&mut skip)?;
+            }
+            a.dec(ecx)?;
+            a.jz(base)?;
+            if !balanced {
+                a.fld1()?;
+            }
+            a.call(entry)?;
+            a.add(eax, 1)?;
+            a.fld(qword_ptr(DATA))?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fstp(qword_ptr(DATA))?;
+            a.ret()?;
+            a.set_label(&mut base)?;
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.cmp(edx, 1)?;
+            a.jne(redirect)?;
+            // Change TOP and let the caller re-enter at its continuation.
+            a.fld1()?;
+            a.ret()?;
+            a.set_label(&mut redirect)?;
+            a.mov(dword_ptr(esp), edx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let mut region = install_leaf(&mut ctx, CODE, body);
+        let ll = emit(&region);
+        assert_eq!(ll.contains("= call i64 @t_1000_recur("), balanced);
+        if !balanced {
+            continue;
+        }
+        assert!(ll.contains("= tail call i64 @t_1000_windows("));
+        let glue = stubs(&BTreeSet::new());
+        let Some(fast) = load(&ll, &glue, "tc_x87_balanced_self", &[CODE]) else {
+            return;
+        };
+        // Removing continuation entries forces ordinary guarded calls.
+        region.entries.retain(|&(pc, _)| pc == CODE);
+        let slow = emit(&region);
+        assert!(!slow.contains("@t_1000_recur"));
+        let Some(ordinary) = load(&slow, &glue, "tc_x87_checked_self", &[CODE]) else {
+            return;
+        };
+        for (cw, top) in [(0x027f, 8), (0x027f, 5), (0x067f, 8), (0x007f, 8)] {
+            for effect in [0, 1, DATA] {
+                let prep = |ctx: &mut Context| {
+                    init(ctx, 2);
+                    ctx.depth = 2;
+                    ctx.unwinding = false;
+                    ctx.cpu.regs.ecx = 4;
+                    ctx.cpu.regs.edx = effect;
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.fpu.control = cw;
+                    ctx.memory.write::<f64>(DATA, 1.0);
+                    ctx.memory.write::<f64>(DATA + 8, f64::EPSILON / 2.0);
+                };
+                for limit in [2, 3, 4, u32::MAX] {
+                    let mut run = |m: &Loaded| {
+                        prep(&mut ctx);
+                        unsafe { *m.limit = limit };
+                        let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                        (ctx.depth, ctx.unwinding, out(&ctx, pc))
+                    };
+                    let got = run(&fast);
+                    assert_eq!(
+                        got,
+                        run(&ordinary),
+                        "cw {cw:#x}, top {top}, effect {effect}, limit {limit}"
+                    );
+                    if limit == u32::MAX {
+                        prep(&mut ctx);
+                        let stop = if effect == DATA { DATA } else { DONE };
+                        let pc = interp_until(&mut ctx, CODE, 10000, Some(stop)).unwrap();
+                        let bad = diff(&got.2, &out(&ctx, pc), ARITH);
+                        assert!(bad.is_empty(), "{bad:?}");
+                    }
+                }
+            }
+        }
+    }
+}
