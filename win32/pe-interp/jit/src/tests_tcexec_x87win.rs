@@ -652,6 +652,61 @@ fn tc_x87_window_unrolled_comparisons() {
 }
 
 #[test]
+fn tc_x87_window_loop_with_setup_calls() {
+    let (name, body) = case("conditional x87 addition after setup calls", |a| {
+        let mut again = a.create_label();
+        let mut store = a.create_label();
+        for _ in 0..9 {
+            a.call((CODE + SPAN) as u64)?;
+        }
+        a.set_label(&mut again)?;
+        a.fild(dword_ptr(esi))?;
+        a.test(ecx, 1)?;
+        a.jz(store)?;
+        a.fadd(qword_ptr(esi + 8))?;
+        a.set_label(&mut store)?;
+        a.fstp(qword_ptr(edi))?;
+        a.add(edi, 8)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let (_, callee) = case("change the rounding mode after setup", |a| {
+        a.fldcw(word_ptr(esi + 16))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_loop_with_setup_calls",
+        vec![fun(&name, body, vec![callee])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = 4;
+                ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 3 };
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.memory
+                    .write::<i32>(DATA, if k % 2 == 0 { 1 } else { -1 });
+                ctx.memory.write::<f64>(DATA + 8, f64::EPSILON / 4.0);
+                ctx.memory
+                    .write::<u16>(DATA + 16, [0x027f, 0x0a7f][k / 2 % 2]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(windows(hot), 0);
+            assert!(hot.contains("sitofp i32"));
+            assert!(hot.contains("fadd double"));
+            assert_eq!(
+                hot.matches("rest = tail call i64 @t_1000_windows").count(),
+                9
+            );
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_after_call() {
     let (name, body) = case("guard loop state after a call", |a| {
         let mut again = a.create_label();

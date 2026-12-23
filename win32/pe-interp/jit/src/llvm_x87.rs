@@ -558,6 +558,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     tops[entry] = Some(0);
     let mut back_edge = false;
     let mut x87_loop = false;
+    let mut multiblock_loop = false;
     let mut recursive = false;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
@@ -650,6 +651,23 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 let to = to as usize;
                 back_edge |= to <= i;
                 x87_loop |= to == i && ops[..j].iter().any(|op| matches!(op, Op::X87(_)));
+                // Setup and teardown calls can outnumber all the x87
+                // windows in a short loop. Estimate the cost in the
+                // backedge span instead. This only selects candidates.
+                // The normal TOP proof and every call guard still apply.
+                if !multiblock_loop && to < i && r.blocks.len() <= 32 {
+                    let span = &r.blocks[to..=i];
+                    multiblock_loop = span
+                        .iter()
+                        .filter(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+                        .count()
+                        <= 1
+                        && span
+                            .iter()
+                            .filter(|b| b.ops.iter().any(|op| matches!(op, Op::X87(_))))
+                            .count()
+                            >= 3;
+                }
                 if tops[to].is_none() {
                     tops[to] = Some(top);
                     todo.push(to);
@@ -672,6 +690,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // In a short loop with about one window per call, setup and cleanup
     // calls can outnumber those in the loop. Bound the extra cold copy.
     let dense_loop = (calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls)
+        || (calls <= 16 && multiblock_loop)
         || (calls <= 6 && r.blocks.len() <= 24 && windows >= calls)
         || (predicted == calls && calls <= 8 && windows >= calls && r.blocks.len() <= 96);
     // An unrolled loop can call a helper before every comparison. A
