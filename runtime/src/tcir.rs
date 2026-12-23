@@ -673,9 +673,9 @@ fn finish_movs(ctx: &mut Context, bytes: u32) {
     r.ecx = 0;
 }
 
-// A whole number of 16-byte vectors can be copied with wide moves in
-// one call. The constant count also simplifies the bounds and overlap
-// checks. Keep all registers at the pre-copy state until the copy lands.
+// For each short size, keep the bounds, overlap and bookkeeping
+// checks together with the constant-size copy. Keep all registers at
+// the pre-copy state until the copy lands.
 macro_rules! movsd_vectors {
     ($name:ident, $count:literal) => {
         /// Short DS:ESI -> ES:EDI REP MOVSD, checking the actual ECX.
@@ -706,9 +706,21 @@ macro_rules! movsd_vectors {
     };
 }
 
+movsd_vectors!(tcir_movsd_1, 1);
+movsd_vectors!(tcir_movsd_2, 2);
+movsd_vectors!(tcir_movsd_3, 3);
 movsd_vectors!(tcir_movsd_4, 4);
+movsd_vectors!(tcir_movsd_5, 5);
+movsd_vectors!(tcir_movsd_6, 6);
+movsd_vectors!(tcir_movsd_7, 7);
 movsd_vectors!(tcir_movsd_8, 8);
+movsd_vectors!(tcir_movsd_9, 9);
+movsd_vectors!(tcir_movsd_10, 10);
+movsd_vectors!(tcir_movsd_11, 11);
 movsd_vectors!(tcir_movsd_12, 12);
+movsd_vectors!(tcir_movsd_13, 13);
+movsd_vectors!(tcir_movsd_14, 14);
+movsd_vectors!(tcir_movsd_15, 15);
 movsd_vectors!(tcir_movsd_16, 16);
 
 /// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.

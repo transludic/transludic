@@ -203,16 +203,7 @@ fn tc_rep_movs_tail() {
 fn tc_rep_movsd_short() {
     use crate::tests_tcexec_fns::check_ir;
 
-    for (count, down) in [
-        (1, false),
-        (4, false),
-        (7, false),
-        (8, false),
-        (8, true),
-        (12, false),
-        (16, false),
-        (17, false),
-    ] {
+    for (count, down) in (1..=17).map(|n| (n, false)).chain([(7, true), (8, true)]) {
         let (name, body) = case(format!("rep movsd {count} df {down}"), move |a| {
             a.mov(ecx, count)?;
             if down {
@@ -257,12 +248,10 @@ fn tc_rep_movsd_short() {
             },
             false,
             |ll| {
-                let vectors = matches!(count, 4 | 8 | 12 | 16);
-                assert_eq!(ll.contains("words = load <"), count <= 16 && !vectors);
-                assert_eq!(ll.contains("call void @tcir_rep_movs("), !vectors);
+                assert_eq!(ll.contains("call void @tcir_rep_movs("), count > 16);
                 assert_eq!(
                     ll.contains(&format!("call void @tcir_movsd_{count}(ptr %st)")),
-                    vectors
+                    count <= 16
                 );
             },
         );
@@ -302,12 +291,8 @@ fn tc_rep_movsd_count_hint() {
             },
             false,
             |ll| {
-                let pattern = if count == 8 {
-                    "call void @tcir_movsd_8("
-                } else {
-                    "words = load <"
-                };
-                assert_eq!(ll.matches(pattern).count(), 2);
+                let pattern = format!("call void @tcir_movsd_{count}(");
+                assert_eq!(ll.matches(&pattern).count(), 2);
             },
         );
     }
@@ -575,7 +560,13 @@ extern "C" fn on_segv(_: c_int) {
 fn tc_rep_movs_fault() {
     const NAME: &str = "tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        for (way, done) in [("up", 0), ("within", 0), ("down", 3), ("tail", 0)] {
+        for (way, count, done) in [
+            ("up", 8, 0),
+            ("within", 8, 0),
+            ("partial", 7, 0),
+            ("down", 8, 3),
+            ("tail", 8, 0),
+        ] {
             let at = |who: &str| {
                 let (_, text) = child(NAME, &format!("{who} {way}"));
                 let line = text.lines().find(|l| l.starts_with("FAULT"));
@@ -589,12 +580,13 @@ fn tc_rep_movs_fault() {
             // and store it once at the end (rep32 owes the fault handler no earlier store), as Rust
             // mode and the IR alike (the equality above). Issue 2769.
             if cfg!(debug_assertions) {
-                assert!(rust.contains(&format!("ecx {} ", 8 - done)), "{rust}");
+                assert!(rust.contains(&format!("ecx {} ", count - done)), "{rust}");
             }
             assert!(rust.contains(&format!("df {}", way == "down")), "{rust}");
         }
         return;
     };
+    let count = if mode.ends_with("partial") { 7 } else { 8 };
     let down = mode.ends_with("down");
     let tail = mode.ends_with("tail");
     let prep = |_: usize, ctx: &mut Context| {
@@ -603,12 +595,12 @@ fn tc_rep_movs_fault() {
         let host = (base + 0xD_4000).next_multiple_of(PAGE);
         let page = (host - base) as u32;
         let r = &mut ctx.cpu.regs;
-        r.ecx = 8;
+        r.ecx = count;
         r.esi = DATA + 0x80;
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008
-        } else if mode.ends_with("within") {
+        } else if mode.ends_with("within") || mode.ends_with("partial") {
             page + 0x80
         } else {
             page - 8
@@ -656,7 +648,7 @@ fn tc_rep_movs_fault() {
             a.rep().movsd()?;
             a.mov(ebx, 0xf00d)?;
         }
-        a.mov(ecx, 8)?;
+        a.mov(ecx, count)?;
         if down {
             a.std()?;
         }

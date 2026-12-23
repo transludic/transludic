@@ -1518,49 +1518,6 @@ impl Lx<'_> {
         hint
     }
 
-    /// Load the entire short vector before storing it so destination-below-
-    /// source overlap works. A fixed vector yields wide moves even on
-    /// generic targets that lower memmove to scalar copies. Commit state
-    /// first so a fault handler sees the pre-instruction CPU.
-    fn small_movsd(&mut self, state: &[V; NP], count: u32, me: &str) {
-        // A whole number of 16-byte vectors has a dedicated runtime
-        // entry with a constant extent and no size dispatch.
-        if matches!(count, 4 | 8 | 12 | 16) {
-            self.declare(format!("declare void @tcir_movsd_{count}(ptr)"));
-            let _ = writeln!(self.body, "  call void @tcir_movsd_{count}(ptr %st)");
-            return;
-        }
-        let src = self.val(state[4]);
-        let dst = self.val(state[5]);
-        let fast = self.fresh("copy");
-        let slow = self.fresh("movs");
-        let done = self.fresh("copied");
-        let _ = writeln!(
-            self.body,
-            "  {me}bulk = call i32 @tcir_movsd_bulk(ptr %st, i32 {count})
-  {me}ok = icmp ne i32 {me}bulk, 0
-  br i1 {me}ok, label %{fast}, label %{slow}, !prof !5"
-        );
-        self.label(fast);
-        let _ = writeln!(
-            self.body,
-            "  {me}si = zext i32 {src} to i64
-  {me}di = zext i32 {dst} to i64
-  {me}src = getelementptr i8, ptr %mem, i64 {me}si
-  {me}dst = getelementptr i8, ptr %mem, i64 {me}di
-  {me}words = load <{count} x i32>, ptr {me}src, align 1, !tbaa !4
-  store <{count} x i32> {me}words, ptr {me}dst, align 1, !tbaa !4
-  call void @tcir_movsd_done(ptr %st)
-  br label %{done}"
-        );
-        self.label(slow);
-        let _ = writeln!(
-            self.body,
-            "  call void @tcir_rep_movs(ptr %st, i32 4, i32 3)\n  br label %{done}"
-        );
-        self.label(done);
-    }
-
     fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
         let start = range.start;
@@ -2369,7 +2326,8 @@ impl Lx<'_> {
                         && self.tc.is_some()
                         && let Some(count) = self.movsd_count(state[1])
                     {
-                        self.small_movsd(state, count, &me);
+                        self.declare(format!("declare void @tcir_movsd_{count}(ptr)"));
+                        let _ = writeln!(self.body, "  call void @tcir_movsd_{count}(ptr %st)");
                         continue;
                     }
                     let _ = if *movs {
@@ -3646,9 +3604,6 @@ fn module_tc_inner(
         if s.contains(&name) {
             let _ = writeln!(s, "declare {{i32, i1}} {name}(i32, i32)");
         }
-    }
-    if s.contains("@tcir_movsd_bulk(") {
-        s += "declare i32 @tcir_movsd_bulk(ptr, i32)\ndeclare void @tcir_movsd_done(ptr)\n";
     }
     // rt_f32's tables: one copy a program, whichever modules hold them.
     for (k, tab) in ["tcir_rcp_tab", "tcir_rsqrt_tab"].into_iter().enumerate() {
