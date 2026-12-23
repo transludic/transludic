@@ -11934,6 +11934,9 @@ fn tc_x87_chop_products() {
         assert!(hot.contains("pc_rc, 3584"));
         assert!(hot.contains("@tcir_x87_nan"));
         assert_eq!(hot.matches("@tcir_residual_mul(").count(), 4);
+        // Only the two local i32 inputs get the short product test.
+        // The computed difference and the merged slot use a residual.
+        assert_eq!(hot.matches("factor = bitcast double").count(), 2);
         let ll = ll.replace("truncating:\n", "truncating:\n  call void @tcir_spin()\n");
         let Some(m) = load(
             &ll,
@@ -11979,7 +11982,14 @@ fn tc_x87_chop_products() {
                         ctx.memory
                             .write::<i16>(DATA, if i == 4 { 0 } else { -32767 });
                         ctx.memory.write::<f32>(DATA + 4, x);
-                        ctx.memory.write::<i32>(DATA + 8, 0x7123_4567);
+                        let wide = match i {
+                            1 => (1 << 29) - 1,
+                            2 => (1 << 29) + 1,
+                            3 => i32::MIN,
+                            4 => 0,
+                            _ => 0x7123_4567,
+                        };
+                        ctx.memory.write::<i32>(DATA + 8, wide);
                         ctx.memory.write::<f32>(DATA + 12, -1.0000001);
                         ctx.memory.write::<f32>(
                             DATA + 16,

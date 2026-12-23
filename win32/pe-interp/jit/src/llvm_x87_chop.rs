@@ -236,6 +236,10 @@ impl Lx<'_> {
             // is NaN, so the ordered correction predicate is false.
             // A zero divisor gives the same exact infinity or NaN as
             // div_slow. A quotient of either signed zero is unchanged.
+            // Most converted i32 factors have at most 29 significant
+            // bits. Check that on the live value before computing a
+            // residual for a product with an f32 memory operand.
+            let check = matches!(src, FSrc::F32(_)) && st.integer(FSrc::St(d));
             self.directed_result(
                 me,
                 op,
@@ -243,7 +247,7 @@ impl Lx<'_> {
                 &b,
                 Some((6, false)),
                 Precision::DoubleChop,
-                (false, false),
+                (false, check),
             )
         };
         // A directed window retries the original operation on NaN. Here

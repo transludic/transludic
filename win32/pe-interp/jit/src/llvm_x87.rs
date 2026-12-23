@@ -1952,6 +1952,8 @@ enum Slot {
     // In either directed copy, track finite values on a bounded binary grid.
     // Zero denotes a raw f32 which could still be infinite or NaN.
     Single(u8),
+    // A locally converted i32, preserved by x87 stack moves.
+    Integer,
     Dirty,
     // Either a converted integer or an SSE2 arithmetic result. FST can
     // use its bits directly until another operation replaces the slot.
@@ -2001,6 +2003,17 @@ fn paired_words(ops: &[Op]) -> Vec<(usize, V, V)> {
 }
 
 impl Stack {
+    fn integer(&self, src: FSrc) -> bool {
+        match src {
+            FSrc::I32(_) => true,
+            FSrc::St(k) => self
+                .slots
+                .get(&(self.delta + k as i32))
+                .is_some_and(|slot| slot.1 == Slot::Integer),
+            _ => false,
+        }
+    }
+
     fn single(&self, src: FSrc) -> Option<u8> {
         match src {
             FSrc::F32(_) => Some(0),
@@ -2031,7 +2044,9 @@ impl Stack {
     }
 
     fn moved(&self, k: u32) -> Slot {
-        if self.directed.is_some()
+        if self.integer(FSrc::St(k)) {
+            Slot::Integer
+        } else if self.directed.is_some()
             && let Some(n) = self.single(FSrc::St(k))
         {
             Slot::Single(n)
@@ -3598,6 +3613,8 @@ entry:
                     && let Some(n) = st.single(src)
                 {
                     Slot::Single(n)
+                } else if self.chop.is_some() && st.integer(src) {
+                    Slot::Integer
                 } else if matches!(src, FSrc::I32(_)) {
                     Slot::Quiet
                 } else {
@@ -3623,7 +3640,7 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let (v, state) = st.operand(self, 0);
-                let v = if state == Slot::Quiet {
+                let v = if matches!(state, Slot::Quiet | Slot::Integer) {
                     v
                 } else {
                     self.quiet64(me, &v)
