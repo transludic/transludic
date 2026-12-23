@@ -447,7 +447,7 @@ fn paired_word_scan() {
         check_ir(
             "paired_word_scan",
             vec![f],
-            288,
+            384,
             &Hooks {
                 prep: &|k, ctx| {
                     // The harness alternates serial and parallel mode.
@@ -456,17 +456,19 @@ fn paired_word_scan() {
                         0 => (0, 29),
                         1 => (u32::MAX - 10, 20), // crosses signed zero
                         2 => (0x7fff_fff0, 0x8000_0007),
-                        3 => (3, 11),
+                        3 => (3, 19),
                         4 => (5, 5),
                         6 => (0x8000_0000, 0x7fff_ffff),
                         7 => (0, u32::MAX),
+                        9 | 10 => (0, 35), // two vectors followed by a tail
                         _ => (0, 31),
                     };
                     let a = match k / 16 {
-                        3 => DATA + 0x1000 - 32,
+                        3 => DATA + 0x1000 - 64,
                         4 => DATA + 0x1000 - 1,
-                        5 => DATA + 0x1000 - 35,
+                        5 => DATA + 0x1000 - 67,
                         8 => u32::MAX - 12, // first pointer would wrap inside a vector
+                        11 => DATA + 0x1000 - 63, // one byte short of a vector
                         _ => DATA + (k as u32 & 3),
                     };
                     let b = if k / 16 == 5 {
@@ -474,13 +476,17 @@ fn paired_word_scan() {
                     } else {
                         DATA + 0x100
                     };
-                    let hit = k as u32 % 16;
+                    let hit = k as u32 % 16 + if matches!(k / 16, 9 | 10) { 16 } else { 0 };
                     ctx.cpu.regs.eax = index;
                     ctx.cpu.regs.ebx = limit;
                     ctx.cpu.regs.esi = a;
                     ctx.cpu.regs.edi = b;
                     for i in 0..36 {
-                        let left = k / 16 != 8 && (i == hit || i % 3 == 1);
+                        let left = match k / 16 {
+                            8 => false,
+                            10 => i == hit, // first vector empty
+                            _ => i == hit || i % 3 == 1,
+                        };
                         // Even an inclusive maximum bound terminates on a hit.
                         let right = i >= hit && (k / 16 >= 6 || hit != 15);
                         ctx.memory.write::<u32>(
@@ -497,7 +503,7 @@ fn paired_word_scan() {
             |ll| {
                 let vector = !modified && !counted;
                 assert_eq!(
-                    ll.contains("load <8 x i32>"),
+                    ll.contains("load <16 x i32>"),
                     vector,
                     "{name}: {signed} {inclusive}"
                 );

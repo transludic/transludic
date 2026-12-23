@@ -331,6 +331,8 @@ impl Lx<'_> {
         // Only advance towards a greater limit. The unsigned distance
         // fits in i32 even across signed zero. Leave the final iteration
         // for scalar execution, including any wrapping increment.
+        // Sixteen lanes share one movemask on SSE2 with no redundant
+        // high bytes to discard before iterating the set bits.
         let _ = writeln!(
             self.body,
             r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
@@ -345,7 +347,7 @@ impl Lx<'_> {
   {t}words = lshr i32 {t}room, 2
   {t}fits = icmp ult i32 {t}cap, {t}words
   {t}n = select i1 {t}fits, i32 {t}cap, i32 {t}words
-  {t}end = and i32 {t}n, -8
+  {t}end = and i32 {t}n, -16
   {t}enough = icmp ne i32 {t}end, 0
   br i1 {t}enough, label {t}, label {t}done
 {tag}:
@@ -354,11 +356,11 @@ impl Lx<'_> {
   {t}a = add i32 {outer}, {t}step
   {t}oa = zext i32 {t}a to i64
   {t}ap = getelementptr i8, ptr %mem, i64 {t}oa
-  {t}v = load <8 x i32>, ptr {t}ap, align 1, !tbaa !4
-  {t}nz = icmp ne <8 x i32> {t}v, zeroinitializer
-  {t}bits = bitcast <8 x i1> {t}nz to i8
-  {t}mask = zext i8 {t}bits to i32
-  {t}empty = icmp eq i8 {t}bits, 0
+  {t}v = load <16 x i32>, ptr {t}ap, align 1, !tbaa !4
+  {t}nz = icmp ne <16 x i32> {t}v, zeroinitializer
+  {t}bits = bitcast <16 x i1> {t}nz to i16
+  {t}mask = zext i16 {t}bits to i32
+  {t}empty = icmp eq i16 {t}bits, 0
   br i1 {t}empty, label {t}advance, label {t}lane
 {tag}lane:
   {t}live = phi i32 [ {t}mask, {t} ], [ {t}left, {t}continue ]
@@ -377,7 +379,7 @@ impl Lx<'_> {
   {t}clear = icmp eq i32 {t}left, 0
   br i1 {t}clear, label {t}advance, label {t}lane
 {tag}advance:
-  {t}next = add i32 {t}pos, 8
+  {t}next = add i32 {t}pos, 16
   {t}again = icmp ne i32 {t}next, {t}end
   br i1 {t}again, label {t}, label {t}done
 {tag}done:
