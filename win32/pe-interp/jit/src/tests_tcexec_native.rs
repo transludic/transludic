@@ -1025,6 +1025,32 @@ fn fisttp_input(k: usize) -> [u8; 0x100] {
     b
 }
 
+#[test]
+fn tc_native_control_word() {
+    let code = case("fldcw reserved bits", |a| {
+        a.fninit()?;
+        a.fldcw(word_ptr(esi))?;
+        a.fnstcw(word_ptr(edi))?;
+        a.fninit()?;
+        a.ret()
+    });
+    // Test each bit independently and the low-seven-bit test used by
+    // the VC runtime after requesting double precision with 0x023f.
+    let mut words = vec![0u16, 0xffff, 0x023f, 0x027f, 0x0c3f];
+    words.extend((0..16).map(|bit| 1u16 << bit));
+    whole(
+        "tc_native_control_word",
+        vec![code],
+        &|k| {
+            let mut bytes = [0; 0x100];
+            bytes[..2].copy_from_slice(&words[k].to_le_bytes());
+            bytes
+        },
+        words.len(),
+        true,
+    );
+}
+
 /// fisttp to 16, 32 and 64 bits, under every rounding control (it truncates by all of them and
 /// leaves the control word alone); fninit's control word; ffree and fincstp after it.
 #[test]

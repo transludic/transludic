@@ -3012,6 +3012,10 @@ impl Fe<'_> {
             Fldcw_m2byte => {
                 let a0 = a(self, 0);
                 let v = self.load(2, false, a0);
+                // Match FPU::set_control before a subsequent FNSTCW or
+                // environment save can observe the guest control word.
+                let v = self.binc(Bin::And, v, u32::from(runtime::FPU::CONTROL_WRITABLE));
+                let v = self.binc(Bin::Or, v, u32::from(runtime::FPU::CONTROL_FIXED));
                 self.set_fcw(v);
             }
             // irsimd: fninit: the control word 0x37f (as fldcw: FPU::set_control), the status
