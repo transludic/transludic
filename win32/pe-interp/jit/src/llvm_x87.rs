@@ -8,6 +8,9 @@ use std::ops::Range;
 
 #[path = "llvm_x87_bytes.rs"]
 mod bytes;
+#[path = "llvm_x87_chop.rs"]
+mod chop;
+pub(super) use chop::Chop;
 #[path = "llvm_x87_fill.rs"]
 mod fill;
 #[path = "llvm_x87_inputs.rs"]
@@ -1007,6 +1010,7 @@ pub(super) struct Fixed {
     pub entry: usize,
     pub directed: bool,
     pub fraction: bool,
+    pub chop: Option<Chop>,
     /// Small comparison leaves use slots relative to the incoming TOP.
     pub comparison: bool,
     /// Skip the control-word guard for calls surrounded by transfers.
@@ -1717,6 +1721,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         recursive,
         comparison,
         directed,
+        chop: None,
         fraction: upper == 7
             && resume.is_empty()
             && !r.split
@@ -3528,7 +3533,11 @@ entry:
             }
             return;
         }
-        let conversion = if self.fraction {
+        if self.chop.is_some() && matches!(x, X87::Arith(..)) {
+            self.chop_arithmetic(st, x, me, i);
+            return;
+        }
+        let conversion = if self.fraction || self.chop.is_some() {
             Some(Precision::DoubleChop)
         } else {
             st.directed

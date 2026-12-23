@@ -207,6 +207,7 @@ struct Lx<'a> {
     native_sse: bool,
     native_stores: bool,
     fraction: bool,
+    chop: Option<&'a x87win::Chop>,
     native_updates: bool,
     native_pairs: bool,
     native_sqrt: usize,
@@ -2851,9 +2852,10 @@ impl Lx<'_> {
                     let check = if expected == 8 { "empty" } else { "result_top" };
                     let _ = writeln!(self.body, "  {me}{check} = icmp eq i32 {top}, {expected}");
                     let guard = if let Some(cw) = cw {
+                        let required = if self.chop.is_some() { 3584 } else { 512 };
                         let _ = writeln!(
                             self.body,
-                            "  {me}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}pg = zext i16 {me}pf to i32\n  {me}cwf = or i32 {cw}, {me}pg\n  {me}pc_rc = and i32 {me}cwf, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, 512\n  {me}fixed = and i1 {me}{check}, {me}plain"
+                            "  {me}pf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2\n  {me}pg = zext i16 {me}pf to i32\n  {me}cwf = or i32 {cw}, {me}pg\n  {me}pc_rc = and i32 {me}cwf, 3584\n  {me}plain = icmp eq i32 {me}pc_rc, {required}\n  {me}fixed = and i1 {me}{check}, {me}plain"
                         );
                         "fixed"
                     } else {
@@ -3697,7 +3699,10 @@ fn module_tc_inner(
             EntryMode::OtherEntry { preserve: false }
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
-        } else if let Some(plan) = x87win::fixed_stack(r, leaves) {
+        } else if let Some(mut plan) = x87win::fixed_stack(r, leaves) {
+            if sites.is_none() && leaves.is_empty() {
+                plan.chop = x87win::Chop::plan(r, &plan);
+            }
             // Test the scheduler once in the caller. Only its fixed
             // body can reach the scoped helper. The ordinary caller
             // uses the helper's ordinary entry directly, including
@@ -3730,6 +3735,18 @@ fn module_tc_inner(
                 leaves,
                 links,
             );
+            if plan.chop.is_some() {
+                emit_with(
+                    &mut s,
+                    expanded.as_ref().unwrap_or(r),
+                    Some(resolve),
+                    &mut decls,
+                    EntryMode::Chop(&plan, r.blocks.len()),
+                    native_sse,
+                    leaves,
+                    links,
+                );
+            }
             if plan.fraction {
                 emit_with(
                     &mut s,
@@ -4307,6 +4324,8 @@ enum EntryMode<'a> {
     Directed(&'a x87win::Fixed, x87win::Precision),
     /// Bounded, truncating conversion followed by its exact residual.
     Fraction(&'a x87win::Fixed, usize),
+    /// Bounded products under PC53 and RC=chop, with in-place NaN repair.
+    Chop(&'a x87win::Fixed, usize),
     Primary(usize),
     Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
@@ -4675,7 +4694,8 @@ fn emit_with<'a>(
         .aligned_leaf
         .filter(|&leaf| leaf != r.pc && matches!(mode, EntryMode::OtherEntry { .. }));
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan, _) = mode
+    if let EntryMode::Fixed(plan, _) | EntryMode::Chop(plan, _) | EntryMode::Directed(plan, _) =
+        mode
         && !plan.relative()
     {
         vmask |= if plan.transfer_call {
@@ -4826,6 +4846,10 @@ fn emit_with<'a>(
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
+    } else if let EntryMode::Chop(plan, _) = mode {
+        let b = plan.entry;
+        let _ = writeln!(entry, "  br label %b{b}");
+        incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if let EntryMode::Fraction(plan, _) = mode {
         let b = plan.entry;
         let _ = writeln!(
@@ -4865,6 +4889,20 @@ fn emit_with<'a>(
             )
         };
         let mut directed = String::new();
+        if plan.chop.is_some() {
+            let dead = if guarded_return { "%dead_return" } else { "-1" };
+            let _ = writeln!(
+                directed,
+                r#"  %chop = icmp eq i32 %pc_rc, 3584
+  %eligible = and i1 %initial, %chop
+  br i1 %eligible, label %truncating, label %windows
+truncating:
+  %result = tail call i64 @t_{:x}_chop({params}, ptr %mem, i32 %pc_in, i64 {dead})
+  ret i64 %result
+windows:"#,
+                r.pc
+            );
+        }
         if plan.fraction && links.loop_primary != Some(r.pc) {
             // Keep arbitrary dispatch and invalid TOP away from %origin.
             // Check the value before the first guest access. This copy
@@ -5208,7 +5246,7 @@ windows:"#,
             carry_returns: links.carry_returns,
             guarded_return,
             private_return: matches!(mode,
-                EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) if (n..epilogue_end).contains(&bi)),
+                EntryMode::Fixed(_, n) | EntryMode::Fraction(_, n) | EntryMode::Chop(_, n) if (n..epilogue_end).contains(&bi)),
             repeat: plain_stack.and_then(|plan| repeat::find(r, plan, bi)),
             loop_eax: match mode {
                 EntryMode::Fixed(plan, _) => plan.loop_eax(r, bi),
@@ -5219,7 +5257,7 @@ windows:"#,
                 _ => None,
             },
             fixed_tops: match mode {
-                EntryMode::Fixed(plan, _) => &plan.tops,
+                EntryMode::Fixed(plan, _) | EntryMode::Chop(plan, _) => &plan.tops,
                 _ => &[],
             },
             forward_callbacks: callbacks
@@ -5252,6 +5290,10 @@ windows:"#,
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             fraction: matches!(mode, EntryMode::Fraction(..)),
+            chop: match mode {
+                EntryMode::Chop(plan, _) => plan.chop.as_ref(),
+                _ => None,
+            },
             native_stores: native_sse && x87win::store_chain(ops, bi),
             native_pairs: false,
             native_updates: native_sse
@@ -5328,7 +5370,9 @@ windows:"#,
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
             _ if lx.private_return => lx.ops(0..ops.len(), None),
-            EntryMode::Fixed(plan, _) | EntryMode::Fraction(plan, _) => lx.fixed_block(plan, None),
+            EntryMode::Fixed(plan, _) | EntryMode::Fraction(plan, _) | EntryMode::Chop(plan, _) => {
+                lx.fixed_block(plan, None)
+            }
             EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),
             EntryMode::Exact
                 if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
@@ -5374,6 +5418,10 @@ windows:"#,
     }
     let head = match (tc.is_some(), &mode) {
         (true, _) if values.is_some() => values.unwrap().head(true),
+        (true, EntryMode::Chop(..)) => format!(
+            "define internal i64 @t_{:x}_chop({params}, ptr %mem, i32 %pc_in, i64 %dead_return) noinline {{",
+            r.pc
+        ),
         (true, EntryMode::Fraction(..)) => format!(
             "define internal i64 @t_{:x}_fraction({params}, ptr %mem, i32 %pc_in, i64 %dead_return) noinline {{",
             r.pc

@@ -11316,6 +11316,174 @@ fn tc_x87_divisor_eligibility() {
 }
 
 #[test]
+fn tc_x87_chop_products() {
+    let _serial = crate::tests_exec::serial();
+    const CALLEE: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    install_leaf(
+        &mut ctx,
+        CALLEE,
+        b(|a| {
+            let mut done = a.create_label();
+            a.fldcw(word_ptr(esi + 28))?;
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.fld1()?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let r = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            let mut scale = a.create_label();
+            a.mov(ecx, 2)?;
+            a.set_label(&mut again)?;
+            for off in [0, 16] {
+                a.fild(word_ptr(esi))?;
+                a.fmul(dword_ptr(esi + 4))?;
+                a.fild(dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.faddp(st1, st0)?;
+                a.fsubr(dword_ptr(esi + 16))?;
+                a.fcom(dword_ptr(esi + 20))?;
+                a.fnstsw(ax)?;
+                if off == 0 {
+                    a.fstp(qword_ptr(edi))?;
+                    a.call(CALLEE as u64)?;
+                } else {
+                    a.jmp(scale)?;
+                    a.set_label(&mut scale)?;
+                    a.fmul(dword_ptr(esi + 24))?;
+                    a.fst(qword_ptr(edi + off))?;
+                    a.fistp(dword_ptr(edi + off + 8))?;
+                }
+            }
+            // The merge has both a 24-bit and a wider integer path.
+            // Both orders must use the product correction at the join.
+            let mut word = a.create_label();
+            let mut join = a.create_label();
+            a.test(ecx, 1)?;
+            a.jz(word)?;
+            a.fld(dword_ptr(esi + 4))?;
+            a.jmp(join)?;
+            a.set_label(&mut word)?;
+            a.fild(dword_ptr(esi + 8))?;
+            a.set_label(&mut join)?;
+            a.fmul(dword_ptr(esi + 12))?;
+            a.fstp(qword_ptr(edi + ecx * 8 + 32))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let emit = |r: &ir::Region, exact, native| {
+        llvm::module_tc_target(&[r], &|pc| Some(format!("tcc_{pc:x}")), exact, native)
+    };
+    let marker = "_chop(";
+    assert!(!emit(&r, true, false).contains(marker));
+    let mut reject = r.clone();
+    for op in reject.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+        if let ir::Op::X87(ir::X87::Arith(f @ ir::FOp::SubR, ..)) = op {
+            *f = ir::FOp::Div;
+        }
+    }
+    assert!(!emit(&reject, false, false).contains(marker));
+    let mut wide = r.clone();
+    for op in wide.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+        if let ir::Op::X87(ir::X87::PushF32(v)) = *op {
+            *op = ir::Op::X87(ir::X87::LoadF64(v));
+        }
+    }
+    assert!(!emit(&wide, false, false).contains(marker));
+    for native in [false, true]
+        .into_iter()
+        .filter(|n| !n || cfg!(target_arch = "x86_64"))
+    {
+        let ll = emit(&r, false, native);
+        assert!(ll.contains(marker));
+        let hot = ll
+            .split(marker)
+            .nth(2)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(hot.contains("pc_rc, 3584"));
+        assert!(hot.contains("@tcir_x87_nan"));
+        assert_eq!(hot.matches("@tcir_residual_mul(").count(), 4);
+        let ll = ll.replace("truncating:\n", "truncating:\n  call void @tcir_spin()\n");
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::from([CALLEE])),
+            "tc_x87_chop_products",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for pc24 in [false, true] {
+            let _scope = crate::tests_exec::pc_scope(pc24);
+            unsafe { *m.pc_force = runtime::x87_pc_force() };
+            let side = r.blocks[1].pc;
+            for (i, x) in [
+                1.234567,
+                -0.0,
+                f32::from_bits(1),
+                f32::MAX,
+                f32::INFINITY,
+                f32::from_bits(0x7f80_0123),
+                f32::from_bits(0xffc1_4567),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (entry, cw, next, push) in [
+                    (CODE, 0x0c7f, 0x0c7f, false),
+                    (CODE, 0x0f7f, 0x0f7f, false),
+                    (CODE, 0x0e7f, 0x027f, false),
+                    (CODE, 0x0e7f, 0x0e7f, true),
+                    (CODE, 0x0a7f, 0x0e7f, false),
+                    (side, 0x0e7f, 0x0e7f, false),
+                ] {
+                    unsafe {
+                        *m.parallel = (i & 1) as u8;
+                        *m.spins = 0;
+                    }
+                    check_linked_call(&mut ctx, &m, entry, DONE, |ctx| {
+                        ctx.cpu.regs.ecx = 2;
+                        ctx.cpu.regs.edx = u32::from(push);
+                        ctx.cpu.fpu.control = cw;
+                        ctx.cpu.fpu.st_top = 8;
+                        ctx.memory
+                            .write::<i16>(DATA, if i == 4 { 0 } else { -32767 });
+                        ctx.memory.write::<f32>(DATA + 4, x);
+                        ctx.memory.write::<i32>(DATA + 8, 0x7123_4567);
+                        ctx.memory.write::<f32>(DATA + 12, -1.0000001);
+                        ctx.memory.write::<f32>(
+                            DATA + 16,
+                            // Nearest mode may select either NaN payload.
+                            // Use competing payloads on the directed path.
+                            if i == 6 && next != 0x027f {
+                                f32::from_bits(0x7f80_0765)
+                            } else {
+                                x
+                            },
+                        );
+                        ctx.memory.write::<f32>(DATA + 20, -0.5);
+                        ctx.memory.write::<f32>(DATA + 24, 0.00000012345);
+                        ctx.memory.write::<u16>(DATA + 28, next);
+                    });
+                    let fast = entry == CODE && (cw | runtime::x87_pc_force()) & 0xe00 == 0xe00;
+                    assert_eq!(unsafe { *m.spins }, u32::from(fast));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_x87_fraction_leaf() {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
