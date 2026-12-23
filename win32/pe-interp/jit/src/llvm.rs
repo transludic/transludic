@@ -2322,13 +2322,15 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
-        if let Some(plan) = self.self_loop {
-            return plan.descend(self, c, me);
-        }
         let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
         };
+        if let Some(plan) = self.self_loop
+            && target == Some(self.r.pc)
+        {
+            return plan.descend(self, c, me);
+        }
         // The guarded helper skips a frame, so its nested call must
         // materialize that depth. A wrapper chain counts each frame on
         // entry and can use the next inlined target directly.
@@ -2510,6 +2512,9 @@ impl Lx<'_> {
                 false,
                 &format!("{}vo", &me[1..]),
             );
+        }
+        if let Some(plan) = self.self_loop {
+            plan.leaf_redirect(self, me);
         }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
@@ -3609,6 +3614,16 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     {
         return Some(entry);
     }
+    // As with a chain of conditional moves, allow a few extra blocks
+    // when the entire decision tree folds into a register-carrying loop.
+    let recursion_limit = if r.blocks.len() > 24 { 1024 } else { 2048 };
+    if !r.split
+        && mask == 0
+        && ops <= recursion_limit
+        && recurrence::self_loop(r, entry, leaves).is_some()
+    {
+        return Some(entry);
+    }
     if r.blocks.len() > 24 {
         return None;
     }
@@ -3679,12 +3694,6 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
                 _ => {}
             }
         }
-    }
-    // Recursion can carry registers around a backedge even in a larger
-    // decision tree. Outside the usual short-function budget, clone only
-    // when the entire body qualifies.
-    if calls != 0 && !short && !r.split && mask == 0 && recurrence::self_loop(r, entry).is_some() {
-        return Some(entry);
     }
     // A guarded helper has its own slow call. A byte scan may similarly
     // feed an outer search loop. Keep the resume inputs out of both
@@ -4191,7 +4200,7 @@ windows:"#,
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
         {
-            recurrence::self_loop(r, i)
+            recurrence::self_loop(r, i, leaves)
                 .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
         }
         _ => None,

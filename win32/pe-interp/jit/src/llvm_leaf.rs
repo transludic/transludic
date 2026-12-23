@@ -569,12 +569,19 @@ impl Lx<'_> {
         // The depth and interrupt bound are disjoint from guest bytes and
         // CPU registers. A volatile monotonic load keeps one interrupt check
         // per call, including on shared-memory targets.
+        if self.self_loop.is_some() {
+            let _ = writeln!(self.body, "  {me}depth = load i32, ptr %active, align 4");
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}offset = load i64, ptr @tcir_depth_off
+  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
+  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9"
+            );
+        }
         let _ = writeln!(
             self.body,
-            "  {me}offset = load i64, ptr @tcir_depth_off
-  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
-  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9
-  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+            "  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );

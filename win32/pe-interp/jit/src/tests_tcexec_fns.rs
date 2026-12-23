@@ -3842,6 +3842,116 @@ fn tc_single_site_recursion() {
     }
 }
 
+/// Folding a recursive call must keep the direct helper's depth check.
+/// A helper that skips its own caller can resume an older activation.
+#[test]
+fn tc_recursive_leaf_redirect() {
+    const HELPER: u32 = CODE + SPAN;
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        let mut entry = a.create_label();
+        let mut base = a.create_label();
+        a.set_label(&mut entry)?;
+        // Exercise a decision tree beyond the usual 24-block
+        // primary-entry threshold. Keep each branch small enough
+        // to stay within the operation budget.
+        a.test(ecx, ecx)?;
+        for _ in 0..22 {
+            a.jecxz(base)?;
+        }
+        a.test(ecx, ecx)?;
+        a.jz(base)?;
+        a.dec(ecx)?;
+        a.call(entry)?;
+        a.adc(eax, 2)?;
+        a.ret()?;
+        a.set_label(&mut base)?;
+        a.stc()?;
+        a.call(HELPER as u64)?;
+        a.adc(eax, 1)?;
+        a.ret()
+    });
+    let helper = b(|a| {
+        let mut normal = a.create_label();
+        a.test(edx, edx)?;
+        a.jz(normal)?;
+        a.add(esp, 4)?;
+        a.mov(dword_ptr(esp), edx)?;
+        a.set_label(&mut normal)?;
+        a.stc()?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
+        for (k, byte) in assemble(body, pc, "tc_recursive_leaf_redirect")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    let regions = [lower_leaf(CODE, caller), lower_leaf(HELPER, helper)];
+    let r = &regions[0];
+    assert!((25..=32).contains(&r.blocks.len()));
+    let next = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last()? {
+            ir::Op::Call(c) if matches!(b.ops[c.exit.pc as usize], ir::Op::Const(CODE)) => {
+                Some(c.exit.next)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let links = llvm::Indirect::new(&regions, &[], |_| true);
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let ll = llvm::module_tc_linked(r, &by_pc, &resolve, false, &links).0;
+    assert!(ll.contains("%active = alloca") && ll.contains("ancestor = icmp eq i32"));
+    let missing = llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &links).0;
+    assert!(!missing.contains("%active = alloca"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_recursive_leaf_redirect",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for n in [1u32, 4, 16] {
+        for (redirect, target) in [(0, DONE), (next, DONE), (DATA, DATA), (0, HELPER)] {
+            let reset = |ctx: &mut Context| {
+                init(ctx, 0);
+                ctx.depth = 3;
+                ctx.unwinding = false;
+                ctx.cpu.regs.ecx = n;
+                ctx.cpu.regs.edx = redirect;
+            };
+            reset(&mut ctx);
+            unsafe {
+                *m.limit = if target == HELPER {
+                    ctx.depth + n
+                } else {
+                    u32::MAX
+                }
+            };
+            let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            assert_eq!(
+                (pc, ctx.depth, ctx.unwinding),
+                (target, 3, redirect != 0 || target == HELPER)
+            );
+            let got = out(&ctx, pc);
+            reset(&mut ctx);
+            let ret = interp_until(&mut ctx, CODE, 10_000, Some(target)).unwrap();
+            let bad = diff(&got, &out(&ctx, ret), !0);
+            assert!(
+                bad.is_empty(),
+                "n={n}, redirect={redirect:x}, target={target:x}, {bad:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn tc_recursive_continuations_vs_interpreter() {
     let _serial = crate::tests_exec::serial();
