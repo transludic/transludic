@@ -1870,6 +1870,7 @@ impl Lx<'_> {
                 }
                 Op::Load128(addr) | Op::Store128(addr, _) => {
                     let a = self.val(*addr);
+                    let vol = self.guest_volatile();
                     let _ = writeln!(
                         self.body,
                         "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
@@ -1879,20 +1880,21 @@ impl Lx<'_> {
                         let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                         let _ = writeln!(
                             self.body,
-                            "  store <4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                            "  store {vol}<4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}v = load <4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            "  {me}v = load {vol}<4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
                         );
                     }
                 }
                 Op::Load64(addr) => {
                     let a = self.val(*addr);
+                    let vol = self.guest_volatile();
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}v = load <2 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}v = load {vol}<2 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                     );
                 }
                 Op::Load { size, signed, addr } => {
