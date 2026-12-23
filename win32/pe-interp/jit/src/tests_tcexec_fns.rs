@@ -5652,6 +5652,7 @@ fn tc_installed_callback() {
     const CHILD: u32 = TARGET + SPAN;
     const INIT: u32 = CHILD + SPAN;
     fn slow(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.edi = ctx.cpu.flags.bits();
         ctx.cpu.regs.eax += 100;
         ctx.pop32()
     }
@@ -5681,7 +5682,12 @@ fn tc_installed_callback() {
             b(|a| {
                 let mut again = a.create_label();
                 a.set_label(&mut again)?;
+                // The CALL overwrites this comparison's memory input.
+                let mut invoke = a.create_label();
                 a.cmp(dword_ptr(esp - 4), 7)?;
+                a.jne(invoke)?;
+                a.stc()?;
+                a.set_label(&mut invoke)?;
                 a.call(dword_ptr(esi + 12))?;
                 a.add(ebx, -1)?;
                 a.jnz(again)?;
@@ -5712,6 +5718,8 @@ fn tc_installed_callback() {
     assert!(ll.contains("call i32 @tcic_1200("));
     assert!(ll.contains("call i32 @tcc_1400("));
     assert!(!ll.contains("%checked = alloca"));
+    assert!(ll.contains("_saved = phi i32"));
+    assert!(ll.contains("_cold0_late"));
     regions[1].split = true;
     assert!(
         llvm::Indirect::new(&regions, &[], |_| true)
@@ -5744,6 +5752,7 @@ fn tc_installed_callback() {
         (true, 2, 3, DONE, 1003, STACK + 4),
         (true, 1, 3, DATA, 3, STACK - 4),
         (true, 0, 2, TARGET, 0, STACK - 4),
+        (true, 3, 2, TARGET, 0, STACK - 4),
     ] {
         init(&mut ctx, 0);
         ctx.funcs = funcs;
@@ -5758,7 +5767,8 @@ fn tc_installed_callback() {
         ctx.cpu.regs.ebx = 2;
         ctx.cpu.regs.edx = mode;
         ctx.memory.write::<u32>(DATA + 12, TARGET);
-        ctx.memory.write::<u32>(STACK - 4, 0);
+        ctx.memory
+            .write::<u32>(STACK - 4, if mode == 3 { 7 } else { 0 });
         let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
         assert_eq!(
             (pc, ctx.cpu.regs.eax, ctx.cpu.regs.esp),
@@ -5766,7 +5776,11 @@ fn tc_installed_callback() {
         );
         assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
         if target == TARGET {
-            assert_eq!(ctx.cpu.flags.bits() & 0x8c5, 0x85);
+            let flags = if mode == 3 { 0x45 } else { 0x85 };
+            assert_eq!(ctx.cpu.flags.bits() & 0x8c5, flags);
+        }
+        if !warm {
+            assert_eq!(ctx.cpu.regs.edi & 0x8c5, 0x85);
         }
     }
 }

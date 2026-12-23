@@ -469,6 +469,12 @@ impl Lx<'_> {
         (first < end).then_some((first, c))
     }
 
+    pub(super) fn delayed_indirect(&self) -> bool {
+        self.flag_callbacks.get(self.bi) == Some(&true)
+            && !self.indirect.is_empty()
+            && self.late.contains_key(&self.bi)
+    }
+
     pub(super) fn restore_call_flags(&mut self, flags: V) {
         if let Some(first) = self.copy_flags {
             self.ops(first as usize..flags as usize + 1, None);
@@ -476,7 +482,7 @@ impl Lx<'_> {
         // A loop backedge is emitted after this block. Record each
         // cold use so it can receive its own flag expression once that
         // edge is known. Sharing one expression hoists it above the switch.
-        if self.private_regs
+        if (self.private_regs || self.delayed_indirect())
             && !self.indirect.is_empty()
             && self.vmask == 0
             && matches!(
@@ -576,7 +582,7 @@ impl Lx<'_> {
         self.invalidate_indirect();
         // The probe reads only the cache. An unknown target may enter
         // with live flags and must see the caller's complete state.
-        if self.copy_flags.is_some() || self.private_regs {
+        if self.copy_flags.is_some() || self.private_regs || self.delayed_indirect() {
             self.restore_call_flags(flags);
         }
         let private = self.private_regs;

@@ -172,6 +172,7 @@ struct Lx<'a> {
     cold_flags: Vec<usize>,
     /// Loop latch for each call in a chain of private integer callbacks.
     private_callbacks: &'a [Option<B>],
+    flag_callbacks: &'a [bool],
     n: u32,
     /// Block parameters that may differ from their CPU slots.
     dirty: u32,
@@ -2250,7 +2251,11 @@ impl Lx<'_> {
                     self.store_state(param_off(k as u32), &self.val(v));
                 }
             }
-        } else if inline.is_some() || primary.is_some() || self.copy_flags.is_some() {
+        } else if inline.is_some()
+            || primary.is_some()
+            || self.copy_flags.is_some()
+            || self.delayed_indirect()
+        {
             // A primary entry clears flags. Only a rejected call or
             // dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
@@ -3530,14 +3535,15 @@ fn emit_with<'a>(
     // A pure integer callback can use the same private frame as a direct
     // integer leaf. Check each site independently: a destructor elsewhere
     // in this caller may need to run a nested call on the real Context.
-    let integer_sites = sites.filter(|_| !forwarded.is_empty() && vec_mask(r) == 0);
+    let integer_sites = sites.filter(|_| vec_mask(r) == 0);
     let mut private_callbacks = Vec::new();
+    let mut flag_callbacks = Vec::new();
     if let Some(sites) = integer_sites {
         private_callbacks.resize(r.blocks.len(), None);
+        flag_callbacks.resize(r.blocks.len(), false);
         let mut next_call = vec![None; r.blocks.len()];
         for (&bi, bodies) in sites {
-            if bodies.iter().all(|l| forwarded.contains(&l.pc))
-                && let Some(Op::Call(c)) = r.blocks[bi].ops.last()
+            if let Some(Op::Call(c)) = r.blocks[bi].ops.last()
                 && let Some(next) = c.cont
                 && next as usize > bi
                 && matches!(
@@ -3561,7 +3567,8 @@ fn emit_with<'a>(
                         }
                     });
                 }
-                if uses == 1 {
+                flag_callbacks[bi] = uses == 1;
+                if uses == 1 && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
                     next_call[bi] = Some(next as usize);
                 }
             }
@@ -3878,6 +3885,7 @@ fn emit_with<'a>(
             forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
+            flag_callbacks: &flag_callbacks,
             forward_arithmetic: arithmetic,
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),

@@ -614,7 +614,7 @@ impl Lx<'_> {
     }
 }
 
-/// A backedge passes a flag expression to a call or division block.
+/// An edge passes a flag expression to a call or division block.
 /// Carry the original flag word instead, then reconstruct the expression
 /// after the PHIs. LLVM can now sink it to a failed call or divide guard.
 pub(super) struct LateFlags {
@@ -631,7 +631,7 @@ impl LateFlags {
     pub(super) fn cold_copy(&self, out: &mut String, r: &Region, i: usize) {
         let ops = &r.blocks[self.source].ops;
         out.push_str(
-            &replay(ops, &self.back, self.masked.is_some(), &format!("_cold{i}"))
+            &replay(ops, &self.back, self.input.is_some(), &format!("_cold{i}"))
                 .unwrap()
                 .0,
         );
@@ -730,11 +730,14 @@ impl Lx<'_> {
             && self.integer_leaf
             && self.r.blocks.len() >= 3
             && returns_flags(target);
-        if to >= self.bi && !returning {
+        // Forward callbacks need incoming flags only on a depth failure
+        // or a miss in the dispatch cache.
+        let forward = to > self.bi && self.flag_callbacks.get(to) == Some(&true);
+        if to >= self.bi && !returning && !forward {
             return;
         }
         let masked_exit = returning || self.div_merges.contains(&to);
-        if !masked_exit {
+        if !masked_exit && !forward {
             let Some(Op::Call(c)) = target.last() else {
                 return;
             };
@@ -749,7 +752,9 @@ impl Lx<'_> {
         if !e.args.iter().map(|&v| self.val(v)).eq(args.iter().cloned()) {
             return;
         }
-        if let Some((code, input)) = replay(&self.r.blocks[self.bi].ops, e, masked_exit, "") {
+        if let Some((code, input)) =
+            replay(&self.r.blocks[self.bi].ops, e, masked_exit || forward, "")
+        {
             // Mask before the PHI so InstCombine can remove bits set by
             // the comparison. A handler can change every bit on resume.
             let masked = masked_exit.then(|| {
