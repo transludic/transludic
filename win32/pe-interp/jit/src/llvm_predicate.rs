@@ -326,6 +326,79 @@ pub(super) struct Extremum {
     pub(super) high_eax: bool,
 }
 
+/// The retained operand must preserve all of EAX[31:16] and the
+/// replacement must contribute no bits there. This admits both AX and AL.
+fn carries_high_eax(ops: &[Op], value: V) -> bool {
+    match ops[value as usize] {
+        Op::Param(0) => true,
+        Op::Bin(Bin::Or, hi, lo) => {
+            matches!(ops[hi as usize], Op::Bin(Bin::And, v, m)
+                if matches!(ops[v as usize], Op::Param(0))
+                && matches!(ops[m as usize], Op::Const(keep) if keep & 0xffff_0000 == 0xffff_0000))
+                && matches!(ops[lo as usize], Op::Bin(Bin::And, _, m)
+                    if matches!(ops[m as usize], Op::Const(mask) if mask <= 0xffff))
+        }
+        _ => false,
+    }
+}
+
+/// The primary entry can initialize EAX before a comparison loop. Walk
+/// backwards from the header. Every path must either carry the high word
+/// or start with the same definition in the entry block. A call after the
+/// loop is harmless, a continuation into the loop invalidates the proof.
+pub(super) fn loop_eax(r: &Region, entry: usize, header: usize) -> Option<(usize, V)> {
+    let ops = &r.blocks[header].ops;
+    if header == entry
+        || r.blocks.len() > 32
+        || !ops.iter().any(|op| matches!(op, Op::X87(X87::Com(_))))
+        || !ops.iter().any(|op| {
+            matches!(*op, Op::Bin(Bin::And, x, y)
+            if matches!(ops[x as usize], Op::Param(0))
+                && matches!(ops[y as usize], Op::Const(0xffff_0000)))
+        })
+    {
+        return None;
+    }
+    let mut seen = vec![false; r.blocks.len()];
+    let mut todo = vec![header];
+    let mut source = None;
+    let mut cycle = false;
+    seen[header] = true;
+    while let Some(to) = todo.pop() {
+        for (from, b) in r.blocks.iter().enumerate() {
+            for op in &b.ops {
+                let e = match op {
+                    Op::Call(c) if c.cont == Some(to as B) => return None,
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                        if e.to as usize == to =>
+                    {
+                        e
+                    }
+                    _ => continue,
+                };
+                if e.poll.is_some() {
+                    return None;
+                }
+                if from == entry {
+                    if to != header || source.replace((from, e.args[0])).is_some() {
+                        return None;
+                    }
+                } else {
+                    if !carries_high_eax(&b.ops, e.args[0]) {
+                        return None;
+                    }
+                    cycle |= from == header;
+                    if !seen[from] {
+                        seen[from] = true;
+                        todo.push(from);
+                    }
+                }
+            }
+        }
+    }
+    source.filter(|_| cycle)
+}
+
 /// Prove EAX[31:16] invariant over the entire fixed path. The only
 /// entrance is the primary entry and uninterrupted() excludes calls.
 /// Every edge must pass EAX unchanged or replace only its low word.
@@ -336,17 +409,7 @@ fn high_eax(r: &Region) -> bool {
             let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
                 return true;
             };
-            match ops[e.args[0] as usize] {
-                Op::Param(0) => true,
-                Op::Bin(Bin::Or, hi, lo) => {
-                    matches!(ops[hi as usize], Op::Bin(Bin::And, v, m)
-                        if matches!(ops[v as usize], Op::Param(0))
-                        && matches!(ops[m as usize], Op::Const(0xffff_0000)))
-                        && matches!(ops[lo as usize], Op::Bin(Bin::And, _, m)
-                            if matches!(ops[m as usize], Op::Const(0xffff)))
-                }
-                _ => false,
-            }
+            carries_high_eax(ops, e.args[0])
         })
     })
 }

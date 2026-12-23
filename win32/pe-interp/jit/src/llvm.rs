@@ -226,6 +226,7 @@ struct Lx<'a> {
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
     extremum: Option<predicate::Extremum>,
+    loop_eax: Option<(usize, V)>,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
@@ -1668,7 +1669,8 @@ impl Lx<'_> {
                     // FNSTSW only replaces AX. Using the invariant high
                     // word lets LLVM sink status packing past the loop.
                     let high_eax = *bo == Bin::And
-                        && self.extremum.is_some_and(|plan| plan.high_eax)
+                        && (self.loop_eax.is_some()
+                            || self.extremum.is_some_and(|plan| plan.high_eax))
                         && matches!(b.ops[*x as usize], Op::Param(0))
                         && matches!(b.ops[*y as usize], Op::Const(0xffff_0000));
                     let y = if *bo == Bin::Or && stack.is_some() && self.fast.is_empty() {
@@ -1688,7 +1690,8 @@ impl Lx<'_> {
                             .insert(me.clone(), (self.val(raw), y.clone()));
                     }
                     let x = if high_eax {
-                        "%e0".to_owned()
+                        self.loop_eax
+                            .map_or_else(|| "%e0".to_owned(), |(bi, v)| self.val_at(bi, v))
                     } else {
                         self.val(*x)
                     };
@@ -4973,6 +4976,10 @@ windows:"#,
             carry_returns: links.carry_returns,
             guarded_return,
             private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            loop_eax: match mode {
+                EntryMode::Fixed(plan, _) => plan.loop_eax(r, bi),
+                _ => None,
+            },
             extremum: match mode {
                 EntryMode::Fixed(plan, _) => plan.extrema.get(bi).copied().flatten(),
                 _ => None,

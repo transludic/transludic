@@ -1023,6 +1023,19 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    pub(super) fn loop_eax(&self, r: &Region, header: usize) -> Option<(usize, V)> {
+        // The ordinary edge graph must describe every way into the loop.
+        if !self.resume.is_empty()
+            || self.recursive
+            || !self.divide_prefix.is_empty()
+            || !self.divisors.is_empty()
+            || r.split
+        {
+            return None;
+        }
+        predicate::loop_eax(r, self.entry, header)
+    }
+
     pub(super) fn relative(&self) -> bool {
         self.comparison || self.upper < 8
     }

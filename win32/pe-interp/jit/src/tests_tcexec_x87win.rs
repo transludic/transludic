@@ -959,6 +959,64 @@ fn tc_x87_window_status() {
 }
 
 #[test]
+fn tc_x87_loop_preserved_eax() {
+    for overwrite in [false, true] {
+        let (name, body) = case("EAX around a comparison loop", move |a| {
+            let mut again = a.create_label();
+            let mut next = a.create_label();
+            let mut done = a.create_label();
+            a.mov(eax, dword_ptr(esi + 8))?;
+            a.test(ecx, ecx)?;
+            a.jz(done)?;
+            a.set_label(&mut again)?;
+            a.fld(dword_ptr(esi))?;
+            a.fcomp(dword_ptr(esi + 4))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 1)?;
+            a.jz(next)?;
+            if overwrite {
+                a.mov(eax, edx)?;
+            } else {
+                a.mov(al, 1)?;
+            }
+            a.set_label(&mut next)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_loop_preserved_eax",
+            vec![fun(&name, body, vec![])],
+            36,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ecx = [0, 1, 4][k % 3];
+                    ctx.cpu.regs.edx = 0x6543_2100;
+                    ctx.cpu.fpu.st_top = [8, 4][k / 9 % 2];
+                    ctx.cpu.fpu.control = [0x027f, 0x0e7f][k / 18];
+                    ctx.memory
+                        .write::<f32>(DATA, [-1.0, 0.0, f32::NAN][k / 3 % 3]);
+                    ctx.memory.write::<f32>(DATA + 4, 0.0);
+                    ctx.memory.write::<u32>(DATA + 8, 0xabcd_1234);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("%fixed ="));
+                assert_eq!(
+                    hot.lines()
+                        .any(|l| l.contains("and i32 %b0_v") && l.ends_with(", -65536")),
+                    !overwrite
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_compare_reload() {
     let (name, body) = case("ordered maximum keeps the first operand on a tie", |a| {
         let mut skip = a.create_label();
