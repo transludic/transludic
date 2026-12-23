@@ -3,12 +3,13 @@
 //! so prove the finite exponent bounds on *every* path before emission.
 use super::*;
 
-// One unit bounds both magnitude and spacing by 16 powers of two.
-// A finite value is strictly below 2^(16*n) in magnitude, on the
-// 2^(-16*n) grid. All f32 values and i32 inputs fit n=10. Zero
-// denotes this same bound and at most 24 significant bits.
-const INPUT: u8 = 10;
-const UNKNOWN: u8 = 63;
+// One unit bounds both magnitude and spacing by 8 powers of two.
+// A finite value is strictly below 2^(8*n) in magnitude, on the
+// 2^(-8*n) grid. All f32 values and i32 inputs fit n=19. Zero
+// denotes this same bound and at most 24 significant bits. Reserve
+// seven units for a quotient. Even 2*UNKNOWN + 7 fits in one byte.
+const INPUT: u8 = 19;
+const UNKNOWN: u8 = 124;
 
 pub(in super::super) struct Chop {
     exact: std::collections::BTreeSet<(usize, usize)>,
@@ -39,26 +40,36 @@ impl Chop {
         {
             return None;
         }
-        // Limit code growth to repeated mixed integer/f32 products
-        // feeding comparisons or a reciprocal in a projection.
+        // Require two mixed integer/f32 comparisons, a reciprocal
+        // projection, or a register divide and two 3D dot products.
+        // Ordinary matrix products do not warrant another body.
+        let products = |ops: &[Op]| {
+            ops.iter()
+                .filter(|o| matches!(o, Op::X87(X87::Arith(FOp::Mul, _, FSrc::F32(_)))))
+                .count()
+        };
         let dots = r.blocks.iter().filter(|b| {
             b.ops
                 .iter()
                 .filter(|o| matches!(o, Op::X87(X87::PushI32(_))))
                 .count()
                 >= 2
-                && b.ops
-                    .iter()
-                    .filter(|o| matches!(o, Op::X87(X87::Arith(FOp::Mul, _, FSrc::F32(_)))))
-                    .count()
-                    >= 2
+                && products(&b.ops) >= 2
         });
         let projection = dots.clone().any(|b| {
             b.ops
                 .iter()
                 .any(|o| matches!(o, Op::X87(X87::Arith(FOp::DivR, _, FSrc::F32(_)))))
         });
-        if !projection
+        let interpolation = r.blocks.iter().any(|b| products(&b.ops) >= 6)
+            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                matches!(
+                    op,
+                    Op::X87(X87::Arith(FOp::Div | FOp::DivR, _, FSrc::St(_)))
+                )
+            });
+        if !interpolation
+            && !projection
             && dots
                 .filter(|b| b.ops.iter().any(|o| matches!(o, Op::X87(X87::Com(_)))))
                 .nth(1)
@@ -121,14 +132,17 @@ impl Chop {
                                     // A finite quotient of nonzero finite
                                     // operands is between the product grid
                                     // and its reciprocal. Reserve another
-                                    // 64 bits for the rounded significand.
+                                    // 56 bits for the rounded significand.
                                     // Dividing by infinity can produce zero.
-                                    FOp::DivR if matches!(src, FSrc::F32(_)) => {
-                                        a.max(INPUT) + b.max(INPUT) + 4
+                                    FOp::Div | FOp::DivR
+                                        if matches!(src, FSrc::St(_))
+                                            || matches!((op, src), (FOp::DivR, FSrc::F32(_))) =>
+                                    {
+                                        a.max(INPUT) + b.max(INPUT) + 7
                                     }
                                     _ => return None,
                                 };
-                                // Up to 62 units (992 bits), all finite
+                                // Up to 123 units (984 bits), all finite
                                 // arithmetic stays clear of overflow and
                                 // nonzero results stay normal.
                                 if width >= UNKNOWN {
@@ -194,11 +208,10 @@ impl Lx<'_> {
             FOp::Add => "fadd",
             FOp::Sub | FOp::SubR => "fsub",
             FOp::Mul => "fmul",
-            FOp::DivR => "fdiv",
-            _ => unreachable!(),
+            FOp::Div | FOp::DivR => "fdiv",
         };
         let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
-        if op == FOp::DivR {
+        if matches!(op, FOp::Div | FOp::DivR) {
             let _ = writeln!(self.body, "  {me}zero = fcmp oeq double {me}r, 0.0");
         }
         let result = if self.chop.unwrap().exact.contains(&(self.bi, i)) {

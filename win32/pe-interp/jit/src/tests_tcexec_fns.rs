@@ -12065,6 +12065,136 @@ fn tc_x87_chop_quotient() {
 }
 
 #[test]
+fn tc_x87_chop_aligned_call() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CONTROL: u32 = HELPER + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebx, 2)?;
+            a.set_label(&mut again)?;
+            for p in [0, 12] {
+                for i in 0..3 {
+                    a.fld(dword_ptr(esi + p + 4 * i))?;
+                    a.fmul(dword_ptr(esi + 24 + 4 * i))?;
+                    if i != 0 {
+                        a.faddp(st1, st0)?;
+                    }
+                }
+                a.fsub(dword_ptr(esi + 36))?;
+            }
+            a.fdivp(st1, st0)?;
+            a.fst(qword_ptr(edi))?;
+            a.call(HELPER as u64)?;
+            a.mov(dword_ptr(edi + 8), eax)?;
+            a.mov(dword_ptr(edi + 12), edx)?;
+            a.fld(dword_ptr(esi + 12))?;
+            a.fstp(qword_ptr(edi + 16))?;
+            a.call(CONTROL as u64)?;
+            a.fld(dword_ptr(esi + 16))?;
+            a.fmul(dword_ptr(esi + 24))?;
+            a.call(HELPER as u64)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(&mut ctx, HELPER, nearest_integer_helper(0, 16));
+    install_leaf(
+        &mut ctx,
+        CONTROL,
+        b(|a| {
+            let mut done = a.create_label();
+            a.fldcw(word_ptr(esi + 40))?;
+            a.cmp(dword_ptr(esi + 44), 0)?;
+            a.je(done)?;
+            a.fld1()?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    let rs = [caller, helper];
+    let emit = |rs: &[ir::Region]| {
+        let by_pc = rs.iter().map(|r| (r.pc, r)).collect();
+        let links = llvm::Indirect::new(rs, &[], |_| true);
+        llvm::module_tc_linked(
+            &rs[0],
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &links,
+        )
+    };
+    let mut plain = rs.clone();
+    for op in plain[0].blocks.iter_mut().flat_map(|b| &mut b.ops) {
+        if let ir::Op::X87(ir::X87::Arith(f @ ir::FOp::Div, ..)) = op {
+            *f = ir::FOp::Sub;
+        }
+    }
+    assert!(!emit(&plain).0.contains("_chop("));
+    let (ll, native) = emit(&rs);
+    for ir in std::iter::once(&ll).chain(native.iter().filter(|_| cfg!(target_arch = "x86_64"))) {
+        assert!(ir.contains("%aligned_parallel"));
+        let hot = ir
+            .split(&format!("define internal i64 @t_{CODE:x}_chop"))
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(hot.contains("@tcir_residual_div("));
+        assert!(hot.contains("pc_rc, 3584"));
+        let ir = ir.replace("truncating:\n", "truncating:\n  call void @tcir_spin()\n");
+        let Some(m) = load(
+            &ir,
+            &stubs(&BTreeSet::from([CONTROL])),
+            "tc_x87_chop_aligned_call",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for (cw, next, push, parallel) in [
+            (0xe7f, 0xe7f, false, 0),
+            (0xe7f, 0x27f, false, 0),
+            (0xe7f, 0xe7f, true, 0),
+            (0xe7f, 0xe7f, false, 1),
+            (0x27f, 0x27f, false, 0),
+        ] {
+            for x in [
+                -1.125,
+                0.,
+                f32::from_bits(1),
+                f32::MAX,
+                f32::INFINITY,
+                f32::from_bits(0xff80_0123),
+            ] {
+                unsafe {
+                    *m.spins = 0;
+                    *m.parallel = parallel;
+                }
+                check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+                    ctx.cpu.fpu.control = cw;
+                    ctx.cpu.fpu.st_top = 8;
+                    for (i, v) in [1.5, -2.25, 1., x, 1.125, 1., -1.0000001, -2., 0.75, -0.5]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctx.memory.write::<f32>(DATA + i as u32 * 4, v);
+                    }
+                    ctx.memory.write::<u16>(DATA + 40, next);
+                    ctx.memory.write::<u32>(DATA + 44, u32::from(push));
+                });
+                assert_eq!(unsafe { *m.spins }, u32::from(cw == 0xe7f && parallel == 0));
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_x87_fraction_leaf() {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);

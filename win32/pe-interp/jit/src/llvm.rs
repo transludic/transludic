@@ -3824,6 +3824,10 @@ fn module_tc_inner(
                 && !leaf::forwardable(r, leaves, true, true).is_empty()
             {
                 links.aligned_leaf = Some(l.pc);
+                // A chop copy uses the ordinary helper entry, with the
+                // original FCW. Keep private nearest-mode register
+                // forwarding confined to EntryMode::Fixed.
+                plan.chop = x87win::Chop::plan(r, &plan);
             }
             let expanded = links
                 .dead_returns
