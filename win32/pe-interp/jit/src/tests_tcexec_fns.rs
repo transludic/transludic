@@ -7133,3 +7133,125 @@ fn tc_signed_after_add_constant() {
     }
     check("tc_signed_after_add_constant", cases, 2);
 }
+
+#[test]
+fn tc_x87_leaf_top() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let caller = b(|a| {
+        let mut again = a.create_label();
+        let mut next = a.create_label();
+        a.fld1()?;
+        a.set_label(&mut again)?;
+        a.fld1()?;
+        a.call(HELPER as u64)?;
+        // Between the first call and the next x87 operation, both
+        // divides can fault. A handler can push values or change RC.
+        a.xor(edx, edx)?;
+        a.div(ebp)?;
+        a.xor(edx, edx)?;
+        a.div(ebp)?;
+        a.jmp(next)?;
+        a.set_label(&mut next)?;
+        a.fadd(qword_ptr(DATA + 8))?;
+        a.fld1()?;
+        a.call(HELPER as u64)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.fstp(qword_ptr(DATA + 16))?;
+        a.ret()
+    });
+    let helper = b(|a| {
+        let mut pop = a.create_label();
+        a.fcom(qword_ptr(DATA))?;
+        a.test(edi, edi)?;
+        a.jnz(pop)?;
+        a.mov(dword_ptr(esp), DONE)?;
+        a.set_label(&mut pop)?;
+        a.fstp(qword_ptr(DATA + 24))?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
+        for (k, byte) in assemble(body, pc, "tc_x87_leaf_top")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    let regions = [lower_leaf(CODE, caller), lower_leaf(HELPER, helper)];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let links = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit =
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &links).0;
+    let ll = emit(&regions[0]);
+    assert_eq!(
+        ll.lines()
+            .filter(|s| s.contains("result_top = icmp eq") && s.ends_with(", 7"))
+            .count(),
+        2
+    );
+    assert!(ll.contains("div_resume"));
+    // A divide block must be straight-line integer code ending at
+    // a valid entry. Keep the unrelated call continuations intact.
+    let mut missing = regions[0].clone();
+    let div = missing
+        .blocks
+        .iter_mut()
+        .find(|b| b.ops.iter().any(|op| matches!(op, ir::Op::DivError { .. })))
+        .unwrap();
+    let Some(ir::Op::Br(ir::Target::Block(edge))) = div.ops.last() else {
+        unreachable!()
+    };
+    let to = edge.to;
+    missing.entries.retain(|&(_, id)| id != to);
+    assert!(!emit(&missing).contains("div_resume"));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_leaf_top", &[CODE]) else {
+        return;
+    };
+    let side = regions[0].blocks[1].pc;
+    for (mode, d, limit, redirect, stop, calls) in [
+        (DivMode::Default, 3, 4, false, DONE, 0),
+        (DivMode::Resume, 0, 4, false, DONE, 4),
+        (DivMode::Push, 0, 4, false, DONE, 4),
+        (DivMode::Unwind(DATA), 0, 4, false, DATA, 1),
+        (DivMode::Default, 0, 4, true, DONE, 0),
+        (DivMode::Default, 0, 3, false, HELPER, 0),
+    ] {
+        unsafe { *m.limit = limit };
+        for (pc, cw) in [(CODE, 0x027f), (side, 0x027f), (CODE, 0x0f7f)] {
+            let reset = |ctx: &mut Context| {
+                init(ctx, 0);
+                ctx.cpu.fpu.control = cw;
+                if pc == side {
+                    ctx.cpu.fpu.push(-1.25);
+                }
+                ctx.depth = 3;
+                ctx.unwinding = false;
+                ctx.cpu.regs.edi = u32::from(!redirect);
+                ctx.cpu.regs.ebp = d;
+                ctx.cpu.regs.ecx = 2;
+                ctx.memory.write::<f64>(DATA + 8, 0.125);
+            };
+            reset(&mut ctx);
+            let n = with_div_mode(mode, || {
+                assert_eq!(runtime::tcir::enter(&mut ctx, pc, CODE, m.fns[0]), stop);
+            });
+            assert_eq!(n, calls);
+            assert_eq!((ctx.depth, ctx.unwinding), (3, redirect || stop != DONE));
+            let got = out(&ctx, stop);
+            reset(&mut ctx);
+            let n = with_div_mode(mode, || {
+                assert_eq!(interp_until(&mut ctx, pc, 1000, Some(stop)).unwrap(), stop);
+            });
+            assert_eq!(n, calls);
+            let bad = diff(&got, &out(&ctx, stop), !0);
+            assert!(
+                bad.is_empty(),
+                "{mode:?} {pc:x} {cw:x} {stop:x} {redirect}: {bad:?}"
+            );
+        }
+    }
+}

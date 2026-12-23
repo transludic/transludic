@@ -197,6 +197,8 @@ struct Lx<'a> {
     carry_returns: &'a [u32],
     guarded_return: bool,
     private_return: bool,
+    /// Entry-relative TOPs of the fixed plan. Checked on every return.
+    fixed_tops: &'a [i32],
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
@@ -2367,7 +2369,7 @@ impl Lx<'_> {
                     let top = self.load_state(S_FTOP);
                     let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
-                    let expected = x87win::return_top(&self.r.blocks[cont as usize]);
+                    let expected = 8 + self.fixed_tops[cont as usize];
                     let check = if expected == 8 { "empty" } else { "result_top" };
                     let _ = writeln!(self.body, "  {me}{check} = icmp eq i32 {top}, {expected}");
                     let guard = if let Some(cw) = cw {
@@ -3138,7 +3140,7 @@ fn module_tc_inner(
             EntryMode::OtherEntry
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
-        } else if let Some(plan) = x87win::fixed_stack(r) {
+        } else if let Some(plan) = x87win::fixed_stack(r, leaves) {
             let expanded = links
                 .dead_returns
                 .filter(|pcs| pcs.contains(&r.pc))
@@ -3904,6 +3906,10 @@ fn emit_with<'a>(
             carry_returns: links.carry_returns,
             guarded_return,
             private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            fixed_tops: match mode {
+                EntryMode::Fixed(plan, _) => &plan.tops,
+                _ => &[],
+            },
             forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,

@@ -571,6 +571,8 @@ pub(crate) enum DivMode {
     /// The handler changes eax, edx, ebx, CF, st0, xmm0 and the dword at esi + 0x34, then
     /// resumes after the instruction.
     Resume,
+    /// Resume with a different x87 stack and control word.
+    Push,
     /// The handler goes on at this address instead (an `__except` block, say).
     Unwind(u32),
 }
@@ -601,6 +603,12 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
             }
             ctx.cpu64.xmm[0] = 0x4040_0000;
             ctx.memory.write::<u32>(data, 9);
+            Some(next)
+        }
+        DivMode::Push => {
+            let f = &mut ctx.cpu.fpu;
+            f.push(2.5);
+            f.control = 0x0f7f;
             Some(next)
         }
         DivMode::Unwind(to) => Some(to),

@@ -408,7 +408,9 @@ pub(super) struct Fixed {
     pub transfer_call: bool,
     /// Local slots are costly across repeated recursive calls.
     recursive: bool,
-    tops: Vec<i32>,
+    pub(super) tops: Vec<i32>,
+    /// Net TOP change if every return under this plan agrees.
+    delta: Option<i32>,
     resume: Vec<Vec<B>>,
     lower: i32,
     upper: i32,
@@ -441,8 +443,37 @@ impl Fixed {
     }
 }
 
-pub(super) fn fixed_stack(r: &Region) -> Option<Fixed> {
-    analyze(r, Vec::new()).or_else(|| analyze(r, table_exits(r)?))
+pub(super) fn fixed_stack(r: &Region, leaves: &[&Region]) -> Option<Fixed> {
+    analyze(r, Vec::new(), &[])
+        .or_else(|| analyze(r, table_exits(r)?, &[]))
+        .or_else(|| {
+            if r.split
+                || leaves.is_empty()
+                || r.blocks.len() > 96
+                || !r
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+            {
+                return None;
+            }
+            // A continuation may use the x87 result much later. Predict
+            // its depth from the inlined leaf, then still check the actual
+            // TOP on every return before using absolute slots.
+            let hints = leaves
+                .iter()
+                .filter_map(|l| {
+                    if vec_mask(l) != TC_X87 || !leaf::eligible(l) {
+                        return None;
+                    }
+                    Some((l.pc, analyze(l, Vec::new(), &[])?.delta?))
+                })
+                .collect::<Vec<_>>();
+            if hints.is_empty() {
+                return None;
+            }
+            analyze(r, Vec::new(), &hints)
+        })
 }
 
 // The gatherer reads jump tables in both directions to handle negative
@@ -498,13 +529,29 @@ fn table_exits(r: &Region) -> Option<Vec<Vec<B>>> {
 /// A continuation that immediately consumes an x87 result needs at least
 /// that many occupied slots. Pick the shallowest feasible stack and
 /// guard the actual return against it before using fixed slots.
-pub(super) fn return_top(block: &Block) -> i32 {
+fn return_top(block: &Block) -> i32 {
     let ops = &block.ops;
     let end = ops.iter().position(barrier).unwrap_or(ops.len());
     Window::new(ops, 0..end).map_or(8, |w| w.upper)
 }
 
-fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
+// A handled divide error can change the entire x87 state. Allow a
+// straight integer block only if we can finish it with the ordinary
+// emitter and leave the fixed plan at the successor without replay.
+fn divide_resume(r: &Region, ops: &[Op]) -> bool {
+    let [body @ .., Op::Br(Target::Block(e))] = ops else {
+        return false;
+    };
+    !r.split
+        && r.slots == 0
+        && e.poll.is_none()
+        && r.entries.contains(&(r.blocks[e.to as usize].pc, e.to))
+        && body.iter().all(|op| {
+            matches!(op, Op::DivError { .. }) || (!barrier(op) && !matches!(op, Op::X87(_)))
+        })
+}
+
+fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
     let mut todo = vec![entry];
@@ -518,10 +565,14 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     let mut needs_control = false;
     let mut calls = 0;
     let mut callback = false;
+    let mut predicted = 0;
+    let mut delta = None;
+    let mut consistent = true;
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
         let mut top = tops[i]?;
         let mut start = 0;
+        let mut division = None;
         for (j, op) in ops.iter().enumerate() {
             if !barrier(op) {
                 continue;
@@ -542,6 +593,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 Op::LoadState(S_FCC | S_FTOP) => None,
                 // REP helpers update only the GPRs and guest memory.
                 Op::RepStr { .. } => None,
+                Op::DivError { .. }
+                    if !hints.is_empty()
+                        && *division.get_or_insert_with(|| divide_resume(r, ops)) =>
+                {
+                    None
+                }
                 // Reject anything that can change the control word or TOP
                 // outside the pushes and pops accounted for in Window::new.
                 _ => return None,
@@ -565,8 +622,26 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
                 needs_control |= w.needs_control(ops);
             }
             start = j + 1;
-            if matches!(op, Op::Call(_)) {
-                top = return_top(&r.blocks[target? as usize]) - 8;
+            match op {
+                Op::Call(c) => {
+                    let change = match ops[c.exit.pc as usize] {
+                        Op::Const(pc) => hints.iter().find(|(p, _)| *p == pc),
+                        _ => None,
+                    };
+                    if let Some(&(_, d)) = change {
+                        predicted += 1;
+                        top += d;
+                        if !(-8..=0).contains(&top) {
+                            return None;
+                        }
+                    } else {
+                        top = return_top(&r.blocks[target? as usize]) - 8;
+                    }
+                }
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
+                    consistent &= *delta.get_or_insert(top) == top;
+                }
+                _ => {}
             }
             if let Some(to) = target {
                 if matches!(op, Op::BrIf(..)) && resume.get(i).is_some_and(|v| v.contains(&to)) {
@@ -597,7 +672,8 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
     // In a short loop with about one window per call, setup and cleanup
     // calls can outnumber those in the loop. Bound the extra cold copy.
     let dense_loop = (calls <= 8 && r.blocks.len() <= 96 && windows >= 2 * calls)
-        || (calls <= 6 && r.blocks.len() <= 24 && windows >= calls);
+        || (calls <= 6 && r.blocks.len() <= 24 && windows >= calls)
+        || (predicted == calls && calls <= 8 && windows >= calls && r.blocks.len() <= 96);
     // An unrolled loop can call a helper before every comparison. A
     // fixed stack lets predicate() use the floating comparison directly
     // instead of testing a packed x87 status after each window join.
@@ -665,6 +741,11 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>) -> Option<Fixed> {
         resume,
         entry,
         tops,
+        delta: if consistent && calls == 0 {
+            delta
+        } else {
+            None
+        },
         lower,
         upper,
     })
@@ -779,6 +860,17 @@ impl Stack {
 }
 
 impl Lx<'_> {
+    fn resume_windows(&mut self, edge: &Edge, tag: &str) {
+        let pc = self.r.blocks[edge.to as usize].pc;
+        self.commit_state(&edge.args);
+        vec_copy(&mut self.body, self.vmask, false, tag);
+        let _ = writeln!(
+            self.body,
+            "  %{tag}r = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{tag}r",
+            self.r.pc
+        );
+    }
+
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
     pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: bool) {
@@ -790,6 +882,37 @@ impl Lx<'_> {
         };
         self.check_displacements();
         let ops = &self.r.blocks[self.bi].ops;
+        let mut errors = ops.iter().filter_map(|op| match op {
+            Op::DivError { bad, .. } => Some(*bad),
+            _ => None,
+        });
+        if let Some(first) = errors.next() {
+            debug_assert!(divide_resume(self.r, ops));
+            let [body @ .., Op::Br(Target::Block(edge))] = ops.as_slice() else {
+                unreachable!()
+            };
+            // In particular, do not flush the predicted TOP between two
+            // faults. The second handler must see all of the first one's
+            // updates, and either can redirect directly out of the frame.
+            self.ops(0..body.len(), None);
+            let mut bad = self.val(first);
+            for v in errors {
+                let tag = self.fresh("fault");
+                let next = self.val(v);
+                let _ = writeln!(self.body, "  %{tag} = or i32 {bad}, {next}");
+                bad = format!("%{tag}");
+            }
+            let (yes, no) = (self.fresh("div_resume"), self.fresh("normal"));
+            let _ = writeln!(
+                self.body,
+                "  %{no}c = icmp eq i32 {bad}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
+            );
+            self.label(yes.clone());
+            self.resume_windows(edge, &yes);
+            self.label(no);
+            self.ops(body.len()..ops.len(), None);
+            return;
+        }
         let mut start = 0;
         for (i, op) in ops.iter().enumerate() {
             if !barrier(op) {
@@ -827,19 +950,12 @@ impl Lx<'_> {
             {
                 let (yes, no) = (self.fresh("resume"), self.fresh("case"));
                 let value = self.val(*cond);
-                let pc = self.r.blocks[edge.to as usize].pc;
                 let _ = writeln!(
                     self.body,
                     "  %{no}c = icmp eq i32 {value}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
                 );
                 self.label(yes.clone());
-                self.commit_state(&edge.args);
-                vec_copy(&mut self.body, self.vmask, false, &yes);
-                let _ = writeln!(
-                    self.body,
-                    "  %{yes}r = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{yes}r",
-                    self.r.pc
-                );
+                self.resume_windows(edge, &yes);
                 self.label(no);
             } else if let Op::BrIf(cond, target) = op
                 && let Some(bit) = self.predicate(i, *cond)
