@@ -775,6 +775,7 @@ pub(super) struct Fixed {
     delta: Option<i32>,
     resume: Vec<Vec<B>>,
     divisors: BTreeMap<usize, u32>,
+    divide_prefix: BTreeMap<usize, DividePrefix>,
     lower: i32,
     upper: i32,
 }
@@ -791,7 +792,14 @@ impl Fixed {
     /// call already has all changed slots visible to it.
     pub(super) fn local_depth(&self) -> u32 {
         debug_assert!(!self.relative());
-        if self.recursive { 0 } else { self.lower as u32 }
+        if !self.divide_prefix.is_empty() {
+            // A handler can change TOP and expose any physical slot.
+            8
+        } else if self.recursive {
+            0
+        } else {
+            self.lower as u32
+        }
     }
 
     pub(super) fn serial_only(&self) -> bool {
@@ -928,6 +936,61 @@ fn divide_resume(r: &Region, ops: &[Op]) -> bool {
         })
 }
 
+// One in-place IDIV error before the x87 work. The handler may change
+// the depth or control word, so any resumed execution finishes the
+// current iteration with the ordinary emitter and then leaves Fixed.
+struct DividePrefix {
+    fault: usize,
+    latch: usize,
+}
+
+fn divide_prefix(r: &Region, bi: usize) -> Option<DividePrefix> {
+    let [body @ .., Op::Br(Target::Block(exit))] = &r.blocks[bi].ops[..] else {
+        return None;
+    };
+    let entry = |edge: &Edge| {
+        edge.poll.is_none()
+            && r.entries
+                .contains(&(r.blocks[edge.to as usize].pc, edge.to))
+    };
+    if r.split || r.slots != 0 || body.len() > 192 || !entry(exit) {
+        return None;
+    }
+    let (mut fault, mut latch, mut arithmetic) = (None, None, false);
+    for (i, op) in body.iter().enumerate() {
+        match op {
+            Op::DivError { op: 0x104, y, .. }
+                if fault.is_none() && matches!(body[*y as usize], Op::Load { size: 4, .. }) =>
+            {
+                fault = Some(i)
+            }
+            Op::X87(
+                X87::PushI32(_) | X87::Arith(_, 0, FSrc::St(_)) | X87::Pop | X87::StoreF64(_),
+            ) if fault.is_some() && latch.is_none() => arithmetic = true,
+            Op::BrIf(_, Target::Block(back))
+                if arithmetic && latch.is_none() && back.to as usize == bi && entry(back) =>
+            {
+                latch = Some(i)
+            }
+            Op::Param(_)
+            | Op::Const(_)
+            | Op::Eqz(_)
+            | Op::Bin(..)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::Div { .. } => {}
+            Op::LoadState(off) if *off < S_FTOP => {}
+            _ => return None,
+        }
+    }
+    Some(DividePrefix {
+        fault: fault?,
+        latch: latch?,
+    })
+}
+
 fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixed> {
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let mut tops = vec![None; r.blocks.len()];
@@ -947,6 +1010,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut delta = None;
     let mut consistent = true;
     let mut divisors = BTreeMap::new();
+    let mut prefixes = BTreeMap::new();
     while let Some(i) = todo.pop() {
         let ops = &r.blocks[i].ops;
         let mut top = tops[i]?;
@@ -976,6 +1040,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                     if *division.get_or_insert_with(|| {
                         if let Some(k) = division::x87_divisor(r, i) {
                             divisors.insert(i, k);
+                            true
+                        } else if let Some(prefix) = divide_prefix(r, i) {
+                            prefixes.insert(i, prefix);
                             true
                         } else {
                             !hints.is_empty() && divide_resume(r, ops)
@@ -1061,7 +1128,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             }
         }
     }
-    if !divisors.is_empty() && (calls != 0 || !resume.is_empty() || r.blocks.len() > 64) {
+    if (!divisors.is_empty() || !prefixes.is_empty())
+        && (calls != 0 || !resume.is_empty() || r.blocks.len() > 64)
+    {
         return None;
     }
     // A call can move TOP. Only specialize loops using absolute slots,
@@ -1184,6 +1253,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         },
         resume,
         divisors,
+        divide_prefix: prefixes,
         delta: if consistent && calls == 0 {
             delta
         } else {
@@ -1496,6 +1566,11 @@ impl Lx<'_> {
             self.divisor_source = Some(division::Checked::Input(*k));
         }
         self.check_displacements();
+        if let Some(prefix) = plan.divide_prefix.get(&source) {
+            self.divide_start(prefix);
+            self.fixed_ops(plan, directed, prefix.fault + 1);
+            return;
+        }
         if plan.resume.is_empty() && self.divisor_source.is_none() && self.spill_loop().is_some() {
             return;
         }
@@ -1516,17 +1591,64 @@ impl Lx<'_> {
             self.fast = 0..self.r.blocks[bi].ops.len() - 1;
             self.fast_suffix = Some("ordered");
             self.preserve_accesses = true;
-            self.fixed_ops(plan, directed);
+            self.fixed_ops(plan, directed, 0);
             self.preserve_accesses = false;
             self.fast_suffix = None;
             self.fast = 0..0;
             self.label(format!("b{bi}_scoped"));
             self.stack_scope = Some(scope);
         }
-        self.fixed_ops(plan, directed);
+        self.fixed_ops(plan, directed, 0);
     }
 
-    fn fixed_ops(&mut self, plan: &Fixed, directed: Option<Precision>) {
+    fn divide_start(&mut self, prefix: &DividePrefix) {
+        let ops = &self.r.blocks[self.bi].ops;
+        let DividePrefix { fault, latch } = *prefix;
+        let Op::DivError { bad, .. } = ops[fault] else {
+            unreachable!()
+        };
+        let Op::BrIf(cond, Target::Block(back)) = &ops[latch] else {
+            unreachable!()
+        };
+        let Some(Op::Br(Target::Block(exit))) = ops.last() else {
+            unreachable!()
+        };
+        self.ops(0..fault + 1, None);
+        let (slow, fast) = (self.fresh("div_slow"), self.fresh("div_fast"));
+        let bad = self.val(bad);
+        let _ = writeln!(
+            self.body,
+            "  %{fast}_ok = icmp eq i32 {bad}, 0
+  br i1 %{fast}_ok, label %{fast}, label %{slow}, !prof !5"
+        );
+        self.label(slow);
+        // Do not re-read the divisor or repeat the pre-fault operations.
+        // Displacement checks cannot cover changed register values.
+        let linear = std::mem::take(&mut self.linear_bases);
+        let scope = self.stack_scope.take();
+        self.fast = fault + 1..ops.len();
+        self.fast_suffix = Some("resumed");
+        self.ops(fault + 1..latch, None);
+        let (again, done) = (self.fresh("div_again"), self.fresh("div_done"));
+        let cond = self.val(*cond);
+        let _ = writeln!(
+            self.body,
+            "  %{again}_test = icmp ne i32 {cond}, 0
+  br i1 %{again}_test, label %{again}, label %{done}"
+        );
+        self.label(again.clone());
+        self.resume_windows(back, &again);
+        self.label(done.clone());
+        self.ops(latch + 1..ops.len() - 1, None);
+        self.resume_windows(exit, &done);
+        self.fast = 0..0;
+        self.fast_suffix = None;
+        self.stack_scope = scope;
+        self.linear_bases = linear;
+        self.label(fast);
+    }
+
+    fn fixed_ops(&mut self, plan: &Fixed, directed: Option<Precision>, mut start: usize) {
         // No fixed slots are used. In particular, do not overwrite a
         // returning callee's real TOP with the plan's prediction.
         if leaf::integer_epilogue(self.r, self.bi) {
@@ -1544,7 +1666,8 @@ impl Lx<'_> {
             Op::DivError { bad, .. } => Some(*bad),
             _ => None,
         });
-        if self.divisor_source.is_none()
+        if start == 0
+            && self.divisor_source.is_none()
             && let Some(first) = errors.next()
         {
             debug_assert!(divide_resume(self.r, ops));
@@ -1573,8 +1696,7 @@ impl Lx<'_> {
             self.ops(body.len()..ops.len(), None);
             return;
         }
-        let mut start = 0;
-        for (i, op) in ops.iter().enumerate() {
+        for (i, op) in ops.iter().enumerate().skip(start) {
             if !barrier(op) {
                 continue;
             }

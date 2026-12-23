@@ -8804,52 +8804,80 @@ run:
 
 #[test]
 fn tc_x87_register_divisor() {
+    check_x87_divisor(false)
+}
+
+#[test]
+fn tc_x87_memory_divisor() {
+    check_x87_divisor(true)
+}
+
+fn check_x87_divisor(memory: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    let body = b(|a| {
+    let body = b(move |a| {
         let mut again = a.create_label();
         a.fld1()?;
         a.set_label(&mut again)?;
         a.inc(dword_ptr(esi + 60))?;
-        for j in 0..2i32 {
+        for j in i32::from(memory)..2 {
             a.mov(eax, dword_ptr(esi + 4 * j))?;
             a.cdq()?;
-            a.idiv(ebx)?;
+            if memory {
+                a.idiv(dword_ptr(esi + 0x34))?;
+                a.mov(dword_ptr(esi + 56), ebx)?;
+            } else {
+                a.idiv(ebx)?;
+            }
             a.mov(dword_ptr(esi + 16), edx)?;
             a.fild(dword_ptr(esi + 16))?;
             a.fadd_2(st0, st1)?;
             a.fstp(qword_ptr(esi + 24 + 8 * j))?;
         }
-        a.dec(ebx)?;
+        if memory {
+            // The next iteration must observe this store and any handler's update.
+            a.dec(dword_ptr(esi + 0x34))?;
+        } else {
+            a.dec(ebx)?;
+        }
         a.dec(ecx)?;
         a.jnz(again)?;
         a.fstp(qword_ptr(esi + 40))?;
         a.ret()
     });
-    for (k, byte) in assemble(&body, CODE, "tc_x87_register_divisor")
-        .into_iter()
-        .enumerate()
-    {
+    let tag = if memory {
+        "tc_x87_memory_divisor"
+    } else {
+        "tc_x87_register_divisor"
+    };
+    for (k, byte) in assemble(&body, CODE, tag).into_iter().enumerate() {
         ctx.memory.write::<u8>(CODE + k as u32, byte);
     }
     let region = lower_leaf(CODE, body);
     let emit = |r| llvm::module_tc_target(&[r], &|_| None, false, false);
     let ll = emit(&region);
     let (hot, cold) = ll.split_once("define internal").unwrap();
-    assert_eq!(hot.matches("_idiv_biased = ").count(), 1);
-    assert!(!hot.contains("call i32 @tcir_divide_error"));
-    assert_eq!(cold.matches("call i32 @tcir_divide_error").count(), 2);
+    let guard = if memory { "div_fast" } else { "_idiv_biased" };
+    assert!(hot.contains(guard));
+    assert_eq!(
+        hot.matches("call i32 @tcir_divide_error").count(),
+        usize::from(memory)
+    );
+    assert_eq!(
+        cold.matches("call i32 @tcir_divide_error").count(),
+        2 - usize::from(memory)
+    );
     let mut missing = region.clone();
     let side = region.blocks[1].pc;
     missing.entries.retain(|&(pc, _)| pc != side);
-    assert!(!emit(&missing).contains("_idiv_biased"));
-    let Some(m) = load(
-        &ll,
-        &stubs(&BTreeSet::new()),
-        "tc_x87_register_divisor",
-        &[CODE],
-    ) else {
+    assert!(!emit(&missing).contains(guard));
+    if memory {
+        let mut missing = region.clone();
+        missing.entries.retain(|&(pc, _)| pc == CODE || pc == side);
+        assert!(!emit(&missing).contains(guard));
+    }
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), tag, &[CODE]) else {
         return;
     };
     for (mode, divisor, stop) in [
@@ -8857,9 +8885,10 @@ fn tc_x87_register_divisor() {
         (DivMode::Default, -3, DONE),
         (DivMode::Default, i32::MIN, DONE),
         (DivMode::Resume, 0, DONE),
-        (DivMode::Resume, -1, DONE), // INT_MIN / -1 in the second divide.
+        (DivMode::Resume, -1, DONE), // INT_MIN / -1.
         (DivMode::Resume, 1, DONE),  // Zero on the second trip.
         (DivMode::Push, 0, DONE),
+        (DivMode::Push, 1, DONE),
         (DivMode::Unwind(DATA), -1, DATA),
     ] {
         for (pc, cw) in [(CODE, 0x027f), (CODE, 0x0f7f), (side, 0x027f)] {
@@ -8878,6 +8907,7 @@ fn tc_x87_register_divisor() {
                     ctx.cpu.regs.ecx = 2;
                     ctx.memory.write::<i32>(DATA, -25);
                     ctx.memory.write::<i32>(DATA + 4, i32::MIN);
+                    ctx.memory.write::<i32>(DATA + 0x34, divisor);
                 };
                 reset(&mut ctx);
                 let calls = with_div_mode(mode, || {
@@ -8926,5 +8956,6 @@ fn tc_x87_divisor_eligibility() {
         let emit = |exact| llvm::module_tc_target(&[&region], &|_| None, exact, false);
         assert_eq!(emit(false).contains("_idiv_biased"), change == 0);
         assert!(!emit(true).contains("_idiv_biased"));
+        assert!(!emit(false).contains("div_fast"));
     }
 }
