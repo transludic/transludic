@@ -1330,8 +1330,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // where call_tc rechecks the expected depth. Avoid cloning large
     // call-heavy dispatchers for small stretches of arithmetic.
     // A single window in a self loop pays the guard on every trip.
+    // A setup value and a loop-carried conversion can use the same
+    // inlined popping leaf. This also admits private forwarding across
+    // the call, without relaxing the TOP or control-word guards.
     let small_loop = r.blocks.len() <= 16
         && (x87_loop && calls == 1
+            || windows == 2 && calls == 2 && predicted == 2 && matches!(hints, [(_, 1)])
             || compare_branch
                 && !needs_control
                 && calls <= 2
