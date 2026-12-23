@@ -1986,14 +1986,24 @@ entry:
                 self.window(part, true);
             }
         }
+        let mut inline = prefix;
         if let Some(tail) = w.directed_suffix(&self.r.blocks[self.bi].ops) {
+            // A guest may keep directed rounding active for a whole loop.
+            // Expose short copies so LLVM can forward TOP and the stack
+            // slots across the guard. Leave larger retries out of line.
+            inline |= self.r.blocks[self.bi].ops[exact.clone()]
+                .iter()
+                .filter(|op| matches!(op, Op::X87(X87::Arith(..))))
+                .take(5)
+                .count()
+                <= 4;
             self.ops(exact.start..tail.range.start, None);
             self.directed_window(&tail, &w.outputs);
             exact.start = tail.range.start;
         }
         self.ops(exact, None);
         self.vmask = saved;
-        let attr = if prefix {
+        let attr = if inline {
             "alwaysinline"
         } else {
             "noinline cold"

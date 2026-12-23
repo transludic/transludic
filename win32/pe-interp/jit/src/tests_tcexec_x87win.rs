@@ -1648,6 +1648,45 @@ fn tc_x87_window_directed_branch() {
 }
 
 #[test]
+fn tc_x87_directed_inline_limit() {
+    for count in [4, 5] {
+        let (name, body) = case("bounded directed arithmetic", move |a| {
+            a.fld(dword_ptr(esi))?;
+            for _ in 1..count {
+                a.fmul(dword_ptr(esi + 4))?;
+            }
+            a.fdiv(dword_ptr(esi + 8))?;
+            a.fnstsw(ax)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_directed_inline_limit",
+            vec![fun(&name, body, vec![])],
+            12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x087f, 0x0c7f][k % 3];
+                    ctx.memory.write::<f32>(DATA, 1.25);
+                    ctx.memory.write::<f32>(DATA + 4, -1.2);
+                    ctx.memory.write::<f32>(DATA + 8, [3.0, -3.0, 0.0, f32::NAN][k / 3]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, window) = ll.split_once("define internal void @x87_slow_").unwrap();
+                let signature = window.lines().next().unwrap();
+                assert!(window.contains("%dpf = load atomic"));
+                assert_eq!(signature.contains("alwaysinline"), count == 4);
+                assert_eq!(signature.contains("noinline cold"), count == 5);
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_directed_retry_after_compare() {
     let modes = [0x083f, 0x0c3f, 0x0a3f, 0x0e3f];
     let compare = [1.0, 2.0, 3.0, f32::NAN];
