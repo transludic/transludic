@@ -670,6 +670,61 @@ fn decrement(ops: &[Op], cond: V, edge: &Edge) -> Option<u32> {
     Some(count)
 }
 
+/// A pair of descending streams, one updated by adding the other.
+/// Interleave independent vectors to amortize both wrapping address
+/// updates and the backedge. LLVM still checks for overlap and wrap.
+pub(super) fn descending_add(ops: &[Op], to: B) -> bool {
+    let Some(i) = ops.iter().position(|op| matches!(op, Op::BrIf(..))) else {
+        return false;
+    };
+    let Op::BrIf(cond, Target::Block(back)) = &ops[i] else {
+        return false;
+    };
+    if back.to != to || back.poll.is_some() || decrement(ops, *cond, back).is_none() {
+        return false;
+    }
+    let mut loads = 0;
+    let mut update = None;
+    for op in &ops[..i] {
+        match *op {
+            Op::Const(_) | Op::Param(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) => {}
+            Op::Load { size: 4, .. } => loads += 1,
+            Op::Store { size: 4, addr, val } if loads == 2 && update.is_none() => {
+                update = Some((addr, val))
+            }
+            _ => return false,
+        }
+    }
+    let Some((dest, val)) = update else {
+        return false;
+    };
+    let Op::Bin(Bin::Add, x, y) = ops[val as usize] else {
+        return false;
+    };
+    let (Op::Load { addr: a, .. }, Op::Load { addr: b, .. }) = (&ops[x as usize], &ops[y as usize])
+    else {
+        return false;
+    };
+    let source = if *a == dest {
+        *b
+    } else if *b == dest {
+        *a
+    } else {
+        return false;
+    };
+    let (Op::Param(k), Op::Bin(Bin::Add, a, b)) = (&ops[dest as usize], &ops[source as usize])
+    else {
+        return false;
+    };
+    loads == 2
+        && displacement(ops, back.args[*k as usize]) == Some((*k, -4))
+        && [(*a, *b), (*b, *a)].into_iter().any(|(base, offset)| {
+            base == dest
+                && matches!(ops[offset as usize], Op::Param(delta)
+                if displacement(ops, back.args[delta as usize]) == Some((delta, 0)))
+        })
+}
+
 fn recognize(block: &Block, to: B) -> Option<Reduction> {
     let ops = &block.ops;
     let (count, body, edge) = countdown(ops, to)?;

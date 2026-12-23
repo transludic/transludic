@@ -1403,6 +1403,12 @@ impl Lx<'_> {
             ", !llvm.loop !16"
         } else if pair {
             ", !llvm.loop !6"
+        } else if self.tc.is_some()
+            && to as usize == self.bi
+            && self.guest_volatile().is_empty()
+            && reduce::descending_add(&self.r.blocks[self.bi].ops, to)
+        {
+            ", !llvm.loop !24"
         } else if let Some(plan) = self.move_loop
             && (plan.head, plan.latch) == (to, self.bi as B)
         {
@@ -3652,6 +3658,9 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
+    }
+    if s.contains("!llvm.loop !24") {
+        s += "!24 = distinct !{!24, !25}\n!25 = !{!\"llvm.loop.interleave.count\", i32 8}\n";
     }
     if s.contains("!llvm.loop !16") {
         s += "!16 = distinct !{!16, !17}\n!17 = !{!\"llvm.loop.unroll.full\"}\n";

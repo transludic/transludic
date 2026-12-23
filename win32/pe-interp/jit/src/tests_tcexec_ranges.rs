@@ -2811,3 +2811,44 @@ fn carried_signed_remainder() {
         );
     }
 }
+
+#[test]
+fn interleaved_word_add() {
+    for add in [true, false] {
+        let (name, body) = case("descending word updates", move |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.mov(ebp, dword_ptr(ecx + eax))?;
+            if add {
+                a.add(dword_ptr(eax), ebp)?;
+            } else {
+                a.xor(dword_ptr(eax), ebp)?;
+            }
+            a.sub(eax, 4)?;
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        check_ir(
+            "interleaved_word_add",
+            vec![fun(&name, body, vec![])],
+            48,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Both dependence directions, byte overlap and adjacency.
+                    let delta = [0i32, -1, 1, -4, 4, 256][k % 6];
+                    ctx.cpu.regs.ecx = delta as u32;
+                    ctx.cpu.regs.eax = DATA + if delta == 256 { 252 } else { 265 };
+                    ctx.cpu.regs.edx = [1, 2, 7, 15, 31, 32, 63, 64][k / 6];
+                    for i in 0..128 {
+                        ctx.memory
+                            .write::<u32>(DATA + 4 * i, i.wrapping_mul(0xc1e9_1873));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("llvm.loop.interleave.count"), add),
+        );
+    }
+}
