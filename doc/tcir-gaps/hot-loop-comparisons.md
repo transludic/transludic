@@ -9,6 +9,21 @@ The largest Quake III gain comes from the benchmark driver. The linker map place
 * The branch matters more than instruction count. Shortening the dependent chain in `fb0819f96` saved 18.6% of warm cycles while reducing instructions by 1.0%. Packing the first four consecutive byte values in `ed5344645` saved another 1.34% of cycles relative to the first version. The integer zero test is independent of byte order.
 * The separate change in `2dd4bef46` avoids reloading two individually written registers as a wider pair. In five warm pairs, median blocked store forwards fell from 34.60 million to 16.95 million. The cycle reduction was just 0.4%. This counter alone is a poor predictor of elapsed work.
 
+### How much of the replay is verification?
+
+The [X1 samples](quake-verification.tsv) separate the frame checker from the rest of the unmodified 20,000-frame replay. The checker accounts for about 8.28 billion of the 8.42 billion cycles saved between the two tc builds. The rest of the replay still takes about 69% more cycles than the VC 7.1 executable under Wine.
+
+| Build | Total Gcycles | Checker Gcycles | Outside Gcycles | `fb0819f96` / build total AM / GM | Outside AM / GM |
+|---|---:|---:|---:|---:|---:|
+| tc `fb0819f96` | 35.52 | 2.95 | 32.57 | 1 / 1 | 1 / 1 |
+| tc `01fca2ff3` | 43.93 | 11.24 | 32.70 | 0.80864 / 0.80864 | 0.99610 / 0.99610 |
+| Rust `68974e5c7` | 54.06 | 11.24 | 42.82 | 0.65717 / 0.65717 | 0.76060 / 0.76059 |
+| VC 7.1 | 30.45 | 11.21 | 19.26 | 1.16665 / 1.16665 | 1.69198 / 1.69198 |
+
+Each column of cycles uses independent medians. Ratios pair the four warm rounds, rotating the order on CPU 3 and discarding round zero. All 20 checkpoints matched on every run, ending at hash `51e5c657`. The counter records total user cycles. A simultaneous `perf record` sampled user cycles every 470,387 + 258 × round events. The checker share is the sum of periods in the translated `413c00` symbols or original guest interval `[413c00, 413e92)` divided by all sampled periods. Multiply total cycles by one minus this share to estimate cycles outside the checker.
+
+Sampling can attribute work to nearby instructions. The residual includes the driver, startup and runtime, and cannot predict frame rate with verification disabled. The weighted comparison still uses the full replay.
+
 ## Other workloads
 
 * In Doom 3 SIMD, `42c810` and `42bb40` finish dot products with a variable number of terms. Checking the remaining address range before dispatch makes constant offsets visible to LLVM. Copying at most eight terms into the suffix arms permits packed loads and arithmetic while preserving accumulation order. The two hot text sections grew by 37 bytes in total. The tests cover NaNs in either input. As before, two distinct simultaneous NaNs can produce a different payload from the interpreter in nearest mode.
