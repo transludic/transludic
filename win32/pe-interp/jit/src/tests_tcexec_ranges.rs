@@ -3243,3 +3243,60 @@ fn paired_byte_compare() {
         );
     }
 }
+
+#[test]
+fn paired_float_reloads() {
+    for (name, stride) in [("pairs", 8), ("diverge", 4)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.nop()?;
+            a.set_label(&mut again)?;
+            for i in [0, 4] {
+                a.fld(dword_ptr(esi + ecx * 8 + i))?;
+                a.fadd(dword_ptr(edi + i))?;
+                a.fld(dword_ptr(esi + ecx * 8 + (4 - i)))?;
+                a.fsub(dword_ptr(edi + (4 - i)))?;
+                a.faddp(st1, st0)?;
+                a.fstp(dword_ptr(ebx + i))?;
+            }
+            a.add(edi, stride)?;
+            a.add(ebx, 8)?;
+            a.inc(ecx)?;
+            a.cmp(ecx, edx)?;
+            a.jne(again)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            64,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    let first = DATA + 32;
+                    let second = DATA + 160;
+                    // The scaled index wraps on the second trip. Cover
+                    // partial overlap on either side, and a write to the
+                    // next trip's input, in both scheduling modes.
+                    let index = 0x1fff_ffff;
+                    let base = if i < 16 { first } else { second };
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.esi = first + 8;
+                    ctx.cpu.regs.edi = second;
+                    ctx.cpu.regs.ebx = base + (i % 16) as u32 - 5;
+                    ctx.cpu.regs.ecx = index;
+                    ctx.cpu.regs.edx = index + 4;
+                    for addr in [first, second] {
+                        for j in 0..8 {
+                            ctx.memory.write::<f32>(addr + j * 4, j as f32 - 3.5);
+                        }
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(sites(ll).iter().any(|s| s.kind == "pairs"), stride == 8),
+        );
+    }
+}

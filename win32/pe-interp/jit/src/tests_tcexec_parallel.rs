@@ -108,6 +108,17 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         assert_eq!(parallel, format!("{id}slow"));
                         break ("bytes", serial.to_string(), parallel.to_string());
                     }
+                    if let Some(id) = mode
+                        .strip_suffix("_pairmode")
+                        .and_then(|s| s.strip_prefix('%'))
+                    {
+                        assert_eq!(serial, format!("{id}_linear"));
+                        assert_eq!(parallel, format!("{id}_wrap"));
+                        let (_, fallback) = func.split_once(&format!("\n{parallel}:\n")).unwrap();
+                        let (body, _) = fallback.split_once(&format!("\n{serial}:\n")).unwrap();
+                        assert!(body.contains("_windows(ptr %st, ptr %mem, i32 "));
+                        break ("pairs", serial.to_string(), parallel.to_string());
+                    }
                     // The names the emitters give the two copies.
                     let kind = [
                         ("range", "_serial", "_ordinary"),
