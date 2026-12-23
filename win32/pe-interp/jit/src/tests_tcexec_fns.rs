@@ -11400,6 +11400,12 @@ fn tc_spilled_count() {
                 1
             );
             assert!(ll.contains("store volatile i8"));
+            assert!(ll.lines().any(|line| {
+                line.contains("br i1 %")
+                    && line.contains("_spill")
+                    && line.contains("good, label")
+                    && line.ends_with("slow, !prof !5")
+            }));
             assert_eq!(crate::tests_tcexec_parallel::copies(ll, "spill"), 1);
         },
     );
