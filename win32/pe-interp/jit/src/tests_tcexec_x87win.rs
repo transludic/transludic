@@ -1256,6 +1256,56 @@ fn tc_x87_native_mixed_updates() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+fn tc_x87_native_scaled_recurrence() {
+    for offset in [0, 8] {
+        let (name, body) = case("stored coefficient feeding the next product", move |a| {
+            for i in 0..3 {
+                a.fld(qword_ptr(esi))?;
+                a.fmul(qword_ptr(edi + 8 * i + offset))?;
+                a.fdiv(qword_ptr(esi + 8))?;
+                a.fmul(qword_ptr(esi + 16))?;
+                a.fstp(qword_ptr(edi + 8 * i + 8))?;
+            }
+            a.ret()
+        });
+        let values = [
+            1.25,
+            -0.0,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0012),
+        ];
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_scaled_recurrence",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    let dst = if k / 6 % 2 == 0 { DATA } else { DATA + 64 };
+                    ctx.cpu.regs.edi = dst;
+                    for i in 0..4 {
+                        ctx.memory.write::<f64>(dst + 8 * i, 0.25 + f64::from(i));
+                    }
+                    ctx.memory.write::<f64>(DATA, 1.0);
+                    ctx.memory.write::<f64>(DATA + 8, values[k / 12]);
+                    ctx.memory.write::<f64>(DATA + 16, -0.5);
+                },
+                ..Hooks::none()
+            },
+            false,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "mulsd "#), offset == 0);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
 fn tc_x87_native_scaled_stores() {
     for native in [false, true] {
         let (name, body) = case("store a scaled sum and add the next group", |a| {

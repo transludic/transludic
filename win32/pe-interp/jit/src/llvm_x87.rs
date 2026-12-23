@@ -213,6 +213,38 @@ pub(super) fn branch_sqrt(r: &Region) -> bool {
         })
 }
 
+// Detect an unrolled recurrence that divides, scales and stores a
+// coefficient, then reads it back in a later multiplication. Intervening
+// writes can alias the slot. Keep all accesses and use this only to
+// choose SSE2 arithmetic that quiets the result before its store.
+fn scaled_recurrence(ops: &[Op]) -> bool {
+    let mut slot = None;
+    let mut uses = 0;
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::X87(X87::Arith(FOp::Div | FOp::DivR, 0, _)) => {
+                let mut next = following(ops, i);
+                if matches!(next.next(), Some(Op::X87(X87::Arith(FOp::Mul, 0, _))))
+                    && let Some(Op::X87(X87::StoreF64(dst))) = next.next()
+                {
+                    slot = ranges::displacement(ops, *dst);
+                }
+            }
+            Op::X87(X87::Arith(FOp::Mul, 0, FSrc::Mem64(src)))
+                if slot.is_some() && slot == ranges::displacement(ops, *src) =>
+            {
+                slot = None;
+                uses += 1;
+                if uses == 2 {
+                    return true;
+                }
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
 pub(super) fn store_chain(ops: &[Op]) -> bool {
     ops.iter()
         .enumerate()
@@ -246,6 +278,7 @@ pub(super) fn store_chain(ops: &[Op]) -> bool {
         .nth(1)
         .is_some()
         || accumulator_updates(ops)
+        || scaled_recurrence(ops)
 }
 
 pub(super) fn trig_function(op: FUn) -> &'static str {
