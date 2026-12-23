@@ -1980,6 +1980,66 @@ fn tc_divide_signed_constant() {
 }
 
 #[test]
+fn tc_divide_pair_product() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    let body = b(|a| {
+        let mut done = a.create_label();
+        a.test(esi, esi)?;
+        a.jz(done)?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.mov(ebx, eax)?;
+        a.mov(eax, dword_ptr(esi + 0x34))?;
+        a.div(ecx)?;
+        a.mov(edi, eax)?;
+        a.mov(eax, ebx)?;
+        a.mul(dword_ptr(esi + 0x38))?;
+        a.mov(ebp, eax)?;
+        a.mov(eax, edi)?;
+        a.mul(dword_ptr(esi + 0x3c))?;
+        a.add(edx, ebp)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    // Exact division, nonzero remainder with and without low-word
+    // borrow, full-width arithmetic and a resuming divide exception.
+    let cases = [
+        (7, 2, 1),
+        (1, 0, 3),
+        (0, 19, 10),
+        (u32::MAX, u32::MAX, u32::MAX - 1),
+        (0x8000_0000, 1, 0x8000_0001),
+        (1, 8, 0),
+    ];
+    let calls = with_div_mode(DivMode::Resume, || {
+        check_ir(
+            "tc_divide_pair_product",
+            vec![fun("divide and multiply back", body, vec![])],
+            cases.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (hi, lo, d) = cases[k / 4];
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.eax = hi;
+                    ctx.cpu.regs.ecx = d;
+                    // Vary the multipliers independently to exercise both checks.
+                    ctx.memory.write::<u32>(DATA + 0x34, lo);
+                    ctx.memory.write::<u32>(DATA + 0x38, d ^ (k as u32 & 1));
+                    ctx.memory.write::<u32>(DATA + 0x3c, d ^ (k as u32 & 2));
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert!(ll.contains("prodlo = select i1"));
+                assert!(ll.contains("prodhi = select i1"));
+            },
+        );
+    });
+    assert!(calls > 0, "zero divisor did not reach the handler");
+}
+
+#[test]
 fn tc_divide_pair_resume() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Force the zero-divisor case as well as large operands. Both divides

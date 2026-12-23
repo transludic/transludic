@@ -154,6 +154,35 @@ fn pair(ops: &[Op]) -> Option<(&Edge, Limb, Limb)> {
     Some((e, a, b))
 }
 
+/// A wide quotient can be multiplied back by a single-word divisor to
+/// recover the remainder. Find the two live halves of that product and
+/// both multipliers. The latter can be separate loads from the stack.
+fn product(ops: &[Op], e: &Edge, a: &Limb, b: &Limb) -> Option<(usize, usize, V, V)> {
+    let value = |v| normal(ops, v, &[a.bad, b.bad]);
+    let factor = |v, kind, q| match ops[value(v) as usize] {
+        Op::Bin(k, x, y) if k == kind && value(x) == q => Some(y),
+        Op::Bin(k, x, y) if k == kind && value(y) == q => Some(x),
+        _ => None,
+    };
+    for (hi, &v) in e.args.iter().enumerate() {
+        let Op::Bin(Bin::Add, x, y) = ops[value(v) as usize] else {
+            continue;
+        };
+        for (x, y) in [(x, y), (y, x)] {
+            if let Some(d) = factor(x, Bin::MulHU, b.q)
+                && let Some(upper) = factor(y, Bin::Mul, a.q)
+                && let Some(lo) = e
+                    .args
+                    .iter()
+                    .position(|&l| factor(l, Bin::Mul, b.q) == Some(d))
+            {
+                return Some((lo, hi, d, upper));
+            }
+        }
+    }
+    None
+}
+
 /// Repeated integer helper with a fusible division pair. It can still
 /// fault or unwind, so keep the ordinary full call and depth protocol.
 pub(super) fn inline_pair(r: &Region) -> bool {
@@ -264,7 +293,7 @@ impl Lx<'_> {
             }
         }
         self.ops(start..ops.len() - 1, None);
-        let args = e
+        let mut args: Vec<_> = e
             .args
             .iter()
             .map(|&v| match normal(ops, v, &[a.bad, b.bad]) {
@@ -272,6 +301,35 @@ impl Lx<'_> {
                 x => self.val(x),
             })
             .collect();
+        if let Some((l, h, dl, dh)) = product(ops, e, &a, &b) {
+            // q*d = x-r, with r fitting one word. Express the high
+            // borrow as (r != 0) - (low_product < lo): subtracting a
+            // nonzero r decreases lo exactly when there is no borrow.
+            // This exposes the same carry and negation used by the
+            // following subtract. Preserve both actual reloads if the
+            // multipliers differ. LLVM can fold the tests on equal loads.
+            let _ = writeln!(
+                self.body,
+                "  %{name}eqlo = icmp eq i32 {}, {d}
+  %{name}eqhi = icmp eq i32 {}, {d}
+  %{name}same = and i1 %{name}eqlo, %{name}eqhi
+  %{name}product_low = sub i32 {lo}, {rem}
+  %{name}less = icmp ult i32 %{name}product_low, {lo}
+  %{name}carry = zext i1 %{name}less to i32
+  %{name}nz = icmp ne i32 {rem}, 0
+  %{name}neg = zext i1 %{name}nz to i32
+  %{name}sum = add i32 {hi}, %{name}carry
+  %{name}product_high = sub i32 %{name}sum, %{name}neg
+  %{name}prodlo = select i1 %{name}same, i32 %{name}product_low, i32 {}
+  %{name}prodhi = select i1 %{name}same, i32 %{name}product_high, i32 {}",
+                self.val(dl),
+                self.val(dh),
+                args[l],
+                args[h]
+            );
+            args[l] = format!("%{name}prodlo");
+            args[h] = format!("%{name}prodhi");
+        }
         self.edge(copied_return.unwrap_or(e.to), args);
         self.fast = 0..0;
         self.label(format!("{name}fault"));
