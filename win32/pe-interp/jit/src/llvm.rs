@@ -2548,20 +2548,17 @@ impl Lx<'_> {
                 }
                 None => "tcir_dispatch".to_string(),
             };
+            // The slow call must see a real Context, including the
+            // pushed return address. Copy back even on redirects.
+            let private = self.private_regs;
+            if private {
+                self.dispatch_state(false, "nested_out");
+            }
             if nested {
-                // The slow call must see a real Context, including the
-                // pushed return address. Copy back even on redirects.
-                let private = self.private_regs;
-                if private {
-                    self.dispatch_state(false, "nested_out");
-                }
                 let _ = writeln!(
                     self.body,
                     "  {me}r = call i32 @tcir_call_nested(ptr %st, i32 {t}, i32 {next}, ptr @{callee})"
                 );
-                if private {
-                    self.dispatch_state(true, "nested_in");
-                }
             } else if self.tail.is_some() {
                 let _ = writeln!(
                     self.body,
@@ -2569,6 +2566,9 @@ impl Lx<'_> {
                 );
             } else {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
+            }
+            if private {
+                self.dispatch_state(true, "nested_in");
             }
         }
         let forwarded = direct_values.or_else(|| {

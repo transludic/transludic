@@ -569,11 +569,11 @@ fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool
     })
 }
 
-/// A guarded integer helper can use a separate register frame if its
-/// only possible Context observer is the nested call. Do not change the
+/// Guarded helpers publish a private register frame before their nested
+/// call and before a tail jump reaches the runtime. Do not change the
 /// signature of a clone with a separate alternate-entry implementation.
 pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
-    guarded(r) && primary_entry(r, leaves).is_none()
+    guarded_body(r, true) && primary_entry(r, leaves).is_none()
 }
 
 /// A private frame lets SROA forward a pure leaf's outputs to the
@@ -813,7 +813,8 @@ impl Lx<'_> {
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
             // tcir_finish can resume guest execution using the real CPU.
-            assert!(!self.private_regs);
+            let private = self.private_regs;
+            debug_assert!(!private || self.vmask == 0);
             self.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
             let slow = self.fresh("finish");
             let _ = writeln!(
@@ -823,11 +824,17 @@ impl Lx<'_> {
   br i1 {me}normal, label %{join}, label %{slow}, !prof !5"
             );
             self.label(slow.clone());
+            if private {
+                self.dispatch_state(false, "finish_out");
+            }
             let _ = writeln!(
                 self.body,
-                "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)
-  br label %{join}"
+                "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)"
             );
+            if private {
+                self.dispatch_state(true, "finish_in");
+            }
+            let _ = writeln!(self.body, "  br label %{join}");
             extra = format!(", [ {me}other, %{slow} ]");
         }
         self.label(join);

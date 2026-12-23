@@ -6454,6 +6454,8 @@ fn tc_inline_guarded_tail() {
     const CHILD: u32 = CODE + 2 * SPAN;
     fn child(ctx: &mut Context, _: u32) -> u32 {
         ctx.cpu.regs.eax += ctx.depth;
+        ctx.cpu.regs.edi = ctx.cpu.regs.edi * 5 + ctx.depth;
+        ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::DF;
         let pc = ctx.pop32();
         if ctx.cpu.regs.edx != 0 { DATA } else { pc }
     }
@@ -6495,7 +6497,8 @@ fn tc_inline_guarded_tail() {
         false,
         &Default::default(),
     );
-    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1200(ptr %st, ptr %leaf_regs,"));
+    assert!(ll.contains("call i64 @t_1200(ptr %st, ptr %leaf_regs,"));
     assert!(ll.contains("call i32 @tcir_finish("));
     assert!(!ll.contains("@tcir_call_nested"));
     let Some(m) = load(
@@ -6528,6 +6531,7 @@ fn tc_inline_guarded_tail() {
         ctx.depth = 2;
         ctx.unwinding = false;
         ctx.cpu.regs.eax = 0;
+        ctx.cpu.regs.edi = 7;
         ctx.cpu.regs.ecx = 2;
         ctx.cpu.regs.ebx = mode;
         ctx.cpu.regs.edx = redirect;
@@ -6539,6 +6543,11 @@ fn tc_inline_guarded_tail() {
             (target, amount, expected_sp)
         );
         assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
+        let visits = if mode == 0 { 0 } else { amount / 3 };
+        assert_eq!(ctx.cpu.regs.edi, (0..visits).fold(7, |x, _| x * 5 + 3));
+        if visits != 0 {
+            assert_eq!(ctx.cpu.flags, runtime::Flags::CF | runtime::Flags::DF);
+        }
     }
 }
 
