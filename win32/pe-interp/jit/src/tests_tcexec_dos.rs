@@ -442,7 +442,8 @@ fn tc_dos_ports() {
 
 /// ins and outs, single and rep, both directions (Intel SDM vol. 2A INS, vol. 2B OUTS, REP):
 /// outs reads ds:esi (an override applies), ins writes es:edi; rep counts ecx down to 0, none
-/// when it starts at 0.
+/// when it starts at 0. Not compared with the interpreter, which has neither (deusex-web issue
+/// 2961).
 #[test]
 fn tc_dos_string_ports() {
     if !alone("tc_dos_string_ports") {
@@ -843,7 +844,8 @@ fn tc_dos_far_pointers() {
 
 /// A program's own stack behind a based selector, with `mov ss; mov esp` and with `lss`: the
 /// pushes land at the base plus the offset (the runtime keeps esp linear), and the caller's
-/// stack comes back.
+/// stack comes back. Not compared with the interpreter, which doesn't add the base (deusex-web
+/// issue 2962).
 #[test]
 fn tc_dos_stack_switch() {
     if !alone("tc_dos_stack_switch") {
@@ -920,7 +922,8 @@ fn tc_dos_addr16() {
 }
 
 /// The sum wraps at 64 KB. Not compared with the interpreter, whose protected-mode addresses
-/// don't (runtime interp_isa.rs `ea`: only lea's offset and real mode wrap).
+/// don't (runtime interp_isa.rs `ea`: only lea's offset and real mode wrap; deusex-web issue
+/// 2959).
 #[test]
 fn tc_dos_addr16_wraps() {
     if alone("tc_dos_addr16_wraps") {
@@ -981,7 +984,8 @@ fn tc_dos_far_returns() {
 
 /// `call fword ptr [m]` (Intel SDM vol. 2A CALL, far): cs then eip pushed, 4 bytes each, which
 /// the callee's retf pops; a timer handler chains to the old one with pushfd before it, and
-/// the old one's iretd pops all three.
+/// the old one's iretd pops all three. Not compared with the interpreter, which pushes eip alone
+/// (deusex-web issue 2960).
 #[test]
 fn tc_dos_far_call() {
     if !alone("tc_dos_far_call") {
