@@ -163,6 +163,7 @@ enum IntInput<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
+    dispatch: Option<u32>,
     caller: Option<&'a Region>,
     /// Private helper whose fixed copy is reachable only in serial mode.
     aligned_leaf: Option<u32>,
@@ -3550,6 +3551,7 @@ pub fn module_tc_linked(
         .map(|s| indirect::reusable(r, s, &regions[1..]))
         .unwrap_or_default();
     let links = Links {
+        dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
         reusable: &reusable,
         caller: (!counted).then_some(r),
         aligned_leaf: None,
@@ -3777,6 +3779,13 @@ fn module_tc_inner(
             },
         );
     }
+    if let Some(pc) = links.dispatch {
+        indirect::emit_dispatch_entry(&mut s, pc);
+        let finish = "declare i32 @tcir_finish(ptr, i32, i64) cold".to_string();
+        if !decls.contains(&finish) {
+            decls.push(finish);
+        }
+    }
     for d in decls {
         let _ = writeln!(s, "{d}");
     }
@@ -3890,10 +3899,14 @@ fn module_tc_inner(
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
     }
-    if s.contains("@tcir_max_depth") {
-        // The runtime and the generated objects are linked into the same
-        // image. Bind the atomic itself locally, without an indirect pointer.
-        s += "@tcir_depth_off = external hidden constant i64\n@tcir_max_depth = external hidden global i32\n";
+    let limit = s.contains("@tcir_max_depth");
+    if limit || links.dispatch.is_some() {
+        s += "@tcir_depth_off = external hidden constant i64\n";
+        if limit {
+            // The runtime and the generated objects are linked into the
+            // same image. Bind the atomic without an indirect pointer.
+            s += "@tcir_max_depth = external hidden global i32\n";
+        }
         s += "!8 = !{!\"depth\", !0, i64 0}\n!9 = !{!8, !8, i64 0}\n";
     }
     if s.contains("call i32 @tcir_recursion_room(") {
@@ -5336,10 +5349,12 @@ windows:"#,
                 r.pc
             )
         }
-        (true, _) if leaves.iter().any(|l| l.pc == r.pc) => format!(
-            "define internal i64 @t_{:x}({params}, ptr %mem, i32 %pc_in) alwaysinline {{",
-            r.pc
-        ),
+        (true, _) if links.dispatch == Some(r.pc) || leaves.iter().any(|l| l.pc == r.pc) => {
+            format!(
+                "define internal i64 @t_{:x}({params}, ptr %mem, i32 %pc_in) alwaysinline {{",
+                r.pc
+            )
+        }
         (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
         (false, _) if r.entries.is_empty() => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",

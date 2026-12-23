@@ -916,6 +916,26 @@ impl CodeGen<'_> {
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
+        let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
+            part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc)
+        });
+        let checked = plan.targets();
+        let pending = plan.bind_dispatch(&ir.regions);
+        for f in &part.funcs {
+            let pc = f.entry;
+            if !pending.contains(&pc) {
+                continue;
+            }
+            if plan.dispatch_entry(pc) {
+                let name = Self::func_name(pc);
+                self.line(format!(
+                    "unsafe extern \"C-unwind\" {{ fn tg_{pc:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u32; }}\n\
+                     pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ unsafe {{ runtime::tcir::enter_dispatch(ctx, entry, tg_{pc:x}) }} }}\n"
+                ));
+            } else {
+                self.gen_ir_wrapper(f, part, false);
+            }
+        }
         let cold = &self.cold;
         let called = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let resolve = |t: u32| -> Option<String> {
@@ -929,10 +949,6 @@ impl CodeGen<'_> {
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
-        let plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, |pc| {
-            part.owner.get(&pc) == Some(&pc) && !cold.contains(&pc)
-        });
-        let checked = plan.targets();
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);

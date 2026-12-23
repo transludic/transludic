@@ -11,6 +11,7 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 #[derive(Default)]
 pub struct Indirect<'a> {
     pub(super) sites: HashMap<u32, Sites<'a>>,
+    dispatch: BTreeSet<u32>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
@@ -378,6 +379,52 @@ impl<'a> Indirect<'a> {
         plan
     }
 
+    /// Defer wrappers that themselves dispatch guest function pointers.
+    /// These non-leaf entries need the full depth and continuation protocol.
+    pub fn dispatch_candidate(r: &Region) -> bool {
+        !r.split
+            && r.blocks.iter().any(|b| {
+                matches!(b.ops.last(), Some(Op::Call(c))
+                    if c.cont.is_some() && !matches!(b.ops[c.exit.pc as usize], Op::Const(_)))
+            })
+            && !r
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .any(|op| matches!(op, Op::Count(_)))
+    }
+
+    /// Commit to a fused entry only if no other module needs the ordinary
+    /// t_X symbol. Direct calls (including those in private copies) use a
+    /// constant PC. Indirect promotions are recorded in the site plan.
+    pub fn bind_dispatch(&mut self, regions: &[Region]) -> BTreeSet<u32> {
+        let pending: BTreeSet<_> = regions
+            .iter()
+            .filter(|r| Self::dispatch_candidate(r))
+            .map(|r| r.pc)
+            .collect();
+        let mut direct = self.targets();
+        for b in regions.iter().flat_map(|r| &r.blocks) {
+            // A terminal call without a local continuation also needs
+            // t_X, even though it cannot use a typed return signature.
+            if let Some(Op::Call(c)) = b.ops.last()
+                && let Op::Const(pc) = b.ops[c.exit.pc as usize]
+            {
+                direct.insert(pc);
+            }
+        }
+        self.dispatch = pending
+            .difference(&direct)
+            .copied()
+            .filter(|pc| !self.signatures.contains_key(pc) && !self.dead_returns.contains(pc))
+            .collect();
+        pending
+    }
+
+    pub fn dispatch_entry(&self, pc: u32) -> bool {
+        self.dispatch.contains(&pc)
+    }
+
     pub fn targets(&self) -> BTreeSet<u32> {
         self.sites
             .values()
@@ -741,4 +788,44 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(self.body, "  {me}r = phi i32 {}", incoming.join(", "));
     }
+}
+
+/// Fuse the dispatch-only entry with the translated body. The primary
+/// starts with empty flags. A side entry clears DF only. Complete any
+/// redirects and faults before popping this frame, just like tcir::enter.
+pub(super) fn emit_dispatch_entry(out: &mut String, pc: u32) {
+    let _ = writeln!(
+        out,
+        r#"define i32 @tg_{pc:x}(ptr %st, ptr %mem, i32 %pc) {{
+entry:
+  %fp = getelementptr inbounds i8, ptr %st, i64 {flags}
+  %primary = icmp eq i32 %pc, {pc}
+  br i1 %primary, label %entered, label %alternate, !prof !{{!"branch_weights", i32 1000, i32 1}}
+alternate:
+  %flags0 = load i32, ptr %fp, align 4, !tbaa !2
+  %side = and i32 %flags0, {keep}
+  br label %entered
+entered:
+  %flags = phi i32 [ 0, %entry ], [ %side, %alternate ]
+  store i32 %flags, ptr %fp, align 4, !tbaa !2
+  %result = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc)
+  %kind = lshr i64 %result, 32
+  %ok = icmp eq i64 %kind, {EXIT_RET}
+  %ret = trunc i64 %result to i32
+  br i1 %ok, label %done, label %slow, !prof !{{!"branch_weights", i32 128, i32 1}}
+slow:
+  %other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %result)
+  br label %done
+done:
+  %next = phi i32 [ %ret, %entered ], [ %other, %slow ]
+  %step = load i64, ptr @tcir_depth_off
+  %slot = getelementptr i8, ptr %st, i64 %step
+  %depth = load i32, ptr %slot, align 4, !tbaa !9
+  %prev = sub i32 %depth, 1
+  store i32 %prev, ptr %slot, align 4, !tbaa !9
+  ret i32 %next
+}}"#,
+        flags = param_off(P_FLAGS),
+        keep = !(runtime::Flags::DF.bits() as i32)
+    );
 }

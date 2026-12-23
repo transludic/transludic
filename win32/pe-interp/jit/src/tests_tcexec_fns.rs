@@ -253,6 +253,7 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 
 /// The compiled module, loaded: each function's t_X.
 pub(crate) struct Loaded {
+    handle: *mut c_void,
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     spins: *mut u32,
@@ -399,6 +400,7 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
     let parallel = unsafe { dlsym(h, c"tcx_parallel".as_ptr()) } as *mut u8;
     assert!(!parallel.is_null(), "{name}: no tcx_parallel");
     Some(Loaded {
+        handle: h,
         parallel,
         fns,
         spins,
@@ -7965,6 +7967,119 @@ fn check_inline_thread_base(calls: bool) {
             assert_eq!(nested, calls && arg != 0 && target != HELPER);
             assert_eq!(ctx.cpu.regs.fs_base, base);
         }
+    }
+}
+
+#[test]
+fn tc_dispatch_wrapper() {
+    use runtime::Flags;
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let wrapper = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.call(esi)?;
+            a.adc(eax, 0)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            let mut normal = a.create_label();
+            a.adc(ebx, 0)?;
+            a.test(ebp, ebp)?;
+            a.jz(normal)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut normal)?;
+            a.ret()
+        }),
+    );
+    let caller = install_leaf(
+        &mut ctx,
+        TARGET + SPAN,
+        b(|a| {
+            a.call(CODE as u64)?;
+            a.ret()
+        }),
+    );
+    let mut plan = llvm::Indirect::default();
+    assert!(llvm::Indirect::dispatch_candidate(&wrapper));
+    let mut split = wrapper.clone();
+    split.split = true;
+    assert!(!llvm::Indirect::dispatch_candidate(&split));
+    let mut caller = caller;
+    for tail in [false, true] {
+        if tail {
+            let Some(ir::Op::Call(c)) = caller.blocks[0].ops.last_mut() else {
+                unreachable!();
+            };
+            c.cont = None;
+        }
+        plan.bind_dispatch(&[wrapper.clone(), caller.clone()]);
+        assert!(
+            !plan.dispatch_entry(CODE),
+            "a direct call needs the normal ABI"
+        );
+    }
+    plan.bind_dispatch(std::slice::from_ref(&wrapper));
+    assert!(plan.dispatch_entry(CODE));
+    let (ll, _) = llvm::module_tc_linked(
+        &wrapper,
+        &[(CODE, &wrapper)].into(),
+        &|_| None,
+        false,
+        &plan,
+    );
+    assert!(ll.contains("define internal i64 @t_1000("));
+    assert!(ll.contains("define i32 @tg_1000("));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_dispatch_wrapper", &[]) else {
+        return;
+    };
+    let symbol = unsafe { dlsym(m.handle, c"tg_1000".as_ptr()) };
+    assert!(!symbol.is_null());
+    let body: unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32 =
+        unsafe { std::mem::transmute(symbol) };
+    // Two-byte CALL. A resume at the ADC must preserve carry but clear DF.
+    for (entry, redirect, blocked) in [
+        (CODE, 0, false),
+        (CODE, DONE - 4, false),
+        (CODE + 2, 0, false),
+        (CODE, 0, true),
+        (CODE + 2, 0, true),
+    ] {
+        let depth = if blocked { runtime::max_depth() } else { 2 };
+        let reset = |ctx: &mut Context| {
+            init(ctx, 2);
+            ctx.unwinding = false;
+            ctx.cpu.flags = Flags::CF | Flags::OF | Flags::DF;
+            ctx.cpu.regs.esi = TARGET;
+            ctx.cpu.regs.ebp = redirect;
+            ctx.depth = depth;
+        };
+        reset(&mut ctx);
+        let expected_pc = if blocked {
+            entry
+        } else {
+            if entry == CODE {
+                ctx.cpu.flags = Flags::empty();
+            } else {
+                ctx.cpu.flags.remove(Flags::DF);
+            }
+            interp_until(&mut ctx, entry, 100, Some(redirect)).unwrap()
+        };
+        let expected = out(&ctx, expected_pc);
+        reset(&mut ctx);
+        let pc = unsafe { runtime::tcir::enter_dispatch(&mut ctx, entry, body) };
+        assert_eq!((ctx.depth, ctx.unwinding), (depth, redirect != 0));
+        let bad = diff(&out(&ctx, pc), &expected, u32::MAX);
+        assert!(
+            bad.is_empty(),
+            "entry={entry:#x}, redirect={redirect:#x}: {bad:?}"
+        );
     }
 }
 
