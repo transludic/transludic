@@ -255,6 +255,8 @@ struct Lx<'a> {
     /// tc: the vector and x87 state the function uses (`vec_mask`).
     vmask: u32,
     x87_live: Option<&'a [bool]>,
+    /// The CPU owns TOP, FCC and FCW between blocks, including after calls.
+    block_x87: bool,
     /// tc: an fldcw records its control word (ir::S_FCWNOTE) for the notice at the exit
     /// (`fcw_note`).
     fcwnote: bool,
@@ -2461,7 +2463,7 @@ impl Lx<'_> {
         // continuation. A redirect always leaves the callee's state intact.
         let live = |i: usize| self.x87_live.is_none_or(|mask| mask[i]);
         let send = live(self.bi);
-        let receive = c.cont.is_none_or(|to| live(to as usize));
+        let receive = !self.block_x87 && c.cont.is_none_or(|to| live(to as usize));
         let defer = send
             && receive
             && self.vmask != 0
@@ -4406,6 +4408,32 @@ fn emit_with<'a>(
                 .iter()
                 .any(|o| matches!(o, Op::StoreState(S_FCWNOTE, _)))
         });
+    let big_switch = tc.is_some()
+        && !r.split
+        && !matches!(mode, EntryMode::OtherEntry { .. })
+        && r.entries.len() >= 128
+        && r.entries[0] == (r.pc, 0)
+        && r.blocks.iter().any(|b| {
+            b.ops
+                .iter()
+                .filter(|op| matches!(op, Op::BrIf(_, Target::Block(_))))
+                .nth(31)
+                .is_some()
+        });
+    // A switch can have hundreds of integer arms but only a few
+    // that need x87. If every floating-point block ends in an exit
+    // or a call, no ordinary branch can carry local x87 state. Load
+    // it at each use and let calls and exits commit it as usual.
+    let block_x87 = big_switch
+        && matches!(mode, EntryMode::Windows | EntryMode::Exact)
+        && vmask == TC_X87
+        && !fcwnote
+        && r.blocks.iter().all(|b| {
+            ops_mask(b.ops.iter()) == 0
+                || !b.ops.iter().any(|op| {
+                    matches!(op, Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)))
+                })
+        });
     if vmask != 0 {
         let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
         if vmask & TC_X87 != 0 && vmask & TC_DEPTH_MASK == 0 {
@@ -4445,7 +4473,9 @@ fn emit_with<'a>(
                 "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
             );
         }
-        vec_copy(&mut entry, vmask, true, "vin");
+        if !block_x87 {
+            vec_copy(&mut entry, vmask, true, "vin");
+        }
         // None recorded yet (the JIT's host clears its slot's at each exit).
         if fcwnote {
             let _ = writeln!(
@@ -4543,18 +4573,6 @@ windows:"#,
         // the actual switch. Leave the full search to trampoline resumes.
         // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
-        let big_switch = tc.is_some()
-            && !r.split
-            && !matches!(mode, EntryMode::OtherEntry { .. })
-            && entries.len() >= 128
-            && entries[0] == (r.pc, 0)
-            && r.blocks.iter().any(|b| {
-                b.ops
-                    .iter()
-                    .filter(|op| matches!(op, Op::BrIf(_, Target::Block(_))))
-                    .nth(31)
-                    .is_some()
-            });
         let dispatch = if split_xmm || big_switch {
             let _ = writeln!(
                 entry,
@@ -4714,6 +4732,7 @@ windows:"#,
     // even when inlined. Avoid round trips through the x87 locals in
     // integer stretches. Fixed and private plans keep their own protocol.
     let x87_live = (vmask == TC_X87
+        && !block_x87
         && !fcwnote
         && matches!(
             mode,
@@ -4835,6 +4854,7 @@ windows:"#,
             decls: std::mem::take(decls),
             vmask,
             x87_live: x87_live.as_deref(),
+            block_x87,
             fcwnote,
             fast: 0..0,
             fast_suffix: None,
@@ -4845,6 +4865,12 @@ windows:"#,
             slow,
             scratch,
         };
+        if block_x87 {
+            lx.vmask = ops_mask(ops.iter());
+            if lx.vmask != 0 {
+                vec_copy(&mut lx.body, lx.vmask, true, &format!("b{bi}_vin"));
+            }
+        }
         if matches!(mode, EntryMode::Primary(i) if i == bi)
             && r.blocks.len() == 2
             && lx.vmask == 0

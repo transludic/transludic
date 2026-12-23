@@ -3288,6 +3288,113 @@ fn tc_jump_table() {
     check("tc_jump_table", cases, 32);
 }
 
+/// The CPU owns the x87 state on integer switch arms. An arm that
+/// pushes before a CALL must commit even when blocked, and the caller's
+/// continuation must pick up the callee's new TOP and condition codes.
+#[test]
+fn tc_jump_table_block_x87() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + 0x1000;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let callee = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            a.fldz()?;
+            a.fcom_2(st0, st1)?;
+            let mut done = a.create_label();
+            a.test(ebp, ebp)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    // jmp [ecx*4+TABLE]. The last arm pushes before the call.
+    let mut code = vec![0xff, 0x24, 0x8d];
+    code.extend(TABLE.to_le_bytes());
+    let mut arms = Vec::new();
+    for n in 0..128 {
+        let pc = CODE + code.len() as u32;
+        arms.push(pc);
+        ctx.memory.write::<u32>(TABLE + n * 4, pc);
+        if n == 125 || n == 127 {
+            code.extend([0xd9, 0xe8]); // fld1
+        }
+        if n >= 126 {
+            let next = CODE + code.len() as u32 + 5;
+            code.push(0xe8);
+            code.extend((LEAF - next).to_le_bytes());
+            code.extend([0xdd, 0x1f, 0xdf, 0xe0]); // fstp qword [edi]; fnstsw ax
+        }
+        code.push(0xc3);
+    }
+    for (exact, fallthrough) in [(false, false), (true, false), (false, true)] {
+        if fallthrough {
+            // Arm 125's FLD1 now flows into arm 126, so its TOP
+            // has to survive the edge through the normal locals.
+            code[(arms[126] - CODE - 1) as usize] = 0x90;
+        }
+        ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
+        let blocks = blocks_of(&code, CODE, &arms);
+        let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+        let last = arms[127];
+        let f = front::tcfn::form(CODE, &refs)
+            .unwrap()
+            .with_jumps([(CODE, arms.clone())].into());
+        let caller = front::tcfn::lower(&f).0;
+        ir::verify(&caller).unwrap();
+        llvm::tc_check(&caller).unwrap();
+        let (ll, _) = llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &callee)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            exact,
+            &Default::default(),
+        );
+        let entry = ll
+            .split_once("define i64 @t_1000(")
+            .unwrap()
+            .1
+            .split_once("resume:")
+            .unwrap()
+            .0;
+        assert_eq!(entry.contains("%vin_fp"), fallthrough);
+        assert_eq!(
+            ll.matches("_vin_fpcc =").count(),
+            if fallthrough { 0 } else { 4 }
+        );
+        let Some(m) = load_modules(
+            &[
+                &ll,
+                &llvm::module_tc(&[&callee], &|_| None),
+                &stubs(&BTreeSet::new()),
+            ],
+            "tc_jump_table_block_x87",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for (entry, limit, index, redirect, target) in [
+            (CODE, 3, 0, 0, DONE),
+            (CODE, 3, 125, 0, DONE),
+            (CODE, 3, 126, 0, DONE),
+            (CODE, 3, 127, 0, DONE),
+            (last, 3, 0, 0, DONE),
+            (last + 7, 3, 0, 0, DONE),
+            (CODE, 3, 127, DONE - 4, DONE - 4),
+            (CODE, 2, 127, 0, LEAF),
+            (CODE, 0, 127, 0, LEAF),
+        ] {
+            unsafe { *m.limit = limit };
+            assert!(!check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+                ctx.cpu.regs.ecx = index;
+                ctx.cpu.regs.ebp = redirect;
+            }));
+        }
+    }
+}
+
 /// A switch larger than tc's ordinary split limit. Reaching an arm in
 /// the upper half must preserve flags. Calls from there still check the
 /// depth bound (including an interrupt), and propagate redirected RETs.
