@@ -9513,3 +9513,108 @@ fn tc_x87_aligned_leaf_frame() {
         }
     }
 }
+
+#[test]
+fn tc_recursive_compare_merges() {
+    let _serial = crate::tests_exec::serial();
+    for (different, live, redirect) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        // Both continuations hand the same comparison to a looped call
+        // or an epilogue that pops the compared register before returning.
+        let body = b(move |a| {
+            let mut entry = a.create_label();
+            let mut repeat = a.create_label();
+            let mut pop = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut entry)?;
+            a.push(ebx)?;
+            a.mov(ebx, dword_ptr(esp + 8))?;
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.push(esi)?;
+            a.dec(ebx)?;
+            a.push(ebx)?;
+            a.call(entry)?;
+            if live {
+                a.adc(eax, 0)?;
+            }
+            a.add(esp, 4)?;
+            a.mov(esi, ebx)?;
+            a.std()?;
+            a.cmp(esi, 1)?;
+            a.jl(pop)?;
+            a.nop()?;
+            a.set_label(&mut repeat)?;
+            a.push(ebx)?;
+            a.call(entry)?;
+            a.add(esp, 4)?;
+            a.dec(esi)?;
+            a.std()?;
+            a.cmp(esi, if different { 2 } else { 1 })?;
+            a.jge(repeat)?;
+            a.set_label(&mut pop)?;
+            if redirect {
+                a.mov(dword_ptr(esp + 8), edx)?;
+            }
+            a.pop(esi)?;
+            a.set_label(&mut done)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        let name = "tc_recursive_compare_merges";
+        let code = assemble(&body, CODE, name);
+        let mut r = lower_leaf(CODE, body);
+        let emit = |r: &ir::Region| {
+            let resolve = |pc| Some(format!("tcc_{pc:x}"));
+            let links = llvm::Indirect::new(std::slice::from_ref(r), &[], |_| true);
+            llvm::module_tc_linked(r, &[(CODE, r)].into(), &resolve, false, &links).0
+        };
+        let fast = emit(&r);
+        assert!(fast.contains("%continuations = alloca"));
+        assert_eq!(fast.contains("quick = and i1"), !different && !live);
+        let glue = stubs(&BTreeSet::new());
+        let Some(a) = load(&fast, &glue, name, &[CODE]) else {
+            return;
+        };
+        r.entries.retain(|&(pc, _)| pc == CODE);
+        let Some(ordinary) = load(&emit(&r), &glue, "tc_real_compare_frames", &[CODE]) else {
+            return;
+        };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        ctx.memory.bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
+        for n in 0..=5 {
+            let setup = |ctx: &mut Context| {
+                init(ctx, 0);
+                ctx.depth = 2;
+                ctx.unwinding = false;
+                ctx.cpu.regs.esi = 0x8000_0001;
+                ctx.cpu.regs.edx = DATA;
+                ctx.memory.write::<u32>(STACK + 4, n);
+            };
+            for limit in [2, 3, 4, 5, 6, u32::MAX] {
+                let mut run = |m: &Loaded| {
+                    setup(&mut ctx);
+                    unsafe { *m.limit = limit };
+                    let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+                    (ctx.depth, ctx.unwinding, out(&ctx, pc))
+                };
+                let got = run(&a);
+                assert_eq!(got, run(&ordinary), "n {n}, limit {limit}");
+                if limit == u32::MAX {
+                    setup(&mut ctx);
+                    let stop = if redirect && n != 0 { DATA } else { DONE };
+                    let ret = interp_until(&mut ctx, CODE, 100_000, Some(stop)).unwrap();
+                    let bad = diff(&got.2, &out(&ctx, ret), !0);
+                    assert!(
+                        bad.is_empty(),
+                        "n {n}, live {live}, different {different}, redirect {redirect}: {bad:?}"
+                    );
+                }
+            }
+        }
+    }
+}

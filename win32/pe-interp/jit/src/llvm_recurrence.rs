@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[path = "llvm_recur_flags.rs"]
+mod recur_flags;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Value {
     Reg(usize),

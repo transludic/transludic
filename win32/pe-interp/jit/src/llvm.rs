@@ -4567,6 +4567,8 @@ windows:"#,
         }
         _ => None,
     };
+    let deferred = self_loop.and_then(|plan| plan.deferred(r));
+    let r = deferred.as_ref().unwrap_or(r);
     let floating = if matches!(mode, EntryMode::Windows) {
         recurrence::floating(r)
             .filter(|_| tc.and_then(|f| f(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
