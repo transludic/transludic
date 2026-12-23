@@ -196,6 +196,7 @@ struct Lx<'a> {
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
     guarded_return: bool,
+    private_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
@@ -1195,6 +1196,7 @@ impl Lx<'_> {
         if self.guarded_return
             && x.kind == EXIT_RET
             && (merged
+                || self.private_return
                 || !matches!(
                     self.r.blocks[self.bi].ops[flags as usize],
                     Op::Const(_) | Op::Param(_)
@@ -2561,7 +2563,8 @@ fn packed(
     let dv = format!("<{n} x i32>");
     // Lanes: bytes, words or singles.
     let (m, e) = match op {
-        AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps | CvtPs2Dq(_) => (n, "float"),
+        AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
+        | CvtPs2Dq(_) => (n, "float"),
         And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
         | MulHUW => (2 * n, "i16"),
@@ -2639,7 +2642,10 @@ fn packed(
                     "  {me}d = fpext {t} {q} to <4 x double>\n  {me}e = call <4 x double> @llvm.roundeven.v4f64(<4 x double> {me}d)\n  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f64(<4 x double> {me}e)"
                 );
             } else {
-                let _ = writeln!(s, "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {q})");
+                let _ = writeln!(
+                    s,
+                    "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {q})"
+                );
             }
             let _ = writeln!(
                 s,
@@ -3141,12 +3147,16 @@ fn module_tc_inner(
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
         } else if let Some(plan) = x87win::fixed_stack(r) {
+            let expanded = links
+                .dead_returns
+                .filter(|pcs| pcs.contains(&r.pc))
+                .and_then(|_| leaf::split_returns(r));
             emit_with(
                 &mut s,
-                r,
+                expanded.as_ref().unwrap_or(r),
                 Some(resolve),
                 &mut decls,
-                EntryMode::Fixed(&plan),
+                EntryMode::Fixed(&plan, r.blocks.len()),
                 native_sse,
                 leaves,
                 links,
@@ -3194,11 +3204,26 @@ fn module_tc_inner(
         s += "declare i32 @tcir_movsd_bulk(ptr, i32)\ndeclare void @tcir_movsd_done(ptr)\n";
     }
     for (name, sig) in [
-        ("llvm.x86.sse2.cvtps2dq", "<4 x i32> @llvm.x86.sse2.cvtps2dq(<4 x float>)"),
-        ("llvm.x86.sse2.cvttps2dq", "<4 x i32> @llvm.x86.sse2.cvttps2dq(<4 x float>)"),
-        ("llvm.roundeven.v4f64", "<4 x double> @llvm.roundeven.v4f64(<4 x double>)"),
-        ("llvm.fptosi.sat.v4i32.v4f64", "<4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)"),
-        ("llvm.fptosi.sat.v4i32.v4f32", "<4 x i32> @llvm.fptosi.sat.v4i32.v4f32(<4 x float>)"),
+        (
+            "llvm.x86.sse2.cvtps2dq",
+            "<4 x i32> @llvm.x86.sse2.cvtps2dq(<4 x float>)",
+        ),
+        (
+            "llvm.x86.sse2.cvttps2dq",
+            "<4 x i32> @llvm.x86.sse2.cvttps2dq(<4 x float>)",
+        ),
+        (
+            "llvm.roundeven.v4f64",
+            "<4 x double> @llvm.roundeven.v4f64(<4 x double>)",
+        ),
+        (
+            "llvm.fptosi.sat.v4i32.v4f64",
+            "<4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)",
+        ),
+        (
+            "llvm.fptosi.sat.v4i32.v4f32",
+            "<4 x i32> @llvm.fptosi.sat.v4i32.v4f32(<4 x float>)",
+        ),
     ] {
         if s.contains(&format!("@{name}(")) {
             s += &format!("declare {sig}\n");
@@ -3416,7 +3441,8 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
 enum EntryMode<'a> {
     Exact,
     Windows,
-    Fixed(&'a x87win::Fixed),
+    /// Original blocks use the x87 plan. Added epilogues are pure integer code.
+    Fixed(&'a x87win::Fixed, usize),
     Directed(&'a x87win::Fixed),
     Primary(usize),
     /// General dispatch when the primary entry guard fails.
@@ -3517,12 +3543,12 @@ fn emit_with<'a>(
                     .all(|l| leaf::eligible(l) || leaf::guarded(l)))
     });
     let transfer = sites.is_some()
-        && matches!(mode, EntryMode::Fixed(plan) if plan.transfer_call)
+        && matches!(mode, EntryMode::Fixed(plan, _) if plan.transfer_call)
         && vec_mask(r) == TC_X87;
     // Like comparison callbacks, a direct arithmetic leaf can use
     // private registers. Require a fixed caller with a CW guard.
     let arithmetic = sites.is_none()
-        && matches!(mode, EntryMode::Fixed(plan) if !plan.relative() && !plan.transfer_call)
+        && matches!(mode, EntryMode::Fixed(plan, _) if !plan.relative() && !plan.transfer_call)
         && leaves
             .iter()
             .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l))
@@ -3642,7 +3668,7 @@ fn emit_with<'a>(
         );
     }
     let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    if let EntryMode::Fixed(plan) | EntryMode::Directed(plan) = mode
+    if let EntryMode::Fixed(plan, _) | EntryMode::Directed(plan) = mode
         && !plan.relative()
     {
         vmask |= if plan.transfer_call {
@@ -3722,7 +3748,7 @@ fn emit_with<'a>(
             r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
-    } else if let EntryMode::Fixed(plan) = mode {
+    } else if let EntryMode::Fixed(plan, _) = mode {
         let b = plan.entry;
         let pc = r.pc as i32;
         let guard = plan.guard();
@@ -3821,12 +3847,12 @@ fn emit_with<'a>(
         None
     };
     let (loops, ordinary) = match mode {
-        EntryMode::Fixed(plan) => ranges::loops(r, plan.entry),
+        EntryMode::Fixed(plan, _) => ranges::loops(r, plan.entry),
         _ => (Vec::new(), None),
     };
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
-    assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(_)));
+    assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
     let divided = match mode {
         EntryMode::Windows | EntryMode::Exact if tc.is_some() => division::loop_copy(r),
         _ => None,
@@ -3849,6 +3875,9 @@ fn emit_with<'a>(
     };
     let mut late = HashMap::new();
     let mut div_merges = std::collections::BTreeSet::new();
+    // Cloned integer returns end here. Later copies of loop blocks
+    // must still use the fixed stack of their original block.
+    let epilogue_end = r.blocks.len();
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
@@ -3882,6 +3911,7 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             guarded_return,
+            private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
             forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
@@ -3942,7 +3972,8 @@ fn emit_with<'a>(
                 recurrence.as_ref().unwrap().emit(&mut lx, c);
                 lx.ops(ops.len() - 1..ops.len(), None);
             }
-            EntryMode::Fixed(plan) => lx.fixed_block(plan, false),
+            EntryMode::Fixed(..) if lx.private_return => lx.ops(0..ops.len(), None),
+            EntryMode::Fixed(plan, _) => lx.fixed_block(plan, false),
             EntryMode::Directed(plan) => lx.fixed_block(plan, true),
             EntryMode::Windows if lx.balanced_loop().is_some() => {}
             EntryMode::Windows | EntryMode::OtherEntry

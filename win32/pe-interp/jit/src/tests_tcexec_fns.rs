@@ -6874,6 +6874,95 @@ fn tc_inline_dispatcher_leaf() {
 }
 
 #[test]
+fn tc_x87_shared_arithmetic_return() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    for observe in [false, true] {
+        let body = b(move |a| {
+            let mut other = a.create_label();
+            let mut done = a.create_label();
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.fld1()?;
+            a.fcomp(qword_ptr(DATA))?;
+            a.test(ebx, ebx)?;
+            a.jnz(other)?;
+            a.stc()?;
+            a.sbb(eax, edx)?;
+            a.jmp(done)?;
+            a.set_label(&mut other)?;
+            a.adc(eax, edx)?;
+            a.set_label(&mut done)?;
+            if observe {
+                a.setb(cl)?;
+            }
+            a.leave()?;
+            a.ret()
+        });
+        let bytes = assemble(&body, TARGET, "tc_x87_shared_arithmetic_return");
+        let caller = b(|a| {
+            a.call(TARGET as u64)?;
+            a.add(ecx, 1)?;
+            a.ret()
+        });
+        let regions = [lower_leaf(CODE, caller), lower_leaf(TARGET, body)];
+        let links = llvm::Indirect::new(&regions, &[], |_| true);
+        let (mut ll, _) = llvm::module_tc_linked(
+            &regions[1],
+            &regions.iter().map(|r| (r.pc, r)).collect(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &links,
+        );
+        assert_eq!(ll.contains("_test_return"), !observe);
+        // Stop immediately after returning, before the caller overwrites
+        // arithmetic flags. A redirect must make the full word available.
+        ll.push_str(
+            r#"define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
+  %r = call i64 @t_1200_ret(ptr %st, ptr %mem, i32 4608, i64 4101)
+  ret i64 %r
+}
+"#,
+        );
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_x87_shared_arithmetic_return",
+            &[CODE, TARGET],
+        ) else {
+            return;
+        };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for (j, byte) in bytes.into_iter().enumerate() {
+            ctx.memory.write::<u8>(TARGET + j as u32, byte);
+        }
+        for k in 0..16 {
+            for (index, target) in [(0, CODE + 5), (0, DONE), (1, CODE + 5), (1, DONE)] {
+                let reset = |ctx: &mut Context| {
+                    init(ctx, k);
+                    ctx.memory.write::<u32>(STACK, target);
+                    ctx.memory.write::<f64>(DATA, 2.0);
+                    ctx.cpu.regs.ebx = (k & 1) as u32;
+                };
+                reset(&mut ctx);
+                let pc = regions[index].pc;
+                let ret = runtime::tcir::enter(&mut ctx, pc, pc, m.fns[index]);
+                let got = out(&ctx, ret);
+                reset(&mut ctx);
+                let expected = interp(&mut ctx, TARGET, 1000).unwrap();
+                let flags = if index == 0 && target == CODE + 5 {
+                    !0x8c5
+                } else {
+                    !0
+                };
+                let bad = diff(&got, &out(&ctx, expected), flags);
+                assert!(bad.is_empty(), "{k} {index} {target:x} {observe}: {bad:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_merged_return_flags() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;

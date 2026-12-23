@@ -730,6 +730,62 @@ fn returns_flags(ops: &[Op]) -> bool {
         })
 }
 
+/// A common LEAVE/RET can join arithmetic flags from different paths in
+/// an x87 conversion helper. Give an arithmetic predecessor its own small
+/// epilogue so LLVM can sink its flags past the return-PC check. Keep the
+/// block boundary (and the x87 flush) and every guest load in order.
+pub(super) fn split_returns(r: &Region) -> Option<Region> {
+    if vec_mask(r) != TC_X87 || !eligible(r) {
+        return None;
+    }
+    let mut incoming = vec![0; r.blocks.len()];
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+            incoming[e.to as usize] += 1;
+        }
+    }
+    let mut expanded = None;
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let Some(Op::Br(Target::Block(e))) = b.ops.last() else {
+            continue;
+        };
+        let to = e.to as usize;
+        if to <= bi
+            || incoming[to] <= 1
+            || !matches!(
+                b.ops[e.args[P_FLAGS as usize] as usize],
+                Op::Bin(Bin::Or, ..)
+            )
+        {
+            continue;
+        }
+        let end = &r.blocks[to];
+        if end.ops.len() > 24
+            || !returns_flags(&end.ops)
+            || !end.ops[..end.ops.len() - 1].iter().all(|op| {
+                matches!(
+                    op,
+                    Op::Const(_)
+                        | Op::Param(_)
+                        | Op::Bin(Bin::Add | Bin::Sub, ..)
+                        | Op::Load { .. }
+                )
+            })
+        {
+            continue;
+        }
+        let copy = expanded.get_or_insert_with(|| r.clone());
+        let id = copy.blocks.len() as B;
+        let Some(Op::Br(Target::Block(edge))) = copy.blocks[bi].ops.last_mut() else {
+            unreachable!()
+        };
+        edge.to = id;
+        copy.blocks.push(end.clone());
+        incoming[to] -= 1;
+    }
+    expanded
+}
+
 impl Lx<'_> {
     pub(super) fn delay_flags(&mut self, e: &Edge, args: &[String]) {
         let to = e.to as usize;
