@@ -4064,6 +4064,63 @@ fn tc_equal_edge_flags() {
 }
 
 #[test]
+fn tc_positive_logic_edge_flags() {
+    let mut cases = Vec::new();
+    for taken in [false, true] {
+        for width in [8, 16, 32, 0] {
+            cases.push(fun(
+                &format!("positive test {width}, taken={taken}"),
+                b(move |a| {
+                    let mut arm = a.create_label();
+                    let mut other = a.create_label();
+                    let mut done = a.create_label();
+                    a.std()?;
+                    match width {
+                        8 => a.test(al, al)?,
+                        16 => a.test(ax, ax)?,
+                        32 => a.or(eax, eax)?,
+                        // JG can have SF and OF set after a signed compare.
+                        _ => a.cmp(eax, i32::MIN)?,
+                    }
+                    if taken {
+                        a.jg(arm)?;
+                        a.mov(ecx, 2)?;
+                        a.ret()?;
+                    } else {
+                        a.jle(other)?;
+                    }
+                    a.set_label(&mut arm)?;
+                    a.mov(ecx, 1)?;
+                    a.jmp(done)?;
+                    a.set_label(&mut other)?;
+                    a.mov(ecx, 3)?;
+                    a.set_label(&mut done)?;
+                    a.ret()
+                }),
+                vec![],
+            ));
+        }
+    }
+    let inputs = [0, 1, 3, 0x80, 0x8000, 0x8000_0000, u32::MAX];
+    check_ir(
+        "tc_positive_logic_edge_flags",
+        cases,
+        inputs.len(),
+        &Hooks {
+            prep: &|k, ctx| ctx.cpu.regs.eax = inputs[k],
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let masked = ll
+                .lines()
+                .filter(|s| s.contains(" = and i32 ") && s.ends_with(", -193"));
+            assert_eq!(masked.count(), 6);
+        },
+    );
+}
+
+#[test]
 fn tc_partial_flags() {
     check(
         "tc_partial_flags",
