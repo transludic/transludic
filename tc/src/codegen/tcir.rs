@@ -597,12 +597,27 @@ pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 
 /// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
 /// front end only as the latter: the interrupt flag, the ports, and a far return's selector
-/// (ignored in a flat DOS module).
+/// (ignored in a flat DOS module). And iretd, an interrupt handler's return there (the runtime
+/// restores the flags, runtime::dos): the same translation in both, kept in Rust mode in a DOS
+/// module until IR mode's DOS support takes it (2968).
 pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
+        Pushfd
+            | Popfd
+            | Cli
+            | Sti
+            | In
+            | Out
+            | Insb
+            | Insw
+            | Insd
+            | Outsb
+            | Outsw
+            | Outsd
+            | Retf
+            | Iretd
     )
 }
 

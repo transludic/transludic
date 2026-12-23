@@ -1532,7 +1532,14 @@ impl Fe<'_> {
                 } else {
                     0
                 };
-                let imm = if far { imm.wrapping_add(4) } else { imm };
+                // irops: iretd (tc only): eip popped, then cs and eflags dropped unread, as
+                // Rust mode's and the interpreter's (tc codegen func.rs; runtime interp_isa.rs
+                // control_flow).
+                let imm = match i.code() {
+                    Code::Iretd => 8,
+                    _ if far => imm.wrapping_add(4),
+                    _ => imm,
+                };
                 let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
                 self.set_reg32(Register::ESP, sp);
                 // Back into the inline caller when the address is the one its call pushed.
@@ -7176,6 +7183,8 @@ pub mod tcfn {
             }
             // irops: a far return with 32-bit operands.
             FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
+            // irops: iretd, the return Rust mode makes of it (eip, then 8 bytes dropped).
+            FlowControl::Return if i.code() == Code::Iretd => End::Ret,
             _ => return Some(Err(())),
         }))
     }
