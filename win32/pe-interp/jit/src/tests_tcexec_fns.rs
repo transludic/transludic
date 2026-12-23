@@ -4994,6 +4994,51 @@ fn tc_stack_add_flags() {
 }
 
 #[test]
+fn tc_sbb_carry() {
+    let cases = (0..8)
+        .map(|op| {
+            let body = b(move |a| {
+                a.bt(ebx, 0)?;
+                match op {
+                    0 => a.sbb(eax, edx)?,
+                    1 => a.sbb(ax, dx)?,
+                    2 => a.sbb(al, dl)?,
+                    3 => a.sbb(ah, dh)?,
+                    4 => a.sbb(ax, -1i32)?,
+                    5 => a.sbb(al, 0xffu32)?,
+                    6 => a.sbb(eax, eax)?,
+                    _ => {
+                        a.cmp(eax, edx)?;
+                        a.sbb(eax, eax)?;
+                        a.sbb(eax, -1i32)?;
+                    }
+                }
+                a.ret()
+            });
+            fun(&format!("sbb {op}"), body, vec![])
+        })
+        .collect();
+    let values = [
+        0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 0x7fff, 0x8000, 0x80, 0xff, 0xff01,
+    ];
+    check_ir(
+        "tc_sbb_carry",
+        cases,
+        values.len() * values.len() * 2,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ebx = (k & 1) as u32;
+                ctx.cpu.regs.eax = values[k / 2 % values.len()];
+                ctx.cpu.regs.edx = values[k / 2 / values.len()];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |_| {},
+    );
+}
+
+#[test]
 fn tc_leaf_overflow() {
     let cases = (0..8)
         .map(|op| {

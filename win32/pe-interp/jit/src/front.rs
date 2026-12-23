@@ -919,16 +919,16 @@ impl Fe<'_> {
                 (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
             }
             Fk::Sub | Fk::Sbb => {
+                // Both operands are zero extended from the instruction width.
+                // a < b + carry (without wrapping) iff a < b or a == b and
+                // carry. In particular SBB r,r propagates CF unchanged.
+                let lt = self.bin(Bin::LtU, p.a, p.b);
                 let cf = if p.kind == Fk::Sbb {
-                    // z = b + c at the width: a borrow, or a carry in with z wrapped to 0.
-                    let z = self.bin(Bin::Add, p.b, p.c);
-                    let z = self.binc(Bin::And, z, mask_of(p.size));
-                    let lt = self.bin(Bin::LtU, p.a, z);
-                    let z0 = self.emit(Op::Eqz(z));
-                    let zc = self.bin(Bin::And, z0, p.c);
-                    self.bin(Bin::Or, lt, zc)
+                    let eq = self.bin(Bin::Eq, p.a, p.b);
+                    let tie = self.bin(Bin::And, eq, p.c);
+                    self.bin(Bin::Or, lt, tie)
                 } else {
-                    self.bin(Bin::LtU, p.a, p.b)
+                    lt
                 };
                 let x1 = self.bin(Bin::Xor, p.a, p.b);
                 let x2 = self.bin(Bin::Xor, p.a, p.r);
