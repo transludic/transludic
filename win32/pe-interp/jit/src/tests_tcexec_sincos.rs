@@ -26,7 +26,7 @@ fn check(name: &str, body: crate::tests_exec::Asm, one_window: bool) {
         &Hooks {
             prep: &|k, ctx| {
                 ctx.cpu.fpu.control = 0x027f;
-                // The two pushes always have room: no x87 stack overflow.
+                // Both pushes have room: fsincos on a full x87 stack is wrong (2883).
                 ctx.cpu.fpu.st_top = [8, 3][k % 2];
                 ctx.memory.write::<f64>(DATA, VALUES[k / 2]);
             },
