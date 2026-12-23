@@ -1790,6 +1790,24 @@ impl Fe<'_> {
         values
     }
 
+    /// The two dwords at `addr` as one 8-byte load (tc), unless an earlier store in the block
+    /// forwards either: None then, and the caller loads them one at a time.
+    fn load64(&mut self, addr: V) -> Option<[V; 2]> {
+        if !self.f.tc {
+            return None;
+        }
+        let f = self.aff(addr);
+        let hit = |s: &Self, off: u32| {
+            let g = Aff { root: f.root, off: f.off.wrapping_add(off) };
+            s.mem.iter().any(|(a, n, _)| *a == g && *n == 4)
+        };
+        if hit(self, 0) || hit(self, 4) {
+            return None;
+        }
+        let of = self.emit(Op::Load64(addr));
+        Some([of, self.emit(Op::PackedLane { of, lane: 1 })])
+    }
+
     fn store128(&mut self, addr: V, lanes: &[V]) {
         // Invalidate any scalar forwards overlapping this store.
         self.mem.clear();
@@ -2277,7 +2295,15 @@ impl Fe<'_> {
             // movsd xmm, xmm: the low 64 bits, the rest kept; from memory: zero-extended.
             Movsd_xmm_xmmm64 | Movsd_xmmm64_xmm => {
                 let d = xr(i.op0_register());
-                let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                let whole = if i.op1_kind() == OpKind::Memory {
+                    self.load64(addr.expect("memory operand"))
+                } else {
+                    None
+                };
+                let v: Vec<V> = match whole {
+                    Some(w) => w.to_vec(),
+                    None => (0..2).map(|l| lane(self, 1, l)).collect(),
+                };
                 for (l, &x) in v.iter().enumerate() {
                     self.xset(d, l as u32, x);
                 }
@@ -2307,7 +2333,10 @@ impl Fe<'_> {
                 } else {
                     0
                 };
-                let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                let v: Vec<V> = match self.load64(addr.expect("memory operand")) {
+                    Some(w) => w.to_vec(),
+                    None => (0..2).map(|l| lane(self, 1, l)).collect(),
+                };
                 for (l, &x) in v.iter().enumerate() {
                     self.xset(d, from + l as u32, x);
                 }

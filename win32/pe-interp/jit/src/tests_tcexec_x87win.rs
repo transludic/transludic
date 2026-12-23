@@ -256,6 +256,11 @@ fn tc_x87_window_comparison_leaf() {
             assert!(hot.contains("fcmp ult double"));
             assert!(hot.contains("fcmp ueq double"));
             assert!(hot.contains("fcmp olt double"));
+            // No conditional reload here. Compare the raw memory operand.
+            assert!(
+                hot.lines()
+                    .any(|l| l.contains("fcmp olt double") && l.ends_with("src"))
+            );
             assert!(!hot.contains("%pc_rc"));
             assert_eq!(windows(hot), 0);
             assert_eq!(windows(cold), 1);
@@ -608,6 +613,57 @@ fn tc_x87_window_status() {
 }
 
 #[test]
+fn tc_x87_window_compare_reload() {
+    let (name, body) = case("ordered maximum keeps the first operand on a tie", |a| {
+        let mut skip = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fcom(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 5)?;
+        a.jp(skip)?;
+        a.fstp(st0)?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.set_label(&mut skip)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff8_1111_2222_3333,
+        (-0.0f64).to_bits(),
+        0,
+        1,
+        (-1.0f64).to_bits(),
+        1.0f64.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::INFINITY.to_bits(),
+    ];
+    check_ir(
+        "tc_x87_window_compare_reload",
+        vec![fun(&name, body, vec![])],
+        values.len() * values.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.memory.write::<u64>(DATA, values[k / values.len()]);
+                ctx.memory.write::<u64>(DATA + 8, values[k % values.len()]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(
+                hot.lines()
+                    .any(|l| l.contains("fcmp olt double") && l.ends_with("quiet"))
+            );
+            assert_eq!(windows(hot), 0);
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_unrolled_comparisons() {
     let (name, body) = case("unrolled comparisons after calls", |a| {
         let mut again = a.create_label();
@@ -834,6 +890,119 @@ fn tc_x87_window_transfer_call() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_mixed_updates() {
+    use crate::tests_tcexec_fns::check_target;
+
+    // Independent accumulators. The second reads its divisor after
+    // the first store, including cases where the two addresses alias.
+    for distance in [8, 16] {
+        let (name, body) = case("mixed accumulator updates", move |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fsub(qword_ptr(edi))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fdiv(qword_ptr(esi + 16))?;
+            a.fadd(qword_ptr(edi + distance))?;
+            a.fstp(qword_ptr(edi + distance))?;
+            a.ret()
+        });
+        let inputs = [
+            3.25,
+            -0.0,
+            f64::INFINITY,
+            f64::from_bits(1),
+            f64::from_bits(0x7ff0_0000_0000_0012),
+        ];
+        check_target(
+            "tc_x87_native_mixed_updates",
+            vec![fun(&name, body, vec![])],
+            inputs.len() * 6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edi = DATA + [16, 32][k / 3 % 2];
+                    for i in 0..7 {
+                        ctx.memory.write::<f64>(DATA + i * 8, 1.0 + i as f64);
+                    }
+                    ctx.memory.write::<f64>(DATA, inputs[k / 6]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            true,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert_eq!(hot.contains(r#"call double asm "subsd "#), distance == 8);
+                assert_eq!(hot.contains(r#"call double asm "addsd "#), distance == 8);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_intermediates() {
+    let values = [
+        1.25,
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0123),
+        f64::from_bits(0xfff8_1111_2222_3333),
+    ];
+    for native in [false, true] {
+        let (name, body) = case("x87 arithmetic stores followed by more arithmetic", |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fmul(qword_ptr(esi + 8))?;
+            a.fst(qword_ptr(edi))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fst(qword_ptr(edi + 8))?;
+            a.fsubr(qword_ptr(esi + 24))?;
+            a.fst(qword_ptr(edi + 16))?;
+            a.fdivr(qword_ptr(esi + 8))?;
+            a.fst(qword_ptr(edi + 24))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fstp(qword_ptr(edi + 32))?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_intermediates",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    let off = (k / 6 % 2) as u32 * 8;
+                    ctx.memory.write::<f64>(DATA + off, values[k / 12]);
+                    ctx.memory.write::<f64>(DATA + 8 - off, 1.0);
+                    ctx.memory.write::<f64>(DATA + 16, 0.5);
+                    ctx.memory.write::<f64>(DATA + 24, -2.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                for op in ["mulsd", "addsd", "subsd", "divsd"] {
+                    assert_eq!(hot.contains(&format!(r#"call double asm "{op} "#)), native);
+                }
+                // The final FSTP also sees a quiet hardware result.
+                assert_eq!(
+                    hot.matches("call double @llvm.canonicalize.f64").count(),
+                    if native { 0 } else { 5 }
+                );
+            },
+        );
+    }
+}
+
 #[test]
 fn tc_x87_window_native_fist() {
     let (name, body) = case("native fist and fistp, including indefinite results", |a| {
@@ -991,6 +1160,70 @@ fn tc_x87_window_chop() {
         false,
         |ll| assert!(ll.contains("label %single")),
     );
+}
+
+#[test]
+fn tc_x87_window_single_bounds() {
+    let tiny = f32::from_bits(1);
+    let values = [
+        [tiny, tiny, tiny, -tiny],
+        [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+        [f32::MAX, f32::MAX, f32::MAX, -f32::MAX],
+        [0.0, -0.0, -0.0, 1.0],
+        [0.0, f32::INFINITY, 1.0, 2.0],
+        [1.0, 2.0, f32::from_bits(0x7f81_2345), 3.0],
+    ];
+    for long in [false, true] {
+        let (name, body) = case("PC=24, finite product bounds and cancellation", move |a| {
+            a.fld(dword_ptr(esi))?;
+            if long {
+                // Seven smallest singles multiply to 2^-1043, subnormal
+                // in f64. The last operation needs the general check.
+                for _ in 0..6 {
+                    a.fmul(dword_ptr(esi))?;
+                }
+            } else {
+                a.fmul(dword_ptr(esi + 4))?;
+                a.fld(dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.fxch(st0, st1)?;
+                a.fsubp(st1, st0)?;
+                a.fld(st0)?;
+                a.faddp(st1, st0)?;
+            }
+            a.fstp(dword_ptr(edi))?;
+            a.ret()
+        });
+        check_ir(
+            if long {
+                "tc_x87_window_single_long"
+            } else {
+                "tc_x87_window_single_bounds"
+            },
+            vec![fun(&name, body, vec![])],
+            values.len() * 2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = [0x087f, 0x0c7f][k / values.len()];
+                    for (i, v) in values[k % values.len()].iter().enumerate() {
+                        ctx.memory.write::<f32>(DATA + 4 * i as u32, *v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, tail) = ll.split_once("single:\n").unwrap();
+                let (fast, _) = tail.split_once("general:\n").unwrap();
+                assert_eq!(fast.matches("normal = icmp ult").count(), usize::from(long));
+                assert_eq!(
+                    fast.matches("finite = icmp ult").count(),
+                    if long { 5 } else { 2 }
+                );
+            },
+        );
+    }
 }
 
 #[test]
@@ -1542,6 +1775,67 @@ fn tc_balanced_x87_live_slots() {
 }
 
 #[test]
+fn tc_balanced_x87_dword_pairs() {
+    use crate::tests_tcexec_fns::STACK;
+    let (name, body) = case("two halves of a stack double", |a| {
+        let mut again = a.create_label();
+        a.fldcw(word_ptr(esi))?;
+        a.mov(ebp, esp)?;
+        a.mov(esp, ebx)?;
+        a.set_label(&mut again)?;
+        a.mov(eax, dword_ptr(esi + 8))?;
+        a.mov(dword_ptr(esp + 0x10000), eax)?;
+        a.mov(eax, dword_ptr(esi + 12))?;
+        a.mov(dword_ptr(esp + 0x10004), eax)?;
+        a.fld(qword_ptr(esp + 0x10000))?;
+        a.fadd(qword_ptr(esp + 0x10000))?;
+        a.fstp(qword_ptr(esp + 0x10010))?;
+        // A partial store straddles both words. An unknown destination
+        // may or may not alias either half on the next load.
+        a.mov(word_ptr(esp + 0x10003), 0x1234)?;
+        a.fld(qword_ptr(esp + 0x10000))?;
+        a.fstp(qword_ptr(edi))?;
+        a.mov(dword_ptr(esp + 0x10000), eax)?;
+        a.mov(dword_ptr(esp + 0x10004), eax)?;
+        a.mov(dword_ptr(edx), 0x40810000)?;
+        a.fld(qword_ptr(esp + 0x10000))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.fld(qword_ptr(esp + 0x10010))?;
+        a.fstp(qword_ptr(edi + 16))?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.mov(esp, ebp)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_dword_pairs",
+        vec![fun(&name, body, vec![])],
+        48,
+        &Hooks {
+            prep: &|k, ctx| {
+                let base = if k / 2 % 2 == 0 { STACK - 128 } else { 0xfff0 };
+                ctx.cpu.regs.ebx = base.wrapping_sub(0x10000);
+                ctx.cpu.regs.edx = [base, base + 4, DATA + 32][k / 4 % 3];
+                ctx.cpu.regs.ecx = [1, 5][k / 12 % 2];
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<u16>(DATA, 0x027f);
+                ctx.memory.write::<u64>(
+                    DATA + 8,
+                    [(-1.25f64).to_bits(), 0x7ff0_0000_0000_0001][k / 24],
+                );
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(ll.matches("serialupper = shl i64").count(), 2);
+            assert!(ll.contains("stream6fits = icmp ule i64"));
+            assert!(ll.contains("load volatile double"));
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_slot_rotation() {
     let (name, body) = case("x87 slot rotation with serial and parallel guests", |a| {
         let mut again = a.create_label();
@@ -1810,6 +2104,56 @@ fn tc_balanced_x87_numeric_helpers() {
 }
 
 #[test]
+fn tc_x87_window_trig() {
+    let (name, body) = case("one stack proof across scalar trigonometric helpers", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fsin()?;
+        a.fld(qword_ptr(esi))?;
+        a.fcos()?;
+        a.fpatan()?;
+        a.fptan()?;
+        a.fstp(st0)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        0.0,
+        -0.0,
+        0.125,
+        -2.5,
+        3.25,
+        std::f64::consts::FRAC_PI_2,
+        f64::from_bits(1),
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0xfff0_0000_0000_0123),
+    ];
+    check_ir(
+        "tc_x87_window_trig",
+        vec![fun(&name, body, vec![])],
+        values.len() * 6,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                ctx.cpu.fpu.st_top = [8, 1][k / 3 % 2];
+                ctx.memory.write::<f64>(DATA, values[k / 6]);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert_eq!(windows(ll), 1);
+            for f in ["atan2", "llvm.sin.f64", "llvm.cos.f64", "tan"] {
+                assert!(
+                    ll.lines().any(|line| line.contains("fast")
+                        && line.contains(&format!("call double @{f}(")))
+                );
+            }
+        },
+    );
+}
+
+#[test]
 fn tc_balanced_x87_trig() {
     let (name, body) = case("trigonometry across a loop backedge", |a| {
         let mut again = a.create_label();
@@ -1898,6 +2242,52 @@ fn tc_x87_deferred_fld() {
             let (_, after) = hot.split_once("fast:\n").unwrap();
             let (before, after) = after.split_once("fmul double").unwrap();
             assert!(!before.contains("@llvm.canonicalize.f64"));
+            assert_eq!(
+                after.matches("call double @llvm.canonicalize.f64").count(),
+                2
+            );
+        },
+    );
+}
+
+#[test]
+fn tc_x87_deferred_second_register() {
+    let (name, body) = case("second FLD feeding a multiply and pop", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.fmulp(st1, st0)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let values = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff0_1111_2222_3333,
+        0x7ff8_5555_6666_7777,
+        (-0.0f64).to_bits(),
+        1,
+        2.5f64.to_bits(),
+    ];
+    check_ir(
+        "tc_x87_deferred_second_register",
+        vec![fun(&name, body, vec![])],
+        values.len() * 8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 1][k % 2];
+                ctx.cpu.fpu.control = [0x027f, 0x007f][k / 2 % 2];
+                let off = (k / 4 % 2) as u32 * 8;
+                ctx.memory.write::<u64>(DATA + off, values[k / 8]);
+                ctx.memory.write::<f64>(DATA + 8 - off, 1.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            let (_, after) = hot.split_once("fast:\n").unwrap();
+            let (before, after) = after.split_once("fmul double").unwrap();
+            assert!(!before.contains("@llvm.canonicalize.f64"));
+            // Both the memory result and the popped physical slot survive.
             assert_eq!(
                 after.matches("call double @llvm.canonicalize.f64").count(),
                 2

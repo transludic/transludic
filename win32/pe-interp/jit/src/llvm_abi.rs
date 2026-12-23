@@ -1,0 +1,490 @@
+//! Register contracts at a direct guest CALL. A block's parameters are its
+//! incoming register file. Merely passing parameter k on as k is neither a
+//! use nor a definition. Do not assume a platform ABI or trust a saved
+//! register reloaded from guest memory to still hold its old value.
+
+use super::*;
+
+const ALL: u32 = (1 << NP) - 1;
+const GPRS: u32 = ALL & !(1 << P_FLAGS | 1 << 6);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Summary {
+    pub live: u32,
+    pub may: u32,
+    pub must: u32,
+}
+
+impl Summary {
+    /// A CALL itself writes ESP and clears flags at the primary entry.
+    pub fn preserved(self) -> u32 {
+        GPRS & !self.may
+    }
+
+    pub fn overwritten(self) -> u32 {
+        GPRS & self.must & !self.live
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Defs {
+    may: u32,
+    must: u32,
+}
+
+impl Defs {
+    fn join(self, slot: &mut Option<Self>) -> bool {
+        if let Some(prev) = slot {
+            let old = *prev;
+            prev.may |= self.may;
+            prev.must &= self.must;
+            old.may != prev.may || old.must != prev.must
+        } else {
+            *slot = Some(self);
+            true
+        }
+    }
+}
+
+/// Absence means the full CPU can be observed. A call, poll, helper, trap,
+/// side exit or implicit state access is a barrier. Start only at the
+/// resolved primary PC, never at one of the alternate dispatch entries.
+pub(super) fn summary(r: &Region) -> Option<Summary> {
+    if r.split || r.blocks.len() > 64 {
+        return None;
+    }
+    let entry = r.entries.iter().find(|e| e.0 == r.pc)?.1 as usize;
+    let mut incoming = vec![None; r.blocks.len()];
+    let mut work = vec![entry];
+    incoming[entry] = Some(Defs { may: 0, must: 0 });
+    let mut returns = None;
+    let mut live = 0;
+    while let Some(i) = work.pop() {
+        let block = &r.blocks[i];
+        let before = incoming[i]?;
+        let mut read = |v: V| {
+            if let Op::Param(k) = block.ops[v as usize] {
+                live |= (1 << k) & !before.must;
+            }
+        };
+        for op in &block.ops {
+            let target = match op {
+                Op::Br(t) => t,
+                Op::BrIf(cond, t) => {
+                    read(*cond);
+                    t
+                }
+                Op::Param(_) | Op::Const(_) => continue,
+                // Clearing a register with XOR or SUB does not consume
+                // its old value. Any other flag uses are explicit SSA.
+                Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => continue,
+                Op::Load { .. }
+                | Op::Store { .. }
+                | Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..) => {
+                    x87win::inputs(op, &mut read);
+                    continue;
+                }
+                _ => return None,
+            };
+            let args = match target {
+                Target::Block(e) if e.poll.is_none() => &e.args,
+                Target::Out(x) if x.kind == EXIT_RET => {
+                    read(x.pc);
+                    &x.state
+                }
+                _ => return None,
+            };
+            let changed = changed_args(block, args);
+            for (k, &v) in args.iter().enumerate() {
+                if changed & (1 << k) != 0 {
+                    read(v);
+                }
+            }
+            let after = Defs {
+                may: before.may | changed,
+                must: before.must | changed,
+            };
+            match target {
+                Target::Block(e) => {
+                    if after.join(&mut incoming[e.to as usize]) {
+                        work.push(e.to as usize);
+                    }
+                }
+                Target::Out(_) => {
+                    after.join(&mut returns);
+                }
+            }
+        }
+    }
+    let Defs { may, must } = returns?;
+    Some(Summary { live, may, must })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_register_flow() {
+        // ECX conditional, EDX read to define EAX, EBX modified on
+        // one arm only. A backedge can define ECX after its first use.
+        let params = || (0..NP as u32).map(Op::Param).collect::<Vec<_>>();
+        let same: [V; NP] = std::array::from_fn(|i| i as V);
+        let edge = |to, args| {
+            Target::Block(Edge {
+                to,
+                args,
+                count: 0,
+                poll: None,
+            })
+        };
+        let mut entry = params();
+        let mut arm = same;
+        arm[3] = 2;
+        entry.push(Op::BrIf(1, edge(1, arm)));
+        entry.push(Op::Br(edge(1, same)));
+        let mut body = params();
+        let mut again = same;
+        again[1] = 3;
+        body.push(Op::BrIf(1, edge(1, again)));
+        let mut state = same;
+        state[0] = 2;
+        body.push(Op::Br(Target::Out(Exit {
+            kind: EXIT_RET,
+            pc: 6,
+            at: 0,
+            count: 0,
+            frame: 0,
+            next: 0,
+            state,
+        })));
+        let mut r = Region {
+            entries: vec![(0, 0), (1, 1)],
+            blocks: vec![Block { pc: 0, ops: entry }, Block { pc: 1, ops: body }],
+            ..Region::default()
+        };
+        let s = summary(&r).unwrap();
+        assert_eq!(s.live, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6));
+        assert_eq!(s.may, 1 | (1 << 1) | (1 << 3));
+        assert_eq!(s.must, 1);
+        assert_eq!(s.overwritten(), 1);
+        assert_eq!(s.preserved(), GPRS & !s.may);
+        r.split = true;
+        assert!(summary(&r).is_none());
+        r.split = false;
+        r.blocks[1].ops.insert(NP, Op::LoadState(S_FLAGS));
+        assert!(summary(&r).is_none());
+    }
+}
+
+/// Pass a small set of input words and return one guest result alongside
+/// the actual RET PC. Other clobbers use their normal output slots. This
+/// bounds both the argument list and the size of the aggregate return.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Signature {
+    pub pc: u32,
+    pub entry: usize,
+    pub inputs: u32,
+    pub outputs: u32,
+    pub result: u32,
+    pub pop: i32,
+    /// Load indices in the primary block. Use one shared signature
+    /// per callee, with at most two extra arguments.
+    pub words: [Option<usize>; 2],
+}
+
+impl Signature {
+    pub fn new(r: &Region, s: Summary) -> Option<Self> {
+        // An output set on only some paths must also be available as an
+        // input for the paths where it is unchanged. CALL clears flags.
+        let inputs = (s.live | (s.may & !s.must) | 1 << 6) & !(1 << P_FLAGS);
+        let results = s.may & GPRS;
+        if results == 0 || inputs.count_ones() > 5 || vec_mask(r) != 0 {
+            return None;
+        }
+        let entry = r.entries.iter().find(|e| e.0 == r.pc)?.1 as usize;
+        let mut offsets = vec![None; r.blocks.len()];
+        offsets[entry] = Some(0i32);
+        let mut todo = vec![entry];
+        let mut pop = None;
+        while let Some(i) = todo.pop() {
+            let ops = &r.blocks[i].ops;
+            for op in ops {
+                let (Op::Br(t) | Op::BrIf(_, t)) = op else {
+                    continue;
+                };
+                let sp = match t {
+                    Target::Block(e) => e.args[6],
+                    Target::Out(x) => x.state[6],
+                };
+                let (6, delta) = ranges::displacement(ops, sp)? else {
+                    return None;
+                };
+                let end = offsets[i]?.wrapping_add(delta);
+                let slot = match t {
+                    Target::Block(e) => {
+                        if offsets[e.to as usize].is_none() {
+                            todo.push(e.to as usize);
+                        }
+                        &mut offsets[e.to as usize]
+                    }
+                    Target::Out(_) => &mut pop,
+                };
+                if *slot.get_or_insert(end) != end {
+                    return None;
+                }
+            }
+        }
+        // Do not emit unreachable secondary entries with unproved exits.
+        if offsets.contains(&None) {
+            return None;
+        }
+        Some(Self {
+            pc: r.pc,
+            entry,
+            inputs,
+            outputs: s.may | 1 << P_FLAGS,
+            result: results.trailing_zeros(),
+            pop: pop?,
+            words: [None; 2],
+        })
+    }
+
+    pub fn local(self) -> u32 {
+        1 << self.result | 1 << 6
+    }
+
+    pub fn head(self, define: bool) -> String {
+        let mut args = vec!["ptr %st".to_string(), "ptr %mem".to_string()];
+        for k in 0..NP {
+            if self.inputs & (1 << k) != 0 {
+                args.push(format!("i32 %e{k}"));
+            }
+        }
+        for (k, _) in self.words.iter().flatten().enumerate() {
+            args.push(format!("i32 %word{k}"));
+        }
+        args.push("i64 %dead_return".into());
+        let what = if define { "define" } else { "declare" };
+        let suffix = if define { " {" } else { "" };
+        format!(
+            "{what} hidden {{ i32, i32 }} @t_{:x}_fast({}){suffix}",
+            self.pc,
+            args.join(", ")
+        )
+    }
+}
+
+/// An entry used only by inlined callers does not need an external copy.
+/// Check again at emission time against the actual resolver and inline plan.
+pub(super) fn signatures(
+    regions: &[Region],
+    summaries: &HashMap<u32, Summary>,
+    available: &impl Fn(u32) -> bool,
+) -> HashMap<u32, Signature> {
+    let by_pc: HashMap<_, _> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut signatures = HashMap::new();
+    for caller in regions {
+        if !leaf::independent(caller, true) {
+            continue;
+        }
+        let mut selected = None;
+        for b in &caller.blocks {
+            let Some(pc) = candidate(b) else { continue };
+            let Some(&summary) = summaries.get(&pc) else {
+                continue;
+            };
+            if signatures.contains_key(&pc) {
+                continue;
+            }
+            let inline = selected.get_or_insert_with(|| {
+                leaf::select(
+                    caller,
+                    &by_pc,
+                    &|p| available(p).then(|| format!("tcc_{p:x}")),
+                    false,
+                )
+            });
+            if !inline.iter().any(|r| r.pc == pc)
+                && let Some(mut sig) = Signature::new(by_pc[&pc], summary)
+            {
+                if let Some(inputs) = args::inputs(b, by_pc[&pc]) {
+                    let budget = (6 - sig.inputs.count_ones()) as usize;
+                    for (dst, (i, _)) in sig.words.iter_mut().take(budget).zip(inputs) {
+                        *dst = Some(i);
+                    }
+                }
+                signatures.insert(pc, sig);
+            }
+        }
+    }
+    signatures
+}
+
+pub(super) fn candidate(b: &Block) -> Option<u32> {
+    let Op::Call(c) = b.ops.last()? else {
+        return None;
+    };
+    c.cont?;
+    let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+        return None;
+    };
+    // A blocked call returns the target PC. It must not be mistaken
+    // for a successful return to its own continuation.
+    (pc != c.exit.next).then_some(pc)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    pub signature: Signature,
+    words: [Option<V>; 2],
+}
+
+impl Signature {
+    pub fn site(self, b: &Block, callee: &Region) -> Option<Site> {
+        let mut words = [None; 2];
+        if self.words[0].is_some() {
+            let proven = args::inputs(b, callee)?;
+            for (dst, index) in words.iter_mut().zip(self.words.into_iter().flatten()) {
+                let &(_, value) = proven.iter().find(|&&(i, _)| i == index)?;
+                *dst = Some(value);
+            }
+        }
+        Some(Site {
+            signature: self,
+            words,
+        })
+    }
+}
+
+impl Lx<'_> {
+    // In parallel mode perform the actual load at the original guest
+    // instruction. The serialized path can consume the caller's word.
+    pub(super) fn load_argument(&mut self, me: &str, addr: V, size: u8, arg: usize) {
+        let current = self.cur.clone();
+        let (shared, join) = (self.fresh("arg_read"), self.fresh("arg_ready"));
+        let _ = writeln!(
+            self.body,
+            "  br i1 %serial_args, label %{join}, label %{shared}, !prof !5"
+        );
+        self.label(shared.clone());
+        let p = self.guest_ptr(addr, me, false);
+        let ty = if size == 4 { "i32" } else { "i8" };
+        let _ = writeln!(
+            self.body,
+            "  {me}read = load volatile {ty}, ptr {p}, align 1, !tbaa !4"
+        );
+        let shared_value = if size == 4 {
+            format!("{me}read")
+        } else {
+            assert_eq!(size, 1);
+            let _ = writeln!(self.body, "  {me}wide = zext i8 {me}read to i32");
+            format!("{me}wide")
+        };
+        let _ = writeln!(self.body, "  br label %{join}");
+        self.label(join);
+        let mask = if size == 4 { -1 } else { 255 };
+        let _ = writeln!(
+            self.body,
+            "  {me}arg = phi i32 [ %word{arg}, %{current} ], [ {shared_value}, %{shared} ]\n  {me} = and i32 {me}arg, {mask}"
+        );
+    }
+
+    pub(super) fn call_values(&mut self, me: &str, c: &Call, site: Site) -> Vec<String> {
+        let sig = site.signature;
+        let (run, blocked) = self.depth_guard(me);
+        self.label(blocked);
+        self.commit_masked(&c.exit.state, !(1 << 6));
+        self.store_state(param_off(6), &format!("{me}sp"));
+        vec_copy(
+            &mut self.body,
+            self.vmask,
+            false,
+            &format!("{}blocked", &me[1..]),
+        );
+        self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
+        self.label(run);
+        self.declare(sig.head(false));
+        let mut vals: Vec<_> = c.exit.state.iter().map(|&v| self.val(v)).collect();
+        vals[6] = format!("{me}sp");
+        let mut args = vec!["ptr %st".to_string(), "ptr %mem".to_string()];
+        for (k, v) in vals.iter().enumerate() {
+            if sig.inputs & (1 << k) != 0 {
+                args.push(format!("i32 {v}"));
+            }
+        }
+        for v in site.words.into_iter().flatten() {
+            args.push(format!("i32 {}", self.val(v)));
+        }
+        let expected = self.dead_return(c, sig.pc).map_or(-1, i64::from);
+        args.push(format!("i64 {expected}"));
+        let _ = writeln!(
+            self.body,
+            "  {me}pair = call {{ i32, i32 }} @t_{:x}_fast({})
+  {me}r = extractvalue {{ i32, i32 }} {me}pair, 0
+  {me}value = extractvalue {{ i32, i32 }} {me}pair, 1
+  {me}popped = add i32 {me}sp, {}",
+            sig.pc,
+            args.join(", "),
+            sig.pop
+        );
+        for (k, v) in vals.iter_mut().enumerate() {
+            if k == 6 {
+                *v = format!("{me}popped");
+            } else if k == sig.result as usize {
+                *v = format!("{me}value");
+            } else if sig.outputs & (1 << k) != 0 {
+                *v = self.load_state(param_off(k as u32));
+            }
+        }
+        vals
+    }
+
+    /// A redirected return or a resumed x87 window needs the real CPU.
+    /// The callee has already published its secondary outputs. Preserved
+    /// inputs need writing only if they were pending at the call.
+    pub(super) fn flush_call(
+        &mut self,
+        c: &Call,
+        fast: Option<Site>,
+        inline: Option<&Region>,
+        args: &[String],
+    ) {
+        if let Some(site) = fast {
+            let sig = site.signature;
+            self.commit_masked(&c.exit.state, !(sig.outputs | sig.local()));
+            for k in [sig.result, 6] {
+                self.store_state(param_off(k), &args[k as usize]);
+            }
+        } else if let Some(summary) = inline.and_then(|r| self.summaries?.get(&r.pc)) {
+            // An inlined call wrote into a private frame. Both a denied
+            // call and a redirected return carry the caller's pending
+            // inputs. A return can also carry new values in any output.
+            let pending = self.dirty | changed_args(&self.r.blocks[self.bi], &c.exit.state);
+            let writes = pending | summary.may | (1 << 6) | (1 << P_FLAGS);
+            for (k, arg) in args.iter().enumerate() {
+                if writes & (1 << k) != 0 {
+                    self.store_state(param_off(k as u32), arg);
+                }
+            }
+        } else {
+            self.flush_regs(args);
+        }
+    }
+
+    pub(super) fn return_values(&mut self, sig: Signature, x: &Exit) {
+        assert_eq!(x.kind, EXIT_RET);
+        let name = self.fresh("pair");
+        let pc = self.val(x.pc);
+        let result = self.val(x.state[sig.result as usize]);
+        let _ = writeln!(
+            self.body,
+            "  %{name}pc = insertvalue {{ i32, i32 }} poison, i32 {pc}, 0
+  %{name}out = insertvalue {{ i32, i32 }} %{name}pc, i32 {result}, 1
+  ret {{ i32, i32 }} %{name}out"
+        );
+    }
+}

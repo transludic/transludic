@@ -29,6 +29,42 @@ pub(super) fn displacement(ops: &[Op], mut v: V) -> Option<(u32, i32)> {
     }
 }
 
+/// A short scalar loop carrying a product across successive byte reads.
+/// This is a cost hint only. Keep every guest load, test and wrapping
+/// pointer update in the loop and leave copies and polled loops alone.
+pub(super) fn byte_product(b: &Block, id: B) -> bool {
+    if b.ops.len() > 128 {
+        return false;
+    }
+    let (mut byte, mut back) = (None, None);
+    for op in &b.ops {
+        match op {
+            Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..) => {}
+            Op::Load { size: 1, addr, .. } if byte.is_none() => byte = Some(*addr),
+            Op::BrIf(_, Target::Block(e)) if back.is_none() && e.poll.is_none() && e.to == id => {
+                back = Some(e)
+            }
+            Op::Br(Target::Block(e)) if e.poll.is_none() && e.to != id => {}
+            _ => return false,
+        }
+    }
+    let (Some(addr), Some(back)) = (byte, back) else {
+        return false;
+    };
+    let Some((ptr, _)) = displacement(&b.ops, addr) else {
+        return false;
+    };
+    displacement(&b.ops, back.args[ptr as usize]) == Some((ptr, 1))
+        && back.args[..P_FLAGS as usize]
+            .iter()
+            .any(|&v| matches!(b.ops[v as usize], Op::Bin(Bin::Mul, ..)))
+}
+
 const MIN_ACCESSES: usize = 5;
 
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
@@ -71,6 +107,11 @@ fn all_ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
 pub(super) fn stack_frame(b: &Block) -> bool {
     let ranges = ranges(b);
     ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
+}
+
+/// Will local_ranges guard every ESP-relative access for the whole loop?
+pub(super) fn stationary_stack(b: &Block, back: &Edge) -> bool {
+    displacement(&b.ops, back.args[6]) == Some((6, 0)) && ranges(b).contains_key(&6)
 }
 
 #[derive(Clone, Copy)]
@@ -525,7 +566,13 @@ impl Lx<'_> {
     /// On a balanced x87 fast loop there is a preheader and an exact
     /// fallback in the same function. For a countdown, guard each
     /// advancing stream once, with the same biased span as check_loop_entry.
-    pub(super) fn local_ranges(&mut self, id: &str, cond: V, back: &Edge) -> Option<()> {
+    pub(super) fn local_ranges(
+        &mut self,
+        id: &str,
+        guard: &str,
+        cond: V,
+        back: &Edge,
+    ) -> Option<()> {
         let bi = self.bi;
         let block = &self.r.blocks[bi];
         let ops = &block.ops;
@@ -567,7 +614,7 @@ impl Lx<'_> {
         }
         let _ = writeln!(
             self.body,
-            "  br i1 {ok}, label %{id}body, label %{id}slow, !prof !5"
+            "  br i1 {ok}, label %{id}body, label %{guard}slow, !prof !5"
         );
         Some(())
     }

@@ -184,6 +184,128 @@ fn cargo_features_select_and_key_x86_64_objects() {
 }
 
 #[test]
+fn thinlto_keys_the_prelink_bitcode() {
+    let native = cfg();
+    let mut thin = native.clone();
+    thin.enable_thinlto();
+    assert_ne!(native.key(), thin.key());
+    assert_ne!(thin.key(), thin.native_sse().key());
+    for flag in ["-module-summary", "-module-hash"] {
+        assert!(thin.opt_args.iter().any(|a| a == flag));
+    }
+    let mut tuned = Config::for_target("x86_64-unknown-linux-gnu", "bmi1", native.version);
+    tuned.enable_thinlto();
+    assert!(tuned.opt_args.iter().any(|a| a == "-mattr=+bmi"));
+    assert_ne!(thin.key(), tuned.key());
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[test]
+fn thinlto_switches_cache_and_links_a_pie() {
+    use std::{fs, path::Path, process::Command};
+
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let target = "x86_64-unknown-linux-gnu";
+    let root = run(Command::new("rustc").args(["--print", "sysroot"]));
+    let bin = Path::new(std::str::from_utf8(&root).unwrap().trim())
+        .join("lib/rustlib")
+        .join(target)
+        .join("bin");
+    if !bin.join("opt").is_file() || Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("ThinLTO link test requires rustup llvm-tools and cc");
+        return;
+    }
+    let d = scratch("thin");
+    let out = d.join("out");
+    let ir = d.join("ir");
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&ir).unwrap();
+    fs::write(ir.join("t_2000.ll"), "wrong target").unwrap();
+    // Taking the address of local data catches a missing PIC module flag.
+    fs::write(
+        ir.join("t_2000.ll-x86_64"),
+        r#"
+declare i64 @t_1000(ptr, ptr, i32)
+@data = private constant i32 42
+define ptr @address() { ret ptr @data }
+define i64 @invoke(ptr %st, ptr %mem) {
+  %r = call i64 @t_1000(ptr %st, ptr %mem, i32 4096)
+  ret i64 %r
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.join("main.c"),
+        r#"
+#include <stdint.h>
+extern const int *address(void);
+extern uint64_t invoke(void *, void *);
+int main(void) {
+    uint32_t st[256] = {0}, pc = 123;
+    return (uint32_t)invoke(st, &pc) != 123 || st[0] != EXPECT || st[6] != 4 || *address() != 42;
+}
+"#,
+    )
+    .unwrap();
+    let script = d.join("build");
+    run(Command::new("rustc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--edition=2024", "src/codegen/tcir_build.rs", "-o"])
+        .arg(&script));
+    let mut cmd = Command::new(&script);
+    cmd.env("CARGO_MANIFEST_DIR", &d)
+        .env("CARGO_PKG_NAME", "cache")
+        .env("TARGET", target)
+        .env("OUT_DIR", &out)
+        .env("TCIR_LLVM_BIN", bin)
+        .env("TCIR_CACHE", "1")
+        .env("TCIR_CACHE_DIR", d.join("cache"))
+        .env("TCIR_LLC_JOBS", "1");
+    // Change only the callee last. Cached caller bitcode must import the new body.
+    for (mode, hits, value) in [(0, 0, 1), (1, 0, 1), (0, 2, 1), (1, 2, 1), (1, 1, 2)] {
+        let callee = region(0x1000, &[0xb8, value, 0, 0, 0, 0xc3]);
+        fs::write(ir.join("t_1000.ll"), &texts(&[callee])["t_1000.ll"]).unwrap();
+        let output = run(cmd.env("TCIR_THINLTO", mode.to_string()));
+        assert!(
+            String::from_utf8_lossy(&output).contains("cargo:rerun-if-env-changed=TCIR_THINLTO")
+        );
+        let report = fs::read_to_string(out.join("tcir-cache.txt")).unwrap();
+        assert!(report.contains(&format!("{hits} cache hits")), "{report}");
+        assert_eq!(out.join("tcir-thin.o").exists(), mode == 1);
+        assert_eq!(out.join("t_1000.bc").exists(), mode == 1);
+        assert_eq!(out.join("t_1000.o").exists(), mode == 0);
+        run(Command::new("cc")
+            .current_dir(&d)
+            .arg(format!("-DEXPECT={value}"))
+            .args([
+                "-fPIE",
+                "-pie",
+                "main.c",
+                "out/libtcir_cache.a",
+                "-o",
+                "run",
+            ]));
+        run(&mut Command::new(d.join("run")));
+    }
+    let bad = cmd
+        .env("TARGET", "aarch64-unknown-linux-gnu")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("TCIR_THINLTO=1 requires"));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
 fn hash_is_fixed_and_length_prefixed() {
     // A golden value: the key must not drift between builds of build.rs (SipHash-2-4 is specified).
     assert_eq!(hash128(&[b"abc"]), hash128(&[b"abc"]));

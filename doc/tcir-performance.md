@@ -1,5 +1,9 @@
 # Measuring tc LLVM against Rust and native code
 
+The [MIR and LLVM follow-up](tcir-mir.md) isolates the cost of Rust inlining,
+x87 stack handling and flag packing in selected hot functions. The full
+survey below predates those experiments.
+
 The LLVM backend used **12.3% fewer whole-process cycles than tc Rust** on the geometric mean of 132 programs. It won 44 of them. The median program cost 3.0% more than Rust, and 23 programs cost over 10% more. Two standalone Fibonacci programs account for most of the geometric mean advantage. Excluding both gives **0.986× Rust**.
 
 The **VC 7.1 target remains open**. The translated programs beat the original executables when Wine startup is included. Subtracting an empty program leaves the translations 16.3% slower. Clang remains faster on both measures.

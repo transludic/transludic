@@ -1363,3 +1363,75 @@ fn tc_simd_rt_f32_inline() {
         );
     }
 }
+
+/// movlps, movhps, movlpd, movhpd and movsd from memory as one 8-byte load (ir::Op::Load64):
+/// the half written and the half kept (zeroed for movsd), a load after a dword store to its
+/// address (the stored value forwards, the load stays two dwords), and one after a 16-byte
+/// store.
+fn load64_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("load64 halves", |a| {
+            for k in 0..8u32 {
+                a.mov(dword_ptr(edi + 0x40 + 4 * k), 0x3f80_0000u32 + 0x0101_0101 * k)?;
+            }
+            // A 16-byte store ends the dword stores' forwarding.
+            a.movups(xmmword_ptr(edi + 0xb0), xmm7)?;
+            a.movups(xmm0, xmmword_ptr(edi + 0x50))?;
+            a.movaps(xmm1, xmm0)?;
+            a.movaps(xmm2, xmm0)?;
+            a.movaps(xmm3, xmm0)?;
+            a.movaps(xmm4, xmm0)?;
+            a.movlps(xmm0, qword_ptr(edi + 0x40))?;
+            a.movhps(xmm1, qword_ptr(edi + 0x44))?;
+            a.movlpd(xmm2, qword_ptr(edi + 0x48))?;
+            a.movhpd(xmm3, qword_ptr(edi + 0x41))?;
+            a.movsd_2(xmm4, qword_ptr(edi + 0x4c))?;
+            a.mulps(xmm0, xmm1)?;
+            a.addps(xmm2, xmm3)?;
+            a.xorps(xmm4, xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x80), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x90), xmm2)?;
+            a.movups(xmmword_ptr(edi + 0xa0), xmm4)?;
+            a.ret()
+        }),
+        case("load64 after stores", |a| {
+            a.mov(eax, 0x1234_5678u32)?;
+            a.movd(xmm7, eax)?;
+            a.pshufd(xmm7, xmm7, 0x10)?;
+            a.movups(xmmword_ptr(edi + 0x40), xmm7)?;
+            a.movlps(xmm0, qword_ptr(edi + 0x44))?;
+            a.mov(dword_ptr(edi + 0x48), 0x4000_0000u32)?;
+            a.movhps(xmm0, qword_ptr(edi + 0x48))?;
+            a.movsd_2(xmm1, qword_ptr(edi + 0x44))?;
+            a.mov(dword_ptr(edi + 0x60), 0xbf80_0000u32)?;
+            a.mov(dword_ptr(edi + 0x64), 0x7fc0_1234u32)?;
+            a.movlps(xmm2, qword_ptr(edi + 0x60))?;
+            a.movups(xmmword_ptr(edi + 0x80), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x90), xmm1)?;
+            a.movups(xmmword_ptr(edi + 0xa0), xmm2)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_simd_load64() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = load64_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_load64",
+            v,
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                // The five of the first function and the one after the 16-byte store.
+                assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 6);
+            },
+        );
+    }
+}

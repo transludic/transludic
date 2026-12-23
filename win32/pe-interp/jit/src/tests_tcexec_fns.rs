@@ -259,7 +259,7 @@ pub(crate) struct Loaded {
     /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
     pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
-    parallel: *mut u8,
+    pub(crate) parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
     /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
@@ -283,6 +283,10 @@ fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
 
 /// opt + llc each module, cc -shared, dlopen; None when the tools are missing.
 pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
+    load_modules(&[ll, stubs], name, entries)
+}
+
+pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -305,7 +309,7 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
         std::env::temp_dir().join(format!("theseus-tcexec-{}-{n}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut objs = Vec::new();
-    for (k, text) in [ll, stubs].iter().enumerate() {
+    for (k, text) in modules.iter().enumerate() {
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
@@ -2032,6 +2036,66 @@ fn tc_divide_signed_constant() {
 }
 
 #[test]
+fn tc_divide_pair_product() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    let body = b(|a| {
+        let mut done = a.create_label();
+        a.test(esi, esi)?;
+        a.jz(done)?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.mov(ebx, eax)?;
+        a.mov(eax, dword_ptr(esi + 0x34))?;
+        a.div(ecx)?;
+        a.mov(edi, eax)?;
+        a.mov(eax, ebx)?;
+        a.mul(dword_ptr(esi + 0x38))?;
+        a.mov(ebp, eax)?;
+        a.mov(eax, edi)?;
+        a.mul(dword_ptr(esi + 0x3c))?;
+        a.add(edx, ebp)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    // Exact division, nonzero remainder with and without low-word
+    // borrow, full-width arithmetic and a resuming divide exception.
+    let cases = [
+        (7, 2, 1),
+        (1, 0, 3),
+        (0, 19, 10),
+        (u32::MAX, u32::MAX, u32::MAX - 1),
+        (0x8000_0000, 1, 0x8000_0001),
+        (1, 8, 0),
+    ];
+    let calls = with_div_mode(DivMode::Resume, || {
+        check_ir(
+            "tc_divide_pair_product",
+            vec![fun("divide and multiply back", body, vec![])],
+            cases.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (hi, lo, d) = cases[k / 4];
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.eax = hi;
+                    ctx.cpu.regs.ecx = d;
+                    // Vary the multipliers independently to exercise both checks.
+                    ctx.memory.write::<u32>(DATA + 0x34, lo);
+                    ctx.memory.write::<u32>(DATA + 0x38, d ^ (k as u32 & 1));
+                    ctx.memory.write::<u32>(DATA + 0x3c, d ^ (k as u32 & 2));
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert!(ll.contains("prodlo = select i1"));
+                assert!(ll.contains("prodhi = select i1"));
+            },
+        );
+    });
+    assert!(calls > 0, "zero divisor did not reach the handler");
+}
+
+#[test]
 fn tc_divide_pair_resume() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Force the zero-divisor case as well as large operands. Both divides
@@ -3445,6 +3509,49 @@ fn tc_conditional_move_loop_entry() {
 }
 
 #[test]
+fn tc_conditional_move_reduction() {
+    let body = b(|a| {
+        let mut top = a.create_label();
+        let mut store = a.create_label();
+        a.mov(ebp, DATA + 0x100)?;
+        a.set_label(&mut top)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.add(eax, dword_ptr(ebp))?;
+        a.mov(edx, dword_ptr(edi))?;
+        a.cmp(eax, edx)?;
+        a.jge(store)?;
+        a.mov(eax, edx)?;
+        a.set_label(&mut store)?;
+        a.add(esi, 4)?;
+        a.add(ebp, 8)?;
+        a.dec(ecx)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_conditional_move_reduction",
+        vec![fun("maximum with an invariant destination", body, vec![])],
+        32,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 2, 7, 8, 9, 15, 16, 17][k / 4];
+                // Separate, overlapping either input, or partially overlapping.
+                ctx.cpu.regs.edi = DATA + [0x1f0, 4, 0x110, 7][k % 4];
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (hot, fallback) = ll.split_once("define internal i64").unwrap();
+            assert_eq!(hot.matches("!llvm.loop !10").count(), 1);
+            assert!(!fallback.contains("!llvm.loop !10"));
+            assert!(!ll.contains("llvm.loop.vectorize.followup_epilogue"));
+        },
+    );
+}
+
+#[test]
 fn tc_packed_loop_entry() {
     let body = b(|a| {
         let mut top = a.create_label();
@@ -4563,6 +4670,210 @@ fn tc_inline_leaf() {
     }
 }
 
+fn branchy_body(checks: i32) -> Asm {
+    b(move |a| {
+        let mut hit = a.create_label();
+        let mut done = a.create_label();
+        for i in 0..checks {
+            a.cmp(ecx, i)?;
+            a.je(hit)?;
+        }
+        a.mov(dword_ptr(esi), eax)?;
+        a.set_label(&mut hit)?;
+        a.test(ebp, ebp)?;
+        a.jz(done)?;
+        a.mov(dword_ptr(esp), ebp)?;
+        a.set_label(&mut done)?;
+        a.add(eax, edx)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn tc_inline_branchy_integer() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.pxor(xmm0, xmm1)?;
+            a.stc()?;
+            a.call(LEAF as u64)?;
+            a.adc(edi, 0)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(&mut ctx, LEAF, branchy_body(12));
+    // Leave public entry and cache policy alone. Only the private copy
+    // can omit the frame and forward the guest registers.
+    assert!(leaf.blocks.len() > 10);
+    assert!(!llvm::tc_return_leaf(&leaf));
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LEAF, &leaf)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i64 @t_1200(ptr %leaf_regs,"));
+    assert!(!ll.contains("call i32 @tcir_finish("));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_branchy", &[CODE]) else {
+        return;
+    };
+    for (limit, value, redirect, target) in [
+        (3, 0, 0, DONE),
+        (3, 11, 0, DONE),
+        (3, 17, 0, DONE),
+        (3, 17, DONE - 4, DONE - 4),
+        (2, 17, 0, LEAF),
+    ] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+            ctx.cpu.regs.eax = u32::MAX - 1;
+            ctx.cpu.regs.edx = 3;
+            ctx.cpu.regs.ecx = value;
+            ctx.cpu.regs.ebp = redirect;
+        }));
+    }
+}
+
+#[test]
+fn tc_inline_branchy_limits() {
+    const LEAF: u32 = CODE + SPAN;
+    let selected = |r: &ir::Region, sites: usize, resolved: bool| {
+        let caller = lower_leaf(
+            CODE,
+            b(move |a| {
+                for _ in 0..sites {
+                    a.call(LEAF as u64)?;
+                }
+                a.ret()
+            }),
+        );
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, r)].into(),
+            &|pc| resolved.then(|| format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+        .contains("define internal i64 @t_1200(")
+    };
+    let mut leaf = lower_leaf(LEAF, branchy_body(20));
+    let cost = leaf.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
+    let sites = (4096 / cost).min(16);
+    assert!(selected(&leaf, sites, true));
+    assert!(!selected(&leaf, sites + 1, true));
+    assert!(!selected(&leaf, 1, false));
+    assert!(!selected(&lower_leaf(LEAF, branchy_body(32)), 1, true));
+    leaf.split = true;
+    assert!(!selected(&leaf, 1, true));
+    leaf.split = false;
+    let mut jump = leaf.clone();
+    for op in jump.blocks.iter_mut().flat_map(|b| &mut b.ops) {
+        if let ir::Op::Br(ir::Target::Out(x)) = op {
+            x.kind = ir::EXIT_JUMP;
+        }
+    }
+    assert!(!selected(&jump, 1, true));
+    let b = &mut leaf.blocks[0];
+    b.ops.insert(b.ops.len() - 1, ir::Op::Spin(true));
+    assert!(!selected(&leaf, 1, true));
+}
+
+#[test]
+fn tc_inline_byte_product() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.call(LEAF as u64)?;
+            a.set_label(&mut again)?;
+            a.add(eax, ebx)?;
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let body = |store| {
+        b(move |a| {
+            let mut again = a.create_label();
+            let mut done = a.create_label();
+            let mut exit = a.create_label();
+            a.movzx(eax, byte_ptr(esi))?;
+            a.test(eax, eax)?;
+            a.jz(done)?;
+            a.set_label(&mut again)?;
+            a.xor(ebx, eax)?;
+            a.imul_3(ebx, ebx, 33)?;
+            if store {
+                a.mov(dword_ptr(edi), ebx)?;
+            }
+            a.inc(esi)?;
+            a.movzx(eax, byte_ptr(esi))?;
+            a.test(eax, eax)?;
+            a.jnz(again)?;
+            a.set_label(&mut done)?;
+            a.test(ebp, ebp)?;
+            a.jz(exit)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut exit)?;
+            a.ret()
+        })
+    };
+    let emit = |leaf| {
+        llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let plain = lower_leaf(LEAF, body(true));
+    let leaf = install_leaf(&mut ctx, LEAF, body(false));
+    let (ll, other) = (emit(&leaf), emit(&plain));
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1000_windows("));
+    assert!(!other.contains("define internal i64 @t_1000_windows("));
+    let hint = "br label %b1, !llvm.loop !10";
+    assert!(ll.contains(hint));
+    assert!(!other.contains(hint));
+    assert!(!llvm::module_tc(&[&leaf], &|_| None).contains(hint));
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_byte_product", &[CODE]) else {
+        return;
+    };
+    for (entry, len, redirect, limit, target) in [
+        (CODE, 0, 0, 3, DONE),
+        (CODE, 1, 0, 3, DONE),
+        (CODE, 8, 0, 3, DONE),
+        (CODE, 9, 0, 3, DONE),
+        (CODE, 7, DONE - 4, 3, DONE - 4),
+        (CODE, 9, 0, 2, LEAF),
+        (CODE + 5, 0, 0, 3, DONE),
+    ] {
+        unsafe { *m.limit = limit };
+        assert!(!check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.ebx = u32::MAX - 7;
+            ctx.cpu.regs.edx = 2;
+            ctx.cpu.regs.ebp = redirect;
+            for i in 0..len {
+                ctx.memory.write::<u8>(DATA + i, 0xff - i as u8);
+            }
+            ctx.memory.write::<u8>(DATA + len, 0);
+        }));
+    }
+}
+
 #[test]
 fn tc_inline_leaf_feeds_loop() {
     let _serial = crate::tests_exec::serial();
@@ -4776,6 +5087,98 @@ fn tc_inline_round_leaf() {
         assert_eq!(ctx.cpu.fpu.control, cw);
         assert_eq!(ctx.cpu.fpu.st_top, 8);
         assert_eq!(ctx.memory.read::<f64>(DATA + 8), value);
+    }
+}
+
+#[test]
+fn tc_inline_x87_numeric_leaf() {
+    let _serial = crate::tests_exec::serial();
+    const LOG: u32 = CODE + SPAN;
+    const EXP: u32 = LOG + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.fld1()?;
+            a.fld(qword_ptr(DATA))?;
+            a.call(LOG as u64)?;
+            a.fstp(qword_ptr(DATA + 16))?;
+            a.fld(qword_ptr(DATA + 8))?;
+            a.call(EXP as u64)?;
+            a.fstp(qword_ptr(DATA + 24))?;
+            a.ret()
+        }),
+    );
+    let log = install_leaf(
+        &mut ctx,
+        LOG,
+        b(|a| {
+            a.fyl2x()?;
+            a.fld1()?;
+            a.fxch(st0, st1)?;
+            a.fyl2xp1()?;
+            a.frndint()?;
+            a.ret()
+        }),
+    );
+    let exp = install_leaf(
+        &mut ctx,
+        EXP,
+        b(|a| {
+            a.fld(st0)?;
+            a.frndint()?;
+            a.fsub_2(st1, st0)?;
+            a.fxch(st0, st1)?;
+            a.f2xm1()?;
+            a.fld1()?;
+            a.faddp(st1, st0)?;
+            a.fscale()?;
+            a.fstp(st1)?;
+            a.ret()
+        }),
+    );
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LOG, &log), (EXP, &exp)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    for pc in [LOG, EXP] {
+        assert!(ll.contains(&format!("define internal i64 @t_{pc:x}")));
+        // All numeric operations share a single TOP proof and fallback.
+        let slow = format!("define internal void @x87_slow_{pc:x}_");
+        assert_eq!(ll.matches(&slow).count(), 1);
+    }
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_x87_numeric_leaf",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, stop) in [(2, LOG), (3, DONE)] {
+        unsafe { *m.limit = limit };
+        for cw in [0x027f, 0x007f, 0x067f, 0x0a7f, 0x0e7f] {
+            for top in [8, 5, 0] {
+                for value in [
+                    1.5,
+                    -0.0,
+                    -3.25,
+                    1024.0,
+                    f64::from_bits(0x7ff0_0000_0000_0123),
+                ] {
+                    assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                        ctx.cpu.fpu.control = cw;
+                        ctx.cpu.fpu.st_top = top;
+                        ctx.memory.write::<f64>(DATA, value);
+                        ctx.memory.write::<f64>(DATA + 8, value);
+                    }));
+                }
+            }
+        }
     }
 }
 
@@ -5145,6 +5548,11 @@ fn tc_inline_leaf_vectors() {
 
 #[test]
 fn tc_inline_guarded_call_entry() {
+    check_guarded_entry(false);
+    check_guarded_entry(true);
+}
+
+fn check_guarded_entry(vector: bool) {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CHILD: u32 = HELPER + SPAN;
@@ -5152,12 +5560,15 @@ fn tc_inline_guarded_call_entry() {
     let caller = install_leaf(
         &mut ctx,
         CODE,
-        b(|a| {
+        b(move |a| {
             let mut again = a.create_label();
             a.set_label(&mut again)?;
             a.call(HELPER as u64)?;
             a.dec(ecx)?;
             a.jnz(again)?;
+            if vector {
+                a.pxor(xmm0, xmm1)?;
+            }
             a.ret()
         }),
     );
@@ -5195,8 +5606,13 @@ fn tc_inline_guarded_call_entry() {
         false,
         &Default::default(),
     );
-    assert!(ll.contains("define internal i64 @t_1000_windows("));
     assert!(ll.contains("define internal i64 @t_1200("));
+    if vector {
+        assert!(ll.contains("call i64 @t_1200(ptr %st, ptr %st,"));
+    } else {
+        assert!(ll.contains("define internal i64 @t_1000_windows("));
+        assert!(ll.contains("call i64 @t_1200(ptr %st, ptr %leaf_regs,"));
+    }
     assert!(ll.contains("call i32 @tcir_call_nested(ptr %st,"));
     let Some(m) = load(
         &ll,
@@ -5739,7 +6155,7 @@ fn tc_leaf_overflow() {
 }
 
 /// Lower exactly the bytes installed for the interpreter.
-fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
+pub(crate) fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
     let code = assemble(&body, pc, "tc_linked_call");
     assert!(code.len() <= SPAN as usize);
     ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
@@ -5749,7 +6165,7 @@ fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
 /// Compare a linked module with guest execution up to the same boundary,
 /// including a blocked CALL (before the target) or a redirected RET.
 /// Return whether the compiled run used an interpreted dispatch fallback.
-fn check_linked_call(
+pub(crate) fn check_linked_call(
     ctx: &mut Context,
     m: &Loaded,
     entry: u32,
@@ -6563,6 +6979,220 @@ fn tc_cached_leaf() {
             assert_eq!(ctx.cpu.flags & mask, expected);
         } else if target == OTHER {
             assert_eq!(FALLBACK_FLAGS.load(Relaxed) & mask.bits(), expected.bits());
+        }
+    }
+}
+
+#[test]
+fn tc_linked_private_unwind() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.mov(edi, 0x12345678)?;
+            a.stc()?;
+            a.call(TARGET as u64)?;
+            a.add(eax, edi)?;
+            a.ret()
+        }),
+    );
+    let leaf = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            a.add(ebx, edx)?;
+            a.mov(dword_ptr(esp), DATA)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, leaf];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let (ir, _) = llvm::module_tc_linked(
+        &regions[0],
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &plan,
+    );
+    let (_, after) = ir.split_once("call i64 @t_1200").unwrap();
+    assert!(after.lines().next().unwrap().contains("ptr %leaf_regs"));
+    // EBX, EDI, ESP and flags are pending. All other registers stay clean.
+    let (unwind, _) = after.split_once("ret i64").unwrap();
+    assert_eq!(unwind.matches("store i32 ").count(), 4, "{unwind}");
+    let Some(m) = load_modules(
+        &[&ir, &stubs(&BTreeSet::new())],
+        "tc_linked_private_unwind",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for limit in [2, 3] {
+        unsafe { *m.limit = limit };
+        for v in WVALS {
+            let end = if limit == 2 { TARGET } else { DATA };
+            assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                ctx.cpu.regs.ebx = v;
+                ctx.cpu.regs.edx = 3;
+            }));
+        }
+    }
+}
+
+#[test]
+fn tc_linked_registers() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut invoke = a.create_label();
+            a.mov(eax, 0x31415926)?;
+            a.mov(ebx, 0x17181920)?;
+            a.mov(edi, 0xabcd)?;
+            a.test(ecx, ecx)?;
+            a.jz(invoke)?;
+            a.mov(edi, 0xcdef)?;
+            a.set_label(&mut invoke)?;
+            a.call(TARGET as u64)?;
+            a.adc(ebx, edi)?;
+            a.add(eax, ebx)?;
+            // The string helper consumes a committed register file
+            // after the direct call has kept its outputs in SSA.
+            a.mov(edi, DATA + 64)?;
+            a.mov(ecx, 1)?;
+            a.rep().stosd()?;
+            a.ret()
+        }),
+    );
+    // A split caller cannot absorb an extra decision tree. Exercise
+    // the cross-module entry even when the callee fits the clone budget.
+    caller.split = true;
+    let callee = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            let mut keep = a.create_label();
+            let mut ordinary = a.create_label();
+            a.test(ecx, ecx)?;
+            a.jz(keep)?;
+            a.mov(ebx, edx)?;
+            a.set_label(&mut keep)?;
+            a.mov(eax, edx)?;
+            a.cmp(ecx, 2)?;
+            a.jne(ordinary)?;
+            a.mov(dword_ptr(esp), DATA)?;
+            a.set_label(&mut ordinary)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, callee];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit =
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
+    let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
+    let (_, after) = caller
+        .split_once("call { i32, i32 } @t_1200_fast(")
+        .unwrap();
+    // On a redirect EDI is pending, EAX and ESP are returned locally.
+    // EBX and flags are already committed by the callee. No clean
+    // preserved input should be kept live just to write it back here.
+    let (unwind, _) = after.split_once("ret i64").unwrap();
+    assert_eq!(unwind.matches("store i32 ").count(), 3, "{unwind}");
+    assert!(!caller.contains("call i32 @tcir_finish("));
+    let Some(m) = load_modules(
+        &[&caller, &callee, &stubs(&BTreeSet::new())],
+        "tc_linked_registers",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for limit in [2, 3] {
+        unsafe { *m.limit = limit };
+        for choice in 0..4 {
+            for input in [0, 1, 0x8000_0000, u32::MAX] {
+                let end = if limit == 2 {
+                    TARGET
+                } else if choice == 2 {
+                    DATA
+                } else {
+                    DONE
+                };
+                assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                    ctx.cpu.regs.ecx = choice;
+                    ctx.cpu.regs.edx = input;
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn tc_linked_stack_arguments() {
+    let _serial = crate::tests_exec::serial();
+    const TARGET: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut push = a.create_label();
+            a.test(edx, edx)?;
+            a.jz(push)?;
+            a.xor(eax, edx)?;
+            a.set_label(&mut push)?;
+            a.push(eax)?;
+            a.push(ecx)?;
+            a.call(TARGET as u64)?;
+            a.add(edi, eax)?;
+            a.ret()
+        }),
+    );
+    let callee = install_leaf(
+        &mut ctx,
+        TARGET,
+        b(|a| {
+            a.movzx(eax, byte_ptr(esp + 4))?;
+            a.add(eax, dword_ptr(esp + 8))?;
+            a.ret_1(8)
+        }),
+    );
+    let regions = [caller, callee];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let emit =
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0;
+    let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
+    assert!(caller.contains("call { i32, i32 } @t_1200_fast("));
+    assert!(callee.contains("i32 %word0, i32 %word1"));
+    assert!(callee.contains("load volatile i8,") && callee.contains("load volatile i32,"));
+    let Some(m) = load_modules(
+        &[&caller, &callee, &stubs(&BTreeSet::new())],
+        "tc_linked_stack_arguments",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for limit in [2, 3] {
+        for parallel in [0, 1] {
+            unsafe {
+                *m.limit = limit;
+                *m.parallel = parallel;
+            }
+            for (i, value) in WVALS.into_iter().enumerate() {
+                let end = if limit == 2 { TARGET } else { DONE };
+                assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                    ctx.cpu.regs.eax = value.rotate_left(16);
+                    ctx.cpu.regs.ecx = value;
+                    ctx.cpu.regs.edx = (i % 2) as u32;
+                }));
+            }
         }
     }
 }
@@ -7537,6 +8167,141 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
             let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
             let got = out(&ctx, ret);
             assert_eq!((ret, ctx.depth, ctx.unwinding), (stop, 3, stop != DONE));
+            reset(&mut ctx);
+            let ret = interp_until(&mut ctx, CODE, 1000, Some(stop)).unwrap();
+            let bad = diff(&got, &out(&ctx, ret), !0);
+            assert!(bad.is_empty(), "{limit} {offset} {k}: {bad:?}");
+        }
+    }
+}
+
+#[test]
+fn tc_inline_callback_wrapper() {
+    let _serial = crate::tests_exec::serial();
+    const WRAP: u32 = CODE + SPAN;
+    const FIRST: u32 = WRAP + SPAN;
+    const SECOND: u32 = FIRST + SPAN;
+    let caller = b(|a| {
+        for _ in 0..2 {
+            a.push(ebx)?;
+            a.push(edx)?;
+            a.stc()?;
+            a.call(WRAP as u64)?;
+            a.add(esp, 8)?;
+        }
+        a.ret()
+    });
+    let wrapper = b(|a| {
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.mov(ecx, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.push(ecx)?;
+        a.push(7)?;
+        a.stc()?;
+        a.call(dword_ptr(DATA))?;
+        a.add(esp, 12)?;
+        a.ret()
+    });
+    let first = b(|a| {
+        let mut done = a.create_label();
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(esp + 8))?;
+        a.add(eax, dword_ptr(esp + 12))?;
+        a.mov(dword_ptr(DATA + 4), eax)?;
+        // The next wrapper invocation must fetch the new target.
+        a.mov(dword_ptr(DATA), SECOND)?;
+        a.test(edi, edi)?;
+        a.jz(done)?;
+        a.mov(dword_ptr(esp + ebp), edi)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let second = b(|a| {
+        a.xor(eax, dword_ptr(DATA + 4))?;
+        a.mov(dword_ptr(DATA + 8), eax)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, body) in [
+        (CODE, &caller),
+        (WRAP, &wrapper),
+        (FIRST, &first),
+        (SECOND, &second),
+    ] {
+        for (i, byte) in assemble(body, pc, "tc_inline_callback_wrapper")
+            .into_iter()
+            .enumerate()
+        {
+            ctx.memory.write::<u8>(pc + i as u32, byte);
+        }
+    }
+    let root = lower_leaf(CODE, caller);
+    let mut wrapper = lower_leaf(WRAP, wrapper);
+    let emit = |w: &ir::Region| {
+        llvm::module_tc_linked(
+            &root,
+            &[(WRAP, w)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&wrapper);
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i32 @tcir_dispatch("));
+    wrapper.split = true;
+    assert!(!emit(&wrapper).contains("define internal i64 @t_1200("));
+
+    // Observe the wrapper's depth at dispatch. Use the interpreter as
+    // the dispatched target, with the same limit as translated calls.
+    let dispatch = stubs(&Default::default())
+        .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
+        + r#"
+define i32 @tcir_dispatch(ptr %st, i32 %e) {
+  %off = load i64, ptr @tcir_depth_off
+  %p = getelementptr i8, ptr %st, i64 %off
+  %depth = load i32, ptr %p
+  store i32 %depth, ptr @tcx_spins
+  %limit = load i32, ptr @tcx_limit
+  %blocked = icmp uge i32 %depth, %limit
+  br i1 %blocked, label %leave, label %run
+leave:
+  ret i32 %e
+run:
+  %pc = call i32 @cb_interpret(ptr %st, i32 %e)
+  ret i32 %pc
+}
+"#;
+    let Some(m) = load(&ll, &dispatch, "tc_inline_callback_wrapper", &[CODE]) else {
+        return;
+    };
+    for (limit, to, offset, stop) in [
+        (5, 0, 0, DONE),
+        (4, 0, 0, FIRST),
+        (3, 0, 0, WRAP),
+        (5, DATA, 0, DATA),
+        (5, DATA, 16, DATA),
+    ] {
+        for k in 0..16 {
+            let reset = |ctx: &mut Context| {
+                init(ctx, k);
+                ctx.cpu.regs.edi = to;
+                ctx.cpu.regs.ebp = offset;
+                ctx.memory.write::<u32>(DATA, FIRST);
+                ctx.depth = 3;
+                ctx.unwinding = false;
+            };
+            unsafe {
+                *m.limit = limit;
+                *m.spins = 0;
+                *m.parallel = (k % 2) as u8;
+            }
+            reset(&mut ctx);
+            let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            let got = out(&ctx, ret);
+            assert_eq!((ret, ctx.depth, ctx.unwinding), (stop, 3, stop != DONE));
+            assert_eq!(unsafe { *m.spins }, if stop == WRAP { 0 } else { 4 });
             reset(&mut ctx);
             let ret = interp_until(&mut ctx, CODE, 1000, Some(stop)).unwrap();
             let bad = diff(&got, &out(&ctx, ret), !0);
