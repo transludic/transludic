@@ -4930,6 +4930,8 @@ fn check_recursive_returns(dead: bool) {
     let fast = emit(&r);
     assert!(fast.contains("%continuations = alloca"));
     assert_eq!(fast.contains("quick = and i1"), dead);
+    assert!(fast.contains("store i32 0, ptr %active"));
+    assert!(fast.contains("%chunk_depth = add nuw i32 %outer, %chunk_size"));
     // The return PC must uniquely identify the pending continuation.
     let mut duplicate = r.clone();
     for b in &mut duplicate.blocks {
@@ -4960,7 +4962,13 @@ fn check_recursive_returns(dead: bool) {
                 (2, 65),
                 (2, 66),
                 (2, u32::MAX),
+                // Offset zero and both sides of a chunk boundary. At
+                // the u32 limit a further child must be refused.
+                (0, 64),
+                (u32::MAX - 63, u32::MAX),
+                (u32::MAX - 64, u32::MAX),
                 (u32::MAX - 65, u32::MAX),
+                (u32::MAX, u32::MAX),
             ] {
                 let mut run = |m: &Loaded| {
                     init(&mut ctx, 0);
