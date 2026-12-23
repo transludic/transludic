@@ -10,8 +10,78 @@ use crate::{
     locked_state::LockedState,
 };
 
+/// A process often creates just one additional heap, e.g. for its C
+/// runtime. Keep one handle directly accessible and use the ordinary
+/// hash table for any others. Each heap is owned by exactly one slot.
+#[derive(Default)]
+pub struct CreatedHeaps {
+    first: Option<Box<Heap>>,
+    others: HashMap<u32, Heap>,
+}
+
+impl CreatedHeaps {
+    pub fn get(&self, addr: u32) -> Option<&Heap> {
+        if let Some(h) = self.first.as_deref()
+            && h.addr == addr
+        {
+            return Some(h);
+        }
+        self.others.get(&addr)
+    }
+
+    pub fn insert(&mut self, heap: Heap) {
+        if self.first.as_ref().is_none_or(|h| h.addr == heap.addr) {
+            self.others.remove(&heap.addr);
+            self.first = Some(Box::new(heap));
+        } else {
+            self.others.insert(heap.addr, heap);
+        }
+    }
+
+    pub fn remove(&mut self, addr: u32) -> Option<Heap> {
+        if self.first.as_ref().is_some_and(|h| h.addr == addr) {
+            self.first.take().map(|h| *h)
+        } else {
+            self.others.remove(&addr)
+        }
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Heap> {
+        self.first
+            .as_deref()
+            .into_iter()
+            .chain(self.others.values())
+    }
+}
+
+#[test]
+fn created_heaps_handle_lifetime() {
+    let mut heaps = CreatedHeaps::default();
+    let handles = |heaps: &CreatedHeaps| {
+        let mut v = heaps.values().map(|h| h.addr).collect::<Vec<_>>();
+        v.sort_unstable();
+        v
+    };
+    for i in 1..=3 {
+        heaps.insert(Heap::new(i * 0x10000, 0x1000));
+    }
+    assert_eq!(handles(&heaps), [0x10000, 0x20000, 0x30000]);
+    assert_eq!(heaps.remove(0x10000).unwrap().addr, 0x10000);
+    assert!(heaps.get(0x10000).is_none());
+    assert!(heaps.remove(0x10000).is_none());
+    assert_eq!(heaps.get(0x20000).unwrap().addr, 0x20000);
+    heaps.insert(Heap::new(0x20000, 0x2000));
+    heaps.insert(Heap::new(0x40000, 0x2000));
+    assert_eq!(handles(&heaps), [0x20000, 0x30000, 0x40000]);
+    assert_eq!(heaps.get(0x40000).unwrap().addr, 0x40000);
+    for i in [3, 4, 2] {
+        assert_eq!(heaps.remove(i * 0x10000).unwrap().addr, i * 0x10000);
+    }
+    assert!(heaps.values().next().is_none());
+}
+
 pub struct State {
-    pub heaps: HashMap<u32, Heap>,
+    pub heaps: CreatedHeaps,
     pub process_heap: Heap,
     pub image_base: u32,
     pub resources: std::ops::Range<u32>,
@@ -66,7 +136,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
     *state = Some(State {
         image_base,
         resources,
-        heaps: HashMap::default(),
+        heaps: CreatedHeaps::default(),
         process_heap: Default::default(),
         command_line: Default::default(),
         environ: Default::default(),
