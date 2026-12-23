@@ -1599,12 +1599,22 @@ impl Lx<'_> {
                     {
                         continue;
                     }
+                    // FNSTSW only replaces AX. Using the invariant high
+                    // word lets LLVM sink status packing past the loop.
+                    let high_eax = *bo == Bin::And
+                        && self.extremum.is_some_and(|plan| plan.high_eax)
+                        && matches!(b.ops[*x as usize], Op::Param(0))
+                        && matches!(b.ops[*y as usize], Op::Const(0xffff_0000));
                     let y = if *bo == Bin::Or && stack.is_some() && self.fast.is_empty() {
                         self.flag_update(v, *x, *y).unwrap_or_else(|| self.val(*y))
                     } else {
                         self.val(*y)
                     };
-                    let x = self.val(*x);
+                    let x = if high_eax {
+                        "%e0".to_owned()
+                    } else {
+                        self.val(*x)
+                    };
                     let cmp = match bo {
                         Bin::Eq => Some("eq"),
                         Bin::Ne => Some("ne"),

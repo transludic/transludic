@@ -2948,10 +2948,13 @@ fn tc_x87_window_extrema() {
         f64::NEG_INFINITY.to_bits(),
         f64::INFINITY.to_bits(),
     ];
-    for variant in 0..5 {
+    for variant in 0..6 {
         let (name, body) = case("ordered x87 reductions", move |a| {
             let mut again = a.create_label();
             let middle = a.create_label();
+            if variant == 5 {
+                a.mov(eax, 0x1357_2468)?;
+            }
             a.fld(qword_ptr(esi + 0x100000))?;
             if variant == 4 {
                 a.test(edx, edx)?;
@@ -2997,6 +3000,7 @@ fn tc_x87_window_extrema() {
             &Hooks {
                 prep: &|k, ctx| {
                     let pair = k / 2;
+                    ctx.cpu.regs.eax = 0xdead_1000 + pair as u32;
                     ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
                     ctx.cpu.regs.edi = if pair % 3 == 0 { DATA + 16 } else { DATA + 192 };
                     ctx.cpu.regs.ecx = if pair % 2 == 0 { 2 } else { 1 };
@@ -3018,10 +3022,12 @@ fn tc_x87_window_extrema() {
             false,
             |ll| {
                 let (hot, rest) = ll.split_once("define internal").unwrap();
-                assert_eq!(hot.contains("%ext_initial"), variant < 2);
+                let folded = variant < 2 || variant == 5;
+                assert_eq!(hot.contains("%ext_initial"), folded);
+                assert_eq!(hot.contains("and i32 %e0, -65536"), variant < 2);
                 assert_eq!(
                     sites(ll).iter().filter(|s| s.kind == "extrema").count(),
-                    usize::from(variant < 2)
+                    usize::from(folded)
                 );
                 if variant < 2 {
                     assert!(hot.contains(if variant == 0 {

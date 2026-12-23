@@ -163,6 +163,32 @@ pub(super) struct Extremum {
     index: usize,
     last: bool,
     max: bool,
+    pub(super) high_eax: bool,
+}
+
+/// Prove EAX[31:16] invariant over the entire fixed path. The only
+/// entrance is the primary entry and uninterrupted() excludes calls.
+/// Every edge must pass EAX unchanged or replace only its low word.
+fn high_eax(r: &Region) -> bool {
+    r.blocks.iter().all(|b| {
+        let ops = &b.ops;
+        ops.iter().all(|op| {
+            let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
+                return true;
+            };
+            match ops[e.args[0] as usize] {
+                Op::Param(0) => true,
+                Op::Bin(Bin::Or, hi, lo) => {
+                    matches!(ops[hi as usize], Op::Bin(Bin::And, v, m)
+                        if matches!(ops[v as usize], Op::Param(0))
+                        && matches!(ops[m as usize], Op::Const(0xffff_0000)))
+                        && matches!(ops[lo as usize], Op::Bin(Bin::And, _, m)
+                            if matches!(ops[m as usize], Op::Const(0xffff)))
+                }
+                _ => false,
+            }
+        })
+    })
 }
 
 // Require a pure compare and a reload of the very same wrapping address.
@@ -271,11 +297,13 @@ pub(super) fn extrema(r: &Region, entry: usize) -> Vec<Option<Extremum>> {
         }
         if chain.len() >= 4 {
             let mut steps = vec![None; incoming.len()];
+            let high_eax = high_eax(r);
             for (index, &i) in chain.iter().enumerate() {
                 steps[i] = Some(Extremum {
                     index,
                     last: index + 1 == chain.len(),
                     max: direction.unwrap(),
+                    high_eax,
                 });
             }
             return steps;
