@@ -1731,6 +1731,62 @@ fn tc_x87_window_chop() {
 }
 
 #[test]
+fn tc_x87_directed_sum_sign() {
+    // Exercise both precision copies, including cases where just one
+    // order of subtraction detects the discarded operand.
+    let _pc = crate::tests_exec::pc_scope(true);
+    let values = [
+        (1.0, 2f32.powi(-60)),
+        (1.0, 2f32.powi(-53)),
+        (1.0, 2f32.powi(-24)),
+        (1.0, f32::from_bits(1)),
+        (1.0, f32::from_bits(1.0f32.to_bits() - 1)),
+        (f32::MAX, f32::from_bits(1)),
+        (1.0, 1.0),
+        (-0.0, 0.0),
+    ];
+    let modes = [0x087f, 0x0c7f, 0x0a7f, 0x0e7f];
+    let (name, body) = case("directed add, subtract and reverse subtract", |a| {
+        a.fld(dword_ptr(esi))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fld(dword_ptr(esi))?;
+        a.fsub(dword_ptr(esi + 4))?;
+        a.fld(dword_ptr(esi))?;
+        a.fsubr(dword_ptr(esi + 4))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_directed_sum_sign",
+        vec![fun(&name, body, vec![])],
+        values.len() * modes.len() * 8,
+        &Hooks {
+            prep: &|k, ctx| {
+                let (mut x, mut y) = values[k / 8 % values.len()];
+                if k & 1 != 0 {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = modes[k / 8 / values.len()];
+                ctx.memory
+                    .write::<f32>(DATA, if k & 2 != 0 { -x } else { x });
+                ctx.memory
+                    .write::<f32>(DATA + 4, if k & 4 != 0 { -y } else { y });
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let recovered: Vec<_> = ll
+                .lines()
+                .filter(|s| s.contains("aa = fsub double"))
+                .collect();
+            assert!(recovered.len() >= 6);
+            assert!(recovered.iter().all(|s| !s.ends_with("bb")));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_wide_product() {
     let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("directed product of a wide intermediate", |a| {

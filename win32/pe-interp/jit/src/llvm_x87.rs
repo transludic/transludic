@@ -1985,18 +1985,32 @@ try24:
         );
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         if add {
-            // TwoSum, as in runtime fpu_pc::add_slow. Reverse operations
-            // have already exchanged a and b.
+            // Reverse operations have already exchanged a and b.
             let rhs = if op == FOp::Add {
                 b.to_owned()
             } else {
                 let _ = writeln!(self.body, "  {me}neg = fneg double {b}");
                 format!("{me}neg")
             };
+            // For bounded inputs only the sign of (a + rhs) - r matters.
+            // Compute both orders of FastTwoSum in parallel. Subtracting
+            // the larger-magnitude operand from r recovers the other
+            // operand minus the exact error (Sterbenz, or the original
+            // sum was exact by cancellation). The other order may round
+            // that difference, but monotonicity means its residual can
+            // only have the same sign or be zero. Adding the residuals
+            // therefore preserves the sign, including an exact zero.
+            // Keep runtime's TwoSum for unbounded operands, where an
+            // intermediate subtraction can overflow even for finite r.
+            let recover = if bounds.is_some() {
+                rhs.clone()
+            } else {
+                format!("{me}bb")
+            };
             let _ = writeln!(
                 self.body,
                 r#"  {me}bb = fsub double {me}r, {a}
-  {me}aa = fsub double {me}r, {me}bb
+  {me}aa = fsub double {me}r, {recover}
   {me}da = fsub double {a}, {me}aa
   {me}db = fsub double {rhs}, {me}bb
   {me}error = fadd double {me}da, {me}db"#
