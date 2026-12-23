@@ -341,7 +341,7 @@ impl Window {
 
     /// The PC=24 copy checks x87 live-ins for narrow products. The
     /// PC=53 copy accepts wide operands and computes their residuals.
-    /// No writes until after the last operation that could restart the window.
+    /// No guest writes until after the last operation that could restart the window.
     fn directed_suffix(&self, ops: &[Op]) -> Option<Self> {
         // FCW and TOP are live across stores, e.g. when several FILDs
         // reuse a temporary on the guest stack. Run those stores once,
@@ -350,12 +350,26 @@ impl Window {
         let last = block
             .iter()
             .rposition(|op| matches!(op, Op::X87(X87::Arith(..))))?;
+        let tail = |start| {
+            let w = Self::new(ops, self.range.start + start..self.range.end)?;
+            Self::directed_ops(ops[w.range.clone()].iter(), false).then_some(w)
+        };
         let offset = block[..last]
             .iter()
-            .rposition(|op| matches!(op, Op::Store { .. } | Op::StoreState(..)))
+            .rposition(|op| {
+                matches!(op, Op::Store { .. }) || matches!(op, Op::StoreState(o, _) if *o != S_FCC)
+            })
             .map_or(0, |i| i + 1);
-        let tail = Self::new(ops, self.range.start + offset..self.range.end)?;
-        Self::directed_ops(ops[tail.range.clone()].iter(), false).then_some(tail)
+        // The condition codes live in the private frame. Reads end the
+        // window (barrier), so retrying it overwrites each earlier FCC
+        // result before it can be observed. If the prefix is ineligible,
+        // keep the shorter suffix following the last comparison.
+        tail(offset).or_else(|| {
+            let i = block[offset..last]
+                .iter()
+                .rposition(|op| matches!(op, Op::StoreState(S_FCC, _)))?;
+            tail(offset + i + 1)
+        })
     }
 
     fn directed_ops<'a>(ops: impl Iterator<Item = &'a Op>, whole: bool) -> bool {
@@ -363,18 +377,12 @@ impl Window {
         let mut stored = false;
         for op in ops {
             match *op {
-                Op::Store { .. } | Op::StoreState(S_FCC, _) if !whole => stored = true,
+                Op::Store { .. } if !whole => stored = true,
+                Op::StoreState(S_FCC, _) => (),
                 // Across blocks, reads of status and updates to the local
                 // condition codes are safe. Guest writes must be excluded
                 // even at a block's end in case a later block retries.
-                Op::LoadState(S_FCC | S_FTOP)
-                | Op::StoreState(S_FCC, _)
-                | Op::Br(_)
-                | Op::BrIf(..)
-                    if whole =>
-                {
-                    ()
-                }
+                Op::LoadState(S_FCC | S_FTOP) | Op::Br(_) | Op::BrIf(..) if whole => (),
                 Op::Param(_)
                 | Op::Const(_)
                 | Op::Load { .. }

@@ -1412,6 +1412,52 @@ fn tc_x87_window_directed_branch() {
 }
 
 #[test]
+fn tc_x87_directed_retry_after_compare() {
+    let modes = [0x083f, 0x0c3f, 0x0a3f, 0x0e3f];
+    let compare = [1.0, 2.0, 3.0, f32::NAN];
+    // Zero forces a retry after the compare. The retried FCC and stack
+    // must both reach the caller even when the first attempt changed FCC.
+    let divisor = [3.0, 0.0, -3.0, f32::INFINITY];
+    for pc in [false, true] {
+        let _pc = crate::tests_exec::pc_scope(pc);
+        let (name, body) = case("compare then divide before reading status", |a| {
+            a.fld(dword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 4))?;
+            a.fadd(dword_ptr(esi + 8))?;
+            a.fcom(dword_ptr(esi + 12))?;
+            a.fdiv(dword_ptr(esi + 16))?;
+            a.fnstsw(ax)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_directed_retry_after_compare",
+            vec![fun(&name, body, vec![])],
+            modes.len() * compare.len() * divisor.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = modes[k % modes.len()];
+                    let k = k / modes.len();
+                    let c = compare[k % compare.len()];
+                    let d = divisor[k / compare.len()];
+                    for (i, v) in [1.5, 2.0, -1.0, c, d].into_iter().enumerate() {
+                        ctx.memory.write::<f32>(DATA + 4 * i as u32, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (_, window) = ll.split_once("define internal void @x87_slow_").unwrap();
+                let (prefix, _) = window.split_once("%dpf = load atomic").unwrap();
+                assert!(!prefix.contains("call double @tcir_x87"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_directed_suffix() {
     let (name, body) = case("PC=24 restart after a guest store", |a| {
         a.fild(dword_ptr(esi))?;
