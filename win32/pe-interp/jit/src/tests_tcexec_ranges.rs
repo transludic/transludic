@@ -1320,6 +1320,87 @@ fn counted_byte_loop() {
 }
 
 #[test]
+fn counted_byte_product() {
+    for variant in 0..5 {
+        let bytes = if variant == 1 { 7 } else { 6 };
+        let off = if variant == 1 { 0x100000u32 } else { 0 };
+        let (name, code) = case("counted byte products and live carry", move |a| {
+            let mut again = a.create_label();
+            a.fld1()?;
+            a.mov(ecx, 19)?;
+            a.set_label(&mut again)?;
+            for i in 0..bytes {
+                if variant == 4 {
+                    a.movsx(edx, byte_ptr(eax + (off + i)))?;
+                } else {
+                    a.movzx(edx, byte_ptr(eax + i))?;
+                }
+                if variant == 2 && i == 1 {
+                    a.and(edi, edx)?;
+                } else {
+                    a.xor(edi, edx)?;
+                }
+                if variant == 3 && i == 3 {
+                    a.imul_2(edi, ebx)?;
+                } else {
+                    a.imul_3(edi, edi, [31, -61, 65539, 17][(i % 4) as usize])?;
+                }
+            }
+            a.lea(eax, ptr(eax + bytes))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fadd(qword_ptr(esi))?;
+            a.ret()
+        });
+        check_ir(
+            "counted_byte_product",
+            vec![fun(&name, code, vec![])],
+            64,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let total = 19 * bytes;
+                    let base = match k % 4 {
+                        0 => DATA,
+                        1 => DATA + 7,
+                        2 => DATA - 3,
+                        _ => (1 << 20) - total, // last byte of guest memory
+                    };
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = if k % 13 == 0 { 0x007f } else { 0x027f };
+                    ctx.cpu.flags = runtime::Flags::OF | runtime::Flags::CF | runtime::Flags::DF;
+                    ctx.cpu.regs.esi = DATA + 256;
+                    ctx.cpu.regs.eax = base.wrapping_sub(off);
+                    ctx.cpu.regs.edi = [u32::MAX, 0, 1, 0x8000_0000][(k / 3) % 4];
+                    for i in 0..total {
+                        let v = match k / 4 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 1 + (i.wrapping_mul(171) % 255) as u8,
+                            3 => u8::from(i == 0 || i == total - 1),
+                            n if i / bytes % 3 == 0 && i % bytes == n as u32 % bytes => 0x80,
+                            _ => 0,
+                        };
+                        ctx.memory.write::<u8>(base + i, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, ordinary) = ll.split_once("define internal").unwrap();
+                assert_eq!(
+                    hot.contains("_zero_bytes"),
+                    variant < 2,
+                    "variant {variant}"
+                );
+                assert!(!ordinary.contains("_zero_bytes"));
+                assert_eq!(hot.matches(" = load i8, ptr ").count(), bytes as usize);
+            },
+        );
+    }
+}
+
+#[test]
 fn primary_wrapper_stack_offsets() {
     use crate::tests_tcexec_fns::{CODE, SPAN};
     let (name, code) = case("stack stores and loads on both sides of esp", |a| {

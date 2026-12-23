@@ -1735,6 +1735,9 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                 }
                 Op::Bin(bo, x, y) => {
+                    if *bo == Bin::Mul && self.zero_product(v as V, &me).is_some() {
+                        continue;
+                    }
                     if let Some((m, index)) = mask
                         && v == m as usize
                     {

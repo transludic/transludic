@@ -352,6 +352,99 @@ pub(super) fn byte_product(b: &Block, id: B) -> bool {
             .any(|&v| matches!(b.ops[v as usize], Op::Bin(Bin::Mul, ..)))
 }
 
+impl Lx<'_> {
+    /// In a long read-only byte loop, a run of zeros turns
+    /// `((acc ^ byte0) * k0 ^ byte1) * k1 ...` into `acc * (k0 * k1 * ...)`.
+    /// Match one iteration at a time, so the scalar prologue, remainder
+    /// and alternate loop entries keep exactly the original trip count.
+    /// Test the original SSA loads. There are no extra reads, even on
+    /// unaligned inputs, and no change to guest addresses, flags or polls.
+    pub(super) fn zero_product(&mut self, result: V, me: &str) -> Option<()> {
+        if self.loops.get(self.bi)?.as_ref()?.unroll != Some(Unroll::Bytes)
+            || !self.guest_volatile().is_empty()
+            || !self.fast.is_empty()
+            || self.copy_flags.is_some()
+        {
+            return None;
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let back = ops.iter().find_map(|op| match op {
+            Op::BrIf(_, Target::Block(e)) if e.to as usize == self.bi => Some(e),
+            _ => None,
+        })?;
+        if !back.args[..P_FLAGS as usize].contains(&result) {
+            return None;
+        }
+        let load = |v: V| matches!(ops[v as usize], Op::Load { size: 1, .. });
+        let mut inputs = Vec::new();
+        let mut scale = 1u32;
+        let mut seed = result;
+        while let Op::Bin(Bin::Mul, x, k) = ops[seed as usize] {
+            let Op::Const(k) = ops[k as usize] else {
+                return None;
+            };
+            let Op::Bin(Bin::Xor, a, b) = ops[x as usize] else {
+                return None;
+            };
+            let (byte, rest) = if load(a) { (a, b) } else { (b, a) };
+            if !load(byte) || inputs.len() == 8 {
+                return None;
+            }
+            inputs.push(byte);
+            scale = scale.wrapping_mul(k);
+            seed = rest;
+        }
+        // Pay for a branch only to break a long dependency chain.
+        let Op::Param(p) = ops[seed as usize] else {
+            return None;
+        };
+        if inputs.len() < 5 || back.args[p as usize] != result {
+            return None;
+        }
+        let Op::Bin(_, x, y) = ops[result as usize] else {
+            return None;
+        };
+        let _ = writeln!(
+            self.body,
+            "  {me}full = mul i32 {}, {}",
+            self.val(x),
+            self.val(y)
+        );
+        let mut any = self.val(inputs.pop()?);
+        for (i, byte) in inputs.into_iter().rev().enumerate() {
+            let _ = writeln!(self.body, "  {me}or{i} = or i32 {any}, {}", self.val(byte));
+            any = format!("{me}or{i}");
+        }
+        let zero = self.fresh("zero_bytes");
+        let other = self.fresh("nonzero_bytes");
+        let done = self.fresh("product");
+        let _ = writeln!(
+            self.body,
+            "  {me}clear = icmp eq i32 {any}, 0\n  br i1 {me}clear, label %{zero}, label %{other}"
+        );
+        self.label(zero.clone());
+        let _ = writeln!(
+            self.body,
+            "  {me}short = mul i32 {}, {scale}\n  br label %{done}",
+            self.val(seed)
+        );
+        self.label(other.clone());
+        // Keep this diamond as control flow. A select would make the
+        // next iteration depend on all multiplies even for zero bytes.
+        self.declare("declare void @llvm.sideeffect()".into());
+        let _ = writeln!(
+            self.body,
+            "  call void @llvm.sideeffect()\n  br label %{done}"
+        );
+        self.label(done);
+        let _ = writeln!(
+            self.body,
+            "  {me} = phi i32 [ {me}short, %{zero} ], [ {me}full, %{other} ]"
+        );
+        Some(())
+    }
+}
+
 const MIN_ACCESSES: usize = 5;
 
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
