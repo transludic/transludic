@@ -1939,9 +1939,10 @@ entry:
                     self.guest_ptr(a, me, true)
                 };
                 let vol = self.guest_volatile();
+                let alias = self.stack_alias(a);
                 let _ = writeln!(
                     self.body,
-                    "  {me}src = load {vol}double, ptr {p}, align 1, !tbaa !4"
+                    "  {me}src = load {vol}double, ptr {p}, align 1, !tbaa !4{alias}"
                 );
             }
             FSrc::I32(v) => {
@@ -2100,9 +2101,10 @@ entry:
                     self.guest_ptr(a, me, true)
                 };
                 let vol = self.guest_volatile();
+                let alias = self.stack_alias(a);
                 let _ = writeln!(
                     self.body,
-                    "  store {vol}double {v}, ptr {p}, align 1, !tbaa !4"
+                    "  store {vol}double {v}, ptr {p}, align 1, !tbaa !4{alias}"
                 );
             }
             X87::St0F32 => {

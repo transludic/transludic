@@ -81,20 +81,24 @@ fn repeated_ranges(b: &Block, minimum: usize) -> BTreeMap<u32, (i32, i32, usize)
     ranges
 }
 
+/// Guest accesses that participate in the displacement proof. Include
+/// both operands of a possible alias, including absolute stores.
+fn memory(op: &Op) -> Option<(V, u32)> {
+    match *op {
+        Op::X87(
+            X87::LoadF64(a)
+            | X87::StoreF64(a)
+            | X87::Arith(_, _, FSrc::Mem64(a))
+            | X87::Com(FSrc::Mem64(a)),
+        ) => Some((a, 8)),
+        Op::Load { addr, size, .. } | Op::Store { addr, size, .. } => Some((addr, u32::from(size))),
+        _ => None,
+    }
+}
+
 fn all_ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
     let mut ranges = BTreeMap::new();
-    for op in &b.ops {
-        let a = match *op {
-            Op::X87(
-                X87::LoadF64(a)
-                | X87::StoreF64(a)
-                | X87::Arith(_, _, FSrc::Mem64(a))
-                | X87::Com(FSrc::Mem64(a)),
-            )
-            | Op::Load { addr: a, .. }
-            | Op::Store { addr: a, .. } => a,
-            _ => continue,
-        };
+    for (a, _) in b.ops.iter().filter_map(memory) {
         if let Some((k, offset)) = displacement(&b.ops, a) {
             let (lo, hi, count) = ranges.entry(k).or_insert((offset, offset, 0));
             *lo = offset.min(*lo);
@@ -103,6 +107,48 @@ fn all_ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
         }
     }
     ranges
+}
+
+/// Exclusive upper bound for constant-address guest operands. Reject
+/// addresses whose final byte could cross the end of guest memory.
+fn absolute_end(b: &Block) -> Option<u32> {
+    let mut end = None;
+    for (addr, width) in b.ops.iter().filter_map(memory) {
+        if let Op::Const(base) = b.ops[addr as usize] {
+            end = Some(base.checked_add(width)?.max(end.unwrap_or(0)));
+        }
+    }
+    end
+}
+
+/// Each dynamic execution of the successful guard starts a fresh scope.
+/// Absolute accesses may alias each other, as may accesses to the frame.
+/// The guard establishes disjointness only between those two groups.
+#[derive(Clone, Copy)]
+pub(super) struct StackScope {
+    end: u32,
+    list: usize,
+}
+
+impl StackScope {
+    fn new(end: u32, decls: &mut Vec<String>) -> Self {
+        // Leave fixed metadata IDs (including !100 for PIC) undisturbed.
+        let domain = 200 + decls.len();
+        let scope = domain + 1;
+        let list = domain + 2;
+        decls.push(format!("!{domain} = distinct !{{!{domain}}}"));
+        decls.push(format!("!{scope} = distinct !{{!{scope}, !{domain}}}"));
+        decls.push(format!("!{list} = !{{!{scope}}}"));
+        Self { end, list }
+    }
+
+    fn declare(self, body: &mut String) {
+        let _ = writeln!(
+            body,
+            "  call void @llvm.experimental.noalias.scope.decl(metadata !{})",
+            self.list
+        );
+    }
 }
 
 /// Amortize a single ESP guard over a wrapper that both saves registers
@@ -227,6 +273,7 @@ pub(super) struct Loop {
     forwarded: BTreeMap<usize, V>,
     spill: Option<(u32, i32)>,
     pub(super) unroll_bytes: bool,
+    pub(super) scope: Option<StackScope>,
 }
 
 enum Version {
@@ -267,7 +314,11 @@ fn advancing(block: &Block, back: &Edge, minimum: usize) -> BTreeMap<u32, Span> 
         .collect()
 }
 
-pub(super) fn loops(r: &Region, entry: usize) -> (Vec<Option<Loop>>, Option<Region>) {
+pub(super) fn loops(
+    r: &Region,
+    entry: usize,
+    decls: &mut Vec<String>,
+) -> (Vec<Option<Loop>>, Option<Region>) {
     let mut incoming = vec![None; r.blocks.len()];
     let mut exclude = vec![false; r.blocks.len()];
     exclude[entry] = true;
@@ -300,6 +351,25 @@ pub(super) fn loops(r: &Region, entry: usize) -> (Vec<Option<Loop>>, Option<Regi
         })
         .collect();
     let copies = ordinary_copies(r, &mut plans);
+    // Use an existing ordinary copy for parallel execution and aliases.
+    // A stationary ESP stays in the original checked interval. A moving
+    // stream or an additional spill needs a different proof.
+    for (b, plan) in r.blocks.iter().zip(&mut plans) {
+        if let Some(plan) = plan
+            && matches!(plan.version, Version::Reuse { .. })
+            && plan.spill.is_none()
+            && let Bounds::Shared { span, .. } = &plan.bounds
+            && span.stride == 0
+            && ranges(b).contains_key(&6)
+            && let Some(end) = absolute_end(b)
+            && end
+                .checked_add(span.hi.abs_diff(span.lo))
+                .and_then(|hi| hi.checked_add(7))
+                .is_some()
+        {
+            plan.scope = Some(StackScope::new(end, decls));
+        }
+    }
     (plans, copies)
 }
 
@@ -348,6 +418,7 @@ fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> 
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
             spill: None,
+            scope: None,
         };
         plans.push(Some(plain));
     }
@@ -399,6 +470,7 @@ fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
             forwarded: BTreeMap::new(),
             unroll_bytes: false,
             spill: None,
+            scope: None,
         })
     })
 }
@@ -465,6 +537,7 @@ fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> O
         unroll_bytes,
         forwarded: BTreeMap::new(),
         spill: None,
+        scope: None,
     };
     forward_loads(&b.ops, &paths, e, &mut plan);
     Some(plan)
@@ -749,6 +822,20 @@ impl Lx<'_> {
   %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
         );
         let turns = format!("%{tag}_turns");
+        if let (Some(scope), Bounds::Shared { span, .. }) = (plan.scope, &plan.bounds) {
+            // The original bound covers the starting addresses. Reserve
+            // seven more bytes for the tail of a double at the upper end.
+            let limit = u32::MAX - span.hi.abs_diff(span.lo) - 7;
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_above = icmp uge i32 %{tag}_low, {}
+  %{tag}_below = icmp ule i64 %{tag}_end, {limit}
+  %{tag}_apart = and i1 %{tag}_above, %{tag}_below
+  %{tag}_reuse = and i1 %{tag}_apart, {turns}",
+                scope.end
+            );
+            return format!("%{tag}_reuse");
+        }
         if let Some(slot) = &plan.scalar {
             return slot.check(self, tag, e, turns);
         }
@@ -813,6 +900,9 @@ impl Lx<'_> {
             self.label(format!("{tag}_ordinary"));
             self.edge(ordinary, e.args.iter().map(|&a| self.val(a)).collect());
             self.label(format!("{tag}_serial"));
+            if let Some(scope) = plan.scope {
+                scope.declare(&mut self.body);
+            }
         }
         if let Some(slot) = &plan.scalar {
             slot.load(&mut self.body, &tag);
@@ -907,6 +997,22 @@ impl Lx<'_> {
             self.body,
             "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
         );
+    }
+
+    pub(super) fn stack_alias(&self, addr: V) -> String {
+        let Some(scope) = self.stack_scope else {
+            return String::new();
+        };
+        let ops = &self.r.blocks[self.bi].ops;
+        if matches!(ops[addr as usize], Op::Const(_)) {
+            format!(", !alias.scope !{}", scope.list)
+        } else if self.linear_bases & (1 << 6) != 0
+            && matches!(displacement(ops, addr), Some((6, _)))
+        {
+            format!(", !noalias !{}", scope.list)
+        } else {
+            String::new()
+        }
     }
 
     /// Share the base only for address operands covered by check_displacements.

@@ -230,6 +230,7 @@ struct Lx<'a> {
     linear_bases: u32,
     loops: &'a [Option<ranges::Loop>],
     frame: Option<ranges::Frame>,
+    stack_scope: Option<ranges::StackScope>,
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
@@ -1949,9 +1950,10 @@ impl Lx<'_> {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    let alias = self.stack_alias(*addr);
                     let _ = writeln!(
                         self.body,
-                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4"
+                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{alias}"
                     );
                     if *size == 4 {
                         let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
@@ -1965,15 +1967,16 @@ impl Lx<'_> {
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    let alias = self.stack_alias(*addr);
                     if *size == 4 {
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4"
+                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{alias}"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4"
+                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{alias}"
                         );
                     }
                 }
@@ -3488,6 +3491,9 @@ fn module_tc_inner(
     if s.contains("call i32 @tcir_call_skipped(") {
         s += "declare i32 @tcir_call_skipped(ptr, i32, i32, ptr)\n";
     }
+    if s.contains("@llvm.experimental.noalias.scope.decl") {
+        s += "declare void @llvm.experimental.noalias.scope.decl(metadata)\n";
+    }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
     }
@@ -4319,7 +4325,7 @@ windows:"#,
         None
     };
     let (loops, ordinary) = match mode {
-        EntryMode::Fixed(plan, _) => ranges::loops(r, plan.entry),
+        EntryMode::Fixed(plan, _) => ranges::loops(r, plan.entry, decls),
         _ => (Vec::new(), None),
     };
     // Only Fixed has a single guarded entry. General dispatch can enter
@@ -4453,6 +4459,7 @@ windows:"#,
             linear_bases: 0,
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
+            stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             native_sse,
             native_stores: native_sse && x87win::store_chain(ops),
             native_sqrt: if native_sse {

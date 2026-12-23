@@ -1324,3 +1324,71 @@ fn fixed_stack_frame() {
         );
     }
 }
+
+#[test]
+fn counted_loop_stack_and_absolute() {
+    // Install a temporary stack in the compared data window. The last
+    // absolute store and first ESP load can overlap by a single byte.
+    let (name, body) = case("aliasing global and stack accumulators", |a| {
+        let mut again = a.create_label();
+        a.mov(ebp, esp)?;
+        a.mov(esp, eax)?;
+        a.mov(ecx, 16)?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(esp))?;
+        a.fadd(qword_ptr(esp))?;
+        a.fadd(qword_ptr(DATA + 32))?;
+        a.fst(qword_ptr(DATA + 40))?;
+        a.fadd(qword_ptr(esp + 8))?;
+        a.fst(qword_ptr(esp + 16))?;
+        a.fadd(qword_ptr(esp))?;
+        a.fstp(qword_ptr(esp + 8))?;
+        a.mov(edx, dword_ptr(DATA + 40))?;
+        a.mov(dword_ptr(esp + 24), edx)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.mov(esp, ebp)?;
+        a.ret()
+    });
+    let offsets = [0, 16, 32, 40, 47, 48, 57, 80];
+    check_fixed(
+        "counted_loop_stack_and_absolute",
+        fun(&name, body, vec![]),
+        2 * offsets.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.eax = DATA + offsets[k / 2];
+                for i in 0..16 {
+                    ctx.memory.write::<f64>(DATA + 8 * i, 0.5 + i as f64);
+                }
+            },
+            ..Hooks::none()
+        },
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(copies(hot, "range"), 1);
+            assert!(hot.contains(&format!("_low, {}", DATA + 48)));
+            assert!(hot.contains("_end, 4294967264"));
+            assert!(hot.contains("call void @llvm.experimental.noalias.scope.decl("));
+            for op in ["load double", "store double", "load i32"] {
+                assert!(
+                    hot.lines()
+                        .any(|l| l.contains(op) && l.contains("!alias.scope"))
+                );
+            }
+            for op in ["load double", "store double", "store i32"] {
+                assert!(
+                    hot.lines()
+                        .any(|l| l.contains(op) && l.contains("!noalias"))
+                );
+            }
+            assert!(
+                hot.lines()
+                    .filter(|l| l.contains("volatile "))
+                    .all(|l| { !l.contains("!alias.scope") && !l.contains("!noalias") })
+            );
+        },
+    );
+}
