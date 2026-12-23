@@ -470,7 +470,7 @@ fn op_call() {
             frames: vec![vec![]],
             entries: Vec::new(),
             x87: X87Mode::Generic,
-        dos: false,
+            dos: false,
             split: false,
         }
     };

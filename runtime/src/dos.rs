@@ -48,13 +48,18 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
 }
 
 /// Base addresses of the descriptor table's selectors (index = selector >> 3): the DOS
-/// extender's LDT, flat selectors at base 0. IR-compiled code reads it (theseus-jit's
-/// Op::SegBase).
+/// extender's LDT, flat selectors at base 0. IR-compiled code reads the table itself
+/// (theseus-jit's Op::SegBase), whatever the features: without `seg-bases` it stays all zero
+/// (`set_seg_base`), which is what `seg_base_of` answers then.
 #[unsafe(export_name = "tcir_seg_bases")]
 pub static SEG_BASES: [AtomicU32; 8192] = [const { AtomicU32::new(0) }; 8192];
 
+/// Give `selector` a base. Nothing without the `seg-bases` feature (the dos crate turns it on):
+/// every selector's base is 0 then, for `seg_base_of` and for IR-compiled code alike.
 pub fn set_seg_base(selector: u16, base: u32) {
-    SEG_BASES[(selector >> 3) as usize].store(base, Ordering::Relaxed);
+    if cfg!(feature = "seg-bases") {
+        SEG_BASES[(selector >> 3) as usize].store(base, Ordering::Relaxed);
+    }
 }
 
 #[inline(always)]

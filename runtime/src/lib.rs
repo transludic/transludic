@@ -35,6 +35,8 @@ pub mod tcir;
 pub mod tcir_dos;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
+#[cfg(test)]
+mod tests_seg_bases;
 pub mod vga_planar;
 // Used by the interpreter and tcir; unused only in a build with neither.
 #[cfg_attr(
