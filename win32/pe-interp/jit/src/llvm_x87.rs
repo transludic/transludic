@@ -18,6 +18,15 @@ pub(super) fn numeric_helper(f: X87Rt) -> (&'static str, u32) {
     }
 }
 
+pub(super) fn trig_function(op: FUn) -> &'static str {
+    match op {
+        FUn::Sin => "llvm.sin.f64",
+        FUn::Cos => "llvm.cos.f64",
+        FUn::Tan => "tan",
+        _ => unreachable!(),
+    }
+}
+
 /// Operations that can observe/change the stack, call out or leave. Also keep multi-result
 /// operations and their projections together in the caller (their extra results aren't i32).
 pub(super) fn barrier(op: &Op) -> bool {
@@ -356,7 +365,7 @@ impl Window {
                 X87::Arith(_, d, s) => d.max(src(s)) + 1,
                 X87::Com(s) => src(s) + 1,
                 X87::Rt(X87Rt::F2xm1) => 1,
-                X87::Rt(_) => 2,
+                X87::Rt(_) | X87::Patan => 2,
                 _ => 1,
             };
             upper = upper.min(8 - delta - depth as i32);
@@ -883,7 +892,8 @@ impl Lx<'_> {
                                 | X87::SetSt(_)
                                 | X87::Xch(_)
                                 | X87::Rt(_)
-                                | X87::Un(FUn::Abs | FUn::Chs | FUn::Round | FUn::Sqrt)
+                                | X87::Patan
+                                | X87::Un(_)
                                 | X87::Arith(_, _, FSrc::Mem64(_) | FSrc::F32(_) | FSrc::St(_))
                                 | X87::Pop
                         )
@@ -1494,7 +1504,9 @@ entry:
                         st.set(0, format!("{me}round"));
                         return;
                     }
-                    _ => unreachable!("libm call inside x87 window"),
+                    FUn::Sin | FUn::Cos | FUn::Tan => {
+                        format!("call double @{}(double {a})", trig_function(op))
+                    }
                 };
                 let _ = writeln!(self.body, "  {me}r = {ins}");
                 st.set(0, format!("{me}r"));
@@ -1534,7 +1546,17 @@ entry:
                 let _ = writeln!(self.body, "  {me}r = call double @{name}(double {x}{y})");
                 st.set(dst, format!("{me}r"));
             }
-            X87::Xam | X87::PushF80(..) | X87::Patan | X87::Prem(_) => {
+            X87::Patan => {
+                // FPATAN writes ST(1) and the following Pop advances TOP.
+                let x = st.get(self, 0);
+                let y = st.get(self, 1);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}r = call double @atan2(double {y}, double {x})"
+                );
+                st.set(1, format!("{me}r"));
+            }
+            X87::Xam | X87::PushF80(..) | X87::Prem(_) => {
                 unreachable!("barrier inside x87 window")
             }
         }

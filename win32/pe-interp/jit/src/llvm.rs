@@ -1073,11 +1073,7 @@ impl Lx<'_> {
                     }
                     FUn::Round => self.x87_round(me),
                     FUn::Sin | FUn::Cos | FUn::Tan => {
-                        let f = match op {
-                            FUn::Sin => "llvm.sin.f64",
-                            FUn::Cos => "llvm.cos.f64",
-                            _ => "tan",
-                        };
+                        let f = x87win::trig_function(op);
                         let _ = writeln!(
                             self.body,
                             "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @{f}(double {me}xf)\n  {me}r = bitcast double {me}rf to i64"

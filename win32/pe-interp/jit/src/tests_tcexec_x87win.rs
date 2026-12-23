@@ -1533,3 +1533,50 @@ fn tc_balanced_x87_numeric_helpers() {
         },
     );
 }
+
+#[test]
+fn tc_balanced_x87_trig() {
+    let (name, body) = case("trigonometry across a loop backedge", |a| {
+        let mut again = a.create_label();
+        a.set_label(&mut again)?;
+        // Only FPATAN requires both incoming slots. Check the argument
+        // order using inputs in different quadrants.
+        a.fpatan()?;
+        a.fld(st0)?;
+        a.fcos()?;
+        a.fptan()?;
+        a.fstp(st0)?;
+        a.fxch(st0, st1)?;
+        a.fsin()?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_balanced_x87_trig",
+        vec![fun(&name, body, vec![])],
+        48,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ecx = [1, 5][k % 2];
+                ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k / 2 % 3];
+                ctx.cpu.fpu.st_top = [6, 7, 0, 1][k / 6 % 4];
+                for pair in ctx.cpu.fpu.st.chunks_exact_mut(2) {
+                    pair.copy_from_slice(if k < 24 { &[-0.75, 0.5] } else { &[0.25, -1.5] });
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            assert!(ll.contains("live1 = phi double"));
+            for f in ["atan2", "llvm.sin.f64", "llvm.cos.f64", "tan"] {
+                assert!(
+                    ll.lines().any(|line| line.contains("fast")
+                        && line.contains(&format!("call double @{f}(")))
+                );
+            }
+        },
+    );
+}
