@@ -1682,3 +1682,85 @@ fn append_growth_hint() {
         );
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn counted_x87_scalar_add_store() {
+    use crate::tests_tcexec_fns::{CODE, lower_leaf};
+    let make = || {
+        case("add to an unrolled reduction before its last store", |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            for j in 0..4i32 {
+                a.fld(qword_ptr(esi + 0x100000 + 8 * j))?;
+                a.fmul(qword_ptr(edi + 8 * j))?;
+                match j {
+                    0 => a.fadd(qword_ptr(ebx))?,
+                    3 => a.fadd_2(st0, st1)?,
+                    _ => a.faddp(st1, st0)?,
+                }
+                if j == 3 {
+                    a.fstp(qword_ptr(ebx))?;
+                } else {
+                    a.fst(qword_ptr(ebx))?;
+                }
+            }
+            a.fstp(st0)?;
+            a.add(esi, 32)?;
+            a.add(edi, 32)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        })
+    };
+    let region = lower_leaf(CODE, make().1);
+    let (portable, host) = crate::llvm::module_tc_linked(
+        &region,
+        &[(CODE, &region)].into(),
+        &|_| None,
+        false,
+        &Default::default(),
+    );
+    assert!(host.unwrap().contains("asm \"addsd"));
+    assert!(!portable.contains("asm \"addsd"));
+    for native in [false, true] {
+        let (name, code) = make();
+        check_target(
+            "counted_x87_scalar_add_store",
+            [fun(&name, code, vec![])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i == 1 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i == 2 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebx = DATA + [128, 384, 40, 95, 264, 352][i % 6];
+                    for j in 0..64 {
+                        ctx.memory
+                            .write::<f64>(DATA + 8 * j, (j as f64 + 1.0) * 0.125);
+                    }
+                    let bits = [
+                        0x7ff0_0000_0000_1234u64,
+                        0xfff8_0000_0000_0111,
+                        (-0.0f64).to_bits(),
+                        1,
+                    ];
+                    let v = bits[i / 12];
+                    let pos = if (i / 6) % 2 == 0 { 10 } else { 11 };
+                    ctx.memory.write::<u64>(DATA + 8 * pos, v);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let (hot, cold) = ll.split_once("define internal").unwrap();
+                assert_eq!(copies(hot, "range"), 1);
+                assert_eq!(hot.matches("asm \"addsd").count(), usize::from(native));
+                assert!(!cold.contains("asm \"addsd"));
+            },
+        );
+    }
+}

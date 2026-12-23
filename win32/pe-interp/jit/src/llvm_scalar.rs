@@ -136,6 +136,10 @@ impl Scalar {
         }
     }
 
+    pub(super) fn reducing_f64(&self, i: usize) -> bool {
+        self.size == 8 && self.stores.last().is_some_and(|&last| i > last)
+    }
+
     pub(super) fn redundant_store(&self, i: usize) -> bool {
         self.stores.contains(&i)
     }

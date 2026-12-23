@@ -812,6 +812,15 @@ impl Lx<'_> {
         }
     }
 
+    pub(super) fn reducing_f64(&self, i: usize) -> bool {
+        self.loops
+            .get(self.bi)
+            .and_then(Option::as_ref)
+            .filter(|plan| matches!(plan.version, Version::Reuse { .. }))
+            .and_then(|plan| plan.scalar.as_ref())
+            .is_some_and(|slot| slot.reducing_f64(i))
+    }
+
     pub(super) fn redundant_store(&self, i: usize) -> bool {
         self.loops
             .get(self.bi)

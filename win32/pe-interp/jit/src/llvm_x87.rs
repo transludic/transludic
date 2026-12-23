@@ -126,6 +126,22 @@ pub(super) fn sqrt_prefix(ops: &[Op], bi: usize) -> usize {
     if inputs.take(2).count() == 2 { end } else { 0 }
 }
 
+/// A scalar slot needs at least three stores to be worth guarding. Ask
+/// for the x86 variant only when an explicit stack add can feed one.
+pub(super) fn sum_loop(ops: &[Op], bi: usize) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+        && ops
+            .iter()
+            .filter(|op| matches!(op, Op::X87(X87::StoreF64(_))))
+            .nth(2)
+            .is_some()
+        && ops.iter().enumerate().any(|(i, op)| {
+            matches!(op, Op::X87(X87::Arith(FOp::Add, 0, FSrc::St(1))))
+                && matches!(following(ops, i).next(), Some(Op::X87(X87::StoreF64(_))))
+        })
+}
+
 pub(super) fn store_chain(ops: &[Op]) -> bool {
     ops.iter()
         .enumerate()
@@ -2416,11 +2432,19 @@ entry:
                 if matches!(op, FOp::SubR | FOp::DivR) {
                     std::mem::swap(&mut a, &mut b);
                 }
+                // After the intermediate stores have been removed, the
+                // final FSTP feeds the next trip. Let ADDSD quiet its own
+                // result instead of adding a multiply to that dependency.
+                let sum = self.native_sse
+                    && state == Slot::QuietOnRead
+                    && op == FOp::Add
+                    && matches!(src, FSrc::St(1))
+                    && self.reducing_f64(i);
                 if st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
                     && (sqrt_input
-                        || (self.native_stores
+                        || ((self.native_stores || sum)
                             && matches!(
                                 following(&self.r.blocks[self.bi].ops, i).next(),
                                 Some(Op::X87(X87::StoreF64(_)))

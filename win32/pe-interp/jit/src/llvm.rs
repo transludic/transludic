@@ -3295,7 +3295,11 @@ pub fn module_tc_linked(
         && regions
             .iter()
             .flat_map(|r| r.blocks.iter().enumerate())
-            .any(|(i, b)| x87win::store_chain(&b.ops) || x87win::sqrt_prefix(&b.ops, i) != 0);
+            .any(|(i, b)| {
+                x87win::store_chain(&b.ops)
+                    || x87win::sqrt_prefix(&b.ops, i) != 0
+                    || x87win::sum_loop(&b.ops, i)
+            });
     let native =
         (fist || cvt || chain || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
             .then(|| emit(true));
