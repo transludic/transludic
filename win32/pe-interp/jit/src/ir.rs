@@ -321,6 +321,9 @@ pub enum Op {
     /// The base address wraps at 32 bits once, before accessing any lane.
     /// Load128 returns dword 0, with the rest read through PackedLane. tc only.
     Load128(V),
+    /// Eight bytes at the address as one access (movlps, movhps, movsd, their pd forms): dword
+    /// 0, with dword 1 read through PackedLane. tc only.
+    Load64(V),
     Store128(V, [V; 4]),
     // irsimd: the packed integer and floating-point forms (tc only).
     /// A packed operation on two registers' dwords, `a` the destination's: all four (`wide`:
@@ -1002,7 +1005,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && v.iter().all(|x| ok_v(*x, i))
                 }
                 // irsimd:
-                Op::Load128(addr) => ok_v(*addr, i),
+                Op::Load128(addr) | Op::Load64(addr) => ok_v(*addr, i),
                 Op::Store128(addr, lanes) => ok_v(*addr, i) && lanes.iter().all(|x| ok_v(*x, i)),
                 Op::Packed { op, wide, a, b } => {
                     use Packed::*;
@@ -1027,6 +1030,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                     ok_v(*of, i)
                         && match b.ops.get(*of as usize) {
                             Some(Op::Load128(_)) => *lane < 4,
+                            Some(Op::Load64(_)) => *lane < 2,
                             Some(Op::Packed { wide, .. }) => *lane < if *wide { 4 } else { 2 },
                             _ => false,
                         }

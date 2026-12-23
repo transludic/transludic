@@ -1244,6 +1244,7 @@ impl Fx<'_> {
                 // irsimd: sqrtss, sqrtps.
                 | Op::F32Sqrt(_)
                 | Op::Load128(_)
+                | Op::Load64(_)
                 | Op::Store128(..)
                 | Op::Packed { .. }
                 | Op::PackedLane { .. }

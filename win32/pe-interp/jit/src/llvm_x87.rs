@@ -44,6 +44,7 @@ pub(super) fn barrier(op: &Op) -> bool {
             | Op::RdtscHi(_)
             | Op::BcdHi(_)
             | Op::Load128(_)
+            | Op::Load64(_)
             | Op::Store128(..)
             | Op::Packed { .. }
             | Op::PackedLane { .. }
@@ -91,6 +92,7 @@ pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::BcdHi(v)
         | Op::CmpXchg8Hi(v)
         | Op::Load128(v)
+        | Op::Load64(v)
         | Op::PackedLane { of: v, .. }
         | Op::Load { addr: v, .. } => use_v(*v),
         Op::Bin(_, a, b)

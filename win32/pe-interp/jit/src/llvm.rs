@@ -1882,6 +1882,13 @@ impl Lx<'_> {
                         );
                     }
                 }
+                Op::Load64(addr) => {
+                    let a = self.val(*addr);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}v = load <2 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                    );
+                }
                 Op::Load { size, signed, addr } => {
                     if let Some(sig) = self.values
                         && self.bi == sig.entry
