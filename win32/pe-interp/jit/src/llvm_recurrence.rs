@@ -310,6 +310,7 @@ pub(super) struct SelfLoop {
     cont: B,
     next: i32,
     multiple: bool,
+    relative: bool,
     dead_flags: bool,
     repeat: Option<(B, B, B)>,
 }
@@ -323,7 +324,8 @@ pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<
     let mut plan = None;
     let mut sites = Vec::new();
     let mut dead_flags = true;
-    for b in &r.blocks {
+    let mut repeated = false;
+    for (bi, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
                 Op::Const(_)
@@ -344,11 +346,21 @@ pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<
                 {
                     sites.push(c.exit.next);
                     dead_flags &= c.flags_dead;
+                    // When the continuation loops back to the recursive
+                    // call, keep the actual depth for its repeated limit
+                    // check. Reconstructing it costs an extra live value
+                    // across the loop and can spill guest registers.
+                    let cont = c.cont?;
+                    repeated |= r.blocks.get(cont as usize)?.ops.iter().any(|op| {
+                        matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                            if e.to as usize == bi)
+                    });
                     plan = Some(SelfLoop {
                         entry: entry as B,
-                        cont: c.cont?,
+                        cont,
                         next: c.exit.next as i32,
                         multiple: sites.len() > 1,
+                        relative: sites.len() > 1 && !repeated,
                         dead_flags,
                         repeat: None,
                     });
@@ -422,13 +434,15 @@ impl SelfLoop {
         }
     }
 
-    // With a continuation array, %active counts frames in this chunk.
-    // It is already the index on both descent and return. These loops
-    // cannot have helper calls. Reconstruct the actual depth only for
-    // the limit check and when publishing to the runtime. Single-site
-    // loops may call helpers, which expect an absolute depth in %active.
+    // %active holds either a chunk index or an absolute depth. Subtract
+    // initial() for an array index and add offset() for runtime depth.
+    // Single-site loops can call helpers that require an absolute depth.
     fn initial(self) -> &'static str {
-        if self.multiple { "0" } else { "%outer" }
+        if self.relative { "0" } else { "%outer" }
+    }
+
+    fn offset(self) -> &'static str {
+        if self.relative { "%outer" } else { "0" }
     }
 
     pub(super) fn init(self, out: &mut String) {
@@ -460,7 +474,7 @@ impl SelfLoop {
         let next = c.exit.next as i32;
         // The previous increment was below the sampled u32 limit,
         // so outer + index cannot wrap, even if that limit changed.
-        let position = if self.multiple { "index" } else { "depth" };
+        let position = if self.relative { "index" } else { "depth" };
         let _ = writeln!(
             lx.body,
             "  {me}sp = sub i32 {}, 4
@@ -470,7 +484,7 @@ impl SelfLoop {
   {me}{position} = load i32, ptr %active, align 4",
             args[6]
         );
-        if self.multiple {
+        if self.relative {
             let _ = writeln!(lx.body, "  {me}depth = add nuw i32 {me}index, %outer");
         }
         let _ = writeln!(
@@ -491,6 +505,9 @@ impl SelfLoop {
         args[P_FLAGS as usize] = "0".into();
         if self.multiple {
             let (looped, spill) = (lx.fresh("looped"), lx.fresh("spill"));
+            if !self.relative {
+                let _ = writeln!(lx.body, "  {me}index = sub nuw i32 {me}depth, %outer");
+            }
             let _ = writeln!(
                 lx.body,
                 "  {me}slot = getelementptr i32, ptr %parents, i32 {me}index
@@ -565,11 +582,13 @@ impl SelfLoop {
             let (quick, full) = (lx.fresh("quick"), lx.fresh("full"));
             let _ = writeln!(
                 lx.body,
-                "  {me}addr = getelementptr i32, ptr %continuations, i32 {me}
+                "  {me}idx = sub nuw i32 {me}, {}
+  {me}addr = getelementptr i32, ptr %continuations, i32 {me}idx
   {me}expected = load i32, ptr {me}addr, align 4
   {me}same = icmp eq i32 {me}expected, {pc}
   {me}quick = and i1 {me}same, {me}pending
-  br i1 {me}quick, label %{quick}, label %{full}, !prof !5"
+  br i1 {me}quick, label %{quick}, label %{full}, !prof !5",
+                self.initial()
             );
             lx.label(quick);
             let mut args = x.state.map(|v| lx.val(v)).to_vec();
@@ -643,12 +662,14 @@ impl SelfLoop {
         // The guard and the guest push have already run. Materialize
         // logical depth for the whole child, including an unwind.
         let pc = lx.r.pc;
+        let offset = self.offset();
+        let initial = self.initial();
         lx.label("next_chunk".into());
         lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
         let _ = writeln!(
             lx.body,
             "  %chunk_size = load i32, ptr %active, align 4
-  %chunk_depth = add nuw i32 %outer, %chunk_size
+  %chunk_depth = add nuw i32 {offset}, %chunk_size
   store i32 %chunk_depth, ptr %depth_ptr, align 4, !tbaa !9
   %chunk_res = call i64 @t_{pc:x}(ptr %st, ptr %mem, i32 {pc})
   %chunk_ret = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %chunk_res)
@@ -686,12 +707,13 @@ impl SelfLoop {
   {me}depth = load i32, ptr %active, align 4
   {me} = sub nuw i32 {me}depth, 1
   store i32 {me}, ptr %active, align 4
-  {me}slot = getelementptr i32, ptr %parents, i32 {me}
+  {me}index = sub nuw i32 {me}, {initial}
+  {me}slot = getelementptr i32, ptr %parents, i32 {me}index
   {me}next = load i32, ptr {me}slot, align 4
   {me}match = icmp eq i32 {me}next, {pc}
   br i1 {me}match, label %{found}, label %{redirect}, !prof !5
 {redirect}:
-  {me}more = icmp ne i32 {me}, 0
+  {me}more = icmp ne i32 {me}, {initial}
   br i1 {me}more, label %{retry}, label %{leave}"
         );
         lx.label(leave);
@@ -701,7 +723,7 @@ impl SelfLoop {
         lx.flush_regs(regs);
         let _ = writeln!(
             lx.body,
-            "  {me}actual = add nuw i32 %outer, {me}
+            "  {me}actual = add nuw i32 {offset}, {me}
   store i32 {me}actual, ptr %depth_ptr, align 4, !tbaa !9
   {me}lo = zext i32 {pc} to i64
   {me}result = or i64 {me}lo, {}

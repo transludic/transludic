@@ -4777,6 +4777,8 @@ fn tc_recursive_continuations_vs_interpreter() {
         (4, true),
         (4, false),
     ] {
+        // Exercise the absolute-depth form as well as relative indexing.
+        let repeated = sites == 2 && !live;
         let body = b(move |a| {
             let mut entry = a.create_label();
             let mut base = a.create_label();
@@ -4793,11 +4795,20 @@ fn tc_recursive_continuations_vs_interpreter() {
                     a.cmp(esi, site)?;
                     a.jne(next)?;
                 }
+                let mut repeat = a.create_label();
+                if repeated {
+                    a.nop()?;
+                    a.set_label(&mut repeat)?;
+                }
                 a.call(entry)?;
                 if live {
                     a.adc(eax, 1 << site)?;
                 } else {
                     a.add(eax, 1 << site)?;
+                }
+                if repeated {
+                    a.dec(edi)?;
+                    a.jz(repeat)?;
                 }
                 a.ret()?;
                 if site + 1 < sites {
@@ -4831,6 +4842,7 @@ fn tc_recursive_continuations_vs_interpreter() {
             continue;
         }
         assert!(ll.contains("%continuations = alloca"));
+        assert_eq!(ll.contains("store i32 %outer, ptr %active"), repeated);
         assert_eq!(ll.contains("quick = and i1"), !live);
         assert_eq!(ll.contains("popped = sub nuw i32"), !live);
         let name = format!("tc_recursive_continuations_{sites}_{live}");
@@ -4852,6 +4864,8 @@ fn tc_recursive_continuations_vs_interpreter() {
                     ctx.cpu.regs.eax = u32::MAX - 3;
                     ctx.cpu.regs.ecx = depth;
                     ctx.cpu.regs.edx = skip * 4;
+                    // Repeat once on a normal return, not on redirects.
+                    ctx.cpu.regs.edi = u32::from(skip == 0 && target == DONE);
                     ctx.cpu.regs.ebx = if target == DONE { 0 } else { target };
                 };
                 reset(&mut ctx);
@@ -4877,12 +4891,12 @@ fn tc_recursive_continuations_vs_interpreter() {
 #[test]
 fn tc_multiple_site_recursion() {
     let _serial = crate::tests_exec::serial();
-    for dead in [false, true] {
-        check_recursive_returns(dead);
+    for (dead, repeated) in [(false, false), (true, false), (true, true)] {
+        check_recursive_returns(dead, repeated);
     }
 }
 
-fn check_recursive_returns(dead: bool) {
+fn check_recursive_returns(dead: bool, repeated: bool) {
     let mut r = lower_leaf(
         CODE,
         b(move |a| {
@@ -4897,11 +4911,19 @@ fn check_recursive_returns(dead: bool) {
             a.test(ecx, 1)?;
             a.jz(even)?;
             a.stc()?;
+            let mut repeat = a.create_label();
+            if repeated {
+                a.set_label(&mut repeat)?;
+            }
             a.call(entry)?;
             if dead {
                 a.add(eax, 17)?;
             } else {
                 a.adc(eax, 17)?;
+            }
+            if repeated {
+                a.dec(edi)?;
+                a.jz(repeat)?;
             }
             a.ret()?;
             a.set_label(&mut even)?;
@@ -4939,8 +4961,11 @@ fn check_recursive_returns(dead: bool) {
     let fast = emit(&r);
     assert!(fast.contains("%continuations = alloca"));
     assert_eq!(fast.contains("quick = and i1"), dead);
-    assert!(fast.contains("store i32 0, ptr %active"));
-    assert!(fast.contains("%chunk_depth = add nuw i32 %outer, %chunk_size"));
+    assert_eq!(fast.contains("store i32 0, ptr %active"), !repeated);
+    assert_eq!(
+        fast.contains("%chunk_depth = add nuw i32 %outer, %chunk_size"),
+        !repeated
+    );
     // The return PC must uniquely identify the pending continuation.
     let mut duplicate = r.clone();
     for b in &mut duplicate.blocks {
@@ -4987,6 +5012,7 @@ fn check_recursive_returns(dead: bool) {
                     ctx.cpu.regs.eax = u32::MAX - 3;
                     ctx.cpu.regs.ecx = n;
                     ctx.cpu.regs.edx = redirect;
+                    ctx.cpu.regs.edi = u32::from(redirect == 0);
                     let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
                     (ctx.depth, ctx.unwinding, out(&ctx, pc))
                 };
