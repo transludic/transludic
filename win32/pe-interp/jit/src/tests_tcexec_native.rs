@@ -491,18 +491,23 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
     let mut n = 0;
     while !cases.is_empty() {
         let rest = cases.split_off(cases.len().min(24));
-        crate::tests_tcexec_fns::check_target(
-            &format!("{name}_{n}"),
-            std::mem::replace(&mut cases, rest),
-            runs,
-            &Hooks {
-                prep: &prep,
-                oracle: &oracle,
-            },
-            false,
-            cfg!(target_arch = "x86_64"),
-            |_| {},
-        );
+        let some = std::mem::replace(&mut cases, rest);
+        // The portable lowering, which wasm ships (issue 2872), and the one that uses x86-64's own
+        // instructions.
+        for native_sse in [false, true] {
+            crate::tests_tcexec_fns::check_target(
+                &format!("{name}_{n}{}", if native_sse { "_host" } else { "" }),
+                &some,
+                runs,
+                &Hooks {
+                    prep: &prep,
+                    oracle: &oracle,
+                },
+                false,
+                native_sse,
+                |_| {},
+            );
+        }
         n += 1;
     }
 }
