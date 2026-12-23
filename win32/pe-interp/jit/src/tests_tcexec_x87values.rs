@@ -355,7 +355,8 @@ fn dependent_products_rounded_down() {
 /// products): (1 + 2^-52) * (1 - 2^-52) * 2^-1000 is (1 - 2^-104) * 2^-1000, and its distance
 /// from the nearest double, 2^-1104, is below the smallest subnormal, so an FMA residual is 0:
 /// the pair leaves such products to the runtime. The same at 2^-960 (the residual, 2^-1064, is a
-/// subnormal) goes there too, and at 2^-958 the pair takes it.
+/// subnormal) goes there too. The pair takes the one whose nearest double is 2^-959, its bound,
+/// and the one at 2^-958.
 #[test]
 fn chopped_pair_of_tiny_products() {
     let _pc = pc_scope(true);
@@ -375,6 +376,11 @@ fn chopped_pair_of_tiny_products() {
             0x03ef_ffff_ffff_fffe,
             0x03ef_ffff_ffff_ffff,
             0x03f0_0000_0000_0000,
+        ),
+        (
+            0x03ff_ffff_ffff_fffe,
+            0x03ff_ffff_ffff_ffff,
+            0x0400_0000_0000_0000,
         ),
         (
             0x040f_ffff_ffff_fffe,

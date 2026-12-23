@@ -4,23 +4,26 @@
 //!
 //! The quotient, the remainder and TEST's flags are worked out here (Intel SDM vol. 2A IDIV: the
 //! quotient is cut towards zero and the remainder has the dividend's sign; TEST: SF, ZF and PF
-//! from the result, CF and OF cleared). The flags IDIV itself leaves are undefined in the SDM;
-//! the interpreter keeps SUB's, the compiled code still does too, and the cases that read them
-//! are compared with the interpreter only.
+//! from the result, CF and OF cleared). The flags IDIV itself leaves are undefined in the SDM, and
+//! compiled code may drop them (deusex-web CLAUDE.md, leftover values). So the cases that read the
+//! flags straight after the divide run only where it has an error: the instruction is then undone,
+//! the handler finds SUB's flags (SDM vol. 2B SUB), changes CF and goes on after the divide, and
+//! what the reader sees is worked out here too. AF after TEST is undefined as well, and is taken
+//! out of the word that the function keeps.
 
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::Asm;
 use crate::tests_tcexec::{DivMode, with_div_mode};
-use crate::tests_tcexec_fns::{Hooks, Out, b, check_ir, fun};
+use crate::tests_tcexec_fns::{DATA, Hooks, Out, b, check_ir, fun};
 
 /// What reads the flags between the divide and TEST, or what else the block has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
-    /// PF of before the divide, in the same block and at its end.
+    /// PF as a divide error's handler left it, read in the same block and at its end.
     Setp,
     Jp,
-    /// SF, ZF, PF and CF of before the divide.
+    /// SF, ZF, PF and CF as the handler left them.
     Lahf,
     /// Nothing reads them; the block also has an XMM register, or the x87 stack.
     Xmm,
@@ -51,9 +54,10 @@ fn body(case: Case) -> Asm {
             Case::X87 => a.fadd_2(st0, st0)?,
         }
         a.test(edx, edx)?;
-        // The whole word, in a register as well.
+        // The word in a register as well: CF, PF, ZF, SF, DF and OF. TEST leaves AF undefined.
         a.pushfd()?;
         a.pop(ebp)?;
+        a.and(ebp, 0xcc5)?;
         if case == Case::X87 {
             a.fstp(dword_ptr(esi + 0x40))?;
         }
@@ -92,32 +96,71 @@ fn by_hand(k: usize) -> Option<(u32, u32, u32)> {
     Some((quotient as u32, rest, pf | zf | sf))
 }
 
+/// SUB's flags as LAHF orders them (SF, ZF, 0, AF, 0, PF, 1, CF): what a divide with an error,
+/// which is undone, leaves for its handler.
+fn sub_flags(k: usize) -> u32 {
+    let (x, y) = (MINUEND[k / 4] as u32, SUBTRAHEND[k / 4] as u32);
+    let r = x.wrapping_sub(y);
+    let cf = u32::from(x < y);
+    let pf = u32::from((r as u8).count_ones() % 2 == 0) << 2;
+    // A borrow into bit 4.
+    let af = (x ^ y ^ r) & 0x10;
+    let zf = u32::from(r == 0) << 6;
+    let sf = (r >> 31) << 7;
+    sf | zf | af | pf | 2 | cf
+}
+
 #[test]
 fn flags_across_a_divide() {
     for case in [Case::Setp, Case::Jp, Case::Lahf, Case::Xmm, Case::X87] {
+        let vector = matches!(case, Case::Xmm | Case::X87);
+        // A case that reads the flags after the divide only has the runs with an error.
+        let runs: Vec<usize> = (0..24)
+            .filter(|&k| vector || by_hand(k).is_none())
+            .collect();
+        assert_eq!(runs.len(), if vector { 24 } else { 8 });
+        // DF set in every other row.
+        let df = |k: usize| k / 4 % 2 == 0;
         let calls = with_div_mode(DivMode::Resume, || {
             check_ir(
                 "flags_across_a_divide",
                 vec![fun(&format!("{case:?}"), body(case), vec![])],
-                24,
+                runs.len(),
                 &Hooks {
-                    prep: &|k, ctx| {
+                    prep: &|i, ctx| {
+                        let k = runs[i];
                         let r = &mut ctx.cpu.regs;
                         (r.eax, r.ebx) = (MINUEND[k / 4] as u32, SUBTRAHEND[k / 4] as u32);
                         r.ecx = DIVISOR[k % 4] as u32;
-                        if k & 2 == 0 {
+                        if df(k) {
                             ctx.cpu.flags |= runtime::Flags::DF;
                         }
                     },
-                    oracle: &|_, k, c: &Out, _| {
+                    oracle: &|_, i, c: &Out, _| {
+                        let k = runs[i];
                         let Some((quotient, rest, flags)) = by_hand(k) else {
-                            return Vec::new();
+                            // The handler (tests_tcexec.rs `div_hook`) adds 16 to EBX and changes
+                            // CF; then SETP writes BL, JP passes over the step of EDI, LAHF
+                            // writes AH.
+                            let flags = sub_flags(k) ^ 1;
+                            let pf = flags >> 2 & 1;
+                            let moved = (SUBTRAHEND[k / 4] as u32).wrapping_add(16);
+                            let (got, want) = match case {
+                                Case::Setp => (c.regs[3], (moved & !0xff) | pf),
+                                Case::Jp => (c.regs[5], DATA + 0x100 + (1 - pf)),
+                                // The runtime has no AF (runtime/src/flags.rs): bit 4 is left out.
+                                Case::Lahf => (c.regs[0] >> 8 & 0xef, flags & 0xef),
+                                Case::Xmm | Case::X87 => return Vec::new(),
+                            };
+                            if got == want {
+                                return Vec::new();
+                            }
+                            return vec![format!(
+                                "run {k}: {case:?} after the handler {got:#x}, by hand {want:#x}"
+                            )];
                         };
-                        // Setp writes BL after the divide, Lahf AH: EAX then isn't the quotient's.
-                        let low = if case == Case::Lahf { 0xffff_00ff } else { !0 };
-                        let df = if k & 2 == 0 { DF } else { 0 };
-                        let got = (c.regs[0] & low, c.regs[2], c.regs[7] & 0xcc5);
-                        let want = (quotient & low, rest, flags | df);
+                        let got = (c.regs[0], c.regs[2], c.regs[7]);
+                        let want = (quotient, rest, flags | if df(k) { DF } else { 0 });
                         if got == want {
                             return Vec::new();
                         }
@@ -128,8 +171,10 @@ fn flags_across_a_divide() {
                 },
                 false,
                 |ll| {
-                    let vector = matches!(case, Case::Xmm | Case::X87);
-                    assert_eq!(masked(ll), vector, "{case:?}: {ll}");
+                    // The way past the divide without the flags of before it.
+                    if vector {
+                        assert!(masked(ll), "{case:?}: {ll}");
+                    }
                 },
             );
         });
@@ -149,4 +194,9 @@ fn the_expected_values() {
     assert_eq!(run(2, 1), None);
     assert_eq!(run(5, 1), None);
     assert_eq!(run(1, 0), None);
+    // SUB's flags: 0 - 1 borrows all the way (CF, AF, SF; 0xff has even parity), 1 - 1 is 0 (ZF,
+    // PF), the greatest integer less -1 borrows at the top only, -12 - 4 is -16 (0xf0), 14 - 33 is
+    // -19 (0xed, six bits set), the least integer less 0 is itself.
+    let flags: Vec<u32> = (0..6).map(|row| sub_flags(4 * row)).collect();
+    assert_eq!(flags, [0x97, 0x46, 0x87, 0x86, 0x87, 0x86]);
 }

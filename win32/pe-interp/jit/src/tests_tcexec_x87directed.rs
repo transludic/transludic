@@ -316,13 +316,22 @@ fn directed_products_and_quotients_near_the_bottom() {
                 0x000f_ffff_ffff_ffff,
             ],
         ),
-        // In range of the windows' own residual.
+        // 2^-960: the last binade that the windows leave to the runtime.
         (
             [0x21f0_0000_0000_0001, 0x21f0_0000_0000_0001],
             [
                 0x03f0_0000_0000_0003,
                 0x03f0_0000_0000_0002,
                 0x03f0_0000_0000_0002,
+            ],
+        ),
+        // 2^-958: in range of the windows' own residual.
+        (
+            [0x2200_0000_0000_0001, 0x2200_0000_0000_0001],
+            [
+                0x0410_0000_0000_0003,
+                0x0410_0000_0000_0002,
+                0x0410_0000_0000_0002,
             ],
         ),
     ];
