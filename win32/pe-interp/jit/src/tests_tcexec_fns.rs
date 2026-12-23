@@ -1280,6 +1280,45 @@ fn tc_f80_load() {
     check("tc_f80_load", v, 32);
 }
 
+#[test]
+fn tc_f80_normal_powers() {
+    for exact in [false, true] {
+        let (name, body) =
+            crate::tests_exec::case("f80 exponent boundaries and special values", |a| {
+                a.fld(tword_ptr(esi))?;
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            });
+        let exps = [
+            0, 14401, 14402, 14403, 15371, 15372, 15423, 15424, 15425, 16383, 16446, 17468, 17469,
+            17470, 18491, 18492, 18493, 32766, 32767,
+        ];
+        let mantissas = [0, 1, 1u64 << 63, (1 << 63) + 1025, u64::MAX];
+        check_ir(
+            "tc_f80_normal_powers",
+            vec![fun(&name, body, vec![])],
+            2 * exps.len() * mantissas.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = 8;
+                    let exp = exps[k % exps.len()];
+                    let sign = if k / exps.len() < mantissas.len() {
+                        0
+                    } else {
+                        0x8000
+                    };
+                    ctx.memory
+                        .write::<u64>(DATA, mantissas[k / exps.len() % mantissas.len()]);
+                    ctx.memory.write::<u16>(DATA + 8, exp | sign);
+                },
+                ..Hooks::none()
+            },
+            exact,
+            |ll| assert!(!ll.contains("call double @llvm.powi")),
+        );
+    }
+}
+
 /// fsin, fcos (tc only): the host's libm on loaded doubles and the starting stack.
 #[test]
 fn tc_x87_trig() {

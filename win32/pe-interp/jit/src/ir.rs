@@ -507,7 +507,7 @@ pub enum X87 {
     /// to even (fild m64; Rust's `i64 as f64`).
     PushI64(V, V),
     /// Push the 80-bit value with these mantissa halves and sign|exponent word (fld m80),
-    /// as runtime fpu.rs f80_to_f64 computes it (tc only: it calls llvm.powi).
+    /// as runtime fpu.rs f80_to_f64 computes it (tc only).
     PushF80(V, V, V),
     /// fpatan's first step: st(1) = atan2(st(1), st(0)) by the host's libm, as the
     /// interpreter's f64::atan2 (tc only); the pop follows.

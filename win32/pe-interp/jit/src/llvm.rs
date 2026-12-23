@@ -904,11 +904,52 @@ impl Lx<'_> {
             X87::PushF80(lo, hi, se) => {
                 // f80_to_f64: exponent 0x7fff is inf (mantissa << 1 == 0) or the default NaN; a
                 // zero mantissa is a signed 0; else sign * (mant as f64) * 2^h * 2^(e - h), h
-                // = e / 2, e = exp - 16383 - 63 (two powi steps, as there).
+                // = e / 2, e = exp - 16383 - 63. Clamp the total exponent
+                // to [-2044, 2046] so both factors are normal powers of
+                // two, exactly the same bits as the two powi calls in
+                // that interval. Outside it every nonzero mantissa (in
+                // [1, 2^64] after conversion) still scales to signed zero
+                // or infinity even at the corresponding endpoint.
                 let (lo, hi, se) = (self.val(lo), self.val(hi), self.val(se));
                 let _ = writeln!(
                     self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}m = or i64 {me}h2, {me}l\n  {me}ex = and i32 {se}, 32767\n  {me}sb = and i32 {se}, 32768\n  {me}neg = icmp ne i32 {me}sb, 0\n  {me}sg = select i1 {me}neg, double -1.0, double 1.0\n  {me}e = sub i32 {me}ex, 16446\n  {me}hf = sdiv i32 {me}e, 2\n  {me}hr = sub i32 {me}e, {me}hf\n  {me}mf = uitofp i64 {me}m to double\n  {me}p1 = call double @llvm.powi.f64.i32(double 2.0, i32 {me}hf)\n  {me}p2 = call double @llvm.powi.f64.i32(double 2.0, i32 {me}hr)\n  {me}v0 = fmul double {me}sg, {me}mf\n  {me}v1 = fmul double {me}v0, {me}p1\n  {me}v2 = fmul double {me}v1, {me}p2\n  {me}vb = bitcast double {me}v2 to i64\n  {me}z = icmp eq i64 {me}m, 0\n  {me}zs = select i1 {me}neg, i64 -9223372036854775808, i64 0\n  {me}vz = select i1 {me}z, i64 {me}zs, i64 {me}vb\n  {me}m1 = shl i64 {me}m, 1\n  {me}inf = icmp eq i64 {me}m1, 0\n  {me}is = select i1 {me}neg, i64 -4503599627370496, i64 9218868437227405312\n  {me}iv = select i1 {me}inf, i64 {me}is, i64 9221120237041090560\n  {me}top = icmp eq i32 {me}ex, 32767\n  {me}w = select i1 {me}top, i64 {me}iv, i64 {me}vz"
+                    "  {me}h = zext i32 {hi} to i64
+  {me}h2 = shl i64 {me}h, 32
+  {me}l = zext i32 {lo} to i64
+  {me}m = or i64 {me}h2, {me}l
+  {me}ex = and i32 {se}, 32767
+  {me}sb = and i32 {se}, 32768
+  {me}neg = icmp ne i32 {me}sb, 0
+  {me}sg = select i1 {me}neg, double -1.0, double 1.0
+  {me}raw = sub i32 {me}ex, 16446
+  {me}low = icmp slt i32 {me}raw, -2044
+  {me}lp = select i1 {me}low, i32 -2044, i32 {me}raw
+  {me}high = icmp sgt i32 {me}lp, 2046
+  {me}e = select i1 {me}high, i32 2046, i32 {me}lp
+  {me}hf = sdiv i32 {me}e, 2
+  {me}hr = sub i32 {me}e, {me}hf
+  {me}mf = uitofp i64 {me}m to double
+  {me}biased1 = add i32 {me}hf, 1023
+  {me}exp1 = zext i32 {me}biased1 to i64
+  {me}bits1 = shl i64 {me}exp1, 52
+  {me}p1 = bitcast i64 {me}bits1 to double
+  {me}biased2 = add i32 {me}hr, 1023
+  {me}exp2 = zext i32 {me}biased2 to i64
+  {me}bits2 = shl i64 {me}exp2, 52
+  {me}p2 = bitcast i64 {me}bits2 to double
+  {me}v0 = fmul double {me}sg, {me}mf
+  {me}v1 = fmul double {me}v0, {me}p1
+  {me}v2 = fmul double {me}v1, {me}p2
+  {me}vb = bitcast double {me}v2 to i64
+  {me}z = icmp eq i64 {me}m, 0
+  {me}zs = select i1 {me}neg, i64 -9223372036854775808, i64 0
+  {me}vz = select i1 {me}z, i64 {me}zs, i64 {me}vb
+  {me}m1 = shl i64 {me}m, 1
+  {me}inf = icmp eq i64 {me}m1, 0
+  {me}is = select i1 {me}neg, i64 -4503599627370496, i64 9218868437227405312
+  {me}iv = select i1 {me}inf, i64 {me}is, i64 9221120237041090560
+  {me}top = icmp eq i32 {me}ex, 32767
+  {me}w = select i1 {me}top, i64 {me}iv, i64 {me}vz"
                 );
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
