@@ -247,7 +247,23 @@ impl Lx<'_> {
   {rem} = trunc i64 %{name}r to i32"
         );
         self.ops(b.rem as usize + 1..b.fault, None);
-        self.ops(b.fault + 1..ops.len() - 1, None);
+        // A helper may use the saved high quotient after the second
+        // divide (e.g. to recover the remainder by multiplication). Rewrite
+        // its register reloads too, or the first divide stays live even
+        // though the edge argument below uses the combined result.
+        let mut start = b.fault + 1;
+        for i in start..ops.len() - 1 {
+            if let Op::Select(c, _, x) = ops[i]
+                && c == b.bad
+                && normal(ops, x, &[a.bad]) == a.q
+            {
+                self.ops(start..i, None);
+                let reload = self.val(i as V);
+                let _ = writeln!(self.body, "  {reload} = add i32 %{name}high, 0");
+                start = i + 1;
+            }
+        }
+        self.ops(start..ops.len() - 1, None);
         let args = e
             .args
             .iter()

@@ -1917,6 +1917,7 @@ fn tc_divide_pair_resume() {
                 a.inc(ecx)?;
             }
             a.div(ecx)?;
+            a.imul_2(ebx, ecx)?;
             a.set_label(&mut done)?;
             a.ret()
         })
@@ -1939,7 +1940,15 @@ fn tc_divide_pair_resume() {
                     ..Hooks::none()
                 },
                 false,
-                |ll| assert_eq!(ll.contains("wide"), !changed),
+                |ll| {
+                    assert_eq!(ll.contains("wide"), !changed);
+                    if !changed {
+                        assert!(
+                            ll.lines()
+                                .any(|l| l.contains("fast = add i32 %") && l.ends_with("high, 0"))
+                        );
+                    }
+                },
             );
         });
         assert!(calls > 0, "zero divisor did not reach the handler");
@@ -5019,7 +5028,16 @@ fn tc_sbb_carry() {
         })
         .collect();
     let values = [
-        0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 0x7fff, 0x8000, 0x80, 0xff, 0xff01,
+        0,
+        1,
+        u32::MAX,
+        0x8000_0000,
+        0x7fff_ffff,
+        0x7fff,
+        0x8000,
+        0x80,
+        0xff,
+        0xff01,
     ];
     check_ir(
         "tc_sbb_carry",
