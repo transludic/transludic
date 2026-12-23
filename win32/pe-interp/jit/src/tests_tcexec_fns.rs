@@ -12051,7 +12051,7 @@ fn tc_x87_fraction_leaf() {
     }
 }
 
-fn nearest_integer_helper(residual: i32) -> Asm {
+fn nearest_integer_helper(residual: i32, integer: i32) -> Asm {
     b(move |a| {
         let mut check = a.create_label();
         let mut positive = a.create_label();
@@ -12063,10 +12063,10 @@ fn nearest_integer_helper(residual: i32) -> Asm {
         a.and(esp, -16)?;
         a.fld(st0)?;
         a.fst(dword_ptr(esp + 24))?;
-        a.fistp(qword_ptr(esp + 16))?;
-        a.fild(qword_ptr(esp + 16))?;
+        a.fistp(qword_ptr(esp + integer))?;
+        a.fild(qword_ptr(esp + integer))?;
         a.mov(edx, dword_ptr(esp + 24))?;
-        a.mov(eax, dword_ptr(esp + 16))?;
+        a.mov(eax, dword_ptr(esp + integer))?;
         a.test(eax, eax)?;
         a.je(check)?;
         a.set_label(&mut subtract)?;
@@ -12078,7 +12078,7 @@ fn nearest_integer_helper(residual: i32) -> Asm {
         a.xor(ecx, i32::MIN)?;
         a.add(ecx, i32::MAX)?;
         a.adc(eax, 0)?;
-        a.mov(edx, dword_ptr(esp + 20))?;
+        a.mov(edx, dword_ptr(esp + (integer + 4)))?;
         a.adc(edx, 0)?;
         a.jmp(leave)?;
         a.set_label(&mut positive)?;
@@ -12086,11 +12086,11 @@ fn nearest_integer_helper(residual: i32) -> Asm {
         a.mov(ecx, dword_ptr(esp + residual))?;
         a.add(ecx, i32::MAX)?;
         a.sbb(eax, 0)?;
-        a.mov(edx, dword_ptr(esp + 20))?;
+        a.mov(edx, dword_ptr(esp + (integer + 4)))?;
         a.sbb(edx, 0)?;
         a.jmp(leave)?;
         a.set_label(&mut check)?;
-        a.mov(edx, dword_ptr(esp + 20))?;
+        a.mov(edx, dword_ptr(esp + (integer + 4)))?;
         a.test(edx, i32::MAX)?;
         a.jne(subtract)?;
         a.fstp(dword_ptr(esp + 24))?;
@@ -12129,7 +12129,7 @@ fn tc_nearest_integer_helper() {
             a.ret()
         }),
     );
-    let helper = install_leaf(&mut ctx, HELPER, nearest_integer_helper(0));
+    let helper = install_leaf(&mut ctx, HELPER, nearest_integer_helper(0, 16));
     let regions = [caller, helper];
     let emit = |rs: &[ir::Region]| {
         let by_pc = rs.iter().map(|r| (r.pc, r)).collect();
@@ -12147,6 +12147,15 @@ fn tc_nearest_integer_helper() {
     assert!(!portable.contains(marker));
     let native = native.unwrap();
     assert_eq!(native.matches(marker).count(), 1);
+    // A misaligned integer must keep both guest dword stores even in
+    // the serial helper. The final register values remain provable.
+    assert!(native.contains("fist, ptr"));
+    assert!(!portable.contains("fist, ptr"));
+    let mut misaligned = regions.clone();
+    misaligned[1] = lower_leaf(HELPER, nearest_integer_helper(0, 15));
+    let shifted = emit(&misaligned).1.unwrap();
+    assert!(shifted.contains(marker));
+    assert!(!shifted.contains("fist, ptr"));
     // Each arm of the correction, the high-word guard, and its
     // dominating store are independent parts of the proof.
     for i in [0, 2, 3, 4] {
@@ -12190,7 +12199,7 @@ fn tc_nearest_integer_helper() {
     assert!(!emit(&changed).1.unwrap().contains(marker));
     // Even a one-byte overlap with the saved high word invalidates the proof.
     let mut overlap = regions.clone();
-    overlap[1] = lower_leaf(HELPER, nearest_integer_helper(17));
+    overlap[1] = lower_leaf(HELPER, nearest_integer_helper(17, 16));
     assert!(!emit(&overlap).1.unwrap().contains(marker));
     if !cfg!(target_arch = "x86_64") {
         return;
@@ -12209,6 +12218,26 @@ fn tc_nearest_integer_helper() {
     ) else {
         return;
     };
+    // With an unaligned host base an aligned guest store could straddle
+    // a host page. Run against the same allocation shifted by one byte.
+    init(&mut ctx, 0);
+    ctx.cpu.regs.ebx = 1;
+    ctx.cpu.fpu.control = 0x027f;
+    ctx.memory.write::<u32>(STACK + 1, DONE);
+    ctx.memory.write::<f64>(DATA + 1, -3.75);
+    ctx.memory.write::<f64>(DATA + 9, 0.5);
+    ctx.memory.write::<f64>(DATA + 17, 9.75);
+    let mem = ctx.memory.base_ptr();
+    let st =
+        unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
+    unsafe {
+        *m.parallel = 0;
+        *m.spins = 0;
+        assert_eq!(m.fns[0](st, mem.add(1), CODE) as u32, DONE);
+        assert_eq!(*m.spins, 0);
+    }
+    assert_eq!(ctx.cpu.regs.eax, 9);
+    assert_eq!(ctx.memory.read::<i64>(ctx.cpu.regs.edi + 1), -3);
     let limit = (1u64 << 63) as f64;
     let carry = (1u64 << 32) as f64;
     for (i, x) in [
@@ -12377,7 +12406,11 @@ fn tc_x87_aligned_leaf_frame() {
         assert!(!ordered.contains("!alias.scope"));
         assert!(ordered.contains("load volatile i32") && ordered.contains("store volatile i32"));
         assert!(ir.contains("!alias.scope") && ir.contains("!noalias"));
-        assert!(ir.contains("lo, i64 4"));
+        if ir.contains("%aligned_host") {
+            assert!(ir.contains("fist, ptr") && !ordered.contains("fist, ptr"));
+        } else {
+            assert!(ir.contains("lo, i64 4"));
+        }
         let Some(m) = load(
             ir,
             &stubs(&BTreeSet::new()),

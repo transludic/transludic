@@ -516,6 +516,44 @@ impl Aligned {
         Some((plan, scope))
     }
 
+    /// Adjacent halves of an aligned FIST m64 in the same straight-line
+    /// range. The serial caller also checked the host base, so neither the
+    /// guest nor the host can fault on just one of the two dwords.
+    pub(super) fn paired_fist(self, ops: &[Op], bi: usize, v: usize) -> Option<V> {
+        if bi != self.entry {
+            return None;
+        }
+        let [
+            Op::X87(X87::St0I64Lo),
+            Op::X87(X87::St0I64Hi),
+            Op::Store {
+                size: 4,
+                addr,
+                val: lo,
+            },
+            Op::Const(4),
+            Op::Bin(Bin::Add, base, step),
+            Op::Store {
+                size: 4,
+                addr: upper,
+                val: hi,
+            },
+        ] = ops.get(v.checked_sub(2)?..v + 4)?
+        else {
+            return None;
+        };
+        let (root, offset) = base_offset(ops, *addr);
+        (root == self.base
+            && offset & 7 == 0
+            && (0..=self.bytes - 8).contains(&offset)
+            && base == addr
+            && *step as usize == v + 1
+            && *upper as usize == v + 2
+            && *lo as usize == v - 2
+            && *hi as usize == v - 1)
+            .then_some(*hi)
+    }
+
     fn alias(&self, ops: &[Op], bi: usize, addr: V, width: u8, scope: StackScope) -> String {
         let (base, off) = base_offset(ops, addr);
         let saved = if bi == self.entry {

@@ -1090,7 +1090,7 @@ impl Fixed {
         !self.extrema.is_empty() || self.nested_dot.is_some()
     }
 
-    pub(super) fn guard(&self, aligned_leaf: bool) -> String {
+    pub(super) fn guard(&self, aligned_leaf: bool, native_sse: bool) -> String {
         if self.serial_only() || aligned_leaf {
             let kind = if aligned_leaf {
                 "aligned"
@@ -1099,8 +1099,20 @@ impl Fixed {
             } else {
                 "ext"
             };
+            // A native private leaf may join two dword stores at an
+            // eight-byte guest alignment. Check the host base once too.
+            let ready = if aligned_leaf && native_sse {
+                "%aligned_host = ptrtoint ptr %mem to i64
+  %aligned_bits = and i64 %aligned_host, 7
+  %aligned_base = icmp eq i64 %aligned_bits, 0
+  %aligned_ready = and i1 %aligned_empty, %aligned_base
+  %valid_top = and i1 %aligned_serial, %aligned_ready"
+                    .to_owned()
+            } else {
+                format!("%valid_top = and i1 %{kind}_serial, %{kind}_empty")
+            };
             return format!(
-                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %{kind}_serial, %{kind}_empty"
+                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  {ready}"
             );
         }
         if !self.relative() {

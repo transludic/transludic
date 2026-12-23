@@ -1686,6 +1686,7 @@ impl Lx<'_> {
         let mut merged_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
+        let mut fist_high = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
             let op = &b.ops[v];
@@ -2241,11 +2242,30 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  {me} = {e} {t} {me}l to i32");
                     }
                 }
+                Op::Store { .. } if fist_high == Some(v) => {}
                 Op::Store { size, addr, val } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    if self.native_sse
+                        && vol.is_empty()
+                        && let Some((frame, _)) = self.aligned
+                        && let Some(hi) = frame.paired_fist(&b.ops[..end], self.bi, v)
+                    {
+                        let alias = self.stack_alias(*addr, 8);
+                        let hi = self.val(hi);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}low = zext i32 {x} to i64
+  {me}high = zext i32 {hi} to i64
+  {me}shift = shl i64 {me}high, 32
+  {me}fist = or i64 {me}low, {me}shift
+  store i64 {me}fist, ptr {p}, align 8, !tbaa !4{alias}"
+                        );
+                        fist_high = Some(v + 3);
+                        continue;
+                    }
                     let alias = self.stack_alias(*addr, *size);
                     if *size == 4 {
                         let _ = writeln!(
@@ -5076,7 +5096,10 @@ fn emit_with<'a>(
         // in (as llvm_x87.rs window and x87_pc) must be PC 53/64 with RC nearest.
         let b = plan.entry;
         let pc = r.pc as i32;
-        let guard = plan.guard(links.aligned_leaf.is_some_and(|leaf| leaf != r.pc));
+        let guard = plan.guard(
+            links.aligned_leaf.is_some_and(|leaf| leaf != r.pc),
+            native_sse,
+        );
         let control = if plan.comparison || plan.transfer_call {
             "  %fixed = and i1 %primary, %valid_top".into()
         } else {
