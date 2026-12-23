@@ -34,14 +34,16 @@ static COPIES: Mutex<Vec<CodeCopy>> = Mutex::new(Vec::new());
 struct CodePages {
     /// The function table the bitmap describes (a program has one).
     table: usize,
-    bits: Box<[u64]>,
+    bits: Box<[u64; PAGE_WORDS]>,
 }
 
+const PAGE_WORDS: usize = (1 << 20) / 64;
 static CODE_PAGES: OnceLock<CodePages> = OnceLock::new();
 
 impl CodePages {
     fn new(funcs: &[(u32, FuncFn)]) -> Self {
-        let mut bits = vec![0u64; 1 << 14].into_boxed_slice();
+        let mut bits: Box<[u64; PAGE_WORDS]> =
+            vec![0; PAGE_WORDS].into_boxed_slice().try_into().unwrap();
         for &(addr, _) in funcs {
             let page = (addr >> 12) as usize;
             bits[page / 64] |= 1 << (page % 64);
@@ -89,12 +91,18 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
 /// stale (issue 905). It is kept but compared again at its next dispatch (copied_code), which
 /// hands it to the interpreter if its bytes no longer match the original's: a program that
 /// patches an address into copied code (rep movsd of a few bytes) keeps running.
+#[inline]
 fn recheck(dst: u32, len: u32) {
     let end = dst.wrapping_add(len);
     if len == 0 || end <= SPAN_LO.load(Ordering::Acquire) || dst >= SPAN_HI.load(Ordering::Acquire)
     {
         return;
     }
+    recheck_overlaps(dst, end);
+}
+
+#[cold]
+fn recheck_overlaps(dst: u32, end: u32) {
     let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     for c in copies.iter_mut() {
         if dst < c.dst.wrapping_add(c.len) && c.dst < end {
@@ -145,13 +153,26 @@ impl Context {
         if len == 0 {
             return;
         }
-        let pages = CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
-        let code = !(pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src))
-            && self
-                .funcs
-                .binary_search_by_key(&src, |(addr, _)| *addr)
-                .is_ok();
-        if code {
+        if let Some(pages) = CODE_PAGES.get()
+            && pages.table == self.funcs.as_ptr() as usize
+            && !pages.has_code(src)
+        {
+            recheck(dst, len);
+            return;
+        }
+        self.note_possible_code(dst, len, src);
+    }
+
+    // Keep the lookup, log arguments and copy record out of the common
+    // data-copy path. A page containing code can still hold ordinary data.
+    #[cold]
+    fn note_possible_code(&self, dst: u32, len: u32, src: u32) {
+        CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
+        if self
+            .funcs
+            .binary_search_by_key(&src, |(addr, _)| *addr)
+            .is_ok()
+        {
             log::info!("code at {src:#x} copied to {dst:#x} ({len} bytes)");
             record(dst, len, src);
         } else {
@@ -199,16 +220,34 @@ mod tests {
         assert_eq!(checked(0x7200_0000), Some(true), "0 bytes: untouched");
         ctx.note_copy(0x7300_0000, 64, 0x1234);
         assert_eq!(checked(0x7200_0000), Some(true), "elsewhere: untouched");
+
+        // A second context copying up to the boundary must leave the cached
+        // validation intact. A one-byte overlap invalidates it.
+        std::thread::spawn(move || {
+            let other = crate::test_context();
+            other.note_copy(0x71ff_fffc, 4, 0x2000);
+            assert_eq!(checked(0x7200_0000), Some(true));
+            other.note_copy(0x71ff_fffd, 4, 0x2000);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(checked(0x7200_0000), Some(false));
     }
 
     #[test]
     fn code_pages() {
-        let funcs: &[(u32, FuncFn)] = &[(0x401000, f), (0x401ff0, f), (0x1062_0dc0, f)];
+        let funcs: &[(u32, FuncFn)] = &[
+            (0x401000, f),
+            (0x401ff0, f),
+            (0x1062_0dc0, f),
+            (u32::MAX, f),
+        ];
         let pages = CodePages::new(funcs);
         for a in [0x401000, 0x401fff, 0x1062_0000, 0x1062_0dc0, 0x1062_0fff] {
             assert!(pages.has_code(a), "{a:#x}");
         }
-        for a in [0, 0x400fff, 0x402000, 0x1062_1000, 0xffff_f000] {
+        assert!(pages.has_code(0xffff_f000));
+        for a in [0, 0x400fff, 0x402000, 0x1062_1000, 0xffff_efff] {
             assert!(!pages.has_code(a), "{a:#x}");
         }
     }

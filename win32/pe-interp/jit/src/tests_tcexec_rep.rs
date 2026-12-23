@@ -350,6 +350,22 @@ fn tc_rep_movs_code_copy() {
             0,
         ),
         (
+            case("first dword overwritten from a data page", move |a| {
+                copy(a, SRC)?;
+                a.call(ebp)?;
+                a.mov(edx, eax)?;
+                a.mov(esi, DATA)?;
+                a.mov(edi, ebp)?;
+                a.mov(ecx, 1)?;
+                a.rep().movsd()?;
+                a.call(ebp)?;
+                a.ret()
+            }),
+            0x1144,
+            Some(0x1111),
+            1,
+        ),
+        (
             case("copied over", move |a| {
                 copy(a, SRC)?;
                 a.call(ebp)?;
@@ -365,7 +381,11 @@ fn tc_rep_movs_code_copy() {
     ];
     for (n, ((name, body), eax_want, edx_want, runs)) in cases.into_iter().enumerate() {
         let prep = |k: usize, ctx: &mut Context| {
-            for (at, code) in [(SRC, returns(0x11)), (OTHER, returns(0x33))] {
+            for (at, code) in [
+                (SRC, returns(0x11)),
+                (OTHER, returns(0x33)),
+                (DATA, returns(0x44)),
+            ] {
                 for (o, b) in code.iter().enumerate() {
                     ctx.memory.write::<u8>(at + o as u32, *b);
                 }
