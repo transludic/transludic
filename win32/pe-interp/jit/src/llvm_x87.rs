@@ -752,6 +752,9 @@ impl Window {
                     | X87::Com(FSrc::St(_) | FSrc::F32(_) | FSrc::Mem64(_)),
                 ) => (),
                 Op::X87(X87::PushI32(_)) if !stored => (),
+                // These operations only change a sign bit. They preserve
+                // the significant width used by the PC24 product proof.
+                Op::X87(X87::Un(FUn::Chs | FUn::Abs)) if !whole => (),
                 Op::X87(X87::Arith(
                     FOp::Add | FOp::Sub | FOp::SubR | FOp::Mul | FOp::Div | FOp::DivR,
                     _,

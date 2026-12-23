@@ -2076,6 +2076,56 @@ fn tc_x87_directed_double_memory() {
 }
 
 #[test]
+fn tc_x87_directed_signs() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let (name, body) = case("sign operations in a directed product", |a| {
+        a.fchs()?;
+        a.fmul(dword_ptr(esi))?;
+        a.fabs()?;
+        a.fsub(dword_ptr(esi + 4))?;
+        a.ret()
+    });
+    let modes = [0x0a7f, 0x0e7f, 0x087f, 0x0c7f, 0x067f, 0x027f];
+    let values = [
+        -0.0,
+        0.5,
+        -1.5,
+        1.0 + f64::EPSILON,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0123),
+    ];
+    check_ir(
+        "tc_x87_directed_signs",
+        vec![fun(&name, body, vec![])],
+        modes.len() * values.len(),
+        &Hooks {
+            prep: &|i, ctx| {
+                let f = &mut ctx.cpu.fpu;
+                f.control = modes[i / values.len()];
+                f.st_top = 7;
+                f.st[7] = values[i % values.len()];
+                ctx.memory.write::<f32>(DATA, -1.1);
+                ctx.memory.write::<f32>(DATA + 4, 0.1);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (_, body) = ll.split_once("double:\n").unwrap();
+            let (wide, body) = body.split_once("single:\n").unwrap();
+            let (single, _) = body.split_once("general:\n").unwrap();
+            for path in [wide, single] {
+                assert!(path.contains("r = fneg double"));
+                assert!(path.contains("r = call double @llvm.fabs.f64"));
+            }
+        },
+    );
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.
