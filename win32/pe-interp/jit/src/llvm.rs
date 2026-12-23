@@ -224,6 +224,34 @@ struct Lx<'a> {
     scratch: usize,
 }
 
+/// F32ToI32[Near] on its own saturates and maps NaNs to zero. A native
+/// conversion instead produces INT_MIN for all invalid inputs. Only fold
+/// the complete x86 idiom from Fe::cvt when no other use observes the
+/// intermediate saturating result.
+fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
+    let mut selected = None;
+    for (i, op) in ops.iter().enumerate().skip(index + 1) {
+        if let Op::Select(c, value, fallback) = *op
+            && value as usize == index
+            && matches!(ops[fallback as usize], Op::Const(0x8000_0000))
+            && let Op::Bin(Bin::LtU, mag, limit) = ops[c as usize]
+            && matches!(ops[limit as usize], Op::Const(0x4f00_0000))
+            && let Op::Bin(Bin::And, source, mask) = ops[mag as usize]
+            && source == x
+            && matches!(ops[mask as usize], Op::Const(0x7fff_ffff))
+        {
+            selected = Some(i);
+            continue;
+        }
+        let mut observed = false;
+        x87win::inputs(op, |v| observed |= v as usize == index);
+        if observed {
+            return None;
+        }
+    }
+    selected
+}
+
 impl Lx<'_> {
     fn val(&self, v: V) -> String {
         self.val_at(self.bi, v)
@@ -1323,6 +1351,7 @@ impl Lx<'_> {
         let start = range.start;
         let end = range.end;
         let mut merged_until = 0;
+        let mut converted = None;
         for v in range {
             let op = &b.ops[v];
             if v < merged_until && matches!(op, Op::Select(..)) {
@@ -1473,19 +1502,38 @@ impl Lx<'_> {
                         "  {me}c = icmp eq i32 {x}, 0\n  {me} = zext i1 {me}c to i32"
                     );
                 }
-                Op::F32ToI32(x) => {
-                    let x = self.val(*x);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
-                    );
-                }
-                Op::F32ToI32Near(x) => {
-                    let x = self.val(*x);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}f = bitcast i32 {x} to float\n  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
-                    );
+                Op::F32ToI32(x) | Op::F32ToI32Near(x) => {
+                    if self.native_sse
+                        && let Some(i) = indefinite_use(&b.ops, v, *x)
+                    {
+                        converted = Some(i);
+                        // cvttss2si, cvtss2si themselves: the host's MXCSR is never changed, so
+                        // the second rounds to nearest even, and both give the integer indefinite
+                        // for a NaN or a value out of range. The same bits as the portable forms
+                        // below for every input the front end's range select lets through.
+                        let t = if matches!(op, Op::F32ToI32(_)) {
+                            "t"
+                        } else {
+                            ""
+                        };
+                        let x = self.val(*x);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = bitcast i32 {x} to float\n  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
+                        );
+                    } else if matches!(op, Op::F32ToI32(_)) {
+                        let x = self.val(*x);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
+                        );
+                    } else {
+                        let x = self.val(*x);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = bitcast i32 {x} to float\n  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
+                        );
+                    }
                 }
                 Op::Count(n) => {
                     // The runtime's counters (ircount.rs): [inline, helper, ..].
@@ -1611,6 +1659,9 @@ impl Lx<'_> {
                     None => self.x87(x, &me),
                 },
                 Op::Sd(x) => self.sd(x, &me),
+                Op::Select(_, a, _) if converted == Some(v) => {
+                    let _ = writeln!(self.body, "  {me} = add i32 {}, 0", self.val(*a));
+                }
                 Op::Select(c, a, bb) => {
                     let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
                     let _ = writeln!(
@@ -2772,7 +2823,13 @@ pub fn module_tc_linked(
                 use X87::*;
                 matches!(op, Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
             });
-    let native = (fist || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
+    // cvt(t)ss2si, cvt(t)ps2dq and cvt(t)ps2pi: the instructions themselves on x86-64.
+    let cvt = regions
+        .iter()
+        .flat_map(|r| &r.blocks)
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::F32ToI32(_) | Op::F32ToI32Near(_)));
+    let native = (fist || cvt || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
         .then(|| emit(true));
     (ll, native)
 }
@@ -2883,6 +2940,12 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.x86.sse2.cvttsd2si64(") {
         s += "declare i64 @llvm.x86.sse2.cvttsd2si64(<2 x double>)\n";
+    }
+    if s.contains("@llvm.x86.sse.cvttss2si(") {
+        s += "declare i32 @llvm.x86.sse.cvttss2si(<4 x float>)\n";
+    }
+    if s.contains("@llvm.x86.sse.cvtss2si(") {
+        s += "declare i32 @llvm.x86.sse.cvtss2si(<4 x float>)\n";
     }
     if s.contains("@llvm.x86.sse2.cvtsd2si(") {
         s += "declare i32 @llvm.x86.sse2.cvtsd2si(<2 x double>)\n";

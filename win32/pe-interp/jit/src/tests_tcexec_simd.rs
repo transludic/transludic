@@ -798,8 +798,147 @@ fn tc_mixed_xmm_locals() {
                 // The registers' own allocation, never passed to a call; an outlined window
                 // that uses them gets the CPU's.
                 assert!(ll.contains("%vx = alloca [128 x i8]"));
-                assert!(!ll.lines().any(|s| s.contains("call ") && s.contains("ptr %vx")));
+                assert!(
+                    !ll.lines()
+                        .any(|s| s.contains("call ") && s.contains("ptr %vx"))
+                );
                 assert!(ll.contains("ptr %vst, ptr %xmmb"));
+            },
+        );
+    }
+}
+
+/// Singles at the conversions' edges: ties (to even), the largest below 2^31, 2^31, -2^31
+/// (itself the integer indefinite), just below it, the largest with a fraction, NaNs,
+/// infinities, a denormal, -0.
+const CVT32: [u32; 24] = [
+    0x3f00_0000, // 0.5
+    0xbf00_0000, // -0.5
+    0x3fc0_0000, // 1.5
+    0x4020_0000, // 2.5
+    0xc020_0000, // -2.5
+    0x4060_0000, // 3.5
+    0x3eff_ffff, // just below 0.5
+    0x3f00_0001, // just above 0.5
+    0x4eff_ffff, // 2^31 - 128
+    0x4f00_0000, // 2^31
+    0xcf00_0000, // -2^31
+    0xcf00_0001, // -2^31 - 256
+    0x4aff_ffff, // 8388607.5
+    0x4b7f_ffff, // 16777215
+    0x7f80_0000,
+    0xff80_0000,
+    0x7fc0_0000,
+    0x7f80_0005,
+    0xffc0_0002,
+    0x0000_0001,
+    0x8000_0000,
+    0x5f00_0000, // 2^63
+    0xc0a0_0000, // -5
+    0x42f6_e979, // 123.456
+];
+
+/// cvtss2si, cvttss2si, cvtps2dq, cvttps2dq, cvtps2pi, cvttps2pi over CVT32 (the harness's
+/// own singles in the registers besides).
+fn cvt_cases() -> Vec<Fun> {
+    let put = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        for (k, v) in CVT32.iter().enumerate() {
+            a.mov(dword_ptr(edi + 4 * k as u32), *v)?;
+        }
+        Ok(())
+    };
+    let mut v = Vec::new();
+    for near in [true, false] {
+        v.push(fun(
+            if near { "cvtss2si" } else { "cvttss2si" },
+            Box::new(move |a| {
+                put(a)?;
+                for k in 0..CVT32.len() as u32 {
+                    let m = dword_ptr(edi + 4 * k);
+                    if near {
+                        a.cvtss2si(eax, m)?;
+                    } else {
+                        a.cvttss2si(eax, m)?;
+                    }
+                    a.mov(dword_ptr(edi + 0x80 + 4 * k), eax)?;
+                }
+                if near {
+                    a.cvtss2si(ebx, xmm3)?;
+                    a.cvtss2si(edx, xmm5)?;
+                } else {
+                    a.cvttss2si(ebx, xmm3)?;
+                    a.cvttss2si(edx, xmm5)?;
+                }
+                a.ret()
+            }),
+            vec![],
+        ));
+        v.push(fun(
+            if near { "cvtps2dq" } else { "cvttps2dq" },
+            Box::new(move |a| {
+                put(a)?;
+                for k in 0..CVT32.len() as u32 / 4 {
+                    let m = xmmword_ptr(edi + 16 * k);
+                    if near {
+                        a.cvtps2dq(xmm0, m)?;
+                    } else {
+                        a.cvttps2dq(xmm0, m)?;
+                    }
+                    a.movups(xmmword_ptr(edi + 0x80 + 16 * k), xmm0)?;
+                }
+                if near {
+                    a.cvtps2dq(xmm1, xmm2)?;
+                    a.cvtps2dq(xmm4, xmm4)?;
+                } else {
+                    a.cvttps2dq(xmm1, xmm2)?;
+                    a.cvttps2dq(xmm4, xmm4)?;
+                }
+                a.ret()
+            }),
+            vec![],
+        ));
+        v.push(fun(
+            if near { "cvtps2pi" } else { "cvttps2pi" },
+            Box::new(move |a| {
+                put(a)?;
+                for k in 0..CVT32.len() as u32 / 2 {
+                    let m = qword_ptr(edi + 8 * k);
+                    if near {
+                        a.cvtps2pi(mm0, m)?;
+                    } else {
+                        a.cvttps2pi(mm0, m)?;
+                    }
+                    a.movq(qword_ptr(edi + 0x80 + 8 * k), mm0)?;
+                }
+                if near {
+                    a.cvtps2pi(mm1, xmm6)?;
+                } else {
+                    a.cvttps2pi(mm1, xmm6)?;
+                }
+                a.ret()
+            }),
+            vec![],
+        ));
+    }
+    v
+}
+
+#[test]
+fn tc_simd_cvt_native() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        check_target(
+            "tc_simd_cvt_native",
+            cvt_cases(),
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| {
+                // The instructions themselves on x86-64; no libm rounding call either way
+                // there.
+                assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvtss2si("), native);
+                assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvttss2si("), native);
+                assert_eq!(ll.contains("@llvm.roundeven.f64(double %"), !native);
             },
         );
     }

@@ -3859,6 +3859,87 @@ fn lower_leaf(pc: u32, body: Asm) -> ir::Region {
     r
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_simd_cvt_saturating_use() {
+    let _serial = crate::tests_exec::serial();
+    use ir::{Bin, Exit, Op, Target};
+    // A valid region can observe both the saturating intermediate and
+    // the x86 result. The range select must not affect either other use.
+    for near in [false, true] {
+        let mut ops: Vec<_> = (0..ir::NP as u32).map(Op::Param).collect();
+        let t = ops.len() as u32;
+        ops.extend([
+            if near {
+                Op::F32ToI32Near(0)
+            } else {
+                Op::F32ToI32(0)
+            },
+            Op::Const(0x7fff_ffff),
+            Op::Bin(Bin::And, 0, t + 1),
+            Op::Const(0x4f00_0000),
+            Op::Bin(Bin::LtU, t + 2, t + 3),
+            Op::Const(0x8000_0000),
+            Op::Select(t + 4, t, t + 5),
+            Op::Const(DONE),
+        ]);
+        let mut state = std::array::from_fn(|k| k as u32);
+        state[1] = t;
+        state[2] = t + 6;
+        ops.push(Op::Br(Target::Out(Exit {
+            kind: ir::EXIT_RET,
+            at: CODE,
+            count: 1,
+            pc: t + 7,
+            frame: 0,
+            next: 0,
+            state,
+        })));
+        let r = ir::Region {
+            pc: CODE,
+            blocks: vec![ir::Block { pc: CODE, ops }],
+            frames: vec![vec![]],
+            entries: vec![(CODE, 0)],
+            ..Default::default()
+        };
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        let ll = llvm::module_tc_target(&[&r], &|_| None, false, true);
+        assert!(!ll.contains("call i32 @llvm.x86.sse.cvt"));
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_simd_cvt_saturating_use",
+            &[CODE],
+        ) else {
+            return;
+        };
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for v in [
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+            2147483648.0,
+            -2147483648.0,
+            1.5,
+            -2.5,
+        ] {
+            ctx.cpu.regs.eax = v.to_bits();
+            let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+            let sat = if near { v.round_ties_even() } else { v } as i32;
+            let x86 = if v.abs() < 2147483648.0 {
+                sat
+            } else {
+                i32::MIN
+            };
+            assert_eq!(
+                (pc, ctx.cpu.regs.ecx, ctx.cpu.regs.edx),
+                (DONE, sat as u32, x86 as u32)
+            );
+        }
+    }
+}
+
 #[test]
 fn tc_inline_leaf() {
     let _serial = crate::tests_exec::serial();
