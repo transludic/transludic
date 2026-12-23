@@ -1711,10 +1711,13 @@ fn check_inline_divide_pair(looped: bool) {
         let code = assemble(&body, pc, "tc_inline_divide_pair");
         let blocks = blocks_of(&code, pc, &[]);
         let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
-        front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0
+        (
+            front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0,
+            code,
+        )
     };
     const TARGET: u32 = CODE + SPAN;
-    let caller = lower(
+    let (caller, caller_code) = lower(
         CODE,
         b(move |a| {
             let mut again = a.create_label();
@@ -1735,7 +1738,7 @@ fn check_inline_divide_pair(looped: bool) {
             a.ret()
         }),
     );
-    let mut helper = lower(
+    let (mut helper, helper_code) = lower(
         TARGET,
         b(|a| {
             let mut done = a.create_label();
@@ -1760,9 +1763,16 @@ fn check_inline_divide_pair(looped: bool) {
         .0
     };
     let ll = emit(&helper);
-    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1200(ptr %st, ptr %leaf_regs,"));
+    assert!(ll.contains("call i64 @t_1200(ptr %st, ptr %leaf_regs,"));
     assert!(ll.contains("q = udiv i64 %b"));
     assert!(ll.contains("call i32 @tcir_finish("));
+    // FS and the selectors occupy gaps in the CPU's register layout.
+    // A GPR-only private frame has no values at those offsets.
+    let mut segmented = helper.clone();
+    let tail = &mut segmented.blocks.last_mut().unwrap().ops;
+    tail.insert(tail.len() - 1, ir::Op::LoadState(ir::S_FS));
+    assert!(emit(&segmented).contains("define internal i64 @t_1200(ptr %st, ptr %mem,"));
     helper.split = true;
     assert!(emit(&helper).contains("call i32 @tcc_1200("));
     let Some(m) = load(
@@ -1774,6 +1784,11 @@ fn check_inline_divide_pair(looped: bool) {
         return;
     };
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for (pc, code) in [(CODE, caller_code), (TARGET, helper_code)] {
+        for (k, byte) in code.into_iter().enumerate() {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
     for (mode, d, limit, want, calls) in [
         (DivMode::Default, 3, 4, DONE, 0),
         (DivMode::Resume, 0, 4, DONE, 4),
@@ -1781,13 +1796,14 @@ fn check_inline_divide_pair(looped: bool) {
         (DivMode::Default, 0, 3, TARGET, 0),
     ] {
         unsafe { *m.limit = limit };
-        ctx.depth = 3;
-        ctx.unwinding = false;
-        ctx.cpu.regs.esp = STACK;
-        ctx.cpu.regs.esi = DATA;
-        ctx.cpu.regs.ecx = d;
-        ctx.memory.write::<u32>(STACK, DONE);
-        ctx.memory.write::<u32>(DATA + 0x34, 5);
+        let reset = |ctx: &mut Context| {
+            init(ctx, 3);
+            ctx.depth = 3;
+            ctx.unwinding = false;
+            ctx.cpu.regs.ecx = d;
+            ctx.memory.write::<u32>(DATA + 0x34, 5);
+        };
+        reset(&mut ctx);
         let count = with_div_mode(mode, || {
             assert_eq!(runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]), want);
         });
@@ -1804,6 +1820,14 @@ fn check_inline_divide_pair(looped: bool) {
         } else if want == TARGET {
             assert_ne!(ctx.cpu.flags.bits() & 1, 0);
         }
+        let got = out(&ctx, want);
+        reset(&mut ctx);
+        let count = with_div_mode(mode, || {
+            assert_eq!(interp_until(&mut ctx, CODE, 100, Some(want)).unwrap(), want);
+        });
+        assert_eq!(count, calls);
+        let differences = diff(&got, &out(&ctx, want), !0);
+        assert!(differences.is_empty(), "{mode:?} {limit}: {differences:?}");
     }
 }
 

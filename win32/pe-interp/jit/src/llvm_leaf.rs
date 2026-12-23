@@ -635,10 +635,19 @@ fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool
 }
 
 /// Guarded helpers publish a private register frame before their nested
-/// call and before a tail jump reaches the runtime. Do not change the
-/// signature of a clone with a separate alternate-entry implementation.
+/// call and before a tail jump reaches the runtime. In a division helper,
+/// only an exceptional divide or periodic spin can reach the runtime.
+/// Keep both hooks on the real CPU, including any updates on resume.
 pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
     guarded_body(r, true) && primary_entry(r, leaves).is_none()
+        || division::inline_pair(r)
+            && r.blocks.iter().flat_map(|b| &b.ops).all(|op| match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => e.poll.is_none(),
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => x.kind == EXIT_RET,
+                Op::Div { .. } | Op::DivError { .. } | Op::Spin(false) => true,
+                Op::LoadState(off) => (0..NP as u32).any(|k| param_off(k) == *off),
+                _ => integer_op(op),
+            })
 }
 
 /// A private frame lets SROA forward a pure leaf's outputs to the

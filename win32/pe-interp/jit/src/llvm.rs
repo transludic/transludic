@@ -2257,6 +2257,11 @@ impl Lx<'_> {
                     self.label(de);
                     self.invalidate_indirect();
                     self.commit_state(state);
+                    let private = self.private_regs;
+                    if private {
+                        debug_assert_eq!(self.vmask, 0);
+                        self.dispatch_state(false, "divide_out");
+                    }
                     // A notice an fldcw before it owes goes first, as before a call.
                     self.fcw_note();
                     let tag = &me[1..];
@@ -2266,7 +2271,14 @@ impl Lx<'_> {
                     let (at, next) = (*at as i32, *next as i32);
                     let _ = writeln!(
                         self.body,
-                        "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op}) cold\n  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
+                        "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op}) cold"
+                    );
+                    if private {
+                        self.dispatch_state(true, "divide_in");
+                    }
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
                     );
                     // Unwinding: the runtime holds the state at the instruction (issue 2433).
                     self.label(unw);
@@ -2369,7 +2381,15 @@ impl Lx<'_> {
                         "  {me}c = load i32, ptr %spins, align 4\n  {me}n = add i32 {me}c, 1\n  store i32 {me}n, ptr %spins, align 4\n  {me}m = and i32 {me}n, 4095\n  {me}z = icmp eq i32 {me}m, 0\n  br i1 {me}z, label %{sp}, label %{go}"
                     );
                     self.label(sp);
-                    let _ = writeln!(self.body, "  call void @tcir_spin()\n  br label %{go}");
+                    let private = self.private_regs;
+                    if private {
+                        self.dispatch_state(false, "spin_out");
+                    }
+                    self.body += "  call void @tcir_spin()\n";
+                    if private {
+                        self.dispatch_state(true, "spin_in");
+                    }
+                    let _ = writeln!(self.body, "  br label %{go}");
                     self.label(go);
                 }
                 Op::LoadSlot(s) => {
@@ -4635,7 +4655,7 @@ fn emit_with<'a>(
     } else if let EntryMode::Primary(b) = mode {
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
+            "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_windows({params}, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
             r.pc as i32, r.pc
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
@@ -5110,7 +5130,7 @@ windows:"#,
             precision.bits()
         ),
         (true, EntryMode::OtherEntry { .. }) => format!(
-            "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
+            "define internal i64 @t_{:x}_windows({params}, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
         (true, _) if guarded_return => {
