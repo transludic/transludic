@@ -1080,15 +1080,49 @@ impl Fe<'_> {
         }
     }
 
+    /// Some three-way comparisons branch to a block containing just
+    /// the opposite inclusive test. Only equality takes both branches.
+    /// Keep the second block intact for other incoming edges and resumes.
+    fn compare_chain(&self, i: &Instruction) -> Option<Instruction> {
+        let p = self.pending?;
+        if !self.f.tc || self.f.count || p.kind != Fk::Sub || p.keep_cf {
+            return None;
+        }
+        let target = i.near_branch32();
+        let b = &self.f.blocks[self.f.block_of(target, self.frame)?];
+        if b.end != End::Jcc
+            || self.f.spins.contains_key(&target)
+            || self.f.checks.contains_key(&target)
+        {
+            return None;
+        }
+        let [next] = self.f.instrs.get(b.from..b.to)? else {
+            return None;
+        };
+        use Mnemonic::*;
+        matches!(
+            (i.mnemonic(), next.mnemonic()),
+            (Jle, Jge) | (Jge, Jle) | (Jbe, Jae) | (Jae, Jbe)
+        )
+        .then_some(*next)
+    }
+
     /// JE's taken edge and JNE's fallthrough prove equality. Zero from
     /// a subtraction of equal operands or a logical operation has even
     /// parity, no sign, no overflow and no borrow. DEC preserves carry.
     /// ADD, ADC, SBB and shifts need their original inputs even at zero.
-    fn jcc_target(&mut self, i: &Instruction, frame: u32, n: u32, taken: bool) -> Target {
-        let (pc, kind, equal) = if taken {
-            (i.near_branch32(), EXIT_JUMP, i.mnemonic() == Mnemonic::Je)
+    fn jcc_target(
+        &mut self,
+        i: &Instruction,
+        frame: u32,
+        n: u32,
+        taken: bool,
+        equal: bool,
+    ) -> Target {
+        let (pc, kind) = if taken {
+            (i.near_branch32(), EXIT_JUMP)
         } else {
-            (i.next_ip32(), EXIT_NEXT, i.mnemonic() == Mnemonic::Jne)
+            (i.next_ip32(), EXIT_NEXT)
         };
         // Reuse a word already materialized for the other edge. In
         // particular leave adjacent loop branches available for cloning.
@@ -1301,9 +1335,16 @@ impl Fe<'_> {
                 } else {
                     self.cond(i.condition_code())
                 };
-                let t = self.jcc_target(i, frame, n, true);
+                let t = if let Some(next) = self.compare_chain(i) {
+                    let same = self.cond(ConditionCode::e);
+                    let t = self.jcc_target(&next, frame, 0, true, true);
+                    self.emit(Op::BrIf(same, t));
+                    self.target(next.next_ip32(), frame, EXIT_NEXT, next.ip32(), 0)
+                } else {
+                    self.jcc_target(i, frame, n, true, i.mnemonic() == Mnemonic::Je)
+                };
                 self.emit(Op::BrIf(c, t));
-                let t = self.jcc_target(i, frame, n, false);
+                let t = self.jcc_target(i, frame, n, false, i.mnemonic() == Mnemonic::Jne);
                 self.emit(Op::Br(t));
             }
             End::Jmp => {

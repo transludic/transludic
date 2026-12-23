@@ -3032,6 +3032,68 @@ fn jit_sahf() {
 }
 
 #[test]
+fn tc_compare_chain() {
+    let body = |case| {
+        b(move |a| {
+            let mut middle = a.create_label();
+            let mut equal = a.create_label();
+            a.cmp(ax, 1)?;
+            a.std()?;
+            match case {
+                0 => a.jle(middle)?,
+                1 => a.jge(middle)?,
+                2 => a.jbe(middle)?,
+                _ => a.jae(middle)?,
+            }
+            a.mov(ecx, 1)?;
+            a.ret()?;
+            a.set_label(&mut middle)?;
+            match case {
+                0 => a.jge(equal)?,
+                1 => a.jle(equal)?,
+                2 => a.jae(equal)?,
+                _ => a.jbe(equal)?,
+            }
+            a.mov(ecx, 2)?;
+            a.ret()?;
+            a.set_label(&mut equal)?;
+            a.mov(ecx, 3)?;
+            a.ret()
+        })
+    };
+    check_ir(
+        "tc_compare_chain",
+        (0..4)
+            .map(|k| fun("opposite inclusive tests", body(k), vec![]))
+            .collect(),
+        16,
+        &Hooks::none(),
+        false,
+        |ll| assert_eq!(ll.matches("br i1 %b0_").count(), 8),
+    );
+    let code = assemble(&body(0), CODE, "tc_compare_chain");
+    let blocks = blocks_of(&code, CODE, &[]);
+    let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+    let build = || front::tcfn::form(CODE, &refs).unwrap();
+    let next = blocks[0].1.last().unwrap().near_branch32();
+    for f in [
+        build().with_count(true),
+        build().with_spins([(next, true)].into()),
+    ] {
+        // Do not skip the intermediate block's counters or spin checks.
+        let r = front::tcfn::lower(&f).0;
+        assert_eq!(
+            r.blocks[0]
+                .ops
+                .iter()
+                .filter(|op| matches!(op, ir::Op::BrIf(..)))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn tc_equal_edge_flags() {
     check_ir(
         "tc_equal_edge_flags",
