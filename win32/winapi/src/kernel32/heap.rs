@@ -176,7 +176,7 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 #[win32_derive::dllexport]
 #[inline(always)]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
-    let state = kernel32::lock();
+    let state = super::state::lock_inline();
     let Some(heap) = state.heap(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -365,7 +365,7 @@ pub fn HeapFree(
     if lpMem.addr == 0 {
         return true;
     }
-    let state = kernel32::lock();
+    let state = super::state::lock_inline();
     let Some(heap) = state.heap(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
