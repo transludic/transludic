@@ -1326,6 +1326,64 @@ fn fixed_stack_frame() {
 }
 
 #[test]
+fn inherited_stack_and_absolute() {
+    use crate::tests_tcexec_fns::STACK;
+    let (name, body) = case("inherited ESP guard with aliasing constants", |a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 6)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.add(esp, 8)?;
+        a.test(ebp, ebp)?;
+        a.jz(again)?;
+        a.inc(esi)?;
+        a.set_label(&mut again)?;
+        a.fld1()?;
+        for j in 0..4u32 {
+            a.fadd(qword_ptr(DATA + 32))?;
+            a.fst(qword_ptr(esp + 8 * j))?;
+        }
+        a.fstp(qword_ptr(esp + 32))?;
+        a.sub(ecx, 2)?;
+        a.jnz(again)?;
+        a.mov(esp, ebx)?;
+        a.ret()
+    });
+    // The first store may cover all or only the last byte of the
+    // absolute operand. Neither arm may leave the Fixed function.
+    let offsets = [0, 8, 24, 31, 32, 40, 48, 56];
+    check_fixed(
+        "inherited_stack_and_absolute",
+        fun(&name, body, vec![]),
+        2 * offsets.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.ebx = STACK;
+                ctx.cpu.regs.ebp = (k / 2 % 2) as u32;
+                ctx.cpu.regs.esp = DATA + offsets[k / 2];
+                for j in 0..16 {
+                    ctx.memory.write::<f64>(DATA + 8 * j, 0.5 + j as f64);
+                }
+            },
+            ..Hooks::none()
+        },
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains(&format!("_base6low, {}", DATA + 40)));
+            assert!(hot.contains("_separate = and i1"));
+            assert!(hot.contains("!alias.scope") && hot.contains("!noalias"));
+            assert!(hot.contains("load volatile double") && hot.contains("store volatile double"));
+            assert!(
+                hot.lines()
+                    .filter(|l| l.contains("volatile "))
+                    .all(|l| !l.contains("!alias.scope") && !l.contains("!noalias"))
+            );
+        },
+    );
+}
+
+#[test]
 fn counted_loop_stack_and_absolute() {
     // Install a temporary stack in the compared data window. The last
     // absolute store and first ESP load can overlap by a single byte.

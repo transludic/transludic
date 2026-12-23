@@ -165,14 +165,55 @@ pub(super) fn stationary_stack(b: &Block, back: &Edge) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) enum Frame {
-    Check { lo: i32, hi: i32 },
-    Offset { root: usize, delta: i32 },
+    Check {
+        lo: i32,
+        hi: i32,
+        scope: Option<StackScope>,
+    },
+    Offset {
+        root: usize,
+        delta: i32,
+        scope: Option<StackScope>,
+    },
+}
+
+// Version only substantial straight-line accumulators. Guest loads from
+// constant addresses can otherwise depend on every intervening stack write.
+fn accumulator_end(b: &Block) -> Option<u32> {
+    let (mut reads, mut writes) = (0, 0);
+    for op in &b.ops {
+        match *op {
+            Op::X87(X87::Arith(_, _, FSrc::Mem64(a)))
+                if matches!(b.ops[a as usize], Op::Const(_)) =>
+            {
+                reads += 1
+            }
+            Op::X87(X87::StoreF64(a)) | Op::Store { addr: a, .. }
+                if matches!(displacement(&b.ops, a), Some((6, _))) =>
+            {
+                writes += 1
+            }
+            Op::BrIf(_, Target::Block(ref e)) | Op::Br(Target::Block(ref e))
+                if e.poll.is_none() => {}
+            _ if x87win::barrier(op) => return None,
+            _ => {}
+        }
+    }
+    if reads < 4 || writes < 4 {
+        return None;
+    }
+    absolute_end(b)
 }
 
 /// Share one ESP check among blocks with the same stack frame. Only a
 /// guarded Fixed function has a single primary entry. Every continuation
 /// starts over, even if another predecessor reaches it with a known ESP.
-pub(super) fn frames(r: &Region, entry: usize, loops: &[Option<Loop>]) -> Vec<Option<Frame>> {
+pub(super) fn frames(
+    r: &Region,
+    entry: usize,
+    loops: &[Option<Loop>],
+    decls: &mut Vec<String>,
+) -> Vec<Option<Frame>> {
     const ESP: usize = 6;
     if r.blocks.len() < 2 {
         return Vec::new();
@@ -249,15 +290,40 @@ pub(super) fn frames(r: &Region, entry: usize, loops: &[Option<Loop>]) -> Vec<Op
             continue;
         };
         let (start, last, _) = bounds[root].unwrap();
-        let Frame::Check { lo, hi } = frames[root].get_or_insert(Frame::Check {
+        let Frame::Check { lo, hi, .. } = frames[root].get_or_insert(Frame::Check {
             lo: start,
             hi: last,
+            scope: None,
         }) else {
             unreachable!()
         };
         *lo = (*lo).min(begin);
         *hi = (*hi).max(end);
-        frames[i] = Some(Frame::Offset { root, delta });
+        frames[i] = Some(Frame::Offset {
+            root,
+            delta,
+            scope: None,
+        });
+    }
+    // All the offsets are now known. Version at most one accumulator
+    // per frame and include the last byte of an m64 in its bound.
+    for (i, b) in r.blocks.iter().enumerate() {
+        if let Some(Frame::Offset { root, delta, .. }) = frames[i]
+            && let Some(end) = accumulator_end(b)
+            && let Some(Frame::Check { lo, hi, scope }) = &mut frames[root]
+            && scope.is_none()
+            && end
+                .checked_add(hi.abs_diff(*lo))
+                .and_then(|n| n.checked_add(7))
+                .is_some()
+        {
+            *scope = Some(StackScope::new(end, decls));
+            frames[i] = Some(Frame::Offset {
+                root,
+                delta,
+                scope: *scope,
+            });
+        }
     }
     frames
 }
@@ -934,10 +1000,10 @@ impl Lx<'_> {
         }
         let mut ranges = ranges(b);
         match self.frame {
-            Some(Frame::Check { lo, hi }) => {
+            Some(Frame::Check { lo, hi, .. }) => {
                 ranges.insert(6, (lo, hi, 0));
             }
-            Some(Frame::Offset { root, delta }) => {
+            Some(Frame::Offset { root, delta, .. }) => {
                 ranges.remove(&6);
                 self.linear_bases |= 1 << 6;
                 let _ = writeln!(
@@ -984,6 +1050,20 @@ impl Lx<'_> {
                 self.r.pc, b.pc
             );
             self.label(format!("b{bi}_linear"));
+            if let Some(Frame::Check {
+                lo,
+                hi,
+                scope: Some(scope),
+            }) = self.frame
+            {
+                let limit = u32::MAX - hi.abs_diff(lo) - 7;
+                let end = scope.end;
+                let _ = writeln!(
+                    self.body,
+                    "  %b{bi}_above = icmp uge i32 %b{bi}_base6low, {end}\n  %b{bi}_whole = icmp ule i32 %b{bi}_base6low, {limit}\n  %b{bi}_apart = and i1 %b{bi}_above, %b{bi}_whole\n  %b{bi}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %b{bi}_serial = icmp eq i8 %b{bi}_parallel, 0\n  %b{bi}_separate = and i1 %b{bi}_serial, %b{bi}_apart"
+                );
+                scope.declare(&mut self.body);
+            }
         }
         for &k in ranges.keys() {
             self.linear_base(k);

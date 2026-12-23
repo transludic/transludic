@@ -1175,16 +1175,44 @@ impl Lx<'_> {
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
     pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: Option<Precision>) {
+        self.check_displacements();
+        if plan.resume.is_empty() && self.spill_loop().is_some() {
+            return;
+        }
+        if let Some(ranges::Frame::Offset {
+            root,
+            scope: Some(scope),
+            ..
+        }) = self.frame
+        {
+            // Both arms keep the Fixed stack. Parallel guests and low
+            // stacks retain the original sequence of memory operations.
+            let bi = self.bi;
+            let _ = writeln!(
+                self.body,
+                "  br i1 %b{root}_separate, label %b{bi}_scoped, label %b{bi}_ordered, !prof !5"
+            );
+            self.label(format!("b{bi}_ordered"));
+            self.fast = 0..self.r.blocks[bi].ops.len() - 1;
+            self.fast_suffix = Some("ordered");
+            self.preserve_accesses = true;
+            self.fixed_ops(plan, directed);
+            self.preserve_accesses = false;
+            self.fast_suffix = None;
+            self.fast = 0..0;
+            self.label(format!("b{bi}_scoped"));
+            self.stack_scope = Some(scope);
+        }
+        self.fixed_ops(plan, directed);
+    }
+
+    fn fixed_ops(&mut self, plan: &Fixed, directed: Option<Precision>) {
         let source = self.ordinary_source().unwrap_or(self.bi);
         let (base, origin, mut top) = if plan.relative() {
             ("%origin", Some("%top"), plan.tops[source])
         } else {
             ("%vst", None, 8 + plan.tops[source])
         };
-        self.check_displacements();
-        if plan.resume.is_empty() && self.spill_loop().is_some() {
-            return;
-        }
         let ops = &self.r.blocks[self.bi].ops;
         let mut errors = ops.iter().filter_map(|op| match op {
             Op::DivError { bad, .. } => Some(*bad),

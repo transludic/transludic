@@ -4344,7 +4344,7 @@ windows:"#,
     // a loop without traversing the predecessor that proves its bounds.
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
     let frames = match mode {
-        EntryMode::Fixed(plan, _) => ranges::frames(r, plan.entry, &loops),
+        EntryMode::Fixed(plan, _) => ranges::frames(r, plan.entry, &loops, decls),
         _ => Vec::new(),
     };
     let divided = match mode {
