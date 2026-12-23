@@ -777,7 +777,9 @@ fn windows(ops: &[Op]) -> Vec<Window> {
     let mut list = Vec::new();
     let mut owner = vec![None; ops.len()];
     for (i, op) in ops.iter().enumerate() {
-        if !barrier(op) {
+        // These helpers consume only scalar values. Keep their stack
+        // operands in SSA and apply the TOP guard to the whole chain.
+        if !barrier(op) || matches!(op, Op::X87(X87::Rt(_))) {
             continue;
         }
         if let Some(w) = Window::new(ops, start..i) {

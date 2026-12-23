@@ -4837,6 +4837,9 @@ fn tc_inline_x87_numeric_leaf() {
     );
     for pc in [LOG, EXP] {
         assert!(ll.contains(&format!("define internal i64 @t_{pc:x}")));
+        // All numeric operations share a single TOP proof and fallback.
+        let slow = format!("define internal void @x87_slow_{pc:x}_");
+        assert_eq!(ll.matches(&slow).count(), 1);
     }
     let Some(m) = load(
         &ll,
