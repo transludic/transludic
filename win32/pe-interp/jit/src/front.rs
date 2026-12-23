@@ -3669,7 +3669,8 @@ impl Fe<'_> {
         };
         // tc: the whole register's operation at once (ir::Op::Packed), which the x86-64 module
         // (whose lanes LLVM won't pack on its own) keeps in the register. A register with
-        // itself stays on the lanes, where it folds (pxor's zero), except for the products.
+        // itself stays on the lanes, where it folds (pxor's zero), except for products
+        // and variable shifts.
         if self.f.tc {
             let op = match c {
                 Por_mm_mmm64 | Por_xmm_xmmm128 | Orps_xmm_xmmm128 | Orpd_xmm_xmmm128 => {
@@ -3689,10 +3690,17 @@ impl Fe<'_> {
                 Pmulhuw_mm_mmm64 | Pmulhuw_xmm_xmmm128 => Some(Packed::MulHUW),
                 Paddd_mm_mmm64 | Paddd_xmm_xmmm128 => Some(Packed::AddD),
                 Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
+                Psllq_mm_mmm64 | Psllq_xmm_xmmm128 => Some(Packed::ShlQ),
+                Psrlq_mm_mmm64 | Psrlq_xmm_xmmm128 => Some(Packed::ShrQ),
                 _ => None,
             };
-            let op = op
-                .filter(|o| d != s || matches!(o, Packed::MulLW | Packed::MulHW | Packed::MulHUW));
+            let op = op.filter(|o| {
+                d != s
+                    || matches!(
+                        o,
+                        Packed::MulLW | Packed::MulHW | Packed::MulHUW | Packed::ShlQ | Packed::ShrQ
+                    )
+            });
             if let Some(op) = op {
                 let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
                 let of = self.emit(Op::Packed {

@@ -2862,6 +2862,7 @@ fn packed(
         AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
         | CvtPs2Dq(_) => (n, "float"),
         And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
+        ShlQ | ShrQ => (n / 2, "i64"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
         | MulHUW => (2 * n, "i16"),
         _ => (4 * n, "i8"),
@@ -2971,6 +2972,20 @@ fn packed(
             let base = if hi { m / 2 } else { 0 };
             let sel = mask(m, &|i| base + i / 2 + (i % 2) * m);
             let _ = writeln!(s, "  {me}r = shufflevector {t} {p}, {t} {q}, {sel}");
+        }
+        ShlQ | ShrQ => {
+            // PSLLQ and PSRLQ use one full 64-bit count for both lanes.
+            // A count outside the LLVM shift range makes the shift poison,
+            // which select discards in favor of the architectural zero.
+            let shift = if matches!(op, ShlQ) { "shl" } else { "lshr" };
+            let _ = writeln!(
+                s,
+                "  {me}count = extractelement {t} {q}, i32 0
+  {me}ok = icmp ult i64 {me}count, 64
+  {me}counts = shufflevector {t} {q}, {t} poison, <{m} x i32> zeroinitializer
+  {me}shift = {shift} {t} {p}, {me}counts
+  {me}r = select i1 {me}ok, {t} {me}shift, {t} zeroinitializer"
+            );
         }
         And | Or | Xor | AddD | SubD => {
             let o = match op {

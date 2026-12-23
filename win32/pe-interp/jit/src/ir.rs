@@ -454,6 +454,9 @@ pub enum Packed {
     AndN,
     AddD,
     SubD,
+    /// psllq, psrlq by the low qword of b. Counts >= 64 zero every lane.
+    ShlQ,
+    ShrQ,
     /// paddb, psubb: wrapping.
     AddB,
     SubB,
