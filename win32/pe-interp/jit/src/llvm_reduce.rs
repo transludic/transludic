@@ -4,6 +4,197 @@
 use super::*;
 use ranges::displacement;
 
+pub(super) fn register_spin(ops: &[Op]) -> bool {
+    ops.len() <= 128
+        && matches!(ops.first(), Some(Op::Spin(false)))
+        && ops[1..].iter().all(|op| {
+            matches!(
+                op,
+                Op::Const(_)
+                    | Op::Param(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Select(..)
+                    | Op::BrIf(_, Target::Block(_))
+                    | Op::Br(Target::Block(_))
+            )
+        })
+}
+
+/// A register pair advanced by ADD low, immediate and ADC high, 0.
+/// LLVM sees separate recurrences through the carry, so neither a final
+/// result nor a periodic handoff is enough to move the sum out of the loop.
+pub(super) struct WideSum {
+    parts: [usize; 2],
+    count: Option<usize>,
+    step: u32,
+    back: usize,
+}
+
+impl WideSum {
+    pub(super) fn find(ops: &[Op], bi: usize, inc: &[(String, Vec<String>)]) -> Option<Self> {
+        if inc.len() < 2 || !register_spin(ops) {
+            return None;
+        }
+        let (branch, cond, e) = ops.iter().enumerate().find_map(|(i, op)| match op {
+            Op::BrIf(c, Target::Block(e)) if e.to as usize == bi && e.poll.is_none() => {
+                Some((i, *c, e))
+            }
+            _ => None,
+        })?;
+        for (hi, &next) in e.args[..P_FLAGS as usize].iter().enumerate() {
+            let Op::Bin(Bin::Add, h, carry) = ops[next as usize] else {
+                continue;
+            };
+            if !matches!(ops[h as usize], Op::Param(k) if k as usize == hi) {
+                continue;
+            }
+            for (i, op) in ops[..=carry as usize].iter().enumerate() {
+                let Op::Bin(Bin::LtU, sum, old) = *op else {
+                    continue;
+                };
+                let Op::Bin(Bin::Add, left, imm) = ops[sum as usize] else {
+                    continue;
+                };
+                let (Op::Param(lo), Op::Const(step)) = (&ops[old as usize], &ops[imm as usize])
+                else {
+                    continue;
+                };
+                let lo = *lo as usize;
+                if lo >= P_FLAGS as usize
+                    || lo == hi
+                    || left != old
+                    || e.args[lo] != sum
+                    || !predicate::passes_bit(ops, i, carry)
+                {
+                    continue;
+                }
+                // Only replace an edge carrying those actual SSA values.
+                let low = format!("%b{bi}_v{sum}");
+                let high = format!("%b{bi}_v{next}");
+                let back = inc
+                    .iter()
+                    .position(|(_, a)| a[lo] == low && a[hi] == high)?;
+                let parts = [lo, hi];
+                let count = Self::batch_count(&ops[..branch], cond, e, parts).filter(|&n| {
+                    // A rewritten edge may have synthetic arguments.
+                    inc[back].1.iter().enumerate().all(|(k, arg)| {
+                        parts.contains(&k)
+                            || if k == n {
+                                *arg == format!("%b{bi}_v{}", e.args[k])
+                            } else {
+                                *arg == format!("%b{bi}_p{k}")
+                            }
+                    })
+                });
+                return Some(Self {
+                    parts,
+                    count,
+                    step: *step,
+                    back,
+                });
+            }
+        }
+        None
+    }
+
+    pub(super) fn replaces(&self, k: usize) -> bool {
+        self.parts.contains(&k) || self.count == Some(k)
+    }
+
+    /// Skip only register arithmetic with a single decrement-and-test
+    /// backedge. Besides the count and the proven wide sum, every input
+    /// (including the flags) must be passed back unchanged.
+    fn batch_count(ops: &[Op], cond: V, edge: &Edge, pair: [usize; 2]) -> Option<usize> {
+        use Bin::*;
+        if !ops[1..].iter().all(|op| {
+            matches!(
+                op,
+                Op::Param(_)
+                    | Op::Const(_)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::Bin(Add | Sub | And | Or | Xor | Shl | Eq | Ne | LtU, _, _)
+            )
+        }) {
+            return None;
+        }
+        let n = decrement(ops, cond, edge)? as usize;
+        if n >= P_FLAGS as usize || pair.contains(&n) {
+            return None;
+        }
+        edge.args
+            .iter()
+            .enumerate()
+            .all(|(k, &v)| {
+                k == n
+                    || pair.contains(&k)
+                    || matches!(ops[v as usize], Op::Param(p) if p as usize == k)
+            })
+            .then_some(n)
+    }
+
+    /// Carry the entry registers unchanged and advance a single wrapping
+    /// i64 delta from zero. Reset it on all other incoming edges. The
+    /// last trip always executes the original body for the outgoing state.
+    pub(super) fn emit(&self, out: &mut String, bi: usize, inc: &[(String, Vec<String>)]) {
+        let p = format!("%b{bi}_wide");
+        for (name, kind, src) in [
+            ("lo", "i32", Some(self.parts[0])),
+            ("hi", "i32", Some(self.parts[1])),
+            ("delta", "i64", None),
+        ] {
+            let _ = write!(out, "  {p}{name} = phi {kind} ");
+            for (i, (label, args)) in inc.iter().enumerate() {
+                let sep = if i == 0 { "" } else { ", " };
+                let val = match (i == self.back, src) {
+                    (true, Some(_)) => format!("{p}{name}"),
+                    (true, None) => format!("{p}next"),
+                    (false, Some(k)) => args[k].clone(),
+                    (false, None) => "0".into(),
+                };
+                let _ = write!(out, "{sep}[ {val}, %{label} ]");
+            }
+            out.push('\n');
+        }
+        let [lo, hi] = self.parts;
+        let step = self.step;
+        let mut delta = format!("{p}delta");
+        if let Some(n) = self.count {
+            let list: Vec<_> = inc
+                .iter()
+                .map(|(label, args)| format!("[ {}, %{label} ]", args[n]))
+                .collect();
+            // Advance only to the next handoff or last iteration, whichever
+            // comes first. Both limits exclude the trip that performs the
+            // check or exits. A zero guest count means 2^32 iterations.
+            let _ = writeln!(
+                out,
+                "  {p}count = phi i32 {}
+  {p}spin = load i32, ptr %spins, align 4
+  {p}neg = xor i32 {p}spin, -1
+  {p}until = and i32 {p}neg, 4095
+  {p}last = sub i32 {p}count, 1
+  {p}short = icmp ult i32 {p}last, {p}until
+  {p}skip = select i1 {p}short, i32 {p}last, i32 {p}until
+  {p}sp = add i32 {p}spin, {p}skip
+  store i32 {p}sp, ptr %spins, align 4
+  %b{bi}_p{n} = sub i32 {p}count, {p}skip
+  {p}n = zext i32 {p}skip to i64
+  {p}by = mul i64 {p}n, {step}
+  {p}at = add i64 {p}delta, {p}by",
+                list.join(", ")
+            );
+            delta = format!("{p}at");
+        }
+        let _ = writeln!(
+            out,
+            "  {p}next = add i64 {delta}, {step}\n  {p}base = zext i32 {p}lo to i64\n  {p}sum = add i64 {p}base, {delta}\n  {p}carry = lshr i64 {p}sum, 32\n  {p}upper = trunc i64 {p}carry to i32\n  %b{bi}_p{lo} = trunc i64 {p}sum to i32\n  %b{bi}_p{hi} = add i32 {p}hi, {p}upper"
+        );
+    }
+}
+
 /// Short integer dot products can contain a gather (a load selecting
 /// another load). LLVM often leaves the wrapping guest addresses scalar.
 /// Expose independent loads from later iterations without promising any
@@ -78,6 +269,16 @@ fn dot_terms(ops: &[Op], to: B) -> Option<usize> {
         && matches!(body.next(), Some(Op::BrIf(_, Target::Block(e))) if e.to == to && e.poll.is_none())
         && matches!(body.next(), Some(Op::Br(Target::Block(e))) if e.to != to && e.poll.is_none())
         && body.next().is_none()).then_some(terms)
+}
+
+/// A repeated FADDP can carry a pending quieting operation to the
+/// latch. Select only its last add so SLP can still group products.
+pub(super) fn dot_tail(ops: &[Op], bi: usize) -> Option<usize> {
+    if ops.len() > 256 || dot_terms(ops, bi as B)? < 2 {
+        return None;
+    }
+    ops.iter()
+        .rposition(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0)))))
 }
 
 /// Expose independent columns to LLVM's loop vectorizer. Require a
@@ -410,7 +611,11 @@ fn countdown(ops: &[Op], to: B) -> Option<(u32, &[Op], &Edge)> {
     if edge.to != to || edge.poll.is_some() || body.len() > 256 {
         return None;
     }
-    let Op::Bin(Bin::Ne, next, zero) = ops[*c as usize] else {
+    Some((decrement(ops, *c, edge)?, body, edge))
+}
+
+fn decrement(ops: &[Op], cond: V, edge: &Edge) -> Option<u32> {
+    let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
         return None;
     };
     let (count, -1) = displacement(ops, next)? else {
@@ -419,7 +624,7 @@ fn countdown(ops: &[Op], to: B) -> Option<(u32, &[Op], &Edge)> {
     if !matches!(ops[zero as usize], Op::Const(0)) || edge.args[count as usize] != next {
         return None;
     }
-    Some((count, body, edge))
+    Some(count)
 }
 
 fn recognize(block: &Block, to: B) -> Option<Reduction> {

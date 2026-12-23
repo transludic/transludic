@@ -1,5 +1,5 @@
 //! tc's `rep movs` and `rep stos` (ir::Op::RepStr, runtime `tcir_rep_movs`/`tcir_rep_stos`).
-//! The interpreter runs them through the same runtime functions, so what they must do is held
+//! The interpreter shares the general runtime path, so what they must do is held
 //! to a model of the Intel SDM's here (vol. 2B MOVS, STOS, REP), and what they do beyond
 //! registers and memory (noting copied code, runtime code_copy.rs) to calls through the copy.
 
@@ -39,7 +39,7 @@ fn put(m: &mut [u8], a: u32, size: u32, v: u32) {
 
 type Rep = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
-/// Counts 0 to 7, up and down, source and destination apart and overlapping by less than and
+/// Counts 0 to 9, up and down, source and destination apart and overlapping by less than and
 /// by whole elements both ways (a smear or a move, as the element loop gives), repne as rep.
 /// Around it: a load from the destination before and after, a register set just before, and a
 /// compare whose carry is read after.
@@ -81,9 +81,9 @@ fn tc_rep_bulk() {
                     ctx.memory.write::<u8>(DATA + n, v);
                 }
                 let r = &mut ctx.cpu.regs;
-                r.ecx = k as u32 % 8;
+                r.ecx = k as u32 % 10;
                 r.esi = DATA + 0x80;
-                r.edi = r.esi.wrapping_add_signed(DELTA[k / 8 % 8]);
+                r.edi = r.esi.wrapping_add_signed(DELTA[k / 10]);
                 r.ebx = r.edi;
                 let regs = [r.esi, r.edi, r.ecx, r.edx];
                 let m = (0..DATA_LEN).map(|n| ctx.memory.read::<u8>(DATA + n));
@@ -130,9 +130,65 @@ fn tc_rep_bulk() {
                 prep: &prep,
                 oracle: &oracle,
             };
-            check_hooked("tc_rep_bulk", vec![fun(&name, body, vec![])], 64, &hooks);
+            check_hooked(
+                "tc_rep_bulk",
+                vec![fun(&name, body, vec![])],
+                10 * DELTA.len(),
+                &hooks,
+            );
         }
     }
+}
+
+/// A word copy followed by a byte tail uses the updated indices and
+/// copies from the state left by the first instruction, even on overlap.
+#[test]
+fn tc_rep_movs_tail() {
+    let (name, body) = case("dynamic movsd + movsb", |a| {
+        a.mov(edx, ecx)?;
+        a.shr(ecx, 2)?;
+        a.rep().movsd()?;
+        a.mov(ecx, edx)?;
+        a.and(ecx, 3)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    let src = DATA + 0x83;
+    let dst = |k: usize| src.wrapping_add_signed([-3, -1, 0, 1, 3, 4, 32][k / 16]);
+    let initial = |i: usize| (i * 37 + 13) as u8;
+    let prep = |k: usize, ctx: &mut Context| {
+        for i in 0..DATA_LEN {
+            ctx.memory.write::<u8>(DATA + i, initial(i as usize));
+        }
+        ctx.cpu.regs.esi = src;
+        ctx.cpu.regs.edi = dst(k);
+        ctx.cpu.regs.ecx = (k % 16) as u32;
+    };
+    let oracle = |_: &str, k: usize, c: &crate::tests_tcexec_fns::Out, _: &_| {
+        let mut mem: Vec<u8> = (0..DATA_LEN as usize).map(initial).collect();
+        let n = (k % 16) as u32;
+        let mut off = 0;
+        while off < n {
+            let width = if n - off >= 4 { 4 } else { 1 };
+            let v = get(&mem, src + off, width);
+            put(&mut mem, dst(k) + off, width, v);
+            off += width;
+        }
+        assert_eq!(&c.mem[..DATA_LEN as usize], &mem);
+        assert_eq!(c.regs[ESI], src + n);
+        assert_eq!(c.regs[EDI], dst(k) + n);
+        assert_eq!(c.regs[ECX], 0);
+        Vec::new()
+    };
+    check_hooked(
+        "tc_rep_movs_tail",
+        vec![fun(&name, body, vec![])],
+        7 * 16,
+        &Hooks {
+            prep: &prep,
+            oracle: &oracle,
+        },
+    );
 }
 
 /// The fixed-size copy must also work with unaligned addresses. Positive
@@ -480,14 +536,25 @@ extern "C" fn on_segv(_: c_int) {
     // written prefix with the original runtime, whatever order it used.
     let dst = FAULT_DST.load(Ordering::Relaxed);
     let bytes: [u8; 32] = std::array::from_fn(|i| unsafe { dst.add(i).read_volatile() });
+    let at = unsafe { (*FAULTING.load(Ordering::Relaxed)).memory.base_ptr() } as usize;
+    // EDI from the start of the destination.
+    let past = (at + r.edi as usize).wrapping_sub(dst as usize) as isize;
     let s = format!(
-        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} bytes {bytes:02x?}\n",
+        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} past {past} bytes {bytes:02x?}\n",
         r.esi, r.edi, r.ecx, r.eax, r.edx, r.ebx, r.ebp, r.esp
     );
     unsafe {
         write(1, s.as_ptr() as *const c_void, s.len());
         _exit(7)
     }
+}
+
+/// The FAULT line of `test` run again as `mode`.
+fn fault_line(test: &str, mode: &str) -> String {
+    let (_, text) = child(test, mode);
+    let line = text.lines().find(|l| l.starts_with("FAULT"));
+    line.unwrap_or_else(|| panic!("{mode}: no fault: {text}"))
+        .to_string()
 }
 
 /// `rep movsd` into a read-only page, across a page, within it or down (the element loop): at the
@@ -498,12 +565,7 @@ fn tc_rep_movs_fault() {
     const NAME: &str = "tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
         for (way, done) in [("up", 0), ("within", 0), ("down", 3)] {
-            let at = |who: &str| {
-                let (_, text) = child(NAME, &format!("{who} {way}"));
-                let line = text.lines().find(|l| l.starts_with("FAULT"));
-                line.unwrap_or_else(|| panic!("{who} {way}: no fault: {text}"))
-                    .to_string()
-            };
+            let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
             // The bulk copy counts at its end; the loop has counted the elements it stored. Only
@@ -517,19 +579,47 @@ fn tc_rep_movs_fault() {
         }
         return;
     };
+    fault_in(NAME, mode);
+}
+
+/// `rep movsb` of 5 bytes, a count the translator doesn't see (tcir_rep_movs then makes one short
+/// move): nothing was stored, so the registers are as before the instruction (Intel SDM vol. 2B
+/// REP: ECX, ESI and EDI at a fault are those before the iteration that faults).
+#[test]
+fn tc_rep_movsb_short_fault() {
+    const NAME: &str = "tc_rep_movsb_short_fault";
+    let Ok(mode) = std::env::var(CHILD) else {
+        let (rust, ir) = (fault_line(NAME, "rust short"), fault_line(NAME, "ir short"));
+        assert_eq!(ir, rust);
+        let start = format!("FAULT esi {:#x} edi ", DATA + 0x80);
+        assert!(ir.starts_with(&start), "{ir}");
+        let end = format!(" past 0 bytes {:02x?}", [0xccu8; 32]);
+        assert!(ir.contains(" ecx 5 ") && ir.ends_with(&end), "{ir}");
+        return;
+    };
+    fault_in(NAME, mode);
+}
+
+/// The process that faults (`CHILD`'s mode) in `name`.
+fn fault_in(name: &str, mode: String) {
     let down = mode.ends_with("down");
+    let short = mode.ends_with("short");
+    let (count, size) = if short { (5, 1) } else { (8, 4) };
     let prep = |_: usize, ctx: &mut Context| {
         const PAGE: usize = 4096;
         let base = ctx.memory.base_ptr() as usize;
         let host = (base + 0xD_4000).next_multiple_of(PAGE);
         let page = (host - base) as u32;
         let r = &mut ctx.cpu.regs;
-        r.ecx = 8;
+        r.ecx = count;
         r.esi = DATA + 0x80;
+        if short {
+            r.edx = count;
+        }
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008
-        } else if mode.ends_with("within") {
+        } else if short || mode.ends_with("within") {
             page + 0x80
         } else {
             page - 8
@@ -558,12 +648,17 @@ fn tc_rep_movs_fault() {
             r.ebx = 0x5eed;
             ctx.cpu.flags.set(Flags::DF, down);
             let ds_sel = ctx.cpu.regs.ds;
-            ctx.rep_movs32(4, ds_sel);
+            ctx.rep_movs32(size, ds_sel);
         }
     };
-    let (name, body) = case(mode.clone(), move |a| {
+    let (case_name, body) = case(mode.clone(), move |a| {
         a.lea(eax, dword_ptr(edx + 0x77))?;
         a.mov(ebx, 0x5eed)?;
+        if short {
+            a.mov(ecx, edx)?;
+            a.rep().movsb()?;
+            return a.ret();
+        }
         a.mov(ecx, 8)?;
         if down {
             a.std()?;
@@ -575,6 +670,6 @@ fn tc_rep_movs_fault() {
         prep: &prep,
         oracle: &|_, _, _, _| Vec::new(),
     };
-    check_hooked(NAME, vec![fun(&name, body, vec![])], 1, &hooks);
+    check_hooked(name, vec![fun(&case_name, body, vec![])], 1, &hooks);
     panic!("no fault (stack {STACK:#x})");
 }

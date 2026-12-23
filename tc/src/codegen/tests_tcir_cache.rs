@@ -773,7 +773,7 @@ fn stack_callback_hints() {
 fn retain_the_dot_seed_only_in_marked_modules() {
     let flag = "-rotation-max-header-size=0";
     let ordinary = b"br label %b2, !llvm.loop !16";
-    let ir = b"br label %b2, !llvm.loop !16, !tc.nested.dot !18";
+    let ir = b"br label %b2, !llvm.loop !16, !tc.nested.dot !{}";
     for mut base in [cfg(), cfg().native_sse()] {
         for thin in [false, true] {
             if thin {

@@ -17,6 +17,16 @@ fn integer_op(op: &Op) -> bool {
     )
 }
 
+/// An integer epilogue can return any x87 state left by a callee.
+/// Exclude faults that can resume in guest code, calls and side exits.
+pub(super) fn integer_epilogue(r: &Region, index: usize) -> bool {
+    matches!(r.blocks[index].ops.as_slice(), [body @ .., Op::Br(Target::Out(x))]
+        if x.kind == EXIT_RET && body.iter().all(integer_op))
+        && r.blocks.iter().any(|b| {
+            matches!(b.ops.last(), Some(Op::Call(c)) if c.cont == Some(index as B))
+        })
+}
+
 /// Scalar operations with no side exits or Context observers.
 fn scalar(op: &Op) -> bool {
     match op {
