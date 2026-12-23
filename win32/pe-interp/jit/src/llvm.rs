@@ -2494,15 +2494,20 @@ impl Lx<'_> {
                             break;
                         }
                         let old = if *off == S_FLAGS
-                            && self.vmask == 0
                             && self.tc.is_some()
-                            && matches!(ops[*value as usize], Op::Param(P_FLAGS))
                             && division::masked_flags(
                                 &self.r.blocks[self.bi].ops,
                                 (merged_until + 1) as V,
                             ) {
-                            self.div_merges.insert(self.bi);
-                            format!("%b{}_preserved", self.bi)
+                            if self.vmask == 0 && matches!(ops[*value as usize], Op::Param(P_FLAGS))
+                            {
+                                self.div_merges.insert(self.bi);
+                                format!("%b{}_preserved", self.bi)
+                            } else {
+                                // Do not keep flag packing live on a successful divide
+                                // solely for this PHI. The handler gets the full word.
+                                self.val(division::preserved_part(ops, *value).unwrap_or(*value))
+                            }
                         } else {
                             self.val(*value)
                         };

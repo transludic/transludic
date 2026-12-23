@@ -2134,6 +2134,55 @@ fn tc_divide_guard_flags() {
 }
 
 #[test]
+fn tc_divide_packed_flags() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    for read_carry in [false, true] {
+        let body = b(move |a| {
+            a.sub(eax, ebx)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            if read_carry {
+                a.adc(edi, 0)?;
+            }
+            a.test(edx, edx)?;
+            // Expose preserved bits in a GPR as well as in FLAGS.
+            a.pushfd()?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        let calls = with_div_mode(DivMode::Resume, || {
+            check_ir(
+                "tc_divide_packed_flags",
+                vec![fun("SUB before signed divide", body, vec![])],
+                24,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.eax = [0, 1, i32::MAX, -12, 14, i32::MIN][k / 4] as u32;
+                        ctx.cpu.regs.ebx = [1, 1, -1, 4, 33, 0][k / 4] as u32;
+                        ctx.cpu.regs.ecx = [0, -1, 1, 7][k % 4] as u32;
+                        if k & 2 == 0 {
+                            ctx.cpu.flags |= runtime::Flags::DF;
+                        }
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                |ll| {
+                    let kept = ll.lines().any(|line| {
+                        let Some((v, rest)) = line.trim().split_once(" = and i32 ") else {
+                            return false;
+                        };
+                        rest.ends_with(", -2246") && ll.contains(&format!(" = phi i32 [ {v}, %"))
+                    });
+                    assert_eq!(kept, !read_carry);
+                },
+            );
+        });
+        assert!(calls > 0);
+    }
+}
+
+#[test]
 fn tc_divide_sign_extension() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     // Changing the low half after CDQ can change the sign and requires
