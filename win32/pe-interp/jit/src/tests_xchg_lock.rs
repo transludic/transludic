@@ -4,6 +4,10 @@
 //! prefix"). The JIT lowers xchg as a plain read and write, so a JIT region leaves the memory
 //! forms to the interpreter's locked step (issue 2880); tc IR keeps them (Op::Swap under
 //! TC_ATOMICS). Register forms touch no memory and stay lowered.
+//!
+//! The same holds for every lock-prefixed form and for mfence: tc IR lowers them, the JIT has
+//! neither the atomic operation nor the fence, so it leaves them to the interpreter. The litmus
+//! suite's JIT row (runtime/litmus/README.md) rests on these answers.
 
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Register};
 
@@ -39,6 +43,78 @@ fn jit_leaves_memory_xchg_to_the_interpreter() {
             i.code()
         );
     }
+}
+
+/// With a lock prefix, xchg is the same operation. tc IR doesn't take that spelling either.
+#[test]
+fn jit_leaves_lock_xchg_to_the_interpreter() {
+    for bytes in [
+        &[0xf0, 0x87, 0x03][..],   // lock xchg [ebx], eax
+        &[0xf0, 0x86, 0x0b],       // lock xchg [ebx], cl
+        &[0xf0, 0x66, 0x87, 0x13], // lock xchg [ebx], dx
+    ] {
+        let i = decode(bytes);
+        assert!(i.has_lock_prefix());
+        assert!(!front::jit_supported(&i), "{:?}: lowered", i.code());
+    }
+}
+
+/// Each lock-prefixed form `supported` takes, in each operand size it has.
+#[test]
+fn jit_leaves_locked_ops_to_the_interpreter() {
+    use iced_x86::Mnemonic::*;
+    // The dword forms, on [ebx]. The byte form's opcode is one less (0x80 for 0x83).
+    let forms: &[(iced_x86::Mnemonic, &[u8])] = &[
+        (Add, &[0x01, 0x03]),           // lock add [ebx], eax
+        (Add, &[0x83, 0x03, 1]),        // lock add dword [ebx], 1
+        (Or, &[0x09, 0x03]),            // lock or [ebx], eax
+        (Or, &[0x83, 0x0b, 1]),         // lock or dword [ebx], 1
+        (And, &[0x21, 0x03]),           // lock and [ebx], eax
+        (And, &[0x83, 0x23, 1]),        // lock and dword [ebx], 1
+        (Sub, &[0x29, 0x03]),           // lock sub [ebx], eax
+        (Sub, &[0x83, 0x2b, 1]),        // lock sub dword [ebx], 1
+        (Xor, &[0x31, 0x03]),           // lock xor [ebx], eax
+        (Xor, &[0x83, 0x33, 1]),        // lock xor dword [ebx], 1
+        (Inc, &[0xff, 0x03]),           // lock inc dword [ebx]
+        (Dec, &[0xff, 0x0b]),           // lock dec dword [ebx]
+        (Xadd, &[0x0f, 0xc1, 0x03]),    // lock xadd [ebx], eax
+        (Cmpxchg, &[0x0f, 0xb1, 0x0b]), // lock cmpxchg [ebx], ecx
+    ];
+    let mut all = vec![(Cmpxchg8b, vec![0xf0, 0x0f, 0xc7, 0x0b])]; // lock cmpxchg8b [ebx]
+    for &(m, bytes) in forms {
+        let mut byte = bytes.to_vec();
+        let op = (bytes[0] == 0x0f) as usize;
+        byte[op] = if bytes[op] == 0x83 {
+            0x80
+        } else {
+            bytes[op] - 1
+        };
+        all.push((m, [&[0xf0], bytes].concat()));
+        all.push((m, [&[0xf0, 0x66], bytes].concat()));
+        all.push((m, [&[0xf0], &byte[..]].concat()));
+    }
+    for (m, bytes) in &all {
+        let i = decode(bytes);
+        assert_eq!((i.mnemonic(), i.len()), (*m, bytes.len()), "{bytes:02x?}");
+        assert!(i.has_lock_prefix());
+        assert!(front::supported(&i), "{:?}: tc IR lowers it", i.code());
+        assert!(
+            !front::jit_supported(&i),
+            "lock {:?}: lowered by the JIT, not atomic",
+            i.code()
+        );
+    }
+}
+
+#[test]
+fn jit_leaves_mfence_to_the_interpreter() {
+    let i = decode(&[0x0f, 0xae, 0xf0]);
+    assert_eq!(i.code(), Code::Mfence);
+    assert!(front::supported(&i), "tc IR lowers it");
+    assert!(
+        !front::jit_supported(&i),
+        "lowered by the JIT, whose code has no fence"
+    );
 }
 
 #[test]
