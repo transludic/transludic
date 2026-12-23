@@ -32,6 +32,78 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
     Some((k, offset))
 }
 
+/// A byte lookup with a small constant trip count. Removing the dispatch
+/// input lets LLVM see the induction variable without asserting that the
+/// loads, stores, or lookup table are independent. Only hint one loop per
+/// function, bounding the cost of unrolling and the cold entry copy.
+pub(super) fn byte_lookup_loop(r: &Region, entry: usize) -> Option<B> {
+    for (i, b) in r.blocks.iter().enumerate() {
+        if i == entry || b.ops.len() > 128 {
+            continue;
+        }
+        let [
+            ..,
+            Op::BrIf(cond, Target::Block(back)),
+            Op::Br(Target::Block(exit)),
+        ] = b.ops.as_slice()
+        else {
+            continue;
+        };
+        if back.to as usize != i || exit.to == back.to || back.poll.is_some() {
+            continue;
+        }
+        let Op::Bin(Bin::Ne, next, zero) = b.ops[*cond as usize] else {
+            continue;
+        };
+        let Some((param, -1)) = displacement(&b.ops, next) else {
+            continue;
+        };
+        if back.args[param as usize] != next || !matches!(b.ops[zero as usize], Op::Const(0)) {
+            continue;
+        }
+        let mut reads = 0;
+        let mut writes = 0;
+        if !b.ops[..b.ops.len() - 2].iter().all(|op| match op {
+            Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Load { size: 4, .. } => true,
+            Op::Load { size: 1, .. } => {
+                reads += 1;
+                true
+            }
+            Op::Store { size: 1, .. } => {
+                writes += 1;
+                true
+            }
+            _ => false,
+        }) || reads != 2
+            || writes != 1
+        {
+            continue;
+        }
+        let mut inputs = r
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .flat_map(|(_, block)| {
+                block.ops.iter().filter_map(move |op| match op {
+                    Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to == back.to => {
+                        Some(&block.ops[e.args[param as usize] as usize])
+                    }
+                    _ => None,
+                })
+            });
+        if matches!(inputs.next(), Some(Op::Const(4..=16))) && inputs.next().is_none() {
+            return Some(back.to);
+        }
+    }
+    None
+}
+
 /// A short scalar loop carrying a product across successive byte reads.
 /// This is a cost hint only. Keep every guest load, test and wrapping
 /// pointer update in the loop and leave copies and polled loops alone.

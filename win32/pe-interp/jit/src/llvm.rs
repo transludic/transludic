@@ -229,6 +229,7 @@ struct Lx<'a> {
     unroll_pairs: bool,
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
+    byte_lookup: Option<B>,
     grow: Option<B>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
@@ -1380,6 +1381,8 @@ impl Lx<'_> {
         };
         let hint = if self.nested_dot && to as usize == self.bi {
             ", !llvm.loop !16, !tc.nested.dot !{}"
+        } else if to as usize == self.bi && self.byte_lookup == Some(to) {
+            ", !llvm.loop !16"
         } else if pair {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
@@ -3743,12 +3746,12 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     }
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let ops = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-    // Branches around moves add short blocks. Allow a few extra blocks
-    // for these integer loops, with a tighter limit on total operations.
+    // Allow a few extra blocks for short integer loops with byte lookups
+    // or branches around moves, with a tighter limit on total operations.
     if mask == 0
         && !r.split
         && ops <= 1024
-        && conditional_move_loop(r).is_some()
+        && (conditional_move_loop(r).is_some() || ranges::byte_lookup_loop(r, entry).is_some())
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -4524,6 +4527,10 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
     };
+    let byte_lookup = match mode {
+        EntryMode::Primary(entry) if vmask == 0 => ranges::byte_lookup_loop(r, entry),
+        _ => None,
+    };
     let move_loop = match mode {
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
@@ -4626,6 +4633,7 @@ windows:"#,
             unroll_pairs: unroll_packed || unroll_spin,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
+            byte_lookup,
             grow: append.get(&bi).copied(),
             tail,
             self_loop,
