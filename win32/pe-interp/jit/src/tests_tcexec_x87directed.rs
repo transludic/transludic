@@ -17,7 +17,7 @@ type Row<T, const N: usize> = (T, [u64; N]);
 /// Runs each case on every row, in each of the control words `modes`, in both modes of the
 /// scheduler's test (`check_ir` changes that with each run). `put` writes a row's operands at
 /// DATA. `inspect` reads the module.
-fn check<T: Copy, const N: usize>(
+pub(crate) fn check<T: Copy, const N: usize>(
     name: &str,
     cases: Vec<Fun>,
     modes: [u16; N],
@@ -62,7 +62,7 @@ fn check<T: Copy, const N: usize>(
 
 /// The end of a window that has a copy for the directed modes: the result stays in ST(0) while it
 /// is stored as a single and compared.
-fn window_end(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
+pub(crate) fn window_end(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
     a.fst(dword_ptr(edi + 16))?;
     a.fcom(dword_ptr(edi + 16))?;
     a.fnstsw(ax)?;
