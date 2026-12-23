@@ -40,6 +40,14 @@ fn tc_x87_window_guards() {
             assert!(hot.contains("@llvm.roundeven.f64(double %"));
             assert!(!hot.contains("call double @llvm.trunc.f64"));
             assert!(ll.contains("call double @llvm.trunc.f64"));
+            // The window's own control word test (llvm_x87.rs window_guard); that it has the PC
+            // force in is pc_tests' check, in every module.
+            assert!(
+                hot.lines().any(|l| l.contains("_x87")
+                    && l.contains("cw = and i32 ")
+                    && l.ends_with("cwf, 3584")),
+                "{hot}"
+            );
         },
     );
 }
