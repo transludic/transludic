@@ -3435,6 +3435,9 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && mask == 0
         && matches!(r.blocks[entry].ops.last(), Some(Op::Call(c)) if c.cont.is_some()
              && matches!(r.blocks[entry].ops[c.exit.pc as usize], Op::Const(t) if t != r.pc))
+        // In a private copy, use the same wrapping i32 displacements
+        // as the caller. Widening before the offset hides matching stores.
+        && !leaves.iter().any(|l| l.pc == r.pc)
         && ranges::stack_frame(&r.blocks[entry])
     {
         return Some(entry);

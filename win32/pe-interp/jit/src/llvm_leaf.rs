@@ -149,6 +149,45 @@ fn wrapper_target(r: &Region) -> Option<u32> {
     .then_some(pc)
 }
 
+/// The wrapper reloads dword arguments freshly pushed by its caller,
+/// then pushes them again. Inlining keeps the two address calculations
+/// visible to LLVM, which can forward the actual values across the call.
+/// This is a cost estimate only. Guest stores and both depth checks remain.
+fn stack_arguments(r: &Region, caller: &Block) -> bool {
+    let ops = &caller.ops;
+    let Some(Op::Call(c)) = ops.last() else {
+        return false;
+    };
+    let Some((6, sp)) = ranges::displacement(ops, c.exit.state[6]) else {
+        return false;
+    };
+    let pushed = ops
+        .iter()
+        .filter_map(|op| {
+            let Op::Store { size: 4, addr, .. } = *op else {
+                return None;
+            };
+            let (6, off) = ranges::displacement(ops, addr)? else {
+                return None;
+            };
+            Some(off)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let body = &r.blocks[0].ops;
+    let mut forwarded = std::collections::BTreeSet::new();
+    for op in body {
+        if let Op::Store { size: 4, addr, val } = *op
+            && matches!(ranges::displacement(body, addr), Some((6, ..=-4)))
+            && let Op::Load { size: 4, addr, .. } = body[val as usize]
+            && let Some((6, n @ 4..)) = ranges::displacement(body, addr)
+            && pushed.contains(&sp.wrapping_add(n - 4))
+        {
+            forwarded.insert(n);
+        }
+    }
+    forwarded.len() >= 4
+}
+
 /// Inline short wrapper chains under a combined operation budget. A
 /// hard depth limit also bounds chains made of tiny forwarding stubs.
 /// Require the whole chain to resolve, excluding cycles and side entries.
@@ -225,6 +264,7 @@ pub(super) fn select<'a>(
         return Vec::new();
     }
     let mut candidates = Vec::new();
+    let mut forwarding = None;
     let mut budget = 3072;
     let direct_calls = sites.values().map(Vec::len).sum::<usize>();
     let recursive = !caller.split && caller.blocks.len() <= 32 && sites.contains_key(&caller.pc);
@@ -272,6 +312,17 @@ pub(super) fn select<'a>(
         }
         if restricted {
             continue;
+        }
+        if forwarding.is_none()
+            && n <= 2
+            && cost <= 192
+            && vec_mask(r) == 0
+            && wrapper_target(r).is_some_and(|child| child != pc && child != caller.pc)
+            && blocks
+                .iter()
+                .any(|&i| stack_arguments(r, &caller.blocks[i]))
+        {
+            forwarding = Some(r);
         }
         // Tiny FLDCW helpers in math libraries often reload the word
         // immediately after the caller stored it. Keep the ordinary
@@ -372,6 +423,14 @@ pub(super) fn select<'a>(
         if leaves.len() == 4 {
             break;
         }
+    }
+    // Keep one such wrapper alone. This also rules out cycles of
+    // alwaysinline wrappers even with mutually recursive guest calls.
+    if leaves.is_empty()
+        && let Some(r) = forwarding
+        && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
+    {
+        leaves.push(r);
     }
     leaves
 }
