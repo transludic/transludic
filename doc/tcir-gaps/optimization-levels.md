@@ -79,3 +79,28 @@ The tc level-2 build at `eeb5a9cb8` keeps this chain scalar. In the [deeper SLP 
 | tc level 2 with deeper SLP | 0.876967 / 0.876343 | 1.006177 / 1.006177 |
 
 The scalar lowering wins on the X1 and loses on the i9-13900H. A global change to the SLP policy would trade performance between these hosts.
+
+### Rust engine builds
+
+On the three engines with matching Rust and tc output, the level-2 Rust build took **0.986661× AM and 0.986524× GM** of level-3 Rust cycles. Doom 3 SIMD accounts for most of the difference. This experiment leaves main Rust at level 3 as the performance baseline.
+
+The [engine runs](rust-engine-levels.tsv) used the same generated main Rust sources at `68974e5c7`, release ThinLTO, the default x87 precision setting and X1 CPU 3. Each engine contributes one ratio of warm medians. Discard round **one** in this file. Counts include startup. The last row compares the two Rust levels against main Rust's own frame log. Both agree with it, but 959 of the 973 frames differ from the [PC53 reference](asm-precision.md), so the row is excluded from the means.
+
+| Engine | Warm pairs | Cycle median 2 / 3 | Instruction median 2 / 3 | Paired cycle AM / GM |
+|---|---:|---:|---:|---:|
+| `q3` | 4 | 0.998059 | 1.002990 | 0.998134 / 0.998133 |
+| `qbench` | 8 | 0.998409 | 0.997454 | 0.999209 / 0.999208 |
+| `d3simd` | 3 | 0.963514 | 0.966589 | 0.962771 / 0.962768 |
+| `qbench_asm` | 8 | 0.999414 | 1.004654 | 1.000132 / 1.000130 |
+
+#### Doom 3 SIMD at guest `43f630`
+
+Saving the optimized ThinLTO bitcode reproduced each Rust executable's build ID. The level-2 entry uses scalar single-precision arithmetic. At level 3 the bitcode contains both two- and four-lane float multiplies and adds. In a hot loop, packing the values and extracting the results costs more instructions than the vector arithmetic saves.
+
+| Build | Loop through first back edge | Static instructions | Arithmetic |
+|---|---|---:|---|
+| Rust 2 | `658a30–658bcc` | 89 | 8 `mulss`, 8 `addss` |
+| Rust 3 | `6593f0–659602` | 125 | 2 `mulps`, 2 `addps` |
+| tc 2 at `37330ce33` | `fc9e50–fc9e8e` | 16 | 2 `mulps`, 2 `addps` |
+
+The Rust level-3 loop contains 12 `shufps`, 12 `movaps` and 24 `movd` instructions. The tc loop loads four vectors directly from guest memory and keeps the accumulator packed. These are instruction counts for one path. They do not establish how much of the whole-engine cycle change comes from this loop. Local CPU 6 cycle samples attributed 3,364 of 35,204 samples to the Rust level-2 entry and 4,422 of 37,030 to level 3.
