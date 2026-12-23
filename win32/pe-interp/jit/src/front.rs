@@ -3648,8 +3648,9 @@ impl Fe<'_> {
                 Pxor_mm_mmm64 | Pxor_xmm_xmmm128 | Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128 => {
                     Some(Packed::Xor)
                 }
-                Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128
-                | Andnpd_xmm_xmmm128 => Some(Packed::AndN),
+                Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128 | Andnpd_xmm_xmmm128 => {
+                    Some(Packed::AndN)
+                }
                 Pmullw_mm_mmm64 | Pmullw_xmm_xmmm128 => Some(Packed::MulLW),
                 Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128 => Some(Packed::MulHW),
                 Pmulhuw_mm_mmm64 | Pmulhuw_xmm_xmmm128 => Some(Packed::MulHUW),
@@ -3657,9 +3658,8 @@ impl Fe<'_> {
                 Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
                 _ => None,
             };
-            let op = op.filter(|o| {
-                d != s || matches!(o, Packed::MulLW | Packed::MulHW | Packed::MulHUW)
-            });
+            let op = op
+                .filter(|o| d != s || matches!(o, Packed::MulLW | Packed::MulHW | Packed::MulHUW));
             if let Some(op) = op {
                 let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
                 let of = self.emit(Op::Packed {
@@ -4371,9 +4371,7 @@ impl Fe<'_> {
                 // without wrapping, so a + k < 0 is a < -k, which no -k but the most negative
                 // value's wraps. LLVM is left with ZF | (a & r) < 0 otherwise.
                 (Fk::Add, C::l | C::ge | C::le | C::g)
-                    if self
-                        .const_of(p.b)
-                        .is_some_and(|k| (k << sh) != 0x8000_0000) =>
+                    if self.const_of(p.b).is_some_and(|k| (k << sh) != 0x8000_0000) =>
                 {
                     let k = ((self.const_of(p.b).unwrap() << sh) as i32) >> sh;
                     let a = sext(self, p.a);
