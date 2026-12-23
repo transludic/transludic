@@ -531,6 +531,7 @@ pub(super) struct Fixed {
     /// Local slots are costly across repeated recursive calls.
     recursive: bool,
     pub(super) tops: Vec<i32>,
+    pub(super) extrema: Vec<Option<predicate::Extremum>>,
     /// Net TOP change if every return under this plan agrees.
     delta: Option<i32>,
     resume: Vec<Vec<B>>,
@@ -554,6 +555,9 @@ impl Fixed {
     }
 
     pub(super) fn guard(&self) -> String {
+        if !self.extrema.is_empty() {
+            return "%ext_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %ext_serial = icmp eq i8 %ext_parallel, 0\n  %ext_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %ext_serial, %ext_empty".into();
+        }
         if !self.relative() {
             return "%valid_top = icmp eq i32 %top, 8".into();
         }
@@ -891,9 +895,21 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         recursive,
         comparison,
         directed,
-        resume,
         entry,
         tops,
+        extrema: if back_edge
+            && calls == 0
+            && comparisons >= 4
+            && upper == 8
+            && resume.is_empty()
+            && !r.split
+            && r.blocks.len() <= 128
+        {
+            predicate::extrema(r, entry)
+        } else {
+            Vec::new()
+        },
+        resume,
         delta: if consistent && calls == 0 {
             delta
         } else {
@@ -2424,6 +2440,14 @@ entry:
                 };
                 let a = st.get(self, 0);
                 let b = self.fast_src(st, src, me, i);
+                let a = if let Some(step) = self.extremum
+                    && let Some(merged) = step.fold(&mut self.body, &a, &b)
+                {
+                    st.set(0, merged.clone());
+                    merged
+                } else {
+                    a
+                };
                 // Quieting cannot change a comparison outcome, including
                 // unordered. Match the FLD value so the ordered comparison
                 // and select can become a single MAXSD or MINSD.

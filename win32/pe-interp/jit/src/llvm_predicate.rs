@@ -152,3 +152,158 @@ impl Lx<'_> {
         Some(format!("%{inv}"))
     }
 }
+
+/// An unrolled sequence of FCOM / conditional replacement diamonds. A
+/// strict update keeps the earlier operand on a tie (including ±0) or
+/// unordered. Starting a partial reduction at -∞ (+∞ for minimum) skips
+/// NaNs in the inputs. Merging into the original ST(0) with the same
+/// predicate preserves an initial NaN, including its sign and payload.
+#[derive(Clone, Copy)]
+pub(super) struct Extremum {
+    index: usize,
+    last: bool,
+    max: bool,
+}
+
+// Require a pure compare and a reload of the very same wrapping address.
+// The true and false edges may be laid out in either order.
+fn replacement(r: &Region, i: usize, incoming: &[usize]) -> Option<(usize, bool)> {
+    let [
+        ops @ ..,
+        Op::BrIf(cond, Target::Block(yes)),
+        Op::Br(Target::Block(no)),
+    ] = r.blocks[i].ops.as_slice()
+    else {
+        return None;
+    };
+    let (at, codes) = comparison(ops)?;
+    let Op::X87(X87::Com(FSrc::Mem64(a))) = ops[at] else {
+        return None;
+    };
+    let (base, offset) = ranges::displacement(ops, a)?;
+    if !ops.iter().enumerate().all(|(idx, op)| {
+        idx == at
+            || matches!(
+                op,
+                Op::Param(_)
+                    | Op::Const(_)
+                    | Op::Bin(..)
+                    | Op::Eqz(_)
+                    | Op::Popcnt(_)
+                    | Op::LoadState(S_FTOP | S_FCC)
+                    | Op::StoreState(S_FCC, _)
+            )
+    }) {
+        return None;
+    }
+    let [lt, eq, un, gt] = codes.map(|code| outcome(ops, at, *cond, code)?.condition());
+    if eq? != un? || lt? == gt? {
+        return None;
+    }
+    let (reload, keep) = if eq? { (no, yes) } else { (yes, no) };
+    let to = keep.to as usize;
+    let load = reload.to as usize;
+    if to <= i
+        || load == to
+        || incoming[to] != 2
+        || incoming[load] != 1
+        || !matches!(ops[reload.args[base as usize] as usize], Op::Param(k) if k == base)
+    {
+        return None;
+    }
+    let ops = &r.blocks[load].ops;
+    let mut body = ops
+        .iter()
+        .filter(|op| !matches!(op, Op::Param(_) | Op::Const(_) | Op::Bin(..)));
+    if !matches!(body.next(), Some(Op::X87(X87::SetSt(0))))
+        || !matches!(body.next(), Some(Op::X87(X87::Pop)))
+        || !matches!(body.next(), Some(Op::X87(X87::LoadF64(v))) if ranges::displacement(ops, *v) == Some((base, offset)))
+        || !matches!(body.next(), Some(Op::Br(Target::Block(e))) if e.to == keep.to)
+        || body.next().is_some()
+    {
+        return None;
+    }
+    Some((to, lt? != eq?))
+}
+
+/// Only the fixed primary entry can reach the chain. Reject any other
+/// path into its interior and any opportunity to yield after the entry
+/// check for parallel guest threads.
+pub(super) fn extrema(r: &Region, entry: usize) -> Vec<Option<Extremum>> {
+    let mut incoming = vec![0; r.blocks.len()];
+    incoming[entry] += 1;
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        match op {
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {
+                incoming[e.to as usize] += 1;
+            }
+            Op::Br(Target::Block(_))
+            | Op::BrIf(_, Target::Block(_))
+            | Op::Call(_)
+            | Op::Spin(_)
+            | Op::DivError { .. } => return Vec::new(),
+            op if op.is_helper() => return Vec::new(),
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; incoming.len()];
+    for first in 0..incoming.len() {
+        if seen[first] {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut i = first;
+        let mut direction = None;
+        while let Some((next, max)) = replacement(r, i, &incoming) {
+            if *direction.get_or_insert(max) != max {
+                break;
+            }
+            seen[i] = true;
+            chain.push(i);
+            i = next;
+        }
+        if chain.len() >= 4 {
+            let mut steps = vec![None; incoming.len()];
+            for (index, &i) in chain.iter().enumerate() {
+                steps[i] = Some(Extremum {
+                    index,
+                    last: index + 1 == chain.len(),
+                    max: direction.unwrap(),
+                });
+            }
+            return steps;
+        }
+    }
+    Vec::new()
+}
+
+impl Extremum {
+    /// Compute the same ST(0) along an independent dependency chain.
+    /// Leave the original comparisons in place for any observable flags,
+    /// status or integer outputs. LLVM drops their unused results.
+    pub(super) fn fold(self, body: &mut String, a: &str, b: &str) -> Option<String> {
+        let op = if self.max { "olt" } else { "ogt" };
+        let i = self.index;
+        let (prior, next) = if self.last {
+            ("%ext_initial".to_owned(), format!("%ext{}", i - 1))
+        } else if i == 0 {
+            let _ = writeln!(
+                body,
+                "  %ext_initial = select i1 true, double {a}, double {a}"
+            );
+            let seed = if self.max {
+                "0xFFF0000000000000"
+            } else {
+                "0x7FF0000000000000"
+            };
+            (seed.to_owned(), b.to_owned())
+        } else {
+            (format!("%ext{}", i - 1), b.to_owned())
+        };
+        let _ = writeln!(
+            body,
+            "  %ext_cmp{i} = fcmp {op} double {prior}, {next}\n  %ext{i} = select i1 %ext_cmp{i}, double {next}, double {prior}"
+        );
+        self.last.then(|| format!("%ext{i}"))
+    }
+}

@@ -2764,3 +2764,106 @@ fn tc_x87_native_stack_updates() {
         );
     }
 }
+
+#[test]
+fn tc_x87_window_extrema() {
+    use crate::tests_tcexec_parallel::sites;
+    let values = [
+        0x7ff0_0000_0000_0123u64,
+        0xfff8_1111_2222_3333,
+        (-0.0f64).to_bits(),
+        0,
+        1,
+        (-1.0f64).to_bits(),
+        1.0f64.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::INFINITY.to_bits(),
+    ];
+    for variant in 0..5 {
+        let (name, body) = case("ordered x87 reductions", move |a| {
+            let mut again = a.create_label();
+            let middle = a.create_label();
+            a.fld(qword_ptr(esi + 0x100000))?;
+            if variant == 4 {
+                a.test(edx, edx)?;
+                a.jz(middle)?;
+            }
+            a.set_label(&mut again)?;
+            for i in 1..=5 {
+                let mut skip = if variant == 4 && i == 2 {
+                    middle
+                } else {
+                    a.create_label()
+                };
+                let addr = esi + 0x100000 + i * 8;
+                a.fcom(qword_ptr(addr))?;
+                a.fnstsw(ax)?;
+                if variant == 1 {
+                    a.test(ah, 0x45)?;
+                    a.jnz(skip)?;
+                } else {
+                    // A different unordered rule in the middle breaks the chain.
+                    a.test(ah, if variant == 2 && i == 3 { 1 } else { 5 })?;
+                    a.jp(skip)?;
+                }
+                a.fstp(st0)?;
+                let extra = if variant == 3 && i == 3 { 8 } else { 0 };
+                a.fld(qword_ptr(addr + extra))?;
+                a.set_label(&mut skip)?;
+            }
+            a.add(esi, 40)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_extrema",
+            vec![fun(&name, body, vec![])],
+            if variant < 2 {
+                2 * values.len().pow(2)
+            } else {
+                18
+            },
+            &Hooks {
+                prep: &|k, ctx| {
+                    let pair = k / 2;
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.edi = if pair % 3 == 0 { DATA + 16 } else { DATA + 192 };
+                    ctx.cpu.regs.ecx = if pair % 2 == 0 { 2 } else { 1 };
+                    ctx.cpu.regs.edx = (pair % 2) as u32;
+                    ctx.cpu.fpu.st_top = if pair == 1 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if pair == 2 { 0x0e7f } else { 0x027f };
+                    let x = values[pair / values.len()];
+                    let y = values[pair % values.len()];
+                    let nan = values[0];
+                    for (i, v) in [x, nan, y, x, nan, y, nan, nan, y, x, nan]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctx.memory.write::<u64>(DATA + i as u32 * 8, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, rest) = ll.split_once("define internal").unwrap();
+                assert_eq!(hot.contains("%ext_initial"), variant < 2);
+                assert_eq!(
+                    sites(ll).iter().filter(|s| s.kind == "extrema").count(),
+                    usize::from(variant < 2)
+                );
+                if variant < 2 {
+                    assert!(hot.contains(if variant == 0 {
+                        "fcmp olt double 0xFFF0"
+                    } else {
+                        "fcmp ogt double 0x7FF0"
+                    }));
+                    let cold = rest.split("define internal").next().unwrap();
+                    assert!(cold.matches("load volatile double").count() >= 11);
+                }
+            },
+        );
+    }
+}

@@ -217,6 +217,7 @@ struct Lx<'a> {
     private_return: bool,
     /// Entry-relative TOPs of the fixed plan. Checked on every return.
     fixed_tops: &'a [i32],
+    extremum: Option<predicate::Extremum>,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
     /// First pure flag operation recomputed under the current cold label.
@@ -3344,7 +3345,7 @@ fn module_tc_inner(
                 leaves,
                 links,
             );
-            EntryMode::OtherEntry
+            EntryMode::OtherEntry { preserve: false }
         } else if exact || vec_mask(r) & TC_X87 == 0 {
             EntryMode::Exact
         } else if let Some(plan) = x87win::fixed_stack(r, leaves) {
@@ -3376,7 +3377,9 @@ fn module_tc_inner(
                     );
                 }
             }
-            EntryMode::OtherEntry
+            EntryMode::OtherEntry {
+                preserve: !plan.extrema.is_empty(),
+            }
         } else {
             EntryMode::Windows
         };
@@ -3737,7 +3740,9 @@ enum EntryMode<'a> {
     Primary(usize),
     Values(abi::Signature),
     /// General dispatch when the primary entry guard fails.
-    OtherEntry,
+    OtherEntry {
+        preserve: bool,
+    },
 }
 
 /// Parameters passed through in the same slot retain their incoming
@@ -3941,12 +3946,12 @@ fn emit_with<'a>(
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
         || links.carry_returns.contains(&r.pc))
-        && !matches!(mode, EntryMode::Directed(..) | EntryMode::OtherEntry);
+        && !matches!(mode, EntryMode::Directed(..) | EntryMode::OtherEntry { .. });
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
     let sites = sites.filter(|s| {
         !leaves.iter().any(|l| l.pc == r.pc)
-            && (!matches!(mode, EntryMode::OtherEntry)
+            && (!matches!(mode, EntryMode::OtherEntry { .. })
                 || s.values()
                     .flatten()
                     .all(|l| leaf::eligible(l) || leaf::guarded(l)))
@@ -4049,7 +4054,9 @@ fn emit_with<'a>(
         );
     }
     let reusable = match sites {
-        Some(sites) if !matches!(mode, EntryMode::OtherEntry) => indirect::reusable(r, sites),
+        Some(sites) if !matches!(mode, EntryMode::OtherEntry { .. }) => {
+            indirect::reusable(r, sites)
+        }
         _ => Vec::new(),
     };
     if !reusable.is_empty() {
@@ -4118,12 +4125,12 @@ fn emit_with<'a>(
         && vmask & 0xff != 0
         && matches!(
             mode,
-            EntryMode::Windows | EntryMode::OtherEntry | EntryMode::Exact
+            EntryMode::Windows | EntryMode::OtherEntry { .. } | EntryMode::Exact
         ))
     .then(|| xmm_paths(r));
     let split_xmm = r.entries.len() > 1
         && r.entries[0] == (r.pc, 0)
-        && !matches!(mode, EntryMode::OtherEntry)
+        && !matches!(mode, EntryMode::OtherEntry { .. })
         && xmm.as_ref().is_some_and(|paths| paths.live.contains(&0));
     // Acyclic helpers can take the scalar path without loading any XMM
     // register. Keep the private allocation on loops so LLVM can promote
@@ -4477,6 +4484,10 @@ windows:"#,
             carry_returns: links.carry_returns,
             guarded_return,
             private_return: matches!(mode, EntryMode::Fixed(_, n) if (n..epilogue_end).contains(&bi)),
+            extremum: match mode {
+                EntryMode::Fixed(plan, _) => plan.extrema.get(bi).copied().flatten(),
+                _ => None,
+            },
             fixed_tops: match mode {
                 EntryMode::Fixed(plan, _) => &plan.tops,
                 _ => &[],
@@ -4521,7 +4532,8 @@ windows:"#,
             fast: 0..0,
             fast_suffix: None,
             paired_words: Vec::new(),
-            preserve_accesses: tc.is_some() && reduce::fill(&r.blocks[bi], bi as B).is_some(),
+            preserve_accesses: matches!(mode, EntryMode::OtherEntry { preserve: true })
+                || tc.is_some() && reduce::fill(&r.blocks[bi], bi as B).is_some(),
             spill_slow: false,
             slow,
             scratch,
@@ -4554,7 +4566,7 @@ windows:"#,
             EntryMode::Exact
                 if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
             EntryMode::Windows if lx.balanced_loop().is_some() => {}
-            EntryMode::Windows | EntryMode::OtherEntry
+            EntryMode::Windows | EntryMode::OtherEntry { .. }
                 if ops.iter().any(|op| matches!(op, Op::X87(_))) =>
             {
                 lx.windowed_block(floating.as_ref().filter(|p| p.first == bi))
@@ -4596,7 +4608,7 @@ windows:"#,
             r.pc,
             precision.bits()
         ),
-        (true, EntryMode::OtherEntry) => format!(
+        (true, EntryMode::OtherEntry { .. }) => format!(
             "define internal i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{",
             r.pc
         ),
