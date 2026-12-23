@@ -4806,9 +4806,9 @@ fn emit_with<'a>(
         private_callbacks = callbacks.private;
         guarded_sites = callbacks.guarded;
         late_call_flags = callbacks.late;
-    } else if arithmetic {
-        // A fixed x87 loop also has cold flag consumers. A direct
-        // call to a private leaf needs the flags only on rejection.
+    } else if arithmetic || !forwarded.is_empty() && vec_mask(r) == 0 {
+        // Private integer and x87 leaves clear the flags on entry.
+        // A direct call needs the incoming word only on rejection.
         late_call_flags = r
             .blocks
             .iter()

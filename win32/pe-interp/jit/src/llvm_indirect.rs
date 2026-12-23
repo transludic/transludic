@@ -667,7 +667,6 @@ impl Lx<'_> {
         // cold use so it can receive its own flag expression once that
         // edge is known. Sharing one expression hoists it above the switch.
         let direct = self.private_regs
-            && self.forward_arithmetic
             && self.late_call_flags.get(self.bi) == Some(&true)
             && self.late.contains_key(&self.bi);
         let indirect = (self.private_regs || self.delayed_indirect())

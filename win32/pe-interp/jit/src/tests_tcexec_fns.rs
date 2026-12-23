@@ -6833,6 +6833,68 @@ fn tc_inline_leaf_resume_chain() {
 }
 
 #[test]
+fn tc_inline_leaf_join_flags() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            a.add(eax, 3)?;
+            a.ret()
+        }),
+    );
+    for observe in [false, true] {
+        let caller = install_leaf(
+            &mut ctx,
+            CODE,
+            b(move |a| {
+                let mut invoke = a.create_label();
+                a.test(ebx, ebx)?;
+                a.je(invoke)?;
+                a.inc(dword_ptr(esi))?;
+                a.set_label(&mut invoke)?;
+                if observe {
+                    a.seto(dl)?;
+                }
+                // The rejected CALL must use the pre-increment operand even
+                // though both the increment and this store have overwritten it.
+                a.mov(dword_ptr(esi), 42)?;
+                // Repeated calls qualify this leaf for a private frame.
+                a.call(LEAF as u64)?;
+                a.call(LEAF as u64)?;
+                a.ret()
+            }),
+        );
+        let (ll, _) = llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        );
+        assert!(ll.contains("%leaf_regs = alloca"));
+        assert_eq!(ll.contains("_saved = phi i32"), !observe);
+        assert_eq!(ll.contains("_cold0_late"), !observe);
+        let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_inline_join", &[CODE]) else {
+            return;
+        };
+        for (limit, target) in [(2, LEAF), (u32::MAX, DONE)] {
+            unsafe { *m.limit = limit };
+            for branch in [0, 1] {
+                for word in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+                    assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+                        ctx.cpu.regs.ebx = branch;
+                        ctx.memory.write::<u32>(DATA, word);
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_inline_leaf_late_flags() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;
