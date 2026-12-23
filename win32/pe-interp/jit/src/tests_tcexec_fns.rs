@@ -3526,6 +3526,71 @@ fn tc_dead_flags_loop() {
 }
 
 #[test]
+fn tc_byte_lookup_loop_entry() {
+    for (count, enter) in [
+        (None, 0),
+        (Some(1), 0),
+        (Some(8), 0),
+        (Some(16), 0),
+        (Some(16), 1),
+        (Some(17), 0),
+    ] {
+        let body = b(move |a| {
+            let mut top = a.create_label();
+            if let Some(n) = count {
+                a.mov(ecx, n)?;
+            } else {
+                a.mov(ecx, ebp)?;
+            }
+            a.set_label(&mut top)?;
+            a.movzx(eax, byte_ptr(esi + ecx))?;
+            a.mov(al, byte_ptr(ebx + eax))?;
+            a.mov(byte_ptr(edi + ecx), al)?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.ret()
+        });
+        let mut lookup = fun("byte lookup", body, vec![]);
+        lookup.enter = enter;
+        check_ir(
+            "tc_byte_lookup_loop_entry",
+            vec![lookup],
+            16,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 32;
+                    ctx.cpu.regs.ebp = k as u32 + 1;
+                    // Dispatch directly to the loop with a different count.
+                    ctx.cpu.regs.ecx = k as u32 + 2;
+                    ctx.cpu.regs.ebx = DATA;
+                    // Both directions of overlap, repeated indices, and
+                    // writes into the table used by later iterations.
+                    ctx.cpu.regs.edi = DATA + [31, 32, 33, 0][k % 4];
+                    for i in 0..64 {
+                        ctx.memory.write::<u8>(DATA + i, (i as u8 ^ k as u8) & 15);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                if !matches!(count, Some(4..=16)) {
+                    assert!(!ll.contains("!llvm.loop !16"));
+                    return;
+                }
+                let (hot, fallback) = ll.split_once("define internal i64").unwrap();
+                assert!(hot.contains("icmp eq i32 %pc_in"));
+                assert!(!hot.contains("switch i32 %pc_in"));
+                assert!(fallback.contains("switch i32 %pc_in"));
+                assert_eq!(hot.matches("!llvm.loop !16").count(), 1);
+                assert!(!fallback.contains("!llvm.loop !16"));
+                assert!(ll.contains("llvm.loop.unroll.full"));
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_conditional_move_loop_entry() {
     let body = b(|a| {
         let mut top = a.create_label();

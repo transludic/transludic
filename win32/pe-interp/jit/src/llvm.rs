@@ -197,6 +197,7 @@ struct Lx<'a> {
     native_sse: bool,
     native_stores: bool,
     native_sqrt: usize,
+    native_dot: Option<usize>,
     native_branch_sqrt: bool,
     native_sums: bool,
     /// Short integer leaves often spend more code on flags than on the result.
@@ -228,6 +229,7 @@ struct Lx<'a> {
     unroll_pairs: bool,
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
+    byte_lookup: Option<B>,
     grow: Option<B>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
@@ -1378,7 +1380,9 @@ impl Lx<'_> {
                 && reduce::conditional_pair(self.r, self.bi, to)
         };
         let hint = if self.nested_dot && to as usize == self.bi {
-            ", !llvm.loop !16, !tc.nested.dot !18"
+            ", !llvm.loop !16, !tc.nested.dot !{}"
+        } else if to as usize == self.bi && self.byte_lookup == Some(to) {
+            ", !llvm.loop !16"
         } else if pair {
             ", !llvm.loop !6"
         } else if let Some(plan) = self.move_loop
@@ -2569,10 +2573,12 @@ impl Lx<'_> {
         }
         match c.cont {
             Some(cont) => {
-                // A fixed plan rechecks TOP after every guest call.
-                // Only arithmetic also depends on the control word, tested with the
-                // runtime's PC force ORed in, as the entry's hoisted guard.
-                if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0 {
+                // Recheck TOP and, for arithmetic, the control word before
+                // continuing a fixed plan. An integer epilogue preserves
+                // the callee's actual vector state on its way out.
+                if self.vmask & (TC_CHECK_CW | TC_TOP_ONLY) != 0
+                    && !leaf::integer_epilogue(self.r, cont as usize)
+                {
                     let top = self.load_state(S_FTOP);
                     let cw = (self.vmask & TC_CHECK_CW != 0).then(|| self.load_state(S_FCW));
                     let (ready, resume) = (self.fresh("ready"), self.fresh("resume"));
@@ -3305,7 +3311,9 @@ pub fn module_tc_linked(
             )
         });
     // Reserve an additional native module for repeated intermediate
-    // stores or memory operations on a square-root path.
+    // stores, square roots or a carried dot product. Keep nested
+    // reductions in ordinary IR for vectorization across columns.
+    let nested = ll.contains("!tc.nested.dot ");
     let chain = !exact
         && regions.iter().any(|r| {
             x87win::branch_sqrt(r)
@@ -3313,6 +3321,7 @@ pub fn module_tc_linked(
                     x87win::store_chain(&b.ops)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
+                        || !nested && reduce::dot_tail(&b.ops, i).is_some()
                         || x87win::parallel_sums(&b.ops, i)
                 })
         });
@@ -3514,9 +3523,6 @@ fn module_tc_inner(
     }
     if s.contains("!llvm.loop !16") {
         s += "!16 = distinct !{!16, !17}\n!17 = !{!\"llvm.loop.unroll.full\"}\n";
-    }
-    if s.contains("!tc.nested.dot ") {
-        s += "!18 = !{}\n";
     }
     if s.contains("!llvm.loop !10") {
         s += "!10 = distinct !{!10, !11}\n!11 = !{!\"llvm.loop.unroll.count\", i32 8}\n";
@@ -3742,12 +3748,12 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     }
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
     let ops = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-    // Branches around moves add short blocks. Allow a few extra blocks
-    // for these integer loops, with a tighter limit on total operations.
+    // Allow a few extra blocks for short integer loops with byte lookups
+    // or branches around moves, with a tighter limit on total operations.
     if mask == 0
         && !r.split
         && ops <= 1024
-        && conditional_move_loop(r).is_some()
+        && (conditional_move_loop(r).is_some() || ranges::byte_lookup_loop(r, entry).is_some())
         && r.blocks
             .iter()
             .all(|b| !matches!(b.ops.last(), Some(Op::Call(_))))
@@ -4523,6 +4529,10 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => division::return_copy(r),
         _ => None,
     };
+    let byte_lookup = match mode {
+        EntryMode::Primary(entry) if vmask == 0 => ranges::byte_lookup_loop(r, entry),
+        _ => None,
+    };
     let move_loop = match mode {
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
@@ -4563,22 +4573,7 @@ windows:"#,
         // A periodic handoff looks costly to LLVM, even in an otherwise
         // register-only loop. Pair iterations to expose short recurrences.
         // Each original handoff test still runs at its original position.
-        let unroll_spin = tc.is_some()
-            && ops.len() <= 128
-            && matches!(ops.first(), Some(Op::Spin(false)))
-            && ops[1..].iter().all(|op| {
-                matches!(
-                    op,
-                    Op::Const(_)
-                        | Op::Param(_)
-                        | Op::Bin(..)
-                        | Op::Eqz(_)
-                        | Op::Popcnt(_)
-                        | Op::Select(..)
-                        | Op::BrIf(_, Target::Block(_))
-                        | Op::Br(Target::Block(_))
-                )
-            });
+        let unroll_spin = tc.is_some() && reduce::register_spin(ops);
         // Extra return blocks have a synthetic predecessor. Commit
         // every register there and let LLVM remove redundant stores.
         let write = writes
@@ -4625,6 +4620,7 @@ windows:"#,
             unroll_pairs: unroll_packed || unroll_spin,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
+            byte_lookup,
             grow: append.get(&bi).copied(),
             tail,
             self_loop,
@@ -4637,6 +4633,13 @@ windows:"#,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             native_stores: native_sse && x87win::store_chain(ops),
             native_branch_sqrt,
+            native_dot: if native_sse
+                && matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot.is_none())
+            {
+                reduce::dot_tail(ops, bi)
+            } else {
+                None
+            },
             native_sqrt: if native_sse {
                 x87win::sqrt_prefix(ops, bi)
             } else {
@@ -4774,7 +4777,11 @@ windows:"#,
     for (bi, (body, cold_flags)) in bodies.iter().enumerate() {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
+        let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
         for k in 0..NP {
+            if wide.as_ref().is_some_and(|w| w.replaces(k)) {
+                continue;
+            }
             if k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
@@ -4791,6 +4798,9 @@ windows:"#,
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
             let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+        }
+        if let Some(wide) = wide {
+            wide.emit(out, bi, inc);
         }
         if div_merges.contains(&bi) && !late.contains_key(&bi) {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");

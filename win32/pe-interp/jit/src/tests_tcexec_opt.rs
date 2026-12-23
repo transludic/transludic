@@ -17,7 +17,7 @@ pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
 
 #[test]
 fn the_execution_tests_run_the_shipped_passes() {
-    let ll = "br i1 %serial, label %b2_scoped, label %b2_ordered, !tc.nested.dot !18";
+    let ll = "br i1 %serial, label %b2_scoped, label %b2_ordered, !tc.nested.dot !{}";
     let base = build::Config::for_target("x86_64-unknown-linux-gnu", "", String::new());
     assert!(base.opt_args[0].starts_with("-passes=default<O2>,"));
     if cfg!(target_arch = "x86_64") {
