@@ -316,6 +316,117 @@ fn byte_lookup_loop(r: &Region, entry: usize) -> Option<B> {
     None
 }
 
+/// Two descending byte streams. Express each address as a constant
+/// host base plus the remaining count. The bounds check covers the
+/// subtraction forming that base, including the unused count-zero
+/// address. The table lookup can depend on earlier stores as usual.
+#[derive(Clone, Copy)]
+pub(super) struct ByteBases {
+    head: B,
+    count: u32,
+    streams: [(V, u32, Option<u32>); 2],
+}
+
+impl ByteBases {
+    /// Only byte_lookup_loop returns a self edge. It proves one input
+    /// with a small positive constant count, decremented until zero.
+    pub(super) fn find(r: &Region, (head, latch): (B, B)) -> Option<Self> {
+        let b = &r.blocks[head as usize];
+        if head != latch
+            || r.split
+            || !r.entries.contains(&(b.pc, head))
+            || r.blocks
+                .iter()
+                .any(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+        {
+            return None;
+        }
+        // A specialized divide or a second loop could emit several
+        // versions of its outgoing edge. Require a single straight-line
+        // predecessor so the two base definitions dominate every use.
+        if !r.blocks.iter().any(|from| {
+            matches!(&from.ops[..], [ops @ .., Op::Br(Target::Block(e))]
+                if e.to == head && ops.iter().all(|op| matches!(op,
+                    Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_)
+                    | Op::Load { .. } | Op::Store { .. })))
+        }) {
+            return None;
+        }
+        let [.., Op::BrIf(cond, Target::Block(back)), _] = &b.ops[..] else {
+            return None;
+        };
+        let ops = &b.ops;
+        let Op::Bin(Bin::Ne, next, _) = ops[*cond as usize] else {
+            return None;
+        };
+        let (count, _) = displacement(ops, next)?;
+        let step = |v: V| {
+            let Op::Param(k) = ops[v as usize] else {
+                return None;
+            };
+            let (root, step) = displacement(ops, back.args[k as usize])?;
+            (root == k).then_some((k, step))
+        };
+        let stream = |addr: V| {
+            if let Some((i, -1)) = step(addr) {
+                return Some((addr, i, None));
+            }
+            let Op::Bin(Bin::Add, a, b) = ops[addr as usize] else {
+                return None;
+            };
+            match (step(a)?, step(b)?) {
+                ((i, -1), (k, 0)) | ((k, 0), (i, -1)) => Some((addr, i, Some(k))),
+                _ => None,
+            }
+        };
+        let source = ops.iter().find_map(|op| match op {
+            Op::Load { size: 1, addr, .. } => stream(*addr),
+            _ => None,
+        })?;
+        let dest = ops.iter().find_map(|op| match op {
+            Op::Store { size: 1, addr, .. } => stream(*addr),
+            _ => None,
+        })?;
+        Some(Self {
+            head,
+            count,
+            streams: [source, dest],
+        })
+    }
+
+    fn guard(self, c: &mut Lx<'_>, args: &[String]) {
+        let n = &args[self.count as usize];
+        for (j, (_, k, extra)) in self.streams.iter().enumerate() {
+            let top = &args[*k as usize];
+            let other = extra.map_or("0", |p| &args[p as usize]);
+            let _ = writeln!(
+                c.body,
+                "  %lookup{j}top = add i32 {top}, {other}
+  %lookup{j}fits = icmp uge i32 %lookup{j}top, {n}
+  %lookup{j}base = sub i32 %lookup{j}top, {n}
+  %lookup{j}offset = zext i32 %lookup{j}base to i64
+  %lookup{j} = getelementptr i8, ptr %mem, i64 %lookup{j}offset"
+            );
+        }
+        c.body += "  %lookup_fits = and i1 %lookup0fits, %lookup1fits
+  br i1 %lookup_fits, label %lookup_start, label %lookup_wrap, !prof !5\n";
+        c.label("lookup_wrap".into());
+        // The predecessor may have written memory already. Continue at
+        // the first iteration, with its actual incoming register values.
+        for (k, arg) in args.iter().enumerate() {
+            c.store_state(param_off(k as u32), arg);
+        }
+        let pc = c.r.blocks[self.head as usize].pc;
+        let _ = writeln!(
+            c.body,
+            "  %lookup_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})
+  ret i64 %lookup_resume",
+            c.r.pc
+        );
+        c.label("lookup_start".into());
+    }
+}
+
 /// A short scalar loop carrying a product across successive byte reads.
 /// This is a cost hint only. Keep every guest load, test and wrapping
 /// pointer update in the loop and leave copies and polled loops alone.
@@ -2606,11 +2717,30 @@ impl Lx<'_> {
         }
     }
 
+    pub(super) fn check_byte_bases(&mut self, to: B, args: &[String]) {
+        if let Some(plan) = self.byte_bases
+            && to == plan.head
+            && self.bi != to as usize
+        {
+            plan.guard(self, args);
+        }
+    }
+
     /// Share the base only for address operands covered by check_displacements.
     /// Keep the short scalar operand names stable in unchanged modules.
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
-        if let Some(&(k, offset)) = self.rows.get(&addr) {
+        if let Some(plan) = self.byte_bases
+            && plan.head as usize == self.bi
+            && let Some(j) = plan.streams.iter().position(|&(v, ..)| v == addr)
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 %b{}_p{} to i64
+  {me}{ptr} = getelementptr i8, ptr %lookup{j}, i64 {me}{index}",
+                self.bi, plan.count
+            );
+        } else if let Some(&(k, offset)) = self.rows.get(&addr) {
             let _ = writeln!(
                 self.body,
                 "  {me}{ptr} = getelementptr i8, ptr %b{}_row{k}, i64 {offset}",

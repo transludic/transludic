@@ -3846,3 +3846,76 @@ fn paired_float_reloads() {
         );
     }
 }
+
+#[test]
+fn descending_byte_lookup_bases() {
+    for (moving, enter) in [(false, 0), (false, 1), (true, 0)] {
+        let (name, code) = case("descending byte lookup", move |a| {
+            let mut top = a.create_label();
+            a.inc(dword_ptr(DATA + 400))?;
+            a.mov(ecx, edi)?;
+            a.sub(esi, edi)?;
+            a.mov(ebp, 8)?;
+            a.set_label(&mut top)?;
+            a.movzx(eax, byte_ptr(esi + ecx))?;
+            a.mov(al, byte_ptr(ebx + eax))?;
+            a.mov(byte_ptr(ecx), al)?;
+            if moving {
+                a.lea(esi, ptr(esi + 1))?;
+            }
+            a.dec(ecx)?;
+            a.dec(ebp)?;
+            a.jnz(top)?;
+            a.movzx(edx, byte_ptr(edi - 7))?;
+            a.ret()
+        });
+        let mut lookup = fun(&name, code, vec![]);
+        lookup.enter = enter;
+        check_ir(
+            "descending_byte_lookup_bases",
+            vec![lookup],
+            24,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Both scheduler modes, either stream ending at zero
+                    // (base subtraction wraps), overlaps with both input
+                    // and table, and a side entrance with another count.
+                    let (src, dst) = [
+                        (7, DATA + 64),
+                        (DATA + 64, 7),
+                        (DATA + 64, DATA + 63),
+                        (DATA + 64, DATA + 65),
+                        (DATA + 64, DATA + 64),
+                        (DATA + 64, DATA + 15),
+                    ][k / 2 % 6];
+                    ctx.cpu.regs.esi = if enter == 0 {
+                        src
+                    } else {
+                        src.wrapping_sub(dst)
+                    };
+                    ctx.cpu.regs.edi = dst;
+                    ctx.cpu.regs.ecx = dst;
+                    ctx.cpu.regs.ebp = (k % 7 + 1) as u32;
+                    ctx.cpu.regs.ebx = DATA;
+                    for i in 0..96 {
+                        ctx.memory.write::<u8>(i, ((i + k as u32) & 15) as u8);
+                        ctx.memory
+                            .write::<u8>(DATA + i, ((i ^ k as u32) & 15) as u8);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, ordinary) = ll.split_once("define internal i64").unwrap();
+                assert_eq!(hot.contains("%lookup_wrap"), !moving);
+                assert!(!ordinary.contains("%lookup_wrap"));
+                if !moving {
+                    assert!(hot.contains("icmp uge i32 %lookup0top, 8"));
+                    assert!(hot.contains("icmp uge i32 %lookup1top, 8"));
+                    assert!(hot.contains("getelementptr i8, ptr %lookup1, i64"));
+                }
+            },
+        );
+    }
+}

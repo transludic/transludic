@@ -261,6 +261,7 @@ struct Lx<'a> {
     nested_dot: bool,
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
+    byte_bases: Option<ranges::ByteBases>,
     grow: Option<B>,
     grow_flags: &'a mut HashMap<String, (String, String)>,
     /// Only set on a primary path with exactly one proven self call.
@@ -1532,6 +1533,7 @@ impl Lx<'_> {
                 }
                 self.scan_prefix(e.to, &mut args);
                 self.reduce_prefix(e.to, &mut args);
+                self.check_byte_bases(e.to, &args);
                 self.delay_flags(e, &args);
                 self.edge(e.to, args);
             }
@@ -5441,6 +5443,9 @@ windows:"#,
         EntryMode::Primary(entry) if vmask == 0 => ranges::lookup_loop(r, entry),
         _ => None,
     };
+    let byte_bases = lookup_loop
+        .filter(|_| !guarded_regs && !borrowed_check)
+        .and_then(|edge| ranges::ByteBases::find(r, edge));
     let move_loop = match mode {
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
@@ -5593,6 +5598,7 @@ windows:"#,
             nested_dot: matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot == Some(bi)),
             move_loop,
             lookup_loop,
+            byte_bases,
             grow: append.get(&bi).copied(),
             grow_flags: &mut grow_flags,
             tail,
