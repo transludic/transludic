@@ -2615,13 +2615,26 @@ fn tc_x87_directed_exact_sums() {
         (f32::INFINITY, 1.0, 1.0, 1.0),
         (1.0, 1.0, f32::from_bits(0x7f80_0012), 1.0),
         (1.0, 1.0, f32::from_bits(0x7fc0_0012), 1.0),
+        (1.0, 1.0, 1.0, f32::INFINITY),
     ];
     let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
-    for shape in 0..8 {
+    for shape in 0..11 {
         let (name, body) = case(
             "check dependent directed sums before observing them",
             move |a| {
-                if shape == 6 {
+                if shape == 9 {
+                    // A mixed product must be corrected even if a following
+                    // integer times integer ends the group before any sums.
+                    a.fld(dword_ptr(esi + 12))?;
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmulp(st1, st0)?;
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmul_2(st0, st0)?;
+                } else if shape == 10 {
+                    // This independent product does not feed an inverse check.
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmul(dword_ptr(esi + 12))?;
+                } else if shape == 6 {
                     // Unconsumed nonfinite products still affect stale slots.
                     a.fld(dword_ptr(esi + 28))?;
                     a.fmul(dword_ptr(esi + 32))?;
@@ -2632,7 +2645,13 @@ fn tc_x87_directed_exact_sums() {
                 a.fmul(dword_ptr(esi + 12))?;
                 a.faddp(st1, st0)?;
                 a.fld(st0)?;
-                if shape == 7 {
+                if shape == 8 {
+                    // This product is independent of the pending sum
+                    // and can require its own directed correction.
+                    a.fild(dword_ptr(esi + 36))?;
+                    a.fmul(dword_ptr(esi + 12))?;
+                    a.fsubp(st1, st0)?;
+                } else if shape == 7 {
                     a.fadd(dword_ptr(esi + 16))?;
                 } else {
                     a.fsub(dword_ptr(esi + 16))?;
@@ -2675,6 +2694,13 @@ fn tc_x87_directed_exact_sums() {
                     ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
                     ctx.memory.write::<f32>(DATA + 28, f32::INFINITY);
                     ctx.memory.write::<f32>(DATA + 32, 0.0);
+                    let d = if shape >= 8 && k & 2 != 0 {
+                        1.0000001
+                    } else {
+                        d
+                    };
+                    let n = [17, i32::MIN, -(1 << 29) - 3, i32::MAX][k % 4];
+                    ctx.memory.write::<i32>(DATA + 36, n);
                     for (n, v) in [if k & 1 == 0 { a } else { -a }, b, c, d, y, 1.0, -y]
                         .into_iter()
                         .enumerate()
@@ -2688,23 +2714,32 @@ fn tc_x87_directed_exact_sums() {
             |ll| {
                 // In shape 3 the first four adds precede the split at
                 // FST. Splitting after just two in shape 5 is too short.
-                let eligible = matches!(shape, 0 | 1 | 3 | 6 | 7);
+                let eligible = matches!(shape, 0 | 1 | 3 | 6..=10);
                 assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
                 if eligible {
                     assert_eq!(
                         ll.contains("widechopsamea = fcmp oeq <2 x double>"),
                         shape == 7
                     );
-                    assert_eq!(ll.contains("widechopsamea = fcmp oeq double"), shape != 7);
+                    assert_eq!(
+                        ll.contains("widechopsamea = fcmp oeq double"),
+                        !matches!(shape, 7 | 9)
+                    );
                     assert!(!ll.contains("wideupsamea"));
                     let fast = ll
-                        .split_once("chop53:")
-                        .unwrap()
-                        .1
                         .split_once("_correct_sums")
                         .unwrap()
-                        .0;
-                    assert_eq!(fast.contains("widechopfinite"), shape == 6);
+                        .0
+                        .rsplit_once("chop53:")
+                        .unwrap()
+                        .1;
+                    assert_eq!(
+                        fast.contains("widechopfinite"),
+                        matches!(shape, 6 | 9 | 10),
+                        "shape {shape}"
+                    );
+                    assert_eq!(fast.contains("_small"), shape >= 8);
+                    assert!(!fast.contains("@tcir_residual_mul("));
                 }
             },
         );

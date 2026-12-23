@@ -1,9 +1,10 @@
-//! Amortize directed rounding on groups of exact sums. No guest read
-//! is repeated to correct an inexact result.
+//! Amortize directed rounding on groups of exact sums. Corrections
+//! use captured operands. Exceptional inputs retain the usual fallback.
 use super::*;
 
 pub(super) struct Sum {
     pub me: String,
+    pub factor: Option<String>,
     pub a: String,
     pub b: String,
     pub op: FOp,
@@ -25,9 +26,14 @@ pub(super) fn end(ops: &[Op], range: Range<usize>) -> Option<usize> {
             | Op::Param(_)
             | Op::Bin(..)
             | Op::Load { .. }
-            | Op::X87(X87::PushF32(_) | X87::PushSt(_) | X87::Pop | X87::Xch(_) | X87::SetSt(_)) => {
-                ()
-            }
+            | Op::X87(
+                X87::PushF32(_)
+                | X87::PushI32(_)
+                | X87::PushSt(_)
+                | X87::Pop
+                | X87::Xch(_)
+                | X87::SetSt(_),
+            ) => (),
             _ => return None,
         }
     }
@@ -35,13 +41,17 @@ pub(super) fn end(ops: &[Op], range: Range<usize>) -> Option<usize> {
 }
 
 impl Stack {
-    // Two 24-bit factors give an exact product independent of pending
-    // sums. A wider product or an unbounded input ends speculation.
+    // A raw f32 or i32 factor cannot depend on a pending sum. All
+    // arithmetic results have width at least two. Require one raw f32
+    // so a 29-bit check on the other factor suffices.
     pub(super) fn before_arith(&mut self, lx: &mut Lx, op: FOp, d: u32, src: FSrc) {
         if self.sums.is_some()
             && (self.single_result(op, d, src).is_none()
                 || op == FOp::Mul
-                    && (self.single(FSrc::St(d)) != Some(0) || self.single(src) != Some(0)))
+                    && !matches!(
+                        (self.single(FSrc::St(d)), self.single(src)),
+                        (Some(0 | 1), Some(0)) | (Some(0), Some(1))
+                    ))
         {
             self.finish_sums(lx);
         }
@@ -49,7 +59,8 @@ impl Stack {
 
     pub(super) fn finish_sums(&mut self, lx: &mut Lx) {
         let Some(ops) = self.sums.take() else { return };
-        // before_arith accepts only exact f32 x f32 products here.
+        // Products use independent inputs. Defer a possible integer
+        // correction along with the sums depending on it.
         // The ordered inverse checks below already reject a nonfinite
         // operand. If every product is checked, move its finite guard
         // to the correction path. An unused or popped product can still
@@ -59,27 +70,45 @@ impl Stack {
             let value = format!("{}r", p.me);
             sums.iter().any(|s| s.a == value || s.b == value)
         });
+        // Emit just the finite checks. Mixed products get their own
+        // directed correction below if the combined guard fails.
         let check = |lx: &mut Lx| {
             for p in &products {
-                lx.directed_result(
-                    &p.me,
-                    p.op,
-                    &p.a,
-                    &p.b,
-                    Some(p.bounds),
-                    Precision::DoubleChop,
-                    (true, true),
-                );
+                debug_assert_eq!(p.bounds, (2, true));
+                lx.check_bounded_result(&p.me);
             }
         };
         if !covered {
             check(lx);
         }
-        if sums.is_empty() {
+        let factors: std::collections::BTreeSet<_> = products
+            .iter()
+            .filter_map(|p| p.factor.as_deref())
+            .collect();
+        if sums.is_empty() && factors.is_empty() {
             return;
         }
         let from = lx.cur.clone();
-        let exact = Sum::exact(lx, &sums);
+        let mut exact = Sum::exact(lx, &sums);
+        if !factors.is_empty() {
+            // The low 24 bits of every significand must be zero. Test
+            // the union once, even if several products share a factor.
+            let mut bits = "0".to_string();
+            for value in factors {
+                let n = lx.fresh("factor");
+                let _ = writeln!(
+                    lx.body,
+                    "  %{n} = bitcast double {value} to i64\n  %{n}_all = or i64 {bits}, %{n}"
+                );
+                bits = format!("%{n}_all");
+            }
+            let n = lx.fresh("small");
+            let _ = writeln!(
+                lx.body,
+                "  %{n}_low = and i64 {bits}, 16777215\n  %{n} = icmp eq i64 %{n}_low, 0\n  %{n}_exact = and i1 %{n}, {exact}"
+            );
+            exact = format!("%{n}_exact");
+        }
         let slow = lx.fresh("correct_sums");
         let end = lx.fresh("join_sums");
         let _ = writeln!(
@@ -90,15 +119,30 @@ impl Stack {
         if covered {
             check(lx);
         }
-        // Execute all corrections in guest order. Each later sum must
-        // use the corrected SSA result of any earlier one it consumes.
+        // Mixed products are independent. Correct them first using
+        // original SSA inputs, then replay the sums in guest order.
         let mut corrected = BTreeMap::new();
+        for p in products.iter().filter(|p| p.factor.is_some()) {
+            let fix = format!("{}fix", p.me);
+            let _ = writeln!(lx.body, "  {fix}r = fmul double {}, {}", p.a, p.b);
+            let result = lx.directed_result(
+                &fix,
+                p.op,
+                &p.a,
+                &p.b,
+                Some((2, false)),
+                Precision::DoubleChop,
+                (false, false),
+            );
+            corrected.insert(format!("{}r", p.me), result);
+        }
         for Sum {
             me,
             a,
             b,
             op,
             bounds,
+            ..
         } in &sums
         {
             let a = corrected.get(a).unwrap_or(a);

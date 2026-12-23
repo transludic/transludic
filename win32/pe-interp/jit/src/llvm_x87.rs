@@ -2812,6 +2812,18 @@ precision:
         self.body.push_str("  ret void\n");
     }
 
+    fn check_bounded_result(&mut self, me: &str) {
+        let good = self.fresh("finite");
+        let _ = writeln!(
+            self.body,
+            r#"  {me}bits = bitcast double {me}r to i64
+  {me}twice = shl i64 {me}bits, 1
+  {me}finite = icmp ult i64 {me}twice, -9007199254740992
+  br i1 {me}finite, label %{good}, label %general, !prof !5"#
+        );
+        self.label(good);
+    }
+
     /// PC=24 keeps the exponent range. A product of two 24-bit operands
     /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
     /// which case the sign of its residual decides (runtime round_cw).
@@ -2829,17 +2841,12 @@ precision:
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         let single = precision == Precision::Single;
         let ceil = precision.ceil();
-        let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
-        if !matches!(bounds, Some((_, false))) {
-            let good = self.fresh("finite");
-            if bounds.is_some() {
-                let _ = writeln!(
-                    self.body,
-                    r#"  {me}twice = shl i64 {me}bits, 1
-  {me}finite = icmp ult i64 {me}twice, -9007199254740992
-  br i1 {me}finite, label %{good}, label %general, !prof !5"#
-                );
-            } else {
+        if matches!(bounds, Some((_, true))) {
+            self.check_bounded_result(me);
+        } else {
+            let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
+            if bounds.is_none() {
+                let good = self.fresh("finite");
                 // Reuse the exponent guard for TwoSum. Below 2^1022 a
                 // sum with either operand >= 2^1023 in magnitude has
                 // exact cancellation by Sterbenz. Otherwise subtracting
@@ -2857,8 +2864,8 @@ precision:
   {me}ok = or i1 {me}normal, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
                 );
+                self.label(good);
             }
-            self.label(good);
         }
         // A widened f32 times a value with at most 29 significant bits
         // fits in f64. A finite, normal product then needs no correction.
@@ -3901,8 +3908,13 @@ entry:
                     if let Some(sums) = &mut st.sums
                         && let Some(bounds) = bounds
                     {
-                        debug_assert!(op != FOp::Mul || raw_f32 == (true, true));
+                        let factor = match (op, raw_f32) {
+                            (FOp::Mul, (true, false)) => Some(b.clone()),
+                            (FOp::Mul, (false, true)) => Some(a.clone()),
+                            _ => None,
+                        };
                         sums.push(sums::Sum {
+                            factor,
                             me: me.to_owned(),
                             a,
                             b,
