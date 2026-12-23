@@ -2417,6 +2417,87 @@ fn tc_x87_directed_signs() {
 }
 
 #[test]
+fn tc_x87_directed_exact_sums() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let tiny = f32::from_bits(1);
+    let cases = [
+        (1.5, -2.0, 0.75, 1.25),
+        (1.0, 1.0, 2f32.powi(-53), 1.0),
+        (tiny, 1.0, 2.0, 1.0),
+        (f32::MAX, f32::MAX, tiny, tiny),
+        (0.0, -1.0, 0.0, -1.0),
+        (-0.0, 1.0, 0.0, 1.0),
+        (f32::INFINITY, 1.0, 1.0, 1.0),
+        (1.0, 1.0, f32::from_bits(0x7f80_0012), 1.0),
+        (1.0, 1.0, f32::from_bits(0x7fc0_0012), 1.0),
+    ];
+    let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
+    for shape in 0..6 {
+        let (name, body) = case(
+            "check dependent directed sums before observing them",
+            move |a| {
+                a.fld(dword_ptr(esi))?;
+                a.fmul(dword_ptr(esi + 4))?;
+                a.fld(dword_ptr(esi + 8))?;
+                a.fmul(dword_ptr(esi + 12))?;
+                a.faddp(st1, st0)?;
+                a.fld(st0)?;
+                a.fsub(dword_ptr(esi + 16))?;
+                if shape == 5 {
+                    a.fst(dword_ptr(edi + 12))?;
+                }
+                a.fxch(st0, st1)?;
+                a.fsubr(dword_ptr(esi + 20))?;
+                a.fld(st1)?;
+                a.fadd_2(st0, st1)?;
+                match shape {
+                    1 => a.fmul(dword_ptr(esi + 4))?, // requires a corrected input
+                    2 => a.fcom(dword_ptr(esi))?,
+                    3 => a.fst(dword_ptr(edi + 12))?,
+                    _ => (),
+                }
+                a.fsub(dword_ptr(esi + 24))?;
+                a.fstp(dword_ptr(edi))?;
+                a.fstp(dword_ptr(edi + 4))?;
+                a.fnstsw(ax)?;
+                a.ret()
+            },
+        );
+        check_ir(
+            "tc_x87_directed_exact_sums",
+            vec![fun(&name, body, vec![])],
+            cases.len() * modes.len() * 4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let (a, b, c, d) = cases[k / 4 % cases.len()];
+                    let y = if k & 2 == 0 { tiny } else { 0.5 };
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = modes[k / 4 / cases.len()];
+                    for (n, v) in [if k & 1 == 0 { a } else { -a }, b, c, d, y, 1.0, -y]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ctx.memory.write::<f32>(DATA + 4 * n as u32, v);
+                    }
+                },
+                ..Hooks::none()
+            },
+            shape == 4,
+            |ll| {
+                // In shape 3 the first four adds precede the split at
+                // FST. Splitting after just two in shape 5 is too short.
+                let eligible = matches!(shape, 0 | 1 | 3);
+                assert_eq!(ll.contains("_correct_sums"), eligible, "shape {shape}");
+                if eligible {
+                    assert!(ll.contains("widechopsamea = fcmp oeq double"));
+                    assert!(!ll.contains("wideupsamea"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.

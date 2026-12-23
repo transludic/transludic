@@ -12,6 +12,8 @@ mod bytes;
 mod fill;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
+#[path = "llvm_x87_sums.rs"]
+mod sums;
 
 /// Runtime calls with only floating-point operands and no access to the
 /// CPU or guest memory. Return the symbol and the slot receiving its result.
@@ -1818,6 +1820,7 @@ impl Precision {
 /// observable (fxam, fsave and an out-of-range st(i) in a subsequent slow window).
 #[derive(Default)]
 pub(super) struct Stack {
+    sums: Option<Vec<sums::Sum>>,
     inputs: Option<Box<reuse::Plan>>,
     guard_nan: bool,
     directed: Option<Precision>,
@@ -2159,6 +2162,7 @@ impl Lx<'_> {
                 continue;
             }
             let mut stack = Stack {
+                sums: None,
                 guard_nan: plan.directed && directed.is_none(),
                 directed,
                 base: base.into(),
@@ -2610,6 +2614,7 @@ precision:
 
     fn directed_copy(&mut self, w: &Window, outputs: &[V], top: &str, precision: Precision) {
         let mut stack = Stack {
+            sums: None,
             guard_nan: false,
             directed: Some(precision),
             base: "%base".into(),
@@ -2643,7 +2648,17 @@ precision:
         };
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
-        self.ops(w.range.clone(), Some(&mut stack));
+        if precision == Precision::DoubleChop
+            && w.upper == 8
+            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone())
+        {
+            stack.sums = Some(Vec::new());
+            self.ops(w.range.start..end, Some(&mut stack));
+            stack.finish_sums(self);
+            self.ops(end..w.range.end, Some(&mut stack));
+        } else {
+            self.ops(w.range.clone(), Some(&mut stack));
+        }
         stack.flush(self, Some(top), 0);
         for (i, &v) in outputs.iter().enumerate() {
             let val = self.val(v);
@@ -2944,6 +2959,7 @@ precision:
             "  %{id}ix = zext i32 {top} to i64\n  %{id}base = getelementptr double, ptr %vst, i64 %{id}ix"
         );
         Stack {
+            sums: None,
             guard_nan: false,
             directed: None,
             base: format!("%{id}base"),
@@ -3545,6 +3561,7 @@ entry:
                 // In default f64 mode the payload of a NaN result is
                 // chosen by the host. Quiet it when it becomes visible,
                 // keeping the extra operation off the FLD dependency chain.
+                st.before_arith(self, op, d, src);
                 let (mut a, mut state) = st.operand(self, d);
                 let ins = match op {
                     FOp::Add => "fadd",
@@ -3719,6 +3736,23 @@ entry:
                 let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
                     let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
+                    if let Some(sums) = &mut st.sums
+                        && op != FOp::Mul
+                        && let Some(bounds) = bounds
+                    {
+                        sums.push(sums::Sum {
+                            me: me.to_owned(),
+                            a,
+                            b,
+                            op,
+                            bounds,
+                        });
+                        st.slots.insert(
+                            st.delta + d as i32,
+                            (format!("{me}r"), Slot::Single(bounds.0)),
+                        );
+                        return;
+                    }
                     let value = self.directed_result(me, op, &a, &b, bounds, precision, raw_f32);
                     if let Some((n, _)) = bounds {
                         st.slots
