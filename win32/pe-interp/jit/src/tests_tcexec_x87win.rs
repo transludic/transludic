@@ -1068,6 +1068,74 @@ fn tc_x87_window_compare_reload() {
 }
 
 #[test]
+fn tc_x87_window_register_fcc() {
+    let values = [
+        0.0,
+        -0.0,
+        -1.0,
+        1.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7ff0_0000_0000_0013),
+    ];
+    for mask in [1, 5, 0x40] {
+        let (name, body) = case("FCOMPP followed by TEST AH", move |a| {
+            let mut done = a.create_label();
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fcompp()?;
+            a.fnstsw(ax)?;
+            a.test(ah, mask)?;
+            // Bit zero includes unordered. Odd parity of bits zero and
+            // two selects ordered less-than. Bit six tests neither.
+            if mask == 5 {
+                a.jp(done)?;
+            } else {
+                a.jnz(done)?;
+            }
+            a.mov(ebx, 7)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_x87_window_register_fcc",
+            vec![fun(&name, body, vec![])],
+            2 * values.len() * values.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.eax = 0x89ab_ffff;
+                    ctx.cpu.fpu.st_top = if k % 2 == 0 { 8 } else { 3 };
+                    ctx.memory.write::<f64>(DATA, values[k / 2 % values.len()]);
+                    ctx.memory
+                        .write::<f64>(DATA + 8, values[k / 2 / values.len()]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let suffix = match mask {
+                    1 => "ult",
+                    5 => "lt",
+                    _ => "un",
+                };
+                assert!(
+                    hot.lines().any(|line| {
+                        let Some((value, rest)) = line.trim().split_once(" = select i1 ") else {
+                            return false;
+                        };
+                        rest.starts_with(&format!("{value}{suffix}, i32 "))
+                    }),
+                    "missing {suffix} select for {mask:#x}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn tc_x87_window_pair_fcc() {
     for overwrite in [false, true] {
         let (name, body) = case("ordered <= and the complementary branch", move |a| {

@@ -3862,7 +3862,24 @@ entry:
                     );
                     st.set(0, format!("{me}saved"));
                 }
-                let (inner, first, outer, last) = if reverse {
+                // Match a register FCOM's final select to the predicate
+                // used by TEST AH. This lets LLVM sink the remaining
+                // status bits past the branch, including on fallthrough.
+                let less = if !self.fixed_tops.is_empty() && matches!(x, X87::Com(FSrc::St(_))) {
+                    predicate::less_branch(&self.r.blocks[self.bi].ops, i)
+                } else {
+                    None
+                };
+                if less == Some(true) {
+                    // ULT contains both less and unordered. The other
+                    // edge can only be equal or greater.
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c1 = select i1 {me}un, i32 {un}, i32 {lt}\n  {me} = select i1 {me}ult, i32 {me}c1, i32 {me}c0"
+                    );
+                    return;
+                }
+                let (inner, first, outer, last) = if reverse || less == Some(false) {
                     // Match the ordered branch so LLVM folds the taken
                     // edge to C0 without rebuilding the packed status.
                     ("un", un, "lt", lt)

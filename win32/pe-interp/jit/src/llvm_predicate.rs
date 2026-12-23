@@ -94,6 +94,31 @@ fn comparison(ops: &[Op]) -> Option<(usize, [u32; 4])> {
     ))
 }
 
+fn directions(ops: &[Op], cmp: usize, cond: V, codes: [u32; 4]) -> Option<[bool; 4]> {
+    let [lt, eq, un, gt] = codes.map(|code| outcome(ops, cmp, cond, code)?.condition());
+    Some([lt?, eq?, un?, gt?])
+}
+
+/// If the next branch tests less-than or its inverse, return whether
+/// unordered belongs with less-than. This only chooses a select order.
+/// The full packed x87 status remains available on either path.
+pub(super) fn less_branch(ops: &[Op], cmp: usize) -> Option<bool> {
+    let n = ops[cmp + 1..]
+        .iter()
+        .take(128)
+        .position(|op| matches!(op, Op::BrIf(..)))?;
+    let end = cmp + 1 + n;
+    let Op::BrIf(cond, _) = ops[end] else {
+        return None;
+    };
+    let (at, codes) = comparison(&ops[..end])?;
+    if at != cmp {
+        return None;
+    }
+    let [lt, eq, un, gt] = directions(&ops[..end], cmp, cond, codes)?;
+    (lt != gt && eq == gt).then_some(lt == un)
+}
+
 const FCC_MASK: u32 = 0x4500;
 
 pub(super) enum Status {
@@ -208,8 +233,7 @@ impl Lx<'_> {
         let (cmp, codes) = comparison(ops)?;
         // Greater has no set condition bits. If it succeeds, construct
         // the complementary predicate and invert it once.
-        let [lt, eq, un, gt] = codes.map(|code| outcome(ops, cmp, cond, code)?.condition());
-        let taken = [lt?, eq?, un?, gt?];
+        let taken = directions(ops, cmp, cond, codes)?;
         let invert = taken[3];
         let mut result = None;
         for (suffix, yes) in ["lt", "eq", "un"].into_iter().zip(taken) {
