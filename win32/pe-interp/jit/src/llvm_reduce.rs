@@ -80,6 +80,16 @@ fn dot_terms(ops: &[Op], to: B) -> Option<usize> {
         && body.next().is_none()).then_some(terms)
 }
 
+/// A repeated FADDP can carry a pending quieting operation to the
+/// latch. Select only its last add so SLP can still group products.
+pub(super) fn dot_tail(ops: &[Op], bi: usize) -> Option<usize> {
+    if ops.len() > 256 || dot_terms(ops, bi as B)? < 2 {
+        return None;
+    }
+    ops.iter()
+        .rposition(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0)))))
+}
+
 /// Expose independent columns to LLVM's loop vectorizer. Require a
 /// preheader that seeds the accumulator and a latch that stores it,
 /// with no other memory operations. The hint changes no alias facts.

@@ -2596,9 +2596,13 @@ entry:
                                 Some(Op::X87(X87::StoreF64(_)))
                             )
                     };
+                // Keep quieting off the carried sum of an unrolled
+                // dot product. The popped product remains live in
+                // its own slot, with its original quieting obligation.
+                let dot = self.native_dot == Some(i);
                 if st.directed.is_none()
                     && !st.guard_nan
-                    && ((d == 0 && (sqrt_input || duplicate || sum || difference)) || stored)
+                    && ((d == 0 && (sqrt_input || duplicate || sum || difference)) || stored || dot)
                 {
                     if sum {
                         // Commute this addition so the accumulated value stays

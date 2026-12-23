@@ -197,6 +197,7 @@ struct Lx<'a> {
     native_sse: bool,
     native_stores: bool,
     native_sqrt: usize,
+    native_dot: Option<usize>,
     native_branch_sqrt: bool,
     native_sums: bool,
     /// Short integer leaves often spend more code on flags than on the result.
@@ -3305,7 +3306,9 @@ pub fn module_tc_linked(
             )
         });
     // Reserve an additional native module for repeated intermediate
-    // stores or memory operations on a square-root path.
+    // stores, square roots or a carried dot product. Keep nested
+    // reductions in ordinary IR for vectorization across columns.
+    let nested = ll.contains("!tc.nested.dot ");
     let chain = !exact
         && regions.iter().any(|r| {
             x87win::branch_sqrt(r)
@@ -3313,6 +3316,7 @@ pub fn module_tc_linked(
                     x87win::store_chain(&b.ops)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
+                        || !nested && reduce::dot_tail(&b.ops, i).is_some()
                         || x87win::parallel_sums(&b.ops, i)
                 })
         });
@@ -4634,6 +4638,13 @@ windows:"#,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             native_stores: native_sse && x87win::store_chain(ops),
             native_branch_sqrt,
+            native_dot: if native_sse
+                && matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot.is_none())
+            {
+                reduce::dot_tail(ops, bi)
+            } else {
+                None
+            },
             native_sqrt: if native_sse {
                 x87win::sqrt_prefix(ops, bi)
             } else {

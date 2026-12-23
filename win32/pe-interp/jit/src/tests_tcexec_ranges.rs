@@ -1807,7 +1807,7 @@ fn counted_nested_x87_dot_product() {
             a.jnz(outer)?;
             a.ret()
         });
-        check_ir(
+        check_target(
             "counted_nested_x87_dot_product",
             vec![fun(&name, body, vec![])],
             if full { 64 } else { 8 },
@@ -1835,6 +1835,7 @@ fn counted_nested_x87_dot_product() {
                 ..Hooks::none()
             },
             false,
+            cfg!(target_arch = "x86_64"),
             |ll| {
                 let (hot, rest) = ll.split_once("define internal").unwrap();
                 assert_eq!(hot.contains("!tc.nested.dot !{}"), full);
@@ -1843,11 +1844,90 @@ fn counted_nested_x87_dot_product() {
                 assert_eq!(hot.contains("!llvm.loop !16"), full);
                 assert!(!rest.contains("!tc.nested.dot "));
                 if full {
+                    assert!(!hot.contains("asm \"addsd"));
                     assert_eq!(sites(ll).iter().filter(|s| s.kind == "dot").count(), 1);
                     let cold = rest.split("define internal").next().unwrap();
                     assert!(cold.contains("load volatile double"));
                     assert!(cold.contains("store volatile double"));
                 }
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn counted_unrolled_dot_tail() {
+    use crate::tests_tcexec_fns::{CODE, lower_leaf};
+    let make = || {
+        case("unrolled FADDP with overlapping inputs", |a| {
+            let mut again = a.create_label();
+            a.fld(qword_ptr(DATA + 352))?;
+            a.set_label(&mut again)?;
+            for j in 0..3 {
+                a.fld(qword_ptr(esi + 0x100000 + j * 8))?;
+                a.fmul(qword_ptr(ebx + j * 8))?;
+                a.faddp(st1, st0)?;
+            }
+            a.add(esi, 24)?;
+            a.add(ebx, 24)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        })
+    };
+    let region = lower_leaf(CODE, make().1);
+    let (portable, host) = crate::llvm::module_tc_linked(
+        &region,
+        &[(CODE, &region)].into(),
+        &|_| None,
+        false,
+        &Default::default(),
+    );
+    assert!(host.unwrap().contains("asm \"addsd"));
+    assert!(!portable.contains("asm \"addsd"));
+    for native in [false, true] {
+        let (name, body) = make();
+        check_target(
+            "counted_unrolled_dot_tail",
+            [fun(&name, body, vec![])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i == 1 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i == 2 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebx = DATA + [0, 16, 160][i % 3];
+                    ctx.cpu.regs.edi = DATA + [0, 111, 352, 440][(i / 3) % 4];
+                    ctx.cpu.regs.ecx = 5;
+                    for j in 0..64 {
+                        let x = [1., 0.125, 1., -3.5][j as usize % 4];
+                        ctx.memory.write::<f64>(DATA + j * 8, x);
+                    }
+                    // A signaling input must leave a quiet product in
+                    // the popped slot even after the sum is stored.
+                    let bits = [
+                        0x7ff0_0000_0000_00a5,
+                        0xfff8_0000_0000_1234,
+                        (-0.0f64).to_bits(),
+                        1,
+                    ];
+                    ctx.memory.write::<u64>(DATA + 112, bits[i / 12]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let (hot, cold) = ll.split_once("define internal").unwrap();
+                assert_eq!(hot.matches("asm \"addsd").count(), usize::from(native));
+                assert_eq!(
+                    hot.matches(" = fadd double ").count(),
+                    3 - usize::from(native)
+                );
+                assert!(!cold.contains("asm \"addsd"));
             },
         );
     }
