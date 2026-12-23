@@ -4020,6 +4020,13 @@ fn emit_with<'a>(
             TC_CHECK_CW | (plan.local_depth() << TC_DEPTH)
         };
     }
+    let xmm = (vmask & TC_X87 != 0
+        && vmask & 0xff != 0
+        && matches!(
+            mode,
+            EntryMode::Windows | EntryMode::OtherEntry | EntryMode::Exact
+        ))
+    .then(|| xmm_paths(r));
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let fcwnote = tc.is_some()
         && r.blocks.iter().any(|b| {
@@ -4146,8 +4153,30 @@ windows:"#,
         let _ = writeln!(entry, "  br label %b0");
         incoming.entry(0).or_default().push(("entry".into(), eargs));
     } else {
-        let cases: Vec<String> = r
-            .entries
+        // Separate the normal call from the resume switch in mixed
+        // routines with independent scalar and SIMD paths. The common
+        // entry can then bypass the switch's XMM and GPR shuffles.
+        let mut entries = r.entries.as_slice();
+        let dispatch = if entries.len() > 1
+            && entries[0] == (r.pc, 0)
+            && !matches!(mode, EntryMode::OtherEntry)
+            && xmm.as_ref().is_some_and(|paths| paths.contains(&0))
+        {
+            let _ = writeln!(
+                entry,
+                "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b0, label %resume, !prof !5\nresume:",
+                r.pc as i32
+            );
+            incoming
+                .entry(0)
+                .or_default()
+                .push(("entry".into(), eargs.clone()));
+            entries = &entries[1..];
+            "resume"
+        } else {
+            "entry"
+        };
+        let cases: Vec<String> = entries
             .iter()
             .map(|&(pc, b)| format!("i32 {}, label %b{b}", pc as i32))
             .collect();
@@ -4156,11 +4185,11 @@ windows:"#,
             "  switch i32 %pc_in, label %noentry [ {} ]",
             cases.join(" ")
         );
-        for &(_, b) in &r.entries {
+        for &(_, b) in entries {
             incoming
                 .entry(b as usize)
                 .or_default()
-                .push(("entry".into(), eargs.clone()));
+                .push((dispatch.into(), eargs.clone()));
         }
         // An entry none of the blocks is.
         let _ = writeln!(entry, "noentry:");
@@ -4271,15 +4300,7 @@ windows:"#,
     let r = ordinary.as_ref().unwrap_or(r);
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
-    let xmm = (vmask & TC_X87 != 0
-        && vmask & 0xff != 0
-        && matches!(
-            mode,
-            EntryMode::Windows | EntryMode::OtherEntry | EntryMode::Exact
-        )
-        && divided.is_none()
-        && floating.is_none())
-    .then(|| xmm_paths(r));
+    let xmm = xmm.filter(|_| divided.is_none() && floating.is_none());
     for bi in 0..r.blocks.len() {
         let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m[bi]);
         let copied_return = copy

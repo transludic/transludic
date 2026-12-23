@@ -810,8 +810,8 @@ fn tc_mixed_xmm_locals() {
 
 #[test]
 fn tc_xmm_paths() {
-    for join in [false, true] {
-        let f = fun(
+    for (join, enter) in [(false, 0), (false, 1), (false, 2), (true, 0)] {
+        let mut f = fun(
             "x87 fallback call changes XMM registers",
             Box::new(move |a| {
                 let mut sse = a.create_label();
@@ -837,6 +837,7 @@ fn tc_xmm_paths() {
                 a.ret()
             })],
         );
+        f.enter = enter;
         for native in [false, cfg!(target_arch = "x86_64")] {
             check_target(
                 "tc_xmm_paths",
@@ -846,6 +847,7 @@ fn tc_xmm_paths() {
                 false,
                 native,
                 |ll| {
+                    assert_eq!(ll.contains("label %b0, label %resume, !prof !5"), !join);
                     let branch = ll
                         .split_once("\nb1:\n")
                         .unwrap()
