@@ -2036,6 +2036,16 @@ impl Lx<'_> {
                         );
                     }
                 }
+                Op::Store64(addr, lanes) => {
+                    let a = self.val(*addr);
+                    let vol = self.guest_volatile();
+                    let values = lanes.map(|v| self.val(v));
+                    let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  store {vol}<2 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                    );
+                }
                 Op::Load64(addr) => {
                     let a = self.val(*addr);
                     let vol = self.guest_volatile();

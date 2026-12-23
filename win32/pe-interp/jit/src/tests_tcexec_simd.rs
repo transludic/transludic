@@ -1513,3 +1513,32 @@ fn tc_simd_load64() {
         );
     }
 }
+
+#[test]
+fn tc_simd_store64() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let (name, body) = case("unaligned half-register stores", |a| {
+            // A prior dword store must not forward across the qword write.
+            a.mov(dword_ptr(edi + 5), 7)?;
+            a.movq(qword_ptr(edi + 1), xmm0)?;
+            a.mov(eax, dword_ptr(edi + 5))?;
+            a.movlps(qword_ptr(edi + 11), xmm1)?;
+            a.movhps(qword_ptr(edi + 21), xmm2)?;
+            a.movlpd(qword_ptr(edi + 31), xmm3)?;
+            a.movhpd(qword_ptr(edi + 41), xmm4)?;
+            a.movsd_2(qword_ptr(edi + 51), xmm5)?;
+            a.movq(qword_ptr(edi + 61), mm0)?;
+            a.movntq(qword_ptr(edi + 72), mm1)?;
+            a.ret()
+        });
+        check_target(
+            "tc_simd_store64",
+            vec![fun(&name, body, Vec::new())],
+            16,
+            &Hooks::none(),
+            false,
+            native,
+            |ll| assert_eq!(ll.matches("store <2 x i32> ").count(), 8),
+        );
+    }
+}

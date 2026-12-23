@@ -1808,6 +1808,14 @@ impl Fe<'_> {
         Some([of, self.emit(Op::PackedLane { of, lane: 1 })])
     }
 
+    fn store64(&mut self, addr: V, lanes: [V; 2]) {
+        // The high dword follows the low one even at the end of the
+        // guest address space. A separate guest add could wrap to zero.
+        self.mem.clear();
+        self.stores.push((addr, 8));
+        self.emit(Op::Store64(addr, lanes));
+    }
+
     fn store128(&mut self, addr: V, lanes: &[V]) {
         // Invalidate any scalar forwards overlapping this store.
         self.mem.clear();
@@ -2283,8 +2291,13 @@ impl Fe<'_> {
                     _ => (0, 2),
                 };
                 let vals: Vec<V> = (from..from + n).map(|l| self.xget(x, l)).collect();
-                if self.f.tc && n == 4 {
-                    self.store128(addr.expect("memory operand"), &vals);
+                if self.f.tc {
+                    let a = addr.expect("memory operand");
+                    if n == 4 {
+                        self.store128(a, &vals);
+                    } else {
+                        self.store64(a, [vals[0], vals[1]]);
+                    }
                     return;
                 }
                 for (k, &v) in vals.iter().enumerate() {
@@ -3405,6 +3418,10 @@ impl Fe<'_> {
                 let (lo, hi) = (get(self, 1, 0), get(self, 1, 1));
                 if i.op0_kind() == OpKind::Memory {
                     let a = addr.expect("memory operand");
+                    if self.f.tc {
+                        self.store64(a, [lo, hi]);
+                        return;
+                    }
                     self.store(4, a, lo);
                     let a4 = self.binc(Bin::Add, a, 4);
                     self.store(4, a4, hi);

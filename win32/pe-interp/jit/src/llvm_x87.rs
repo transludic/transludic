@@ -421,6 +421,7 @@ pub(super) fn barrier(op: &Op) -> bool {
             | Op::BcdHi(_)
             | Op::Load128(_)
             | Op::Load64(_)
+            | Op::Store64(..)
             | Op::Store128(..)
             | Op::Packed { .. }
             | Op::PackedLane { .. }
@@ -514,6 +515,10 @@ pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
             expect.iter().chain(new).copied().for_each(use_v);
         }
         Op::FCmp64(_, vs) => vs.iter().copied().for_each(use_v),
+        Op::Store64(addr, lanes) => {
+            use_v(*addr);
+            lanes.iter().copied().for_each(use_v);
+        }
         Op::Store128(addr, lanes) => {
             use_v(*addr);
             lanes.iter().copied().for_each(use_v);

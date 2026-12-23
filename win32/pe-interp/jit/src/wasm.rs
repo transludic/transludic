@@ -1659,6 +1659,7 @@ impl Fx<'_> {
             | Op::F32Sqrt(_)
             | Op::Load128(_)
             | Op::Load64(_)
+            | Op::Store64(..)
             | Op::Store128(..)
             | Op::Packed { .. }
             | Op::PackedLane { .. }
