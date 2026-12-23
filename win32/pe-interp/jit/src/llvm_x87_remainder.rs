@@ -1,0 +1,192 @@
+//! A jump table after a counted dot product selects the first of several
+//! fall-through terms. Check the two indexed bases once before dispatch.
+//! The two input streams can alias, and no loads move ahead of a branch.
+
+use super::*;
+
+pub(in super::super) struct Remainder {
+    dispatch: usize,
+    bases: [u32; 2],
+    index: u32,
+    terms: Vec<[V; 2]>,
+}
+
+fn address(ops: &[Op], v: V) -> Option<(u32, u32, i32)> {
+    let Op::Bin(Bin::Add, base, shift) = ops[v as usize] else {
+        return None;
+    };
+    let Op::Bin(Bin::Shl, index, scale) = ops[shift as usize] else {
+        return None;
+    };
+    let Op::Param(i) = ops[index as usize] else {
+        return None;
+    };
+    let (k, off) = ranges::displacement(ops, base)?;
+    matches!(ops[scale as usize], Op::Const(2)).then_some((k, i, off))
+}
+
+// All registers, including the index and both bases, pass through unchanged.
+fn term(b: &Block, next: usize) -> Option<[V; 2]> {
+    let [ops @ .., Op::Br(Target::Block(e))] = b.ops.as_slice() else {
+        return None;
+    };
+    if ops.len() > 32
+        || e.to as usize != next
+        || e.poll.is_some()
+        || !e
+            .args
+            .iter()
+            .enumerate()
+            .all(|(k, &v)| matches!(ops[v as usize], Op::Param(p) if p as usize == k))
+    {
+        return None;
+    }
+    let work: Vec<_> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| {
+            !matches!(
+                op,
+                Op::Const(_) | Op::Param(_) | Op::Bin(Bin::Add | Bin::Shl, ..)
+            )
+        })
+        .collect();
+    let [
+        (
+            x,
+            Op::Load {
+                size: 4, addr: a, ..
+            },
+        ),
+        (_, Op::X87(X87::PushF32(u))),
+        (
+            y,
+            Op::Load {
+                size: 4, addr: b, ..
+            },
+        ),
+        (_, Op::X87(X87::Arith(FOp::Mul, 0, FSrc::F32(v)))),
+        (_, Op::X87(X87::Arith(FOp::Add, _, FSrc::St(0)))),
+        (_, Op::X87(X87::Pop)),
+    ] = work.as_slice()
+    else {
+        return None;
+    };
+    (*x as V == *u && *y as V == *v).then_some([*a, *b])
+}
+
+impl Fixed {
+    pub(in super::super) fn dot_remainder(&self, r: &Region) -> Option<Remainder> {
+        if self.relative() || self.directed || self.recursive || r.split || r.slots != 0 {
+            return None;
+        }
+        (0..r.blocks.len()).find_map(|d| self.remainder_at(r, d))
+    }
+
+    fn remainder_at(&self, r: &Region, d: usize) -> Option<Remainder> {
+        let dispatch = &r.blocks[d];
+        let first = d + 1;
+        if !dispatch
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == first))
+            || !r.entries.contains(&(dispatch.pc, d as B))
+        {
+            return None;
+        }
+        let b = r.blocks.get(first)?;
+        let [a, b_addr] = term(b, first + 1)?;
+        let (x, index, hi) = address(&b.ops, a)?;
+        let (y, _, _) = address(&b.ops, b_addr)?;
+        if !(12..=28).contains(&hi) || hi % 4 != 0 || x == y {
+            return None;
+        }
+        let count = 1 + hi as usize / 4;
+        let arms = first..first + count;
+        if arms.contains(&self.entry) {
+            return None;
+        }
+        let mut terms = Vec::new();
+        for (n, i) in arms.clone().enumerate() {
+            let b = r.blocks.get(i)?;
+            let pair = term(b, i + 1)?;
+            for (k, v) in [x, y].into_iter().zip(pair) {
+                if address(&b.ops, v)? != (k, index, hi - 4 * n as i32) {
+                    return None;
+                }
+            }
+            terms.push(pair);
+        }
+        // Every way into the suffix must carry the checked bases. Other
+        // tables may name these PCs, but a recovery edge exits to windows.
+        let mut reached = vec![false; count];
+        for (i, b) in r.blocks.iter().enumerate() {
+            for op in &b.ops {
+                let e = match op {
+                    Op::Call(c) if c.cont.is_some_and(|to| arms.contains(&(to as usize))) => {
+                        return None;
+                    }
+                    Op::BrIf(_, Target::Block(e)) if self.resumes(i, e.to) => continue,
+                    Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => e,
+                    _ => continue,
+                };
+                let to = e.to as usize;
+                if !arms.contains(&to) || arms.contains(&i) {
+                    continue;
+                }
+                if i != d
+                    || e.poll.is_some()
+                    || ![x, y, index].iter().all(
+                        |&k| matches!(b.ops[e.args[k as usize] as usize], Op::Param(p) if p == k),
+                    )
+                {
+                    return None;
+                }
+                reached[to - first] = true;
+            }
+        }
+        reached.into_iter().all(|hit| hit).then_some(Remainder {
+            dispatch: d,
+            bases: [x, y],
+            index,
+            terms,
+        })
+    }
+}
+
+impl Remainder {
+    pub(in super::super) fn prepare(&self, l: &mut Lx<'_>) {
+        let i = l.bi;
+        let hi = 4 * (self.terms.len() - 1) as i32;
+        if i == self.dispatch {
+            let [x, y] = self.bases;
+            let index = self.index;
+            let limit = u32::MAX - hi as u32;
+            let _ = writeln!(
+                l.body,
+                "  %rem_scaled = shl i32 %b{i}_p{index}, 2
+  %rem_x = add i32 %b{i}_p{x}, %rem_scaled
+  %rem_y = add i32 %b{i}_p{y}, %rem_scaled
+  %rem_xok = icmp ule i32 %rem_x, {limit}
+  %rem_yok = icmp ule i32 %rem_y, {limit}
+  %rem_fits = and i1 %rem_xok, %rem_yok
+  br i1 %rem_fits, label %rem_ok, label %rem_wrap, !prof !5"
+            );
+            l.label("rem_wrap".into());
+            l.resume_block("rem", "rem");
+            l.label("rem_ok".into());
+            l.body +=
+                "  %rem_base0 = zext i32 %rem_x to i64\n  %rem_base1 = zext i32 %rem_y to i64\n";
+        } else if let Some(n) = i.checked_sub(self.dispatch + 1)
+            && let Some(pair) = self.terms.get(n)
+        {
+            for (k, &v) in pair.iter().enumerate() {
+                let _ = writeln!(
+                    l.body,
+                    "  %b{i}_row{k} = getelementptr i8, ptr %mem, i64 %rem_base{k}"
+                );
+                l.rows.insert(v, (k, hi - 4 * n as i32));
+            }
+        }
+    }
+}

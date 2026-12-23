@@ -2431,9 +2431,11 @@ fn counted_dot_with_spilled_trip_count() {
         (-32, false, false, false, true),
         (-48, false, false, false, false),
         (-40, false, false, false, false),
+        (-52, false, false, false, false),
         (-33, false, false, false, false),
     ] {
         let overlap = saved == -33;
+        let suffix = matches!(saved, -40 | -52);
         let counted = !other_delta && !overwrite && !overlap;
         let labels = Labels::default();
         let cases = labels.clone();
@@ -2507,6 +2509,29 @@ fn counted_dot_with_spilled_trip_count() {
                 }
             }
             a.jnz(reload)?;
+            if suffix {
+                let mut dispatch = a.create_label();
+                a.mov(edi, dword_ptr(DATA + 456))?;
+                a.mov(ebx, dword_ptr(DATA + 460))?;
+                a.jmp(dispatch)?;
+                a.set_label(&mut dispatch)?;
+                if saved == -52 {
+                    // Changing the index invalidates the proof at entry.
+                    a.inc(edi)?;
+                }
+                a.jmp(dword_ptr(ebx * 4 + TABLE as i32))?;
+                for off in [12, 8, 4, 0] {
+                    let mut arm = a.create_label();
+                    a.set_label(&mut arm)?;
+                    cases.borrow_mut().push(arm);
+                    a.fld(dword_ptr(esi + edi * 4 + off))?;
+                    a.fmul(dword_ptr(edx + edi * 4 + off))?;
+                    a.faddp(st2, st0)?;
+                }
+                let mut end = a.create_label();
+                a.set_label(&mut end)?;
+                cases.borrow_mut().push(end);
+            }
             if resume {
                 // The displaced address wraps into DATA, forcing a
                 // resume with all four accumulators and the last product.
@@ -2524,7 +2549,7 @@ fn counted_dot_with_spilled_trip_count() {
             a.ret()
         });
         let mut f = fun(&name, body, vec![]);
-        if tables {
+        if tables || suffix {
             f.table = Some((TABLE, labels));
         }
         check_ir(
@@ -2554,6 +2579,18 @@ fn counted_dot_with_spilled_trip_count() {
                     ctx.memory.write::<u32>(cell - 8, count);
                     let bits = [0xfff8_1234_5678_9abc, (-0.0f64).to_bits(), 1][k / 2 % 3];
                     ctx.memory.write::<u64>(DATA + 448, bits);
+                    if suffix {
+                        // Both ordinary modulo arithmetic and a wrap in
+                        // the suffix itself. Resume with four live sums.
+                        let origin = match k / 10 % 3 {
+                            0 => 0,
+                            1 => DATA + 8,
+                            _ => ctx.cpu.regs.edx + 4,
+                        };
+                        let index = origin.wrapping_neg() >> 2;
+                        ctx.memory.write::<u32>(DATA + 456, index);
+                        ctx.memory.write::<u32>(DATA + 460, (k / 2 % 5) as u32);
+                    }
                 },
                 ..Hooks::none()
             },
@@ -2565,6 +2602,10 @@ fn counted_dot_with_spilled_trip_count() {
                     assert!(hot.contains("case"));
                 }
                 assert_eq!(hot.contains("streamapart"), counted);
+                assert_eq!(hot.contains("%rem_fits"), saved == -40);
+                if saved == -40 {
+                    assert_eq!(hot.matches("i64 %rem_base").count(), 8);
+                }
                 assert_eq!(hot.contains("streamoffset = phi i64"), counted);
                 if counted {
                     assert_eq!(hot.matches("z = add nuw i64 %b").count(), 2);

@@ -760,8 +760,12 @@ pub(super) struct Loop {
 }
 
 impl Loop {
+    pub(super) fn counted_dot(&self) -> bool {
+        matches!(self.bounds, Bounds::Counted(_))
+    }
+
     pub(super) fn stream_phi(&self, out: &mut String, bi: usize) {
-        if matches!(self.bounds, Bounds::Counted(_)) {
+        if self.counted_dot() {
             let tag = format!("b{bi}_stream");
             let _ = writeln!(
                 out,
@@ -2216,11 +2220,7 @@ impl Lx<'_> {
         let depth = (self.vmask & TC_DEPTH_MASK) >> TC_DEPTH;
         if depth < 3
             || self.vmask & !(TC_X87 | TC_CHECK_CW | TC_DEPTH_MASK) != 0
-            || !self
-                .loops
-                .iter()
-                .flatten()
-                .any(|p| matches!(p.bounds, Bounds::Counted(_)))
+            || !self.loops.iter().flatten().any(Loop::counted_dot)
         {
             vec_copy(&mut self.body, self.vmask, false, tag);
             return;

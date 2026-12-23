@@ -5256,6 +5256,12 @@ windows:"#,
     // Only Fixed has a single guarded entry. General dispatch can enter
     // a loop without traversing the predecessor that proves its bounds.
     assert!(loops.is_empty() || matches!(mode, EntryMode::Fixed(..)));
+    let remainder = match mode {
+        EntryMode::Fixed(plan, _) if loops.iter().flatten().any(ranges::Loop::counted_dot) => {
+            plan.dot_remainder(r)
+        }
+        _ => None,
+    };
     let frames = match mode {
         EntryMode::Fixed(plan, _) => ranges::frames(
             r,
@@ -5558,6 +5564,9 @@ windows:"#,
             }
             _ if lx.private_return => lx.ops(0..ops.len(), None),
             EntryMode::Fixed(plan, _) | EntryMode::Fraction(plan, _) | EntryMode::Chop(plan, _) => {
+                if let Some(suffix) = &remainder {
+                    suffix.prepare(&mut lx);
+                }
                 lx.fixed_block(plan, None)
             }
             EntryMode::Directed(plan, precision) => lx.fixed_block(plan, Some(precision)),

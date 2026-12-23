@@ -13,6 +13,8 @@ mod chop;
 pub(super) use chop::Chop;
 #[path = "llvm_x87_fill.rs"]
 mod fill;
+#[path = "llvm_x87_remainder.rs"]
+mod remainder;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
 #[path = "llvm_x87_sums.rs"]
@@ -1030,6 +1032,11 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    /// Taken BrIf edges handled by resume_windows leave this fixed copy.
+    fn resumes(&self, from: usize, to: B) -> bool {
+        self.resume.get(from).is_some_and(|v| v.contains(&to))
+    }
+
     // Only ordinary edges and call continuations may enter other blocks.
     pub(super) fn plain_edges(&self, r: &Region) -> bool {
         self.resume.is_empty()
@@ -2272,10 +2279,7 @@ impl Lx<'_> {
                 self.copy_flags = Some(first as V);
                 self.call_tc(call, &name);
             } else if let Op::BrIf(cond, Target::Block(edge)) = op
-                && plan
-                    .resume
-                    .get(self.bi)
-                    .is_some_and(|v| v.contains(&edge.to))
+                && plan.resumes(self.bi, edge.to)
             {
                 let (yes, no) = (self.fresh("resume"), self.fresh("case"));
                 let value = self.val(*cond);
