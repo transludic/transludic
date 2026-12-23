@@ -15,6 +15,9 @@ fn scalar(op: &Op) -> bool {
         | Op::Load { .. }
         | Op::Store { .. } => true,
         Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => true,
+        // X87::Rt calls only x87_fns with numeric operands. None
+        // inspects the Context, invokes guest code, or changes depth.
+        Op::X87(X87::Rt(_)) => true,
         Op::X87(_) if !op.is_helper() => true,
         _ => false,
     }

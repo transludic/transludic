@@ -4781,6 +4781,95 @@ fn tc_inline_round_leaf() {
 }
 
 #[test]
+fn tc_inline_x87_numeric_leaf() {
+    let _serial = crate::tests_exec::serial();
+    const LOG: u32 = CODE + SPAN;
+    const EXP: u32 = LOG + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            a.fld1()?;
+            a.fld(qword_ptr(DATA))?;
+            a.call(LOG as u64)?;
+            a.fstp(qword_ptr(DATA + 16))?;
+            a.fld(qword_ptr(DATA + 8))?;
+            a.call(EXP as u64)?;
+            a.fstp(qword_ptr(DATA + 24))?;
+            a.ret()
+        }),
+    );
+    let log = install_leaf(
+        &mut ctx,
+        LOG,
+        b(|a| {
+            a.fyl2x()?;
+            a.fld1()?;
+            a.fxch(st0, st1)?;
+            a.fyl2xp1()?;
+            a.frndint()?;
+            a.ret()
+        }),
+    );
+    let exp = install_leaf(
+        &mut ctx,
+        EXP,
+        b(|a| {
+            a.fld(st0)?;
+            a.frndint()?;
+            a.fsub_2(st1, st0)?;
+            a.fxch(st0, st1)?;
+            a.f2xm1()?;
+            a.fld1()?;
+            a.faddp(st1, st0)?;
+            a.fscale()?;
+            a.fstp(st1)?;
+            a.ret()
+        }),
+    );
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(LOG, &log), (EXP, &exp)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    for pc in [LOG, EXP] {
+        assert!(ll.contains(&format!("define internal i64 @t_{pc:x}")));
+    }
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_x87_numeric_leaf",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, stop) in [(2, LOG), (3, DONE)] {
+        unsafe { *m.limit = limit };
+        for cw in [0x027f, 0x007f, 0x067f, 0x0a7f, 0x0e7f] {
+            for top in [8, 5, 0] {
+                for value in [
+                    1.5,
+                    -0.0,
+                    -3.25,
+                    1024.0,
+                    f64::from_bits(0x7ff0_0000_0000_0123),
+                ] {
+                    assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                        ctx.cpu.fpu.control = cw;
+                        ctx.cpu.fpu.st_top = top;
+                        ctx.memory.write::<f64>(DATA, value);
+                        ctx.memory.write::<f64>(DATA + 8, value);
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_inline_leaf_late_flags() {
     let _serial = crate::tests_exec::serial();
     let lower = lower_leaf;
