@@ -41,6 +41,57 @@ fn carried_word_bit_test() {
 }
 
 #[test]
+fn indexed_dword_loop_entries() {
+    for (start, enter) in [(8, 0), (8, 1), (8, 2), (8, 3), (16, 0), (9, 0)] {
+        let (name, code) = case("conditional indexed update", move |a| {
+            let mut top = a.create_label();
+            let mut skip = a.create_label();
+            a.mov(ecx, start)?;
+            a.set_label(&mut top)?;
+            a.mov(eax, dword_ptr(ecx + DATA as i32 + 16))?;
+            a.test(eax, eax)?;
+            a.jz(skip)?;
+            // This store aliases the next iteration's load.
+            a.xor(dword_ptr(ecx + DATA as i32 + 12), eax)?;
+            a.set_label(&mut skip)?;
+            a.sub(ecx, 4)?;
+            a.cmp(ecx, -4)?;
+            a.jg(top)?;
+            a.ret()
+        });
+        let mut f = fun(&name, code, vec![]);
+        f.enter = enter;
+        check_ir(
+            "indexed_dword_loop_entries",
+            vec![f],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Side entries need not have the primary trip count.
+                    ctx.cpu.regs.ecx = k as u32 * 4;
+                    for i in 0..12 {
+                        ctx.memory.write::<u32>(DATA + 4 * i, (k as u32 + i) & 3);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(
+                    ll.matches("!llvm.loop !16").count(),
+                    usize::from(start == 8)
+                );
+                if start == 8 {
+                    let (hot, resume) = ll.split_once("define internal i64").unwrap();
+                    assert!(hot.contains("!llvm.loop !16"));
+                    assert!(resume.contains("switch i32 %pc_in"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn counted_loop_displacements() {
     let (name, code) = case("the third trip can wrap a displaced address", |a| {
         let mut again = a.create_label();

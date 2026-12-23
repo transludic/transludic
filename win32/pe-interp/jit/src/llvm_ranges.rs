@@ -32,11 +32,100 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
     Some((k, offset))
 }
 
+/// Return the one edge worth fully unrolling in a single-entry copy.
+pub(super) fn lookup_loop(r: &Region, entry: usize) -> Option<(B, B)> {
+    byte_lookup_loop(r, entry)
+        .map(|i| (i, i))
+        .or_else(|| indexed_loop(r, entry))
+}
+
+/// A branchy loop over a small, fixed set of dword addresses. Arbitrary
+/// resume entries obscure the initial index and introduce side entries
+/// into the loop. In the primary copy LLVM can fold each address into
+/// its memory operand. No memory is assumed disjoint or reordered here.
+fn indexed_loop(r: &Region, entry: usize) -> Option<(B, B)> {
+    let edges = || {
+        r.blocks.iter().enumerate().flat_map(|(i, b)| {
+            b.ops.iter().filter_map(move |op| match op {
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => Some((i, e)),
+                _ => None,
+            })
+        })
+    };
+    for (latch, block) in r.blocks.iter().enumerate() {
+        for op in &block.ops {
+            let Op::BrIf(c, Target::Block(back)) = op else {
+                continue;
+            };
+            let head = back.to as usize;
+            if head >= latch || (head..=latch).contains(&entry) || back.poll.is_some() {
+                continue;
+            }
+            let Op::Bin(cmp @ (Bin::GtS | Bin::LtS | Bin::Ne), next, limit) =
+                block.ops[*c as usize]
+            else {
+                continue;
+            };
+            let (Some((reg, step)), Op::Const(end)) =
+                (displacement(&block.ops, next), &block.ops[limit as usize])
+            else {
+                continue;
+            };
+            let k = reg as usize;
+            if back.args[k] != next || step == 0 || step % 4 != 0 {
+                continue;
+            }
+            // Require a single initial value and an unchanged index on
+            // every internal edge except for the increment on the latch.
+            let mut start = None;
+            if !edges().all(|(i, edge)| {
+                let to = edge.to as usize;
+                if !(head..=latch).contains(&to) || std::ptr::eq(edge, back) {
+                    return true;
+                }
+                let ops = &r.blocks[i].ops;
+                let arg = edge.args[k];
+                if (head..=latch).contains(&i) {
+                    return i < to && matches!(ops[arg as usize], Op::Param(p) if p == reg);
+                }
+                to == head
+                    && matches!(ops[arg as usize], Op::Const(n) if *start.get_or_insert(n) == n)
+            }) {
+                continue;
+            }
+            let Some(start) = start else { continue };
+            let span = i64::from(*end as i32) - i64::from(start as i32);
+            let trips = span / i64::from(step);
+            if !(2..=4).contains(&trips)
+                || trips * i64::from(step) != span
+                || cmp == Bin::GtS && step > 0
+                || cmp == Bin::LtS && step < 0
+            {
+                continue;
+            }
+            let body = &r.blocks[head..=latch];
+            let cost: usize = body.iter().map(|b| b.ops.len()).sum();
+            let mut indexed = body.iter().filter(|b| {
+                b.ops.iter().any(|op| match *op {
+                    Op::Load { addr, size: 4, .. } | Op::Store { addr, size: 4, .. } => {
+                        displacement(&b.ops, addr).is_some_and(|(p, _)| p == reg)
+                    }
+                    _ => false,
+                })
+            });
+            if cost * trips as usize <= 2048 && indexed.nth(1).is_some() {
+                return Some((latch as B, back.to));
+            }
+        }
+    }
+    None
+}
+
 /// A byte lookup with a small constant trip count. Removing the dispatch
 /// input lets LLVM see the induction variable without asserting that the
 /// loads, stores, or lookup table are independent. Only hint one loop per
 /// function, bounding the cost of unrolling and the cold entry copy.
-pub(super) fn byte_lookup_loop(r: &Region, entry: usize) -> Option<B> {
+fn byte_lookup_loop(r: &Region, entry: usize) -> Option<B> {
     for (i, b) in r.blocks.iter().enumerate() {
         if i == entry || b.ops.len() > 128 {
             continue;
