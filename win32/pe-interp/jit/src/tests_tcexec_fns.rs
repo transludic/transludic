@@ -7500,6 +7500,7 @@ fn tc_promoted_method() {
     let _serial = crate::tests_exec::serial();
     const METHOD: u32 = CODE + SPAN;
     const OTHER: u32 = METHOD + SPAN;
+    const CHILD: u32 = OTHER + SPAN;
     const VTABLE: u32 = DATA + 64;
     fn method(ctx: &mut Context, pc: u32) -> u32 {
         interp(ctx, pc, 100).unwrap()
@@ -7507,20 +7508,28 @@ fn tc_promoted_method() {
     unsafe extern "C" fn cached(st: *mut u8) -> u32 {
         unsafe { runtime::tcir::cached_leaf(st, METHOD, method) }
     }
-    for table in [false, true] {
+    for (table, guarded) in [(false, false), (true, false), (false, true)] {
         let mut ctx = Context::new(
             CPU::default(),
             0,
             0,
             Memory::leak_new(1 << 20),
             &[],
-            &[(METHOD, method), (OTHER, method)],
+            &[(METHOD, method), (OTHER, method), (CHILD, method)],
         );
         let caller = install_leaf(
             &mut ctx,
             CODE,
             b(move |a| {
                 a.cmp(ecx, 9)?;
+                if guarded {
+                    // Preserve the incoming flags at the callback and
+                    // keep an uncommitted GPR on one incoming edge.
+                    let mut call = a.create_label();
+                    a.je(call)?;
+                    a.mov(ebx, 0xfeedfaceu32)?;
+                    a.set_label(&mut call)?;
+                }
                 if table {
                     a.mov(dword_ptr(edi), VTABLE)?;
                     a.mov(edx, dword_ptr(esi))?;
@@ -7536,7 +7545,14 @@ fn tc_promoted_method() {
         let leaf = install_leaf(
             &mut ctx,
             METHOD,
-            b(|a| {
+            b(move |a| {
+                if guarded {
+                    let mut bypass = a.create_label();
+                    a.test(edx, edx)?;
+                    a.jz(bypass)?;
+                    a.call(CHILD as u64)?;
+                    a.set_label(&mut bypass)?;
+                }
                 let mut done = a.create_label();
                 a.test(ebp, ebp)?;
                 a.jz(done)?;
@@ -7554,6 +7570,17 @@ fn tc_promoted_method() {
                 a.ret()
             }),
         );
+        if guarded {
+            install_leaf(
+                &mut ctx,
+                CHILD,
+                b(|a| {
+                    a.add(ebx, eax)?;
+                    a.xor(eax, edi)?;
+                    a.ret()
+                }),
+            );
+        }
         ctx.memory.write::<u32>(VTABLE + 4, METHOD);
         let regions = [caller, leaf];
         let plan = llvm::Indirect::new(&regions, ctx.memory.bytes, |_| true);
@@ -7569,7 +7596,16 @@ fn tc_promoted_method() {
         assert!(ll.contains("call i32 @tcic_1200("));
         assert!(ll.contains("define internal i64 @t_1200("));
         assert!(ll.contains("call i32 @tcir_dispatch("));
-        let mut support = stubs(&BTreeSet::new());
+        let mut support = if guarded {
+            assert!(ll.lines().any(|line| {
+                line.contains("call i64 @t_1200")
+                    && line.contains("(ptr %st, ptr %leaf_regs, ptr %mem")
+            }));
+            assert!(ll.contains("call i32 @tcir_call_nested("));
+            stubs(&BTreeSet::from([CHILD]))
+        } else {
+            stubs(&BTreeSet::new())
+        };
         support += &format!(
             "define i32 @tcic_1200(ptr %st) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st)\n  ret i32 %r\n}}\n",
             cached as *const () as usize
@@ -7579,12 +7615,14 @@ fn tc_promoted_method() {
         };
         // First dispatch fills the binding cache. A warm hit, including
         // a redirect, must execute without calling the interpreter.
-        for (slot, redirect, limit, target, fallback) in [
-            (METHOD, 0, 3, DONE, true),
-            (METHOD, 0, 3, DONE, false),
-            (METHOD, DONE - 4, 3, DONE - 4, false),
-            (METHOD, 0, 2, METHOD, false),
-            (OTHER, 0, 3, DONE, true),
+        for (slot, redirect, limit, target, fallback, nested) in [
+            (METHOD, 0, 3, DONE, true, false),
+            (METHOD, 0, 3, DONE, false, false),
+            (METHOD, DONE - 4, 3, DONE - 4, false, false),
+            (METHOD, 0, 2, METHOD, false, false),
+            (METHOD, 0, 4, DONE, guarded, true),
+            (METHOD, DONE - 4, 4, DONE - 4, guarded, true),
+            (OTHER, 0, 3, DONE, true, false),
         ] {
             unsafe { *m.limit = limit };
             let dispatched = check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
@@ -7597,6 +7635,9 @@ fn tc_promoted_method() {
                     ctx.memory.write::<u32>(DATA + 8, slot);
                 }
                 ctx.cpu.regs.ebp = redirect;
+                if guarded {
+                    ctx.cpu.regs.edx = u32::from(nested);
+                }
                 ctx.memory.write::<u32>(VTABLE + 4, slot);
             });
             assert_eq!(dispatched, fallback);

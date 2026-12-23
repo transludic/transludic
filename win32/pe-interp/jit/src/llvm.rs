@@ -4363,7 +4363,17 @@ fn emit_with<'a>(
             && leaves
                 .iter()
                 .any(|l| leaf::eligible(l) && x87win::arithmetic_leaf(l));
-    let forwarded = leaf::forwardable(r, leaves, transfer || arithmetic, popping);
+    // Integer callbacks with a conditional nested call already publish
+    // their private registers at that boundary. Use the existing proof
+    // for divide-fault reloads on paths leading to these callbacks.
+    let guarded_compare = vec_mask(r) == 0
+        && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
+    let forwarded = leaf::forwardable(
+        r,
+        leaves,
+        transfer || arithmetic,
+        popping || guarded_compare,
+    );
     let resumed = if tc.is_some()
         && sites.is_none()
         && matches!(mode, EntryMode::Windows | EntryMode::Exact)
@@ -4383,9 +4393,11 @@ fn emit_with<'a>(
     // in this caller may need to run a nested call on the real Context.
     let integer_sites = sites.filter(|_| vec_mask(r) == 0);
     let mut private_callbacks = Vec::new();
+    let mut guarded_sites = Vec::new();
     let mut late_call_flags = Vec::new();
     if let Some(sites) = integer_sites {
         private_callbacks.resize(r.blocks.len(), None);
+        guarded_sites.resize(r.blocks.len(), false);
         late_call_flags.resize(r.blocks.len(), false);
         let mut next_call = vec![None; r.blocks.len()];
         for (&bi, bodies) in sites {
@@ -4396,6 +4408,10 @@ fn emit_with<'a>(
                 late_call_flags[bi] = call_flag_only(&r.blocks[bi].ops, c);
                 if late_call_flags[bi] && bodies.iter().all(|l| forwarded.contains(&l.pc)) {
                     next_call[bi] = Some(next as usize);
+                    // The hot path through a guarded helper can return
+                    // without publishing the register file. It does not
+                    // require a direct backedge from the continuation.
+                    guarded_sites[bi] = bodies.iter().any(|l| leaf::guarded_regs(l, leaves));
                 }
             }
         }
@@ -4879,7 +4895,9 @@ windows:"#,
         dirty_params(
             r,
             &forwarded,
-            callbacks || private_callbacks.iter().any(Option::is_some),
+            callbacks
+                || private_callbacks.iter().any(Option::is_some)
+                || guarded_sites.contains(&true),
             &calls,
             links.summaries,
         )
@@ -4988,7 +5006,9 @@ windows:"#,
                 EntryMode::Fixed(plan, _) => &plan.tops,
                 _ => &[],
             },
-            forward_callbacks: callbacks || private_callbacks.get(bi).is_some_and(Option::is_some),
+            forward_callbacks: callbacks
+                || private_callbacks.get(bi).is_some_and(Option::is_some)
+                || guarded_sites.get(bi) == Some(&true),
             cold_flags: Vec::new(),
             private_callbacks: &private_callbacks,
             late_call_flags: &late_call_flags,
