@@ -227,11 +227,17 @@ impl FPU {
         status.bits()
     }
 
+    /// FLDCW and the environment restores preserve bits 0..5 and 8..12.
+    /// FNSTCW reads bit 6 as one and the other reserved bits as zero.
+    /// VC's math dispatch checks all seven low bits when selecting SSE2.
+    pub const CONTROL_WRITABLE: u16 = 0x1f3f;
+    pub const CONTROL_FIXED: u16 = 0x0040;
+
     /// A control word loaded by the guest (fldcw, fldenv, frstor, fxrstor, fninit).
     #[inline]
     pub fn set_control(&mut self, cw: u16) {
-        self.control = cw;
-        crate::note_control(cw);
+        self.control = (cw & Self::CONTROL_WRITABLE) | Self::CONTROL_FIXED;
+        crate::note_control(self.control);
     }
 
     /// Round to an integer per the control word's rounding-control field.

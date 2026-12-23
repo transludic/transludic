@@ -174,6 +174,7 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 // Wine: dlls/ntdll/heap.c RtlAllocateHeap. A handle that isn't a heap: NULL with
 // ERROR_INVALID_HANDLE (Windows and Wine read through it and crash).
 #[win32_derive::dllexport]
+#[inline(always)]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
     let state = kernel32::lock();
     let Some(heap) = state.heap(hHeap) else {
@@ -349,6 +350,7 @@ pub fn HeapSize(
 }
 
 #[win32_derive::dllexport]
+#[inline(always)]
 pub fn HeapFree(
     ctx: &mut Context,
     hHeap: HANDLE,

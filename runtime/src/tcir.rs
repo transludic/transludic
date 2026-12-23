@@ -223,7 +223,47 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
+    // Keep the normal RET in each entry stub. The other exits share
+    // the dispatcher and its diagnostic paths across the whole image.
+    if (r >> 32) as u32 == EXIT_RET {
+        return r as u32;
+    }
     finish(ctx, func, r)
+}
+
+#[test]
+fn translated_exit_kinds() {
+    use crate::Flags;
+    use crate::machine::{Target, func_slot};
+
+    const PC: u32 = 0xfedc_ba98;
+    unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ((ctx.cpu.regs.eax as u64) << 32) | PC as u64
+    }
+    fn tail(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(ctx.depth, 7);
+        entry + 4
+    }
+    let mut ctx = crate::test_context();
+    ctx.depth = 7;
+    ctx.func_cache[func_slot(PC)] = (PC, Some(Target::Func(tail, PC)));
+    for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::CF)] {
+        for (kind, next) in [
+            (EXIT_RET, PC),
+            (EXIT_UNWIND, PC),
+            (EXIT_NEXT, PC + 4),
+            (EXIT_JUMP, PC + 4),
+        ] {
+            ctx.cpu.flags = Flags::DF | Flags::CF;
+            ctx.unwinding = false;
+            ctx.cpu.regs.eax = kind;
+            assert_eq!(enter(&mut ctx, entry, 0x1000, body), next);
+            assert_eq!(ctx.cpu.flags, flags);
+            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND);
+            assert_eq!(ctx.depth, 7);
+        }
+    }
 }
 
 /// Complete the non-RET exit of a directly called IR primary entry.
@@ -237,7 +277,8 @@ pub unsafe extern "C-unwind" fn tcir_finish(st: *mut u8, func: u32, r: u64) -> u
     finish(unsafe { ctx_of(st) }, func, r)
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
     let (kind, pc) = ((r >> 32) as u32, r as u32);
     match kind {

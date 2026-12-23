@@ -399,12 +399,15 @@ impl Lx<'_> {
         self.label(blocked);
         self.commit_masked(&c.exit.state, !(1 << 6));
         self.store_state(param_off(6), &format!("{me}sp"));
-        vec_copy(
-            &mut self.body,
-            self.vmask,
-            false,
-            &format!("{}blocked", &me[1..]),
-        );
+        // An integer block's x87 state is the CPU's already (see call_tc's `send`).
+        if self.x87_live.is_none_or(|mask| mask[self.bi]) {
+            vec_copy(
+                &mut self.body,
+                self.vmask,
+                false,
+                &format!("{}blocked", &me[1..]),
+            );
+        }
         self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
         self.label(run);
         self.declare(sig.head(false));

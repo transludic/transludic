@@ -66,8 +66,8 @@ pub struct Partition {
     pub split: HashMap<u32, u32>,
 }
 
-/// Functions with more blocks than this are split into chunks of consecutive blocks, each
-/// compiled as its own function. LLVM's time grows faster than linearly with function size
+/// Larger functions are split into consecutive chunks, each compiled as its own function,
+/// except for compact IR switches below. LLVM's time grows faster than linearly with function size
 /// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own). A chunk can't be
 /// structured, and every call into a split function returns through the trampoline, so its
 /// caller resumes mid-function. Render's OccludeBsp has 485 blocks.
@@ -166,11 +166,82 @@ pub(super) fn edges(
 /// list addresses discovery missed, which needn't become separate functions.
 pub static FORCED_ENTRIES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
+/// A jump from one chunk of a switch into the other unwinds every guest
+/// caller to the trampoline. Keep a compact table together if the arms
+/// across the normal cut explain the extra blocks. Bound LLVM's work by
+/// both block and instruction count, even for very large tables.
+fn compact_switch(f: &Func, blocks: &HashMap<u32, Block>, succs: &BTreeMap<u32, Vec<u32>>) -> bool {
+    let n = f.blocks.len();
+    if !(MAX_FUNC_BLOCKS + 1..=MAX_FUNC_BLOCKS * 3 / 2).contains(&n) {
+        return false;
+    }
+    let cut = *f.blocks.iter().nth(n.div_ceil(2)).unwrap();
+    let mut insns = 0;
+    let mut spans = false;
+    let mut back = Vec::new();
+    for &pc in &f.blocks {
+        let is = instrs(&blocks[&pc]).unwrap();
+        insns += is.len();
+        if insns > 4096 {
+            return false;
+        }
+        let next = &succs[&pc];
+        if pc >= cut {
+            back.extend(next.iter().copied().filter(|&t| t < cut));
+        }
+        if is.last().unwrap().iced.flow_control() == FlowControl::IndirectBranch {
+            // Unresolved tail jumps have no local successors. They
+            // remain dispatches, with a depth check on the target.
+            let across = next
+                .iter()
+                .copied()
+                .filter(|&t| (t < cut) != (pc < cut) && f.blocks.contains(&t))
+                .collect::<BTreeSet<_>>();
+            spans |= across.len() >= (n - MAX_FUNC_BLOCKS).max(32);
+        }
+    }
+    if !spans {
+        return false;
+    }
+    // Preserve trampoline interrupt checks on cycles spanning the cut.
+    // A shared epilogue below the cut is fine if it cannot re-enter the
+    // upper half. Loops entirely in one half keep their usual checks.
+    let mut seen = BTreeSet::new();
+    while let Some(pc) = back.pop() {
+        if f.blocks.contains(&pc) && seen.insert(pc) {
+            if pc >= cut {
+                return false;
+            }
+            back.extend(succs[&pc].iter().copied());
+        }
+    }
+    true
+}
+
+#[cfg(test)]
 pub fn partition(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
     extra_entries: &[u32],
+) -> Partition {
+    partition_selected(
+        blocks,
+        jump_targets,
+        module_entry,
+        extra_entries,
+        |_| false,
+        None,
+    )
+}
+
+pub(super) fn partition_selected(
+    blocks: &HashMap<u32, Block>,
+    jump_targets: &HashMap<u32, Vec<u32>>,
+    module_entry: u32,
+    extra_entries: &[u32],
+    wants_ir: impl Fn(u32) -> bool,
+    limit: Option<usize>,
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut has_pred: BTreeSet<u32> = BTreeSet::new();
@@ -255,13 +326,13 @@ pub fn partition(
     let mut split = HashMap::new();
     let mut chunks = Vec::new();
     let mut new_entries = Vec::new();
-    // TC_MAX_FUNC_BLOCKS overrides the limit (tiny values exercise splitting in tests).
-    let max = std::env::var("TC_MAX_FUNC_BLOCKS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(MAX_FUNC_BLOCKS);
+    let max = limit.unwrap_or(MAX_FUNC_BLOCKS);
     funcs.retain(|f| {
-        if f.blocks.len() <= max {
+        if f.blocks.len() <= max
+            || (limit.is_none()
+                && f.blocks.iter().copied().all(&wants_ir)
+                && compact_switch(f, blocks, &succs))
+        {
             return true;
         }
         let all: Vec<u32> = f.blocks.iter().copied().collect();

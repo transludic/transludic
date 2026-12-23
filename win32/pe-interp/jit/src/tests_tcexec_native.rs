@@ -826,12 +826,16 @@ impl Whole {
     }
 
     /// The 0x200 bytes at DATA after a run on `win`.
-    fn run(&self, mut win: [u8; 0x200]) -> [u8; 0x200] {
-        let p = win.as_mut_ptr();
+    fn run(&self, win: [u8; 0x200]) -> [u8; 0x200] {
+        /// As DATA is aligned: fxrstor needs that.
+        #[repr(align(16))]
+        struct Aligned([u8; 0x200]);
+        let mut win = Aligned(win);
+        let p = win.0.as_mut_ptr();
         // `new` swaps them: rdi = the input's address on entry, rsi = the output's.
         // SAFETY: both halves are 0x100 bytes of `win`.
         unsafe { (self.0)(p, p.add(0x100)) };
-        win
+        win.0
     }
 }
 
@@ -1023,6 +1027,78 @@ fn fisttp_input(k: usize) -> [u8; 0x100] {
         b[..8].copy_from_slice(&v.to_le_bytes());
     }
     b
+}
+
+#[test]
+fn tc_native_control_word() {
+    let code = case("fldcw reserved bits", |a| {
+        a.fninit()?;
+        a.fldcw(word_ptr(esi))?;
+        a.fnstcw(word_ptr(edi))?;
+        a.fninit()?;
+        a.ret()
+    });
+    // Test each bit independently and the low-seven-bit test used by
+    // the VC runtime after requesting double precision with 0x023f.
+    let mut words = vec![0u16, 0xffff, 0x023f, 0x027f, 0x0c3f];
+    words.extend((0..16).map(|bit| 1u16 << bit));
+    whole(
+        "tc_native_control_word",
+        vec![code],
+        &|k| {
+            let mut bytes = [0; 0x100];
+            bytes[..2].copy_from_slice(&words[k].to_le_bytes());
+            bytes
+        },
+        words.len(),
+        true,
+    );
+}
+
+/// The bits of a control word loaded from an image: fldenv, frstor and fxrstor keep the reserved
+/// ones as fldcw does, whatever the runtime's PC force. fxrstor's 512 bytes are all of [esi]'s and
+/// [edi]'s: of the latter it reads XMM registers, 0 here, and bytes the processor ignores.
+#[test]
+fn tc_native_image_control_word() {
+    type Load = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let loads: [(&str, Load); 6] = [
+        ("fldcw", |a| a.fldcw(word_ptr(esi))),
+        ("fldenv", |a| a.fldenv(ptr(esi))),
+        ("frstor", |a| a.frstor(ptr(esi))),
+        // o16 fldenv [esi+0x7f], o16 frstor [esi+0x7f].
+        ("fldenv, 14 bytes", |a| a.db(&[0x66, 0xd9, 0x66, 0x7f])),
+        ("frstor, 94 bytes", |a| a.db(&[0x66, 0xdd, 0x66, 0x7f])),
+        ("fxrstor", |a| a.fxrstor(ptr(esi))),
+    ];
+    let mut words = vec![0u16, 0xffff, 0x023f, 0x027f, 0x0c3f];
+    words.extend((0..16).map(|bit| 1u16 << bit));
+    // The status word 0 and an empty stack for each: no exception is pending, so clearing its
+    // mask raises none.
+    let fill = |k: usize| {
+        let word: [u8; 2] = words[k].to_le_bytes();
+        let mut b = [0u8; 0x100];
+        // The 28-byte environment, and fxrstor's: its tags are the byte at 4, MXCSR's at 24.
+        b[..2].copy_from_slice(&word);
+        b[8..10].fill(0xff);
+        b[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        b[0x7f..0x81].copy_from_slice(&word);
+        b[0x83..0x85].fill(0xff);
+        b
+    };
+    for honoured in [false, true] {
+        let _pc = crate::tests_exec::pc_scope(honoured);
+        let cases = loads.map(|(name, load)| {
+            case(name, move |a| {
+                a.fninit()?;
+                load(a)?;
+                a.fnstcw(word_ptr(edi))?;
+                a.fninit()?;
+                a.ret()
+            })
+        });
+        let name = format!("tc_native_image_control_word_{honoured}");
+        whole(&name, cases.into(), &fill, words.len(), true);
+    }
 }
 
 /// fisttp to 16, 32 and 64 bits, under every rounding control (it truncates by all of them and

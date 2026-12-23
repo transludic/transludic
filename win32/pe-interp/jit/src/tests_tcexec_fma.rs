@@ -17,12 +17,13 @@ thread_local! {
 /// a crate built for this processor gets.
 pub(crate) fn tool_args(ll: &str) -> (Vec<String>, Vec<String>) {
     if FUSED.get().is_none() {
-        let llc = ["-O2", "-filetype=obj", "-relocation-model=pic"];
+        let llc = crate::tests_tcexec_opt::llc_args(ll);
+        let llc = llc.chain(["-filetype=obj", "-relocation-model=pic"]);
         return (
             crate::tests_tcexec_opt::opt_args(ll)
                 .map(str::to_owned)
                 .collect(),
-            llc.map(str::to_owned).to_vec(),
+            llc.map(str::to_owned).collect(),
         );
     }
     let base = Config::for_target("x86_64-unknown-linux-gnu", "avx,fma", String::new());
@@ -45,16 +46,26 @@ pub(crate) fn check_object(ll: &str, object: &Path) {
     FUSED.set(Some(n + 1));
 }
 
+/// Says that `name` ran nothing, past the capture of a passing test's output.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn skip(name: &str, why: &str) {
+    use std::io::Write;
+    let line = format!("{name}: {why}; skipped\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
 /// Runs `test` with its modules compiled for avx and fma.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn with_fma(name: &str, test: fn()) {
     if !(is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma")) {
-        eprintln!("{name}: no avx and fma here; skipped");
-        return;
+        return skip(name, "no avx and fma here");
     }
     if crate::tests_ir::tool("llc").is_none() {
-        eprintln!("{name}: no llvm-tools in the toolchain; skipped");
-        return;
+        return skip(name, "no llvm-tools in the toolchain");
+    }
+    let cc = std::process::Command::new("cc").arg("--version").output();
+    if cc.is_err() {
+        return skip(name, "no cc");
     }
     FUSED.set(Some(0));
     test();

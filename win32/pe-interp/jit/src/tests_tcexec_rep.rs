@@ -329,14 +329,14 @@ fn tc_rep_bulk_columns() {
 
 // ---- Code copied out of the program and run from the copy (runtime code_copy.rs).
 
-const CHILD: &str = "TC_REP_CHILD";
+pub(crate) const CHILD: &str = "TC_REP_CHILD";
 
-/// Test `name` again in a process of its own, with `mode` (`CHILD`): what it wrote and whether
+/// Test `name` (its full path) again in a process of its own, with `mode` (`CHILD`): what it wrote and whether
 /// it passed.
 fn child(name: &str, mode: &str) -> (bool, String) {
     let me = std::env::current_exe().expect("the test program");
     let out = std::process::Command::new(me)
-        .args([&format!("tests_tcexec_rep::{name}"), "--exact"])
+        .args([name, "--exact"])
         .env(CHILD, mode)
         .output()
         .expect("the test program again");
@@ -372,7 +372,7 @@ static FUNCS: [(u32, FuncFn); 1] = [(SRC, routine)];
 #[test]
 fn tc_rep_movs_code_copy() {
     if std::env::var_os(CHILD).is_none() {
-        let (ok, text) = child("tc_rep_movs_code_copy", "1");
+        let (ok, text) = child("tests_tcexec_rep::tc_rep_movs_code_copy", "1");
         assert!(ok, "{text}");
         return;
     }
@@ -516,19 +516,19 @@ fn tc_rep_movs_code_copy() {
 // ---- A guest fault part way.
 
 unsafe extern "C" {
-    fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
-    fn signal(n: c_int, f: usize) -> usize;
+    pub(crate) fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub(crate) fn signal(n: c_int, f: usize) -> usize;
     fn write(fd: c_int, p: *const c_void, n: usize) -> isize;
     fn _exit(code: c_int) -> !;
 }
-const SIGSEGV: c_int = 11;
-const PROT_READ: c_int = 1;
+pub(crate) const SIGSEGV: c_int = 11;
+pub(crate) const PROT_READ: c_int = 1;
 
-static FAULTING: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
-static FAULT_DST: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static FAULTING: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static FAULT_DST: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The registers the runtime CPU has at the fault, which a crash report shows; the process ends.
-extern "C" fn on_segv(_: c_int) {
+pub(crate) extern "C" fn on_segv(_: c_int) {
     let cpu = unsafe { &(*FAULTING.load(Ordering::Relaxed)).cpu };
     let r = &cpu.regs;
     let df = cpu.flags.contains(Flags::DF);
@@ -550,7 +550,7 @@ extern "C" fn on_segv(_: c_int) {
 }
 
 /// The FAULT line of `test` run again as `mode`.
-fn fault_line(test: &str, mode: &str) -> String {
+pub(crate) fn fault_line(test: &str, mode: &str) -> String {
     let (_, text) = child(test, mode);
     let line = text.lines().find(|l| l.starts_with("FAULT"));
     line.unwrap_or_else(|| panic!("{mode}: no fault: {text}"))
@@ -562,7 +562,7 @@ fn fault_line(test: &str, mode: &str) -> String {
 /// changed before included. Each in a process of its own, which the fault ends.
 #[test]
 fn tc_rep_movs_fault() {
-    const NAME: &str = "tc_rep_movs_fault";
+    const NAME: &str = "tests_tcexec_rep::tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
         for (way, done) in [("up", 0), ("within", 0), ("down", 3)] {
             let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
@@ -587,7 +587,7 @@ fn tc_rep_movs_fault() {
 /// REP: ECX, ESI and EDI at a fault are those before the iteration that faults).
 #[test]
 fn tc_rep_movsb_short_fault() {
-    const NAME: &str = "tc_rep_movsb_short_fault";
+    const NAME: &str = "tests_tcexec_rep::tc_rep_movsb_short_fault";
     let Ok(mode) = std::env::var(CHILD) else {
         let (rust, ir) = (fault_line(NAME, "rust short"), fault_line(NAME, "ir short"));
         assert_eq!(ir, rust);

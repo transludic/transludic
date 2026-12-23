@@ -284,7 +284,8 @@ fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
         );
         run(
             std::process::Command::new(tool("llc"))
-                .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                .args(crate::tests_tcexec_opt::llc_args(&text))
+                .args(["-filetype=obj", "-relocation-model=pic", "-o"])
                 .arg(&o)
                 .arg(&bc),
             &format!("llc {stem}.ll"),
