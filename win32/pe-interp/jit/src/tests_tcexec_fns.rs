@@ -2969,6 +2969,78 @@ fn jit_sahf() {
 }
 
 #[test]
+fn tc_equal_edge_flags() {
+    check_ir(
+        "tc_equal_edge_flags",
+        vec![
+            fun(
+                "JE from CMP, retain DF and non-equality flags",
+                b(|a| {
+                    let mut done = a.create_label();
+                    a.cmp(bl, 5)?;
+                    a.std()?;
+                    a.je(done)?;
+                    a.mov(edi, eax)?;
+                    a.set_label(&mut done)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+            fun(
+                "JNE from TEST, materialize only for fallthrough",
+                b(|a| {
+                    let mut other = a.create_label();
+                    a.test(bx, 3)?;
+                    a.jne(other)?;
+                    a.ret()?;
+                    a.set_label(&mut other)?;
+                    a.add(eax, edx)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+            fun(
+                "JNE from DEC retains incoming carry",
+                b(|a| {
+                    let mut other = a.create_label();
+                    a.cmp(eax, edx)?;
+                    a.dec(ecx)?;
+                    a.jne(other)?;
+                    a.ret()?;
+                    a.set_label(&mut other)?;
+                    a.add(eax, edx)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+            fun(
+                "zero from ADD may have carry and overflow",
+                b(|a| {
+                    let mut done = a.create_label();
+                    a.mov(eax, i32::MIN)?;
+                    a.add(eax, eax)?;
+                    a.je(done)?;
+                    a.mov(edx, ebx)?;
+                    a.set_label(&mut done)?;
+                    a.ret()
+                }),
+                vec![],
+            ),
+        ],
+        32,
+        &Hooks::none(),
+        false,
+        |ll| {
+            // A known zero produces PF and ZF on three equality edges.
+            let folded = ll
+                .lines()
+                .filter(|s| s.contains(" = or i32 ") && s.ends_with(", 68"));
+            assert_eq!(folded.count(), 3);
+        },
+    );
+}
+
+#[test]
 fn tc_partial_flags() {
     check(
         "tc_partial_flags",

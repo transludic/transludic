@@ -1080,6 +1080,41 @@ impl Fe<'_> {
         }
     }
 
+    /// JE's taken edge and JNE's fallthrough prove equality. Zero from
+    /// a subtraction of equal operands or a logical operation has even
+    /// parity, no sign, no overflow and no borrow. DEC preserves carry.
+    /// ADD, ADC, SBB and shifts need their original inputs even at zero.
+    fn jcc_target(&mut self, i: &Instruction, frame: u32, n: u32, taken: bool) -> Target {
+        let (pc, kind, equal) = if taken {
+            (i.near_branch32(), EXIT_JUMP, i.mnemonic() == Mnemonic::Je)
+        } else {
+            (i.next_ip32(), EXIT_NEXT, i.mnemonic() == Mnemonic::Jne)
+        };
+        // Reuse a word already materialized for the other edge. In
+        // particular leave adjacent loop branches available for cloning.
+        if self.f.tc
+            && equal
+            && !self.applied
+            && let Some(p) = self.pending
+            && matches!(p.kind, Fk::Sub | Fk::Logic)
+            && !self
+                .f
+                .block_of(pc, frame)
+                .is_some_and(|b| self.live.get(b) == Some(&0))
+        {
+            let old = self.old_flags();
+            let mask = PF | ZF | SF | OF | if p.keep_cf { 0 } else { CF };
+            let kept = self.binc(Bin::And, old, !mask);
+            self.flags = Some(self.binc(Bin::Or, kept, PF | ZF));
+            self.pending = None;
+            let edge = self.target(pc, frame, kind, i.ip32(), n);
+            self.pending = Some(p);
+            self.flags = Some(old);
+            return edge;
+        }
+        self.target(pc, frame, kind, i.ip32(), n)
+    }
+
     /// The guard before the instruction at `ip`, `n` instructions into the block
     /// (`Formed::checks`): out with EXIT_GUARD unless its code bytes are the compiled ones.
     fn guard(&mut self, ip: u32, n: u32, checks: &[ByteCheck]) {
@@ -1266,9 +1301,9 @@ impl Fe<'_> {
                 } else {
                     self.cond(i.condition_code())
                 };
-                let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
+                let t = self.jcc_target(i, frame, n, true);
                 self.emit(Op::BrIf(c, t));
-                let t = self.target(i.next_ip32(), frame, EXIT_NEXT, at, n);
+                let t = self.jcc_target(i, frame, n, false);
                 self.emit(Op::Br(t));
             }
             End::Jmp => {
