@@ -1190,6 +1190,9 @@ fn tc_x87_native_intermediates() {
     for native in [false, true] {
         let (name, body) = case("x87 arithmetic stores followed by more arithmetic", |a| {
             a.fld(qword_ptr(esi))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fld(st0)?;
+            a.fstp(st0)?;
             a.fmul(qword_ptr(esi + 8))?;
             a.fst(qword_ptr(edi))?;
             a.fadd(qword_ptr(esi + 16))?;
@@ -1228,7 +1231,7 @@ fn tc_x87_native_intermediates() {
                 // The final FSTP also sees a quiet hardware result.
                 assert_eq!(
                     hot.matches("call double @llvm.canonicalize.f64").count(),
-                    if native { 0 } else { 5 }
+                    if native { 0 } else { 6 }
                 );
             },
         );

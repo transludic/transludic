@@ -2450,10 +2450,20 @@ entry:
                     && op == FOp::Add
                     && matches!(src, FSrc::St(1))
                     && self.reducing_f64(i);
+                // FLD ST(0) reads the pending sum just like a store.
+                // Quiet it in the add so both consumers can use it.
+                let duplicate = self.native_stores
+                    && state == Slot::QuietOnRead
+                    && op == FOp::Add
+                    && matches!(
+                        following(&self.r.blocks[self.bi].ops, i).next(),
+                        Some(Op::X87(X87::PushSt(0)))
+                    );
                 if st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
                     && (sqrt_input
+                        || duplicate
                         || ((self.native_stores || sum)
                             && matches!(
                                 following(&self.r.blocks[self.bi].ops, i).next(),
