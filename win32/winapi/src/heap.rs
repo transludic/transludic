@@ -139,7 +139,7 @@ pub fn pool_stats() -> (u32, usize) {
 /// header already read by the validator. Other blocks have their own
 /// allocation records (the big-block map or an LFH group).
 enum LiveBlock {
-    Regular(u32),
+    Regular { header: u32, segment: usize },
     Other,
 }
 
@@ -396,10 +396,12 @@ impl Heap {
         if let Some(live) = self.lfh_is_live(addr) {
             return live.then_some(LiveBlock::Other);
         }
-        if !self.in_segment(addr) {
-            return None;
-        }
-        let at = addr.wrapping_sub(4);
+        let at = addr.checked_sub(4)?;
+        let segment = self
+            .segments
+            .borrow()
+            .iter()
+            .position(|r| r.contains(&at))?;
         let header = mem.read::<u32>(at);
         if header & BINNED != 0 {
             return None;
@@ -412,7 +414,7 @@ impl Heap {
         {
             return None;
         }
-        Some(LiveBlock::Regular(header))
+        Some(LiveBlock::Regular { header, segment })
     }
 
     /// Whether `addr` is in one of the LFH's groups (tests).
@@ -644,9 +646,9 @@ impl Heap {
     /// the ownership, LFH and header checks.
     pub(crate) fn free_live(&self, mem: &mut Memory, addr: u32) -> bool {
         match self.live_block(mem, addr) {
-            Some(LiveBlock::Regular(header)) => {
+            Some(LiveBlock::Regular { header, segment }) => {
                 self.padded.borrow_mut().remove(&addr);
-                self.free_regular(mem, addr, header);
+                self.free_regular(mem, addr, header, Some(segment));
             }
             Some(LiveBlock::Other) => self.free(mem, addr),
             None => return false,
@@ -669,32 +671,50 @@ impl Heap {
             return;
         }
         let header = mem.read(at);
-        self.free_regular(mem, addr, header);
+        self.free_regular(mem, addr, header, None);
     }
 
-    fn free_regular(&self, mem: &mut Memory, addr: u32, header: u32) {
+    fn free_regular(&self, mem: &mut Memory, addr: u32, header: u32, segment: Option<usize>) {
         if header & BINNED == 0 {
             // (The size it was allocated with: Wine counts a bin's frees by its block size.)
             let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
             self.lfh_count(size, false);
         }
-        self.backend_free(mem, addr, header);
+        self.backend_free(mem, addr, header, segment);
     }
 
     /// Free a block of the free list's, and give back the grown segment it was the last block
     /// of.
-    fn backend_free(&self, mem: &mut Memory, addr: u32, header: u32) {
+    fn backend_free(&self, mem: &mut Memory, addr: u32, header: u32, segment: Option<usize>) {
         let at = addr.wrapping_sub(4);
         // The first segment owns the heap itself. A heap which has never
         // grown cannot give a segment back, regardless of the block size.
-        let can_release = self.segment_prot.is_some() && self.segments.borrow().len() > 1;
+        let can_release =
+            self.segment_prot.is_some() && segment != Some(0) && self.segments.borrow().len() > 1;
         let mut f = self.freelist.borrow_mut();
         let large = can_release && f.large.contains(&at);
         f.free_header(mem, at, header);
-        drop(f);
-        if can_release {
-            self.release_empty_segment(at, large);
+        if !can_release {
+            return;
         }
+        // HeapFree already found the header's segment during validation.
+        // Freeing the block updates bins and free nodes, never the segments.
+        let segments = self.segments.borrow();
+        let Some(k) = segment.or_else(|| segments.iter().position(|r| r.contains(&at))) else {
+            return;
+        };
+        if k == 0 {
+            return;
+        }
+        let Some(i) = segments
+            .get(k)
+            .and_then(|r| Self::empty_segment_node(&f, r))
+        else {
+            return;
+        };
+        drop(segments);
+        drop(f);
+        self.release_empty_segment(k, i, large);
     }
 
     /// The index of the free list node that is all of grown segment `r` (it is empty).
@@ -720,21 +740,12 @@ impl Heap {
     // block's is released at once: Windows' large blocks are regions of their own, heap.c 737),
     // and a release takes back the doubling of the next segment's size.
     #[inline(never)]
-    fn release_empty_segment(&self, at: u32, large: bool) {
+    fn release_empty_segment(&self, k: usize, i: usize, large: bool) {
         let mut segments = self.segments.borrow_mut();
-        let Some(k) = segments.iter().position(|r| r.contains(&at)) else {
-            return;
-        };
-        if k == 0 {
-            return;
-        }
         let Some(r) = segments.get(k).cloned() else {
             return;
         };
         let mut f = self.freelist.borrow_mut();
-        let Some(i) = Self::empty_segment_node(&f, &r) else {
-            return;
-        };
         if !large
             && !segments
                 .iter()

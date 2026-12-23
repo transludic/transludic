@@ -839,6 +839,40 @@ fn retain_the_dot_seed_only_in_marked_modules() {
 }
 
 #[test]
+fn serial_quotient_tuning_is_scoped_and_keyed() {
+    let term = |i: usize| {
+        format!(
+            "  %q{i} = fdiv double %x, %y\n  %a{} = fsub double %a{i}, %q{i}\n",
+            i + 1
+        )
+    };
+    let short = (0..7).map(term).collect::<String>();
+    let split = format!("{short}b2:\n{}", term(7));
+    let chain = format!("{short}{}", term(7));
+    let independent = chain.replace("%a4, ", "%x, ");
+    let reversed = chain.replace("%a4, %q4", "%q4, %a4");
+    for thin in [false, true] {
+        let mut base = cfg();
+        if thin {
+            base.enable_thinlto();
+        }
+        for other in [&short, &split, &independent, &reversed] {
+            assert!(base.for_module(other.as_bytes(), false).is_none());
+        }
+        let ir = chain.as_bytes();
+        let tuned = base.for_module(ir, false).unwrap();
+        assert_eq!(tuned.opt_args.last().unwrap(), "-slp-min-tree-size=8");
+        assert_eq!(tuned.llc_args, base.llc_args);
+        assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
+        assert!(base.native_sse().for_module(ir, false).is_none());
+    }
+    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+        let other = Config::for_target(target, "", String::new());
+        assert!(other.for_module(chain.as_bytes(), false).is_none());
+    }
+}
+
+#[test]
 fn late_strength_reduction_is_scoped_and_keyed() {
     let product = "  %z = mul i32 %x, %y\n";
     let sparse = product.repeat(15);

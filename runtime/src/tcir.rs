@@ -266,7 +266,8 @@ fn translated_exit_kinds() {
     }
 }
 
-/// Complete the non-RET exit of a directly called IR primary entry.
+/// Complete an unexpected result from a directly called IR primary entry.
+/// A RET to another address passes its actual PC straight back to the caller.
 /// Keep the callee depth active until any dispatch or fault has returned.
 ///
 /// # Safety
@@ -596,7 +597,11 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
                 _ => std::ptr::copy(s, d, 8),
             }
         }
-        ctx.note_copy(dst, len as u32, src);
+        // Keep the short data-copy path free of calls. A copy that
+        // needs bookkeeping still has its original CPU state here.
+        if !ctx.untracked_copy(dst, len as u32, src) {
+            return finish_movs(ctx, len as u32);
+        }
         ctx.cpu.regs.esi = src.wrapping_add(len as u32);
         ctx.cpu.regs.edi = dst.wrapping_add(len as u32);
         ctx.cpu.regs.ecx = 0;
@@ -655,8 +660,12 @@ fn flat_copy(ctx: &Context, bytes: u32) -> bool {
 #[inline(never)]
 pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
     let ctx = unsafe { ctx_of(st) };
+    finish_movs(ctx, 4 * ctx.cpu.regs.ecx);
+}
+
+#[inline(never)]
+fn finish_movs(ctx: &mut Context, bytes: u32) {
     let r = &ctx.cpu.regs;
-    let bytes = 4 * r.ecx;
     ctx.note_copy(r.edi, bytes, r.esi);
     let r = &mut ctx.cpu.regs;
     r.esi = r.esi.wrapping_add(bytes);
@@ -664,9 +673,9 @@ pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
     r.ecx = 0;
 }
 
-// A whole number of 16-byte vectors can be copied with wide moves in
-// one call. The constant count also simplifies the bounds and overlap
-// checks. Keep all registers at the pre-copy state until the copy lands.
+// For each short size, keep the bounds, overlap and bookkeeping
+// checks together with the constant-size copy. Keep all registers at
+// the pre-copy state until the copy lands.
 macro_rules! movsd_vectors {
     ($name:ident, $count:literal) => {
         /// Short DS:ESI -> ES:EDI REP MOVSD, checking the actual ECX.
@@ -697,9 +706,21 @@ macro_rules! movsd_vectors {
     };
 }
 
+movsd_vectors!(tcir_movsd_1, 1);
+movsd_vectors!(tcir_movsd_2, 2);
+movsd_vectors!(tcir_movsd_3, 3);
 movsd_vectors!(tcir_movsd_4, 4);
+movsd_vectors!(tcir_movsd_5, 5);
+movsd_vectors!(tcir_movsd_6, 6);
+movsd_vectors!(tcir_movsd_7, 7);
 movsd_vectors!(tcir_movsd_8, 8);
+movsd_vectors!(tcir_movsd_9, 9);
+movsd_vectors!(tcir_movsd_10, 10);
+movsd_vectors!(tcir_movsd_11, 11);
 movsd_vectors!(tcir_movsd_12, 12);
+movsd_vectors!(tcir_movsd_13, 13);
+movsd_vectors!(tcir_movsd_14, 14);
+movsd_vectors!(tcir_movsd_15, 15);
 movsd_vectors!(tcir_movsd_16, 16);
 
 /// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.

@@ -4,6 +4,8 @@ Three engines beat main Rust over the measured runs. Quake assembly has the larg
 
 Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource programs and four engines. The tables below keep the complete sweeps separate from later experiments on individual programs.
 
+The [paired trials and hot-function comparisons](tcir-gaps/recent-codegen.md) track changes made after the last complete sweep.
+
 ## Full sweep at 024b26c4c
 
 After the first run, each suite program ran five more times on X1 core 4. Each ratio divides the startup-adjusted median user cycles of tc by the corresponding reference. Each engine counts ten times as much as one suite program. Both views require matching output. The first also requires at least a million cycles on each side after subtraction.

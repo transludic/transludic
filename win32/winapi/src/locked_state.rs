@@ -11,6 +11,7 @@ pub struct LockedState<S: 'static> {
 }
 
 impl<S> LockedState<S> {
+    #[inline(always)]
     pub fn from(lock: &'static Mutex<Option<S>>) -> Self {
         let mut lock = lock.lock().unwrap();
         let ptr = NonNull::from_mut(lock.as_mut().unwrap());

@@ -44,10 +44,15 @@ fn heap_validate_checks_handle_and_pointer() {
             assert!(!HeapValidate(&mut ctx, heap, 0, buffer + 0x40)); // 283-285
             assert_eq!(last_error(), 0xdead_beef);
 
+            // The inlined heap paths still take kernel32's state lock.
+            let locks = state::LOCKS_TAKEN.get();
             let ptr = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0); // 287
+            assert_eq!(state::LOCKS_TAKEN.get(), locks + 1);
             assert_ne!(ptr, 0);
             assert!(HeapValidate(&mut ctx, heap, 0, ptr)); // 295-296
+            let locks = state::LOCKS_TAKEN.get();
             assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(ptr)));
+            assert_eq!(state::LOCKS_TAKEN.get(), locks + 1);
             assert!(!HeapValidate(&mut ctx, heap, 0, ptr)); // 299-301
             assert_eq!(last_error(), 0xdead_beef);
             // Another heap's block.
@@ -245,6 +250,36 @@ fn heap_stdcall_from_interpreted_code() {
             }
             assert_eq!(call(&mut ctx, 0, CODE, 0), 0);
             assert_eq!(last_error(), 6);
+        },
+    );
+}
+
+/// Removing the first grown segment shifts the later one's index.
+/// Each HeapFree must validate afresh and release exactly its own segment.
+#[test]
+fn heap_free_tracks_grown_segments_after_removal() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::heap_free_tracks_grown_segments_after_removal"
+        ),
+        || {
+            let mut ctx = setup();
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            assert_ne!(heap, 0);
+            let segments = || lock().heap(heap).unwrap().segments();
+            let a = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x9_0000);
+            let b = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x9_0000);
+            let initial = segments();
+            assert_eq!(initial.len(), 3);
+            assert!(initial[1].0.contains(&a));
+            assert!(initial[2].0.contains(&b));
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(a)));
+            assert!(!HeapValidate(&mut ctx, heap, 0, a));
+            assert!(HeapValidate(&mut ctx, heap, 0, b));
+            assert_eq!(segments(), [initial[0].clone(), initial[2].clone()]);
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(b)));
+            assert_eq!(segments(), [initial[0].clone()]);
         },
     );
 }

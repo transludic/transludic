@@ -118,7 +118,9 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         ("range", "_serial", "_ordinary"),
                         ("spill", "check", "slow"),
                         ("x87", "serialfast", "sharedfast"),
+                        ("fild", "read", "rest"),
                         ("copy", "read", "done"),
+                        ("strcmp", "compare", "resume"),
                         ("wordscan", "wordscan", "wordscandone"),
                         ("window", "cached", "ordered"),
                         ("frame", "_scoped", "_ordered"),
@@ -135,6 +137,13 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                 }
                 let (def, rhs) = l.split_once(" = ").unwrap_or((l, ""));
                 if rhs.starts_with(&format!("select i1 {v}, i32 ")) {
+                    if mode.contains("_repeat") {
+                        assert!(
+                            rhs.starts_with(&format!("select i1 {v}, i32 1, i32 %")),
+                            "{l}"
+                        );
+                        break ("repeat", String::new(), String::new());
+                    }
                     assert!(rhs.ends_with(", i32 0"), "parallel guests skip words: {l}");
                     break ("words", String::new(), String::new());
                 }
@@ -218,7 +227,9 @@ mod page {
     use runtime::{CPU, Context, Memory};
 
     use crate::tests_exec::{Asm, case};
-    use crate::tests_tcexec_fns::{CODE, DATA, DONE, STACK, diff, load, lower_leaf, out, stubs};
+    use crate::tests_tcexec_fns::{
+        CODE, DATA, DONE, Hooks, STACK, check_ir, diff, load, lower_leaf, out, stubs,
+    };
     use crate::{ir, llvm};
 
     unsafe extern "C" {
@@ -313,6 +324,33 @@ mod page {
 
     /// The word scan (llvm_scan.rs word_prefix) leaves the last 32 bytes of a guest page to the
     /// scalar loop: the guest may start 16 bytes into a host page, as malloc's large blocks do.
+    #[test]
+    fn byte_pair_compare_stops_before_guard_page() {
+        use crate::tests_tcexec_ranges::byte_pair_compare;
+        const PAGE: u32 = 0x20_0000;
+        check_ir(
+            "byte_pair_compare_stops_before_guard_page",
+            vec![byte_pair_compare(0)],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let base = ctx.memory.base_ptr() as usize;
+                    let guard = (base + PAGE as usize) & !4095;
+                    let end = (guard - base) as u32 - 1;
+                    let (x, y) = if k < 2 { (end, DATA) } else { (DATA, end) };
+                    ctx.cpu.regs.edi = x;
+                    ctx.cpu.regs.esi = y;
+                    ctx.memory.write::<u8>(x, 0);
+                    ctx.memory.write::<u8>(y, 0);
+                    assert_eq!(unsafe { mprotect(guard as *mut _, 4096, 0) }, 0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "strcmp")),
+        );
+    }
+
     #[test]
     fn word_scan_stops_before_guard_page() {
         let scan = case("word scan near a page boundary", |a| {
