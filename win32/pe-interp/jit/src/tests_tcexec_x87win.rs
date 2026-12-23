@@ -2073,6 +2073,58 @@ fn tc_x87_window_wide_product() {
 }
 
 #[test]
+fn tc_x87_directed_product_width() {
+    let _pc = crate::tests_exec::pc_scope(true);
+    let (name, body) = case("directed multiplication by a single on either side", |a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul_2(st0, st1)?;
+        a.fxch(st0, st1)?;
+        a.fmul(dword_ptr(esi))?;
+        a.ret()
+    });
+    let y = f32::from_bits(0x3fff_ffff);
+    let values = [
+        // 29 and 30 significant bits. The latter product needs rounding.
+        (1.5 + 2f64.powi(-28), y),
+        (1.5 + 2f64.powi(-29), y),
+        (1.0 + f64::EPSILON, y),
+        (0.0, y),
+        (f64::from_bits(1), 0.5),
+        (f64::from_bits(1 << 24), 2f32.powi(40)),
+        (f64::MIN_POSITIVE, 0.5),
+        (f64::MAX, 2.0),
+        (1.0, f32::INFINITY),
+        (f64::from_bits(0x7ff0_0000_0000_0001), 2.0),
+    ];
+    let modes = [0x0a7f, 0x0e7f, 0x0b7f, 0x0f7f, 0x087f, 0x0c7f];
+    check_ir(
+        "tc_x87_directed_product_width",
+        vec![fun(&name, body, vec![])],
+        values.len() * modes.len() * 4,
+        &Hooks {
+            prep: &|i, ctx| {
+                let (x, y) = values[i / 4 % values.len()];
+                let f = &mut ctx.cpu.fpu;
+                f.control = modes[i / 4 / values.len()];
+                f.st_top = 7;
+                f.st[7] = if i & 1 == 0 { x } else { -x };
+                ctx.memory
+                    .write::<f32>(DATA, if i & 2 == 0 { y } else { -y });
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (_, suffix) = ll.split_once("double:\n").unwrap();
+            let (wide, rest) = suffix.split_once("single:\n").unwrap();
+            assert_eq!(wide.matches("product = phi double").count(), 2);
+            assert_eq!(wide.matches("call double @llvm.fma.f64").count(), 2);
+            assert!(!rest.contains("product = phi double"));
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_single_bounds() {
     let _pc = crate::tests_exec::pc_scope(true);
     let tiny = f32::from_bits(1);

@@ -2208,7 +2208,7 @@ try24:
         b: &str,
         bounds: Option<(u8, bool)>,
         precision: Precision,
-        exact_product: bool,
+        raw_f32: (bool, bool),
     ) -> String {
         let single = precision == Precision::Single;
         let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
@@ -2235,9 +2235,32 @@ try24:
             }
             self.label(good);
         }
-        if !single && exact_product {
-            return format!("{me}r");
-        }
+        // A widened f32 times a value with at most 29 significant bits
+        // fits in f64. A finite, normal product then needs no correction.
+        // At the lowest normal boundary the only possible inexact case
+        // is a half-subnormal tie. Its FMA residual rounds to zero, as it
+        // also does for a product that rounded to zero. The checks above
+        // already sent nonzero subnormal and nonfinite results to general.
+        let exact = if !single && op == FOp::Mul && (raw_f32.0 || raw_f32.1) {
+            if raw_f32.0 && raw_f32.1 {
+                return format!("{me}r");
+            }
+            let other = if raw_f32.0 { b } else { a };
+            let from = self.cur.clone();
+            let slow = self.fresh("residual");
+            let end = self.fresh("product");
+            let _ = writeln!(
+                self.body,
+                r#"  {me}factor = bitcast double {other} to i64
+  {me}low = and i64 {me}factor, 16777215
+  {me}exact = icmp eq i64 {me}low, 0
+  br i1 {me}exact, label %{end}, label %{slow}, !prof !5"#
+            );
+            self.label(slow);
+            Some((from, end))
+        } else {
+            None
+        };
         if single && matches!(op, FOp::Div | FOp::DivR) {
             // As in tcir_x87, clearing the low bits is exact between
             // boundaries. At a boundary the quotient needs its residual.
@@ -2365,6 +2388,16 @@ try24:
             );
         } else {
             let _ = writeln!(self.body, "  {me}cut = bitcast i64 {me}rounded to double");
+        }
+        if let Some((from, end)) = exact {
+            let slow = self.cur.clone();
+            let _ = writeln!(self.body, "  br label %{end}");
+            self.label(end);
+            let _ = writeln!(
+                self.body,
+                "  {me}product = phi double [ {me}r, %{from} ], [ {me}cut, %{slow} ]"
+            );
+            return format!("{me}product");
         }
         format!("{me}cut")
     }
@@ -3182,13 +3215,8 @@ entry:
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
                 let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
-                    // Only two raw f32 operands are known to have a product
-                    // representable in f64, irrespective of precision.
-                    let exact_product = op == FOp::Mul
-                        && st.single(FSrc::St(d)) == Some(0)
-                        && st.single(src) == Some(0);
-                    let value =
-                        self.directed_result(me, op, &a, &b, bounds, precision, exact_product);
+                    let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
+                    let value = self.directed_result(me, op, &a, &b, bounds, precision, raw_f32);
                     if let Some((n, _)) = bounds {
                         st.slots
                             .insert(st.delta + d as i32, (value, Slot::Single(n)));
