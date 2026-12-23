@@ -6,6 +6,28 @@ Rust is pinned to main at `68974e5c7`. Each sweep covers 132 SingleSource progra
 
 The [hot-loop comparisons](tcir-gaps/hot-loop-comparisons.md) and [earlier paired trials](tcir-gaps/recent-codegen.md) isolate individual changes.
 
+## Full sweep at fb0819f96
+
+The 107 matched suite programs above the VC cutoff reached 0.97120× AM and 0.87751× GM. The three engines reached 1.22344× AM and 1.22274× GM. At 20× weight per engine the total still exceeds the target of 0.98× AM. Ratios compare tc user cycles with the reference. Lower is faster.
+
+| Reference | Matched, ≥1M cycles | Slower | AM / GM | All positive matched pairs | Slower | AM / GM |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust on main | 111 | 0 | 0.68020 / 0.63974 | 132 | 1 | 0.67724 / 0.56966 |
+| VC 7.1 | 110 | 49 | 1.06182 / 0.98859 | 131 | 64 | 1.15713 / 0.91179 |
+| Clang 21 | 86 | 63 | 2.09675 / 1.47822 | 106 | 73 | 1.92094 / 1.06889 |
+
+| Engine | tc / main Rust | tc / VC 7.1 |
+|---|---:|---:|
+| Doom 3 SIMD | 0.32798 | 1.25883 |
+| Quake C | 0.57102 | 1.24554 |
+| Quake III | 0.65719 | 1.16595 |
+
+Each program ratio uses warm medians after startup subtraction. Quake III includes its [frame checker](tcir-gaps/hot-loop-comparisons.md#how-much-of-the-replay-is-verification). The VC engine references use X1 CPU 2. Other measurements use CPU 3. Quake assembly's unmatched VC ratio is 2.54186×. No whole-engine Clang comparison matches output.
+
+BiCG was the only Rust loss. Its net time was 543,757 cycles versus 515,836. The LLVM loop in `401150` retained a multiply by 1.0 after each row update. Rust folded the memory operand into ADDSD and stored its result. The follow-up in `75753a857` reduced the adjusted tc / Rust ratio to 0.95613× AM and 0.95476× GM across 37 pairs, with a standard deviation of 0.05125. The table keeps the original sweep.
+
+Run `python3 doc/tcir-gaps/rank.py fb0819f96` to reproduce the [scores](tcir-gaps/fb0819f96/scores.tsv) and [individual results](tcir-gaps/fb0819f96/programs.tsv) from the [raw samples](tcir-gaps/fb0819f96/samples.tsv).
+
 ## Full sweep at 01fca2ff3
 
 Each engine now counts as 20 suite programs. The VC 7.1 target is a startup-adjusted arithmetic mean of 0.98×. This sweep predates the Quake III zero-group shortcut, the register divisor changes and the indexed row update. It covers 132 suite programs and all four engines on one tc revision.
