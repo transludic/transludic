@@ -2598,6 +2598,76 @@ fn tc_x87_window_f32_roundtrip() {
 }
 
 #[test]
+fn tc_x87_window_forwarded_call_result() {
+    let (name, body) = case("forwarded and local uses of the same FP return", |a| {
+        a.call((CODE + SPAN) as u64)?;
+        a.call((CODE + 2 * SPAN) as u64)?;
+        a.call((CODE + SPAN) as u64)?;
+        for _ in 0..16 {
+            let mut skip = a.create_label();
+            a.fadd(dword_ptr(esi))?;
+            a.test(ebx, 1)?;
+            a.jz(skip)?;
+            a.inc(ebx)?;
+            a.set_label(&mut skip)?;
+        }
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    let (_, produce) = case("change depth or precision at either return", |a| {
+        let mut done = a.create_label();
+        a.fldcw(word_ptr(esi + edx * 2 + 4))?;
+        a.fld1()?;
+        a.inc(edx)?;
+        a.cmp(edx, ecx)?;
+        a.jne(done)?;
+        a.fldz()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let (_, consume) = case("consume the forwarded value", |a| {
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_forwarded_call_result",
+        vec![fun(&name, body, vec![produce, consume])],
+        24,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = if k < 12 { 8 } else { 5 };
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.ecx = (k % 3) as u32;
+                ctx.cpu.regs.ebx = (k / 3) as u32;
+                ctx.cpu.regs.edx = 0;
+                ctx.memory.write::<f32>(DATA, 0.1);
+                ctx.memory
+                    .write::<u16>(DATA + 4, if k / 3 % 2 == 0 { 0x027f } else { 0x007f });
+                ctx.memory
+                    .write::<u16>(DATA + 6, if k / 6 % 2 == 0 { 0x027f } else { 0x0e7f });
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains("%fixed = and i1 %initial, %plain"));
+            assert_eq!(windows(hot), 0);
+            assert_eq!(
+                hot.lines()
+                    .filter(|l| l.contains("result_top = icmp eq i32") && l.ends_with(", 7"))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                hot.matches("rest = tail call i64 @t_1000_windows").count(),
+                3
+            );
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_call_result() {
     let (name, body) = case("loop consuming a floating-point return", |a| {
         let mut again = a.create_label();

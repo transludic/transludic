@@ -921,6 +921,49 @@ pub(super) fn fixed_stack(r: &Region, leaves: &[&Region]) -> Option<Fixed> {
             }
             analyze(r, Vec::new(), &hints)
         })
+        .or_else(|| analyze(r, Vec::new(), &forwarded_results(r)?))
+}
+
+/// A result can go straight into another call, leaving no
+/// local x87 use from which to predict the return depth.
+/// Look for a second call to the same function whose result
+/// is consumed locally. As with the leaf hints, every actual
+/// return must still pass the TOP and control-word checks.
+fn forwarded_results(r: &Region) -> Option<Vec<(u32, i32)>> {
+    if r.split || !(16..=128).contains(&r.blocks.len()) {
+        return None;
+    }
+    let mut returns = BTreeMap::<u32, (bool, bool)>::new();
+    for (i, block) in r.blocks.iter().enumerate() {
+        for op in &block.ops {
+            match op {
+                Op::Call(c) => {
+                    let Op::Const(pc) = block.ops[c.exit.pc as usize] else {
+                        return None;
+                    };
+                    let cont = c.cont? as usize;
+                    if cont <= i || pc == r.pc {
+                        return None;
+                    }
+                    let uses = returns.entry(pc).or_default();
+                    match return_top(&r.blocks[cont]) {
+                        7 => uses.0 = true,
+                        8 => uses.1 = true,
+                        _ => return None,
+                    }
+                }
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to as usize <= i => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let hints = returns
+        .into_iter()
+        .filter_map(|(pc, (used, passed))| (used && passed).then_some((pc, -1)))
+        .collect::<Vec<_>>();
+    (!hints.is_empty()).then_some(hints)
 }
 
 // The gatherer reads jump tables in both directions to handle negative
@@ -1243,9 +1286,21 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // A fixed stack avoids copying all eight slots around each call and
     // still checks TOP at each continuation, including dispatch misses.
     let callback_loop = callback && !needs_control && calls <= 10 && r.blocks.len() <= 48;
+    // Repeated floating-point calls can lead into a long acyclic
+    // computation. Bound the cold copy and require enough windows
+    // to amortize the continuation checks.
+    let dense_tail = !back_edge
+        && !callback
+        && !r.split
+        && needs_control
+        && predicted >= 2
+        && calls <= 12
+        && windows >= (4 * calls).max(16)
+        && r.blocks.len() <= 128;
     if calls > 0
         && (upper != 8
             || (!recursive
+                && !dense_tail
                 && (!back_edge
                     || (calls > 4 && !callback_loop && !dense_loop && !comparison_loop)
                     || (windows < 3 && !small_loop))))
@@ -1291,6 +1346,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 768;
     if !back_edge
         && !recursive
+        && !dense_tail
         && !directed
         && !comparison
         && !branch_leaf
