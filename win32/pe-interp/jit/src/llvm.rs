@@ -225,6 +225,7 @@ struct Lx<'a> {
     /// Pair trips of short packed and register-only self loops.
     unroll_pairs: bool,
     move_loop: Option<MoveLoop>,
+    grow: Option<B>,
     /// Only set on a primary path with exactly one proven self call.
     tail: Option<recurrence::Tail>,
     self_loop: Option<recurrence::SelfLoop>,
@@ -1433,7 +1434,12 @@ impl Lx<'_> {
 
     fn branch_if(&mut self, cond: &str, t: &Target) {
         let (yes, no) = (self.fresh("t"), self.fresh("f"));
-        let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}");
+        let hint = if matches!(t, Target::Block(e) if self.grow == Some(e.to)) {
+            ", !prof !18"
+        } else {
+            ""
+        };
+        let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}{hint}");
         self.label(yes);
         self.target(t);
         self.label(no);
@@ -3526,11 +3532,90 @@ fn module_tc_inner(
         x87_nan(&mut s, "%n", "%a", "%b");
         s += "  ret i64 %nnan\n}\n";
     }
+    if s.contains("!prof !18") {
+        s += "!18 = !{!\"branch_weights\", i32 1, i32 16}\n";
+    }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
     }
     s += FOOTER;
     s
+}
+
+/// A dynamic array append often branches twice to the grow-and-insert
+/// helper, first for a null data pointer and then for a full buffer. The
+/// in-place arm stores one element, then writes the advanced cursor. Keep
+/// the loop's working registers live on that arm. The hint affects cost
+/// estimates only, so both tests and the full call path remain intact.
+fn append_guards(r: &Region) -> HashMap<usize, B> {
+    let mut guards = HashMap::new();
+    for (i, first) in r.blocks.iter().enumerate() {
+        let [
+            ..,
+            Op::BrIf(test, Target::Block(grow)),
+            Op::Br(Target::Block(check)),
+        ] = &first.ops[..]
+        else {
+            continue;
+        };
+        let null = match first.ops[*test as usize] {
+            Op::Eqz(_) => true,
+            Op::Bin(Bin::Eq, _, v) => matches!(first.ops[v as usize], Op::Const(0)),
+            _ => false,
+        };
+        if !null {
+            continue;
+        }
+        let call = &r.blocks[grow.to as usize].ops;
+        let second = &r.blocks[check.to as usize].ops;
+        let [
+            ..,
+            Op::BrIf(full, Target::Block(slow)),
+            Op::Br(Target::Block(inline)),
+        ] = &second[..]
+        else {
+            continue;
+        };
+        if slow.to != grow.to || !matches!(second[*full as usize], Op::Bin(Bin::GeU, ..)) {
+            continue;
+        }
+        let body = &r.blocks[inline.to as usize].ops;
+        if let Some(Op::Call(c)) = call.last()
+            && matches!(call[c.exit.pc as usize], Op::Const(_))
+            && let Some(cont) = c.cont
+            && let Some(Op::Br(Target::Block(join))) = body.last()
+            && let Some(Op::Br(Target::Block(next))) = r.blocks[cont as usize].ops.last()
+            && join.to == next.to
+            && r.blocks[join.to as usize]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::BrIf(_, Target::Block(back)) if back.to as usize <= i))
+            && advances_cursor(body)
+        {
+            guards.insert(i, grow.to);
+            guards.insert(check.to as usize, grow.to);
+        }
+    }
+    guards
+}
+
+fn advances_cursor(ops: &[Op]) -> bool {
+    let mut cursor = None;
+    for op in ops {
+        let (addr, width) = match *op {
+            Op::Store { size: 4, val, .. }
+                if cursor.is_some() && ranges::displacement(ops, val) == cursor =>
+            {
+                return true;
+            }
+            Op::Store { size, addr, .. } => (addr, i32::from(size)),
+            Op::X87(X87::StoreF64(addr)) => (addr, 8),
+            _ => continue,
+        };
+        cursor =
+            ranges::displacement(ops, addr).map(|(reg, offset)| (reg, offset.wrapping_add(width)));
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -4419,6 +4504,10 @@ windows:"#,
         EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
         _ => None,
     };
+    let append = match mode {
+        EntryMode::Fixed(..) | EntryMode::Primary(_) => append_guards(r),
+        _ => HashMap::new(),
+    };
     let mut late = HashMap::new();
     let mut div_merges = std::collections::BTreeSet::new();
     // Cloned integer returns end here. Later copies of loop blocks
@@ -4510,6 +4599,7 @@ windows:"#,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             move_loop,
+            grow: append.get(&bi).copied(),
             tail,
             self_loop,
             div_merges: &mut div_merges,

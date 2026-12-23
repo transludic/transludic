@@ -1615,3 +1615,70 @@ fn counted_x87_dot_product() {
         );
     }
 }
+
+#[test]
+fn append_growth_hint() {
+    use crate::tests_tcexec_fns::{CODE, SPAN};
+    // A different stride disqualifies an otherwise identical shared call.
+    for (name, step) in [("append_element", 8), ("strided_store", 12)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            let mut grow = a.create_label();
+            let mut join = a.create_label();
+            a.mov(ecx, 5)?;
+            a.fld1()?;
+            a.fstp(qword_ptr(DATA + 8))?;
+            a.set_label(&mut again)?;
+            a.fild(dword_ptr(DATA))?;
+            a.fstp(qword_ptr(DATA + 16))?;
+            a.test(edi, edi)?;
+            a.je(grow)?;
+            a.cmp(esi, edx)?;
+            a.jae(grow)?;
+            a.fld(qword_ptr(DATA + 16))?;
+            a.fstp(qword_ptr(esi))?;
+            a.add(esi, step)?;
+            a.mov(dword_ptr(DATA + 24), esi)?;
+            a.jmp(join)?;
+            a.set_label(&mut grow)?;
+            a.call((CODE + SPAN) as u64)?;
+            a.mov(esi, dword_ptr(DATA + 24))?;
+            a.set_label(&mut join)?;
+            a.inc(dword_ptr(DATA))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let callee = case("expand capacity", |a| {
+            a.mov(edi, DATA + 64)?;
+            a.mov(edx, DATA + 256)?;
+            a.ret()
+        })
+        .1;
+        check_ir(
+            name,
+            vec![fun(name, code, vec![callee])],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 6 };
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.edi = if k % 4 == 0 { 0 } else { DATA + 64 };
+                    ctx.cpu.regs.esi = DATA + 64;
+                    ctx.cpu.regs.edx = DATA + [256, 64, 80, 256][k % 4];
+                    ctx.memory.write::<u32>(DATA, 25);
+                    ctx.memory.write::<u32>(DATA + 24, DATA + 64);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(
+                    ll.matches(", !prof !18").count(),
+                    if step == 8 { 2 } else { 0 }
+                );
+                assert_eq!(ll.contains("!18 = "), step == 8);
+            },
+        );
+    }
+}
