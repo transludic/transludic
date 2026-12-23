@@ -1526,6 +1526,60 @@ fn fixed_stack_frame() {
 }
 
 #[test]
+fn inherited_stack_and_double_pair() {
+    for extra in [false, true] {
+        let (name, body) = case("repeated double pair with a saved frame", move |a| {
+            let mut again = a.create_label();
+            a.sub(esp, 40)?;
+            a.fld1()?;
+            for i in 0..4 {
+                a.fst(qword_ptr(esp + 8 * i))?;
+            }
+            a.fstp(qword_ptr(esp + 32))?;
+            a.set_label(&mut again)?;
+            a.fld(qword_ptr(esi))?;
+            a.fadd(qword_ptr(esi + 8))?;
+            a.fstp(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fsub(qword_ptr(esi))?;
+            if extra {
+                a.fadd(qword_ptr(esi + 4))?;
+            }
+            a.fadd(qword_ptr(esp + 8))?;
+            a.fstp(qword_ptr(esi + 8))?;
+            a.add(esi, edx)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.add(esp, 40)?;
+            a.ret()
+        });
+        check_fixed(
+            "inherited_stack_and_double_pair",
+            fun(&name, body, vec![]),
+            6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + (k / 3) as u32;
+                    ctx.cpu.regs.edx = [0, 8, 16][k % 3];
+                    ctx.cpu.regs.ecx = 3;
+                    ctx.cpu.fpu.st_top = 8;
+                    ctx.cpu.fpu.control = 0x027f;
+                    for i in 0..6 {
+                        ctx.memory.write::<f64>(ctx.cpu.regs.esi + 8 * i, f64::from(i));
+                    }
+                },
+                ..Hooks::none()
+            },
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                assert!(hot.contains("_base6low"));
+                assert_eq!(hot.contains("_base4low"), extra);
+            },
+        );
+    }
+}
+
+#[test]
 fn inherited_stack_and_absolute() {
     use crate::tests_tcexec_fns::STACK;
     let (name, body) = case("inherited ESP guard with aliasing constants", |a| {

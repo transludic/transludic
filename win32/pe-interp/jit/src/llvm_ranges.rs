@@ -1608,6 +1608,21 @@ impl Lx<'_> {
                     self.body,
                     "  %b{bi}_base6 = getelementptr i8, ptr %b{root}_base6, i64 {delta}"
                 );
+                // A loop repeatedly reading and updating a pair of doubles
+                // needs only one wrapping add. Keep the inherited ESP proof,
+                // but avoid a per-iteration guard just to widen that add.
+                if ranges.len() == 1
+                    && let Some((&k, &(0, 8, _))) = ranges.first_key_value()
+                    && b.ops.iter().any(
+                        |op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi),
+                    )
+                    && b.ops.iter().filter_map(memory).all(|(a, size)| {
+                        !matches!(displacement(&b.ops, a), Some((base, offset))
+                            if base == k && (size != 8 || !matches!(offset, 0 | 8)))
+                    })
+                {
+                    return;
+                }
             }
             None => {}
         }
