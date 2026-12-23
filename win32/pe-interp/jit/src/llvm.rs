@@ -14,11 +14,12 @@
 //! `(kind << 32) | pc`. The entry switches to the block `Region::entries` names for it. A call
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
-//! **Vector state** uses locals (%vs) for xmm, mm, x87 TOP, condition codes and control word.
-//! Mixed x87/SSE callers address XMM registers in the CPU instead of spilling every lane.
-//! The x87 register slots (%vst) usually point directly into the CPU. Fixed-depth loops
-//! use a local array instead so LLVM can promote individual slots across blocks. Local
-//! fields are copied in at entry and after each call, out before calls and exits (vec_copy).
+//! **Vector state** uses locals: %vx for xmm, %vs for mm, x87 TOP, condition codes and control
+//! word. An outlined x87 window addresses xmm in the CPU, where its caller puts the registers it
+//! uses around the call (TC_DIRECT_XMM). The x87 register slots (%vst) point into the CPU, but for
+//! an entry that proved a fixed local depth (TC_DEPTH): that uses a local array, so LLVM can
+//! promote individual slots across blocks. Local fields are copied in at entry and after each
+//! call, out before calls and exits (vec_copy).
 
 use std::collections::HashMap;
 use std::fmt::Write;
