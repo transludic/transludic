@@ -4888,7 +4888,9 @@ windows:"#,
             fast_suffix: None,
             paired_words: Vec::new(),
             preserve_accesses: matches!(mode, EntryMode::OtherEntry { preserve: true })
-                || tc.is_some() && reduce::fill(&r.blocks[bi], bi as B).is_some(),
+                || tc.is_some()
+                    && (reduce::fill(&r.blocks[bi], bi as B).is_some()
+                        || reduce::descending(&r.blocks[bi], bi as B).is_some()),
             spill_slow: false,
             slow,
             scratch,

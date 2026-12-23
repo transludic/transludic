@@ -766,6 +766,10 @@ impl Lx<'_> {
         if self.tc.is_none() || to as usize == self.bi {
             return;
         }
+        if let Some(plan) = descending(&self.r.blocks[to as usize], to) {
+            self.descending_prefix(plan, args);
+            return;
+        }
         if let Some(plan) = fill(&self.r.blocks[to as usize], to) {
             self.fill_prefix(plan, args);
             return;
@@ -966,4 +970,165 @@ pub(super) fn fill(block: &Block, to: B) -> Option<Fill> {
         }
     }
     Some(Fill { src, dst, count })
+}
+
+/// A descending fill loop. The backedge carries the start index of the
+/// next group of stores. The original last trip computes final flags and
+/// register state. A leading read of the last word is a memory probe.
+pub(super) struct Descending {
+    base: u32,
+    index: u32,
+    value: u32,
+    lanes: usize,
+    probe: bool,
+}
+
+pub(super) fn descending(b: &Block, to: B) -> Option<Descending> {
+    // A final trip can have more work after the branch, for instance
+    // materializing the flags needed at an immediate RET.
+    let at = b.ops.iter().position(|op| matches!(op, Op::BrIf(..)))?;
+    let Op::BrIf(cond, Target::Block(back)) = &b.ops[at] else {
+        return None;
+    };
+    let ops = &b.ops[..at];
+    if back.to != to || back.poll.is_some() || ops.len() > 192 {
+        return None;
+    }
+    let Op::Bin(Bin::GeS, cur, step) = ops[*cond as usize] else {
+        return None;
+    };
+    let Op::Param(index) = ops[cur as usize] else {
+        return None;
+    };
+    let Op::Const(lanes @ (4 | 8 | 12 | 16)) = ops[step as usize] else {
+        return None;
+    };
+    if index >= P_FLAGS || displacement(ops, back.args[index as usize])? != (index, -(lanes as i32))
+    {
+        return None;
+    }
+    for (k, &v) in back.args.iter().enumerate() {
+        if k != index as usize && !matches!(ops[v as usize], Op::Param(p) if p as usize == k) {
+            return None;
+        }
+    }
+    let mut base = None;
+    let mut value = None;
+    let mut words = 0;
+    let mut probe = false;
+    for op in ops {
+        let (addr, expected) = match *op {
+            Op::Load { size: 4, addr, .. } if words == 0 && !probe => {
+                probe = true;
+                (addr, (lanes - 1) * 4)
+            }
+            Op::Store { size: 4, addr, val } => {
+                let Op::Param(p) = ops[val as usize] else {
+                    return None;
+                };
+                if p >= P_FLAGS || p == index || *value.get_or_insert(p) != p {
+                    return None;
+                }
+                words += 1;
+                (addr, (words - 1) * 4)
+            }
+            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) => continue,
+            _ => return None,
+        };
+        let Op::Bin(Bin::Add, left, scale) = ops[addr as usize] else {
+            return None;
+        };
+        let Op::Bin(Bin::Shl, i, shift) = ops[scale as usize] else {
+            return None;
+        };
+        let (p, off) = displacement(ops, left)?;
+        if p >= P_FLAGS
+            || p == index
+            || *base.get_or_insert(p) != p
+            || off != expected as i32
+            || !matches!(ops[i as usize], Op::Param(k) if k == index)
+            || !matches!(ops[shift as usize], Op::Const(2))
+        {
+            return None;
+        }
+    }
+    (words == lanes).then_some(Descending {
+        base: base?,
+        index,
+        value: value?,
+        lanes: lanes as usize,
+        probe,
+    })
+}
+
+impl Lx<'_> {
+    fn descending_prefix(&mut self, plan: Descending, args: &mut [String]) {
+        let tag = self.fresh("desc");
+        let t = format!("%{tag}");
+        let start = &self.cur;
+        let base = &args[plan.base as usize];
+        let index = &args[plan.index as usize];
+        let value = &args[plan.value as usize];
+        let lanes = plan.lanes;
+        // Leave one- and two-trip fills in the original scalar loop.
+        let minimum = lanes * 2;
+        // Check the highest byte in 64-bit arithmetic, including the
+        // guest and host page offsets. A serial guest may widen stores
+        // only on a single page. Keep the original scalar loop otherwise.
+        let _ = writeln!(
+            self.body,
+            r#"  {t}long = icmp uge i32 {index}, {minimum}
+  br i1 {t}long, label {t}check, label {t}done
+{tag}check:
+  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}serial = icmp eq i8 {t}mode, 0
+  {t}base = zext i32 {base} to i64
+  {t}ptr = getelementptr i8, ptr %mem, i64 {t}base
+  {t}host = ptrtoint ptr {t}ptr to i64
+  {t}lo = and i64 {t}base, 4095
+  {t}off = and i64 {t}host, 4095
+  {t}more = icmp ugt i64 {t}lo, {t}off
+  {t}max = select i1 {t}more, i64 {t}lo, i64 {t}off
+  {t}n = zext i32 {index} to i64
+  {t}bytes = shl i64 {t}n, 2
+  {t}last = add i64 {t}bytes, {t}max
+  {t}fits = icmp ule i64 {t}last, {}
+  {t}can = and i1 {t}serial, {t}fits
+  br i1 {t}can, label {t}read, label {t}done
+{tag}read:
+  {t}lane = insertelement <4 x i32> poison, i32 {value}, i32 0
+  {t}splat = shufflevector <4 x i32> {t}lane, <4 x i32> poison, <4 x i32> zeroinitializer
+  br label {t}
+{tag}:
+  {t}pos = phi i32 [ {index}, {t}read ], [ {t}next, {t} ]
+  {t}z = zext i32 {t}pos to i64
+  {t}dest = getelementptr i32, ptr {t}ptr, i64 {t}z"#,
+            4096 - 4 * lanes
+        );
+        if plan.probe {
+            let _ = writeln!(
+                self.body,
+                "  {t}probe = getelementptr i32, ptr {t}dest, i64 {}
+  {t}readback = load volatile i32, ptr {t}probe, align 1, !tbaa !4",
+                lanes - 1
+            );
+        }
+        for i in (0..lanes).step_by(4) {
+            let _ = writeln!(
+                self.body,
+                "  {t}w{i} = getelementptr i32, ptr {t}dest, i64 {i}
+  store volatile <4 x i32> {t}splat, ptr {t}w{i}, align 1, !tbaa !4"
+            );
+        }
+        let _ = writeln!(
+            self.body,
+            "  {t}next = sub i32 {t}pos, {lanes}
+  {t}again = icmp uge i32 {t}next, {lanes}
+  br i1 {t}again, label {t}, label {t}done
+{tag}done:
+  {t}rem = phi i32 [ {index}, %{start} ], [ {index}, {t}check ], [ {t}next, {t} ]"
+        );
+        args[plan.index as usize] = format!("{t}rem");
+        self.cur = format!("{tag}done");
+    }
 }

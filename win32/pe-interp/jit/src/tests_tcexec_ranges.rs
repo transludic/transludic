@@ -2540,3 +2540,128 @@ fn word_scan_prefix() {
         );
     }
 }
+
+fn descending_group(width: i32, change: i32) -> Fun {
+    let (name, code) = case("indexed backward fill", move |a| {
+        let mut again = a.create_label();
+        a.mov(ecx, edi)?;
+        a.set_label(&mut again)?;
+        a.test(dword_ptr(edx + ecx * 4 + (width - 1) * 4), ebx)?;
+        for i in 0..width {
+            let offset = if i == 1 && change == 1 { 2 } else { 4 * i };
+            let word = if i == 2 && change == 2 { ebx } else { eax };
+            a.mov(dword_ptr(edx + ecx * 4 + offset), word)?;
+            if i == 0 && change == 3 {
+                a.mov(ebp, dword_ptr(edx + ecx * 4))?;
+            }
+        }
+        a.sub(ecx, width)?;
+        a.jge(again)?;
+        a.ret()
+    });
+    fun(&name, code, vec![])
+}
+
+#[test]
+fn descending_store_groups() {
+    for (width, change) in [(4, 0), (8, 0), (12, 0), (16, 0), (8, 1), (8, 2), (8, 3)] {
+        check_ir(
+            &format!("store_groups_{width}_{change}"),
+            vec![descending_group(width, change)],
+            40,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    let n = width as u32;
+                    ctx.cpu.regs.edi = [
+                        0,
+                        1,
+                        n - 1,
+                        n,
+                        n + 1,
+                        n * 2,
+                        n * 2 + 1,
+                        n * 3 - 1,
+                        n * 4,
+                        85,
+                    ][i % 10];
+                    ctx.cpu.regs.edx = DATA + 32 + (i % 4) as u32;
+                    ctx.cpu.regs.eax = 0x1080_e7d3;
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("_desc"), change == 0);
+                if change == 0 {
+                    assert_eq!(
+                        ll.matches("store volatile <4 x i32>").count(),
+                        width as usize / 4
+                    );
+                    assert!(ll.contains("load volatile i32,"));
+                    assert!(ll.contains("store volatile i32 "));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn descending_store_recovery() {
+    for edge in ["fit", "page", "host", "wrap"] {
+        check_target(
+            &format!("store_group_{edge}"),
+            [descending_group(8, 0)],
+            2,
+            &Hooks {
+                prep: &|_, ctx| {
+                    ctx.cpu.regs.edi = 16;
+                    let off = (ctx.memory.base_ptr() as usize + DATA as usize) & 4095;
+                    ctx.cpu.regs.edx = if edge == "page" {
+                        DATA - 80
+                    } else if off > 4000 {
+                        DATA + 128
+                    } else {
+                        DATA
+                    };
+                },
+                ..Hooks::none()
+            },
+            false,
+            false,
+            |ll| {
+                let line = ll
+                    .lines()
+                    .find(|l| l.contains("_desc") && l.contains("mode = load atomic"))
+                    .unwrap();
+                let tag = line.trim().split_once("mode =").unwrap().0.to_owned();
+                // Test high guest and host addresses without touching the
+                // top guest page or relying on how malloc aligns this run.
+                if edge == "wrap" || edge == "host" {
+                    let var = if edge == "wrap" { "lo" } else { "off" };
+                    let def = ll
+                        .lines()
+                        .find(|l| l.starts_with(&format!("  {tag}{var} = ")))
+                        .unwrap();
+                    *ll = ll.replace(def, &format!("  {tag}{var} = add i64 4080, 0"));
+                }
+                // Observe the chosen path through the count carried into
+                // the scalar tail. A wrong guard forces a mismatched result.
+                let def = ll
+                    .lines()
+                    .find(|l| l.starts_with(&format!("  {tag}rem = phi ")))
+                    .unwrap();
+                let expect = if edge == "fit" {
+                    format!("{tag}expected")
+                } else {
+                    "false".to_owned()
+                };
+                let check = format!(
+                    "{}\n  {tag}current = load volatile i8, ptr @tcir_parallel\n  {tag}expected = icmp eq i8 {tag}current, 0\n  {tag}used = icmp ne i32 {tag}actual, 16\n  {tag}ok = icmp eq i1 {tag}used, {expect}\n  {tag}rem = select i1 {tag}ok, i32 {tag}actual, i32 0",
+                    def.replace("rem =", "actual =")
+                );
+                *ll = ll.replace(def, &check);
+            },
+        );
+    }
+}
