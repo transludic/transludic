@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
-use crate::codemap::{self, Index};
+use crate::codemap::Lookup;
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
@@ -194,7 +194,6 @@ pub fn set_follow_thunks(on: bool) {
     FOLLOW_THUNKS.store(on, Ordering::Relaxed);
 }
 
-/// Code indexes of `Context::funcs` and `Context::blocks` (codemap.rs).
 /// Translated code a thread must get ready before it first enters it: `hook(addr)` runs before
 /// a thread's first call into [lo, hi) through each of its function-cache slots (set_code_hook).
 static CODE_HOOK: OnceLock<(u32, u32, fn(u32))> = OnceLock::new();
@@ -207,8 +206,9 @@ pub fn set_code_hook(lo: u32, hi: u32, hook: fn(u32)) {
     let _ = CODE_HOOK.set((lo, hi, hook));
 }
 
-static FUNCS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
-static BLOCKS_INDEX: OnceLock<(usize, Index)> = OnceLock::new();
+/// Shared indexes for the sorted code tables.
+static FUNCS_INDEX: Lookup = Lookup::new();
+static BLOCKS_INDEX: Lookup = Lookup::new();
 
 /// Cache slot of an address. Function entries are mostly 16-byte aligned, but builtins are
 /// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
@@ -286,7 +286,7 @@ impl Context {
 
     /// The block-mode block or builtin at `addr` (codemap.rs).
     pub fn find_block(&self, addr: u32) -> Option<ContFn> {
-        let i = match codemap::index_of(&BLOCKS_INDEX, self.blocks) {
+        let i = match BLOCKS_INDEX.index_of(self.blocks) {
             Some(index) => index.find(addr, |i| self.blocks[i].0)?,
             None => self.blocks.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
         };
@@ -310,7 +310,7 @@ impl Context {
 
     /// `find_func`, dropped functions included.
     pub fn find_func_raw(&self, addr: u32) -> Option<FuncFn> {
-        let i = match codemap::index_of(&FUNCS_INDEX, self.funcs) {
+        let i = match FUNCS_INDEX.index_of(self.funcs) {
             Some(index) => index.find(addr, |i| self.funcs[i].0)?,
             None => self.funcs.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
         };
