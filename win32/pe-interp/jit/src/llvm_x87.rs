@@ -862,10 +862,23 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             .iter()
             .flat_map(|b| &b.ops)
             .any(|op| matches!(op, Op::X87(X87::Com(_) | X87::Comi(_))));
+    // Short arithmetic leaves can keep a live result across several
+    // comparisons under one TOP and control check. The windowed copy
+    // still handles arbitrary dispatch and non-default rounding.
+    let branch_leaf = calls == 0
+        && !r.split
+        && needs_control
+        && !back_edge
+        && upper == 8
+        && comparisons >= 2
+        && windows >= 3
+        && r.blocks.len() <= 12
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 768;
     if !back_edge
         && !recursive
         && !directed
         && !comparison
+        && !branch_leaf
         && !(upper < 8 && windows >= 3 && r.blocks.len() <= 8)
     {
         return None;

@@ -335,6 +335,60 @@ fn tc_x87_window_comparison_leaf() {
 }
 
 #[test]
+fn tc_x87_window_arithmetic_leaf() {
+    let (name, body) = case("arithmetic across two comparison branches", |a| {
+        let mut negative = a.create_label();
+        let mut done = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fmul(qword_ptr(esi + 8))?;
+        a.fst(qword_ptr(edi))?;
+        a.fcom(qword_ptr(esi + 16))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 5)?;
+        a.jnp(negative)?;
+        a.fsqrt()?;
+        a.fcom(qword_ptr(esi + 24))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 0x41)?;
+        a.jz(done)?;
+        a.fadd(qword_ptr(esi + 8))?;
+        a.jmp(done)?;
+        a.set_label(&mut negative)?;
+        a.fchs()?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    check_ir(
+        "tc_x87_window_arithmetic_leaf",
+        vec![fun(&name, body, vec![])],
+        32,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = [8, 3, 8, 8][k / 8];
+                ctx.cpu.fpu.control = [0x027f, 0x027f, 0x007f, 0x0a7f][k / 8];
+                ctx.memory.write::<f64>(
+                    DATA,
+                    [-9.0, -0.0, 1.0, 4.0, 16.0, f64::NAN, f64::INFINITY, 0.1][k % 8],
+                );
+                ctx.memory.write::<f64>(DATA + 8, 1.0);
+                ctx.memory.write::<f64>(DATA + 16, 0.0);
+                ctx.memory.write::<f64>(DATA + 24, 2.0);
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| {
+            let (hot, cold) = ll.split_once("define internal").unwrap();
+            assert!(hot.contains("%fixed = and i1 %initial, %plain"));
+            assert!(hot.contains("call double @llvm.sqrt.f64"));
+            assert!(hot.contains("fcond"));
+            assert_eq!(windows(hot), 0);
+            assert!(windows(cold) >= 3);
+        },
+    );
+}
+
+#[test]
 fn tc_x87_window_state() {
     let (name, body) = case("callee reads CC and st, side exit and fallthrough", |a| {
         a.fld1()?;
