@@ -1606,9 +1606,11 @@ fn counted_x87_dot_product() {
             },
             false,
             |ll| {
-                let hot = ll.split_once("define internal").unwrap().0;
+                let (hot, cold) = ll.split_once("define internal").unwrap();
                 let addition = hot.lines().find(|l| l.contains(" = fadd double ")).unwrap();
                 assert_eq!(addition.contains("quiet"), !spill, "{addition}");
+                assert_eq!(hot.contains("!llvm.loop !10"), !spill);
+                assert!(!cold.contains("!llvm.loop !10"));
             },
         );
     }

@@ -1388,6 +1388,7 @@ impl Lx<'_> {
                 .loops
                 .get(self.bi)
                 .is_some_and(|plan| plan.as_ref().is_some_and(|p| p.unroll_bytes))
+                || !self.fixed_tops.is_empty() && reduce::x87_dot(&self.r.blocks[self.bi].ops, to)
                 // In a private byte scan the next address is independent
                 // of the carried multiply. Keep the test after each load.
                 || self.integer_leaf
