@@ -187,7 +187,7 @@ fn a_fall_through_into_unknown_code_doesnt_keep_it() {
         code.extend(more.map(|m| (0x1104, m)));
         let s = state(false, &code);
         let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
-        assert_eq!(part.owner.get(&0x1104).is_none(), more.is_none(), "{what}");
+        assert_eq!(!part.owner.contains_key(&0x1104), more.is_none(), "{what}");
         let k = keeps(&s);
         assert_eq!(k.contains(&0x1100), kept, "{what}: {k:x?}");
     }
