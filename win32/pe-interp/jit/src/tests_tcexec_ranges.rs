@@ -6,6 +6,41 @@ use crate::tests_tcexec_parallel::{copies, sites};
 use iced_x86::code_asm::*;
 
 #[test]
+fn carried_word_bit_test() {
+    for (native, bits) in [(false, 31), (true, 31), (true, 7)] {
+        let (name, code) = case("test and toggle a variable bit", move |a| {
+            let mut done = a.create_label();
+            a.mov(ecx, edx)?;
+            a.and(ecx, bits)?;
+            a.mov(eax, 1)?;
+            a.shl(eax, cl)?;
+            a.test(dword_ptr(esi), eax)?;
+            a.jz(done)?;
+            a.xor(dword_ptr(esi), eax)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        check_target(
+            "carried_word_bit_test",
+            [fun(&name, code, vec![])],
+            64,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.edx = 0xffff_ffe0 | (k as u32 & 31);
+                    ctx.cpu.regs.esi = DATA + 3;
+                    ctx.memory
+                        .write::<u32>(DATA + 3, if k < 32 { 0 } else { u32::MAX });
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| assert_eq!(ll.contains("btsl "), native && bits == 31),
+        );
+    }
+}
+
+#[test]
 fn counted_loop_displacements() {
     let (name, code) = case("the third trip can wrap a displaced address", |a| {
         let mut again = a.create_label();

@@ -1538,6 +1538,7 @@ impl Lx<'_> {
         let mut merged_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
+        let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
             let op = &b.ops[v];
             if v < merged_until && matches!(op, Op::Select(..)) {
@@ -1584,6 +1585,16 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                 }
                 Op::Bin(bo, x, y) => {
+                    if let Some((m, index)) = mask
+                        && v == m as usize
+                    {
+                        let bit = self.val(index);
+                        let _ = writeln!(
+                            self.body,
+                            r#"  {me} = call i32 asm "btsl $2, $0", "=r,0,r,~{{flags}}"(i32 0, i32 {bit}) willreturn memory(none)"#
+                        );
+                        continue;
+                    }
                     if self.integer_leaf
                         && *bo == Bin::Ne
                         && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
@@ -3337,9 +3348,17 @@ pub fn module_tc_linked(
                         || x87win::parallel_sums(&b.ops, i)
                 })
         });
-    let native =
-        (fist || cvt || chain || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
-            .then(|| emit(true));
+    let masks = regions
+        .iter()
+        .flat_map(|r| &r.blocks)
+        .any(|b| reduce::word_mask(&b.ops).is_some());
+    let native = (fist
+        || cvt
+        || chain
+        || masks
+        || ll.contains("@tcir_result32(")
+        || ll.contains("@tcir_result4("))
+    .then(|| emit(true));
     (ll, native)
 }
 

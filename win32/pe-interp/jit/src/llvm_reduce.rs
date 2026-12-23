@@ -4,6 +4,49 @@
 use super::*;
 use ranges::displacement;
 
+/// A variable bit test which also carries the one-hot mask to a successor.
+/// For a test alone, LLVM can use BT. With the second use that can leave
+/// both BT and a variable shift through CL in the loop.
+pub(super) fn word_mask(ops: &[Op]) -> Option<(V, V)> {
+    let [.., Op::Br(Target::Block(out))] = ops else {
+        return None;
+    };
+    let (cond, taken) = ops.iter().rev().find_map(|op| match op {
+        Op::BrIf(c, Target::Block(edge)) => Some((*c, edge)),
+        _ => None,
+    })?;
+    let test = match ops[cond as usize] {
+        Op::Eqz(v) => v,
+        Op::Bin(Bin::Eq | Bin::Ne, v, z) if matches!(ops[z as usize], Op::Const(0)) => v,
+        _ => return None,
+    };
+    let Op::Bin(Bin::And, a, b) = ops[test as usize] else {
+        return None;
+    };
+    let mask = match (&ops[a as usize], &ops[b as usize]) {
+        (Op::Load { size: 4, .. }, _) => b,
+        (_, Op::Load { size: 4, .. }) => a,
+        _ => return None,
+    };
+    let Op::Bin(Bin::Shl, one, mut index) = ops[mask as usize] else {
+        return None;
+    };
+    if !matches!(ops[one as usize], Op::Const(1))
+        || !(taken.args.contains(&mask) || out.args.contains(&mask))
+    {
+        return None;
+    }
+    // Register BTS uses the low five bits, exactly like a dword SHL.
+    // A narrower source mask changes those bits and must be retained.
+    while let Op::Bin(Bin::And, src, bits) = ops[index as usize] {
+        if !matches!(ops[bits as usize], Op::Const(m) if m & 31 == 31) {
+            return None;
+        }
+        index = src;
+    }
+    matches!(ops[index as usize], Op::Param(_)).then_some((mask, index))
+}
+
 pub(super) fn register_spin(ops: &[Op]) -> bool {
     ops.len() <= 128
         && matches!(ops.first(), Some(Op::Spin(false)))
