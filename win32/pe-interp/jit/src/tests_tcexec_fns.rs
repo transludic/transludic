@@ -6168,19 +6168,33 @@ fn tc_inline_round_leaf() {
 
 #[test]
 fn tc_inline_loop_accumulator() {
+    check_loop_accumulator(false);
+    check_loop_accumulator(true);
+}
+
+fn check_loop_accumulator(stack: bool) {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let caller = install_leaf(
         &mut ctx,
         CODE,
-        b(|a| {
+        b(move |a| {
             let mut again = a.create_label();
             a.mov(edx, 2)?;
             a.set_label(&mut again)?;
             a.mov(ecx, 2)?;
+            if stack {
+                for reg in [eax, ecx, ebx, esi, edi] {
+                    a.push(reg)?;
+                }
+            }
             a.call(LEAF as u64)?;
-            a.add(edi, 8)?;
+            if stack {
+                a.add(esp, 20)?;
+            } else {
+                a.add(edi, 8)?;
+            }
             a.dec(edx)?;
             a.jnz(again)?;
             a.ret()
@@ -6189,9 +6203,20 @@ fn tc_inline_loop_accumulator() {
     let leaf = install_leaf(
         &mut ctx,
         LEAF,
-        b(|a| {
+        b(move |a| {
             let mut inner = a.create_label();
+            if stack {
+                a.mov(ecx, dword_ptr(esp + 16))?;
+                a.mov(esi, dword_ptr(esp + 8))?;
+                a.mov(edi, dword_ptr(esp + 4))?;
+                a.mov(ebx, dword_ptr(esp + 12))?;
+            }
             a.fldz()?;
+            if stack {
+                // An output pointer can still overwrite the last argument.
+                a.fst(qword_ptr(edi))?;
+                a.mov(eax, dword_ptr(esp + 20))?;
+            }
             a.set_label(&mut inner)?;
             for d in [0, 8, 16] {
                 a.fld(qword_ptr(esi + d))?;
@@ -6221,6 +6246,11 @@ fn tc_inline_loop_accumulator() {
     let entry = format!("define internal i64 @t_{LEAF:x}(");
     assert!(plain.contains(&entry));
     assert!(!emit(true).0.contains(&entry));
+    if stack {
+        let callee = |s: &str| s.split_once(&entry).unwrap().1.contains("b0_base6fits");
+        assert!(callee(&plain));
+        assert!(!callee(native.as_ref().unwrap()));
+    }
     for ll in std::iter::once(&plain).chain(native.iter().filter(|_| cfg!(target_arch = "x86_64")))
     {
         let Some(m) = load(
@@ -6234,13 +6264,19 @@ fn tc_inline_loop_accumulator() {
         for (limit, stop) in [(2, LEAF), (3, DONE)] {
             unsafe { *m.limit = limit };
             for (top, cw) in [(8, 0x027f), (6, 0x027f), (0, 0x027f), (8, 0x0a7f)] {
-                for dst in [8, 101, 224] {
+                for dst in [
+                    DATA + 8,
+                    DATA + 101,
+                    DATA + 224,
+                    if stack { STACK - 8 } else { DATA },
+                ] {
                     assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
                         ctx.cpu.fpu.st_top = top;
                         ctx.cpu.fpu.control = cw;
                         ctx.cpu.regs.esi = DATA;
                         ctx.cpu.regs.ebx = DATA + 96;
-                        ctx.cpu.regs.edi = DATA + dst;
+                        ctx.cpu.regs.edi = dst;
+                        ctx.cpu.regs.eax = 0xfeed_ace0;
                         for i in 0..24 {
                             ctx.memory.write::<f64>(DATA + i * 8, i as f64 - 7.25);
                         }

@@ -429,6 +429,7 @@ pub(super) fn stationary_stack(b: &Block, back: &Edge) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) enum Frame {
+    Arguments,
     Check {
         lo: i32,
         hi: i32,
@@ -477,10 +478,33 @@ pub(super) fn frames(
     entry: usize,
     loops: &[Option<Loop>],
     decls: &mut Vec<String>,
+    inlined: bool,
 ) -> Vec<Option<Frame>> {
     const ESP: usize = 6;
     if r.blocks.len() < 2 {
         return Vec::new();
+    }
+    // Match the caller's wrapping i32 push addresses. LLVM can then
+    // forward argument values across the inlined call up to a potential
+    // alias, including a write through one of the arguments. Do not
+    // share an ESP base with the epilogue when omitting the entry check.
+    let ops = &r.blocks[entry].ops;
+    if inlined
+        && r.blocks.len() <= 4
+        && loops[entry].is_none()
+        && loops.iter().flatten().any(|plan| plan.scalar.is_some())
+        && ops
+            .iter()
+            .filter(|op| {
+                matches!(op, Op::Load { size: 4, addr, .. }
+                    if matches!(displacement(ops, *addr), Some((P_ESP, 4..))))
+            })
+            .nth(3)
+            .is_some()
+    {
+        let mut frames = vec![None; r.blocks.len()];
+        frames[entry] = Some(Frame::Arguments);
+        return frames;
     }
     let bounds: Vec<_> = r
         .blocks
@@ -1787,6 +1811,9 @@ impl Lx<'_> {
         }
         let mut ranges = ranges(b);
         match self.frame {
+            Some(Frame::Arguments) => {
+                ranges.remove(&P_ESP);
+            }
             Some(Frame::Check { lo, hi, .. }) => {
                 ranges.insert(6, (lo, hi, 0));
             }
