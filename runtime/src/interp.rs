@@ -1319,6 +1319,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
+mod tests_code_copy;
+#[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
 mod tests_divide_sizes;
