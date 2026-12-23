@@ -3119,7 +3119,7 @@ fn module_tc_inner(
         }
     }
     for r in regions {
-        let mode = if let Some(entry) = primary_entry(r) {
+        let mode = if let Some(entry) = primary_entry(r, leaves) {
             emit_with(
                 &mut s,
                 r,
@@ -3305,7 +3305,7 @@ fn conditional_move_loop(r: &Region) -> Option<(B, B)> {
 /// header, hiding constant trip counts and pointer relationships. Keep a
 /// single-entry version for selected loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
-fn primary_entry(r: &Region) -> Option<usize> {
+fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
     if r.entries.len() < 2 || r.blocks.len() > 32 {
         return None;
     }
@@ -3364,6 +3364,7 @@ fn primary_entry(r: &Region) -> Option<usize> {
         return None;
     }
     let (mut packed, mut back, mut calls) = (false, false, 0);
+    let mut guarded = false;
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
@@ -3375,6 +3376,12 @@ fn primary_entry(r: &Region) -> Option<usize> {
                     if short && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
                         return Some(entry);
                     }
+                    if short
+                        && mask == 0
+                        && let Op::Const(t) = b.ops[c.exit.pc as usize]
+                    {
+                        guarded |= leaves.iter().any(|l| l.pc == t && leaf::guarded(l));
+                    }
                     calls += 1;
                 }
                 _ => {}
@@ -3385,6 +3392,12 @@ fn primary_entry(r: &Region) -> Option<usize> {
     // decision tree. Outside the usual short-function budget, clone only
     // when the entire body qualifies.
     if calls != 0 && !short && !r.split && mask == 0 && recurrence::self_loop(r, entry).is_some() {
+        return Some(entry);
+    }
+    // A guarded helper contains its own slow call. Give a small loop
+    // around that one helper the same separation as a multi-call loop,
+    // keeping resume inputs out of the normal iteration's register PHIs.
+    if back && !r.split && guarded && calls == 1 {
         return Some(entry);
     }
     // Keep entry dispatch out of loops with several calls. A normal

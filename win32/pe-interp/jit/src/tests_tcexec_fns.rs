@@ -4378,7 +4378,7 @@ fn tc_inline_leaf_feeds_loop() {
     };
     for (limit, other, target) in [(3, 0, DONE), (3, DONE - 4, DONE - 4), (2, 0, LEAF)] {
         unsafe { *m.limit = limit };
-        assert!(!check_linked_call(&mut ctx, &m, target, |ctx| {
+        assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
             ctx.cpu.regs.eax = 0;
             ctx.cpu.regs.ecx = 3;
             ctx.cpu.regs.edx = 2;
@@ -4901,6 +4901,91 @@ fn tc_inline_leaf_vectors() {
                 assert_eq!(ctx.memory.read::<f32>(DATA + 4), 0.0);
             }
         }
+    }
+}
+
+#[test]
+fn tc_inline_guarded_call_entry() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const CHILD: u32 = HELPER + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            let mut done = a.create_label();
+            a.add(eax, 3)?;
+            a.cmp(ecx, ebx)?;
+            a.jne(done)?;
+            a.call(CHILD as u64)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        CHILD,
+        b(|a| {
+            let mut done = a.create_label();
+            a.mov(dword_ptr(esi), eax)?;
+            a.test(ebp, ebp)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.add(eax, edx)?;
+            a.ret()
+        }),
+    );
+    let (ll, _) = llvm::module_tc_linked(
+        &caller,
+        &[(HELPER, &helper)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        false,
+        &Default::default(),
+    );
+    assert!(ll.contains("define internal i64 @t_1000_windows("));
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("call i32 @tcir_call_nested(ptr %st,"));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::from([CHILD])),
+        "tc_guarded_entry",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // The five-byte CALL is followed by the continuation's DEC.
+    // Enter both at the primary address and directly at that resume PC.
+    for (entry, limit, count, redirect, target, nested) in [
+        (CODE, 4, 0, 0, DONE, false),
+        (CODE, 4, 2, 0, DONE, true),
+        (CODE, 4, 2, DONE - 4, DONE - 4, true),
+        (CODE, 2, 2, 0, HELPER, false),
+        (CODE + 5, 4, 2, 0, DONE, true),
+        (CODE + 5, 2, 2, 0, HELPER, false),
+    ] {
+        unsafe { *m.limit = limit };
+        let actual = check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.eax = 0x7fff_fff8;
+            ctx.cpu.regs.ecx = 3;
+            ctx.cpu.regs.edx = 7;
+            ctx.cpu.regs.ebx = count;
+            ctx.cpu.regs.ebp = redirect;
+        });
+        assert_eq!(actual, nested);
     }
 }
 
@@ -5428,6 +5513,7 @@ fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
 fn check_linked_call(
     ctx: &mut Context,
     m: &Loaded,
+    entry: u32,
     target: u32,
     prep: impl Fn(&mut Context),
 ) -> bool {
@@ -5438,12 +5524,12 @@ fn check_linked_call(
         prep(ctx);
     };
     reset(ctx);
-    let pc = interp_until(ctx, CODE, 10_000, Some(target)).unwrap();
+    let pc = interp_until(ctx, entry, 10_000, Some(target)).unwrap();
     assert_eq!(pc, target);
     let expected = out(ctx, pc);
     reset(ctx);
     STEPS.set(0);
-    let pc = runtime::tcir::enter(ctx, CODE, CODE, m.fns[0]);
+    let pc = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
     let bad = diff(&out(ctx, pc), &expected, ARITH);
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
@@ -5542,7 +5628,7 @@ fn tc_promoted_method() {
             (OTHER, 0, 3, DONE, true),
         ] {
             unsafe { *m.limit = limit };
-            let dispatched = check_linked_call(&mut ctx, &m, target, |ctx| {
+            let dispatched = check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
                 ctx.cpu.regs.eax = u32::MAX - 1;
                 // ESI normally aliases EDI. A different receiver can carry
                 // another callback, or the guest can patch a vtable slot.
@@ -6363,7 +6449,7 @@ fn tc_inline_dominant_leaf() {
         (2, 0, LEAF),
     ] {
         unsafe { *m.limit = limit };
-        let dispatched = check_linked_call(&mut ctx, &m, target, |ctx| {
+        let dispatched = check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
             ctx.cpu.regs.eax = 0xffff_fffd;
             ctx.cpu.regs.ecx = redirect_after;
             ctx.cpu.regs.ebx = DONE - 4;
