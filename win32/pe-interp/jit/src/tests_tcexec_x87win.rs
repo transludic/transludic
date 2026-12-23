@@ -1253,9 +1253,63 @@ fn tc_x87_window_taken_fcc() {
             let known = hot
                 .lines()
                 .filter(|s| s.contains("known_fcc") && s.contains("keep = and i32"));
-            assert_eq!(known.count(), 4);
+            // Four uniquely taken edges and one uniquely greater fallthrough.
+            assert_eq!(known.count(), 5);
         },
     );
+}
+
+#[test]
+fn tc_x87_window_fallthrough_fcc() {
+    for overwrite in [false, true] {
+        let (name, body) = case("ordered less on fallthrough with live flags", move |a| {
+            let mut done = a.create_label();
+            a.fld(dword_ptr(esi))?;
+            a.fcomp(dword_ptr(esi + 4))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 5)?;
+            if overwrite {
+                a.mov(eax, edx)?;
+            }
+            a.jp(done)?;
+            a.mov(ecx, eax)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::from_bits(0x8000_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        check_ir(
+            "tc_x87_window_fallthrough_fcc",
+            vec![fun(&name, body, vec![])],
+            2 * values.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.eax = 0x1234_ffff;
+                    ctx.cpu.regs.edx = 0x5a5a_ffff;
+                    ctx.cpu.fpu.st_top = if k % 2 == 0 { 8 } else { 5 };
+                    ctx.memory.write::<f32>(DATA, values[k / 2]);
+                    ctx.memory.write::<f32>(DATA + 4, 0.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                let known = hot
+                    .lines()
+                    .filter(|s| s.contains("known_fcc") && s.contains("keep = and i32"));
+                assert_eq!(known.count(), usize::from(!overwrite));
+            },
+        );
+    }
 }
 
 #[test]
