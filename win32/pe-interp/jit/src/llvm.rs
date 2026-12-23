@@ -196,6 +196,7 @@ struct Lx<'a> {
     forward_arithmetic: bool,
     native_sse: bool,
     native_stores: bool,
+    native_updates: bool,
     native_sqrt: usize,
     native_dot: Option<usize>,
     native_branch_sqrt: bool,
@@ -3329,6 +3330,7 @@ pub fn module_tc_linked(
             x87win::branch_sqrt(r)
                 || r.blocks.iter().enumerate().any(|(i, b)| {
                     x87win::store_chain(&b.ops)
+                        || x87win::scaled_updates(&b.ops, i)
                         || x87win::sqrt_prefix(&b.ops, i) != 0
                         || x87win::sum_loop(&b.ops, i)
                         || !nested && reduce::dot_tail(&b.ops, i).is_some()
@@ -4653,6 +4655,9 @@ windows:"#,
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             native_stores: native_sse && x87win::store_chain(ops),
+            native_updates: native_sse
+                && matches!(mode, EntryMode::Fixed(..))
+                && x87win::scaled_updates(ops, bi),
             native_branch_sqrt,
             native_dot: if native_sse
                 && matches!(mode, EntryMode::Fixed(plan, _) if plan.nested_dot.is_none())

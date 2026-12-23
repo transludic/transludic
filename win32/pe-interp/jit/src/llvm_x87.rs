@@ -245,6 +245,35 @@ fn scaled_recurrence(ops: &[Op]) -> bool {
     false
 }
 
+// An unrolled update scales an independent term by a live stack value,
+// adds the destination element and writes it back. Select a memory ADDSD
+// only for the last add, retaining the original order of all operations.
+fn scaled_update(ops: &[Op], i: usize) -> bool {
+    let Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(a))) = ops[i] else {
+        return false;
+    };
+    let mut uses = following(ops, i);
+    let Some(Op::X87(X87::StoreF64(out))) = uses.next() else {
+        return false;
+    };
+    matches!(uses.next(), Some(Op::X87(X87::Pop)))
+        && ranges::displacement(ops, a)
+            .is_some_and(|dst| Some(dst) == ranges::displacement(ops, *out))
+        && matches!(
+            ops[..i].iter().rev().find(|op| matches!(op, Op::X87(_))),
+            Some(Op::X87(X87::Arith(FOp::Mul, 0, FSrc::St(1..))))
+        )
+}
+
+pub(super) fn scaled_updates(ops: &[Op], bi: usize) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
+        && (0..ops.len())
+            .filter(|&i| scaled_update(ops, i))
+            .nth(2)
+            .is_some()
+}
+
 pub(super) fn store_chain(ops: &[Op]) -> bool {
     ops.iter()
         .enumerate()
@@ -2637,13 +2666,17 @@ entry:
                     || (self.native_branch_sqrt && self.bi == 0))
                     && state == Slot::QuietOnRead
                     && matches!(src, FSrc::Mem64(_));
-                if sqrt_input
+                let update = self.native_updates
+                    && state == Slot::QuietOnRead
+                    && st.inputs.is_none()
+                    && scaled_update(&self.r.blocks[self.bi].ops, i);
+                if (sqrt_input || update)
                     && st.directed.is_none()
                     && !st.guard_nan
                     && d == 0
                     && !matches!(op, FOp::SubR | FOp::DivR)
                     && let FSrc::Mem64(addr) = src
-                    && self.fold_x87_read(i, addr)
+                    && self.fold_x87_read(i, addr, update)
                 {
                     // A register-only asm operand forces a separate load.
                     // Let the SSE2 instruction read the unaligned double.

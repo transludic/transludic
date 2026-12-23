@@ -901,18 +901,25 @@ impl Lx<'_> {
             .is_some_and(|slot| slot.redundant_store(i))
     }
 
-    // Only fold checked stream reads on the serial copy. The ordinary
-    // version preserves each guest access, and a load reused by another
-    // operation must still define its SSA value.
-    pub(super) fn fold_x87_read(&self, i: usize, addr: V) -> bool {
-        let Some(Some(plan)) = self.loops.get(self.bi) else {
-            return false;
+    // Preserve all volatile accesses and the SSA values of reused
+    // loads. An element update can use a block-local displacement check
+    // when the loop has no separate serial and ordinary copies.
+    pub(super) fn fold_x87_read(&self, i: usize, addr: V, update: bool) -> bool {
+        let checked = match self.loops.get(self.bi) {
+            Some(Some(plan)) => {
+                matches!(plan.version, Version::Reuse { .. })
+                    && plan
+                        .scalar
+                        .as_ref()
+                        .is_none_or(|slot| update && slot.forwarded(i, self.bi).is_none())
+                    && !plan.forwarded.contains_key(&i)
+                    && !plan.forwarded.values().any(|&v| v as usize == i)
+            }
+            Some(None) => update,
+            None => false,
         };
-        matches!(plan.version, Version::Reuse { .. })
-            && plan.scalar.is_none()
+        checked
             && self.guest_volatile().is_empty()
-            && !plan.forwarded.contains_key(&i)
-            && !plan.forwarded.values().any(|&v| v as usize == i)
             && !self.paired_words.iter().any(|&(op, _, _)| op == i)
             && displacement(&self.r.blocks[self.bi].ops, addr)
                 .is_some_and(|(k, _)| self.linear_bases & (1 << k) != 0)

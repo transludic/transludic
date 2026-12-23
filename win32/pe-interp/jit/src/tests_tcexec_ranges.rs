@@ -2017,3 +2017,104 @@ fn x87_reversed_comparison_status() {
         );
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn scaled_x87_updates() {
+    use crate::tests_tcexec_fns::{CODE, lower_leaf};
+    for (name, stride, shifted, in_memory, folds) in [
+        ("strided_update", 16, false, false, 4),
+        ("local_update", 16, false, true, 4),
+        ("gathered_update", 8, false, false, 0),
+        ("different_dest", 16, true, false, 0),
+    ] {
+        let make = || {
+            case(name, move |a| {
+                let mut again = a.create_label();
+                a.fld(qword_ptr(edx))?;
+                a.mov(ecx, 3)?;
+                a.set_label(&mut again)?;
+                for j in 0..4i32 {
+                    a.fld(qword_ptr(esi + stride * j))?;
+                    a.fmul(qword_ptr(ebx))?;
+                    a.fmul_2(st0, st1)?;
+                    a.fadd(qword_ptr(edi + 8 * j))?;
+                    a.fstp(qword_ptr(edi + 8 * j + if shifted { 8 } else { 0 }))?;
+                }
+                a.add(esi, 4 * stride)?;
+                a.add(edi, 32)?;
+                if in_memory {
+                    a.dec(dword_ptr(eax))?;
+                } else {
+                    a.dec(ecx)?;
+                }
+                a.jnz(again)?;
+                a.fstp(st0)?;
+                a.ret()
+            })
+            .1
+        };
+        let region = lower_leaf(CODE, make());
+        let (portable, host) = crate::llvm::module_tc_linked(
+            &region,
+            &[(CODE, &region)].into(),
+            &|_| None,
+            false,
+            &Default::default(),
+        );
+        assert!(!portable.contains("asm \"addsd"));
+        assert_eq!(
+            host.as_deref()
+                .unwrap_or_default()
+                .matches("asm \"addsd")
+                .count(),
+            folds,
+            "{name}"
+        );
+        for native in [false, true] {
+            check_target(
+                name,
+                [fun(name, make(), vec![])],
+                48,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        let i = k / 2;
+                        ctx.cpu.fpu.st_top = if i == 1 { 5 } else { 8 };
+                        ctx.cpu.fpu.control = if i == 2 { 0x0e7f } else { 0x027f };
+                        let dst = DATA + [256, 257, 8, 256][i % 4];
+                        ctx.cpu.regs.edi = dst;
+                        ctx.cpu.regs.esi = DATA;
+                        ctx.cpu.regs.edx = DATA + 432;
+                        ctx.cpu.regs.eax = DATA + 448;
+                        ctx.cpu.regs.ebx = if i % 4 == 3 { dst + 16 } else { DATA + 416 };
+                        for j in 0..64 {
+                            ctx.memory
+                                .write::<f64>(DATA + 8 * j, j as f64 * 0.5 - 3.125);
+                        }
+                        ctx.memory.write::<u32>(DATA + 448, 3);
+                        let bits = [
+                            0x7ff0_0000_0000_1234u64,
+                            0xfff8_0000_0000_0111,
+                            (-0.0f64).to_bits(),
+                            1,
+                            0,
+                            1.0f64.to_bits(),
+                        ];
+                        ctx.memory.write::<u64>(dst + 16, bits[i / 4]);
+                    },
+                    ..Hooks::none()
+                },
+                false,
+                native,
+                |ll| {
+                    let (hot, cold) = ll.split_once("define internal").unwrap();
+                    assert_eq!(
+                        hot.matches("asm \"addsd").count(),
+                        if native { folds } else { 0 }
+                    );
+                    assert!(!cold.contains("asm \"addsd"));
+                },
+            );
+        }
+    }
+}
