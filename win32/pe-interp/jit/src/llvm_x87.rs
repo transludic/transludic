@@ -18,6 +18,29 @@ pub(super) fn numeric_helper(f: X87Rt) -> (&'static str, u32) {
     }
 }
 
+// FST without a pop often saves a partial result before extending
+// the same computation. Skip only address arithmetic between steps.
+fn following(ops: &[Op], i: usize) -> impl Iterator<Item = &Op> {
+    ops[i + 1..]
+        .iter()
+        .filter(|op| !matches!(op, Op::Const(_) | Op::Param(_) | Op::Bin(..)))
+}
+
+pub(super) fn store_chain(ops: &[Op]) -> bool {
+    ops.iter()
+        .enumerate()
+        .filter(|(i, op)| {
+            if !matches!(op, Op::X87(X87::Arith(_, 0, _))) {
+                return false;
+            }
+            let mut uses = following(ops, *i);
+            matches!(uses.next(), Some(Op::X87(X87::StoreF64(_))))
+                && matches!(uses.next(), Some(Op::X87(X87::Arith(_, 0, _))))
+        })
+        .nth(1)
+        .is_some()
+}
+
 pub(super) fn trig_function(op: FUn) -> &'static str {
     match op {
         FUn::Sin => "llvm.sin.f64",
@@ -847,9 +870,9 @@ pub(super) struct Stack {
 enum Slot {
     Clean,
     Dirty,
-    // A converted integer is finite. FST can use its f64 bits without
-    // a signaling-NaN check until another operation replaces the slot.
-    Integer,
+    // Either a converted integer or an SSE2 arithmetic result. FST can
+    // use its bits directly until another operation replaces the slot.
+    Quiet,
     // An FLD m64, or arithmetic replacing it, whose bits have yet to be
     // observed. Ordinary LLVM arithmetic may propagate a signaling NaN
     // unchanged (e.g. x * 1). Keep this obligation through the whole chain.
@@ -1727,7 +1750,7 @@ entry:
                 };
                 let v = self.fast_src(st, src, me, i);
                 let state = if matches!(src, FSrc::I32(_)) {
-                    Slot::Integer
+                    Slot::Quiet
                 } else {
                     Slot::Dirty
                 };
@@ -1736,7 +1759,7 @@ entry:
             X87::PushI64(lo, hi) => {
                 self.x87_src(FSrc::F64(lo, hi), me);
                 let _ = writeln!(self.body, "  {me}d = sitofp i64 {me}y to double");
-                st.push(format!("{me}d"), Slot::Integer);
+                st.push(format!("{me}d"), Slot::Quiet);
             }
             X87::SetSt(k) => {
                 let v = st.get(self, 0);
@@ -1750,7 +1773,7 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let (v, state) = st.operand(self, 0);
-                let v = if state == Slot::Integer {
+                let v = if state == Slot::Quiet {
                     v
                 } else {
                     self.quiet64(me, &v)
@@ -1830,6 +1853,26 @@ entry:
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
+                if self.native_stores
+                    && !st.directed
+                    && !st.guard_nan
+                    && d == 0
+                    && matches!(
+                        following(&self.r.blocks[self.bi].ops, i).next(),
+                        Some(Op::X87(X87::StoreF64(_)))
+                    )
+                {
+                    // Plain fmul may return an unquieted SNaN for x * 1.
+                    // SSE2 always quiets it, so the following store and
+                    // arithmetic need no separate canonicalize operation.
+                    let op = &ins[1..];
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}r = call double asm "{op}sd $2, $0", "=x,0,x"(double {a}, double {b})"#
+                    );
+                    st.slots.insert(st.delta, (format!("{me}r"), Slot::Quiet));
+                    return;
+                }
                 let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
                 let result = if st.directed {
                     self.directed_result(me, op, &a, &b)

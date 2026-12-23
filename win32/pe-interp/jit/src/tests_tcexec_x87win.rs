@@ -822,6 +822,66 @@ fn tc_x87_window_transfer_call() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn tc_x87_native_intermediates() {
+    let values = [
+        1.25,
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0123),
+        f64::from_bits(0xfff8_1111_2222_3333),
+    ];
+    for native in [false, true] {
+        let (name, body) = case("x87 arithmetic stores followed by more arithmetic", |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fmul(qword_ptr(esi + 8))?;
+            a.fst(qword_ptr(edi))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fst(qword_ptr(edi + 8))?;
+            a.fsubr(qword_ptr(esi + 24))?;
+            a.fst(qword_ptr(edi + 16))?;
+            a.fdivr(qword_ptr(esi + 8))?;
+            a.fst(qword_ptr(edi + 24))?;
+            a.fadd(qword_ptr(esi + 16))?;
+            a.fstp(qword_ptr(edi + 32))?;
+            a.ret()
+        });
+        crate::tests_tcexec_fns::check_target(
+            "tc_x87_native_intermediates",
+            vec![fun(&name, body, vec![])],
+            values.len() * 12,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.control = [0x027f, 0x007f, 0x0e7f][k % 3];
+                    ctx.cpu.fpu.st_top = [8, 0][k / 3 % 2];
+                    let off = (k / 6 % 2) as u32 * 8;
+                    ctx.memory.write::<f64>(DATA + off, values[k / 12]);
+                    ctx.memory.write::<f64>(DATA + 8 - off, 1.0);
+                    ctx.memory.write::<f64>(DATA + 16, 0.5);
+                    ctx.memory.write::<f64>(DATA + 24, -2.0);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let hot = ll.split("define internal").next().unwrap();
+                for op in ["mulsd", "addsd", "subsd", "divsd"] {
+                    assert_eq!(hot.contains(&format!(r#"call double asm "{op} "#)), native);
+                }
+                // The final FSTP also sees a quiet hardware result.
+                assert_eq!(
+                    hot.matches("call double @llvm.canonicalize.f64").count(),
+                    if native { 0 } else { 5 }
+                );
+            },
+        );
+    }
+}
+
 #[test]
 fn tc_x87_window_native_fist() {
     let (name, body) = case("native fist and fistp, including indefinite results", |a| {

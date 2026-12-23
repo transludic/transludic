@@ -190,6 +190,7 @@ struct Lx<'a> {
     forward_callbacks: bool,
     forward_arithmetic: bool,
     native_sse: bool,
+    native_stores: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
     /// The original loop block dominates its nonfaulting copy.
@@ -3209,8 +3210,19 @@ pub fn module_tc_linked(
                     }
             )
         });
-    let native = (fist || cvt || ll.contains("@tcir_result32(") || ll.contains("@tcir_result4("))
-        .then(|| emit(true));
+    // Reserve an additional native module for repeated intermediate
+    // stores. One independent store rarely pays for suppressing SLP.
+    let chain = !exact
+        && regions
+            .iter()
+            .flat_map(|r| &r.blocks)
+            .any(|b| x87win::store_chain(&b.ops));
+    let native = (fist
+        || cvt
+        || chain
+        || ll.contains("@tcir_result32(")
+        || ll.contains("@tcir_result4("))
+    .then(|| emit(true));
     (ll, native)
 }
 
@@ -4159,6 +4171,7 @@ fn emit_with<'a>(
             loops: &loops,
             frame: frames.get(bi).copied().flatten(),
             native_sse,
+            native_stores: native_sse && x87win::store_chain(ops),
             // Extra return blocks have a synthetic predecessor. Commit
             // every register there and let LLVM remove redundant stores.
             dirty: dirty
