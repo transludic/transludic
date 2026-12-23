@@ -35,10 +35,17 @@
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(test)]
+mod force_tests;
+
 /// The bits OR'd into the control word before its precision control is read: 0x200 (PC = 53)
 /// while PC = 24 is ignored (the default), 0 with THESEUS_X87_PC=1. Exported as
 /// `tcir_x87_pc_force`: tc IR mode's compiled functions read it at run time, before their
 /// inline test of the control word (theseus-jit llvm.rs x87_pc), as `x87_cw_plain` does.
+///
+/// 0 and 0x200 are its only values. A compiled function may tell LLVM so (theseus-jit llvm.rs,
+/// `!range` on its load), so any other value would be undefined behaviour there: change both
+/// together.
 #[unsafe(export_name = "tcir_x87_pc_force")]
 static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
 

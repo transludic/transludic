@@ -143,9 +143,11 @@ fn tc_rep_movsd_short() {
 
     for (count, down) in [
         (1, false),
+        (4, false),
         (7, false),
         (8, false),
         (8, true),
+        (12, false),
         (16, false),
         (17, false),
     ] {
@@ -193,8 +195,13 @@ fn tc_rep_movsd_short() {
             },
             false,
             |ll| {
-                assert_eq!(ll.contains("words = load <"), count <= 16);
-                assert!(ll.contains("call void @tcir_rep_movs("));
+                let vectors = matches!(count, 4 | 8 | 12 | 16);
+                assert_eq!(ll.contains("words = load <"), count <= 16 && !vectors);
+                assert_eq!(ll.contains("call void @tcir_rep_movs("), !vectors);
+                assert_eq!(
+                    ll.contains(&format!("call void @tcir_movsd_{count}(ptr %st)")),
+                    vectors
+                );
             },
         );
     }
@@ -205,34 +212,43 @@ fn tc_rep_movsd_short() {
 #[test]
 fn tc_rep_movsd_count_hint() {
     use crate::tests_tcexec_fns::{CODE, SPAN, check_ir};
-    let (name, body) = case("repeat copy length after a call", |a| {
-        a.mov(ebx, 7)?;
-        a.mov(ecx, ebx)?;
-        a.rep().movsd()?;
-        a.call((CODE + SPAN) as u64)?;
-        a.mov(ecx, ebx)?;
-        a.rep().movsd()?;
-        a.ret()
-    });
-    let (_, callee) = case("change saved count", |a| {
-        a.mov(ebx, edx)?;
-        a.ret()
-    });
-    check_ir(
-        "tc_rep_movsd_count_hint",
-        vec![fun(&name, body, vec![callee])],
-        3,
-        &Hooks {
-            prep: &|k, ctx| {
-                ctx.cpu.regs.edx = [7, 9, 0][k];
-                ctx.cpu.regs.esi = DATA;
-                ctx.cpu.regs.edi = DATA + 128;
+    for count in [7, 8] {
+        let (name, body) = case("repeat copy length after a call", move |a| {
+            a.mov(ebx, count)?;
+            a.mov(ecx, ebx)?;
+            a.rep().movsd()?;
+            a.call((CODE + SPAN) as u64)?;
+            a.mov(ecx, ebx)?;
+            a.rep().movsd()?;
+            a.ret()
+        });
+        let (_, callee) = case("change saved count", |a| {
+            a.mov(ebx, edx)?;
+            a.ret()
+        });
+        check_ir(
+            "tc_rep_movsd_count_hint",
+            vec![fun(&name, body, vec![callee])],
+            3,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.edx = [count as u32, 9, 0][k];
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.cpu.regs.edi = DATA + 128;
+                },
+                ..Hooks::none()
             },
-            ..Hooks::none()
-        },
-        false,
-        |ll| assert_eq!(ll.matches("words = load <").count(), 2),
-    );
+            false,
+            |ll| {
+                let pattern = if count == 8 {
+                    "call void @tcir_movsd_8("
+                } else {
+                    "words = load <"
+                };
+                assert_eq!(ll.matches(pattern).count(), 2);
+            },
+        );
+    }
 }
 
 /// tc's coverage columns: a rep movs or rep stos is one helper call, whatever it copies, in the
@@ -350,6 +366,41 @@ fn tc_rep_movs_code_copy() {
             0,
         ),
         (
+            case("vector copy overwritten from a data page", move |a| {
+                a.mov(esi, SRC)?;
+                a.mov(edi, ebp)?;
+                a.mov(ecx, 4)?;
+                a.rep().movsd()?;
+                a.call(ebp)?;
+                a.mov(edx, eax)?;
+                a.mov(esi, DATA)?;
+                a.mov(edi, ebp)?;
+                a.mov(ecx, 4)?;
+                a.rep().movsd()?;
+                a.call(ebp)?;
+                a.ret()
+            }),
+            0x1144,
+            Some(0x1111),
+            1,
+        ),
+        (
+            case("first dword overwritten from a data page", move |a| {
+                copy(a, SRC)?;
+                a.call(ebp)?;
+                a.mov(edx, eax)?;
+                a.mov(esi, DATA)?;
+                a.mov(edi, ebp)?;
+                a.mov(ecx, 1)?;
+                a.rep().movsd()?;
+                a.call(ebp)?;
+                a.ret()
+            }),
+            0x1144,
+            Some(0x1111),
+            1,
+        ),
+        (
             case("copied over", move |a| {
                 copy(a, SRC)?;
                 a.call(ebp)?;
@@ -365,7 +416,11 @@ fn tc_rep_movs_code_copy() {
     ];
     for (n, ((name, body), eax_want, edx_want, runs)) in cases.into_iter().enumerate() {
         let prep = |k: usize, ctx: &mut Context| {
-            for (at, code) in [(SRC, returns(0x11)), (OTHER, returns(0x33))] {
+            for (at, code) in [
+                (SRC, returns(0x11)),
+                (OTHER, returns(0x33)),
+                (DATA, returns(0x44)),
+            ] {
                 for (o, b) in code.iter().enumerate() {
                     ctx.memory.write::<u8>(at + o as u32, *b);
                 }
@@ -414,14 +469,19 @@ const SIGSEGV: c_int = 11;
 const PROT_READ: c_int = 1;
 
 static FAULTING: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
+static FAULT_DST: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The registers the runtime CPU has at the fault, which a crash report shows; the process ends.
 extern "C" fn on_segv(_: c_int) {
     let cpu = unsafe { &(*FAULTING.load(Ordering::Relaxed)).cpu };
     let r = &cpu.regs;
     let df = cpu.flags.contains(Flags::DF);
+    // The protected page is still readable. Compare even a partially
+    // written prefix with the original runtime, whatever order it used.
+    let dst = FAULT_DST.load(Ordering::Relaxed);
+    let bytes: [u8; 32] = std::array::from_fn(|i| unsafe { dst.add(i).read_volatile() });
     let s = format!(
-        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df}\n",
+        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} bytes {bytes:02x?}\n",
         r.esi, r.edi, r.ecx, r.eax, r.edx, r.ebx, r.ebp, r.esp
     );
     unsafe {
@@ -430,14 +490,14 @@ extern "C" fn on_segv(_: c_int) {
     }
 }
 
-/// `rep movsd` into a read-only page, up (the bulk copy) and down (the element loop): at the
+/// `rep movsd` into a read-only page, across a page, within it or down (the element loop): at the
 /// fault the runtime CPU is as Rust mode's call leaves it, every register the function had
 /// changed before included. Each in a process of its own, which the fault ends.
 #[test]
 fn tc_rep_movs_fault() {
     const NAME: &str = "tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        for (way, done) in [("up", 0), ("down", 3)] {
+        for (way, done) in [("up", 0), ("within", 0), ("down", 3)] {
             let at = |who: &str| {
                 let (_, text) = child(NAME, &format!("{who} {way}"));
                 let line = text.lines().find(|l| l.starts_with("FAULT"));
@@ -467,7 +527,23 @@ fn tc_rep_movs_fault() {
         r.ecx = 8;
         r.esi = DATA + 0x80;
         // Two elements short of the page going up; three past it going down.
-        r.edi = if down { page + 0x1008 } else { page - 8 };
+        r.edi = if down {
+            page + 0x1008
+        } else if mode.ends_with("within") {
+            page + 0x80
+        } else {
+            page - 8
+        };
+        let dst = if down { r.edi - 28 } else { r.edi };
+        let src = if down { r.esi - 28 } else { r.esi };
+        for i in 0..32 {
+            ctx.memory.write::<u8>(src + i, i as u8);
+            ctx.memory.write::<u8>(dst + i, 0xcc);
+        }
+        FAULT_DST.store(
+            ctx.memory.base_ptr().wrapping_add(dst as usize),
+            Ordering::Relaxed,
+        );
         assert_eq!(
             unsafe { mprotect(host as *mut c_void, PAGE, PROT_READ) },
             0,

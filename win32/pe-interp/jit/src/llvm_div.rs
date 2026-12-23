@@ -1,6 +1,43 @@
 //! Recover native-width divides from x86 high:low operand pairs.
 use super::*;
 
+/// Registers still equal to the CPU at a single terminal divide. On
+/// the ordinary edge the parameter survives unchanged. After a fault,
+/// after_divide_error instead forwards the CPU's own value. A handler
+/// can change any register, so neither a pre-fault load nor an original
+/// parameter alone is enough to omit the return store.
+pub(super) fn resumed_registers(block: &Block, index: usize) -> u32 {
+    let [ops @ .., Op::Br(Target::Out(ret))] = block.ops.as_slice() else {
+        return 0;
+    };
+    if ret.kind != EXIT_RET
+        || ops.iter().enumerate().any(|(i, op)| match op {
+            Op::DivError { .. } => i != index,
+            Op::Call(_) | Op::Br(_) | Op::BrIf(..) => true,
+            _ => false,
+        })
+    {
+        return 0;
+    }
+    let Op::DivError { bad, ref state, .. } = ops[index] else {
+        return 0;
+    };
+    let mut clean = 0;
+    for k in 0..8 {
+        let param = |v: V| matches!(ops[v as usize], Op::Param(p) if p == k as u32);
+        if let Op::Select(cond, fault, normal) = ops[ret.state[k] as usize]
+            && cond == bad
+            && fault as usize > index
+            && matches!(ops[fault as usize], Op::LoadState(off) if off == param_off(k as u32))
+            && param(state[k])
+            && param(normal)
+        {
+            clean |= 1 << k;
+        }
+    }
+    clean
+}
+
 impl Lx<'_> {
     /// CDQ sign-extends the low half. The only quotient overflow is
     /// INT_MIN / -1. Never feed that pair or zero to sdiv or srem:

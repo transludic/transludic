@@ -1,6 +1,6 @@
 //! tc IR mode's precision control default (deusex-web issue 2463: PC = 24 is opt-in,
-//! THESEUS_X87_PC=1) on codex/tcir-native's PC = 24 paths: the directed-rounding windows
-//! (llvm_x87.rs `directed_window`, a 24-bit fast path for RC up or chop under PC = 24) and the
+//! THESEUS_X87_PC=1) on the directed-rounding windows
+//! (llvm_x87.rs `directed_window`, 24-bit and 53-bit copies for RC up or chop) and the
 //! helper's PC = 24 short cut (runtime tcir.rs `tcir_x87`). Both read PC with the runtime's force
 //! ORed in, so by default a guest that sets PC = 24 gets 53-bit results, and with PC = 24 on it
 //! gets 24-bit ones. One compiled function per lowering (windows and exact per-op), run under
@@ -128,7 +128,13 @@ fn tc_x87_pc_directed_default() {
                 let stp = unsafe {
                     (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
                 };
+                let calls = unsafe { *m.calls[x87] };
                 let x = unsafe { (m.fns[0])(stp, mem, CODE) };
+                assert_eq!(
+                    unsafe { *m.calls[x87] } != calls,
+                    exact,
+                    "{what}: helper calls"
+                );
                 assert_eq!(
                     ((x >> 32) as u32, x as u32),
                     (ir::EXIT_RET, DONE),

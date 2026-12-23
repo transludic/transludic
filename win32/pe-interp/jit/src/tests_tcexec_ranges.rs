@@ -211,6 +211,295 @@ fn x87_status_parity_branch() {
     }
 }
 
+fn word_fill(stride: i32) -> Fun {
+    let (name, code) = case("fill from a word", move |a| {
+        let mut again = a.create_label();
+        a.mov(eax, edi)?;
+        a.set_label(&mut again)?;
+        a.mov(ebp, dword_ptr(edx))?;
+        a.mov(dword_ptr(eax), ebp)?;
+        a.add(eax, stride)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.test(ebp, ebp)?;
+        a.ret()
+    });
+    fun(&name, code, vec![])
+}
+
+#[test]
+fn counted_word_fill() {
+    for (name, step) in [("continuous", 4), ("holes", 8)] {
+        check_ir(
+            name,
+            vec![word_fill(step)],
+            80,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    let dst = DATA + 64 + (i / 10) as u32 % 2;
+                    // Both scheduler modes, aligned and unaligned destinations,
+                    // short tails, partial aliases and a read in the scalar tail.
+                    let offsets = [-4, -3, -1, 0, 1, 15, 17, 31, 32, 256];
+                    ctx.cpu.regs.ecx = if i < 20 { 9 } else { (i - 19) as u32 };
+                    ctx.cpu.regs.edi = dst;
+                    ctx.cpu.regs.edx = dst.wrapping_add_signed(offsets[i % 10]);
+                    ctx.memory.write::<u32>(ctx.cpu.regs.edx, 0xabad_cafe);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(ll.contains("store volatile <4 x i32>"), step == 4);
+                if step == 4 {
+                    assert!(ll.contains("load volatile i32,"));
+                    assert!(ll.contains("store volatile i32 "));
+                    assert!(ll.contains("load atomic i8, ptr @tcir_parallel"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn word_fill_guards() {
+    for wrap in [false, true] {
+        check_target(
+            if wrap { "fill_wrap" } else { "fill_shared" },
+            [word_fill(4)],
+            2,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ecx = 9;
+                    ctx.cpu.regs.edi = DATA + 64;
+                    // A one-byte overlap on the serial run. The second run
+                    // would be safe to widen except that guests run in parallel.
+                    ctx.cpu.regs.edx = if !wrap && k == 0 { DATA + 95 } else { DATA };
+                },
+                ..Hooks::none()
+            },
+            false,
+            false,
+            |ll| {
+                let branch = ll
+                    .lines()
+                    .find(|l| l.contains("_fill") && l.contains("can, label %"))
+                    .unwrap();
+                let read = branch
+                    .split("label %")
+                    .nth(1)
+                    .unwrap()
+                    .trim_end_matches(", ");
+                let tag = read.strip_suffix("read").unwrap().to_owned();
+                // Any attempt to take the vector path must fail, even if
+                // repeating the same store happens to give the right bytes.
+                *ll = ll.replace(&format!("label %{tag}read,"), "label %unexpected,");
+                *ll = ll.replace(
+                    &format!("\n{tag}read:\n"),
+                    &format!("\nunexpected:\n  ret i64 -1\n{tag}read:\n"),
+                );
+                if wrap {
+                    // Test a wrap at 4 GiB without mapping 4 GiB. Substitute
+                    // only the checked destination. The scalar one stays valid.
+                    let start = ll
+                        .lines()
+                        .find(|l| l.contains(&format!("{tag}out = zext i32")))
+                        .unwrap();
+                    *ll = ll.replace(start, &format!("  %{tag}out = zext i32 -16 to i64"));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn counted_conditional_exchange() {
+    for (name, second) in [("exchange_words", true), ("one_store", false)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            let mut step = a.create_label();
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi + 4))?;
+            a.mov(edx, dword_ptr(esi))?;
+            a.cmp(edx, eax)?;
+            a.jle(step)?;
+            a.mov(dword_ptr(esi), eax)?;
+            if second {
+                a.mov(dword_ptr(esi + 4), edx)?;
+            }
+            a.set_label(&mut step)?;
+            a.add(esi, 4)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            36,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let base = DATA + 64 + k as u32 % 4;
+                    ctx.cpu.regs.ecx = (k / 2 + 1) as u32;
+                    ctx.cpu.regs.esi = base;
+                    for i in 0..=18 {
+                        let words = [i32::MIN, 7, -9, i32::MAX, 7, 7];
+                        ctx.memory
+                            .write::<i32>(base + 4 * i, words[(i as usize + k) % words.len()]);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("!llvm.loop !6"), second),
+        );
+    }
+}
+
+#[test]
+fn counted_private_products() {
+    use crate::tests_tcexec_fns::{CODE, SPAN, assemble, b, blocks_of};
+    use crate::{front, ir, llvm};
+
+    let lower = |at, body: &crate::tests_exec::Asm| {
+        let code = assemble(body, at, "counted_private_products");
+        let blocks = blocks_of(&code, at, &[]);
+        let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+        let (r, _) = front::tcfn::lower(&front::tcfn::form(at, &refs).unwrap());
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    let target = CODE + SPAN;
+    for (name, hint, step, gather) in [
+        ("word_product", 5, 0, false),
+        ("gathered_product", 5, 0, true),
+        ("word_gap", 5, 4, false),
+        ("long_product", 64, 0, false),
+    ] {
+        let caller = b(move |a| {
+            a.push(hint)?;
+            a.call(target as u64)?;
+            a.lea(esp, ptr(esp + 4))?;
+            a.ret()
+        });
+        let leaf = b(move |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            // The argument is a hint only. EBX adjusts it before the loop.
+            a.add(ecx, ebx)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi))?;
+            if gather {
+                a.movzx(eax, al)?;
+                a.mov(eax, dword_ptr(edx + eax))?;
+            }
+            a.imul_2(eax, dword_ptr(esi + edi))?;
+            a.add(ebp, eax)?;
+            a.add(esi, 4)?;
+            if step != 0 {
+                a.add(edi, step)?;
+            }
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let root = lower(CODE, &caller);
+        let body = lower(target, &leaf);
+        let (linked, _) = llvm::module_tc_linked(
+            &root,
+            &[(target, &body)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            false,
+            &Default::default(),
+        );
+        let fast = step == 0 && hint == 5;
+        assert_eq!(copies(&linked, "product"), usize::from(fast));
+        assert_eq!(linked.contains("llvm.loop.unroll.full"), fast);
+        check_target(
+            name,
+            vec![fun(name, caller, vec![leaf])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Both scheduling modes, mismatched counts, coincident
+                    // and overlapping inputs, and either stream crossing zero.
+                    let k = k / 2;
+                    let unaligned = DATA + 33;
+                    let (x, y) = match k / 8 {
+                        0 => (unaligned, unaligned),
+                        1 => (unaligned, unaligned + 2),
+                        2 => (u32::MAX - 15, DATA),
+                        3 => (DATA, u32::MAX - 15),
+                        4 => (u32::MAX - 12, u32::MAX - 7),
+                        _ => (DATA, DATA + 64),
+                    };
+                    let n = [1u32, 4, 5, 5, 6, 8, 9, 5][k % 8];
+                    ctx.cpu.regs.ebx = n.wrapping_sub(hint as u32);
+                    ctx.cpu.regs.edx = DATA + 80;
+                    ctx.cpu.regs.esi = x;
+                    ctx.cpu.regs.edi = y.wrapping_sub(x);
+                    for i in 0..n {
+                        ctx.memory
+                            .write::<u32>(x.wrapping_add(i * 4), (i + 1).wrapping_mul(0x80000013));
+                        ctx.memory
+                            .write::<u32>(y.wrapping_add(i * (4 + step as u32)), i.wrapping_sub(5));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            false,
+            |ll| *ll = linked,
+        );
+    }
+}
+
+#[test]
+fn counted_indirect_dot_product() {
+    for (name, store) in [("gather_product", false), ("gather_store", true)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            a.xor(ebp, ebp)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(esi))?;
+            a.mov(eax, dword_ptr(eax + edi))?;
+            a.imul_2(eax, dword_ptr(edx + esi))?;
+            a.add(ebp, eax)?;
+            if store {
+                a.mov(dword_ptr(esi + 128), ebp)?;
+            }
+            a.add(esi, 4)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        check_ir(
+            name,
+            vec![fun(name, code, vec![])],
+            36,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let base = DATA + 256 + k as u32 % 4;
+                    ctx.cpu.regs.ecx = (k / 2 + 1) as u32;
+                    ctx.cpu.regs.esi = base;
+                    // Wrap both additions. Some runs gather from the table itself.
+                    ctx.cpu.regs.edx = 0u32.wrapping_sub(128);
+                    ctx.cpu.regs.edi = DATA + 300;
+                    let source = if k % 3 == 0 { base } else { DATA + 16 };
+                    for i in 0..18 {
+                        ctx.memory
+                            .write::<u32>(base + 4 * i, (source + i).wrapping_sub(DATA + 300));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| assert_eq!(ll.contains("!llvm.loop !6"), !store),
+        );
+    }
+}
+
 #[test]
 fn counted_reduction_preserves_final_state() {
     for (name, step) in [("contiguous", 8), ("stride_gap", 12)] {
@@ -630,6 +919,8 @@ fn zero_byte_copy() {
         false,
         |ll| {
             assert!(ll.contains("store <16 x i8>"));
+            let sites = crate::tests_tcexec_parallel::sites(ll);
+            assert_eq!(sites.iter().filter(|s| s.kind == "copy").count(), 1);
             assert!(!ll.contains("@llvm.cttz.i32"));
         },
     );
@@ -1128,6 +1419,435 @@ fn fixed_stack_frame() {
                     hot.contains("getelementptr i8, ptr %b0_base6, i64 -8192"),
                     !split && !call
                 );
+            },
+        );
+    }
+}
+
+#[test]
+fn inherited_stack_and_absolute() {
+    use crate::tests_tcexec_fns::STACK;
+    let (name, body) = case("inherited ESP guard with aliasing constants", |a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 6)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.add(esp, 8)?;
+        a.test(ebp, ebp)?;
+        a.jz(again)?;
+        a.inc(esi)?;
+        a.set_label(&mut again)?;
+        a.fld1()?;
+        for j in 0..4u32 {
+            a.fadd(qword_ptr(DATA + 32))?;
+            a.fst(qword_ptr(esp + 8 * j))?;
+        }
+        a.fstp(qword_ptr(esp + 32))?;
+        a.sub(ecx, 2)?;
+        a.jnz(again)?;
+        a.mov(esp, ebx)?;
+        a.ret()
+    });
+    // The first store may cover all or only the last byte of the
+    // absolute operand. Neither arm may leave the Fixed function.
+    let offsets = [0, 8, 24, 31, 32, 40, 48, 56];
+    check_fixed(
+        "inherited_stack_and_absolute",
+        fun(&name, body, vec![]),
+        2 * offsets.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.ebx = STACK;
+                ctx.cpu.regs.ebp = (k / 2 % 2) as u32;
+                ctx.cpu.regs.esp = DATA + offsets[k / 2];
+                for j in 0..16 {
+                    ctx.memory.write::<f64>(DATA + 8 * j, 0.5 + j as f64);
+                }
+            },
+            ..Hooks::none()
+        },
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert!(hot.contains(&format!("_base6low, {}", DATA + 40)));
+            assert!(hot.contains("_separate = and i1"));
+            assert!(hot.contains("!alias.scope") && hot.contains("!noalias"));
+            // Parallel guests make each of the loop's accesses: four FADD m64, four FST and one FSTP.
+            let ordered = crate::tests_tcexec_parallel::accesses(hot, "frame");
+            assert_eq!(ordered, [(4, 5)], "{hot}");
+            assert!(
+                hot.lines()
+                    .filter(|l| l.contains("volatile "))
+                    .all(|l| !l.contains("!alias.scope") && !l.contains("!noalias"))
+            );
+        },
+    );
+}
+
+#[test]
+fn counted_loop_stack_and_absolute() {
+    // Install a temporary stack in the compared data window. The last
+    // absolute store and first ESP load can overlap by a single byte.
+    let (name, body) = case("aliasing global and stack accumulators", |a| {
+        let mut again = a.create_label();
+        a.mov(ebp, esp)?;
+        a.mov(esp, eax)?;
+        a.mov(ecx, 16)?;
+        a.set_label(&mut again)?;
+        a.fld(qword_ptr(esp))?;
+        a.fadd(qword_ptr(esp))?;
+        a.fadd(qword_ptr(DATA + 32))?;
+        a.fst(qword_ptr(DATA + 40))?;
+        a.fadd(qword_ptr(esp + 8))?;
+        a.fst(qword_ptr(esp + 16))?;
+        a.fadd(qword_ptr(esp))?;
+        a.fstp(qword_ptr(esp + 8))?;
+        a.mov(edx, dword_ptr(DATA + 40))?;
+        a.mov(dword_ptr(esp + 24), edx)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.mov(esp, ebp)?;
+        a.ret()
+    });
+    let offsets = [0, 16, 32, 40, 47, 48, 57, 80];
+    check_fixed(
+        "counted_loop_stack_and_absolute",
+        fun(&name, body, vec![]),
+        2 * offsets.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.cpu.fpu.control = 0x027f;
+                ctx.cpu.regs.eax = DATA + offsets[k / 2];
+                for i in 0..16 {
+                    ctx.memory.write::<f64>(DATA + 8 * i, 0.5 + i as f64);
+                }
+            },
+            ..Hooks::none()
+        },
+        |ll| {
+            let hot = ll.split("define internal").next().unwrap();
+            assert_eq!(copies(hot, "range"), 1);
+            assert!(hot.contains(&format!("_low, {}", DATA + 48)));
+            assert!(hot.contains("_end, 4294967264"));
+            assert!(hot.contains("call void @llvm.experimental.noalias.scope.decl("));
+            for op in ["load double", "store double", "load i32"] {
+                assert!(
+                    hot.lines()
+                        .any(|l| l.contains(op) && l.contains("!alias.scope"))
+                );
+            }
+            for op in ["load double", "store double", "store i32"] {
+                assert!(
+                    hot.lines()
+                        .any(|l| l.contains(op) && l.contains("!noalias"))
+                );
+            }
+            assert!(
+                hot.lines()
+                    .filter(|l| l.contains("volatile "))
+                    .all(|l| { !l.contains("!alias.scope") && !l.contains("!noalias") })
+            );
+        },
+    );
+}
+
+#[test]
+fn counted_x87_dot_product() {
+    for spill in [false, true] {
+        let (name, body) = case(
+            "ordered dot product with wrapping displacements",
+            move |a| {
+                let mut again = a.create_label();
+                a.fldz()?;
+                a.set_label(&mut again)?;
+                a.fld(qword_ptr(esi + 0x100000))?;
+                a.add(esi, 8)?;
+                a.fmul(qword_ptr(ebx))?;
+                a.add(ebx, 8)?;
+                a.dec(ecx)?;
+                a.faddp(st1, st0)?;
+                if spill {
+                    a.fst(qword_ptr(edi))?;
+                }
+                a.jnz(again)?;
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            },
+        );
+        check_ir(
+            "counted_x87_dot_product",
+            vec![fun(&name, body, vec![])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i % 13 == 0 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i % 17 == 0 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebx = DATA + [0, 8, 160][i % 3];
+                    ctx.cpu.regs.edi = DATA + [32, 224, 352][(i / 3) % 3];
+                    let n = 1 + (i % 17) as u32;
+                    ctx.cpu.regs.ecx = n;
+                    for j in 0..40 {
+                        let value = match j % 5 {
+                            0 => 2f64.powi(52),
+                            1 => 0.25,
+                            2 => -2f64.powi(52),
+                            3 => -0.0,
+                            _ => 3.75,
+                        };
+                        ctx.memory.write::<f64>(DATA + j * 8, value);
+                    }
+                    if i >= 32 {
+                        ctx.memory
+                            .write::<u64>(DATA + (n - 1) * 8, 0x7ff0_0000_0000_0055);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, cold) = ll.split_once("define internal").unwrap();
+                let addition = hot.lines().find(|l| l.contains(" = fadd double ")).unwrap();
+                assert_eq!(addition.contains("quiet"), !spill, "{addition}");
+                assert_eq!(hot.contains("!llvm.loop !10"), !spill);
+                assert!(!cold.contains("!llvm.loop !10"));
+            },
+        );
+    }
+}
+
+#[test]
+fn append_growth_hint() {
+    use crate::tests_tcexec_fns::{CODE, SPAN};
+    // A different stride disqualifies an otherwise identical shared call.
+    for (name, step) in [("append_element", 8), ("strided_store", 12)] {
+        let (_, code) = case(name, move |a| {
+            let mut again = a.create_label();
+            let mut grow = a.create_label();
+            let mut join = a.create_label();
+            a.mov(ecx, 5)?;
+            a.fld1()?;
+            a.fstp(qword_ptr(DATA + 8))?;
+            a.set_label(&mut again)?;
+            a.fild(dword_ptr(DATA))?;
+            a.fstp(qword_ptr(DATA + 16))?;
+            a.test(edi, edi)?;
+            a.je(grow)?;
+            a.cmp(esi, edx)?;
+            a.jae(grow)?;
+            a.fld(qword_ptr(DATA + 16))?;
+            a.fstp(qword_ptr(esi))?;
+            a.add(esi, step)?;
+            a.mov(dword_ptr(DATA + 24), esi)?;
+            a.jmp(join)?;
+            a.set_label(&mut grow)?;
+            a.call((CODE + SPAN) as u64)?;
+            a.mov(esi, dword_ptr(DATA + 24))?;
+            a.set_label(&mut join)?;
+            a.inc(dword_ptr(DATA))?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let callee = case("expand capacity", |a| {
+            a.mov(edi, DATA + 64)?;
+            a.mov(edx, DATA + 256)?;
+            a.ret()
+        })
+        .1;
+        check_ir(
+            name,
+            vec![fun(name, code, vec![callee])],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 6 };
+                    ctx.cpu.fpu.control = 0x027f;
+                    ctx.cpu.regs.edi = if k % 4 == 0 { 0 } else { DATA + 64 };
+                    ctx.cpu.regs.esi = DATA + 64;
+                    ctx.cpu.regs.edx = DATA + [256, 64, 80, 256][k % 4];
+                    ctx.memory.write::<u32>(DATA, 25);
+                    ctx.memory.write::<u32>(DATA + 24, DATA + 64);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                assert_eq!(
+                    ll.matches(", !prof !18").count(),
+                    if step == 8 { 2 } else { 0 }
+                );
+                assert_eq!(ll.contains("!18 = "), step == 8);
+            },
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn counted_x87_scalar_add_store() {
+    use crate::tests_tcexec_fns::{CODE, lower_leaf};
+    let make = || {
+        case("add to an unrolled reduction before its last store", |a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            for j in 0..4i32 {
+                a.fld(qword_ptr(esi + 0x100000 + 8 * j))?;
+                a.fmul(qword_ptr(edi + 8 * j))?;
+                match j {
+                    0 => a.fadd(qword_ptr(ebx))?,
+                    3 => a.fadd_2(st0, st1)?,
+                    _ => a.faddp(st1, st0)?,
+                }
+                if j == 3 {
+                    a.fstp(qword_ptr(ebx))?;
+                } else {
+                    a.fst(qword_ptr(ebx))?;
+                }
+            }
+            a.fstp(st0)?;
+            a.add(esi, 32)?;
+            a.add(edi, 32)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        })
+    };
+    let region = lower_leaf(CODE, make().1);
+    let (portable, host) = crate::llvm::module_tc_linked(
+        &region,
+        &[(CODE, &region)].into(),
+        &|_| None,
+        false,
+        &Default::default(),
+    );
+    assert!(host.unwrap().contains("asm \"addsd"));
+    assert!(!portable.contains("asm \"addsd"));
+    for native in [false, true] {
+        let (name, code) = make();
+        check_target(
+            "counted_x87_scalar_add_store",
+            [fun(&name, code, vec![])],
+            96,
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i == 1 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i == 2 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebx = DATA + [128, 384, 40, 95, 264, 352][i % 6];
+                    for j in 0..64 {
+                        ctx.memory
+                            .write::<f64>(DATA + 8 * j, (j as f64 + 1.0) * 0.125);
+                    }
+                    let bits = [
+                        0x7ff0_0000_0000_1234u64,
+                        0xfff8_0000_0000_0111,
+                        (-0.0f64).to_bits(),
+                        1,
+                    ];
+                    let v = bits[i / 12];
+                    let pos = if (i / 6) % 2 == 0 { 10 } else { 11 };
+                    ctx.memory.write::<u64>(DATA + 8 * pos, v);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                let (hot, cold) = ll.split_once("define internal").unwrap();
+                assert_eq!(copies(hot, "range"), 1);
+                assert_eq!(hot.matches("asm \"addsd").count(), usize::from(native));
+                assert!(!cold.contains("asm \"addsd"));
+            },
+        );
+    }
+}
+
+#[test]
+fn counted_nested_x87_dot_product() {
+    // A checked displacement wraps into DATA. The result can overlap
+    // the next input or the seed by as little as one byte.
+    for (terms, count, spill, full) in [
+        (1, 8, false, true),
+        (3, 5, false, true),
+        (2, 33, false, false), // Would exceed the expansion cap.
+        (2, 0, false, false),  // Dynamic trip count.
+        (2, 5, true, false),   // An intermediate result is visible.
+    ] {
+        let (name, body) = case("dot products inside a column loop", move |a| {
+            let mut outer = a.create_label();
+            let mut inner = a.create_label();
+            a.mov(edx, 6)?;
+            a.set_label(&mut outer)?;
+            a.mov(eax, esi)?;
+            if count == 0 {
+                a.mov(ecx, ebp)?;
+            } else {
+                a.mov(ecx, count)?;
+            }
+            a.fld(qword_ptr(DATA + 464))?;
+            a.set_label(&mut inner)?;
+            for j in 0..terms {
+                a.fld(qword_ptr(eax + 0x100000 + j * 8))?;
+                a.fmul(qword_ptr(ebx + j * 8))?;
+                a.faddp(st1, st0)?;
+                if spill {
+                    a.fst(qword_ptr(edi))?;
+                }
+            }
+            a.add(eax, 8)?;
+            a.dec(ecx)?;
+            a.jnz(inner)?;
+            a.fstp(qword_ptr(edi))?;
+            a.add(edi, 8)?;
+            a.add(ebx, 8)?;
+            a.dec(edx)?;
+            a.jnz(outer)?;
+            a.ret()
+        });
+        check_ir(
+            "counted_nested_x87_dot_product",
+            vec![fun(&name, body, vec![])],
+            if full { 64 } else { 8 },
+            &Hooks {
+                prep: &|k, ctx| {
+                    let i = k / 2;
+                    ctx.cpu.fpu.st_top = if i == 1 { 6 } else { 8 };
+                    ctx.cpu.fpu.control = if i == 2 { 0x007f } else { 0x027f };
+                    ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
+                    ctx.cpu.regs.ebp = 5;
+                    ctx.cpu.regs.ebx = DATA + 288;
+                    ctx.cpu.regs.edi = DATA + [368, 8, 23, 288, 295, 304, 457, 464][i % 8];
+                    for j in 0..64 {
+                        ctx.memory
+                            .write::<f64>(DATA + 8 * j, [0.25, 3.5, -0.0, -2.25][j as usize % 4]);
+                    }
+                    let bits = [
+                        1.0f64.to_bits(),
+                        0x7ff0_0000_0000_1234,
+                        (-0.0f64).to_bits(),
+                        1,
+                    ];
+                    ctx.memory.write::<u64>(DATA + 24, bits[i / 8]);
+                },
+                ..Hooks::none()
+            },
+            false,
+            |ll| {
+                let (hot, rest) = ll.split_once("define internal").unwrap();
+                assert_eq!(hot.contains("!tc.nested.dot "), full);
+                assert_eq!(hot.contains("!llvm.loop !16"), full);
+                assert!(!rest.contains("!tc.nested.dot "));
+                if full {
+                    assert_eq!(sites(ll).iter().filter(|s| s.kind == "dot").count(), 1);
+                    let cold = rest.split("define internal").next().unwrap();
+                    assert!(cold.contains("load volatile double"));
+                    assert!(cold.contains("store volatile double"));
+                }
             },
         );
     }

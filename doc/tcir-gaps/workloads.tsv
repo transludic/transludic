@@ -1,0 +1,137 @@
+id	weight	family	clang_output_vs_pe
+Adobe-C++__functionobjects	1	Calls, recursion and dispatch	yes
+Adobe-C++__loop_unroll	1	Array and matrix loops	yes
+Adobe-C++__simple_types_constant_folding	1	Array and matrix loops	yes
+Adobe-C++__simple_types_loop_invariant	1	Array and matrix loops	yes
+Adobe-C++__stepanov_abstraction	1	Containers, strings and allocation	yes
+Adobe-C++__stepanov_vector	1	Containers, strings and allocation	yes
+BenchmarkGame__Large-fasta	1	Floating point and math	yes
+BenchmarkGame__fannkuch	1	Other	yes
+BenchmarkGame__n-body	1	Floating point and math	yes
+BenchmarkGame__nsieve-bits	1	Other	yes
+BenchmarkGame__partialsums	1	Floating point and math	no
+BenchmarkGame__puzzle	1	Other	yes
+BenchmarkGame__recursive	1	Calls, recursion and dispatch	yes
+CoyoteBench__almabench	1	Floating point and math	yes
+CoyoteBench__fftbench	1	Floating point and math	yes
+CoyoteBench__huffbench	1	Other	yes
+CoyoteBench__lpbench	1	Other	yes
+Dhrystone__dry	1	Dhrystone	yes
+Dhrystone__fldry	1	Dhrystone	yes
+Linpack__linpack-pc	1	Array and matrix loops	no
+McGill__chomp	1	Calls, recursion and dispatch	yes
+McGill__exptree	1	Containers, strings and allocation	yes
+McGill__misr	1	Other	no
+McGill__queens	1	Calls, recursion and dispatch	yes
+Misc-C++__Large-ray	1	Copy-heavy ray tracer	yes
+Misc-C++__bigfib	1	Containers, strings and allocation	yes
+Misc-C++__mandel-text	1	Floating point and math	yes
+Misc-C++__oopack_v1p8	1	Array and matrix loops	yes
+Misc-C++__stepanov_container	1	Containers, strings and allocation	yes
+Misc-C++__stepanov_v1p2	1	Containers, strings and allocation	yes
+Misc__ReedSolomon	1	Other	yes
+Misc__dt	1	Other	yes
+Misc__fbench	1	Floating point and math	yes
+Misc__ffbench	1	Floating point and math	yes
+Misc__flops	1	Floating point and math	no
+Misc__flops-1	1	Floating point and math	yes
+Misc__flops-2	1	Floating point and math	yes
+Misc__flops-3	1	Floating point and math	yes
+Misc__flops-4	1	Floating point and math	yes
+Misc__flops-5	1	Floating point and math	yes
+Misc__flops-6	1	Floating point and math	yes
+Misc__flops-7	1	Floating point and math	yes
+Misc__flops-8	1	Floating point and math	yes
+Misc__fp-convert	1	Floating point and math	no
+Misc__himenobmtxpa	1	Array and matrix loops	no
+Misc__matmul_f64_4x4	1	Array and matrix loops	yes
+Misc__oourafft	1	Floating point and math	no
+Misc__perlin	1	Floating point and math	no
+Misc__pi	1	Floating point and math	no
+Misc__revertBits	1	Other	no
+Misc__richards_benchmark	1	Calls, recursion and dispatch	yes
+Misc__salsa20	1	Other	yes
+Misc__whetstone	1	Floating point and math	no
+Polybench__2mm	1	Array and matrix loops	no
+Polybench__3mm	1	Array and matrix loops	yes
+Polybench__adi	1	Array and matrix loops	no
+Polybench__atax	1	Array and matrix loops	no
+Polybench__bicg	1	Array and matrix loops	yes
+Polybench__cholesky	1	Array and matrix loops	yes
+Polybench__covariance	1	Array and matrix loops	no
+Polybench__deriche	1	Array and matrix loops	no
+Polybench__doitgen	1	Array and matrix loops	yes
+Polybench__durbin	1	Array and matrix loops	yes
+Polybench__fdtd-2d	1	Array and matrix loops	yes
+Polybench__floyd-warshall	1	Array and matrix loops	yes
+Polybench__gemm	1	Array and matrix loops	no
+Polybench__gemver	1	Array and matrix loops	yes
+Polybench__gesummv	1	Array and matrix loops	yes
+Polybench__gramschmidt	1	Array and matrix loops	yes
+Polybench__heat-3d	1	Array and matrix loops	yes
+Polybench__jacobi-1d	1	Array and matrix loops	no
+Polybench__jacobi-2d	1	Array and matrix loops	no
+Polybench__lu	1	Array and matrix loops	yes
+Polybench__ludcmp	1	Array and matrix loops	yes
+Polybench__mvt	1	Array and matrix loops	yes
+Polybench__nussinov	1	Array and matrix loops	yes
+Polybench__seidel-2d	1	Array and matrix loops	no
+Polybench__symm	1	Array and matrix loops	no
+Polybench__syr2k	1	Array and matrix loops	no
+Polybench__syrk	1	Array and matrix loops	no
+Polybench__trisolv	1	Array and matrix loops	yes
+Polybench__trmm	1	Array and matrix loops	yes
+Shootout-C++__EH-except	1	Containers, strings and allocation	yes
+Shootout-C++__ackermann	1	Calls, recursion and dispatch	yes
+Shootout-C++__ary	1	Array and matrix loops	yes
+Shootout-C++__ary2	1	Array and matrix loops	yes
+Shootout-C++__ary3	1	Array and matrix loops	yes
+Shootout-C++__fibo	1	Calls, recursion and dispatch	yes
+Shootout-C++__hash	1	Containers, strings and allocation	yes
+Shootout-C++__hash2	1	Containers, strings and allocation	yes
+Shootout-C++__heapsort	1	Calls, recursion and dispatch	yes
+Shootout-C++__hello	1	Other	yes
+Shootout-C++__lists	1	Containers, strings and allocation	yes
+Shootout-C++__lists1	1	Containers, strings and allocation	yes
+Shootout-C++__matrix	1	Array and matrix loops	yes
+Shootout-C++__methcall	1	Calls, recursion and dispatch	yes
+Shootout-C++__moments	1	Floating point and math	yes
+Shootout-C++__nestedloop	1	Other	yes
+Shootout-C++__objinst	1	Excluded	yes
+Shootout-C++__random	1	Other	yes
+Shootout-C++__reversefile	1	Other	yes
+Shootout-C++__sieve	1	Other	yes
+Shootout-C++__spellcheck	1	Containers, strings and allocation	yes
+Shootout-C++__strcat	1	Containers, strings and allocation	yes
+Shootout-C++__sumcol	1	Other	yes
+Shootout-C++__wc	1	Other	yes
+Shootout-C++__wordfreq	1	Containers, strings and allocation	yes
+Shootout__ackermann	1	Calls, recursion and dispatch	yes
+Shootout__ary3	1	Array and matrix loops	yes
+Shootout__fib2	1	Calls, recursion and dispatch	yes
+Shootout__hash	1	Containers, strings and allocation	yes
+Shootout__heapsort	1	Calls, recursion and dispatch	yes
+Shootout__hello	1	Other	yes
+Shootout__lists	1	Containers, strings and allocation	yes
+Shootout__matrix	1	Array and matrix loops	yes
+Shootout__methcall	1	Calls, recursion and dispatch	yes
+Shootout__nestedloop	1	Other	yes
+Shootout__objinst	1	Excluded	yes
+Shootout__random	1	Other	yes
+Shootout__sieve	1	Other	yes
+Shootout__strcat	1	Containers, strings and allocation	yes
+Stanford__Bubblesort	1	Other	yes
+Stanford__FloatMM	1	Array and matrix loops	no
+Stanford__IntMM	1	Array and matrix loops	yes
+Stanford__Oscar	1	Floating point and math	yes
+Stanford__Perm	1	Calls, recursion and dispatch	yes
+Stanford__Puzzle	1	Calls, recursion and dispatch	yes
+Stanford__Queens	1	Calls, recursion and dispatch	yes
+Stanford__Quicksort	1	Calls, recursion and dispatch	yes
+Stanford__RealMM	1	Array and matrix loops	yes
+Stanford__Towers	1	Calls, recursion and dispatch	yes
+Stanford__Treesort	1	Calls, recursion and dispatch	yes
+d3simd	10	Doom 3 SIMD	n/a
+q3	10	Quake III	n/a
+qbench	10	Quake C	n/a
+qbench_asm	10	Quake assembly	n/a
