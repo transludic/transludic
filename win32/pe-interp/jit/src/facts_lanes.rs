@@ -589,8 +589,10 @@ pub fn analyze(
         true => (callers.whole)(r.pc).filter(|w| order.contains_key(w)),
         false => Some(r.pc),
     };
-    // Jumps through a pointer at the entry esp: tail calls.
-    let tails: BTreeSet<u32> = (facts.funcs.values().flat_map(|f| &f.sites))
+    // Jumps through a pointer at the entry esp: tail calls. A chunk's entry says nothing of the
+    // function's.
+    let tails: BTreeSet<u32> = (facts.funcs.values().filter(|f| !f.split))
+        .flat_map(|f| &f.sites)
         .filter(|s| s.kind == super::SiteKind::Jump && s.target.is_none() && s.esp == Some(0))
         .map(|s| s.at)
         .collect();
