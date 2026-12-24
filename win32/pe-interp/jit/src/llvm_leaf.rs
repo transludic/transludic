@@ -260,6 +260,46 @@ fn stack_arguments(r: &Region, caller: &Block, minimum: usize) -> bool {
     forwarded.len() >= minimum
 }
 
+/// A small non-leaf wrapper in a loop can expose repeated argument
+/// setup and stack traffic to LLVM. Use the ordinary primary call with
+/// a real depth frame, including for nested indirect calls. Keep clones
+/// independent: a nested direct call cannot reach the caller or any
+/// direct target in this module, including the wrapper itself.
+fn loop_wrapper(r: &Region, already_local: impl Fn(u32) -> bool) -> bool {
+    if r.split || r.blocks.len() > 12 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+        return false;
+    }
+    let mut calls = 0;
+    let mut returns = false;
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                _ if integer_op(op) => {}
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
+                    returns = true;
+                }
+                Op::Call(c) if c.cont.is_some() => {
+                    if matches!(b.ops[c.exit.pc as usize], Op::Const(pc) if already_local(pc)) {
+                        return false;
+                    }
+                    calls += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    returns && ((2..=4).contains(&calls) || calls == 1 && wrapper_target(r).is_some())
+}
+
+/// Whether `r` has a direct call to `pc`.
+fn calls_to(r: &Region, pc: u32) -> bool {
+    r.blocks.iter().any(|b| {
+        matches!(b.ops.last(), Some(Op::Call(c))
+            if matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == pc))
+    })
+}
+
 /// Inline short wrapper chains under a combined operation budget. A
 /// hard depth limit also bounds chains made of tiny forwarding stubs.
 /// Require the whole chain to resolve, excluding cycles and side entries.
@@ -465,6 +505,7 @@ pub(super) fn select<'a>(
         return wrappers;
     }
     let single_call = !chain && calls < 2 && back_edges.is_empty();
+    let mut looping = Vec::new();
     let mut extra = Vec::new();
     let mut candidates = Vec::new();
     let mut forwarding = None;
@@ -521,16 +562,24 @@ pub(super) fn select<'a>(
             extra.push((n, cost, r));
             continue;
         }
-        // Keep nontrivial integer leaves available even at one site.
-        // Leave more heavily repeated sites to the dispatcher rule.
-        if !caller.split
+        let primary_calls = !caller.split
             && n <= 16
-            && (n > 1 || looped || r.blocks.len() > 1)
             && blocks.iter().all(
                 |&i| matches!(caller.blocks[i].ops.last(), Some(Op::Call(c)) if c.cont.is_some()),
-            )
-            && integer_leaf(r)
+            );
+        if primary_calls
+            && looped
+            && caller.blocks.len() <= 128
+            && n <= 8
+            && cost <= 512
+            && n * cost <= 2048
+            && loop_wrapper(r, |t| t == caller.pc || sites.contains_key(&t))
         {
+            looping.push((n, cost, r));
+        }
+        // Keep nontrivial integer leaves available even at one site.
+        // Leave more heavily repeated sites to the dispatcher rule.
+        if primary_calls && (n > 1 || looped || r.blocks.len() > 1) && integer_leaf(r) {
             extra.push((n, cost, r));
         }
         // A small forwarding wrapper may dispatch through a global
@@ -749,6 +798,29 @@ pub(super) fn select<'a>(
             .all(|&pc| pc != caller.pc && !leaves.iter().any(|l| l.pc == pc))
         && resolve(r.pc) == Some(format!("tcc_{:x}", r.pc))
     {
+        leaves.push(r);
+    }
+    // Share a copy budget between one branchy wrapper and one short
+    // forwarding wrapper. Require the latter to occur repeatedly, as
+    // in a loop with multiple allocation sites. No private copy may
+    // call another one here: that could close an alwaysinline cycle.
+    looping.sort_by_key(|&(n, cost, _)| (std::cmp::Reverse(n), cost));
+    let mut taken = [false; 2];
+    let mut remaining = 2048;
+    for (n, cost, r) in looping {
+        let single = wrapper_target(r).is_some();
+        if taken[single as usize]
+            || (single && (n < 2 || cost > 192))
+            || n * cost > remaining
+            || leaves
+                .iter()
+                .any(|l| l.pc == r.pc || calls_to(l, r.pc) || calls_to(r, l.pc))
+            || resolve(r.pc) != Some(format!("tcc_{:x}", r.pc))
+        {
+            continue;
+        }
+        taken[single as usize] = true;
+        remaining -= n * cost;
         leaves.push(r);
     }
     leaves
