@@ -9971,6 +9971,8 @@ mod tests_d3d9_replica;
 #[cfg(test)]
 mod tests_fog_caps;
 #[cfg(test)]
+mod tests_l6v5u5;
+#[cfg(test)]
 mod tests_replica_unit;
 #[cfg(test)]
 mod tests_trace_frames;
