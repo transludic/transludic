@@ -6291,8 +6291,10 @@ fn tc_inline_branchy_limits() {
         }
     }
     assert!(!selected(&jump, 1, true));
-    let b = &mut leaf.blocks[0];
-    b.ops.insert(b.ops.len() - 1, ir::Op::Spin(true));
+    let at = leaf.blocks[0].ops.len() - 1;
+    leaf.blocks[0].ops.insert(at, ir::Op::Spin(false));
+    assert!(selected(&leaf, 1, true));
+    leaf.blocks[0].ops[at] = ir::Op::Spin(true);
     assert!(!selected(&leaf, 1, true));
 }
 
@@ -6527,11 +6529,12 @@ fn tc_inline_leaf_pending_stores() {
 fn tc_inline_nested_integer_loop() {
     let _serial = crate::tests_exec::serial();
     for sites in 1..=3 {
-        check_nested_integer_loop(sites);
+        check_nested_integer_loop(sites, false);
     }
+    check_nested_integer_loop(1, true);
 }
 
-fn check_nested_integer_loop(sites: usize) {
+fn check_nested_integer_loop(sites: usize, counted: bool) {
     const SCAN: u32 = CODE + SPAN;
     const NEXT: u32 = SCAN + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -6575,7 +6578,7 @@ fn check_nested_integer_loop(sites: usize) {
             a.ret()
         })
     };
-    let scan = install_leaf(&mut ctx, SCAN, body(7));
+    let mut scan = install_leaf(&mut ctx, SCAN, body(7));
     let next = install_leaf(
         &mut ctx,
         NEXT,
@@ -6596,6 +6599,12 @@ fn check_nested_integer_loop(sites: usize) {
         }),
     );
     assert_eq!(scan.blocks.len(), 12);
+    if counted {
+        // A loop that may wait counts its trips at its head.
+        let ops = &mut scan.blocks[0].ops;
+        ops.insert(ops.len() - 2, ir::Op::Spin(false));
+        ir::verify(&scan).unwrap();
+    }
     let ll = llvm::module_tc_linked(
         &caller,
         &[(SCAN, &scan), (NEXT, &next)].into(),

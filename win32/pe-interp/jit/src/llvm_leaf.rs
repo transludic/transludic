@@ -107,7 +107,7 @@ fn return_body(r: &Region, integer: bool) -> bool {
         match op {
             _ if allowed(op) => {}
             // A counted hand-over: the hook gets no CPU state and reads none.
-            Op::Spin(false) if !integer => {}
+            Op::Spin(false) => {}
             Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
             Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
                 returns = true;
