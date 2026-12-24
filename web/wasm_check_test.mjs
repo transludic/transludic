@@ -3,7 +3,7 @@
 // Run: node web/wasm_check_test.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,7 +22,9 @@ try {
   file("bin/cargo", "#!/bin/sh\n", 0o755);
   file("bin/wasm-bindgen", '#!/bin/sh\nmkdir -p "$2"; echo wasm > "$2/mine_bg.wasm"\n', 0o755);
   for (const s of ["wasm_frames", "wasm_bss", "wasm_split", "wasm_memory"]) file(`web/${s}.py`, "");
-  const check = file("check.py", "import sys\nprint('CHECK', *sys.argv[1:])\nsys.exit('bad' in __import__('os').environ.get('MODULE', ''))\n");
+  const check = file("check.py", "import os, sys\nprint('CHECK', *sys.argv[1:])\nmode = os.environ.get('MODULE', '')\n"
+    + "if mode == 'unread':\n    open(sys.argv[2].removesuffix('.wasm') + '.loops.txt', 'w').write('NOT READ: 2 in mine\\n1\\n2\\n')\n"
+    + "sys.exit(mode == 'bad')\n");
   const build = (env, ...mode) =>
     spawnSync("bash", ["build-wasm.sh", ...mode, "mine"], {
       cwd: tmp,
@@ -37,10 +39,18 @@ try {
   r = build({ WASM_CHECK: check, MODULE: "bad" }, "--release");
   assert.notEqual(r.status, 0);
   assert.doesNotMatch(r.stdout, /wasm memory minimum/);
-  // Without one the build says so.
+  // Loops nobody has read: the build passes, and its last line says so.
+  const report = join(tmp, "web/exe/mine/mine_bg.loops.txt");
+  r = build({ WASM_CHECK: check, MODULE: "unread" }, "--release");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stdout.trimEnd().split("\n").at(-1), "NOT READ: 2 in mine (web/exe/mine/mine_bg.loops.txt)");
+  assert(existsSync(report));
+  // Without a check the build says so, and an earlier build's report is gone.
   r = build({}, "--release");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /^mine: no WASM_CHECK: its loops were not checked$/m);
+  assert(!existsSync(report));
+  assert.doesNotMatch(r.stdout, /NOT READ/);
   // A debug build isn't optimized: nothing to check.
   r = build({ WASM_CHECK: check });
   assert.equal(r.status, 0, r.stdout + r.stderr);
