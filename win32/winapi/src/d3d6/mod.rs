@@ -55,6 +55,8 @@ mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_devices;
 #[cfg(test)]
+mod tests_enumerate;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
@@ -2175,9 +2177,13 @@ pub fn ddraw_object(ctx: &mut Context) -> u32 {
 
 /// DirectDrawEnumerateA: the primary display driver (a NULL GUID). LPDDENUMCALLBACKA
 /// (GUID*, description, driver name, context).
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateA
 #[win32_derive::dllexport]
 pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
     note("DirectDrawEnumerateA");
+    if lpCallback == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
     let desc = guest_str(ctx, "Primary Display Driver");
     let name = guest_str(ctx, "display");
     ctx.call_guest(
@@ -2189,14 +2195,21 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
     DD_OK
 }
 
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateExA
 #[win32_derive::dllexport]
 pub fn DirectDrawEnumerateExA(
     ctx: &mut Context,
     lpCallback: u32,
     lpContext: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
 ) -> u32 {
     note("DirectDrawEnumerateExA");
+    if dwFlags & !0x7 != 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    if lpCallback == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
     let desc = guest_str(ctx, "Primary Display Driver");
     let name = guest_str(ctx, "display");
     ctx.call_guest(
@@ -2206,4 +2219,29 @@ pub fn DirectDrawEnumerateExA(
     heap_free(ctx, desc);
     heap_free(ctx, name);
     DD_OK
+}
+
+/// Not implemented on Windows.
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateW
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateW(_ctx: &mut Context, lpCallback: u32, _lpContext: u32) -> u32 {
+    note("DirectDrawEnumerateW");
+    if lpCallback == 0 {
+        DDERR_INVALIDPARAMS
+    } else {
+        DDERR_UNSUPPORTED
+    }
+}
+
+/// Not implemented on Windows.
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateExW
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateExW(
+    _ctx: &mut Context,
+    _lpCallback: u32,
+    _lpContext: u32,
+    _dwFlags: u32,
+) -> u32 {
+    note("DirectDrawEnumerateExW");
+    DDERR_UNSUPPORTED
 }
