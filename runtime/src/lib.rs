@@ -67,6 +67,10 @@ pub mod interp_api {
         set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
         set_thread_exit_hook, thread_exiting,
     };
+    /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
+    /// each reads and writes (interp/steppable.rs).
+    #[cfg(feature = "interp")]
+    pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
@@ -112,7 +116,10 @@ pub use exe::{
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
-pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
+pub use fault::{
+    DivideErrorHook, IllegalInstructionHook, default_divide_error, set_divide_error_hook,
+    set_illegal_instruction_hook,
+};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
     FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
