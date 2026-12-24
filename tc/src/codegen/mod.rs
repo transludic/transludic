@@ -81,6 +81,8 @@ mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_chunk;
 #[cfg(test)]
+mod tests_tcir_exclude;
+#[cfg(test)]
 mod tests_tcir_extra_llc;
 #[cfg(test)]
 mod tests_tcir_femms;
@@ -978,6 +980,8 @@ pub struct CodeGen<'a> {
     /// TC_LOOP_BARRIER: the function whose loop heads that need `runtime::loop_barrier` this
     /// holds, and those blocks (func::barrier_heads).
     barrier_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
+    /// Function mode: the functions TC_IR and TC_IR_SKIP pick for the IR (tcir.rs).
+    ir_select: Option<&'a tcir::Selection>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -1068,6 +1072,7 @@ impl<'a> CodeGen<'a> {
             smc_writable16: &state.smc_writable16,
             smc_cur16: Default::default(),
             barrier_heads: Default::default(),
+            ir_select: tcir::selection(),
         }
     }
 
@@ -1693,12 +1698,12 @@ regs.esp = {stack_pointer:#x};
                 self.jump_targets,
                 self.module.entry_point().to_addr(),
                 self.entries,
-                |pc| sel.is_some_and(|s| s.wants(pc)),
+                |pc| sel.is_some_and(|s| s.wants_addr(pc)),
                 |f| {
                     whole
                         && !refused.contains(&f.entry)
                         && sel.is_some_and(|s| {
-                            s.wants(f.entry) && !f.blocks.iter().any(|b| s.skip.contains(b))
+                            s.wants_addr(f.entry) && !f.blocks.iter().any(|b| s.skip.contains(b))
                         })
                 },
                 limit,
@@ -1741,7 +1746,7 @@ regs.esp = {stack_pointer:#x};
         let blocks = self.blocks;
         // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
         // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
-        let ir_sel = tcir::selection().filter(|_| {
+        let ir_sel = self.ir_select.filter(|_| {
             tcir::ir_allowed(tcir::IrBlockers {
                 long: long_mode(),
                 flat_dos: self.module.is_flat_dos(),
@@ -1765,6 +1770,18 @@ regs.esp = {stack_pointer:#x};
             part.owner.len(),
             part.emitted_blocks
         );
+        // A TC_IR_SKIP entry that holds nothing back leaves the function it was meant for in the
+        // IR: an error, before any code is written.
+        if let Some(sel) = self.ir_select {
+            let unmatched = sel.unmatched(&part, self.layout);
+            if !unmatched.is_empty() {
+                bail!(
+                    "TC_IR_SKIP: {} entries match no function: {}",
+                    unmatched.len(),
+                    unmatched.join(", ")
+                );
+            }
+        }
         let ret_depths = func::ret_depths(&part, blocks);
         self.cw_keeps = x87cw::keeps(&part, blocks, self.module.is_flat_dos());
         log::info!(
@@ -1864,6 +1881,15 @@ regs.esp = {stack_pointer:#x};
                 part.funcs.len()
             );
         }
+        // Listed functions the list isn't what keeps in Rust mode: they aren't counted as excluded.
+        if let Some(sel) = self.ir_select {
+            for f in part.funcs.iter().filter(|f| sel.skip.contains(&f.entry)) {
+                let e = f.entry;
+                if ir_sel.is_none() || self.cold.contains(&e) || !sel.excludes(e, &part) {
+                    log::warn!("tc IR: {e:x} is in TC_IR_SKIP and stays Rust mode without it");
+                }
+            }
+        }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
         let mut cold_text = String::new();
@@ -1876,7 +1902,7 @@ regs.esp = {stack_pointer:#x};
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
             let lowered = match ir_sel {
-                Some(sel) if sel.wants(f.entry) && !self.cur_cold.get() => {
+                Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
                     match self.try_ir(f, &part, blocks) {
                         Ok(r) => Some(r),
                         Err((why, at)) => {
@@ -1890,6 +1916,15 @@ regs.esp = {stack_pointer:#x};
                             None
                         }
                     }
+                }
+                // Held back by TC_IR_SKIP: said and counted, as a refusal is.
+                Some(sel) if sel.excludes(f.entry, &part) && !self.cur_cold.get() => {
+                    log::info!(
+                        "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
+                        f.entry
+                    );
+                    ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
+                    None
                 }
                 _ => None,
             };
@@ -1927,6 +1962,9 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
+        if let Some(line) = self.ir_select.and_then(|s| s.report(&part, &ir)) {
+            log::info!("{line}");
+        }
         if ir_sel.is_some() {
             let exports: &[u32] = match self.module {
                 crate::Module::Windows(m) => &m.exports,

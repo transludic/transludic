@@ -3,7 +3,9 @@
 //! instead of emitted as Rust text. The rest stay Rust mode; both share `FuncFn`.
 //!
 //! `TC_IR=all` or `TC_IR=<file>` (function entries in hex, one per line, `#` comments) picks
-//! the functions to try; `TC_IR_SKIP=<file>` drops entries (bisecting against Rust mode). v1 is
+//! the functions to try; `TC_IR_SKIP=<file>` (the same format) holds entries back in Rust mode
+//! (bisecting against it, or a function whose IR is wrong until tc is fixed): each one TC_IR
+//! picked is logged and counted as "excluded", and an entry no function starts at is an error. v1 is
 //! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
@@ -20,6 +22,7 @@ use iced_x86::{FlowControl, Mnemonic};
 
 use super::CodeGen;
 use super::func::{self, Func, Partition};
+use crate::layout::{Layout, LayoutModule};
 use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
 /// The functions TC_IR / TC_IR_SKIP pick.
@@ -30,22 +33,102 @@ pub struct Selection {
     pub(super) skip: HashSet<u32>,
 }
 
+/// Why a function TC_IR picks and TC_IR_SKIP holds back stays Rust mode: its reason in
+/// `<crate>/ir/unlowered.txt` and in the summary's "stayed Rust" counts.
+pub const EXCLUDED: &str = "excluded";
+
 impl Selection {
-    pub fn wants(&self, entry: u32) -> bool {
-        (self.all || self.list.contains(&entry)) && !self.skip.contains(&entry)
+    /// Whether to try the function (or chunk) `entry` of `part`.
+    pub fn wants(&self, entry: u32, part: &Partition) -> bool {
+        self.picks(entry) && !self.skips(entry, part)
+    }
+
+    /// TC_IR picks the function and TC_IR_SKIP holds it back: it is logged and counted
+    /// (`EXCLUDED`). One TC_IR doesn't pick is neither, in the skip list or not.
+    pub fn excludes(&self, entry: u32, part: &Partition) -> bool {
+        self.picks(entry) && self.skips(entry, part)
+    }
+
+    /// Whether `addr` itself is picked and not listed. Splitting asks this of every block, before
+    /// there is a partition to say which function a block belongs to.
+    pub fn wants_addr(&self, addr: u32) -> bool {
+        self.picks(addr) && !self.skip.contains(&addr)
+    }
+
+    fn picks(&self, entry: u32) -> bool {
+        self.all || self.list.contains(&entry)
+    }
+
+    /// Listed itself, or a chunk of a listed function too big to compile as one: the whole
+    /// function stays Rust mode, not only the chunk with its entry.
+    fn skips(&self, entry: u32, part: &Partition) -> bool {
+        self.skip.contains(&entry)
+            || part
+                .split
+                .get(&entry)
+                .is_some_and(|e| self.skip.contains(e))
+    }
+
+    /// The log's line for TC_IR_SKIP: how many of the list's entries are functions of this module
+    /// (over a program's modules they add up to the list), and how many functions it held back,
+    /// where a function split into chunks counts once per chunk.
+    pub fn report(&self, part: &Partition, ir: &Ir) -> Option<String> {
+        let matched = part.funcs.iter().filter(|f| self.skip.contains(&f.entry));
+        let held = ir.unlowered.iter().filter(|u| u.1 == EXCLUDED);
+        (!self.skip.is_empty()).then(|| {
+            format!(
+                "tc IR: TC_IR_SKIP: {} of {} entries matched here, {} functions excluded",
+                matched.count(),
+                self.skip.len(),
+                held.count()
+            )
+        })
+    }
+
+    /// The TC_IR_SKIP entries that hold nothing back, each with why: no function of this module
+    /// starts there, or no module of the program has the address. A program's modules share one
+    /// list, so an entry in another module is that module's to check. Without a layout every
+    /// entry has to be this module's.
+    pub fn unmatched(&self, part: &Partition, layout: Option<&(Layout, usize)>) -> Vec<String> {
+        let funcs: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+        let mut skip: Vec<u32> = self.skip.iter().copied().collect();
+        skip.sort_unstable();
+        skip.into_iter()
+            .filter(|e| !funcs.contains(e))
+            .filter_map(|e| {
+                if let Some((l, me)) = layout {
+                    let has = |m: &LayoutModule| e >= m.base && e - m.base < m.size;
+                    match l.modules.iter().position(has) {
+                        Some(m) if m != *me => return None,
+                        Some(_) => {}
+                        None => return Some(format!("{e:x} (in no module of the layout)")),
+                    }
+                }
+                Some(match part.owner.get(&e) {
+                    Some(o) => format!("{e:x} (a block of function {o:x}, not its entry)"),
+                    None => format!("{e:x} (no function starts there)"),
+                })
+            })
+            .collect()
     }
 }
 
-fn read_list(path: &str) -> HashSet<u32> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"));
+/// A TC_IR / TC_IR_SKIP list: function entries in hex (with `0x` or without), one per line;
+/// `#` starts a comment. The error names the line.
+pub(super) fn parse_list(text: &str) -> Result<HashSet<u32>, String> {
     text.lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter(|l| !l.is_empty())
         .map(|l| {
             let h = l.trim_start_matches("0x");
-            u32::from_str_radix(h, 16).unwrap_or_else(|e| panic!("TC_IR list {path}: {l}: {e}"))
+            u32::from_str_radix(h, 16).map_err(|e| format!("{l}: {e}"))
         })
         .collect()
+}
+
+fn read_list(path: &str) -> HashSet<u32> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"));
+    parse_list(&text).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"))
 }
 
 /// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
@@ -85,12 +168,15 @@ fn unchecked(var: impl Fn(&str) -> Option<String>) -> Option<String> {
 pub fn selection() -> Option<&'static Selection> {
     static SEL: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
     SEL.get_or_init(|| {
-        let v = std::env::var("TC_IR").ok().filter(|v| !v.is_empty())?;
-        let skip = std::env::var("TC_IR_SKIP")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|p| read_list(&p))
-            .unwrap_or_default();
+        let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let skip = var("TC_IR_SKIP");
+        let Some(v) = var("TC_IR") else {
+            if skip.is_some() {
+                log::warn!("TC_IR_SKIP does nothing without TC_IR: every function is Rust mode");
+            }
+            return None;
+        };
+        let skip = skip.map(|p| read_list(&p)).unwrap_or_default();
         Some(if v == "all" {
             Selection {
                 all: true,
@@ -191,6 +277,21 @@ pub struct Ir {
     pub unlowered: Vec<(u32, &'static str, Option<(u32, Mnemonic)>)>,
     /// For the unlowered ones the front end refused: every refused mnemonic (distinct, sorted).
     pub blockers: HashMap<u32, Vec<String>>,
+}
+
+impl Ir {
+    /// The log's first line for a module: how many functions were lowered, and why not the others.
+    fn summary(&self) -> String {
+        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, w, _) in &self.unlowered {
+            *why.entry(w).or_default() += 1;
+        }
+        format!(
+            "tc IR: {} of {} functions lowered; stayed Rust: {why:?}",
+            self.lowered.len(),
+            self.lowered.len() + self.unlowered.len()
+        )
+    }
 }
 
 /// The instructions tc lowers to the IR (with front::supported(), the front end's gate, which the
@@ -1050,6 +1151,9 @@ impl CodeGen<'_> {
         let dir = format!("{outdir}/ir");
         if ir.regions.is_empty() {
             clear_ir(outdir);
+            if !ir.unlowered.is_empty() {
+                log::info!("{}", ir.summary());
+            }
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
@@ -1161,6 +1265,13 @@ impl CodeGen<'_> {
                 }
             }
         }
+        // tools/verify_ir.py (deusex-web) compares this total with the files it checked.
+        let native = names.iter().filter(|n| n.ends_with(".ll-x86_64")).count();
+        log::info!(
+            "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64)",
+            names.len(),
+            names.len() - native
+        );
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
         self.line(format!(
@@ -1213,12 +1324,10 @@ impl CodeGen<'_> {
         }
         write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
         let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
-        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
         let mut mn: BTreeMap<String, usize> = BTreeMap::new();
         // Functions only one refused mnemonic keeps out (what lowering it would gain).
         let mut sole: BTreeMap<&str, usize> = BTreeMap::new();
         for (e, w, at) in &ir.unlowered {
-            *why.entry(w).or_default() += 1;
             let all = ir.blockers.get(e).map_or(String::new(), |b| {
                 if let [one] = &b[..] {
                     *sole.entry(one).or_default() += 1;
@@ -1238,13 +1347,7 @@ impl CodeGen<'_> {
         write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
         let mut top: Vec<(usize, String)> = mn.into_iter().map(|(k, v)| (v, k)).collect();
         top.sort_unstable_by(|a, b| b.cmp(a));
-        log::info!(
-            "tc IR: {} of {} functions lowered; stayed Rust: {:?}; top: {:?}",
-            ir.lowered.len(),
-            ir.lowered.len() + ir.unlowered.len(),
-            why,
-            &top[..top.len().min(12)]
-        );
+        log::info!("{}; top: {:?}", ir.summary(), &top[..top.len().min(12)]);
         // The columns: inline, through Rust mode's runtime helpers (of those, the functions
         // with a divide error delivered in place, Context::divide_error, and with a trap, the
         // interpreter step's report in place, tcir_trap), with an interpreter
