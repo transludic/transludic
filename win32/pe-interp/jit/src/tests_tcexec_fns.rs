@@ -10604,23 +10604,40 @@ fn tc_linked_return_flags() {
     assert!(!dead(2));
     // A checked return can suppress the whole flag computation.
     // No separate stack-range branch should precede that check.
-    let mut stack = regions.clone();
-    stack[1] = lower(
-        TARGET,
-        b(|a| {
-            a.add(esp, 12)?;
-            a.ret()
-        }),
-    );
-    let stack_plan = llvm::Indirect::new(&stack, &[], |_| true);
-    let (stack_ll, _) = llvm::module_tc_linked(
-        &stack[1],
-        &stack.iter().map(|r| (r.pc, r)).collect(),
-        &|pc| Some(format!("tcc_{pc:x}")),
-        &stack_plan,
-    );
-    assert!(stack_ll.contains("%dead_return"));
-    assert!(!stack_ll.contains("lowsp"));
+    for (updated, delta) in [(false, 12), (true, 12), (true, -4)] {
+        let mut stack = regions.clone();
+        stack[1] = lower(
+            TARGET,
+            b(move |a| {
+                if updated {
+                    a.std()?;
+                }
+                a.add(esp, delta)?;
+                a.ret()
+            }),
+        );
+        let stack_plan = llvm::Indirect::new(&stack, &[], |_| true);
+        let (stack_ll, _) = llvm::module_tc_linked(
+            &stack[1],
+            &stack.iter().map(|r| (r.pc, r)).collect(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &stack_plan,
+        );
+        assert!(stack_ll.contains("%dead_return"));
+        assert!(!stack_ll.contains("lowsp"));
+        // A successful return may use only the preserved input. Rebuilding
+        // ADD ESP's arithmetic flags belongs to the redirected edge.
+        let kept = stack_ll
+            .lines()
+            .find_map(|l| l.split_once("base = and i32 "))
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0;
+        // On a single update the original final OR already sinks.
+        assert_eq!(stack_ll.contains(&format!("{kept} = and i32 ")), updated);
+    }
     let mut ll = emit(1);
     assert!(ll.contains("icmp eq i64"));
     ll += r#"define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {

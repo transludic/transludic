@@ -1413,9 +1413,23 @@ impl Lx<'_> {
             };
             let pc = self.val(x.pc);
             let keep = self.return_flags_mask();
+            // LLVM can sink the flags from one update, but masking
+            // a second OR can leave its full arithmetic live. Use the
+            // proven preserved bits on the matching edge.
+            let ops = &self.r.blocks[self.bi].ops;
+            let base = if !merged
+                && keep == !division::ARITHMETIC_FLAGS as i32
+                && let Some(v) = division::preserved_part(ops, flags)
+                && let Op::Bin(Bin::And, prior, _) = ops[v as usize]
+                && !matches!(ops[prior as usize], Op::Param(_) | Op::Const(_))
+            {
+                self.val(v)
+            } else {
+                word.clone()
+            };
             let _ = writeln!(
                 self.body,
-                "  %{tag}pc = zext i32 {pc} to i64\n  %{tag}ok = icmp eq i64 %{tag}pc, %dead_return\n  %{tag}base = and i32 {word}, {keep}\n  br i1 %{tag}ok, label %{join}, label %{cold}, !prof !5"
+                "  %{tag}pc = zext i32 {pc} to i64\n  %{tag}ok = icmp eq i64 %{tag}pc, %dead_return\n  %{tag}base = and i32 {base}, {keep}\n  br i1 %{tag}ok, label %{join}, label %{cold}, !prof !5"
             );
             let prev = self.cur.clone();
             self.label(cold.clone());
