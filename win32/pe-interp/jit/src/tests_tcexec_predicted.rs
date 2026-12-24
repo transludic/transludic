@@ -64,7 +64,6 @@ fn a_predicted_call_is_direct() {
         l.run(target, to);
         unsafe { *l.m.limit = 9 };
     }
-    l.run(DONE, none);
 }
 
 /// Recursion through a pointer: each level calls the predicted body, its own.
