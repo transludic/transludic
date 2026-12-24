@@ -467,7 +467,10 @@ fn what_the_front_end_refuses() {
         a.mov(rax, qword_ptr(0x30).fs())
     });
     // No program here has these.
-    r("no test", Mnemonic::Fbld, |a| a.fbld(tbyte_ptr(rsi)));
+    r("no test", Mnemonic::Fbld, |a| {
+        a.fbld(tbyte_ptr(rsi))?;
+        a.fstp(st0)
+    });
     r("no test", Mnemonic::Fcomi, |a| a.fcomi(st0, st1));
     r("no test", Mnemonic::Cvtpi2ps, |a| a.cvtpi2ps(xmm0, mm1));
     // An x87 stack whose depth isn't the function's own business.

@@ -162,13 +162,9 @@ impl B {
     fn ty(&self, v: V) -> Ty {
         self.tys[v as usize].expect("front_long: a value with no type")
     }
+    /// A constant; of a vector type, `v` in every lane.
     fn c(&mut self, t: Ty, v: u128) -> V {
-        let v = if t.bits() == 128 {
-            v
-        } else {
-            v & ((1u128 << t.bits()) - 1)
-        };
-        self.op(Op::Const(t, v))
+        self.op(Op::Const(t, v & (u128::MAX >> (128 - t.lane().bits()))))
     }
     fn bin(&mut self, o: Bin, a: V, b: V) -> V {
         self.op(Op::Bin(o, a, b))

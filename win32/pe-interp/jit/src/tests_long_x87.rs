@@ -480,10 +480,11 @@ fn functions() -> Vec<Case> {
                 a.fld(qword_ptr(rsi))?;
                 a.fprem()?;
                 a.fnstsw(ax)?;
+                a.mov(cx, ax)?;
                 a.fstp(qword_ptr(rdi))?;
                 a.fld(qword_ptr(rsi))?;
                 a.fprem1()?;
-                a.fnstsw(cx)?;
+                a.fnstsw(ax)?;
                 a.fstp(qword_ptr(rdi + 8))?;
                 a.fstp(st0)?;
                 a.and(cx, 0x4700)?;
