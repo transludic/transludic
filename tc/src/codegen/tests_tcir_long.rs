@@ -1,5 +1,5 @@
 //! tc's driver for the long pipeline (tcir_long.rs; ticket 2853): what it lowers, what it
-//! leaves to Rust mode and why, and the text and files it writes. What the lowered code
+//! doesn't and why, and the text and files it writes. What the lowered code
 //! computes is the jit crate's tests_long_*.rs, against the processor.
 
 use super::super::CodeGen;
@@ -39,9 +39,9 @@ fn state(blocks: &[(u32, &[u8], Option<&str>)]) -> State {
     state
 }
 
-/// Every function, those not lowered left to Rust mode (`TC_IR_LONG=mixed`).
+/// Every function (`TC_IR=all`).
 fn everything() -> Long {
-    Long::new(false, Box::new(|_| true))
+    Long::new(Box::new(|_| true))
 }
 
 /// The module's functions run through the driver: the run, and the text written.
@@ -106,17 +106,6 @@ fn the_convention_text() {
 }
 
 #[test]
-fn only_tc_ir_long_1_asks() {
-    let with = |v: Option<&str>| asked(|k| (k == "TC_IR_LONG").then(|| v.map(String::from))?);
-    // Everything must lower; or, for development, the rest stays Rust mode.
-    assert_eq!(with(Some("1")), Some(true));
-    assert_eq!(with(Some("mixed")), Some(false));
-    for off in [None, Some("0"), Some(""), Some("all")] {
-        assert_eq!(with(off), None);
-    }
-}
-
-#[test]
 fn a_function_lowers_and_gets_its_wrapper() {
     let state = state(&[(0x1000, MOV_RET, None)]);
     let mut long = everything();
@@ -134,12 +123,14 @@ fn a_function_lowers_and_gets_its_wrapper() {
 }
 
 #[test]
-fn a_function_not_picked_stays_rust_mode() {
+fn a_function_not_picked_is_an_error() {
     let state = state(&[(0x1000, MOV_RET, None)]);
-    let mut long = Long::new(false, Box::new(|pc| pc != 0x1000));
+    let mut long = Long::new(Box::new(|pc| pc != 0x1000));
     let (_, text, took) = run(&state, &mut long);
     assert_eq!(took, [(0x1000, false)]);
-    assert!(text.is_empty() && long.lowered.is_empty() && long.refused.is_empty());
+    assert!(text.is_empty() && long.lowered.is_empty());
+    let why: Vec<(u32, &str)> = long.refused.iter().map(|(f, r)| (*f, r.why)).collect();
+    assert_eq!(why, [(0x1000, "not selected (TC_IR)")]);
 }
 
 /// rdtsc; ret, and nop; lock inc dword [rax]; rdtsc; ret.
@@ -151,7 +142,7 @@ fn two_refused() -> State {
 }
 
 #[test]
-fn a_refused_function_stays_rust_mode_with_every_reason() {
+fn a_refused_function_is_noted_with_every_reason() {
     let state = two_refused();
     let mut long = everything();
     let part = func::partition(&state.blocks, &state.jump_targets, 0x1000, &[0x1010]);
@@ -212,16 +203,15 @@ fn a_refused_function_stays_rust_mode_with_every_reason() {
     );
 }
 
-/// `TC_IR_LONG=1`: there is no 64-bit interpreter, so what isn't lowered is tc's error, which
-/// names every such instruction with its address and function, and the functions tc was told
-/// to leave to Rust mode.
+/// There is no 64-bit interpreter, so what isn't lowered is tc's error, which names every such
+/// instruction with its address and function, and the functions TC_IR doesn't pick.
 #[test]
-fn where_everything_must_lower_tc_fails_with_the_whole_list() {
+fn tc_fails_with_the_whole_list_of_what_is_not_lowered() {
     let dir = std::env::temp_dir().join(format!("tc-ir-long-strict-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let two = two_refused();
     // 0x1000 is not picked (TC_IR), 0x1010 has two instructions that don't lower.
-    let mut long = Long::new(true, Box::new(|pc| pc != 0x1000));
+    let mut long = Long::new(Box::new(|pc| pc != 0x1000));
     let part = func::partition(&two.blocks, &two.jump_targets, 0x1000, &[0x1010]);
     let mut cg = CodeGen::new(&two, false, true, false);
     for f in &part.funcs {
@@ -256,7 +246,7 @@ fn where_everything_must_lower_tc_fails_with_the_whole_list() {
 
     // Everything lowered: no error.
     let state = state(&[(0x1000, MOV_RET, None)]);
-    let mut long = Long::new(true, Box::new(|_| true));
+    let mut long = everything();
     let (_, _, took) = run(&state, &mut long);
     assert_eq!(took, [(0x1000, true)]);
     assert!(long.refused.is_empty());
@@ -464,4 +454,51 @@ fn a_spin_wait_loop_gets_rust_mode_s_spin_check() {
     assert_eq!(spins, [(0x1002, true)]);
     let (ll, _) = llvm_long::module(&long.funcs, true);
     assert!(ll.contains("call void @tcir_spin()"), "{ll}");
+}
+
+/// `runtime::loop_barrier()`'s counterpart heads the blocks Rust mode starts with it
+/// (tests_tcir_barrier.rs, for 64-bit code), before anything else.
+#[test]
+fn a_loop_another_thread_ends_gets_rust_mode_s_barrier() {
+    let state = state(&[
+        // 0x1000: cmp dword ptr [rip+0xbf0f9], 0 (0xC0000); je 0x1000
+        (
+            0x1000,
+            &[0x83, 0x3d, 0xf9, 0xef, 0x0b, 0x00, 0x00, 0x74, 0xf7],
+            None,
+        ),
+        // A counted loop that stores through a pointer has none:
+        // mov [rsi], ecx; add rsi, 4; dec ecx; jne 0x1009
+        (
+            0x1009,
+            &[0x89, 0x0e, 0x48, 0x83, 0xc6, 0x04, 0xff, 0xc9, 0x75, 0xf6],
+            None,
+        ),
+        (0x1013, &[0xc3], None),
+    ]);
+    for on in [true, false] {
+        super::super::LOOP_BARRIER_TEST.set(Some(on));
+        let mut long = everything();
+        let (part, _, took) = run(&state, &mut long);
+        let f = &part.funcs[0];
+        let mut cg = CodeGen::new(&state, false, true, false);
+        cg.gen_function(f, &part, &state.blocks, &HashMap::new());
+        let rust = cg.buf.matches("runtime::loop_barrier();").count();
+        super::super::LOOP_BARRIER_TEST.set(None);
+        assert_eq!(took, [(0x1000, true)], "{:?}", long.refused);
+        let at: Vec<(u32, usize)> = long.funcs[0]
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                let ops = b.ops.iter().enumerate();
+                ops.filter(|(_, op)| matches!(op, ir_long::Op::Barrier))
+                    .map(|(k, _)| (b.label.pc, k))
+            })
+            .collect();
+        let want: &[(u32, usize)] = if on { &[(0x1000, 0)] } else { &[] };
+        assert_eq!(at, want, "barriers {on}");
+        assert_eq!(rust, want.len(), "barriers {on}");
+        let (ll, _) = llvm_long::module(&long.funcs, true);
+        assert_eq!(ll.contains("call void @tcir_safepoint()"), on, "{ll}");
+    }
 }

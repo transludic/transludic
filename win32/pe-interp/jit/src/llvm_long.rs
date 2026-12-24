@@ -29,14 +29,9 @@
 
 use crate::ir;
 use crate::ir_long::*;
+use runtime::exit_kind::pack;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-
-/// A function's result for leaving with `kind` at `pc`. (The one place the packing is
-/// written in this pipeline: runtime::exit_kind::pack, once main has it.)
-fn pack(kind: u32, pc: u32) -> u64 {
-    (kind as u64) << 32 | pc as u64
-}
 
 fn label(l: Label) -> String {
     format!("b{:x}_{}", l.pc, l.part)
@@ -443,16 +438,14 @@ impl<'a> Emit<'a> {
             }
             Op::ToInt(round, to, x) => self.to_int(&me, *round, of(*x), *to, &v(*x)),
             Op::Guard(c, at) => {
-                self.m
-                    .decls
-                    .insert("declare void @tcir_long_divide_error(ptr, i32)".to_string());
                 let g = format!("g{bi}_{k}");
                 self.line(format!("br i1 {}, label %{g}_de, label %{g}_ok", v(*c)));
                 self.mark(&format!("{g}_de"));
                 self.store_state();
-                self.line(format!(
-                    "call void @tcir_long_divide_error(ptr %st, i32 {at})"
-                ));
+                let args = [("ptr", "%st".to_string()), ("i32", at.to_string())];
+                let args = args.map(|(t, x)| (t.to_string(), x));
+                let call = self.call("void", "tcir_long_divide_error", &args);
+                self.line(call);
                 self.line("unreachable");
                 self.mark(&format!("{g}_ok"));
             }
@@ -474,6 +467,26 @@ impl<'a> Emit<'a> {
                     self.line(format!("br label %{g}_on"));
                     self.mark(&format!("{g}_on"));
                 }
+            }
+            // `runtime::loop_barrier()`, as llvm.rs writes it.
+            Op::Barrier => {
+                self.m
+                    .decls
+                    .insert("@tcir_safepoint_requests = external global i32".to_string());
+                self.m
+                    .decls
+                    .insert("declare void @tcir_safepoint() cold".to_string());
+                let g = format!("g{bi}_{k}");
+                self.line("fence syncscope(\"singlethread\") seq_cst");
+                self.line(format!(
+                    "%{g}_q = load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4"
+                ));
+                self.line(format!("%{g}_z = icmp eq i32 %{g}_q, 0"));
+                self.line(format!("br i1 %{g}_z, label %{g}_on, label %{g}_stop"));
+                self.mark(&format!("{g}_stop"));
+                self.line("call void @tcir_safepoint()");
+                self.line(format!("br label %{g}_on"));
+                self.mark(&format!("{g}_on"));
             }
             Op::Call {
                 sym,

@@ -1591,8 +1591,8 @@ regs.esp = {stack_pointer:#x};
                 fold_low: self.fold_low,
             })
         });
-        // The same for a 64-bit module (tcir_long.rs; TC_IR_LONG=1).
-        let mut long_sel = tcir_long::selection(self);
+        // A 64-bit module in IR mode (tcir_long.rs).
+        let mut long_sel = tcir_long::selection(self)?;
         let part = func::partition_selected(
             blocks,
             self.jump_targets,
@@ -1684,10 +1684,9 @@ regs.esp = {stack_pointer:#x};
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
             if let Some(long) = &mut long_sel {
-                if self.try_ir_long(long, f, &part, blocks) {
-                    boundaries.push(self.buf.len());
-                    continue;
-                }
+                self.try_ir_long(long, f, &part, blocks);
+                boundaries.push(self.buf.len());
+                continue;
             }
             let lowered = match ir_sel {
                 Some(sel) if sel.wants(f.entry) && !self.cur_cold.get() => {

@@ -318,6 +318,10 @@ pub enum Op {
     /// `spin_wait` every time round when set, else every 4096th time the function's loops
     /// with one come round. It reads and writes no guest state.
     Spin(bool),
+    /// A loop barrier at the head of a loop another thread may wait on or watch, before any
+    /// spin check (ir.rs `Op::Barrier`; `runtime::loop_barrier()`): a compiler barrier, then a
+    /// safepoint while a thread is asked to stop. It reads and writes no guest state.
+    Barrier,
     /// A runtime function. `sync`: it reads or writes the registers and flags in the Context,
     /// so the locals are written back before it and read again after. `st` is passed first
     /// when `st` is set.
@@ -434,7 +438,8 @@ impl Op {
             | Op::SetFcw(_)
             | Op::Store(..)
             | Op::Guard(..)
-            | Op::Spin(_) => {
+            | Op::Spin(_)
+            | Op::Barrier => {
                 return None;
             }
         })
@@ -552,7 +557,7 @@ pub fn verify(f: &Func) -> Result<(), String> {
                         }
                 }),
                 Op::Guard(c, _) => is(*c, Ty::I1),
-                Op::Spin(_) => true,
+                Op::Spin(_) | Op::Barrier => true,
                 Op::Call { args, ret, .. } => {
                     let plain = |t: Ty| t != Ty::I1 && t != Ty::I128 && t.lanes() == 1;
                     args.iter().all(|a| get(*a).is_some_and(plain)) && ret.is_none_or(plain)
