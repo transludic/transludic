@@ -5403,12 +5403,16 @@ impl<'a> Fe<'a> {
                 self.applied = false;
             }
             Shl | Sal | Shr | Sar => {
-                // An immediate count, below the width (supported()); 0 changes nothing.
+                // An immediate count, below the width (supported()); 0 changes nothing, though
+                // a memory operand is still accessed (Intel SDM vol. 2B SAL/SAR/SHL/SHR).
                 let n = (i.immediate8() & 31) as u32;
+                let a = self.read(i, 0, size, addr);
                 if n == 0 {
+                    if addr.is_some() {
+                        self.write(i, 0, size, addr, a);
+                    }
                     return;
                 }
-                let a = self.read(i, 0, size, addr);
                 let (r, kind) = match m {
                     Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),
                     Sar => {
@@ -5597,16 +5601,20 @@ impl<'a> Fe<'a> {
             }
             Rol | Ror => {
                 // An immediate count, masked to 5 bits, then rotated modulo the width (runtime
-                // ops/shift.rs rol/ror): 0 changes nothing; else only CF and OF change (rol: CF
-                // the result's low bit, OF CF ^ its top bit; ror: CF the top bit, OF the top two
-                // bits differ), even when the rotation is a whole turn.
+                // ops/shift.rs rol/ror): 0 changes nothing, though a memory operand is still
+                // accessed; else only CF and OF change (rol: CF the result's low bit, OF CF ^
+                // its top bit; ror: CF the top bit, OF the top two bits differ), even when the
+                // rotation is a whole turn.
                 let n = (i.immediate8() & 31) as u32;
+                let a = self.read(i, 0, size, addr);
                 if n == 0 {
+                    if addr.is_some() {
+                        self.write(i, 0, size, addr, a);
+                    }
                     return;
                 }
                 let bits = size as u32 * 8;
                 let k = n % bits;
-                let a = self.read(i, 0, size, addr);
                 let r = if k == 0 {
                     a
                 } else {
