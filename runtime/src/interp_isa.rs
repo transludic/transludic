@@ -1205,7 +1205,39 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
 /// String instructions through the runtime's own (tc string.rs, 32-bit code).
 fn string(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
-    let seg = || reg_get(ctx, i.memory_segment()) as u16;
+    let m = i.mnemonic();
+    if !matches!(
+        m,
+        Movsb
+            | Movsw
+            | Movsd
+            | Stosb
+            | Stosw
+            | Stosd
+            | Lodsb
+            | Lodsw
+            | Lodsd
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Scasb
+            | Scasw
+            | Scasd
+    ) {
+        return false;
+    }
+    let size = match m {
+        Movsb | Stosb | Lodsb | Cmpsb | Scasb => 1,
+        Movsw | Stosw | Lodsw | Cmpsw | Scasw => 2,
+        _ => 4,
+    };
+    let src_base = |ctx: &Context| {
+        if ctx.cpu.real_mode {
+            crate::segofs::segofs(reg_get(ctx, i.memory_segment()) as u16, 0)
+        } else {
+            segment_base(ctx, i.memory_segment())
+        }
+    };
     let rep = i.has_rep_prefix() || i.has_repne_prefix();
     let cond_rep = i.has_repe_prefix() || i.has_repne_prefix();
     let rep_kind = if i.has_repe_prefix() {
@@ -1213,24 +1245,20 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
     } else {
         Rep::REPNE
     };
-    match i.mnemonic() {
+    match m {
         Movsb | Movsw | Movsd => {
-            let s = seg();
+            let sb = src_base(ctx);
             if rep {
-                ctx.rep_movs32(i.memory_size().size() as u32, s);
+                ctx.rep_movs32_base(size, sb);
             } else {
-                match i.mnemonic() {
-                    Movsb => ctx.movsb(s),
-                    Movsw => ctx.movsw(s),
-                    _ => ctx.movsd(s),
-                }
+                ctx.movs32_base(size, sb);
             }
         }
         Stosb | Stosw | Stosd => {
             if rep {
-                ctx.rep_stos32(i.memory_size().size() as u32);
+                ctx.rep_stos32(size);
             } else {
-                match i.mnemonic() {
+                match m {
                     Stosb => ctx.stosb(),
                     Stosw => ctx.stosw(),
                     _ => ctx.stosd(),
@@ -1238,33 +1266,23 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Lodsb | Lodsw | Lodsd => {
-            let s = seg();
-            let f = match i.mnemonic() {
-                Lodsb => Context::lodsb,
-                Lodsw => Context::lodsw,
-                _ => Context::lodsd,
-            };
+            let sb = src_base(ctx);
             if rep {
-                ctx.rep32(Rep::REP, |ctx: &mut Context| f(ctx, s));
+                ctx.rep32(Rep::REP, |ctx: &mut Context| ctx.lods32_base(size, sb));
             } else {
-                f(ctx, s);
+                ctx.lods32_base(size, sb);
             }
         }
         Cmpsb | Cmpsw | Cmpsd => {
-            let s = seg();
-            let f = match i.mnemonic() {
-                Cmpsb => Context::cmpsb,
-                Cmpsw => Context::cmpsw,
-                _ => Context::cmpsd,
-            };
+            let sb = src_base(ctx);
             if cond_rep {
-                ctx.rep32(rep_kind, |ctx: &mut Context| f(ctx, s));
+                ctx.rep32(rep_kind, |ctx: &mut Context| ctx.cmps32_base(size, sb));
             } else {
-                f(ctx, s);
+                ctx.cmps32_base(size, sb);
             }
         }
         Scasb | Scasw | Scasd => {
-            let f = match i.mnemonic() {
+            let f = match m {
                 Scasb => Context::scasb,
                 Scasw => Context::scasw,
                 _ => Context::scasd,
@@ -1275,7 +1293,7 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
                 f(ctx);
             }
         }
-        _ => return false,
+        _ => unreachable!(),
     }
     true
 }
@@ -1788,8 +1806,12 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             crate::dos::int(ctx, i.immediate8(), i.next_ip32());
         }
         Xlatb => {
-            let s = reg_get(ctx, i.memory_segment()) as u16;
-            ctx.xlat(s);
+            let base = if ctx.cpu.real_mode {
+                crate::segofs::segofs(reg_get(ctx, i.memory_segment()) as u16, 0)
+            } else {
+                segment_base(ctx, i.memory_segment())
+            };
+            ctx.xlat_base(base, i.memory_base() == Register::BX);
         }
         _ => return false,
     }

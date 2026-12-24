@@ -106,3 +106,231 @@ fn offsets_wrap_as_on_the_processor() {
     // Not vacuous: many of the addresses only fit after the wrap.
     assert!(ran > 100 && wrapped > 20, "{ran} runs, {wrapped} wrapped");
 }
+
+fn decode32(bytes: &[u8]) -> Instruction {
+    let i = Decoder::with_ip(32, bytes, INS as u64, DecoderOptions::NONE).decode();
+    assert_eq!(
+        (i.is_invalid(), i.len()),
+        (false, bytes.len()),
+        "{bytes:02x?}"
+    );
+    i
+}
+
+/// E4.2: `FS:` segment override honors `fs_base` on MOVS, REP MOVS, LODS, CMPS, and XLATB
+/// (including `67` 16-bit addressing on XLATB), while STOS and SCAS always address ES.
+#[test]
+fn fs_override_on_strings_and_xlat() {
+    let _serial = serial();
+    let mut ctx = context(&[0xc3]);
+    let fs_base = 0x2_0000u32;
+    let dst_base = 0x3_0000u32;
+    ctx.cpu.regs.fs_base = fs_base;
+    ctx.cpu.regs.fs = 0x3b;
+    ctx.cpu.regs.ds = 0x23;
+    ctx.cpu.regs.es = 0x23;
+    ctx.cpu.flags.remove(crate::Flags::DF);
+
+    // Put distinct data at fs_base + 0..0x20 and at dst_base..dst_base+0x20.
+    ctx.memory.write::<u32>(fs_base + 0, 0xcafe_babe);
+    ctx.memory.write::<u32>(fs_base + 4, 0xdead_beef);
+    ctx.memory.write::<u32>(fs_base + 8, 0x1122_3344);
+    // Ensure linear 0x1000.. has different bytes so ignoring fs_base would read wrong values.
+    ctx.memory.write::<u32>(0x1000, 0x9999_9999);
+
+    // 1. fs: lodsd (64 AD), fs: lodsw (64 66 AD), fs: lodsb (64 AC)
+    ctx.cpu.regs.esi = 0;
+    ctx.cpu.regs.eax = 0;
+    step(&mut ctx, &decode32(&[0x64, 0xad]));
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esi), (0xcafe_babe, 4));
+
+    ctx.cpu.regs.eax = 0x5555_0000;
+    step(&mut ctx, &decode32(&[0x64, 0x66, 0xad]));
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esi), (0x5555_beef, 6));
+
+    ctx.cpu.regs.eax = 0x5555_aa00;
+    step(&mut ctx, &decode32(&[0x64, 0xac]));
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esi), (0x5555_aaad, 7));
+
+    // 2. fs: rep lodsd (64 F3 AD)
+    ctx.cpu.regs.esi = 0;
+    ctx.cpu.regs.ecx = 3;
+    step(&mut ctx, &decode32(&[0x64, 0xf3, 0xad]));
+    assert_eq!(
+        (ctx.cpu.regs.eax, ctx.cpu.regs.esi, ctx.cpu.regs.ecx),
+        (0x1122_3344, 12, 0)
+    );
+
+    // 3. fs: movsb/w/d (64 A4 / 64 66 A5 / 64 A5)
+    ctx.memory.write::<u32>(dst_base, 0);
+    ctx.memory.write::<u32>(dst_base + 4, 0);
+    ctx.cpu.regs.esi = 0;
+    ctx.cpu.regs.edi = dst_base;
+    step(&mut ctx, &decode32(&[0x64, 0xa5])); // fs: movsd
+    assert_eq!(ctx.memory.read::<u32>(dst_base), 0xcafe_babe);
+    assert_eq!((ctx.cpu.regs.esi, ctx.cpu.regs.edi), (4, dst_base + 4));
+
+    step(&mut ctx, &decode32(&[0x64, 0x66, 0xa5])); // fs: movsw
+    assert_eq!(ctx.memory.read::<u16>(dst_base + 4), 0xbeef);
+    step(&mut ctx, &decode32(&[0x64, 0xa4])); // fs: movsb
+    assert_eq!(ctx.memory.read::<u8>(dst_base + 6), 0xad);
+
+    // 4. fs: rep movsd (64 F3 A5) — both bulk path (disjoint) and element fallback (smear overlap)
+    ctx.memory.write::<u32>(dst_base + 0x100, 0);
+    ctx.memory.write::<u32>(dst_base + 0x104, 0);
+    ctx.memory.write::<u32>(dst_base + 0x108, 0);
+    ctx.cpu.regs.esi = 0;
+    ctx.cpu.regs.edi = dst_base + 0x100;
+    ctx.cpu.regs.ecx = 3;
+    step(&mut ctx, &decode32(&[0x64, 0xf3, 0xa5]));
+    assert_eq!(ctx.memory.read::<u32>(dst_base + 0x100), 0xcafe_babe);
+    assert_eq!(ctx.memory.read::<u32>(dst_base + 0x104), 0xdead_beef);
+    assert_eq!(ctx.memory.read::<u32>(dst_base + 0x108), 0x1122_3344);
+    assert_eq!(
+        (ctx.cpu.regs.esi, ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+        (12, dst_base + 0x10c, 0)
+    );
+
+    // Overlapping smear through fs_base (d = fs_base + 4, s = fs_base + 0 -> repeats first dword)
+    ctx.cpu.regs.esi = 0;
+    ctx.cpu.regs.edi = fs_base + 4;
+    ctx.cpu.regs.ecx = 2;
+    step(&mut ctx, &decode32(&[0x64, 0xf3, 0xa5]));
+    assert_eq!(ctx.memory.read::<u32>(fs_base + 4), 0xcafe_babe);
+    assert_eq!(ctx.memory.read::<u32>(fs_base + 8), 0xcafe_babe);
+    assert_eq!(
+        (ctx.cpu.regs.esi, ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+        (8, fs_base + 12, 0)
+    );
+    // Restore fs_base + 4..12
+    ctx.memory.write::<u32>(fs_base + 4, 0xdead_beef);
+    ctx.memory.write::<u32>(fs_base + 8, 0x1122_3344);
+
+    // 5. fs: cmpsd / repe cmpsd (64 A7 / 64 F3 A7)
+    ctx.memory.write::<u32>(dst_base + 0x200, 0xcafe_babe);
+    ctx.memory.write::<u32>(dst_base + 0x204, 0xdead_beef);
+    ctx.memory.write::<u32>(dst_base + 0x208, 0x0000_0000);
+    ctx.cpu.regs.esi = 0;
+    ctx.cpu.regs.edi = dst_base + 0x200;
+    ctx.cpu.regs.ecx = 3;
+    step(&mut ctx, &decode32(&[0x64, 0xf3, 0xa7])); // repe cmpsd
+    assert!(!ctx.cpu.flags.contains(crate::Flags::ZF));
+    assert_eq!(
+        (ctx.cpu.regs.esi, ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+        (12, dst_base + 0x20c, 0)
+    );
+
+    // 6. fs: stosd (64 AB) and fs: scasd (64 AF) MUST ignore FS: and address ES:[EDI]
+    ctx.memory.write::<u32>(fs_base + 0x300, 0x7777_7777);
+    ctx.memory.write::<u32>(dst_base + 0x300, 0x8888_8888);
+    ctx.cpu.regs.eax = 0x1234_5678;
+    ctx.cpu.regs.edi = dst_base + 0x300;
+    step(&mut ctx, &decode32(&[0x64, 0xab]));
+    assert_eq!(ctx.memory.read::<u32>(dst_base + 0x300), 0x1234_5678);
+    assert_eq!(ctx.memory.read::<u32>(fs_base + 0x300), 0x7777_7777);
+
+    ctx.cpu.regs.edi = dst_base + 0x300;
+    step(&mut ctx, &decode32(&[0x64, 0xaf]));
+    assert!(ctx.cpu.flags.contains(crate::Flags::ZF));
+
+    // 7. fs: xlatb (64 D7) and fs: addr16 xlatb (64 67 D7, wrapping [bx + al] at 16 bits)
+    ctx.memory.write::<u8>(fs_base + 0x105, 0x42);
+    ctx.memory.write::<u8>(fs_base + 0x0003, 0x9d);
+    ctx.cpu.regs.ebx = 0x100;
+    ctx.cpu.regs.eax = 0xabcd_ef05;
+    step(&mut ctx, &decode32(&[0x64, 0xd7]));
+    assert_eq!(ctx.cpu.regs.eax, 0xabcd_ef42);
+
+    // addr16 wrap: EBX = 0x5555_FFFE, AL = 5 -> (0xFFFE + 5) & 0xFFFF = 0x0003
+    ctx.cpu.regs.ebx = 0x5555_fffe;
+    ctx.cpu.regs.eax = 0x1234_5605;
+    step(&mut ctx, &decode32(&[0x64, 0x67, 0xd7]));
+    assert_eq!(ctx.cpu.regs.eax, 0x1234_569d);
+
+    // Compare 64 67 D7 against the real x86 processor (GS on host <-> FS in interpreter).
+    let n = native();
+    n.thread_segment(BASE);
+    ctx.cpu.regs.fs_base = BASE;
+    let pattern: Vec<u8> = (0..SIZE).map(|k| (k * 13 + (k >> 8) + 5) as u8).collect();
+    ctx.memory[BASE..][..SIZE as usize].copy_from_slice(&pattern);
+    for (ebx_v, al_v) in [
+        (0x1234_fffe_u32, 5u8),
+        (0xabcd_0010, 0xf0),
+        (0xdead_ffff, 1),
+    ] {
+        let regs = [0x1122_3300 | al_v as u32, 0, 0, ebx_v, STACK, 0, 0, 0];
+        let (code, i) = with_prefix(0x64, &[0x67, 0xd7]);
+        let (native_code, _) = with_prefix(0x65, &[0x67, 0xd7]);
+        n.put(INS, &native_code);
+        n.pad(INS + native_code.len() as u32);
+        n.put(BASE, &pattern);
+        let want = n.run(INS, regs, 0);
+        assert_eq!(want.pc, INS + code.len() as u32);
+        let r = &mut ctx.cpu.regs;
+        [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = regs;
+        step(&mut ctx, &i);
+        assert_eq!(ctx.cpu.regs.eax, want.regs[0]);
+    }
+}
+
+#[cfg(feature = "seg-bases")]
+#[test]
+fn seg_bases_and_fs_base_on_strings_and_xlat() {
+    let _serial = serial();
+    let mut ctx = context(&[0xc3]);
+    let fs_sel = 0x0040u16;
+    let ds_sel = 0x0048u16;
+    let es_sel = 0x0050u16;
+    let fs_dos_base = 0x2_0000u32;
+    let fs_win_base = 0x2_4000u32;
+    let ds_dos_base = 0x2_8000u32;
+    let es_dos_base = 0x2_c000u32;
+    crate::dos::set_seg_base(fs_sel, fs_dos_base);
+    crate::dos::set_seg_base(ds_sel, ds_dos_base);
+    crate::dos::set_seg_base(es_sel, es_dos_base);
+
+    ctx.cpu.regs.fs = fs_sel;
+    ctx.cpu.regs.ds = ds_sel;
+    ctx.cpu.regs.es = es_sel;
+    ctx.cpu.flags.remove(crate::Flags::DF);
+
+    ctx.memory.write::<u32>(fs_dos_base + 0x10, 0x1111_2222);
+    ctx.memory.write::<u32>(fs_win_base + 0x10, 0x3333_4444);
+    ctx.memory.write::<u32>(ds_dos_base + 0x10, 0x5555_6666);
+
+    // fs_base == 0: FS: falls back to seg_base_of(fs)
+    ctx.cpu.regs.fs_base = 0;
+    ctx.cpu.regs.esi = 0x10;
+    step(&mut ctx, &decode32(&[0x64, 0xad])); // fs: lodsd
+    assert_eq!(ctx.cpu.regs.eax, 0x1111_2222);
+
+    // fs_base != 0: FS: prefers fs_base over seg_base_of(fs)
+    ctx.cpu.regs.fs_base = fs_win_base;
+    ctx.cpu.regs.esi = 0x10;
+    step(&mut ctx, &decode32(&[0x64, 0xad])); // fs: lodsd
+    assert_eq!(ctx.cpu.regs.eax, 0x3333_4444);
+
+    // DS: uses seg_base_of(ds), ES: uses seg_base_of(es)
+    ctx.memory.write::<u32>(es_dos_base + 0x20, 0);
+    ctx.cpu.regs.esi = 0x10;
+    ctx.cpu.regs.edi = 0x20;
+    ctx.cpu.regs.ecx = 1;
+    step(&mut ctx, &decode32(&[0xf3, 0xa5])); // rep movsd ds:[esi] -> es:[edi]
+    assert_eq!(ctx.memory.read::<u32>(es_dos_base + 0x20), 0x5555_6666);
+
+    // fs: xlatb with fs_base != 0 vs fs_base == 0
+    ctx.memory.write::<u8>(fs_dos_base + 0x15, 0xaa);
+    ctx.memory.write::<u8>(fs_win_base + 0x15, 0xbb);
+    ctx.cpu.regs.ebx = 0x10;
+    ctx.cpu.regs.eax = 5;
+    step(&mut ctx, &decode32(&[0x64, 0xd7]));
+    assert_eq!(ctx.cpu.regs.get_al(), 0xbb);
+    ctx.cpu.regs.fs_base = 0;
+    ctx.cpu.regs.eax = 5;
+    step(&mut ctx, &decode32(&[0x64, 0xd7]));
+    assert_eq!(ctx.cpu.regs.get_al(), 0xaa);
+
+    crate::dos::set_seg_base(fs_sel, 0);
+    crate::dos::set_seg_base(ds_sel, 0);
+    crate::dos::set_seg_base(es_sel, 0);
+}

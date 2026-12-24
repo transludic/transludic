@@ -78,11 +78,21 @@ impl Context {
     /// below the source going up, at or above it going down). MSVC's memcpy/memmove are built
     /// on it, memmove's overlapping case on the downward form.
     pub fn rep_movs32(&mut self, size: u32, segment: u16) {
-        // Segment bases (nonzero only for a flat DOS program's selectors, see addr).
-        let (sb, db) = (
-            crate::dos::seg_base_of(segment),
-            crate::dos::seg_base_of(self.cpu.regs.es),
-        );
+        if self.cpu.real_mode {
+            match size {
+                1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsb(segment)),
+                2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
+                _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
+            }
+            return;
+        }
+        self.rep_movs32_base(size, crate::dos::seg_base_of(segment));
+    }
+
+    /// `rep movs` in 32-bit code with an explicit source segment base (honoring `fs_base` as well
+    /// as flat DOS `seg-bases`). Destination is always `ES`.
+    pub fn rep_movs32_base(&mut self, size: u32, sb: u32) {
+        let db = self.es_base();
         let (gs, gd) = (
             self.cpu.regs.esi.wrapping_add(sb),
             self.cpu.regs.edi.wrapping_add(db),
@@ -128,9 +138,9 @@ impl Context {
             return;
         }
         match size {
-            1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsb(segment)),
-            2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
-            _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
+            1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movs_base::<u8>(sb, db)),
+            2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movs_base::<u16>(sb, db)),
+            _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movs_base::<u32>(sb, db)),
         }
     }
 
@@ -211,6 +221,26 @@ impl Context {
         }
     }
 
+    fn lods_base<S: StringInt>(&mut self, src_base: u32) {
+        self.memory
+            .read::<S>(src_base.wrapping_add(self.cpu.regs.esi))
+            .set_eax(&mut self.cpu.regs);
+        let step = std::mem::size_of::<S>() as u32;
+        if self.cpu.flags.contains(Flags::DF) {
+            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_sub(step);
+        } else {
+            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_add(step);
+        }
+    }
+
+    pub fn lods32_base(&mut self, size: u32, src_base: u32) {
+        match size {
+            1 => self.lods_base::<u8>(src_base),
+            2 => self.lods_base::<u16>(src_base),
+            _ => self.lods_base::<u32>(src_base),
+        }
+    }
+
     fn lods<S: StringInt>(&mut self, segment: u16) {
         self.memory
             .read::<S>(self.addr(segment, self.cpu.regs.esi))
@@ -281,6 +311,42 @@ impl Context {
         self.scas::<u32>()
     }
 
+    #[inline]
+    fn es_base(&self) -> u32 {
+        if self.cpu.real_mode {
+            segofs(self.cpu.regs.es, 0)
+        } else {
+            crate::dos::seg_base_of(self.cpu.regs.es)
+        }
+    }
+
+    fn cmps_base<S: StringInt>(&mut self, src_base: u32, dst_base: u32) {
+        let src = self
+            .memory
+            .read::<S>(src_base.wrapping_add(self.cpu.regs.esi));
+        let dst = self
+            .memory
+            .read::<S>(dst_base.wrapping_add(self.cpu.regs.edi));
+        let _ = sub::<S>(src, dst, &mut self.cpu.flags);
+        let step = std::mem::size_of::<S>() as u32;
+        if self.cpu.flags.contains(Flags::DF) {
+            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_sub(step);
+            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_sub(step);
+        } else {
+            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_add(step);
+            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_add(step);
+        }
+    }
+
+    pub fn cmps32_base(&mut self, size: u32, src_base: u32) {
+        let db = self.es_base();
+        match size {
+            1 => self.cmps_base::<u8>(src_base, db),
+            2 => self.cmps_base::<u16>(src_base, db),
+            _ => self.cmps_base::<u32>(src_base, db),
+        }
+    }
+
     fn cmps<S: StringInt>(&mut self, segment: u16) {
         let src = self.memory.read::<S>(self.addr(segment, self.cpu.regs.esi));
         let dst = self
@@ -305,6 +371,31 @@ impl Context {
     }
     pub fn cmpsd(&mut self, segment: u16) {
         self.cmps::<u32>(segment)
+    }
+
+    fn movs_base<S: StringInt>(&mut self, src_base: u32, dst_base: u32) {
+        let val = self
+            .memory
+            .read::<S>(src_base.wrapping_add(self.cpu.regs.esi));
+        self.memory
+            .write::<S>(dst_base.wrapping_add(self.cpu.regs.edi), val);
+        let step = std::mem::size_of::<S>() as u32;
+        if self.cpu.flags.contains(Flags::DF) {
+            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_sub(step);
+            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_sub(step);
+        } else {
+            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_add(step);
+            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_add(step);
+        }
+    }
+
+    pub fn movs32_base(&mut self, size: u32, src_base: u32) {
+        let db = self.es_base();
+        match size {
+            1 => self.movs_base::<u8>(src_base, db),
+            2 => self.movs_base::<u16>(src_base, db),
+            _ => self.movs_base::<u32>(src_base, db),
+        }
     }
 
     fn movs<S: StringInt>(&mut self, segment: u16) {
