@@ -34,6 +34,9 @@ mod args;
 pub(crate) mod check;
 #[path = "llvm_div.rs"]
 mod division;
+#[path = "llvm_entries.rs"]
+mod entries;
+pub use entries::handed;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_predicate.rs"]
@@ -297,6 +300,8 @@ struct Links<'a> {
     depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     dispatch: Option<u32>,
     foreign_entry: bool,
+    /// The function whose entry switch lists its kept entries only.
+    narrow: Option<&'a entries::Narrow<'a>>,
     caller: Option<&'a Region>,
     sites: Option<&'a indirect::Sites<'a>>,
     profiled: Option<&'a HashMap<u32, String>>,
@@ -306,6 +311,8 @@ struct Links<'a> {
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
+    /// `Indirect::returns_flags`.
+    returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     /// The text is for wasm alone (`Indirect::wasm`).
@@ -407,6 +414,8 @@ struct Lx<'a> {
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
+    /// Something may read the flags this function returns with.
+    returns_flags: bool,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -1375,7 +1384,9 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if self.guarded_return
+        if x.kind == EXIT_RET && !self.returns_flags {
+            self.commit_masked(&x.state, !(1 << P_FLAGS));
+        } else if self.guarded_return
             && x.kind == EXIT_RET
             && (merged
                 || !matches!(
@@ -3639,7 +3650,7 @@ pub fn module_tc_linked(
     let links = Links {
         dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
         foreign_entry: plan.foreign_entry(r.pc),
-
+        narrow: None,
         depths: plan.depths,
         reusable: &reusable,
         caller: (!counted).then_some(r),
@@ -3652,15 +3663,39 @@ pub fn module_tc_linked(
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         wasm: plan.wasm,
+        returns_flags: plan.returns_flags.as_ref(),
     };
     let emit = |native| {
-        let ll = module_tc_inner(&regions, resolve, native, &regions[1..], links);
+        let mut enter = plan.entries_of(r);
+        let ll = loop {
+            let narrow = enter.as_ref().map(|enter| entries::Narrow {
+                pc: r.pc,
+                enter,
+                cases: Default::default(),
+            });
+            let links = Links {
+                narrow: narrow.as_ref(),
+                ..links
+            };
+            let ll = module_tc_inner(&regions, resolve, native, &regions[1..], links);
+            let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
+            match &mut enter {
+                Some(enter) if !more.is_empty() => enter.extend(more),
+                _ => break ll,
+            }
+        };
         #[cfg(test)]
         {
             crate::tests_tcgeneric::written(native, &ll);
             if !native && !links.wasm {
+                let narrow = enter.as_ref().map(|enter| entries::Narrow {
+                    pc: r.pc,
+                    enter,
+                    cases: Default::default(),
+                });
                 let links = Links {
                     wasm: true,
+                    narrow: narrow.as_ref(),
                     ..links
                 };
                 let wasm = module_tc_inner(&regions, resolve, false, &regions[1..], links);
@@ -3752,6 +3787,7 @@ fn module_tc_inner(
             Links {
                 dead_returns: links.dead_returns,
                 wasm: links.wasm,
+                returns_flags: links.returns_flags,
                 ..Links::default()
             },
         );
@@ -4793,6 +4829,7 @@ fn emit_with<'a>(
         // the actual switch. Leave the full search to trampoline resumes.
         // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
+        let narrow = links.narrow.filter(|n| n.pc == r.pc);
         let dispatch = if (split_xmm || big_switch) && depth_at(r.pc).unwrap_or(0) == 0 {
             let _ = writeln!(
                 entry,
@@ -4808,9 +4845,18 @@ fn emit_with<'a>(
         } else {
             "entry"
         };
+        // With their places in the whole list.
+        let entries: Vec<(usize, u32, B)> = match narrow {
+            Some(n) => n.select(r, entries, out),
+            None => {
+                let first = r.entries.len() - entries.len();
+                let all = entries.iter().enumerate();
+                all.map(|(i, &(pc, b))| (first + i, pc, b)).collect()
+            }
+        };
         let cases: Vec<String> = entries
             .iter()
-            .map(|&(pc, b)| {
+            .map(|&(_, pc, b)| {
                 let prefix = if depth_at(pc).unwrap_or(0) > 0 {
                     "take"
                 } else {
@@ -4832,18 +4878,18 @@ fn emit_with<'a>(
             && !r.split
             && matches!(mode, EntryMode::Normal)
             && entries.len() >= 4
-            && entries[0] == (r.pc, 0)
+            && entries[0] == (0, r.pc, 0)
             && !leaves.iter().any(|l| l.pc == r.pc)
         {
             entry.push_str(", !prof !{!\"branch_weights\", i32 1");
-            for i in 0..entries.len() {
+            for &(i, ..) in &entries {
                 let weight = if i == 0 { 2000 } else { 1 };
                 let _ = write!(entry, ", i32 {weight}");
             }
             entry.push('}');
         }
         entry.push('\n');
-        for &(pc, b) in entries {
+        for &(_, pc, b) in &entries {
             let mut dispatch = dispatch.to_owned();
             if let Some(d @ 1..) = depth_at(pc) {
                 dispatch = format!("take{b}");
@@ -5046,6 +5092,10 @@ fn emit_with<'a>(
             fast_call: calls.get(bi).copied().flatten(),
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
+            // A private register frame and a returned value are the caller's to interpret.
+            returns_flags: guarded_regs
+                || values.is_some()
+                || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)
                 || guarded_sites.get(bi) == Some(&true),

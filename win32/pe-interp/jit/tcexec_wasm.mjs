@@ -455,8 +455,24 @@ function selfTest() {
   for (const e of PLATFORM) assert.ok(e.issue > 0 && e.ops.every((o) => OPS.includes(o)), e.name);
   console.log('tcexec_wasm.mjs: self-test ok');
 }
+
+/// Builtins called at the depth bound and with an interrupt requested, by the runner's runtime
+/// (tcexec-wasm/src/bound.rs; issue 3048), in a runner of its own.
+function boundTest() {
+  const r = newRunner();
+  let n;
+  try {
+    n = r.X.tcx_bound();
+  } catch (e) {
+    console.log(`tcexec_wasm.mjs: a builtin at the depth bound: ${e.message}; ${text(r, r.X.tcx_panic())}`);
+    process.exit(1);
+  }
+  assert.equal(n, 12);
+  console.log(`tcexec_wasm.mjs: builtins at the depth bound ok (${n} cases)`);
+}
 if (opts['self-test']) {
   selfTest();
+  boundTest();
   process.exit(0);
 }
 

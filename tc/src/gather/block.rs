@@ -284,6 +284,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.state.consts.insert(full(dest), addr);
                 // An address of code taken RIP-relative: a callback, a thread procedure.
                 if self.traverse.module.code_memory().contains(&(addr as u32)) {
+                    self.traverse.taken.name(addr as u32);
                     self.traverse.queue.add_candidate(addr as u32);
                 }
             }
@@ -588,6 +589,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
                 let target = self.traverse.mem.read::<u32>(addr);
                 if self.traverse.module.code_memory().contains(&target) {
+                    self.traverse.taken.store(addr, target);
                     self.traverse.queue.add_candidate(target);
                 }
                 log::warn!("{ip} {instr}  ; indirect via memory");

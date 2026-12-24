@@ -1026,6 +1026,30 @@ impl CodeGen<'_> {
                 self.gen_ir_wrapper(f, part, false);
             }
         }
+        let kept = self.kept.as_ref();
+        plan.kept = kept.map(|k| {
+            let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
+            part.funcs.iter().map(list).collect()
+        });
+        if let Some(marks) = self.returns_flags.take() {
+            plan.return_flags(marks);
+        }
+        // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
+        // not when a player gets there.
+        let gaps = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let need = |pc: u32| {
+            if let Some(Err(e)) = kept.map(|k| k.need(part, pc)) {
+                gaps.borrow_mut().insert(e);
+            }
+        };
+        if let Some(k) = kept {
+            for r in &ir.regions {
+                let cases = r.entries.iter().map(|e| e.0).collect();
+                if let Err(e) = k.need_all(r.pc, &cases) {
+                    gaps.borrow_mut().insert(e);
+                }
+            }
+        }
         let cold = &self.cold;
         let called = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let resolve = |t: u32| -> Option<String> {
@@ -1033,6 +1057,7 @@ impl CodeGen<'_> {
             if cold.contains(&o) {
                 return None;
             }
+            need(t);
             called.borrow_mut().insert(o);
             Some(format!("tcc_{o:x}"))
         };
@@ -1040,8 +1065,14 @@ impl CodeGen<'_> {
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
+            llvm::handed(&ll).into_iter().for_each(need);
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
+        }
+        let gaps = gaps.into_inner();
+        if !gaps.is_empty() {
+            let list: Vec<String> = gaps.into_iter().collect();
+            anyhow::bail!("{}", list.join("\n"));
         }
         // Stale modules: functions no longer lowered, and the per-part era's part_NNN.ll.
         if let Ok(rd) = std::fs::read_dir(&dir) {
