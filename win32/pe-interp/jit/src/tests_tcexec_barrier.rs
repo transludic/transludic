@@ -841,17 +841,8 @@ fn a_wait_with_an_inlined_leaf_ends() {
     let turns = |w: &LeafWait| w.heads.0 != Head::Barrier;
     let all = leaf_waits();
     if let Some(n) = std::env::var_os(CONTROL) {
-        // Whatever happens, no child stays.
-        std::thread::spawn(|| {
-            std::thread::sleep(LIMIT);
-            std::process::exit(3);
-        });
         let w = &all[n.to_str().unwrap().parse::<usize>().unwrap()];
-        let m = load(&w.module(w.without()), &stubs, name, &[CODE]).unwrap();
-        let watched = std::time::Duration::from_secs(2);
-        let ended = ends(&m, runtime::tcir::enter, turns(w), watched);
-        println!("{CONTROL} {}", if ended { "ended" } else { "waiting" });
-        std::process::exit(0);
+        watched(CONTROL, &w.module(w.without()), &stubs, turns(w));
     }
     for w in &all {
         let ll = w.module(w.heads);
@@ -887,19 +878,105 @@ fn a_wait_with_an_inlined_leaf_ends() {
     };
     assert!(ends(&m, runtime::tcir::call_leaf, true, LIMIT), "call_leaf");
     for (n, w) in all.iter().enumerate() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--nocapture"])
-            .env(CONTROL, n.to_string())
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains(&format!("{CONTROL} waiting")),
-            "{}: the control: {}\n{text}\n{}",
-            w.what,
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        goes_on(name, CONTROL, n, w.what);
+    }
+}
+
+/// A control's child, which env var `control` asks for: whether the wait in `ll` ends in the two
+/// seconds it is watched for.
+fn watched(control: &str, ll: &str, stubs: &str, turns: bool) -> ! {
+    // Whatever happens, no child stays.
+    std::thread::spawn(|| {
+        std::thread::sleep(LIMIT);
+        std::process::exit(3);
+    });
+    let m = load(ll, stubs, control, &[CODE]).unwrap();
+    let watched = std::time::Duration::from_secs(2);
+    let ended = ends(&m, runtime::tcir::enter, turns, watched);
+    println!("{control} {}", if ended { "ended" } else { "waiting" });
+    std::process::exit(0);
+}
+
+/// Runs control `n` of test `name` in a child (`watched`): it must not end.
+fn goes_on(name: &str, control: &str, n: usize, what: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--nocapture"])
+        .env(control, n.to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("{control} waiting")),
+        "{what}: the control: {}\n{text}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A wait in the middle of a block of tc's that runs on past a call (deusex-web issue 3037; tc's
+/// tests_looplist.rs hidden_loop): `mov [DATA+4],1; call LEAF; again: cmp [DATA],0; je again`,
+/// then `ret`. tc has a block at `again` too, which stops before the `je`, so only the front
+/// end's blocks show the loop. With what tc puts at its head (func.rs pieces) it ends on another
+/// thread's write, in both modes; the controls, with nothing there, don't.
+#[test]
+fn a_wait_behind_a_call_in_a_block_ends() {
+    const CONTROL: &str = "TCX_HIDDEN_WAIT_CONTROL";
+    let name = "a_wait_behind_a_call_in_a_block_ends";
+    let _serial = crate::tests_exec::serial();
+    let body = b(|a| {
+        let mut again = a.create_label();
+        a.mov(dword_ptr(DATA + 4), 1)?;
+        a.call(LEAF as u64)?;
+        a.set_label(&mut again)?;
+        a.cmp(dword_ptr(DATA), 0)?;
+        a.je(again)?;
+        a.ret()
+    });
+    let code: Vec<iced_x86::Instruction> = blocks_of(&assemble(&body, CODE, name), CODE, &[])
+        .into_iter()
+        .flat_map(|(_, v)| v)
+        .collect();
+    let [_, call, cmp, je, ret] = code[..] else {
+        panic!("{code:?}")
+    };
+    let again = call.next_ip32();
+    assert_eq!((cmp.ip32(), je.near_branch32()), (again, again));
+    let blocks = [
+        (CODE, &code[..4]),
+        (again, &code[2..3]),
+        (ret.ip32(), &code[4..]),
+    ];
+    let leaf = lowered_with(&b(|a| a.ret()), LEAF, Head::Bare);
+    let module = |head: Head| {
+        let f = front::tcfn::form(CODE, &blocks).unwrap();
+        let f = match head {
+            Head::Bare => f,
+            Head::Barrier => f.with_barriers(HashSet::from([again])),
+            head => f.with_spins(HashMap::from([(again, head == Head::Every)])),
+        };
+        let mut r = front::tcfn::lower(&f).0;
+        // Entered in the loop, the stack could be anywhere (`polls_apart`).
+        r.entries.retain(|e| e.0 == CODE);
+        let leaves = HashMap::from([(LEAF, &leaf)]);
+        let callee = |pc: u32| Some(format!("tcc_{pc:x}"));
+        llvm::module_tc_linked(&r, &leaves, &callee, &Default::default()).0
+    };
+    let stubs = stubs(&BTreeSet::from([LEAF]));
+    let modes = [
+        ("turns", Head::Counted, true),
+        ("parallel", Head::Barrier, false),
+    ];
+    if let Some(n) = std::env::var_os(CONTROL) {
+        let turns = modes[n.to_str().unwrap().parse::<usize>().unwrap()].2;
+        watched(CONTROL, &module(Head::Bare), &stubs, turns);
+    }
+    for (n, &(what, head, turns)) in modes.iter().enumerate() {
+        let Some(m) = load(&module(head), &stubs, name, &[CODE]) else {
+            return;
+        };
+        let ended = ends(&m, runtime::tcir::enter, turns, LIMIT);
+        assert!(ended, "{what}: never ended");
+        goes_on(name, CONTROL, n, what);
     }
 }
 

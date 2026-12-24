@@ -37,7 +37,7 @@
 //! with different values the place holds either (`meet`). A way that is shown to end is taken
 //! out, and what is left is judged again (`waits`).
 
-use super::func::{Func, Partition, edges, instrs, near_target};
+use super::func::{Func, Partition, edges, near_target, pieces};
 use crate::Block;
 use iced_x86::{
     ConditionCode, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
@@ -318,9 +318,8 @@ pub(super) enum Loose {
 /// One function's loops, judged one at a time (`waits`).
 pub(super) struct Waits<'a> {
     module: &'a crate::Module,
-    f: &'a Func,
+    code: BTreeMap<u32, &'a [crate::Instr]>,
     part: &'a Partition,
-    blocks: &'a HashMap<u32, Block>,
     info: InstructionInfoFactory,
     /// Whether ebp holds the frame (ebp_is_frame), once asked for.
     frame: Option<bool>,
@@ -368,15 +367,14 @@ fn back(edges: &BTreeSet<Edge>) -> BTreeMap<u32, Vec<u32>> {
 impl<'a> Waits<'a> {
     pub(super) fn new(
         module: &'a crate::Module,
-        f: &'a Func,
+        f: &Func,
         part: &'a Partition,
         blocks: &'a HashMap<u32, Block>,
     ) -> Waits<'a> {
         Waits {
             module,
-            f,
+            code: pieces(f, blocks),
             part,
-            blocks,
             info: InstructionInfoFactory::new(),
             frame: None,
             ids: Ids::default(),
@@ -386,7 +384,7 @@ impl<'a> Waits<'a> {
     }
 
     fn code(&self, b: u32) -> &'a [crate::Instr] {
-        self.blocks.get(&b).and_then(instrs).unwrap_or(&[])
+        self.code.get(&b).copied().unwrap_or(&[])
     }
 
     fn next(&self, b: u32) -> Vec<u32> {
@@ -413,11 +411,8 @@ impl<'a> Waits<'a> {
             Register::ESP => true,
             Register::EBP => {
                 if self.frame.is_none() {
-                    let blocks = self.f.blocks.iter();
-                    let code: Vec<&Instruction> = blocks
-                        .flat_map(|&b| self.code(b))
-                        .map(|i| &i.iced)
-                        .collect();
+                    let code = self.code.values().flat_map(|is| is.iter());
+                    let code: Vec<&Instruction> = code.map(|i| &i.iced).collect();
                     self.frame = Some(ebp_is_frame(&mut self.info, &code));
                 }
                 self.frame == Some(true)
@@ -479,7 +474,7 @@ impl<'a> Waits<'a> {
         let mut seen = BTreeSet::new();
         let mut todo = vec![head];
         while let Some(b) = todo.pop() {
-            if b < head || !seen.insert(b) || !self.f.blocks.contains(&b) || !self.quiet(b) {
+            if b < head || !seen.insert(b) || !self.code.contains_key(&b) || !self.quiet(b) {
                 continue;
             }
             for t in self.next(b) {
