@@ -300,6 +300,100 @@ fn tc_ops2_flags_image() {
     );
 }
 
+/// pushfd/popfd and pushfw/popfw architectural bit masking (Intel SDM vol. 2B):
+/// bit 1 is forced to 1, reserved bits (3, 5, 15, 22..31) and VM/RF are cleared on push,
+/// and privileged bits (IF, IOPL, VM, VIF, VIP) are preserved on popfd/popfw.
+#[test]
+fn tc_ops2_eflags_masking() {
+    run(
+        "tc_ops2_eflags_masking",
+        vec![
+            case("popfd 0 and -1, pushfd", |a| {
+                a.push(0)?;
+                a.popfd()?;
+                a.pushfd()?;
+                a.pop(eax)?;
+                a.push(-1)?;
+                a.popfd()?;
+                a.pushfd()?;
+                a.pop(ebx)?;
+                a.cld()?;
+                a.ret()
+            }),
+            case("popfw 0 and 0xffff, pushfw", |a| {
+                a.push(0x0020_0000)?; // ID=1
+                a.popfd()?;
+                a.db(&[0x66, 0x6a, 0x00, 0x66, 0x9d, 0x66, 0x9c, 0x66, 0x58])?; // pushw 0; popfw; pushfw; pop ax
+                a.db(&[0x66, 0x6a, 0xff, 0x66, 0x9d, 0x66, 0x9c, 0x66, 0x5b])?; // pushw -1; popfw; pushfw; pop bx
+                a.pushfd()?;
+                a.pop(ecx)?;
+                a.cld()?;
+                a.ret()
+            }),
+        ],
+        |k, ctx| {
+            // Seed privileged bits (IF / IOPL) on alternating runs to verify preservation.
+            let priv_bits = if k & 1 != 0 {
+                runtime::Flags::IF_BIT | (3 << 12)
+            } else {
+                0
+            };
+            ctx.cpu.flags = runtime::Flags::from_bits_retain(priv_bits);
+        },
+        |name, _p, c| {
+            let mut bad = Vec::new();
+            match name {
+                "popfd 0 and -1, pushfd" => {
+                    want(&mut bad, "popfd 0 bit1", c.regs[0] & 2, 2);
+                    want(
+                        &mut bad,
+                        "popfd 0 clear",
+                        c.regs[0] & runtime::Flags::PUSH_CLEAR,
+                        0,
+                    );
+                    want(
+                        &mut bad,
+                        "popfd -1 clear",
+                        c.regs[3] & runtime::Flags::PUSH_CLEAR,
+                        0,
+                    );
+                    want(
+                        &mut bad,
+                        "popfd -1 user+bit1",
+                        c.regs[3] & (runtime::Flags::POPFD_USER | runtime::Flags::FIXED_1),
+                        runtime::Flags::POPFD_USER | runtime::Flags::FIXED_1,
+                    );
+                    // IF and IOPL unchanged between popfd 0 and popfd -1.
+                    want(
+                        &mut bad,
+                        "IF+IOPL preserved",
+                        c.regs[0] & 0x3200,
+                        c.regs[3] & 0x3200,
+                    );
+                }
+                "popfw 0 and 0xffff, pushfw" => {
+                    want(&mut bad, "popfw 0 bit1", c.regs[0] & 2, 2);
+                    want(
+                        &mut bad,
+                        "popfw 0 clear",
+                        c.regs[0] & (runtime::Flags::PUSH_CLEAR & 0xffff),
+                        0,
+                    );
+                    want(
+                        &mut bad,
+                        "popfw -1 user+bit1",
+                        c.regs[3] & (runtime::Flags::POPF_USER | runtime::Flags::FIXED_1),
+                        runtime::Flags::POPF_USER | runtime::Flags::FIXED_1,
+                    );
+                    want(&mut bad, "popfw keeps ID", c.regs[1] & ID, ID);
+                }
+                _ => {}
+            }
+            bad
+        },
+    );
+}
+
 // ---- push and pop of the segment registers (SDM).
 
 /// push cs, ss, ds, es, fs, gs, each over a dword of ones, then pop es, ds, fs, gs, ss from

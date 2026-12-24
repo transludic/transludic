@@ -961,3 +961,54 @@ fn bcd_sequences_after_arithmetic() {
         assert_eq!(ctx.cpu.regs.get_al(), HEX[n as usize], "nibble {n}");
     }
 }
+
+#[test]
+fn pushf_popf_bit1_and_masking() {
+    use crate::Flags;
+    let _serial = serial();
+
+    // Fresh flags = 0: pushfd; pop eax; pushf; pop bx; ret
+    let mut ctx = context(&[0x9c, 0x58, 0x66, 0x9c, 0x66, 0x5b, 0xc3]);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.eax & Flags::FIXED_1, Flags::FIXED_1);
+    assert_eq!(ctx.cpu.regs.eax & Flags::PUSH_CLEAR, 0);
+    assert_eq!(
+        ctx.cpu.regs.ebx as u16 & Flags::FIXED_1 as u16,
+        Flags::FIXED_1 as u16
+    );
+    assert_eq!(ctx.cpu.regs.ebx as u16 & (Flags::PUSH_CLEAR as u16), 0);
+
+    // VM (1<<17) and RF (1<<16) and reserved bits are cleared in pushed image:
+    // pushfd; pop eax; ret
+    let mut ctx = context(&[0x9c, 0x58, 0xc3]);
+    ctx.cpu.flags = Flags::from_bits_retain(0xFFFF_FFFF);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.eax & Flags::PUSH_CLEAR, 0);
+    assert_eq!(ctx.cpu.regs.eax & Flags::FIXED_1, Flags::FIXED_1);
+
+    // push 0; popfd; pushfd; pop eax; push -1; popfd; pushfd; pop ebx; ret
+    let mut ctx = context(&[
+        0x6a, 0x00, 0x9d, 0x9c, 0x58, // push 0; popfd; pushfd; pop eax
+        0x6a, 0xff, 0x9d, 0x9c, 0x5b, // push -1; popfd; pushfd; pop ebx
+        0xc3,
+    ]);
+    ctx.cpu.flags = Flags::from_bits_retain(3 << 12); // IOPL = 3
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.eax & Flags::FIXED_1, Flags::FIXED_1);
+    assert_eq!(ctx.cpu.regs.eax & Flags::PUSH_CLEAR, 0);
+    assert_eq!(
+        ctx.cpu.regs.eax & Flags::IOPL_MASK,
+        3 << 12,
+        "IOPL preserved on popfd 0"
+    );
+    assert_eq!(ctx.cpu.regs.ebx & Flags::PUSH_CLEAR, 0);
+    assert_eq!(
+        ctx.cpu.regs.ebx & (Flags::POPFD_USER | Flags::FIXED_1),
+        Flags::POPFD_USER | Flags::FIXED_1
+    );
+    assert_eq!(
+        ctx.cpu.regs.ebx & Flags::IOPL_MASK,
+        3 << 12,
+        "IOPL preserved on popfd -1"
+    );
+}

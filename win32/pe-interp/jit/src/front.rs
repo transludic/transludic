@@ -6160,40 +6160,51 @@ impl<'a> Fe<'a> {
                 let v = self.c(if r.size() == 2 { 0x0033 } else { 0x8001_0033 });
                 self.set_reg(r, v);
             }
-            // The flags word as the interpreter keeps it pushed, and popped back whole (runtime
-            // interp_isa.rs Pushfd, Popfd; Rust mode's ctx.cpu.flags.bits()). pushfw (66 9c)
-            // pushes its low half, a word (Intel SDM vol. 2B PUSHF). Not in a DOS program,
-            // whose IF is runtime::dos's: tc keeps those in Rust mode.
+            // pushf(d): bit 1 forced to 1, reserved bits and VM/RF cleared (Intel SDM vol. 2B
+            // PUSHF/PUSHFD). pushfw (66 9c) pushes the low 16 bits. Not in a DOS program, whose
+            // IF is runtime::dos's (front_dos.rs).
             Pushf | Pushfd => {
                 let n = if m == Pushf { 2 } else { 4 };
                 let f = self.cur_flags();
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
+                let img = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
+                let img = self.binc(Bin::And, img, !runtime::Flags::PUSH_CLEAR);
                 let esp = self.reg32(Register::ESP);
                 let sp = self.binc(Bin::Sub, esp, n as u32);
-                self.store(n, sp, f);
+                self.store(n, sp, img);
                 self.set_reg32(Register::ESP, sp);
             }
-            // popfw (66 9d): a word into the flags' low half (SDM vol. 2B POPF), which holds
-            // every flag of a pending computation; the upper half stays.
+            // popfw (66 9d): low user flags written, privileged and upper non-reserved bits kept,
+            // reserved bits cleared and bit 1 forced to 1 (SDM vol. 2B POPF, CPL > IOPL).
             Popf => {
                 let esp = self.reg32(Register::ESP);
                 let v = self.load(2, false, esp);
                 let sp = self.binc(Bin::Add, esp, 2);
                 self.set_reg32(Register::ESP, sp);
                 let old = self.old_flags();
-                let kept = self.binc(Bin::And, old, 0xffff_0000);
-                self.flags = Some(self.bin(Bin::Or, kept, v));
+                let kept = self.binc(Bin::And, old, runtime::Flags::POPF_KEEP);
+                let v = self.binc(Bin::And, v, runtime::Flags::POPF_USER);
+                let f = self.bin(Bin::Or, kept, v);
+                let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
+                self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
             }
+            // popfd (9d): user flags written, privileged bits (IF, IOPL, VM, VIF, VIP) kept,
+            // reserved bits and RF cleared and bit 1 forced to 1 (SDM vol. 2B POPFD, CPL > IOPL).
             Popfd => {
                 let esp = self.reg32(Register::ESP);
                 let v = self.load(4, false, esp);
                 let sp = self.binc(Bin::Add, esp, 4);
                 self.set_reg32(Register::ESP, sp);
-                self.flags = Some(v);
+                let old = self.old_flags();
+                let kept = self.binc(Bin::And, old, runtime::Flags::POPFD_KEEP);
+                let v = self.binc(Bin::And, v, runtime::Flags::POPFD_USER);
+                let f = self.bin(Bin::Or, kept, v);
+                let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
+                self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
             }
