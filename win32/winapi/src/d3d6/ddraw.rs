@@ -107,8 +107,13 @@ fn enum_modes(ctx: &mut Context, filter: u32, context: u32, cb: u32, size: u32) 
     heap_free(ctx, desc);
 }
 
-/// QueryInterface of the DirectDraw object (either interface).
+/// QueryInterface of the DirectDraw object (any IDirectDraw* interface).
+// Wine: dlls/ddraw/ddraw.c ddraw7_QueryInterface
 fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+    if riid == 0 {
+        out_ptr(ctx, ppv, 0);
+        return DDERR_INVALIDPARAMS;
+    }
     let want = iid(ctx, riid);
     let (dd1, dd4) = {
         let st = lock();
@@ -116,7 +121,31 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     };
     let out = match want {
         IID_IUNKNOWN | IID_IDIRECTDRAW => dd1,
+        IID_IDIRECTDRAW2 => {
+            let have = lock().ddraw2;
+            if have != 0 {
+                have
+            } else {
+                let p = IDirectDraw4::new(ctx);
+                let mut st = lock();
+                st.ddraw2 = p;
+                st.refs.insert(p, 0);
+                p
+            }
+        }
         IID_IDIRECTDRAW4 => dd4,
+        IID_IDIRECTDRAW7 => {
+            let have = lock().ddraw7;
+            if have != 0 {
+                have
+            } else {
+                let p = IDirectDraw4::new(ctx);
+                let mut st = lock();
+                st.ddraw7 = p;
+                st.refs.insert(p, 0);
+                p
+            }
+        }
         IID_IDIRECT3D3 => {
             let have = lock().d3d3;
             if have != 0 {
@@ -185,10 +214,10 @@ fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u
     DD_OK
 }
 
-/// The DirectDraw object an IDirectDraw or IDirectDraw4 pointer belongs to: `ddraw1` for the
-/// first object's two interfaces, else the pointer (one of `more_ddraws`).
+/// The DirectDraw object an IDirectDraw/2/4/7 pointer belongs to: `ddraw1` for the first
+/// object's interfaces, else the pointer (one of `more_ddraws`).
 fn object_of(st: &State, this: u32) -> u32 {
-    if this != 0 && this == st.ddraw4 {
+    if this != 0 && (this == st.ddraw2 || this == st.ddraw4 || this == st.ddraw7) {
         st.ddraw1
     } else {
         this
@@ -246,8 +275,12 @@ fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
         let mut st = lock();
         let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
         let obj = object_of(&st, this);
-        let gone =
-            left == 0 && (obj != st.ddraw1 || (refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0));
+        let gone = left == 0
+            && (obj != st.ddraw1
+                || (refs(st.ddraw1) == 0
+                    && refs(st.ddraw2) == 0
+                    && refs(st.ddraw4) == 0
+                    && refs(st.ddraw7) == 0));
         if !gone {
             return left;
         }
@@ -556,7 +589,7 @@ pub mod IDirectDraw {
     #[win32_derive::dllexport]
     pub fn CreateSurface(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         surface_desc: u32,
         surface: u32,
         _outer: u32,
@@ -572,6 +605,7 @@ pub mod IDirectDraw {
                 for (k, x) in lock().surfaces.iter_mut() {
                     if *k == s || x.root == s {
                         x.v1 = true;
+                        x.creator_dd = this;
                     }
                 }
                 note_iface(s, IFACE_V1);
@@ -792,6 +826,8 @@ pub mod IDirectDraw4 {
             "RestoreAllSurfaces",
             "TestCooperativeLevel",
             "GetDeviceIdentifier",
+            "StartModeTest",
+            "EvaluateMode",
         ]
     );
 
@@ -869,15 +905,21 @@ pub mod IDirectDraw4 {
     #[win32_derive::dllexport]
     pub fn CreateSurface(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         surface_desc: u32,
         surface: u32,
         _outer: u32,
     ) -> u32 {
         note("IDirectDraw4::CreateSurface");
+        let is_v2 = this != 0 && this == lock().ddraw2;
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
-                note_iface(s, IFACE_V4);
+                for (k, x) in lock().surfaces.iter_mut() {
+                    if *k == s || x.root == s {
+                        x.creator_dd = this;
+                    }
+                }
+                note_iface(s, if is_v2 { IFACE_V1 } else { IFACE_V4 });
                 out_ptr(ctx, surface, s);
                 DD_OK
             }
@@ -901,14 +943,19 @@ pub mod IDirectDraw4 {
     #[win32_derive::dllexport]
     pub fn EnumDisplayModes(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         _flags: u32,
         surface_desc: u32,
         context: u32,
         cb: u32,
     ) -> u32 {
         note("IDirectDraw4::EnumDisplayModes");
-        enum_modes(ctx, surface_desc, context, cb, 124);
+        let size = if this != 0 && this == lock().ddraw2 {
+            108
+        } else {
+            124
+        };
+        enum_modes(ctx, surface_desc, context, cb, size);
         DD_OK
     }
 
@@ -960,13 +1007,16 @@ pub mod IDirectDraw4 {
 
     /// HRESULT (struct IDirectDrawSurface4 **surface)
     #[win32_derive::dllexport]
-    pub fn GetGDISurface(ctx: &mut Context, _this: u32, surface: u32) -> u32 {
+    pub fn GetGDISurface(ctx: &mut Context, this: u32, surface: u32) -> u32 {
         note("IDirectDraw4::GetGDISurface");
-        let p = lock().primary;
+        let (p, is_v2) = {
+            let st = lock();
+            (st.primary, this != 0 && this == st.ddraw2)
+        };
         if p == 0 {
             return DDERR_NOTFOUND;
         }
-        note_iface(p, IFACE_V4);
+        note_iface(p, if is_v2 { IFACE_V1 } else { IFACE_V4 });
         surface_addref(p);
         out_ptr(ctx, surface, p);
         DD_OK
@@ -1110,17 +1160,51 @@ pub mod IDirectDraw4 {
             .write::<[u32; 4]>(identifier + 1048, [0x5448_4553, 0x5553, 0xd3d6, 0x1]);
         DD_OK
     }
+
+    /// HRESULT (SIZE *modes; DWORD count; DWORD flags) — IDirectDraw7 slot 28.
+    // Wine: dlls/ddraw/ddraw.c ddraw7_StartModeTest
+    #[win32_derive::dllexport]
+    pub fn StartModeTest(
+        _ctx: &mut Context,
+        _this: u32,
+        _modes: u32,
+        _count: u32,
+        _flags: u32,
+    ) -> u32 {
+        note("IDirectDraw4::StartModeTest");
+        DDERR_UNSUPPORTED
+    }
+
+    /// HRESULT (DWORD flags; DWORD *timeout) — IDirectDraw7 slot 29.
+    // Wine: dlls/ddraw/ddraw.c ddraw7_EvaluateMode
+    #[win32_derive::dllexport]
+    pub fn EvaluateMode(_ctx: &mut Context, _this: u32, _flags: u32, _timeout: u32) -> u32 {
+        note("IDirectDraw4::EvaluateMode");
+        DDERR_UNSUPPORTED
+    }
 }
 
-/// QueryInterface of a surface: itself (IDirectDrawSurface4 and the older surface interfaces,
-/// whose methods it shares), its IDirect3DTexture2, its IDirectDrawGammaControl.
+/// QueryInterface of a surface: itself (IDirectDrawSurface/2/3/4/7, whose methods it shares),
+/// its IDirect3DTexture2, its IDirectDrawGammaControl.
+// Wine: dlls/ddraw/surface.c ddraw_surface7_QueryInterface
 fn surface_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+    if riid == 0 {
+        out_ptr(ctx, ppv, 0);
+        return DDERR_INVALIDPARAMS;
+    }
     let want = iid(ctx, riid);
     let out = match want {
-        IID_IUNKNOWN | IID_IDIRECTDRAWSURFACE4 | IID_IDIRECTDRAWSURFACE => {
+        IID_IUNKNOWN
+        | IID_IDIRECTDRAWSURFACE
+        | IID_IDIRECTDRAWSURFACE2
+        | IID_IDIRECTDRAWSURFACE3
+        | IID_IDIRECTDRAWSURFACE4
+        | IID_IDIRECTDRAWSURFACE7 => {
             match want {
-                IID_IDIRECTDRAWSURFACE => note_iface(this, IFACE_V1),
-                IID_IDIRECTDRAWSURFACE4 => note_iface(this, IFACE_V4),
+                IID_IDIRECTDRAWSURFACE | IID_IDIRECTDRAWSURFACE2 | IID_IDIRECTDRAWSURFACE3 => {
+                    note_iface(this, IFACE_V1)
+                }
+                IID_IDIRECTDRAWSURFACE4 | IID_IDIRECTDRAWSURFACE7 => note_iface(this, IFACE_V4),
                 _ => {}
             }
             surface_addref(this);
@@ -1241,6 +1325,10 @@ pub mod IDirectDrawSurface4 {
             "FreePrivateData",
             "GetUniquenessValue",
             "ChangeUniquenessValue",
+            "SetPriority",
+            "GetPriority",
+            "SetLOD",
+            "GetLOD",
         ]
     );
 
@@ -1853,10 +1941,17 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (void **ddraw)
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetDDInterface
     #[win32_derive::dllexport]
-    pub fn GetDDInterface(ctx: &mut Context, _this: u32, ddraw: u32) -> u32 {
+    pub fn GetDDInterface(ctx: &mut Context, this: u32, ddraw: u32) -> u32 {
         note("IDirectDrawSurface4::GetDDInterface");
-        let dd = lock().ddraw4;
+        if ddraw == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let dd = surf(this)
+            .map(|s| s.creator_dd)
+            .filter(|&d| d != 0)
+            .unwrap_or_else(|| lock().ddraw4);
         obj_addref(dd);
         out_ptr(ctx, ddraw, dd);
         DD_OK
@@ -1929,6 +2024,46 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn ChangeUniquenessValue(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectDrawSurface4::ChangeUniquenessValue");
+        DD_OK
+    }
+
+    /// HRESULT (DWORD dwPriority) — IDirectDrawSurface7 slot 45.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPriority
+    #[win32_derive::dllexport]
+    pub fn SetPriority(_ctx: &mut Context, _this: u32, _priority: u32) -> u32 {
+        note("IDirectDrawSurface4::SetPriority");
+        DD_OK
+    }
+
+    /// HRESULT (LPDWORD lpdwPriority) — IDirectDrawSurface7 slot 46.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetPriority
+    #[win32_derive::dllexport]
+    pub fn GetPriority(ctx: &mut Context, _this: u32, priority: u32) -> u32 {
+        note("IDirectDrawSurface4::GetPriority");
+        if priority == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        out_ptr(ctx, priority, 0);
+        DD_OK
+    }
+
+    /// HRESULT (DWORD dwMaxLOD) — IDirectDrawSurface7 slot 47.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetLOD
+    #[win32_derive::dllexport]
+    pub fn SetLOD(_ctx: &mut Context, _this: u32, _lod: u32) -> u32 {
+        note("IDirectDrawSurface4::SetLOD");
+        DD_OK
+    }
+
+    /// HRESULT (LPDWORD lpdwMaxLOD) — IDirectDrawSurface7 slot 48.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetLOD
+    #[win32_derive::dllexport]
+    pub fn GetLOD(ctx: &mut Context, _this: u32, lod: u32) -> u32 {
+        note("IDirectDrawSurface4::GetLOD");
+        if lod == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        out_ptr(ctx, lod, 0);
         DD_OK
     }
 }

@@ -75,6 +75,8 @@ mod tests_mip_sublevel_caps;
 #[cfg(test)]
 mod tests_process_vertices;
 #[cfg(test)]
+mod tests_qi_versions;
+#[cfg(test)]
 mod tests_texture_load;
 #[cfg(test)]
 mod tests_viewport_get;
@@ -257,6 +259,8 @@ pub struct Surf {
     /// Made by IDirectDraw::CreateSurface (Wine's surface version 1): such surfaces are the
     /// ones AddAttachedSurface would link into a flipping chain by hand.
     pub v1: bool,
+    /// The DirectDraw interface pointer that created this surface (for GetDDInterface).
+    pub creator_dd: u32,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
@@ -325,10 +329,12 @@ pub struct Vb {
 
 #[derive(Default)]
 pub struct State {
-    /// IDirectDraw, IDirectDraw4, IDirect3D3 and IDirect3DDevice3 interface pointers (one
-    /// DirectDraw object; 0 until made), and the references held on each.
+    /// IDirectDraw, IDirectDraw2, IDirectDraw4, IDirectDraw7, IDirect3D3 and IDirect3DDevice3
+    /// interface pointers (one DirectDraw object; 0 until made), and the references held on each.
     pub ddraw1: u32,
+    pub ddraw2: u32,
     pub ddraw4: u32,
+    pub ddraw7: u32,
     pub d3d3: u32,
     pub device: u32,
     /// The surface interface the device renders to, holding a reference on it (Wine:
@@ -566,8 +572,12 @@ pub const IID_IUNKNOWN: u32 = 0x0000_0000;
 pub const IID_IDIRECTDRAW: u32 = 0x6c14_db80;
 pub const IID_IDIRECTDRAW2: u32 = 0xb3a6_f3e0;
 pub const IID_IDIRECTDRAW4: u32 = 0x9c59_509a;
+pub const IID_IDIRECTDRAW7: u32 = 0x15e6_5ec0;
 pub const IID_IDIRECTDRAWSURFACE: u32 = 0x6c14_db81;
+pub const IID_IDIRECTDRAWSURFACE2: u32 = 0x5780_5885;
+pub const IID_IDIRECTDRAWSURFACE3: u32 = 0xda04_4e00;
 pub const IID_IDIRECTDRAWSURFACE4: u32 = 0x0b2b_8630;
+pub const IID_IDIRECTDRAWSURFACE7: u32 = 0x0667_5a80;
 pub const IID_IDIRECTDRAWGAMMACONTROL: u32 = 0x69c1_1c3e;
 pub const IID_IDIRECT3D3: u32 = 0xbb22_3240;
 pub const IID_IDIRECT3DTEXTURE2: u32 = 0x9328_1502;
@@ -2164,11 +2174,15 @@ pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: 
     DD_OK
 }
 
-/// Whether the first DirectDraw object is alive: a reference on either of its interfaces.
+/// Whether the first DirectDraw object is alive: a reference on any of its interfaces.
 fn ddraw_alive() -> bool {
     let st = lock();
     let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
-    st.ddraw1 != 0 && (refs(st.ddraw1) != 0 || refs(st.ddraw4) != 0)
+    st.ddraw1 != 0
+        && (refs(st.ddraw1) != 0
+            || refs(st.ddraw2) != 0
+            || refs(st.ddraw4) != 0
+            || refs(st.ddraw7) != 0)
 }
 
 /// The DirectDraw object's IDirectDraw interface (made on first use, with its IDirectDraw4).
