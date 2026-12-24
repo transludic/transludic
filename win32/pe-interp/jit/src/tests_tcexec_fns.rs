@@ -289,6 +289,8 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
 
 pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
     crate::tests_tcexec_callargs::check(name, modules);
+    crate::tests_tcgeneric::check_loaded(name, modules);
+    crate::tests_tcwasm::loaded(name, modules, entries);
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -941,12 +943,19 @@ pub(crate) fn check_target(
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let mut ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
+    // What wasm32 and aarch64 compile for these functions: the generic module.
+    if native_sse {
+        let generic = llvm::module_tc_target(&refs, &resolve, exact, false);
+        crate::tests_tcgeneric::check_generic(name, &generic);
+        crate::tests_tcwasm::instead(generic);
+    }
     // Every precision-control test in every module a test compiles reads the runtime's PC force
     // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
     crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
     // Every test of the scheduler's mode sends parallel guests to the copy that keeps each access.
     crate::tests_tcexec_parallel::sites(&ll);
     inspect(&mut ll);
+    crate::tests_tcgeneric::expect_native(native_sse);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return;
     };
@@ -986,6 +995,7 @@ pub(crate) fn check_target(
             unsafe { *m.count = [0; 4] };
             // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
             unsafe { *m.pc_force = runtime::x87_pc_force() };
+            let wasm = crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first);
             STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
@@ -1011,13 +1021,15 @@ pub(crate) fn check_target(
                         ),
                     };
                     assert_eq!(got, want, "{}, run {k}: trap vs the interpreter", f.name);
-                    let bad = diff(&c, &out(&ctx, at), ARITH);
+                    let i = out(&ctx, at);
+                    let bad = diff(&c, &i, ARITH);
                     assert!(
                         bad.is_empty(),
                         "{}, run {k}: at the trap: {}",
                         f.name,
                         bad.join("; ")
                     );
+                    wasm.trap(&got, &c, &i, ARITH);
                     left += 1;
                     continue;
                 }
@@ -1101,6 +1113,7 @@ pub(crate) fn check_target(
                 f.name,
                 bad.join("; ")
             );
+            wasm.end(x, called, (&c, &i), ARITH, STEPS.get());
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
         if let Some((_, n)) = &f.site {
