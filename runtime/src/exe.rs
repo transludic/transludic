@@ -58,6 +58,22 @@ pub fn take_data_imports() -> Vec<(u32, &'static str, &'static str)> {
     std::mem::take(&mut *DATA_IMPORTS.lock().unwrap())
 }
 
+/// Set by `no_sse`.
+pub(crate) static NO_SSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A module's init (generated, tc gen_init): the program was translated without tc --sse, so
+/// cpuid shows it a processor without SSE. The x64 feature alone doesn't say: a program that
+/// imports variables (DATA_IMPORTS) has it too.
+pub fn no_sse() {
+    NO_SSE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the processor shown to the compiled code has SSE.
+#[cfg(feature = "interp")]
+pub(crate) fn has_sse() -> bool {
+    cfg!(feature = "x64") && !NO_SSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Modules whose image isn't in the program's binary (on the web, build-wasm.sh `split_image`:
 /// a DLL the program loads only sometimes, whose image would weigh on every download): their
 /// init reserves the mappings but copies nothing, and registers here which sections the image

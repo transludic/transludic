@@ -891,12 +891,11 @@ pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<(HashMap<u3
 }
 
 /// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
-/// untranslated (no tc --sse in 32-bit code). x87, MMX (Rust mode's codegen/mmx.rs, always)
-/// and translated SSE are lowered (llvm.rs vec_copy: a tc function's locals).
+/// untranslated (no tc --sse in 32-bit code), ldmxcsr and the like without an XMM operand too.
+/// x87, MMX (Rust mode's codegen/mmx.rs, always) and translated SSE are lowered (llvm.rs
+/// vec_copy: a tc function's locals).
 pub(super) fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
-    (0..i.op_count()).any(|k| {
-        i.op_kind(k) == iced_x86::OpKind::Register && i.op_register(k).is_xmm() && !super::sse()
-    })
+    !super::sse() && crate::steppable::is_sse(i)
 }
 
 /// Why `i` isn't lowered though the front end could: no executed test, or the JIT's only.

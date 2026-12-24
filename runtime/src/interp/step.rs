@@ -101,10 +101,10 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         }
         _ => {}
     }
-    // Without XMM registers the processor shown has no SSE: an invalid opcode there.
-    #[cfg(not(feature = "x64"))]
-    if isa::takes_xmm(i) {
-        return Did::Left(TrapGo::Unwind(isa::illegal(ctx, i, isa::NO_SSE)));
+    // Where the processor shown has no SSE, an invalid opcode.
+    if super::steppable::is_sse(i) && !crate::exe::has_sse() {
+        let why = "SSE in a program translated without tc --sse, whose cpuid shows none";
+        return Did::Left(TrapGo::Unwind(isa::illegal(ctx, i, why)));
     }
     if !super::can_step(i) {
         isa::unimplemented(
@@ -139,12 +139,12 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         Flow::Jump(t) if is_divide(i) => Did::Left(TrapGo::Unwind(t)),
         Flow::Jump(t) => Did::On(t),
         // As the interpreter's own calls: the return address pushed, the callee dispatched. One
-        // that comes back elsewhere (an exception unwinding, a longjmp, an entry refused at the
+        // that doesn't come back (an exception unwinding, a longjmp, an entry refused at the
         // depth bound) takes the compiled function out with it.
         Flow::Call(t) => {
             ctx.push32(next);
             let r = ctx.dispatch(t);
-            if r == next {
+            if super::came_back(ctx, r, next) {
                 Did::On(next)
             } else {
                 Did::Left(TrapGo::Unwind(r))

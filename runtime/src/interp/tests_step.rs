@@ -11,7 +11,7 @@ use super::step::{dos_trap, step_win};
 use super::tests::serial;
 use super::tests_ud::{Handler, stopped};
 use crate::tcir::TrapGo;
-use crate::{CPU, Context, Flags, FuncFn, Memory};
+use crate::{CPU, Cont, ContFn, Context, Flags, FuncFn, Memory};
 
 const CODE: u32 = 0x1_0000;
 const DATA: u32 = 0x3_0000;
@@ -21,6 +21,7 @@ const ELSEWHERE: u32 = 0xbeef_0000;
 const BACK: u32 = 0x2_0000;
 const AWAY: u32 = 0x2_0100;
 const TAIL: u32 = 0x2_0200;
+const JUMPS: u32 = 0xfafb_fd00;
 
 /// A translated function that returns to its caller: `add eax, 100; ret`.
 fn back(ctx: &mut Context, _: u32) -> u32 {
@@ -42,12 +43,23 @@ fn tail(ctx: &mut Context, _: u32) -> u32 {
 
 static FUNCS: &[(u32, FuncFn)] = &[(BACK, back), (AWAY, away), (TAIL, tail)];
 
+/// A builtin that jumps (a longjmp, a handler that resumes the program) to the address after
+/// the call, with the registers of the frame it jumps to.
+fn jumps(ctx: &mut Context) -> Cont {
+    ctx.pop32(); // call_builtin's marker
+    ctx.redirect = ctx.cpu.regs.eip_context;
+    ctx.cpu.regs.ebp = 0x7777;
+    Cont(Context::return_from_x86, 0)
+}
+
+static BLOCKS: &[(u32, ContFn)] = &[(JUMPS, jumps)];
+
 fn context(code: &[u8]) -> Context {
     let mut memory = Memory::leak_new(1 << 20);
     memory[CODE..][..code.len()].copy_from_slice(code);
     // mov edx, 9; ret
     memory[TAIL..][..6].copy_from_slice(&[0xba, 9, 0, 0, 0, 0xc3]);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], FUNCS);
+    let mut ctx = Context::new(CPU::default(), 0, 0, memory, BLOCKS, FUNCS);
     ctx.cpu.regs.esp = STACK;
     super::add_code_range(CODE, DATA, true);
     ctx
@@ -104,6 +116,39 @@ fn a_call_pushes_its_return_address_and_runs_the_callee() {
     ctx.cpu.regs.ebx = BACK;
     assert_eq!(went(step_win(&mut ctx, CODE)), ("jump", CODE + 2));
     assert_eq!(ctx.memory.read::<u32>(STACK - 4), CODE + 2);
+}
+
+/// A callee that jumps to the address after the call hasn't returned to it (interp.rs
+/// `came_back`): the frame that goes on there is whichever the jump names, so every activation
+/// leaves and the trampoline takes the jump. A call after it that returns is a return again.
+#[test]
+fn a_jump_to_the_return_address_is_no_return() {
+    let _serial = serial();
+    // call ebx; add eax, 1; call ecx; ret
+    let code = [0xff, 0xd3, 0x83, 0xc0, 0x01, 0xff, 0xd1, 0xc3];
+    let start = || {
+        let mut ctx = context(&code);
+        (ctx.cpu.regs.ebx, ctx.cpu.regs.ecx) = (JUMPS, BACK);
+        ctx
+    };
+    // The step.
+    let mut ctx = start();
+    assert_eq!(went(step_win(&mut ctx, CODE)), ("unwind", CODE + 2));
+    assert_eq!((ctx.cpu.regs.esp, ctx.cpu.regs.ebp), (STACK, 0x7777));
+    // The trampoline takes the mark (Context::enter_func).
+    ctx.unwinding = false;
+    assert_eq!(went(step_win(&mut ctx, CODE + 5)), ("jump", CODE + 7));
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (100, STACK));
+    // The interpreter, the same: nothing after the call has run.
+    let mut ctx = start();
+    ctx.push32(DONE);
+    assert_eq!(super::run(&mut ctx, CODE), CODE + 2);
+    assert!(ctx.unwinding);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (0, STACK - 4));
+    ctx.unwinding = false;
+    assert_eq!(super::run(&mut ctx, CODE + 2), DONE);
+    assert!(!ctx.unwinding);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (101, STACK));
 }
 
 /// The decoded instruction is kept per address, and checked against memory at each use.
@@ -175,6 +220,47 @@ fn faults_leave_for_the_handler() {
         assert_eq!(went(step_win(&mut ctx, CODE)), ("unwind", 0x6000));
         assert_eq!(h.seen(), [(CODE, 7, STACK)], "{code:02x?}");
     }
+}
+
+/// SSE in a program translated without tc --sse, whose cpuid shows none, is an invalid opcode
+/// (Intel SDM vol. 2A and 2B, ADDPS, LDMXCSR, STMXCSR, CVTTSS2SI, CVTSD2SI: #UD "If
+/// CPUID.01H:EDX.SSE[bit 25] = 0", SSE2 bit 26), also with a runtime that has XMM registers.
+#[test]
+fn sse_where_cpuid_shows_none_is_an_invalid_opcode() {
+    let _serial = serial();
+    for code in [
+        &[0x0f, 0x58, 0xc1][..],            // addps xmm0, xmm1
+        &[0x0f, 0xae, 0x15, 0, 0, 3, 0],    // ldmxcsr [DATA]
+        &[0x0f, 0xae, 0x1d, 0, 0, 3, 0],    // stmxcsr [DATA]
+        &[0xf3, 0x0f, 0x2c, 5, 0, 0, 3, 0], // cvttss2si eax, [DATA]
+        &[0xf2, 0x0f, 0x2d, 5, 0, 0, 3, 0], // cvtsd2si eax, [DATA]
+    ] {
+        let mut ctx = context(code);
+        ctx.cpu.regs.eax = 7;
+        let h = Handler::invalid_opcode(0x6000);
+        crate::no_sse();
+        let go = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            went(step_win(&mut ctx, CODE))
+        }));
+        crate::exe::NO_SSE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(go.ok(), Some(("unwind", 0x6000)), "{code:02x?}");
+        assert_eq!(h.seen(), [(CODE, 7, STACK)], "{code:02x?}");
+        assert_eq!(ctx.cpu.regs.eax, 7, "{code:02x?}");
+        assert_eq!(ctx.memory.read::<u32>(DATA), 0, "{code:02x?}");
+    }
+    // Code the translator didn't find asks the interpreter: the same answer (cpuid; ret).
+    let sse = |noted: bool| {
+        let mut ctx = context(&[0x0f, 0xa2, 0xc3]);
+        ctx.cpu.regs.eax = 1;
+        ctx.push32(DONE);
+        crate::exe::NO_SSE.store(noted, std::sync::atomic::Ordering::Relaxed);
+        let r = super::run(&mut ctx, CODE);
+        crate::exe::NO_SSE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r, DONE);
+        ctx.cpu.regs.edx >> 25 & 3
+    };
+    let has = if cfg!(feature = "x64") { 3 } else { 0 };
+    assert_eq!((sse(true), sse(false)), (0, has));
 }
 
 /// With nothing to deliver them, and for the program's other traps, the report and panic from

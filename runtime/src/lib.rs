@@ -121,7 +121,8 @@ pub mod jit_region {
 pub use interrupt::max_depth;
 
 pub use exe::{
-    EXEData, ModuleData, place_split_image, split_image, split_image_pending, split_image_sections,
+    EXEData, ModuleData, no_sse, place_split_image, split_image, split_image_pending,
+    split_image_sections,
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};

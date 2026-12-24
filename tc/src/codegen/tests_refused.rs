@@ -104,14 +104,19 @@ fn program(cases: Vec<Case>) -> Program {
 }
 
 fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
-    translate_with(p, out, None)
+    translate_with(p, out, None, true)
 }
 
-/// `steps`: the instructions left to an interpreter step (State::ir_steps).
-fn translate_with(p: &Program, out: &Path, steps: Option<super::Steps>) -> anyhow::Result<()> {
+/// `steps`: the instructions left to an interpreter step (State::ir_steps); `sse`: tc --sse.
+fn translate_with(
+    p: &Program,
+    out: &Path,
+    steps: Option<super::Steps>,
+    sse: bool,
+) -> anyhow::Result<()> {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
-    crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::SSE32.store(sse, std::sync::atomic::Ordering::Relaxed);
     let end = IMAGE + p.image.len() as u32;
     let imports = p.cases.iter().enumerate().filter_map(|(k, c)| {
         Some(Import {
