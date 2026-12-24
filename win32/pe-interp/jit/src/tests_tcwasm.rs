@@ -515,6 +515,9 @@ fn a_safepoint_is_its_data_window_and_the_stack_from_esp_up() {
     let windows = state::windows(&ctx);
     assert_eq!(state::at_safepoint(&windows, top), plain);
     assert_ne!(state::at_safepoint(&windows, top - 1), plain);
+    // A byte between STACK_LO and top-1, which only the lower esp takes in.
+    ctx.memory.write::<u8>(top - 2, 7);
+    let windows = state::windows(&ctx);
     assert_ne!(
         state::at_safepoint(&windows, top - 1),
         state::at_safepoint(&windows, STACK_LO)
