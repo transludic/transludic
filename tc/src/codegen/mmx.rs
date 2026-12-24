@@ -256,7 +256,8 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 0, format!("{func}({args}) as u{size}")));
             }
 
-            Emms => {
+            // femms (0f 0e, AMD 3DNow!): emms, but for leaving the registers' contents undefined.
+            Emms | Femms => {
                 self.line("// no-op");
             }
 
