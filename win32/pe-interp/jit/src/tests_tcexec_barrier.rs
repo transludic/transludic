@@ -894,9 +894,10 @@ fn ends(m: &Loaded, enter: Enter, turns: bool, limit: std::time::Duration) -> bo
 /// Each runs on a thread that another thread's write ends, the leaf that waits also by the
 /// short way in (`runtime::tcir::call_leaf`).
 ///
-/// The controls: the same without what the waiting loop has at its head, each in a child of
-/// this binary that watches its thread for two seconds (they only bound how long it is
-/// watched: it can't end) and exits around it.
+/// The controls: the same without what the waiting loop has at its head. Where threads take turns
+/// each is in a child of this binary that watches its thread for two seconds (they only bound how
+/// long it is watched: it can't end) and exits around it. In parallel such a loop ends or not as
+/// LLVM has moved its load, so there the control is of the text (`no_fence_in_loops`).
 #[test]
 fn a_wait_with_an_inlined_leaf_ends() {
     const CONTROL: &str = "TCX_LEAF_WAIT_CONTROL";
@@ -909,7 +910,7 @@ fn a_wait_with_an_inlined_leaf_ends() {
     if let Some(n) = control {
         let w = &all[n / 2];
         let texts = w.modules(w.without(), FORMS[n % 2]);
-        watched(CONTROL, &texts, &stubs, turns(w));
+        watched(CONTROL, &texts, &stubs);
     }
     for (w, form) in all.iter().flat_map(|w| FORMS.map(|f| (w, f))) {
         let texts = w.modules(w.heads, form);
@@ -944,6 +945,9 @@ fn a_wait_with_an_inlined_leaf_ends() {
         };
         let ended = ends(&m, runtime::tcir::enter, turns(w), LIMIT);
         assert!(ended, "{what}: never ended:\n{text}");
+        if !turns(w) {
+            no_fence_in_loops(&w.modules(w.without(), form)[0], &form.body(CODE), &what);
+        }
     }
     let alone = lowered_with(&waits(), CODE, Head::Counted);
     assert!(llvm::tc_return_leaf(&alone));
@@ -956,7 +960,7 @@ fn a_wait_with_an_inlined_leaf_ends() {
         return;
     };
     assert!(ends(&m, runtime::tcir::call_leaf, true, LIMIT), "call_leaf");
-    for (n, w) in all.iter().enumerate() {
+    for (n, w) in all.iter().enumerate().filter(|(_, w)| turns(w)) {
         for (k, form) in FORMS.iter().enumerate() {
             let what = format!("{}, {form:?}", w.what);
             goes_on(name, CONTROL, 2 * n + k, &what);
@@ -976,12 +980,27 @@ fn control_of(control: &str) -> Option<usize> {
     Some(n.parse().unwrap())
 }
 
-/// A control's child (`control_of`): whether the wait in `texts` ends in the two seconds it is
-/// watched for.
-fn watched(control: &str, texts: &[String], stubs: &str, turns: bool) -> ! {
+/// The parallel mode's control: without the barrier nothing in the optimised loops of `func`
+/// makes LLVM read a word again, whether it does or not.
+fn no_fence_in_loops(ll: &str, func: &str, what: &str) {
+    let Some(text) = optimised(ll, "x86_64", what) else {
+        return;
+    };
+    let looped = in_loops(&text, func);
+    assert!(
+        !looped.is_empty(),
+        "{what}: the control has no loop:\n{text}"
+    );
+    let fence = looped.iter().any(|l| l.contains(FENCE.trim()));
+    assert!(!fence, "{what}: a fence without a barrier:\n{text}");
+}
+
+/// A control's child (`control_of`): whether the wait in `texts`, of threads that take turns, ends
+/// in the two seconds it is watched for.
+fn watched(control: &str, texts: &[String], stubs: &str) -> ! {
     let m = load_linked(texts, stubs, control).unwrap();
     let watched = std::time::Duration::from_secs(2);
-    let ended = ends(&m, runtime::tcir::enter, turns, watched);
+    let ended = ends(&m, runtime::tcir::enter, true, watched);
     println!("{control} {}", if ended { "ended" } else { "waiting" });
     std::process::exit(0);
 }
@@ -1055,18 +1074,28 @@ fn a_wait_behind_a_call_in_a_block_ends() {
         ("parallel", Head::Barrier, false),
     ];
     if let Some(n) = control {
-        let texts = modules(Head::Bare, FORMS[n % 2]);
-        watched(CONTROL, &texts, &stubs, modes[n / 2].2);
+        watched(CONTROL, &modules(Head::Bare, FORMS[n]), &stubs);
     }
-    for (n, &(what, head, turns)) in modes.iter().enumerate() {
+    for (what, head, turns) in modes {
         for (k, form) in FORMS.into_iter().enumerate() {
             let what = format!("{what}, {form:?}");
-            let Some(m) = load_linked(&modules(head, form), &stubs, name) else {
+            let texts = modules(head, form);
+            let Some(text) = optimised(&texts[0], "x86_64", name) else {
+                return;
+            };
+            let sign = ["call void @tcir_spin()", FENCE.trim()][!turns as usize];
+            let looped = in_loops(&text, &form.body(CODE));
+            let has = looped.iter().any(|l| l.contains(sign));
+            assert!(has, "{what}: no {sign} in the loop:\n{text}");
+            let Some(m) = load_linked(&texts, &stubs, name) else {
                 return;
             };
             let ended = ends(&m, runtime::tcir::enter, turns, LIMIT);
             assert!(ended, "{what}: never ended");
-            goes_on(name, CONTROL, 2 * n + k, &what);
+            match turns {
+                true => goes_on(name, CONTROL, k, &what),
+                false => no_fence_in_loops(&modules(Head::Bare, form)[0], &form.body(CODE), &what),
+            }
         }
     }
 }
