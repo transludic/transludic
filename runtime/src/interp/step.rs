@@ -64,7 +64,7 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
             isa::step(ctx, &i)
         } {
             Flow::Next => TrapGo::Jump(i.next_ip32()),
-            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
+            Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => TrapGo::Jump(t),
             Flow::Ret(t) => TrapGo::Ret(t),
         },
     }
@@ -91,11 +91,19 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         // The front end's other trap forms (jit front.rs `is_trap`) and a retf to another code
         // segment: the interpreter's own step, as before steps (its report and panic where it
         // has no arm), counted as a helper's instruction.
-        Insb | Insw | Insd | Outsb | Outsw | Outsd | Bound | Into | Retf => {
+        Insb | Insw | Insd | Outsb | Outsw | Outsd | Bound | Into | Retf | Iretd => {
             crate::ircount::add(crate::ircount::HELPER, 1);
             return match isa::step(ctx, i) {
                 Flow::Next => Did::On(next),
-                Flow::Jump(t) | Flow::Call(t) => Did::On(t),
+                Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => Did::On(t),
+                Flow::Ret(t) => Did::Left(TrapGo::Ret(t)),
+            };
+        }
+        Jmp if i.code() == iced_x86::Code::Jmp_m1632 => {
+            crate::ircount::add(crate::ircount::HELPER, 1);
+            return match isa::step(ctx, i) {
+                Flow::Next => Did::On(next),
+                Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => Did::On(t),
                 Flow::Ret(t) => Did::Left(TrapGo::Ret(t)),
             };
         }
@@ -143,6 +151,15 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         // depth bound) takes the compiled function out with it.
         Flow::Call(t) => {
             ctx.push32(next);
+            let r = ctx.dispatch(t);
+            if super::came_back(ctx, r, next) {
+                Did::On(next)
+            } else {
+                Did::Left(TrapGo::Unwind(r))
+            }
+        }
+        Flow::Call16(t) => {
+            ctx.push16_flat(next as u16);
             let r = ctx.dispatch(t);
             if super::came_back(ctx, r, next) {
                 Did::On(next)

@@ -56,7 +56,7 @@ fn tc_iretd_forms() {
         assert_eq!(st.fallbacks, 0, "{pc:#x}");
         ir::verify(&r).unwrap();
         llvm::tc_check(&r).unwrap();
-        assert_eq!(exits(&r), [ir::EXIT_RET], "{pc:#x}");
+        assert_eq!(exits(&r), [ir::EXIT_TRAP, ir::EXIT_RET], "{pc:#x}");
     }
     // iret with 16-bit operands (66 cf) pops words: not this return, and still refused.
     let w = tc_blocks(&[(0x1000, &[0x66, 0xcf])]);
@@ -65,6 +65,18 @@ fn tc_iretd_forms() {
         .err()
         .expect("refused");
     assert_eq!(e.why, "control flow");
+    // 16-bit near ret (66 c3 / 66 c2 iw) pops 2 bytes: refused so interpreter runs it (E5.2).
+    for (bytes, code) in [
+        (&[0x66, 0xc3][..], Code::Retnw),
+        (&[0x66, 0xc2, 0x04, 0x00][..], Code::Retnw_imm16),
+    ] {
+        let rw = tc_blocks(&[(0x1000, bytes)]);
+        assert_eq!(rw[0].1[0].code(), code);
+        let e = front::tcfn::form(0x1000, &[(0x1000, &rw[0].1[..])])
+            .err()
+            .expect("retnw refused");
+        assert_eq!(e.why, "control flow");
+    }
 }
 
 /// Run against the interpreter. The body rebuilds the frame an interrupt leaves: the caller's
@@ -91,13 +103,25 @@ fn tc_iretd_returns() {
             Vec::new(),
         ),
         fun(
-            "iretd, selector 0x33, flags image 0",
+            "iretd to cs, restores flags image 0 after stc",
             b(|a| {
                 a.pop(eax)?;
                 a.push(0)?;
-                a.push(0x33)?;
+                a.push(cs)?;
                 a.push(eax)?;
                 a.stc()?;
+                a.db(&[0xcf])
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "iretd to cs, restores flags image 0x43 (CF|ZF)",
+            b(|a| {
+                a.pop(eax)?;
+                a.push(0x43)?;
+                a.push(cs)?;
+                a.push(eax)?;
+                a.clc()?;
                 a.db(&[0xcf])
             }),
             Vec::new(),
@@ -124,10 +148,19 @@ fn tc_iretd_returns() {
             if o.sregs != sregs {
                 bad.push(format!("{who}: selectors {:x?}", o.sregs));
             }
-            // cmp ecx, edx: CF is the borrow (Intel SDM vol. 2A CMP); stc sets it.
-            let cf = name.contains("0x33") || c0 < d0;
+            // iretd restores EFLAGS from the stack image (Intel SDM vol. 2A IRET/IRETD).
+            let cf = if name.contains("image 0 ") {
+                false
+            } else if name.contains("0x43") {
+                true
+            } else {
+                c0 < d0
+            };
             if (o.flags & CF != 0) != cf {
                 bad.push(format!("{who}: CF {}, want {cf}", o.flags & CF));
+            }
+            if name.contains("0x43") && (o.flags & 0x40) == 0 {
+                bad.push(format!("{who}: ZF not restored ({:#x})", o.flags));
             }
         }
         bad

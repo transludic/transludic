@@ -27,6 +27,9 @@ pub enum Flow {
     Next,
     Jump(u32),
     Call(u32),
+    /// 16-bit near/far call in 32-bit code (`66 E8`, `66 FF /2`, `66 9A`, `66 FF /3`):
+    /// pushes 2-byte return IP (`next as u16`) instead of 4-byte EIP.
+    Call16(u32),
     Ret(u32),
 }
 
@@ -135,12 +138,30 @@ fn note_absent(ctx: &Context, i: &Instruction, why: &str) {
     ABSENT_NOTED.with(|n| n.borrow_mut().push(what));
 }
 
-/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
-/// the instructions of extensions cpuid doesn't report (steppable.rs `absent`: SSSE3 and up, and
-/// xgetbv). What `illegal` says of it where nothing delivers the fault.
+/// Whether `i` has an illegal LOCK prefix (Intel SDM vol. 2A LOCK): LOCK is valid only on
+/// the listed read-modify-write instructions with a memory destination (operand 0, or either
+/// operand for XCHG). Any other LOCK prefix raises #UD.
+pub(super) fn invalid_lock(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    if !i.has_lock_prefix() {
+        return false;
+    }
+    match i.mnemonic() {
+        Add | Adc | And | Btc | Btr | Bts | Cmpxchg | Cmpxchg8b | Dec | Inc | Neg | Not | Or
+        | Sbb | Sub | Xadd | Xor => i.op0_kind() != OpKind::Memory,
+        Xchg => i.op0_kind() != OpKind::Memory && i.op1_kind() != OpKind::Memory,
+        _ => true,
+    }
+}
+
+/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2,
+/// an illegal LOCK prefix, and the instructions of extensions cpuid doesn't report
+/// (steppable.rs `absent`: SSSE3 and up, and xgetbv). What `illegal` says of it where nothing
+/// delivers the fault.
 pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
     match i.mnemonic() {
         Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
+        _ if invalid_lock(i) => Some("invalid LOCK prefix"),
         _ if super::absent(i) => {
             Some("cpuid doesn't report its extension, so it is an invalid opcode")
         }
@@ -299,6 +320,50 @@ thread_local! {
     static LOCKED: std::cell::Cell<Option<(u32, Option<u32>)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Read `size` bytes (1, 2, or 4) from real-mode `seg:off`, wrapping at 64 KB (E8.4).
+pub(super) fn read_real_seg(ctx: &Context, seg: u16, off: u16, size: u32) -> u32 {
+    if off <= 0xffffu16.saturating_sub(size as u16 - 1) {
+        let a = crate::segofs::segofs(seg, off);
+        match size {
+            1 => ctx.memory.read::<u8>(a) as u32,
+            2 => ctx.memory.read::<u16>(a) as u32,
+            _ => ctx.memory.read::<u32>(a),
+        }
+    } else {
+        let mut buf = [0u8; 4];
+        for k in 0..size {
+            buf[k as usize] = ctx
+                .memory
+                .read::<u8>(crate::segofs::segofs(seg, off.wrapping_add(k as u16)));
+        }
+        match size {
+            1 => buf[0] as u32,
+            2 => u16::from_le_bytes([buf[0], buf[1]]) as u32,
+            _ => u32::from_le_bytes(buf),
+        }
+    }
+}
+
+/// Write `size` bytes (1, 2, or 4) to real-mode `seg:off`, wrapping at 64 KB (E8.4).
+pub(super) fn write_real_seg(ctx: &mut Context, seg: u16, off: u16, size: u32, v: u32) {
+    if off <= 0xffffu16.saturating_sub(size as u16 - 1) {
+        let a = crate::segofs::segofs(seg, off);
+        match size {
+            1 => ctx.memory.write::<u8>(a, v as u8),
+            2 => ctx.memory.write::<u16>(a, v as u16),
+            _ => ctx.memory.write::<u32>(a, v),
+        }
+    } else {
+        let buf = v.to_le_bytes();
+        for k in 0..size {
+            ctx.memory.write::<u8>(
+                crate::segofs::segofs(seg, off.wrapping_add(k as u16)),
+                buf[k as usize],
+            );
+        }
+    }
+}
+
 /// Operand `n` as an integer of up to 32 bits (zero-extended).
 pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
     match i.op_kind(n) {
@@ -307,12 +372,20 @@ pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
             if let Some((old, _)) = LOCKED.get() {
                 return old;
             }
+            let size = size_of_any(i, n);
+            if !matches!(size, 1 | 2 | 4) {
+                unimplemented(ctx, i, "operand size");
+            }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i) as u16;
+                return read_real_seg(ctx, seg, off, size);
+            }
             let a = ea_any(ctx, i);
-            match size_of_any(i, n) {
+            match size {
                 1 => ctx.memory.read::<u8>(a) as u32,
                 2 => ctx.memory.read::<u16>(a) as u32,
-                4 => ctx.memory.read::<u32>(a),
-                _ => unimplemented(ctx, i, "operand size"),
+                _ => ctx.memory.read::<u32>(a),
             }
         }
         OpKind::Immediate8 => i.immediate8() as u32,
@@ -332,12 +405,21 @@ pub fn set_any(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
                 LOCKED.set(Some((old, Some(v))));
                 return;
             }
+            let size = size_of_any(i, n);
+            if !matches!(size, 1 | 2 | 4) {
+                unimplemented(ctx, i, "operand size");
+            }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i) as u16;
+                write_real_seg(ctx, seg, off, size, v);
+                return;
+            }
             let a = ea_any(ctx, i);
-            match size_of_any(i, n) {
+            match size {
                 1 => ctx.memory.write::<u8>(a, v as u8),
                 2 => ctx.memory.write::<u16>(a, v as u16),
-                4 => ctx.memory.write::<u32>(a, v),
-                _ => unimplemented(ctx, i, "operand size"),
+                _ => ctx.memory.write::<u32>(a, v),
             }
         }
         _ => unimplemented(ctx, i, "destination kind"),
@@ -628,6 +710,11 @@ pub fn get(ctx: &Context, i: &Dec, n: u32) -> u32 {
             {
                 return old;
             }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i.instr) as u16;
+                return read_real_seg(ctx, seg, off, size as u32);
+            }
             let a = ea(ctx, i);
             match size {
                 1 => ctx.memory.read::<u8>(a) as u32,
@@ -649,6 +736,12 @@ pub fn set(ctx: &mut Context, i: &Dec, n: u32, v: u32) {
                 && let Some((old, _)) = LOCKED.get()
             {
                 LOCKED.set(Some((old, Some(v))));
+                return;
+            }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i.instr) as u16;
+                write_real_seg(ctx, seg, off, size as u32, v);
                 return;
             }
             let a = ea(ctx, i);
@@ -745,10 +838,11 @@ macro_rules! by_size {
     };
 }
 
-/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations).
-fn binop(ctx: &mut Context, i: &Dec, m: Mnemonic) -> u32 {
+/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations), updating a
+/// caller-owned `Flags` copy so memory-destination stores can commit flags only after the
+/// store succeeds (E8.1).
+fn binop(ctx: &Context, i: &Dec, m: Mnemonic, f: &mut Flags) -> u32 {
     let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
-    let f = &mut ctx.cpu.flags;
     // Shift and rotate counts are a byte (cl or an immediate).
     let n = y as u8;
     use Mnemonic::*;
@@ -799,6 +893,9 @@ pub mod class {
 /// `step`, and which handler ran the instruction (`class`; UNKNOWN for a locked step).
 fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     use class::*;
+    if invalid_lock(i) {
+        return (Flow::Jump(illegal(ctx, i, "invalid LOCK prefix")), UNKNOWN);
+    }
     if i.pre.lockish && crate::interrupt::atomic_locked() && locked_step(ctx, i) {
         return (Flow::Next, UNKNOWN);
     }
@@ -894,36 +991,143 @@ fn loop_counts_cx(i: &Instruction) -> bool {
     )
 }
 
+/// Whether a near call/jmp in 32-bit mode uses a 16-bit operand size (`66` prefix).
+fn is_branch16(i: &Dec) -> bool {
+    i.op0_kind() == OpKind::NearBranch16
+        || (i.op0_kind() != OpKind::NearBranch32 && size_of(i, 0) == 2)
+}
+
+/// Target `(selector, offset)` of a far `JMP` or `CALL` (`m16:32`, `m16:16`, `ptr16:32`, `ptr16:16`).
+fn far_target(ctx: &Context, i: &Dec) -> (u16, u32) {
+    use iced_x86::Code;
+    match i.code() {
+        Code::Jmp_ptr1632 | Code::Call_ptr1632 => (i.far_branch_selector(), i.far_branch32()),
+        Code::Jmp_ptr1616 | Code::Call_ptr1616 => {
+            (i.far_branch_selector(), i.far_branch16() as u32)
+        }
+        Code::Jmp_m1632 | Code::Call_m1632 => {
+            let a = ea(ctx, i);
+            let ofs = ctx.memory.read::<u32>(a);
+            let sel = ctx.memory.read::<u16>(a.wrapping_add(4));
+            (sel, ofs)
+        }
+        _ => {
+            let a = ea(ctx, i);
+            let ofs = ctx.memory.read::<u16>(a) as u32;
+            let sel = ctx.memory.read::<u16>(a.wrapping_add(2));
+            (sel, ofs)
+        }
+    }
+}
+
 /// jmp/call/ret, conditional jumps and loops (tc control_flow.rs and func.rs).
 fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
+    use iced_x86::Code;
     let target = |ctx: &Context| match i.op0_kind() {
         OpKind::NearBranch32 => i.near_branch32(),
+        OpKind::NearBranch16 => i.near_branch16() as u32,
         _ => get(ctx, i, 0),
     };
+    let near_branch = |i: &Instruction| match i.op0_kind() {
+        OpKind::NearBranch16 => i.near_branch16() as u32,
+        _ => i.near_branch32(),
+    };
     Some(match i.mnemonic() {
-        // irops: a far jump through memory (`jmp m16:32`, ff /5) in a Windows program: to the
-        // pointer's offset dword. The selector word after it is not read, as translated code
-        // doesn't (tc codegen func.rs indirect_target; issue 2968). A flat DOS program's is
-        // not taken (the operand read below names it); real mode has its own (interp/real.rs).
-        Jmp if i.code() == iced_x86::Code::Jmp_m1632 && !crate::dos::installed() => {
-            Flow::Jump(ctx.memory.read::<u32>(ea(ctx, i)))
+        // Far jump (m16:32, m16:16, ptr16:32, ptr16:16): check selector in Windows mode,
+        // apply selector base in flat DOS mode (0 when flat).
+        Jmp if matches!(
+            i.code(),
+            Code::Jmp_m1632 | Code::Jmp_m1616 | Code::Jmp_ptr1632 | Code::Jmp_ptr1616
+        ) =>
+        {
+            let (sel, ofs) = far_target(ctx, i);
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "jmp far", sel);
+            }
+            let ofs = if crate::dos::installed() {
+                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            } else {
+                ofs
+            };
+            Flow::Jump(ofs)
         }
-        Jmp => Flow::Jump(target(ctx)),
-        Call => Flow::Call(target(ctx)),
+        Jmp => {
+            let t = target(ctx);
+            Flow::Jump(if is_branch16(i) { t & 0xffff } else { t })
+        }
+        // Far call (m16:32, m16:16, ptr16:32, ptr16:16): check selector in Windows mode,
+        // push CS slot (4 bytes for 32-bit, 2 bytes for 16-bit), then caller pushes return EIP/IP.
+        Call if matches!(
+            i.code(),
+            Code::Call_m1632 | Code::Call_m1616 | Code::Call_ptr1632 | Code::Call_ptr1616
+        ) =>
+        {
+            let wide = matches!(i.code(), Code::Call_m1632 | Code::Call_ptr1632);
+            let (sel, ofs) = far_target(ctx, i);
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "call far", sel);
+            }
+            let ofs = if crate::dos::installed() {
+                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            } else {
+                ofs
+            };
+            if wide {
+                ctx.push32(ctx.cpu.regs.cs as u32);
+                Flow::Call(ofs)
+            } else {
+                ctx.push16_flat(ctx.cpu.regs.cs);
+                Flow::Call16(ofs & 0xffff)
+            }
+        }
+        Call => {
+            let t = target(ctx);
+            if is_branch16(i) {
+                Flow::Call16(t & 0xffff)
+            } else {
+                Flow::Call(t)
+            }
+        }
         Ret => {
-            let t = ctx.pop32();
+            let o16 = matches!(i.code(), Code::Retnw | Code::Retnw_imm16);
+            let t = if o16 {
+                ctx.pop16_flat() as u32
+            } else {
+                ctx.pop32()
+            };
             if i.op_count() == 1 {
                 ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
             }
             Flow::Ret(t)
         }
-        // A protected-mode interrupt handler's return (an interpreted AIL/32 driver's IRQ
-        // handler): eip, then cs and eflags, which the caller restores, as translated iretd
-        // does (tc codegen func.rs).
+        // Protected-mode interrupt return (Intel SDM vol. 2A IRET/IRETD, same privilege level):
+        // pops EIP, CS, and EFLAGS (12 bytes for IRETD; 6 bytes for 16-bit IRETW), checks CS in
+        // Windows mode, and restores EFLAGS (plus DOS IF when installed).
         Iretd => {
-            let t = ctx.pop32();
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
+            let esp = ctx.cpu.regs.esp;
+            let t = ctx.memory.read_low::<u32>(esp);
+            let sel = ctx.memory.read_low::<u32>(esp.wrapping_add(4)) as u16;
+            let eflags = ctx.memory.read_low::<u32>(esp.wrapping_add(8));
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "iretd", sel);
+            }
+            ctx.cpu.regs.esp = esp.wrapping_add(12);
+            popped_if(eflags, i);
+            ctx.cpu.flags = Flags::from_bits_retain(eflags);
+            Flow::Ret(t)
+        }
+        Iret => {
+            let esp = ctx.cpu.regs.esp;
+            let t = ctx.memory.read_low::<u16>(esp) as u32;
+            let sel = ctx.memory.read_low::<u16>(esp.wrapping_add(2));
+            let flags16 = ctx.memory.read_low::<u16>(esp.wrapping_add(4)) as u32;
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "iretw", sel);
+            }
+            ctx.cpu.regs.esp = esp.wrapping_add(6);
+            popped_if(flags16, i);
+            ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | flags16);
             Flow::Ret(t)
         }
         // irops: a far return (Intel SDM vol. 2B RET, same privilege level): eip, then the
@@ -936,10 +1140,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         // 0000FFFFH; CS <- Pop() (16-bit); then ESP <- ESP + SRC (imm16). So eip is the
         // zero-extended IP, the selector is the word after it, and the pops take 4 bytes.
         Retf => {
-            let o16 = matches!(
-                i.code(),
-                iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16
-            );
+            let o16 = matches!(i.code(), Code::Retfw | Code::Retfw_imm16);
             let esp = ctx.cpu.regs.esp;
             let sel = if o16 {
                 ctx.memory.read::<u16>(esp.wrapping_add(2))
@@ -950,22 +1151,22 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 retf_far(ctx, i, sel);
             }
             let t = if o16 {
-                ctx.pop16_flat() as u32
+                ctx.memory.read_low::<u16>(esp) as u32
             } else {
-                ctx.pop32()
+                ctx.memory.read_low::<u32>(esp)
             };
             let n = if i.op_count() == 1 {
                 i.immediate16() as u32
             } else {
                 0
             };
-            let cs_slot = if o16 { 2 } else { 4 };
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(cs_slot).wrapping_add(n);
+            let pops = if o16 { 4u32 } else { 8u32 };
+            ctx.cpu.regs.esp = esp.wrapping_add(pops).wrapping_add(n);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
             if cond(ctx, i.condition_code()) {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -978,7 +1179,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 c & 0xffff == 0
             };
             if zero {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -1005,7 +1206,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                     _ => true,
                 };
             if go {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -1016,19 +1217,26 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
 
 // irops: retf, aam/aad and aaa/aas/daa/das (runtime ops/bcd.rs).
 
-/// retf to selector `sel`, not cs, in a Win32 program: other code segments aren't modelled, so
-/// it is reported (THESEUS_FAIL kind `retf-far`) and stops, as `unimplemented` does.
+/// Far transfer (`retf`, `iretd`, `jmp far`, `call far`) to selector `sel`, not cs, in a Win32
+/// program: other code segments aren't modelled, so it is reported (THESEUS_FAIL kind
+/// `retf-far`) and stops, as `unimplemented` does.
 #[cold]
 #[inline(never)]
-fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+fn far_transfer_err(ctx: &Context, i: &Instruction, kind: &str, sel: u16) -> ! {
     ctx.dump();
     let ip = i.ip32();
     crate::note_failure("retf-far", ip);
     panic!(
-        "interp: retf at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
+        "interp: {kind} at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
          not modelled",
         ctx.cpu.regs.cs
     );
+}
+
+#[cold]
+#[inline(never)]
+fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+    far_transfer_err(ctx, i, "retf", sel)
 }
 
 /// The decimal adjusts (runtime ops/bcd.rs). aam with imm8 0 is a divide error, which goes to
@@ -1105,39 +1313,43 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
     let m = i.mnemonic();
     match m {
         And | Or | Add | Sub | Sbb | Xor | Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => {
-            let v = binop(ctx, i, m);
+            let mut f = ctx.cpu.flags;
+            let v = binop(ctx, i, m, &mut f);
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Adc => {
-            let carry = ctx.cpu.flags.contains(Flags::CF) as u32;
+            let mut f = ctx.cpu.flags;
+            let carry = f.contains(Flags::CF) as u32;
             let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
-            let f = &mut ctx.cpu.flags;
             let v = by_size!(size_of(i, 0), ctx, i, |T| addc(
-                x as T, y as T, carry as T, f
+                x as T, y as T, carry as T, &mut f
             ));
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Shld | Shrd => {
             let (x, y, n) = (get(ctx, i, 0), get(ctx, i, 1), get(ctx, i, 2) as u8);
-            let f = &mut ctx.cpu.flags;
+            let mut f = ctx.cpu.flags;
             let v = match size_of(i, 0) {
                 2 => {
                     if m == Shld {
-                        shld16(x as u16, y as u16, n, f) as u32
+                        shld16(x as u16, y as u16, n, &mut f) as u32
                     } else {
-                        shrd16(x as u16, y as u16, n, f) as u32
+                        shrd16(x as u16, y as u16, n, &mut f) as u32
                     }
                 }
                 4 => {
                     if m == Shld {
-                        shld(x, y, n, f)
+                        shld(x, y, n, &mut f)
                     } else {
-                        shrd(x, y, n, f)
+                        shrd(x, y, n, &mut f)
                     }
                 }
                 _ => unimplemented(ctx, i, "shld/shrd operand size"),
             };
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Mul => {
             let y = get(ctx, i, 0);
@@ -1192,13 +1404,14 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
         }
         Neg | Dec | Inc => {
             let x = get(ctx, i, 0);
-            let f = &mut ctx.cpu.flags;
+            let mut f = ctx.cpu.flags;
             let v = by_size!(size_of(i, 0), ctx, i, |T| match m {
-                Neg => neg(x as T, f),
-                Dec => dec(x as T, f),
-                _ => inc(x as T, f),
+                Neg => neg(x as T, &mut f),
+                Dec => dec(x as T, &mut f),
+                _ => inc(x as T, &mut f),
             });
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         _ => return false,
     }
@@ -1380,17 +1593,17 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     } else {
         ((off >> 5) * 4, off & 31)
     };
-    let at = if addr16(i.instr) {
-        let ofs = ea_offset_any(ctx, i.instr).wrapping_add(words as u32) & 0xffff;
-        let base = if ctx.cpu.real_mode {
-            let seg = reg_get(ctx, i.memory_segment()) as u16;
-            crate::segofs::segofs(seg, 0)
-        } else {
-            segment_base(ctx, i.memory_segment())
-        };
-        base.wrapping_add(ofs)
+    let offset = ea_offset(ctx, i).wrapping_add(words as u32);
+    let offset = if addr16(i.instr) {
+        offset & 0xffff
     } else {
-        ea(ctx, i).wrapping_add(words as u32)
+        offset
+    };
+    let at = if ctx.cpu.real_mode {
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        crate::segofs::segofs(seg, 0).wrapping_add(offset)
+    } else {
+        offset.wrapping_add(segment_base(ctx, i.memory_segment()))
     };
     (at, bit as u32)
 }
@@ -1406,6 +1619,9 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
 /// planes). The null-page check is Memory::atomic_*'s. Only in parallel mode (step).
 pub(crate) fn locked_step(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
+    if invalid_lock(i) {
+        return false;
+    }
     let Some(m) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
         return false;
     };
@@ -1557,13 +1773,28 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Pop => {
-            // pop [esp+n] addresses with esp already incremented, as the translation does
-            // (it pops first, then computes the address).
-            let v = match size_of(i, 0) {
-                2 => ctx.pop16_flat() as u32,
-                _ => ctx.pop32(),
+            // pop [esp+n] addresses with esp already incremented (Intel SDM POP), but ESP is
+            // committed only after a memory destination write succeeds (E8.1).
+            let size = size_of(i, 0);
+            let old_esp = ctx.cpu.regs.esp;
+            let (v, new_esp) = match size {
+                2 => (
+                    ctx.memory.read_low::<u16>(old_esp) as u32,
+                    old_esp.wrapping_add(2),
+                ),
+                _ => (ctx.memory.read_low::<u32>(old_esp), old_esp.wrapping_add(4)),
             };
-            set(ctx, i, 0, v);
+            if i.op_kind(0) == OpKind::Memory {
+                let a = ea_with_esp(ctx, i, new_esp);
+                match size {
+                    2 => ctx.memory.write::<u16>(a, v as u16),
+                    _ => ctx.memory.write::<u32>(a, v),
+                }
+                ctx.cpu.regs.esp = new_esp;
+            } else {
+                ctx.cpu.regs.esp = new_esp;
+                set(ctx, i, 0, v);
+            }
         }
         Pushad => ctx.pushad(),
         Popad => ctx.popad(),
@@ -1573,16 +1804,44 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // les/lds/lfs/lgs/lss r, m16:32 (m16:16 under 66): the offset, then the selector (Intel
         // SDM vol. 2 LDS/LES/LFS/LGS/LSS). AIL/32's A32SBDG.DLL takes far pointers with les.
         Les | Lds | Lfs | Lgs | Lss => {
-            let a = ea(ctx, i);
             let wide = size_of(i, 0) == 4;
-            let off = if wide {
-                ctx.memory.read::<u32>(a)
+            let sz = if wide { 4u32 } else { 2u32 };
+            let (off, sel) = if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let base_off = ea_offset_any(ctx, i.instr) as u16;
+                (
+                    read_real_seg(ctx, seg, base_off, sz),
+                    read_real_seg(ctx, seg, base_off.wrapping_add(sz as u16), 2) as u16,
+                )
+            } else if addr16(i) {
+                let base = segment_base(ctx, i.memory_segment());
+                let base_off = ea_offset_any(ctx, i.instr) as u16;
+                let read16 = |o: u16| -> u16 {
+                    if o == 0xffff {
+                        let lo = ctx.memory.read::<u8>(base.wrapping_add(0xffff));
+                        let hi = ctx.memory.read::<u8>(base);
+                        u16::from_le_bytes([lo, hi])
+                    } else {
+                        ctx.memory.read::<u16>(base.wrapping_add(o as u32))
+                    }
+                };
+                let off = if wide {
+                    read16(base_off) as u32 | (read16(base_off.wrapping_add(2)) as u32) << 16
+                } else {
+                    read16(base_off) as u32
+                };
+                let sel = read16(base_off.wrapping_add(sz as u16));
+                (off, sel)
             } else {
-                ctx.memory.read::<u16>(a) as u32
+                let a = ea(ctx, i);
+                let off = if wide {
+                    ctx.memory.read::<u32>(a)
+                } else {
+                    ctx.memory.read::<u16>(a) as u32
+                };
+                let sel = ctx.memory.read::<u16>(a.wrapping_add(sz));
+                (off, sel)
             };
-            let sel = ctx
-                .memory
-                .read::<u16>(a.wrapping_add(if wide { 4 } else { 2 }));
             let seg = match m {
                 Les => Register::ES,
                 Lds => Register::DS,
@@ -1635,10 +1894,11 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         }
         Xadd => {
             let (old, other) = (get(ctx, i, 0), get(ctx, i, 1));
-            let f = &mut ctx.cpu.flags;
-            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, f));
+            let mut f = ctx.cpu.flags;
+            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, &mut f));
             // Memory first: the source register may be in its address, which the processor
-            // forms once. A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
+            // forms once, and flags/registers commit only after the store succeeds (E8.1).
+            // A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
             if i.op_kind(0) == OpKind::Memory {
                 set(ctx, i, 0, sum);
                 set(ctx, i, 1, old);
@@ -1646,6 +1906,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 set(ctx, i, 1, old);
                 set(ctx, i, 0, sum);
             }
+            ctx.cpu.flags = f;
         }
         Cmpxchg => {
             let acc = match size_of(i, 0) {
@@ -1655,13 +1916,18 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             };
             let (d, s) = (get(ctx, i, 0), get(ctx, i, 1));
             let a = reg_get(ctx, acc);
-            let f = &mut ctx.cpu.flags;
-            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, f));
-            if ctx.cpu.flags.contains(Flags::ZF) {
+            let mut f = ctx.cpu.flags;
+            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, &mut f));
+            if f.contains(Flags::ZF) {
                 set(ctx, i, 0, s);
             } else {
+                // Intel SDM vol. 2A CMPXCHG: writes DEST back even on mismatch ("DEST := DEST").
+                if i.op_kind(0) == OpKind::Memory {
+                    set(ctx, i, 0, d);
+                }
                 reg_set(ctx, acc, d);
             }
+            ctx.cpu.flags = f;
         }
         // Not in tc (no translation has needed it): edx:eax against the qword; equal, it gets
         // ecx:ebx and ZF, else edx:eax gets it. (Not atomic, as cmpxchg isn't.)
@@ -1674,6 +1940,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 let n = (r.ecx as u64) << 32 | r.ebx as u64;
                 ctx.memory.write::<u64>(a, n);
             } else {
+                // Intel SDM vol. 2A CMPXCHG8B: writes the read value back even on mismatch.
+                ctx.memory.write::<u64>(a, v);
                 ctx.cpu.regs.set_edx_eax(v);
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
@@ -1718,13 +1986,22 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             };
             set(ctx, i, 0, v);
         }
+        Leave if i.code() == iced_x86::Code::Leavew => ctx.leave16_flat(),
         Leave => ctx.leave(),
         // irops: any nesting level (runtime ops/misc.rs enter).
+        Enter if i.code() == iced_x86::Code::Enterw_imm16_imm8 => {
+            ctx.enter16_flat(i.immediate16(), i.immediate8_2nd())
+        }
         Enter => ctx.enter(i.immediate16(), i.immediate8_2nd()),
         Xchg => {
             let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
-            set(ctx, i, 0, b);
-            set(ctx, i, 1, a);
+            if i.op_kind(1) == OpKind::Memory {
+                set(ctx, i, 1, a);
+                set(ctx, i, 0, b);
+            } else {
+                set(ctx, i, 0, b);
+                set(ctx, i, 1, a);
+            }
         }
         Not => {
             let v = !get(ctx, i, 0);
@@ -1748,20 +2025,20 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 } else {
                     ctx.memory.read::<u32>(at)
                 };
-                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
                 if m != Bt && word {
                     ctx.memory.write::<u16>(at, apply(v, bit) as u16);
                 } else if m != Bt {
                     ctx.memory.write::<u32>(at, apply(v, bit));
                 }
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
             } else {
                 let size = size_of(i, 0) * 8;
                 let bit = get(ctx, i, 1) % size;
                 let v = get(ctx, i, 0);
-                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
                 if m != Bt {
                     set(ctx, i, 0, apply(v, bit));
                 }
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
             }
         }
         Bsf | Bsr => {
@@ -1895,9 +2172,60 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
     true
 }
 
+/// Effective offset evaluated with `ESP` substituted by `new_esp`, without mutating `ctx`.
+pub(super) fn ea_offset_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+    if i.memory_base() != Register::ESP
+        && i.memory_index() != Register::ESP
+        && i.memory_base() != Register::SP
+        && i.memory_index() != Register::SP
+    {
+        return ea_offset_any(ctx, i);
+    }
+    let mut regs = ctx.cpu.regs;
+    regs.esp = new_esp;
+    let get_r = |r: Register| -> u32 {
+        if let Some((n, shift, mask)) = gpr_part(r) {
+            (gpr(&regs, n) >> shift) & mask
+        } else {
+            reg_get(ctx, r)
+        }
+    };
+    let mut a = i.memory_displacement32();
+    if i.memory_base() != Register::None {
+        a = a.wrapping_add(get_r(i.memory_base()));
+    }
+    if i.memory_index() != Register::None {
+        a = a.wrapping_add(get_r(i.memory_index()).wrapping_mul(i.memory_index_scale()));
+    }
+    if addr16(i) { a & 0xffff } else { a }
+}
+
+/// `ea` evaluated with `ESP` substituted by `new_esp`, without mutating `ctx.cpu.regs.esp`
+/// (used by `POP [mem]` so `POP [ESP+n]` uses post-increment ESP while remaining fault-atomic).
+pub(super) fn ea_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+    let a = ea_offset_with_esp_any(ctx, i, new_esp);
+    if ctx.cpu.real_mode {
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        crate::segofs::segofs(seg, 0).wrapping_add(a)
+    } else {
+        a.wrapping_add(segment_base(ctx, i.memory_segment()))
+    }
+}
+
+fn ea_with_esp(ctx: &Context, i: &Dec, new_esp: u32) -> u32 {
+    if i.memory_base() != Register::ESP
+        && i.memory_index() != Register::ESP
+        && i.memory_base() != Register::SP
+        && i.memory_index() != Register::SP
+    {
+        return ea(ctx, i);
+    }
+    ea_with_esp_any(ctx, i.instr, new_esp)
+}
+
 /// lea's address: the offset without a segment base (tc gen_addr_offset applies fs's base to
 /// lea too, but compilers never emit lea with an fs override).
-fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
+pub(super) fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_base()));
@@ -2478,6 +2806,29 @@ fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
     at.wrapping_add(segment_base(ctx, seg))
 }
 
+/// Execute `maskmovq` / `maskmovdqu`, wrapping `DI` at 16 bits (`0xFFFF -> 0x0000`) when using
+/// 16-bit addressing (`OpKind::MemorySegDI`, E8.4).
+fn do_maskmov(ctx: &mut Context, i: &Dec, v: u128, mask: u128, n: u32) {
+    if i.op0_kind() == OpKind::MemorySegDI {
+        let di = ctx.cpu.regs.edi as u16;
+        let seg = i.memory_segment();
+        let base = if ctx.cpu.real_mode {
+            crate::segofs::segofs(reg_get(ctx, seg) as u16, 0)
+        } else {
+            segment_base(ctx, seg)
+        };
+        for k in 0..n {
+            if mask >> (8 * k + 7) & 1 != 0 {
+                let off = di.wrapping_add(k as u16) as u32;
+                ctx.memory
+                    .write::<u8>(base.wrapping_add(off), (v >> (8 * k)) as u8);
+            }
+        }
+    } else {
+        let at = maskmov_at(ctx, i);
+        ctx.maskmov(at, v, mask, n);
+    }
+}
 /// The MMX forms; the XMM forms are `xmm_int`'s.
 fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
@@ -2536,8 +2887,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
         }
         Maskmovq => {
             let (v, mask) = (m64_to_u64(mget(ctx, i, 1)), m64_to_u64(mget(ctx, i, 2)));
-            let at = maskmov_at(ctx, i);
-            ctx.maskmov(at, v as u128, mask as u128, 8);
+            do_maskmov(ctx, i, v as u128, mask as u128, 8);
         }
         #[cfg(feature = "x64")]
         Maskmovdqu => {
@@ -2545,8 +2895,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 xmm_reg(ctx, i.op1_register()),
                 xmm_reg(ctx, i.op_register(2)),
             );
-            let at = maskmov_at(ctx, i);
-            ctx.maskmov(at, v, mask, 16);
+            do_maskmov(ctx, i, v, mask, 16);
         }
         #[cfg(feature = "x64")]
         Movdq2q => {

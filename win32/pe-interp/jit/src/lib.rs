@@ -3063,7 +3063,7 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             let (k, t) = match x.flow {
                 Flow::Next => (0, x.next),
                 Flow::Jump(t) => (1, t),
-                Flow::Call(t) => (2, t),
+                Flow::Call(t) | Flow::Call16(t) => (2, t),
                 Flow::Ret(t) => (3, t),
             };
             if let Some(c) = EXITS_BY.get(k) {
@@ -3167,6 +3167,7 @@ fn flow_key(next: u32, f: &Flow) -> (u32, u32) {
         Flow::Next => (0, next),
         Flow::Jump(t) => (1, *t),
         Flow::Call(t) => (3, *t),
+        Flow::Call16(t) => (5, *t),
         Flow::Ret(t) => (4, *t),
     }
 }
@@ -3285,6 +3286,14 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
                     let sp = ctx.cpu.regs.esp.wrapping_sub(4);
                     ilog.push((sp, read_window(ctx, sp)));
                     ctx.push32(next);
+                    pc = t;
+                }
+            }
+            Flow::Call16(t) => {
+                if step + 1 < x.instrs {
+                    let sp = ctx.cpu.regs.esp.wrapping_sub(2);
+                    ilog.push((sp, read_window(ctx, sp)));
+                    ctx.push16_flat(next as u16);
                     pc = t;
                 }
             }

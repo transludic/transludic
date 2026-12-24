@@ -106,7 +106,11 @@ fn run(
             ip = at;
             continue;
         }
-        let bytes = ctx.memory.read::<[u8; 15]>(segofs(cs, ip));
+        let bytes = if ip <= 0xfff1 {
+            ctx.memory.read::<[u8; 15]>(segofs(cs, ip))
+        } else {
+            std::array::from_fn(|k| ctx.memory.read::<u8>(segofs(cs, ip.wrapping_add(k as u16))))
+        };
         zeros = if bytes.starts_with(&[0, 0]) {
             zeros + 1
         } else {
@@ -142,27 +146,19 @@ fn err(ctx: &Context, i: &Instruction, why: &str) -> String {
     )
 }
 
-// ---- The stack (SS:SP; Intel SDM PUSH/POP with a 16-bit stack-address size).
+// ---- The stack (SS:SP; Intel SDM PUSH/POP with a 16-bit stack-address size, 64 KB wrap E8.4).
 
 fn push(ctx: &mut Context, size: u32, v: u32) {
-    if size == 4 {
-        let sp = ctx.cpu.regs.get_sp().wrapping_sub(4);
-        ctx.cpu.regs.set_sp(sp);
-        ctx.memory.write::<u32>(segofs(ctx.cpu.regs.ss, sp), v);
-    } else {
-        ctx.push16(v as u16);
-    }
+    let sp = ctx.cpu.regs.get_sp().wrapping_sub(size as u16);
+    isa::write_real_seg(ctx, ctx.cpu.regs.ss, sp, size, v);
+    ctx.cpu.regs.set_sp(sp);
 }
 
 fn pop(ctx: &mut Context, size: u32) -> u32 {
-    if size == 4 {
-        let sp = ctx.cpu.regs.get_sp();
-        let v = ctx.memory.read::<u32>(segofs(ctx.cpu.regs.ss, sp));
-        ctx.cpu.regs.set_sp(sp.wrapping_add(4));
-        v
-    } else {
-        ctx.pop16() as u32
-    }
+    let sp = ctx.cpu.regs.get_sp();
+    let v = isa::read_real_seg(ctx, ctx.cpu.regs.ss, sp, size);
+    ctx.cpu.regs.set_sp(sp.wrapping_add(size as u16));
+    v
 }
 
 /// The interrupt: flags, CS and IP pushed, IF and TF cleared, CS:IP from the IVT (Intel SDM
@@ -178,15 +174,13 @@ fn interrupt(ctx: &mut Context, n: u8, next: u16) -> u16 {
 }
 
 /// A far pointer in memory (offset, then segment) at the instruction's memory operand, with an
-/// offset of `size` bytes.
+/// offset of `size` bytes, wrapping within the 64 KB segment (E8.4).
 fn far_ptr(ctx: &Context, i: &Instruction, size: u32) -> (u16, u32) {
-    let a = isa::ea_any(ctx, i);
-    let ofs = if size == 4 {
-        ctx.memory.read::<u32>(a)
-    } else {
-        ctx.memory.read::<u16>(a) as u32
-    };
-    (ctx.memory.read::<u16>(a.wrapping_add(size)), ofs)
+    let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
+    let off = isa::ea_offset_any(ctx, i) as u16;
+    let ofs = isa::read_real_seg(ctx, seg, off, size);
+    let sel = isa::read_real_seg(ctx, seg, off.wrapping_add(size as u16), 2) as u16;
+    (sel, ofs)
 }
 
 /// Whether a loop counts with CX (no address-size prefix in 16-bit code) rather than ECX.
@@ -264,21 +258,48 @@ fn step(
             Some(ofs)
         }
         Ret | Retf => {
-            let ip = pop(ctx, 2) as u16;
-            if i.mnemonic() == Retf {
-                ctx.cpu.regs.cs = pop(ctx, 2) as u16;
-            }
-            if i.op_count() == 1 {
-                let sp = ctx.cpu.regs.get_sp().wrapping_add(i.immediate16());
-                ctx.cpu.regs.set_sp(sp);
+            use iced_x86::Code::*;
+            let size = if matches!(i.code(), Retnd | Retnd_imm16 | Retfd | Retfd_imm16) {
+                4
+            } else {
+                2
+            };
+            let ss = ctx.cpu.regs.ss;
+            let sp = ctx.cpu.regs.get_sp();
+            let ip = isa::read_real_seg(ctx, ss, sp, size) as u16;
+            let cs = if i.mnemonic() == Retf {
+                Some(isa::read_real_seg(ctx, ss, sp.wrapping_add(size as u16), size) as u16)
+            } else {
+                None
+            };
+            let pops = (size * if i.mnemonic() == Retf { 2 } else { 1 }) as u16;
+            let extra = if i.op_count() == 1 {
+                i.immediate16()
+            } else {
+                0
+            };
+            ctx.cpu
+                .regs
+                .set_sp(sp.wrapping_add(pops).wrapping_add(extra));
+            if let Some(cs) = cs {
+                ctx.cpu.regs.cs = cs;
             }
             Some(ip)
         }
-        Iret => {
-            let ip = pop(ctx, 2) as u16;
-            ctx.cpu.regs.cs = pop(ctx, 2) as u16;
-            let f = pop(ctx, 2);
-            ctx.cpu.flags = Flags::from_bits_retain(ctx.cpu.flags.bits() & !0xffff | f);
+        Iret | Iretd => {
+            let size = if i.mnemonic() == Iretd { 4 } else { 2 };
+            let ss = ctx.cpu.regs.ss;
+            let sp = ctx.cpu.regs.get_sp();
+            let ip = isa::read_real_seg(ctx, ss, sp, size) as u16;
+            let cs = isa::read_real_seg(ctx, ss, sp.wrapping_add(size as u16), size) as u16;
+            let f = isa::read_real_seg(ctx, ss, sp.wrapping_add((size * 2) as u16), size);
+            ctx.cpu.regs.set_sp(sp.wrapping_add((size * 3) as u16));
+            ctx.cpu.regs.cs = cs;
+            ctx.cpu.flags = if size == 4 {
+                Flags::from_bits_retain(f)
+            } else {
+                Flags::from_bits_retain(ctx.cpu.flags.bits() & !0xffff | f)
+            };
             Some(ip)
         }
         Int | Int3 | Into => {
@@ -356,25 +377,44 @@ fn step(
             } else {
                 opsize(i)
             };
-            let v = pop(ctx, size);
-            // pop [mem] addresses with SP already incremented (Intel SDM POP).
-            isa::set_any(ctx, i, 0, v);
-            None
-        }
-        Pusha | Pushad => {
-            let size = if i.mnemonic() == Pusha { 2 } else { 4 };
-            let r = ctx.cpu.regs;
-            let sp = if size == 2 { r.esp & 0xffff } else { r.esp };
-            for v in [r.eax, r.ecx, r.edx, r.ebx, sp, r.ebp, r.esi, r.edi] {
-                push(ctx, size, v);
+            let ss = ctx.cpu.regs.ss;
+            let old_sp = ctx.cpu.regs.get_sp();
+            let v = isa::read_real_seg(ctx, ss, old_sp, size);
+            let new_sp = old_sp.wrapping_add(size as u16);
+            if i.op0_kind() == OpKind::Memory {
+                let new_esp = (ctx.cpu.regs.esp & !0xffff) | new_sp as u32;
+                let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
+                let off = isa::ea_offset_with_esp_any(ctx, i, new_esp) as u16;
+                isa::write_real_seg(ctx, seg, off, size, v);
+                ctx.cpu.regs.set_sp(new_sp);
+            } else {
+                ctx.cpu.regs.set_sp(new_sp);
+                isa::set_any(ctx, i, 0, v);
             }
             None
         }
+        Pusha | Pushad => {
+            let size = if i.mnemonic() == Pusha { 2u32 } else { 4u32 };
+            let r = ctx.cpu.regs;
+            let sp0 = if size == 2 { r.esp & 0xffff } else { r.esp };
+            let vals = [r.eax, r.ecx, r.edx, r.ebx, sp0, r.ebp, r.esi, r.edi];
+            let ss = r.ss;
+            let new_sp = r.get_sp().wrapping_sub((8 * size) as u16);
+            for (k, v) in vals.into_iter().enumerate() {
+                let off = new_sp.wrapping_add(((7 - k) as u32 * size) as u16);
+                isa::write_real_seg(ctx, ss, off, size, v);
+            }
+            ctx.cpu.regs.set_sp(new_sp);
+            None
+        }
         Popa | Popad => {
-            let size = if i.mnemonic() == Popa { 2 } else { 4 };
+            let size = if i.mnemonic() == Popa { 2u32 } else { 4u32 };
+            let ss = ctx.cpu.regs.ss;
+            let sp = ctx.cpu.regs.get_sp();
             let mut vals = [0u32; 8];
-            for v in vals.iter_mut() {
-                *v = pop(ctx, size);
+            for (k, v) in vals.iter_mut().enumerate() {
+                let off = sp.wrapping_add((k as u32 * size) as u16);
+                *v = isa::read_real_seg(ctx, ss, off, size);
             }
             // edi, esi, ebp, (esp skipped), ebx, edx, ecx, eax
             let set = |old: u32, v: u32| {
@@ -392,6 +432,7 @@ fn step(
             r.edx = set(r.edx, vals[5]);
             r.ecx = set(r.ecx, vals[6]);
             r.eax = set(r.eax, vals[7]);
+            r.set_sp(sp.wrapping_add((8 * size) as u16));
             None
         }
         Pushf | Pushfd => {
@@ -414,26 +455,35 @@ fn step(
             let size = opsize_stack(i);
             let alloc = i.immediate16();
             let level = i.immediate8_2nd() & 31;
-            push(ctx, size, ctx.cpu.regs.ebp);
-            let frame = ctx.cpu.regs.get_sp();
+            let ss = ctx.cpu.regs.ss;
+            let old_bp = ctx.cpu.regs.get_bp();
+            let mut sp = ctx.cpu.regs.get_sp().wrapping_sub(size as u16);
+            isa::write_real_seg(ctx, ss, sp, size, ctx.cpu.regs.ebp);
+            let frame = sp;
             for k in 1..level {
-                let bp = ctx.cpu.regs.get_bp().wrapping_sub(k as u16 * size as u16);
-                let v = ctx.memory.read::<u16>(segofs(ctx.cpu.regs.ss, bp)) as u32;
-                push(ctx, size, v);
+                let bp = old_bp.wrapping_sub(k as u16 * size as u16);
+                let v = isa::read_real_seg(ctx, ss, bp, size);
+                sp = sp.wrapping_sub(size as u16);
+                isa::write_real_seg(ctx, ss, sp, size, v);
             }
             if level > 0 {
-                push(ctx, size, frame as u32);
+                sp = sp.wrapping_sub(size as u16);
+                isa::write_real_seg(ctx, ss, sp, size, frame as u32);
             }
-            ctx.cpu.regs.set_bp(frame);
-            let sp = ctx.cpu.regs.get_sp().wrapping_sub(alloc);
-            ctx.cpu.regs.set_sp(sp);
+            if size == 4 {
+                ctx.cpu.regs.ebp = frame as u32;
+            } else {
+                ctx.cpu.regs.set_bp(frame);
+            }
+            ctx.cpu.regs.set_sp(sp.wrapping_sub(alloc));
             None
         }
         Leave => {
             let size = opsize_stack(i);
+            let ss = ctx.cpu.regs.ss;
             let bp = ctx.cpu.regs.get_bp();
-            ctx.cpu.regs.set_sp(bp);
-            let v = pop(ctx, size);
+            let v = isa::read_real_seg(ctx, ss, bp, size);
+            ctx.cpu.regs.set_sp(bp.wrapping_add(size as u16));
             if size == 2 {
                 ctx.cpu.regs.set_bp(v as u16);
             } else {
@@ -488,6 +538,42 @@ fn step(
             ctx.cpu.flags = Flags::from_bits_retain(f);
             None
         }
+
+        // ---- Divide errors (#DE -> IVT[0], fault semantics: push faulting IP, regs unchanged).
+        Div | Idiv => {
+            let signed = i.mnemonic() == Idiv;
+            let y = isa::get_any(ctx, i, 0);
+            let r = &ctx.cpu.regs;
+            let (ax, dx_ax, edx_eax) = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
+            let size = isa::size_of_any(i, 0);
+            let res = match (size, signed) {
+                (1, false) => crate::ops::div8(ax, y as u8).map(|(q, m)| (q as u32, m as u32)),
+                (2, false) => crate::ops::div16(dx_ax, y as u16).map(|(q, m)| (q as u32, m as u32)),
+                (_, false) => crate::ops::div32(edx_eax, y),
+                (1, true) => crate::ops::idiv8(ax as i16, y as i8)
+                    .map(|(q, m)| (q as u8 as u32, m as u8 as u32)),
+                (2, true) => crate::ops::idiv16(dx_ax as i32, y as i16)
+                    .map(|(q, m)| (q as u16 as u32, m as u16 as u32)),
+                (_, true) => {
+                    crate::ops::idiv32(edx_eax as i64, y as i32).map(|(q, m)| (q as u32, m as u32))
+                }
+            };
+            match res {
+                Some((q, m)) => {
+                    crate::fault::set_quotient(&mut ctx.cpu.regs, size, q, m);
+                    None
+                }
+                None => Some(interrupt(ctx, 0, i.ip() as u16)),
+            }
+        }
+        Aam => match crate::aam(ctx.cpu.regs.eax, i.immediate8(), ctx.cpu.flags.bits()) {
+            Some((eax, flags)) => {
+                ctx.cpu.regs.eax = eax;
+                ctx.cpu.flags = Flags::from_bits_retain(flags);
+                None
+            }
+            None => Some(interrupt(ctx, 0, i.ip() as u16)),
+        },
 
         // ---- Strings: CX counts and SI/DI wrap at 64K (16-bit address size); interp_isa's
         // single-step forms address through ctx.addr (segment * 16 in real mode).

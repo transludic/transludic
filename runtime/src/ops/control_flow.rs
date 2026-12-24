@@ -27,8 +27,13 @@ impl Context {
     }
 
     pub fn callf16(&mut self, ret: u16, seg: u16, addr: Cont) -> Cont {
-        self.push16(self.cpu.regs.cs);
-        self.push16(ret);
+        let ss = self.cpu.regs.ss;
+        let cs = self.cpu.regs.cs;
+        let sp1 = self.cpu.regs.get_sp().wrapping_sub(2);
+        let sp2 = sp1.wrapping_sub(2);
+        self.write_seg16(ss, sp1, cs);
+        self.write_seg16(ss, sp2, ret);
+        self.cpu.regs.set_sp(sp2);
         self.cpu.regs.cs = seg;
         addr
     }
@@ -213,22 +218,27 @@ impl Context {
     }
 
     pub fn ret32(&mut self, n: u16) -> Cont {
-        let ret = self.pop32();
-        self.cpu.regs.esp += n as u32;
+        let esp = self.cpu.regs.esp;
+        let ret = self.memory.read_low::<u32>(esp);
+        self.cpu.regs.esp = esp.wrapping_add(4).wrapping_add(n as u32);
         self.indirect32(ret)
     }
 
     pub fn ret16(&mut self, n: u16) -> Cont {
-        let ret = self.pop16();
-        self.cpu.regs.esp += n as u32;
+        let sp = self.cpu.regs.get_sp();
+        let ret = self.read_seg16(self.cpu.regs.ss, sp);
+        self.cpu.regs.set_sp(sp.wrapping_add(2).wrapping_add(n));
         self.indirect16((self.cpu.regs.cs, ret).into())
     }
 
     pub fn iret16(&mut self) -> Cont {
-        let ip = self.pop16();
-        let cs = self.pop16();
+        let ss = self.cpu.regs.ss;
+        let sp = self.cpu.regs.get_sp();
+        let ip = self.read_seg16(ss, sp);
+        let cs = self.read_seg16(ss, sp.wrapping_add(2));
+        let flags = self.read_seg16(ss, sp.wrapping_add(4));
+        self.cpu.regs.set_sp(sp.wrapping_add(6));
         self.cpu.regs.set_cs(cs);
-        let flags = self.pop16();
         // IRET restores IF with the rest of the flags (Intel SDM IRET); a real-mode DOS
         // program's IF is crate::dos's, which hardware interrupt delivery reads (issue 497).
         crate::dos::set_if(flags & 0x200 != 0);
@@ -237,9 +247,11 @@ impl Context {
     }
 
     pub fn retf16(&mut self, n: u16) -> Cont {
-        let ip = self.pop16();
-        let cs = self.pop16();
-        self.cpu.regs.esp += n as u32;
+        let ss = self.cpu.regs.ss;
+        let sp = self.cpu.regs.get_sp();
+        let ip = self.read_seg16(ss, sp);
+        let cs = self.read_seg16(ss, sp.wrapping_add(2));
+        self.cpu.regs.set_sp(sp.wrapping_add(4).wrapping_add(n));
         self.jmpf16(cs, ip)
     }
 
