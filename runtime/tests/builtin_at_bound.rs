@@ -8,5 +8,5 @@ mod bound;
 
 #[test]
 fn a_builtin_is_called_in_its_place() {
-    assert_eq!(bound::cases(), 12);
+    assert_eq!(bound::cases(runtime::Memory::leak_new(0x1_0000)), 12);
 }

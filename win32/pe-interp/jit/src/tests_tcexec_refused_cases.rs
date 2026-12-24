@@ -191,7 +191,7 @@ fn x87_unused(a: &mut CodeAssembler, _: &Env) -> R {
     a.ret()
 }
 
-fn case(name: &'static str, alone: &'static [(usize, usize)], fns: &[Body]) -> Case {
+pub fn case(name: &'static str, alone: &'static [(usize, usize)], fns: &[Body]) -> Case {
     Case {
         name,
         fns: fns.to_vec(),

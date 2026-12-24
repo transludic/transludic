@@ -16,7 +16,8 @@ pub(super) struct Summary {
 }
 
 impl Summary {
-    /// A CALL itself writes ESP and clears flags at the primary entry.
+    /// Not ESP, which the CALL itself writes, nor the flags, which are the
+    /// caller's only where the callee reads them.
     pub fn preserved(self) -> u32 {
         GPRS & !self.may
     }
@@ -342,7 +343,8 @@ impl Signature {
     /// `new`, or what rules it out.
     pub fn new_why(r: &Region, s: Summary) -> Result<Self, &'static str> {
         // An output set on only some paths must also be available as an
-        // input for the paths where it is unchanged. CALL clears flags.
+        // input for the paths where it is unchanged. A function that reads
+        // the flags it is entered with has no signature (`read_flags`).
         let inputs = (s.live | (s.may & !s.must) | 1 << 6) & !(1 << P_FLAGS);
         let results = s.may & GPRS;
         if results == 0 {

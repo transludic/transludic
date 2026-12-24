@@ -230,7 +230,7 @@ function instantiate(load) {
   });
   const state = {};
   for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
-  return { ...r, C, state, st: r.X.tcx_st() >>> 0, mem: r.X.tcx_mem() >>> 0, memLen: r.X.tcx_mem_len() >>> 0 };
+  return { ...r, C, state, bodies: load.bodies, st: r.X.tcx_st() >>> 0, mem: r.X.tcx_mem() >>> 0, memLen: r.X.tcx_mem_len() >>> 0 };
 }
 
 // ---- A run's end (tcexec-wasm state.rs `out`). ----
@@ -312,9 +312,9 @@ function page(name) {
 // The exit kinds and a result's decode are the runner's runtime's (runtime exit_kind.rs, by
 // tcx_exit_kind and tcx_exit): no number or form of them is written here.
 const EXIT = Object.fromEntries(['RET', 'NEXT', 'JUMP', 'GAP', 'GUARD'].map((name, k) => [name, probe.X.tcx_exit_kind(k) >>> 0]));
-/// A compiled function's result `x` (a BigInt of 64 bits): [its kind, its pc].
-function exitOf(X, x) {
-  const d = BigInt.asUintN(64, X.tcx_exit(x));
+/// The result `x` (a BigInt of 64 bits) of a compiled function of the instance `m`: [its kind, its pc].
+function exitOf(m, x) {
+  const d = BigInt.asUintN(64, m.X.tcx_exit(x, m.bodies ? 1 : 0));
   return [Number(d >> 32n), Number(d & 0xffffffffn)];
 }
 // The deusex-web issues of PLATFORM's entries.
@@ -558,7 +558,7 @@ function runCase(m, c) {
   let exitPc;
   try {
     x = BigInt.asUintN(64, t(m.st, m.mem, c.e));
-    [kind, pc] = exitOf(X, x);
+    [kind, pc] = exitOf(m, x);
     exitPc = pc;
     if (kind === EXIT.RET) {
       // Returned.
@@ -661,7 +661,7 @@ for (const name of dirs) {
     for (let k = 0; k < info.modules; k++) objects.push(path.join(dir, `m${k}.o`));
     const file = link(dir, objects);
     const bytes = fs.readFileSync(file);
-    load = { module: new WebAssembly.Module(bytes), limits: importLimits(bytes) };
+    load = { module: new WebAssembly.Module(bytes), limits: importLimits(bytes), bodies: info.bodies };
     m = instantiate(load);
   } catch (e) {
     total.loads_broken++;

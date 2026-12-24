@@ -13,6 +13,9 @@
 # Prints the totals and `tcexec_wasm: PASS` or `FAIL`; exit status 0 only for PASS: every run
 # that was repeated ends as the interpreter's did, every load linked, and no test failed in 2.
 #
+# TCX_REGISTERS=1: the functions in the form a Windows program's have on wasm, which calls with
+#   the registers in host registers (src/llvm_body.rs). Without it only the tests that ask for
+#   that form have it.
 # --driver-only: step 3 alone, over the dump and runner already there.
 # --keep-dump: steps 1 and 3, over the dump already there (after a change to the runner alone).
 # CARGO_TARGET_DIR: the checkout's target/ by default; everything is written under
