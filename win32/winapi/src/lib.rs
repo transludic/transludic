@@ -937,9 +937,16 @@ pub mod test_util {
             }
             cmd.env(k, v);
         }
-        cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env("SDL_VIDEODRIVER", "dummy")
-            .env("SDL_AUDIODRIVER", "dummy");
+        // (--include-ignored: the parent may be an ignored test that was asked for.)
+        cmd.args([
+            test,
+            "--exact",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_AUDIODRIVER", "dummy");
         cmd
     }
 
