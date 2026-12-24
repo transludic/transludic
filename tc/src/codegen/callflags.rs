@@ -353,6 +353,41 @@ fn names(bits: u32) -> String {
 }
 
 /// The functions with an instruction that writes the direction flag.
+/// Every function `marks` stores the arithmetic flags at the returns of (less those that only
+/// write the direction flag) is one whose callers func::flag_modes found reading them after the
+/// call (`ret`), and every function marked as reading the flags it is entered with is one
+/// flag_modes found reading them at its entry (`entry`): the calls to it handed it the flags
+/// (front::Formed::need).
+pub(super) fn check_returners(
+    marks: &Marks,
+    entry: &std::collections::HashSet<u32>,
+    ret: &std::collections::HashSet<u32>,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> Result<(), String> {
+    let direction = direction_writers(part, blocks);
+    let owner = |pc: u32| part.split.get(&pc).copied().unwrap_or(pc);
+    let has =
+        |set: &std::collections::HashSet<u32>, m: u32| set.contains(&m) || set.contains(&owner(m));
+    let returned = marks
+        .returned
+        .iter()
+        .filter(|&&m| !has(ret, m) && !direction.contains(&m));
+    let returned = returned.map(|m| {
+        format!("tc IR: {m:#x} returns flags its callers read, but its calls don't hand them")
+    });
+    let read = marks.read.iter().filter(|&&m| !has(entry, m));
+    let read = read.map(|m| {
+        format!("tc IR: {m:#x} reads the flags it is entered with, but its calls don't hand them")
+    });
+    let missed: Vec<String> = returned.chain(read).collect();
+    if missed.is_empty() {
+        Ok(())
+    } else {
+        Err(missed.join("\n"))
+    }
+}
+
 fn direction_writers(part: &Partition, blocks: &HashMap<u32, Block>) -> BTreeSet<u32> {
     let writes = |b: &u32| {
         let code = blocks.get(b).and_then(func::instrs).unwrap_or(&[]);

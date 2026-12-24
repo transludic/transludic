@@ -19,7 +19,7 @@ const G: u32 = 0x2000;
 /// No function is there.
 const NOWHERE: u32 = 0x9000;
 
-const STRICT: Options = Options {
+pub const STRICT: Options = Options {
     mode: Mode::Strict,
     div_side: false,
     table_side: true,
@@ -38,11 +38,16 @@ const PRIVATE: Options = Options {
     ..STRICT
 };
 
-type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+pub type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
 /// The function `body` assembles to at `pc`; `extra`: more block starts; `with`: the front
 /// end's settings.
-fn region_with(pc: u32, body: Body, extra: &[u32], with: impl FnOnce(Formed) -> Formed) -> Region {
+pub fn region_with(
+    pc: u32,
+    body: Body,
+    extra: &[u32],
+    with: impl FnOnce(Formed) -> Formed,
+) -> Region {
     let code = assemble(&b(body), pc, "facts");
     let blocks = blocks_of(&code, pc, extra);
     let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
@@ -52,7 +57,7 @@ fn region_with(pc: u32, body: Body, extra: &[u32], with: impl FnOnce(Formed) -> 
     r
 }
 
-fn region(pc: u32, body: Body) -> Region {
+pub fn region(pc: u32, body: Body) -> Region {
     region_with(pc, body, &[], |f| f)
 }
 
@@ -3107,6 +3112,47 @@ fn esp_after_a_cleanup_that_isnt_known() {
     let ff = &got.funcs[&F];
     assert!(!ff.live.args_indexed);
     assert_eq!(ff.sum.args, 0b1);
+}
+
+#[test]
+fn a_chunk_exit_is_a_sibling_edge() {
+    // The same chunk with its jumps to sibling chunks as constant returns (`with_siblings`) and
+    // as chunk exits (`with_chunks`): the same facts, and the sibling blocks are noted.
+    const B: u32 = F + 0x100;
+    const C: u32 = F + 0x200;
+    let body: Body = |a| {
+        a.push(ebx)?;
+        a.fld1()?;
+        a.mov(dword_ptr(esp - 8), eax)?;
+        a.cmp(eax, 1)?;
+        a.jz(B as u64)?;
+        a.jmp(C as u64)
+    };
+    let returns = region_with(F, body, &[], |f| f.with_siblings(HashSet::from([B, C])));
+    let jumps = region_with(F, body, &[], |f| {
+        f.with_chunks(HashMap::from([(B, B), (C, C)]), F)
+    });
+    let kinds = |r: &Region| {
+        let ops = r.blocks.iter().flat_map(|b| &b.ops);
+        ops.filter_map(|op| match op {
+            Op::Br(ir::Target::Out(x)) | Op::BrIf(_, ir::Target::Out(x)) => Some(x.kind),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&returns), [ir::EXIT_RET; 2]);
+    assert_eq!(kinds(&jumps), [ir::EXIT_CHUNK; 2]);
+    for opt in [STRICT, PRIVATE] {
+        let (want, got) = (
+            facts(std::slice::from_ref(&returns), opt),
+            facts(std::slice::from_ref(&jumps), opt),
+        );
+        let (want, got) = (&want.funcs[&F], &got.funcs[&F]);
+        assert_eq!(got.siblings, BTreeSet::from([B, C]));
+        assert_eq!(got.flags_why, Some(Why::Split));
+        assert!(got.sites.is_empty());
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+    }
 }
 
 #[test]

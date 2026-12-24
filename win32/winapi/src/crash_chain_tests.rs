@@ -29,6 +29,24 @@ fn chain_lists_known_return_addresses() {
     assert_eq!(chain, "[\"0x1005\"]");
 }
 
+/// The scan stops at the thread's stack base (TEB StackBase at fs:4): a return address above it
+/// isn't on this thread's stack.
+#[test]
+fn chain_ends_at_the_stack_base() {
+    let mut ctx = chain_context();
+    ctx.cpu.regs.fs_base = 0x9000;
+    for (base, want) in [
+        (0x8004u32, "[]"),
+        (0x8008, "[\"0x1005\"]"),
+        (0x7000, "[\"0x1005\"]"),
+    ] {
+        ctx.memory.write::<u32>(0x9004, base);
+        let mut chain = String::new();
+        write_chain(&ctx, &mut chain).unwrap();
+        assert_eq!(chain, want, "StackBase {base:#x}");
+    }
+}
+
 /// Counts the allocations a thread makes while it asks to (`allocations`). `host-heap-stats` has a
 /// global allocator of its own (memstat.rs).
 #[cfg(not(feature = "host-heap-stats"))]

@@ -926,80 +926,84 @@ fn tc_vec_edges() {
     );
 }
 
+/// The next of xorshift64 `s`, its top bits.
+pub(crate) fn vec_next(s: &mut u64) -> u32 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    (*s >> 20) as u32
+}
+
+/// `n` random moves and integer operations on parts of xmm0-4 and memory at esi and edi.
+pub(crate) fn vec_ops(a: &mut CodeAssembler, s: &mut u64, n: u32) -> Result<(), IcedError> {
+    let regs = [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7];
+    for _ in 0..n {
+        let (d, k) = (vec_next(s) % 4, vec_next(s) % 5);
+        let (x, y) = (regs[d as usize], regs[k as usize]);
+        let (from, to) = (esi + 4 * (vec_next(s) % 8), edi + 4 * (vec_next(s) % 40));
+        match vec_next(s) % 20 {
+            0 => a.movss(x, dword_ptr(from))?,
+            1 => a.movss(x, y)?,
+            2 => a.movss(dword_ptr(to), x)?,
+            3 => a.movups(x, xmmword_ptr(from))?,
+            4 => a.movups(xmmword_ptr(to), y)?,
+            5 => a.movaps(x, y)?,
+            6 => a.paddd(x, y)?,
+            7 => a.pxor(x, y)?,
+            8 => a.movlps(x, qword_ptr(from))?,
+            9 => a.movhps(x, qword_ptr(from))?,
+            10 => a.movlps(qword_ptr(to), y)?,
+            11 => a.movhps(qword_ptr(to), y)?,
+            12 => a.shufps(x, y, vec_next(s) & 0xff)?,
+            13 => a.movsd_2(x, y)?,
+            14 => a.andps(x, y)?,
+            15 => a.movd(x, eax)?,
+            16 => a.movd(eax, y)?,
+            17 => a.unpcklps(x, y)?,
+            18 => {
+                a.comisd(x, y)?;
+                a.setb(al)?
+            }
+            _ => a.xorps(x, x)?,
+        }
+    }
+    Ok(())
+}
+
 /// Two functions that write and read registers in parts, the first over branches, loops and
 /// calls of the second at `callee` (moves and integer operations: a NaN's bits would be
 /// anyone's). Each seventh callee touches no register.
 pub(crate) fn vec_flow_case(i: u32, callee: u32) -> [Asm; 2] {
     use crate::tests_tcexec_fns::b;
     let callee = callee as u64;
-    fn next(s: &mut u64) -> u32 {
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        (*s >> 20) as u32
-    }
-    fn some(a: &mut CodeAssembler, s: &mut u64, n: u32) -> Result<(), IcedError> {
-        let regs = [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7];
-        for _ in 0..n {
-            let (d, k) = (next(s) % 4, next(s) % 5);
-            let (x, y) = (regs[d as usize], regs[k as usize]);
-            let (from, to) = (esi + 4 * (next(s) % 8), edi + 4 * (next(s) % 40));
-            match next(s) % 20 {
-                0 => a.movss(x, dword_ptr(from))?,
-                1 => a.movss(x, y)?,
-                2 => a.movss(dword_ptr(to), x)?,
-                3 => a.movups(x, xmmword_ptr(from))?,
-                4 => a.movups(xmmword_ptr(to), y)?,
-                5 => a.movaps(x, y)?,
-                6 => a.paddd(x, y)?,
-                7 => a.pxor(x, y)?,
-                8 => a.movlps(x, qword_ptr(from))?,
-                9 => a.movhps(x, qword_ptr(from))?,
-                10 => a.movlps(qword_ptr(to), y)?,
-                11 => a.movhps(qword_ptr(to), y)?,
-                12 => a.shufps(x, y, next(s) & 0xff)?,
-                13 => a.movsd_2(x, y)?,
-                14 => a.andps(x, y)?,
-                15 => a.movd(x, eax)?,
-                16 => a.movd(eax, y)?,
-                17 => a.unpcklps(x, y)?,
-                18 => {
-                    a.comisd(x, y)?;
-                    a.setb(al)?
-                }
-                _ => a.xorps(x, x)?,
-            }
-        }
-        Ok(())
-    }
     [
         b(move |a| {
             let mut s = 0x9e37_79b9_7f4a_7c15 ^ (i as u64 + 1) << 32;
-            let mut n = |m| next(&mut s) % m;
+            let mut n = |m| vec_next(&mut s) % m;
             let shape = n(8);
             let counts: [u32; 6] = std::array::from_fn(|_| n(5));
             let [mut top, mut other, mut join, mut out] = std::array::from_fn(|_| a.create_label());
-            some(a, &mut s, counts[0])?;
+            vec_ops(a, &mut s, counts[0])?;
             a.mov(ecx, 3)?;
             a.set_label(&mut top)?;
-            some(a, &mut s, counts[1])?;
+            vec_ops(a, &mut s, counts[1])?;
             a.test(ebx, 1 << (i % 5))?;
             a.jz(other)?;
-            some(a, &mut s, counts[2])?;
+            vec_ops(a, &mut s, counts[2])?;
             if shape & 1 != 0 {
                 a.call(callee)?;
             }
-            some(a, &mut s, counts[3])?;
+            vec_ops(a, &mut s, counts[3])?;
             a.jmp(join)?;
             a.set_label(&mut other)?;
-            some(a, &mut s, counts[4])?;
+            vec_ops(a, &mut s, counts[4])?;
             if shape & 2 != 0 {
                 a.call(callee)?;
             }
             a.test(edx, 2)?;
             a.jz(out)?;
             a.set_label(&mut join)?;
-            some(a, &mut s, counts[5])?;
+            vec_ops(a, &mut s, counts[5])?;
             if shape & 4 != 0 {
                 a.dec(ecx)?;
                 a.jnz(top)?;
@@ -1014,8 +1018,8 @@ pub(crate) fn vec_flow_case(i: u32, callee: u32) -> [Asm; 2] {
                 return a.ret();
             }
             a.push(eax)?;
-            let n = 1 + next(&mut s) % 4;
-            some(a, &mut s, n)?;
+            let n = 1 + vec_next(&mut s) % 4;
+            vec_ops(a, &mut s, n)?;
             a.pop(eax)?;
             a.ret()
         }),

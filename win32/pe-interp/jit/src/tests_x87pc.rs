@@ -452,7 +452,8 @@ fn sdm_m32(rc: u16, src: u64) -> u32 {
 
 /// The LLVM back end's fst m32 (llvm.rs X87::St0F32), run and not only compiled: each region
 /// lowered into an llvm::module, built with rustup's opt and llc and linked by cc to a small C
-/// driver (state struct, 1 MiB of guest memory, the helpers aborting), run from each source
+/// driver (state struct, 1 MiB of guest memory; tcir_x87 rounds a double to a single under the
+/// control word it is given, the other helpers abort), run from each source
 /// under each RC. The rounding is decided at translation time: a mode the function itself
 /// loads (fldcw before the store) is followed; a mode set before entry (by the caller) is not,
 /// and the store rounds to nearest. Expected singles from the SDM's rules (`sdm_m32`), which
@@ -474,6 +475,13 @@ fn fst_m32_llvm_rounds_by_rc() {
                 sdm_m32(rc, src),
                 hw(cw, src),
                 "rule vs host: cw {cw:#06x} {src:#018x}"
+            );
+            // Operation 5 of the runtime's helper, which the driver below stands in for.
+            let helper = runtime::tcir::tcir_x87(5, cw.into(), f64::from_bits(src), 0.0) as f32;
+            assert_eq!(
+                helper.to_bits(),
+                sdm_m32(rc, src),
+                "tcir_x87: cw {cw:#06x} {src:#018x}"
             );
         }
     }
@@ -512,7 +520,8 @@ fn fst_m32_llvm_rounds_by_rc() {
         let p = |n: &str| dir.join(n);
         std::fs::write(p("r.ll"), &ll).unwrap();
         let driver = format!(
-            r#"#include <stdint.h>
+            r#"#include <fenv.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -521,6 +530,15 @@ int32_t jit_fallback(void *s, int32_t k) {{ fprintf(stderr, "jit_fallback %d\n",
 int32_t jit_ext(void *s, int32_t t) {{ fprintf(stderr, "jit_ext %d\n", t); exit(3); }}
 int32_t jit_poll(void *s) {{ return 0; }}
 void jit_call(void *s, void *m, int32_t t, int32_t r) {{ fprintf(stderr, "jit_call\n"); exit(3); }}
+double tcir_x87(int32_t op, int32_t cw, double a, double b) {{
+    static const int mode[4] = {{ FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO }};
+    if (op != 5) {{ fprintf(stderr, "tcir_x87 %d\n", op); exit(3); }}
+    volatile double v = a;
+    fesetround(mode[(cw >> 10) & 3]);
+    volatile float f = (float)v;
+    fesetround(FE_TONEAREST);
+    return f;
+}}
 /* Records in: the state struct, the 18 bytes at DATA (the double, 8 cleared, the control word
    at DATA + 16); out: the u32 at DATA + 8, the next pc. */
 int main(int argc, char **argv) {{
@@ -570,10 +588,11 @@ int main(int argc, char **argv) {{
         );
         run(
             Command::new("cc")
-                .args(["-O1", "-o"])
+                .args(["-O1", "-frounding-math", "-o"])
                 .arg(p("drv"))
                 .arg(p("driver.c"))
-                .arg(p("r.o")),
+                .arg(p("r.o"))
+                .arg("-lm"),
             "cc",
         );
         let (mut input, mut want) = (Vec::new(), Vec::new());

@@ -113,6 +113,10 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// The words of the vector registers across calls.
+#[path = "facts_lanes.rs"]
+pub mod lanes;
+
 pub const EBX: usize = 3;
 pub const ESI: usize = 4;
 pub const EDI: usize = 5;
@@ -3319,9 +3323,10 @@ impl Walk<'_> {
         let said = (self.outside)(x.at).unwrap_or(FLAGS_IN);
         match x.kind {
             // A chunk of a split function: a `ret` with a constant address is the jump to a
-            // sibling chunk (front.rs `Formed::with_siblings`); any other is taken for the
-            // function's return (esp isn't the function's entry esp in a chunk).
-            EXIT_RET if self.r.split => match vals.at(x.pc) {
+            // sibling chunk (front.rs `Formed::with_siblings`), as is EXIT_CHUNK (`with_chunks`);
+            // any other is taken for the function's return (esp isn't the function's entry esp
+            // in a chunk).
+            EXIT_RET | EXIT_CHUNK if self.r.split => match vals.at(x.pc) {
                 Av::Const(t) => {
                     out.flag_use(FlagUse::Sibling, word, Why::Split);
                     out.siblings.push(t);
@@ -3438,7 +3443,7 @@ impl Walk<'_> {
             out.x87_rets.push(depth(0, st.1 | why));
         };
         match x.kind {
-            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => lose(X87_UNKNOWN, out),
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => lose(X87_UNKNOWN, out),
             EXIT_RET => out.x87_rets.push(st),
             EXIT_JUMP | EXIT_NEXT => {
                 let target = match vals.at(x.pc) {
@@ -3483,7 +3488,7 @@ impl Walk<'_> {
         let esp = vals.at(x.state[ESP]);
         let pc = vals.at(x.pc);
         match x.kind {
-            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => {
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => {
                 Self::everything(vals, &x.state, stored, out)
             }
             EXIT_RET if !Self::own_return(x, ops, vals) => {
@@ -3570,13 +3575,14 @@ impl Walk<'_> {
             pushed: 0,
         };
         match x.kind {
-            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => {
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => {
                 out.lost.push((i, Why::Split));
                 // A jump to a sibling chunk stays in the function, and a `ret` returns from it;
                 // a jump out of it is a tail call as from any function. The front end leaves
-                // for a sibling and for an address out of a pointer with `EXIT_RET` too.
+                // for a sibling and for an address out of a pointer with `EXIT_RET` too, or for
+                // a sibling with `EXIT_CHUNK`.
                 let target = match pc {
-                    Av::Const(_) if x.kind == EXIT_RET => return,
+                    Av::Const(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
                     Av::Const(t) => Some(t),
                     _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
                     _ if self.opt.table_side && Self::table_default(ops, x.pc) => return,
