@@ -921,7 +921,8 @@ pub fn int31(ctx: &mut Context) {
             let base = m.read::<u16>(at + 2) as u32
                 | (m.read::<u8>(at + 4) as u32) << 16
                 | (m.read::<u8>(at + 7) as u32) << 24;
-            let (access, flags) = (m.read::<u8>(at + 5), m.read::<u8>(at + 6));
+            let access = m.read::<u8>(at.wrapping_add(5));
+            let flags = m.read::<u8>(at.wrapping_add(6));
             let sel = ctx.cpu.regs.get_bx();
             runtime::dos::set_seg_base(sel, base);
             note_code16(sel, base, access, flags);
