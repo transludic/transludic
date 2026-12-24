@@ -91,6 +91,8 @@ mod tests_tcexec_fscale;
 #[cfg(test)]
 mod tests_tcexec_gate;
 #[cfg(test)]
+mod tests_tcexec_kinds;
+#[cfg(test)]
 mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
 mod tests_tcexec_native;

@@ -11713,14 +11713,17 @@ fn check_inline_stack_arguments(retry: bool, check_result: bool) {
     // Run the inner callee in the interpreter via the ordinary direct
     // entry, retaining both caller-side depth checks in the generated IR.
     let stubs = stubs(&[INNER].into())
-        + r#"
-define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
+        + &format!(
+            r#"
+define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {{
   %ret = call i32 @tcc_1400(ptr %st, i32 %pc)
   %wide = zext i32 %ret to i64
-  %r = or i64 %wide, 17179869184
+  %r = or i64 %wide, {}
   ret i64 %r
-}
-"#;
+}}
+"#,
+            (crate::ir::EXIT_RET as u64) << 32
+        );
     let Some(m) = load(&ll, &stubs, "tc_inline_stack_arguments", &[CODE]) else {
         return;
     };
