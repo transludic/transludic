@@ -642,6 +642,13 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
             "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
         );
     }
+    // A string op leaves DF in the Context (above), and nothing stores the flags at a call: the
+    // instruction that clears it does so there too.
+    if text.contains("ctx.cpu.flags.set(Flags::DF, false);") {
+        out.push_str("CTX.cpu.flags.remove(Flags::DF);\n");
+    } else if text.contains("ctx.cpu.flags = Flags::from_bits_retain(") {
+        out.push_str("CTX.cpu.flags = flags.to_flags();\n");
+    }
     out.replace("ctx.memory.", "mem.")
         .replace("ctx.cpu64.regs", "regs")
         .replace("ctx.cpu.regs", "regs")
@@ -650,6 +657,7 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
             "flags = LFlags::from_bits_retain(",
         )
         .replace("ctx.cpu.flags", "flags")
+        .replace("CTX.", "ctx.")
 }
 
 /// TC_SPIN_CHECK=0 turns the spin checks (spin_heads) off.
@@ -3200,17 +3208,21 @@ impl<'a> CodeGen<'a> {
     /// (see below), not just at return addresses.
     fn gen_prologue(&mut self, f: &Func, part: &Partition, mode: &FnMode, mid: bool) {
         // A chunk of a split function is entered mid-function from its siblings (goto stores
-        // the flags in ctx), where arithmetic flags may still be live; DF stays the ABI's 0.
+        // the flags in ctx), where arithmetic flags may still be live, and DF, which is clear
+        // at the function's own entry.
         // Likewise structured code entered mid-function (`mid`): its dispatcher form, entered
         // by a computed jump that left through dispatch, and the structured form itself,
         // entered from the dispatcher form (see gen_structured).
-        let ctx_flags = "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }";
+        let whole = part.split.get(&f.entry).unwrap_or(&f.entry);
+        let ctx_flags = format!(
+            "{{ let mut f = LFlags::from_flags(ctx.cpu.flags); if entry == {whole:#x} {{ f.df = false; }} f }}"
+        );
         // Flat DOS: flags read before they are set at the entry come from the caller (see
         // spill_flags).
         let entry_reads =
             self.module.is_flat_dos() && mode.flags_in.get(&f.entry).copied().unwrap_or(1) != 0;
         let flags = if part.split.contains_key(&f.entry) || entry_reads {
-            ctx_flags.to_string()
+            ctx_flags
         } else if mid {
             format!(
                 "if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}",
