@@ -108,6 +108,8 @@ mod tests_path_mbcs;
 mod tests_string_bounds;
 #[cfg(test)]
 mod tests_wcsnlen;
+#[cfg(test)]
+mod tests_wildcard_args;
 mod time;
 #[cfg(test)]
 mod time_tests;
@@ -485,6 +487,12 @@ fn os_version(ctx: &mut Context) -> (u32, u32, u32) {
 #[win32_derive::dllexport(cdecl)]
 pub fn __p__fmode(ctx: &mut Context) -> u32 {
     data_export(ctx, "_fmode").unwrap()
+}
+
+// Wine: dlls/msvcrt/data.c __p___argc: &__argc.
+#[win32_derive::dllexport(cdecl)]
+pub fn __p___argc(ctx: &mut Context) -> u32 {
+    data_export(ctx, "__argc").unwrap_or(0)
 }
 
 // Wine: dlls/msvcrt/data.c __p___argv: &__argv.

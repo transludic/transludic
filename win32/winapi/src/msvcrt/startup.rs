@@ -16,21 +16,12 @@ use crate::kernel32;
 /// arguments; quotes group and aren't kept; 2n backslashes before a quote are n backslashes
 /// (and the quote groups), 2n+1 are n and a literal quote; other backslashes are literal;
 /// inside quotes a doubled quote is a literal quote.
-pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
-    {
-        let st = state();
-        if let (Some(&argc), Some(&argv)) = (st.blocks.get("argc"), st.blocks.get("argv")) {
-            return (argc, argv);
-        }
-    }
-    let cmd = {
-        let addr = kernel32::lock().command_line.command_line_8;
-        ctx.memory.read_cstr(addr).to_vec()
-    };
-    let mut list: Vec<Vec<u8>> = Vec::new();
-    let mut arg: Option<Vec<u8>> = None; // the argument being built, if one has started
+/// Parse the command line into `(bytes, was_quoted)` entries per Microsoft's C runtime rules.
+fn parse_cmdline(cmd: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut list: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut arg: Option<(Vec<u8>, bool)> = None;
     let mut quoted = false;
-    let mut rest = cmd.as_slice();
+    let mut rest = cmd;
     while let Some((&c, tail)) = rest.split_first() {
         rest = tail;
         match c {
@@ -41,41 +32,111 @@ pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
             }
             b'\\' => {
                 let run = 1 + rest.iter().take_while(|&&b| b == b'\\').count();
-                rest = &rest[run - 1..];
-                let a = arg.get_or_insert_with(Vec::new);
+                rest = rest.get(run - 1..).unwrap_or(&[]);
+                let (a, _) = arg.get_or_insert_with(|| (Vec::new(), false));
                 if rest.first() == Some(&b'"') {
                     a.extend(std::iter::repeat_n(b'\\', run / 2));
                     if run % 2 == 1 {
                         a.push(b'"');
-                        rest = &rest[1..];
+                        rest = rest.get(1..).unwrap_or(&[]);
                     }
                 } else {
                     a.extend(std::iter::repeat_n(b'\\', run));
                 }
             }
             b'"' => {
-                let a = arg.get_or_insert_with(Vec::new);
+                let (a, had_quote) = arg.get_or_insert_with(|| (Vec::new(), false));
+                *had_quote = true;
                 if quoted && rest.first() == Some(&b'"') {
                     a.push(b'"');
-                    rest = &rest[1..];
+                    rest = rest.get(1..).unwrap_or(&[]);
                 } else {
                     quoted = !quoted;
                 }
             }
-            _ => arg.get_or_insert_with(Vec::new).push(c),
+            _ => arg.get_or_insert_with(|| (Vec::new(), false)).0.push(c),
         }
     }
     list.extend(arg);
+    list
+}
+
+/// Expand unquoted wildcard arguments (after argv[0]) against the guest filesystem when
+/// `doWildCard` is requested in __getmainargs/__wgetmainargs.
+// C / MSDN: Expanding Wildcard Arguments
+fn expand_wildcard_arg(arg: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if !arg.iter().any(|&b| b == b'*' || b == b'?') {
+        return None;
+    }
+    let s = String::from_utf8_lossy(arg);
+    let split = s.rfind(['\\', '/']).map_or(0, |i| i.saturating_add(1));
+    let prefix = s.get(..split).unwrap_or("");
+    // Wildcards in directory components are not expanded (data.c:162 `%s*\*`).
+    if prefix.contains(['*', '?']) {
+        return None;
+    }
+    let matches: Vec<Vec<u8>> = kernel32::find_entries(&s)
+        .into_iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .map(|e| format!("{prefix}{}", e.name).into_bytes())
+        .collect();
+    (!matches.is_empty()).then_some(matches)
+}
+
+fn build_args(ctx: &mut Context, expand_wildcards: bool) -> (u32, u32) {
+    let cmd = {
+        let addr = kernel32::lock().command_line.command_line_8;
+        ctx.memory.read_cstr(addr).to_vec()
+    };
+    let parsed = parse_cmdline(&cmd);
+    let mut list: Vec<Vec<u8>> = Vec::with_capacity(parsed.len());
+    for (idx, (a, had_quote)) in parsed.into_iter().enumerate() {
+        if expand_wildcards
+            && idx > 0
+            && !had_quote
+            && let Some(expanded) = expand_wildcard_arg(&a)
+        {
+            list.extend(expanded);
+        } else {
+            list.push(a);
+        }
+    }
     let ps = ptr_size(ctx);
-    let arr = galloc(ctx, ps * (list.len() as u32 + 1));
+    let arr = galloc(
+        ctx,
+        ps.saturating_mul((list.len() as u32).saturating_add(1)),
+    );
     for (k, a) in list.iter().enumerate() {
         let s = gstr(ctx, a);
-        write_ptr(ctx, arr + ps * k as u32, s);
+        write_ptr(ctx, arr.wrapping_add(ps.saturating_mul(k as u32)), s);
     }
-    let mut st = state();
-    st.blocks.insert("argv", arr);
-    st.blocks.insert("argc", list.len() as u32);
-    (list.len() as u32, arr)
+    let count = list.len() as u32;
+    let (argc_var, argv_var) = {
+        let mut st = state();
+        st.blocks.insert("argv", arr);
+        st.blocks.insert("argc", count);
+        (
+            st.blocks.get("__argc").copied(),
+            st.blocks.get("__argv").copied(),
+        )
+    };
+    if let Some(a) = argc_var {
+        ctx.memory.write::<u32>(a, count);
+    }
+    if let Some(a) = argv_var {
+        write_ptr(ctx, a, arr);
+    }
+    (count, arr)
+}
+
+pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
+    {
+        let st = state();
+        if let (Some(&argc), Some(&argv)) = (st.blocks.get("argc"), st.blocks.get("argv")) {
+            return (argc, argv);
+        }
+    }
+    build_args(ctx, false)
 }
 
 /// MinGW's and MSVC's startup code: argc, argv and the environment for main().
@@ -86,10 +147,10 @@ pub fn __getmainargs(
     argc: u32,
     argv: u32,
     envp: u32,
-    _expand_wildcards: i32,
+    expand_wildcards: i32,
     _startupinfo: u32,
 ) -> i32 {
-    let (n, arr) = args(ctx);
+    let (n, arr) = build_args(ctx, expand_wildcards != 0);
     ctx.memory.write::<u32>(argc, n);
     write_ptr(ctx, argv, arr);
     // Wine: dlls/msvcrt/data.c __getmainargs: *envp = _environ (as it is now, not __initenv).
@@ -110,38 +171,33 @@ pub fn __wgetmainargs(
     argc: u32,
     wargv: u32,
     wenvp: u32,
-    _expand_wildcards: i32,
+    expand_wildcards: i32,
     _startupinfo: u32,
 ) -> i32 {
-    let (n, arr) = args(ctx);
+    let (n, arr) = build_args(ctx, expand_wildcards != 0);
     ctx.memory.write::<u32>(argc, n);
     let ps = ptr_size(ctx);
-    let wide = block(
-        ctx,
-        "__wargv",
-        ps.wrapping_mul(n.saturating_add(1)),
-        |ctx, list| {
-            for i in 0..n {
-                let a = read_ptr(ctx, arr.wrapping_add(ps.wrapping_mul(i)));
-                let units: Vec<u16> = ctx
-                    .memory
-                    .read_cstr(a)
-                    .iter()
-                    .map(|&b| kernel32::cp1252_to_unicode(b))
-                    .chain(std::iter::once(0))
-                    .collect();
-                let w = galloc(
-                    ctx,
-                    u32::try_from(units.len()).unwrap_or(0).saturating_mul(2),
-                );
-                for (k, &u) in units.iter().enumerate() {
-                    ctx.memory
-                        .write::<u16>(w.wrapping_add((k as u32).wrapping_mul(2)), u);
-                }
-                write_ptr(ctx, list.wrapping_add(ps.wrapping_mul(i)), w);
-            }
-        },
-    );
+    let wide = galloc(ctx, ps.saturating_mul(n.saturating_add(1)));
+    for i in 0..n {
+        let a = read_ptr(ctx, arr.wrapping_add(ps.saturating_mul(i)));
+        let units: Vec<u16> = ctx
+            .memory
+            .read_cstr(a)
+            .iter()
+            .map(|&b| kernel32::cp1252_to_unicode(b))
+            .chain(std::iter::once(0))
+            .collect();
+        let w = galloc(
+            ctx,
+            u32::try_from(units.len()).unwrap_or(0).saturating_mul(2),
+        );
+        for (k, &u) in units.iter().enumerate() {
+            ctx.memory
+                .write::<u16>(w.wrapping_add((k as u32).wrapping_mul(2)), u);
+        }
+        write_ptr(ctx, wide.wrapping_add(ps.saturating_mul(i)), w);
+    }
+    state().blocks.insert("__wargv", wide);
     write_ptr(ctx, wargv, wide);
     let env = super::environ::wenviron_now(ctx);
     write_ptr(ctx, wenvp, env);
