@@ -243,7 +243,7 @@ refused!(
 refused!(
     /// RaiseException through a function pointer, continued by the frame's handler: back after
     /// the call, its four arguments popped.
-    // Wine: dlls/ntdll/signal_i386.c call_stack_handlers (ExceptionContinueExecution)
+    // Wine: dlls/ntdll/signal_i386.c call_seh_handlers (ExceptionContinueExecution)
     raise_exception_through_a_pointer,
     |met| {
         // mov eax, F; call eax
@@ -505,6 +505,7 @@ fn compare(a: Asm) -> Asm {
 
 refused!(
     /// A builtin that calls back, refused, sorts; the callback runs under the trampoline's call.
+    // ISO C89 7.10.5.2: ascending order by the comparison function
     qsort_calls_back,
     |met| {
         let code = at(CODE)
@@ -526,6 +527,7 @@ refused!(
 refused!(
     /// A call refused inside such a callback is the callback's trampoline's to make: here an
     /// exception raised and continued in each comparison. qsort and its caller go on unharmed.
+    // ISO C89 7.10.5.2; Wine: dlls/ntdll/signal_i386.c call_seh_handlers (ExceptionContinueExecution)
     exception_in_a_callback,
     |met| {
         let code = at(CODE)

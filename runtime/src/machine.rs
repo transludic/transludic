@@ -186,11 +186,6 @@ pub struct Context {
     /// Set by a builtin that transfers control somewhere other than its return address
     /// (exception dispatch, longjmp); translated code checks it after every builtin call.
     pub redirect: u32,
-    /// A builtin's address, when dispatch has just refused the call at the depth bound
-    /// (`run_builtin`): the trampoline handed that address back must make the call, with the return
-    /// address still on the guest stack, and not treat it as a place code returned to
-    /// (`Context::resume`, which takes it). 0: none.
-    pub refused: u32,
     /// Translated calls currently nested as host calls. A call made at `interrupt::max_depth()`
     /// returns its target to the trampoline instead (see tc's call codegen), unwinding the host
     /// stack: every frame's state is in ctx and guest memory, and the trampoline resumes callers
@@ -201,6 +196,11 @@ pub struct Context {
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
+    /// A builtin's address, when dispatch has just refused the call at the depth bound
+    /// (`run_builtin`): the trampoline handed that address back must make the call, with the return
+    /// address still on the guest stack, and not treat it as a place code returned to
+    /// (`Context::resume`, which takes it). 0: none.
+    pub refused: u32,
     /// 64-bit code's registers (unused by 32-bit code).
     pub cpu64: Cpu64,
 }
