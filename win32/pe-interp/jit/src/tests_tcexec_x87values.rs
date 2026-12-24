@@ -36,6 +36,7 @@ fn chopped_quotients_of_registers() {
     let cases = [false, true].map(|reverse| {
         let name = if reverse { "fdivrp" } else { "fdivp" };
         let (_, body) = case("", move |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             // fdivp: ST(1) / ST(0); fdivrp: ST(0) / ST(1).
             let (first, second) = if reverse { (8, 0) } else { (0, 8) };
             a.fld(qword_ptr(esi + first))?;
@@ -110,6 +111,7 @@ fn chopped_pair_of_products() {
     // tests_tcexec_x87win.rs tc_x87_directed_scale_pair's products, stored as doubles once the
     // window has ended.
     let (name, body) = case("two products of one scale", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         a.fld(st0)?;
         a.fmul_2(st0, st4)?;
         a.fxch(st0, st1)?;
@@ -130,7 +132,8 @@ fn chopped_pair_of_products() {
                 let (([scale, x, y], _), mode) = pick(k);
                 let top = [1, 4][k / 2 % 2];
                 let f = &mut ctx.cpu.fpu;
-                (f.st_top, f.control) = (top, MODES[mode]);
+                f.st_top = top;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 for (i, v) in [scale, scale, x, y].into_iter().enumerate() {
                     f.st[top + i] = f64::from_bits(v);
                 }
@@ -150,7 +153,6 @@ fn chopped_pair_of_products() {
                 )]
             },
         },
-        true,
         paired,
         |_| {},
     );
@@ -173,6 +175,7 @@ fn precision_24_ignored_in_a_chopped_window() {
     ];
     // tests_tcexec_x87win.rs tc_x87_window_chop_live's body: (1 / ST(0)) * ST(1) - 0.125.
     let (name, body) = case("values left on the stack across fldcw", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
         a.fadd(dword_ptr(esi + 4))?;
@@ -190,7 +193,8 @@ fn precision_24_ignored_in_a_chopped_window() {
                 let f = &mut ctx.cpu.fpu;
                 // At top 7 the window has one operand too few and the runtime does it all: that
                 // run is only compared with the interpreter.
-                (f.st_top, f.control) = (top, MODES[mode]);
+                f.st_top = top;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 (f.st[6], f.st[7]) = (a, b);
                 ctx.memory.write::<f32>(DATA, 1.);
                 ctx.memory.write::<f32>(DATA + 4, -0.125);
@@ -209,7 +213,6 @@ fn precision_24_ignored_in_a_chopped_window() {
                 )]
             },
         },
-        true,
         |_| {},
     );
 }
@@ -265,6 +268,7 @@ fn dependent_products_rounded_down() {
     ];
     // tests_tcexec_x87pcfixed.rs tc_x87_pc_fixed_dependent_products' first body.
     let (name, body) = case("fixed entry with dependent x87 products", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         let mut join = a.create_label();
         a.fld(dword_ptr(esi))?;
         a.fsub(dword_ptr(esi + 4))?;
@@ -300,7 +304,8 @@ fn dependent_products_rounded_down() {
         &Hooks {
             prep: &|k, ctx| {
                 let ((operands, _), mode, odd) = pick(k);
-                (ctx.cpu.fpu.st_top, ctx.cpu.fpu.control) = (8, MODES[mode]);
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 ctx.cpu.regs.ebx = odd as u32;
                 ctx.memory.write::<[u32; 4]>(DATA, operands);
             },
@@ -319,7 +324,6 @@ fn dependent_products_rounded_down() {
                 )]
             },
         },
-        true,
         |_| {},
     );
 }
@@ -362,6 +366,7 @@ fn chopped_pair_of_tiny_products() {
         ),
     ];
     let (name, body) = case("two tiny products of one scale", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         a.fld(st0)?;
         a.fmul_2(st0, st4)?;
         a.fxch(st0, st1)?;
@@ -382,7 +387,8 @@ fn chopped_pair_of_tiny_products() {
                 let ((x, ..), mode) = pick(k);
                 let top = [1, 4][k / 2 % 2];
                 let f = &mut ctx.cpu.fpu;
-                (f.st_top, f.control) = (top, MODES[mode]);
+                f.st_top = top;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 for (i, v) in [SCALE, SCALE, x, x | SIGN].into_iter().enumerate() {
                     f.st[top + i] = f64::from_bits(v);
                 }
@@ -408,7 +414,6 @@ fn chopped_pair_of_tiny_products() {
                 )]
             },
         },
-        true,
         paired,
         |_| {},
     );

@@ -68,7 +68,6 @@ fn a_repeated_nested_countdown() {
                     .collect()
             },
         },
-        false,
         |_| {},
     );
 }
@@ -128,7 +127,6 @@ fn a_countdown_to_two_fixed_points() {
                     .collect()
             },
         },
-        false,
         |_| {},
     );
 }

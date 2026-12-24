@@ -116,7 +116,7 @@ fn check(
         ]);
     }
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
     let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
     for text in ["define internal i64 @tcip_", "call i64 @tcip_"] {
         let it = format!("{text}{TARGET:x}(");

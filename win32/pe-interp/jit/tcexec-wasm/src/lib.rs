@@ -363,7 +363,7 @@ pub extern "C" fn tcx_extern() -> usize {
     let name = std::str::from_utf8(&runner().buf).unwrap_or_default();
     entries!(name: tcir_recursion_room tcir_call_skipped tcir_call_nested tcir_finish tcir_rdtsc
         tcir_rcpss tcir_rsqrtss tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fpu_image
-        tcir_xchg tcir_x87 tcir_fcw_note tcir_locked tcir_port_in tcir_rep_movs tcir_movsd_1
+        tcir_xchg tcir_x87 tcir_locked tcir_port_in tcir_rep_movs tcir_movsd_1
         tcir_movsd_2 tcir_movsd_3 tcir_movsd_4 tcir_movsd_5 tcir_movsd_6 tcir_movsd_7
         tcir_movsd_8 tcir_movsd_9 tcir_movsd_10 tcir_movsd_11 tcir_movsd_12 tcir_movsd_13
         tcir_movsd_14 tcir_movsd_15 tcir_movsd_16 tcir_rep_stos tcir_cmpxchg tcir_cmpxchg8b

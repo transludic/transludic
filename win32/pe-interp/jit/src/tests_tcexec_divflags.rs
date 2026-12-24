@@ -169,7 +169,6 @@ fn flags_across_a_divide() {
                         )]
                     },
                 },
-                false,
                 |ll| {
                     // The way past the divide without the flags of before it.
                     if vector {

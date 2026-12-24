@@ -50,7 +50,7 @@ mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i64 @tcir_fist(i32, i32, double)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i64 @tcir_fist(i32, i32, double)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 // LLVM may choose any NaN. Only a NaN result needs the x86 payload
@@ -298,7 +298,6 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
-    dynamic_rc: bool,
     dispatch: Option<u32>,
     foreign_entry: bool,
     /// The function whose entry switch lists its kept entries only.
@@ -323,7 +322,6 @@ struct Lx<'a> {
     depth: Option<usize>,
     bad_depth: bool,
     modes: &'a HashMap<(usize, usize), Option<u32>>,
-    dynamic_rc: bool,
     rc: Option<u32>,
     r: &'a Region,
     bi: usize,
@@ -398,7 +396,6 @@ struct Lx<'a> {
     decls: Vec<String>,
     /// tc: the vector and x87 state the function uses (`vec_mask`).
     vmask: u32,
-    changes_cw: bool,
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
@@ -606,7 +603,7 @@ impl Lx<'_> {
     }
 
     fn round_op(&self) -> &'static str {
-        match self.rc.unwrap() {
+        match self.rc.unwrap_or(0) {
             0 => "roundeven",
             1024 => "floor",
             2048 => "ceil",
@@ -621,6 +618,62 @@ impl Lx<'_> {
         let _ = writeln!(
             self.body,
             "  {dst} = call double @tcir_x87(i32 {op}, i32 {cw}, double {a}, double {b})"
+        );
+    }
+
+    // Branch only for an inherited or otherwise unknown RC. LLVM can
+    // forward the test through successive conversions of the same word.
+    fn conversion(
+        &mut self,
+        dst: &str,
+        width: u32,
+        input: &str,
+        emit: impl FnOnce(&mut Self, &str),
+    ) {
+        if self.rc.is_some() {
+            return emit(self, dst);
+        }
+        let cw = self.load_state(S_FCW);
+        let tag = self.fresh("rc");
+        let (fast, cold, end) = (
+            format!("{tag}nearest"),
+            format!("{tag}directed"),
+            format!("{tag}end"),
+        );
+        let _ = writeln!(
+            self.body,
+            "  %{tag}bits = and i32 {cw}, 3072
+  %{tag}ok = icmp eq i32 %{tag}bits, 0
+  br i1 %{tag}ok, label %{fast}, label %{cold}, !prof !{{!\"branch_weights\", i32 2000, i32 1}}"
+        );
+        self.label(fast.clone());
+        emit(self, &format!("{dst}fast"));
+        let _ = writeln!(self.body, "  br label %{end}");
+        self.label(cold.clone());
+        let ty = if width == 0 {
+            let _ = writeln!(
+                self.body,
+                "  {dst}slow = call double @tcir_x87(i32 6, i32 {cw}, double {input}, double 0.0)"
+            );
+            "double"
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {dst}raw = call i64 @tcir_fist(i32 {width}, i32 {cw}, double {input})"
+            );
+            if width == 64 {
+                "i64"
+            } else {
+                let _ = writeln!(self.body, "  {dst}slow = trunc i64 {dst}raw to i32");
+                "i32"
+            }
+        };
+        let slow = if width == 64 { "raw" } else { "slow" };
+        let _ = writeln!(self.body, "  br label %{end}");
+        self.label(end);
+        let _ = writeln!(
+            self.body,
+            "  {dst} = phi {ty} [ {dst}fast, %{fast} ], [ {dst}{slow}, %{cold} ]"
         );
     }
 
@@ -641,48 +694,40 @@ impl Lx<'_> {
         };
         self.st_ptr(0, &format!("{me}p"));
         let _ = writeln!(self.body, "  {me}d = load double, ptr {me}p, align 8");
-        if self.rc.is_none() {
-            let cw = self.load_state(S_FCW);
-            let _ = writeln!(
-                self.body,
-                "  {me}i = call i64 @tcir_fist(i32 {width}, i32 {cw}, double {me}d)"
-            );
-            if wide {
-                let _ = writeln!(self.body, "  {dst} = or i64 {me}i, 0");
-            } else {
-                let _ = writeln!(self.body, "  {dst} = trunc i64 {me}i to i32");
-            }
-        } else if self.native_sse {
-            let t = if self.rc == Some(0) { "" } else { "t" };
-            let src = if matches!(self.rc, Some(1024 | 2048)) {
-                let op = self.round_op();
+        let emit = |lx: &mut Self, dst: &str| {
+            if lx.native_sse {
+                let t = if lx.rc.unwrap_or(0) == 0 { "" } else { "t" };
+                let src = if matches!(lx.rc, Some(1024 | 2048)) {
+                    let op = lx.round_op();
+                    let _ = writeln!(
+                        lx.body,
+                        "  {me}r = call double @llvm.{op}.f64(double {me}d)"
+                    );
+                    "r"
+                } else {
+                    "d"
+                };
                 let _ = writeln!(
-                    self.body,
-                    "  {me}r = call double @llvm.{op}.f64(double {me}d)"
+                    lx.body,
+                    "  {me}vec = insertelement <2 x double> zeroinitializer, double {me}{src}, i32 0\n  {dst} = call {ty} @llvm.x86.sse2.cvt{t}sd2si{suffix}(<2 x double> {me}vec)"
                 );
-                "r"
             } else {
-                "d"
-            };
-            let _ = writeln!(
-                self.body,
-                "  {me}vec = insertelement <2 x double> zeroinitializer, double {me}{src}, i32 0\n  {dst} = call {ty} @llvm.x86.sse2.cvt{t}sd2si{suffix}(<2 x double> {me}vec)"
-            );
-        } else {
-            // Wasm's saturating conversion differs from the integer indefinite on overflow.
-            let op = self.round_op();
-            let min = if wide { i64::MIN } else { i32::MIN as i64 };
-            let (lo, hi) = ((min as f64).to_bits(), (-(min as f64)).to_bits());
-            let _ = writeln!(
-                self.body,
-                "  {me}r = call double @llvm.{op}.f64(double {me}d)
+                // Wasm's saturating conversion differs from the integer indefinite on overflow.
+                let op = lx.round_op();
+                let min = if wide { i64::MIN } else { i32::MIN as i64 };
+                let (lo, hi) = ((min as f64).to_bits(), (-(min as f64)).to_bits());
+                let _ = writeln!(
+                    lx.body,
+                    "  {me}r = call double @llvm.{op}.f64(double {me}d)
   {me}ge = fcmp oge double {me}r, 0x{lo:016X}
   {me}lt = fcmp olt double {me}r, 0x{hi:016X}
   {me}ok = and i1 {me}ge, {me}lt
   {me}v = call {ty} @llvm.fptosi.sat.{ty}.f64(double {me}r)
   {dst} = select i1 {me}ok, {ty} {me}v, {ty} {min}"
-            );
-        }
+                );
+            }
+        };
+        self.conversion(&dst, width, &format!("{me}d"), emit);
         if wide {
             let sh = if x == X87::St0I64Hi { 32 } else { 0 };
             let _ = writeln!(
@@ -1184,19 +1229,17 @@ impl Lx<'_> {
                     FUn::Sqrt | FUn::Round => {
                         let _ = writeln!(self.body, "  {me}xf = bitcast i64 {me}x to double");
                         let sqrt = matches!(op, FUn::Sqrt);
-                        if self.rc.is_none() || sqrt && self.rc != Some(0) {
-                            self.helper(
-                                &format!("{me}rf"),
-                                if sqrt { TC_X87_SQRT } else { 6 },
-                                &format!("{me}xf"),
-                                "0.0",
-                            );
+                        let (dst, src) = (format!("{me}rf"), format!("{me}xf"));
+                        if sqrt && self.rc != Some(0) {
+                            self.helper(&dst, TC_X87_SQRT, &src, "0.0");
                         } else {
                             let f = if sqrt { "sqrt" } else { self.round_op() };
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}rf = call double @llvm.{f}.f64(double {me}xf)"
-                            );
+                            self.conversion(&dst, 0, &src, |lx, out| {
+                                let _ = writeln!(
+                                    lx.body,
+                                    "  {out} = call double @llvm.{f}.f64(double {src})"
+                                );
+                            });
                         }
                         let _ = writeln!(self.body, "  {me}r = bitcast double {me}rf to i64");
                     }
@@ -1337,10 +1380,6 @@ impl Lx<'_> {
         }
         if self.tc.is_some() {
             let pc = self.val(x.pc);
-            if x.kind == EXIT_RET && self.changes_cw && !self.dynamic_rc && self.rc != Some(0) {
-                let cw = self.load_state(S_FCW);
-                let _ = writeln!(self.body, "  call void @tcir_fcw_note(i32 {cw})");
-            }
             let tag = self.fresh("vo");
             self.spill_fpu(&tag);
             vec_copy(&mut self.body, self.vmask, false, &tag);
@@ -1610,11 +1649,11 @@ impl Lx<'_> {
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
             let op = &b.ops[v];
-            self.rc = if self.dynamic_rc {
-                None
-            } else {
-                self.modes.get(&(self.bi, v)).copied().unwrap_or(Some(0))
-            };
+            self.rc = self
+                .modes
+                .get(&(self.bi, v))
+                .copied()
+                .unwrap_or_else(|| (!predicate::conversion(op)).then_some(0));
             if v < merged_until && matches!(op, Op::Select(..)) {
                 continue;
             }
@@ -3470,16 +3509,7 @@ pub fn tc_check(r: &Region) -> Result<(), String> {
 /// A module of tc functions (each region with `entries`); `resolve(target)` names the C entry
 /// (`i32 (ptr st, i32 entry)`) a direct call to `target` calls, None for `tcir_dispatch`.
 pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -> String {
-    module_tc_x87(regions, resolve, false)
-}
-
-/// As module_tc, optionally honoring the runtime RC across calls.
-pub fn module_tc_x87(
-    regions: &[&Region],
-    resolve: &dyn Fn(u32) -> Option<String>,
-    dynamic_rc: bool,
-) -> String {
-    module_tc_target(regions, resolve, dynamic_rc, false)
+    module_tc_target(regions, resolve, false)
 }
 
 /// A target-specific variant can use SSE for f32 arithmetic and x87 fist[p].
@@ -3487,23 +3517,20 @@ pub fn module_tc_x87(
 pub fn module_tc_target(
     regions: &[&Region],
     resolve: &dyn Fn(u32) -> Option<String>,
-    dynamic_rc: bool,
     native_sse: bool,
 ) -> String {
-    module_tc_planned(regions, resolve, dynamic_rc, native_sse, None)
+    module_tc_planned(regions, resolve, native_sse, None)
 }
 
 pub fn module_tc_planned(
     regions: &[&Region],
     resolve: &dyn Fn(u32) -> Option<String>,
-    dynamic_rc: bool,
     native_sse: bool,
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
 ) -> String {
     check::module(module_tc_inner(
         regions,
         resolve,
-        dynamic_rc,
         native_sse,
         &[],
         Links {
@@ -3525,7 +3552,6 @@ pub fn module_tc_linked(
     r: &Region,
     by_pc: &HashMap<u32, &Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
-    dynamic_rc: bool,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
     let mut regions = leaf::select(r, by_pc, resolve);
@@ -3569,7 +3595,6 @@ pub fn module_tc_linked(
         foreign_entry: plan.foreign_entry(r.pc),
         narrow: None,
         depths: plan.depths,
-        dynamic_rc,
         reusable: &reusable,
         caller: (!counted).then_some(r),
 
@@ -3594,7 +3619,7 @@ pub fn module_tc_linked(
                 narrow: narrow.as_ref(),
                 ..links
             };
-            let ll = module_tc_inner(&regions, resolve, dynamic_rc, native, &regions[1..], links);
+            let ll = module_tc_inner(&regions, resolve, native, &regions[1..], links);
             let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
             match &mut enter {
                 Some(enter) if !more.is_empty() => enter.extend(more),
@@ -3650,7 +3675,6 @@ pub fn module_tc_linked(
 fn module_tc_inner(
     regions: &[&Region],
     resolve: &dyn Fn(u32) -> Option<String>,
-    dynamic_rc: bool,
     native_sse: bool,
     leaves: &[&Region],
     links: Links<'_>,
@@ -3693,10 +3717,6 @@ fn module_tc_inner(
             },
         );
     }
-    let links = Links {
-        dynamic_rc,
-        ..links
-    };
     for r in regions {
         let primary = (vec_mask(r) & TC_X87 == 0)
             .then(|| {
@@ -3871,8 +3891,6 @@ fn module_tc_inner(
         // its hook's entry (runtime tcir.rs).
         s += "@tcir_safepoint_requests = external hidden global i32\ndeclare void @tcir_safepoint() cold\n";
     }
-    // The object cache keys the entire module text. Unused branch weights
-    // would invalidate unrelated functions when switching x87 modes.
     if s.contains("call i32 @tcir_call_nested(") {
         s += "declare i32 @tcir_call_nested(ptr, i32, i32, ptr)\n";
     }
@@ -4685,15 +4703,15 @@ fn emit_with<'a>(
             }
         }
         if vmask & TC_X87 != 0
-            && (links.dynamic_rc
-                || r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                    matches!(
+            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                predicate::conversion(op)
+                    || matches!(
                         op,
                         Op::LoadState(S_FCC | S_FCW)
                             | Op::StoreState(S_FCC | S_FCW, _)
                             | Op::FpuImage(..)
                     )
-                }))
+            })
         {
             let _ = writeln!(
                 entry,
@@ -4855,11 +4873,7 @@ fn emit_with<'a>(
         _ => None,
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
-    let modes = if links.dynamic_rc {
-        HashMap::new()
-    } else {
-        predicate::rounding(r)
-    };
+    let modes = predicate::rounding(r);
     let calls: Vec<_> = if let Some(abis) = links.signatures
         && !abis.is_empty()
         && self_loop.is_none()
@@ -4980,7 +4994,6 @@ fn emit_with<'a>(
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
             modes: &modes,
-            dynamic_rc: links.dynamic_rc,
             rc: Some(0),
             index_alias: None,
             integer_leaf,
@@ -5038,7 +5051,6 @@ fn emit_with<'a>(
             tc,
             decls: std::mem::take(decls),
             vmask,
-            changes_cw: !modes.is_empty(),
             fast: 0..0,
             fast_suffix: None,
             preserve_accesses: tc.is_some()

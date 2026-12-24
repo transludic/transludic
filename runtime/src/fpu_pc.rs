@@ -533,9 +533,9 @@ fn note_slow(bit: u8, cw: u16) {
     }
 }
 
-pub fn note_x87_rc(cw: u16) {
+pub(crate) fn note_x87_rc(cw: u16) {
     static WARN: std::sync::Once = std::sync::Once::new();
     if cw & 0xc00 != 0 {
-        WARN.call_once(|| eprintln!("x87 rounding mode left non-nearest (CW {cw:#06x}). Rebuild IR with TC_X87_RC=1 to honor it across calls."));
+        WARN.call_once(|| eprintln!("Guest returned with non-nearest x87 rounding (CW {cw:#06x}). Compiled arithmetic and single stores assume nearest across calls."));
     }
 }

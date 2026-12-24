@@ -92,7 +92,6 @@ pub const ROWS: &[Row] = &[
     // The handler of a divide error is the guest's.
     guest("tcir_divide_error"),
     pure("tcir_f2xm1"),
-    pure("tcir_fcw_note"),
     // It dispatches a jump out of the function, or interprets on.
     guest("tcir_finish"),
     pure("tcir_fprem"),
