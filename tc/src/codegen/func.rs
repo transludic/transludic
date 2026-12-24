@@ -447,7 +447,9 @@ impl CodeGen<'_> {
     ///   callee may touch anything);
     /// - a loop with `pause` (a spin-wait by its own account);
     /// - a loop of the spin-wait shape (spin_shape: at most SPIN_MAX instructions, no store, not a
-    ///   scan; `while (obj->state == BUSY) {}` through a pointer).
+    ///   scan; `while (obj->state == BUSY) {}` through a pointer);
+    /// - a loop with a way round that waits for another thread by what it reads, however long it
+    ///   is (waits.rs).
     ///
     /// Others, the counted loops over pointers that are most of a game's hot loops, end on their
     /// own: their stores are in memory when they do, and a SuspendThread waits for the next
@@ -661,7 +663,8 @@ const SPIN_MAX: usize = 8;
 /// - the spin-wait shape (spin_shape): no call, no store, at most SPIN_MAX instructions, not a
 ///   scan. A struct member spin through a pointer, `while (obj->state == BUSY) n += obj->seen +
 ///   1;` (two blocks: deusex-web threads/hangs.c statespin), hung. A count, and the hand-over
-///   every 4096 times round, in case a loop of that shape that isn't waiting runs long.
+///   every 4096 times round, in case a loop of that shape that isn't waiting runs long;
+/// - a loop with a way round that waits by what it reads (waits.rs), likewise.
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
 pub(super) fn spin_heads(
@@ -681,6 +684,7 @@ pub(super) fn spin_heads(
         }
     }
     let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut waits = super::waits::Waits::new(f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
         let body: Vec<&iced_x86::Instruction> = f
@@ -692,7 +696,10 @@ pub(super) fn spin_heads(
             .collect();
         if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
             heads.insert(head, true);
-        } else if spin_shape(&mut info, &body) || calling_spin(&mut info, &body, part, blocks) {
+        } else if spin_shape(&mut info, &body)
+            || calling_spin(&mut info, &body, part, blocks)
+            || waits.waits(head)
+        {
             heads.insert(head, false);
         }
     }
@@ -914,6 +921,7 @@ pub(super) fn barrier_heads(
     }
     let mut set = std::collections::HashSet::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut waits = super::waits::Waits::new(f, part, blocks);
     for (&head, &last) in &ends {
         let body: Vec<&[Instr]> = f
             .blocks
@@ -961,7 +969,7 @@ pub(super) fn barrier_heads(
         if spin_shape(&mut info, &flat) {
             needs = true;
         }
-        if needs || !exits {
+        if needs || !exits || waits.waits(head) {
             set.insert(head);
         }
     }
