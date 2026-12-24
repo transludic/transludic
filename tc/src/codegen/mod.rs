@@ -64,6 +64,8 @@ mod tests_tcdos;
 #[cfg(test)]
 mod tests_tcir;
 #[cfg(test)]
+mod tests_tcir_barrier;
+#[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_wordframe;

@@ -119,6 +119,8 @@ pub struct Formed {
     jumps: HashMap<u32, Vec<u32>>,
     /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
     spins: HashMap<u32, bool>,
+    /// tc: the loop heads with a loop barrier (`ir::Op::Barrier`).
+    barriers: HashSet<u32>,
     /// tc: cpuid's leaves, as Rust mode's (`runtime::cpuid_leaves`, sse or not); none, it stays
     /// a fallback (the JIT's, 64-bit code's).
     cpuid: Option<bool>,
@@ -228,6 +230,13 @@ impl Formed {
     /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
     pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
         self.spins = spins;
+        self
+    }
+
+    /// tc: a loop barrier (`ir::Op::Barrier`) heads each of these blocks (tc's
+    /// func::barrier_heads: where Rust mode calls `runtime::loop_barrier()`).
+    pub fn with_barriers(mut self, barriers: HashSet<u32>) -> Self {
+        self.barriers = barriers;
         self
     }
 
@@ -388,6 +397,7 @@ pub fn form(
         tc: false,
         jumps: HashMap::new(),
         spins: HashMap::new(),
+        barriers: HashSet::new(),
         cpuid: None,
         atomics: false,
         siblings: None,
@@ -1177,6 +1187,7 @@ impl Fe<'_> {
         let b = &self.f.blocks[self.f.block_of(target, self.frame)?];
         if b.end != End::Jcc
             || self.f.spins.contains_key(&target)
+            || self.f.barriers.contains(&target)
             || self.f.checks.contains_key(&target)
         {
             return None;
@@ -5945,6 +5956,11 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             frame: b.frame,
             n: 0,
         };
+        // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
+        // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
+        if f.barriers.contains(&b.pc) {
+            fe.emit(Op::Barrier);
+        }
         // A spin check heads the loop's head block, before its code (Rust mode's place).
         if let Some(&every) = f.spins.get(&b.pc) {
             fe.emit(Op::Spin(every));
@@ -7291,6 +7307,7 @@ pub mod tcfn {
             tc: true,
             jumps: HashMap::new(),
             spins: HashMap::new(),
+            barriers: HashSet::new(),
             cpuid: None,
             atomics: false,
             siblings: None,
