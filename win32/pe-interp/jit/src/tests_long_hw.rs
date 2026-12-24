@@ -1160,15 +1160,40 @@ fn differ(
     }
 }
 
-/// Run the cases in both of a module's texts; fail on any difference from the host processor.
+/// The instruction a case is about, or all of a name that isn't an instruction's and its
+/// operands' (tests_long_gen.rs starts one with the `Code`, as `Add_rm32_r32`).
+fn instruction(case: &str) -> &str {
+    let first = case.split(' ').next().unwrap();
+    if first.contains('_') { first } else { case }
+}
+
+/// Run the cases in both of a module's texts; fail on any difference from the host processor,
+/// with a line for each instruction that has one: how many of its cases, and an example.
 pub(crate) fn check(cases: Vec<Case>, name: &str) {
-    let n = cases.len();
-    let d = differences(&cases, name, &[true, false], &|_| {});
+    let lines = differences(&cases, name, &[true, false], &|_| {});
+    let mut all: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in &cases {
+        *all.entry(instruction(&c.name)).or_default() += 1;
+    }
+    let mut wrong: BTreeMap<&str, (HashSet<&str>, &str)> = BTreeMap::new();
+    for l in &lines {
+        let case = l.split(" (input ").next().unwrap();
+        let of = wrong.entry(instruction(case));
+        of.or_insert((HashSet::new(), l.as_str())).0.insert(case);
+    }
+    let report: Vec<String> = wrong
+        .iter()
+        .map(|(i, (w, example))| {
+            let example: String = example.chars().take(300).collect();
+            format!("{i}: {} of {} cases, as {example}", w.len(), all[i])
+        })
+        .collect();
     assert!(
-        d.is_empty(),
-        "{} of {n} cases' runs differ from the host processor:\n{}",
-        d.len(),
-        d.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        report.is_empty(),
+        "{name}: {} of {} instructions or cases differ from the host processor:\n{}",
+        report.len(),
+        all.len(),
+        report.join("\n")
     );
 }
 

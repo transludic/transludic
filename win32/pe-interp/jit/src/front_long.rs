@@ -793,7 +793,9 @@ impl B {
     }
 
     /// cmpxchg (Intel SDM vol. 2A): with memory atomic, as with a lock prefix. The flags are
-    /// the comparison's; the accumulator is written only when it isn't equal.
+    /// the comparison's. The accumulator is written only when they aren't equal, and a register
+    /// destination only when they are: a 32-bit one keeps its upper half otherwise (the SDM
+    /// has the destination written back; Intel processors of 2020 and 2023 leave it alone).
     fn cmpxchg(&mut self, i: &Instruction) -> R<()> {
         let src = self.rd(i, 1)?;
         let t = self.ty(src);
@@ -822,8 +824,8 @@ impl B {
         let equal = self.cmp(Cc::Eq, acc, old);
         self.keep_if(equal, ar, old)?;
         if i.op_kind(0) == OpKind::Register {
-            let v = self.sel(equal, src, old);
-            self.sreg(i.op_register(0), v)?;
+            let unequal = self.not(equal);
+            self.keep_if(unequal, i.op_register(0), src)?;
         }
         Ok(())
     }

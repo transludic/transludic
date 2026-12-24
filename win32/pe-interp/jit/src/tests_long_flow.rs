@@ -850,6 +850,66 @@ fn atomics() -> Vec<Case> {
             a.lock().cmpxchg(dword_ptr(rsi), ecx)?;
             a.ret()
         }),
+        // Without a lock prefix: unequal, then equal.
+        case("cmpxchg of 32 bits with memory", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.mov(r8, rax)?;
+            a.not(r8)?;
+            a.mov(qword_ptr(rsi), r8)?;
+            a.cmpxchg(dword_ptr(rsi), ecx)?;
+            a.mov(r9, rax)?;
+            a.mov(rax, r8)?;
+            a.cmpxchg(dword_ptr(rsi), ecx)?;
+            a.ret()
+        }),
+        // Unequal: r8 keeps all 64 bits, rax loses its upper half.
+        case("cmpxchg of 32-bit registers, unequal", |a, _| {
+            a.mov(r8, rax)?;
+            a.not(r8)?;
+            a.cmpxchg(r8d, ecx)?;
+            a.ret()
+        }),
+        // Equal in the low halves only: r8 loses its upper half, rax keeps all 64 bits.
+        case("cmpxchg of 32-bit registers, equal", |a, _| {
+            a.mov(r8, rax)?;
+            a.btc(r8, 40)?;
+            a.cmpxchg(r8d, ecx)?;
+            a.ret()
+        }),
+        case("cmpxchg of eax itself", |a, _| {
+            a.cmpxchg(eax, ecx)?;
+            a.ret()
+        }),
+        case("cmpxchg with one register twice", |a, _| {
+            a.cmpxchg(r8d, r8d)?;
+            a.cmpxchg(r9d, eax)?;
+            a.ret()
+        }),
+        case("cmpxchg of 16-bit and 8-bit registers", |a, _| {
+            a.cmpxchg(r8w, cx)?;
+            a.cmpxchg(r8w, dx)?;
+            a.cmpxchg(r9b, cl)?;
+            a.cmpxchg(r9b, dl)?;
+            a.cmpxchg(bh, cl)?;
+            a.ret()
+        }),
+        // What other instructions do with a 32-bit register they have nothing to put in: bsf,
+        // bsr and rep lods leave all of it, the others clear its upper half.
+        case("32-bit registers without a new value", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.xor(ecx, ecx)?;
+            a.bsf(edx, ecx)?;
+            a.bsr(ebx, ecx)?;
+            a.rep().lodsd()?;
+            a.shl(r8d, cl)?;
+            a.shr(r9d, cl)?;
+            a.sar(r10d, cl)?;
+            a.rol(r11d, cl)?;
+            a.ror(r12d, cl)?;
+            a.cmp(rcx, rcx)?;
+            a.cmovne(r13d, eax)?;
+            a.ret()
+        }),
         case("xchg with memory", |a, l| {
             a.mov(rsi, l.data + 0x100)?;
             a.xchg(qword_ptr(rsi), rax)?;
