@@ -298,6 +298,15 @@ fn load_pe(
             }
         }
     }
+    // The relocation directory itself holds page addresses and 16-bit offsets, no pointers:
+    // --scan-memory passes over it (a padding entry and the next block's page address read as
+    // an address in the image one byte in).
+    let reloc_dir = f
+        .get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC)
+        .map_or(0..0, |dir| {
+            let addr = image_base.wrapping_add(dir.VirtualAddress);
+            addr..addr.wrapping_add(dir.Size)
+        });
     // Every absolute pointer the image contains is listed in its relocations; the ones that
     // land in code are likely function pointers (vtables, callbacks, function tables).
     let mut relocated = Vec::new();
@@ -317,13 +326,24 @@ fn load_pe(
         }
     }
     relocated.sort();
+    relocated.dedup();
+    // Three or more relocated dwords in a row in the code are a table of pointers, an MSVC
+    // switch's for one: a pointer into the table is no code pointer (WindowsModule::
+    // pointer_tables). The table's own entries are classified as before, as stored in code.
+    // A 64-bit image's relocated pointers are 8 bytes each: left alone.
+    let pointer_tables = if f.bits == 32 {
+        crate::pointer_runs(&relocated, &is_code)
+    } else {
+        Vec::new()
+    };
+    let points_to_code = |v: u32| is_code(v) && !crate::in_ranges(&pointer_tables, v);
     let is_relocated = |at: u32| relocated.binary_search(&at).is_ok();
     let mut reloc_pointers = Vec::new();
     let mut reloc_entries = Vec::new();
     let mut reloc_code = Vec::new();
     for &at in &relocated {
         let v = mem.read::<u32>(at);
-        if !is_code(v) {
+        if !points_to_code(v) {
             continue;
         }
         reloc_code.push((at, v));
@@ -351,7 +371,7 @@ fn load_pe(
             || (branch(byte(3), byte(2)) && byte(2) & 7 == 4);
         if table {
             let mut entry = v;
-            while is_relocated(entry) && is_code(mem.read::<u32>(entry)) {
+            while is_relocated(entry) && points_to_code(mem.read::<u32>(entry)) {
                 reloc_entries.push(mem.read::<u32>(entry));
                 entry = entry.wrapping_add(4);
             }
@@ -372,6 +392,8 @@ fn load_pe(
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
         code_memory: code_range.unwrap(),
         data_in_code: data_sections,
+        pointer_tables,
+        reloc_dir,
         resources,
         vtables: Default::default(),
         dynamic_exports: Default::default(),
@@ -610,6 +632,10 @@ mod tests_code_sections;
 #[cfg(test)]
 #[path = "exe_tests_le.rs"]
 mod tests_le;
+
+#[cfg(test)]
+#[path = "exe_tests_pointer_tables.rs"]
+mod tests_pointer_tables;
 
 #[cfg(test)]
 #[path = "exe_tests_load.rs"]

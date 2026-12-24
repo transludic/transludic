@@ -16,6 +16,8 @@ mod tests_continuations;
 #[cfg(test)]
 mod tests_jump_table;
 #[cfg(test)]
+mod tests_pointer_tables;
+#[cfg(test)]
 mod tests_tables;
 mod unrolled;
 
@@ -82,6 +84,7 @@ impl Gather {
             traverse.discover();
         }
         traverse.warn_code_in_data_sections();
+        traverse.warn_code_in_pointer_tables();
         traverse.report_coverage();
         let taken = traverse.taken();
         let entries = std::mem::take(&mut traverse.imm_entries);
@@ -462,9 +465,12 @@ impl<'a> Traverse<'a> {
     }
 
     /// Whether `addr` is in a mapping of the module other than its code (and the null page):
-    /// a data section between two code sections is one (Module::is_code).
+    /// a data section between two code sections is one (Module::is_code). A table of
+    /// relocated pointers in a code section is not (Module::in_pointer_table): a switch's
+    /// targets are no functions, which the entries of a table in data become
+    /// (recover_tables).
     pub(super) fn in_data(&self, addr: u32) -> bool {
-        !self.module.is_code(addr)
+        (!self.module.code_memory().contains(&addr) || self.module.in_data_section(addr))
             && self
                 .mem
                 .mappings
@@ -687,6 +693,10 @@ impl<'a> Traverse<'a> {
             return;
         }
         let code = self.module.code_memory();
+        let not_pointers = match self.module {
+            Module::Windows(m) => m.reloc_dir.clone(),
+            Module::DOS(_) => 0..0,
+        };
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
             if mapping.addr == 0 || mapping.addr == code.start {
@@ -695,6 +705,11 @@ impl<'a> Traverse<'a> {
             log::info!("scanning mapping {:?}", mapping);
             let data = self.mem.slice(mapping.addr, mapping.size);
             for ofs in 0..data.len().saturating_sub(4) {
+                // A dword with a byte of the relocation directory is no stored pointer.
+                let at = mapping.addr + ofs as u32;
+                if at < not_pointers.end && at.saturating_add(4) > not_pointers.start {
+                    continue;
+                }
                 let value =
                     u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
                 if self.module.is_code(value) {
@@ -732,6 +747,34 @@ impl<'a> Traverse<'a> {
         log::warn!(
             "{} blocks of code are in a section without the CODE or EXECUTE flag, kept since a \
              call, a jump, an export or an entry point leads there ({})",
+            at.len(),
+            some.join(", ")
+        );
+    }
+
+    /// The blocks decoded inside a table of relocated pointers in the code
+    /// (Module::in_pointer_table): no scan's hit is taken for code there either.
+    fn code_in_pointer_tables(&self) -> Vec<u32> {
+        self.blocks
+            .iter()
+            .filter(|(at, block)| {
+                matches!(block.ty, BlockType::Instrs(_)) && self.module.in_pointer_table(**at)
+            })
+            .map(|(&at, _)| at)
+            .collect()
+    }
+
+    /// Say so when a block starts inside a table of relocated pointers: its bytes are
+    /// addresses, whatever led there.
+    fn warn_code_in_pointer_tables(&self) {
+        let at = self.code_in_pointer_tables();
+        if at.is_empty() {
+            return;
+        }
+        let some: Vec<String> = at.iter().take(8).map(|a| format!("{a:08x}")).collect();
+        log::warn!(
+            "{} blocks of code start inside a table of relocated pointers in the code, kept \
+             since a call, a jump, an export or an entry point leads there ({})",
             at.len(),
             some.join(", ")
         );

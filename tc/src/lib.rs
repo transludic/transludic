@@ -65,6 +65,16 @@ pub struct WindowsModule {
     /// `code_memory` runs from the first section that has one of them to the last, so data
     /// sections that lie between two code sections are inside it (Module::is_code).
     pub data_in_code: Vec<std::ops::Range<u32>>,
+    /// Tables of pointers inside the code: each run of three or more relocated dwords that
+    /// follow one another 4 bytes apart, in address order (pointer_runs). An instruction has
+    /// at most two 4-byte address fields (a displacement and an immediate, as in c7 05 disp32
+    /// imm32) and its successor starts with an opcode byte, so a third relocated dword in a
+    /// row is no instruction's operand: the run is data, an MSVC switch's jump table for
+    /// one. A run may begin with the displacement of the instruction just before the table.
+    pub pointer_tables: Vec<std::ops::Range<u32>>,
+    /// The base relocation directory's bytes (page addresses and offsets, no pointers);
+    /// empty when the image has none.
+    pub reloc_dir: std::ops::Range<u32>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
     pub vtables: Vec<(String, u32)>,
@@ -207,15 +217,56 @@ impl Module {
         }
     }
 
-    /// Whether an address that a scan found (an immediate, a word in memory, a relocated
-    /// pointer, a table's entry) may be code: it is in the code range and in no data section
-    /// there. The strings and constants of a data section between two code sections decode
-    /// as instructions as readily as code does (deusex-web issue 2997). What a call, a jump,
-    /// an export or an entry point leads to is decoded wherever it is, since some old
-    /// programs run code from their data sections: discovery asks this of scan hits only.
-    pub fn is_code(&self, addr: u32) -> bool {
-        self.code_memory().contains(&addr) && !self.in_data_section(addr)
+    /// Whether `addr` is inside a table of relocated pointers in the code
+    /// (WindowsModule::pointer_tables).
+    pub fn in_pointer_table(&self, addr: u32) -> bool {
+        match self {
+            Module::DOS(_) => false,
+            Module::Windows(m) => in_ranges(&m.pointer_tables, addr),
+        }
     }
+
+    /// Whether an address that a scan found (an immediate, a word in memory, a relocated
+    /// pointer, a table's entry) may be code: it is in the code range, in no data section
+    /// there and in no table of relocated pointers. The strings and constants of a data
+    /// section between two code sections decode as instructions as readily as code does
+    /// (deusex-web issue 2997), and so do a pointer table's bytes. What a call, a jump, an
+    /// export or an entry point leads to is decoded wherever it is, since some old programs
+    /// run code from their data sections: discovery asks this of scan hits only.
+    pub fn is_code(&self, addr: u32) -> bool {
+        self.code_memory().contains(&addr)
+            && !self.in_data_section(addr)
+            && !self.in_pointer_table(addr)
+    }
+}
+
+/// Whether `addr` is in one of `ranges`, which are sorted and don't overlap.
+pub(crate) fn in_ranges(ranges: &[std::ops::Range<u32>], addr: u32) -> bool {
+    let k = ranges.partition_point(|r| r.end <= addr);
+    ranges.get(k).is_some_and(|r| r.start <= addr)
+}
+
+/// The runs of three or more addresses in `relocated` (sorted, no duplicates) that follow one
+/// another 4 bytes apart and lie in code: each as the range of its dwords
+/// (WindowsModule::pointer_tables).
+pub(crate) fn pointer_runs(
+    relocated: &[u32],
+    is_code: impl Fn(u32) -> bool,
+) -> Vec<std::ops::Range<u32>> {
+    let mut runs = Vec::new();
+    let mut k = 0;
+    while k < relocated.len() {
+        let mut n = 1;
+        while relocated.get(k + n) == Some(&relocated[k + n - 1].wrapping_add(4)) {
+            n += 1;
+        }
+        let (first, last) = (relocated[k], relocated[k + n - 1]);
+        if n >= 3 && is_code(first) && is_code(last.wrapping_add(3)) {
+            runs.push(first..last.wrapping_add(4));
+        }
+        k += n;
+    }
+    runs
 }
 
 #[derive(Default)]
