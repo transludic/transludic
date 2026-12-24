@@ -1739,6 +1739,7 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         | Op::Spin(_)
         | Op::Barrier
         | Op::Rdtsc
+        | Op::DosDue
         | Op::LoadSlot(_) => {}
         Op::StoreState(_, x)
         | Op::Eqz(x)
@@ -1750,6 +1751,7 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         | Op::Ldmxcsr(x)
         | Op::InRanges(x, _)
         | Op::PortIn(x)
+        | Op::SegBase(x)
         | Op::CmpXchg8Hi(x)
         | Op::RdtscHi(x)
         | Op::BcdHi(x)
@@ -1819,6 +1821,14 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         }
         Op::RepStr { state, .. } | Op::Fallback { state, .. } => {
             state.iter().for_each(|&a| f(a, false))
+        }
+        Op::Dos { a, b, state, .. } => {
+            f(*a, false);
+            f(*b, false);
+            state
+                .iter()
+                .flat_map(|s| s.iter())
+                .for_each(|&a| f(a, false))
         }
         Op::Ext { target: t, state } => {
             f(*t, false);
@@ -2356,7 +2366,7 @@ impl Walk<'_> {
                         laid.write(vals.at(*addr), vals.zone(*addr), None)
                     }
                     Op::DivError { .. } if !self.opt.div_side => laid.anywhere(),
-                    Op::Fallback { .. } | Op::Ext { .. } => laid.anywhere(),
+                    Op::Fallback { .. } | Op::Ext { .. } | Op::Dos { .. } => laid.anywhere(),
                     _ => {
                         if let Some((addr, true)) = access(op) {
                             laid.write(vals.at(addr), vals.zone(addr), access_size(op));
@@ -2642,7 +2652,7 @@ impl Walk<'_> {
                     out.lost.push((i, Why::NotTc));
                     Av::Unknown(Why::Computed)
                 }
-                Op::Fallback { .. } | Op::Ext { .. } => {
+                Op::Fallback { .. } | Op::Ext { .. } | Op::Dos { .. } => {
                     out.lost.push((i, Why::NotTc));
                     mem.clear();
                     Av::Unknown(Why::Computed)
@@ -2659,6 +2669,8 @@ impl Walk<'_> {
                 | Op::Fence
                 | Op::Count(_)
                 | Op::PortIn(_)
+                | Op::DosDue
+                | Op::SegBase(_)
                 | Op::CmpXchg8Hi(_)
                 | Op::I32ToF32(_)
                 | Op::Div { .. }
@@ -3013,7 +3025,7 @@ impl Walk<'_> {
                     };
                     self.writes_mem(to, None, &mut stored, &mut dirty, &mut out);
                 }
-                Op::Fallback { .. } | Op::Ext { .. } => {
+                Op::Fallback { .. } | Op::Ext { .. } | Op::Dos { .. } => {
                     inputs(op, |v, _| used.part(p(v), !0));
                     stored.read(i32::MIN, i32::MAX, &mut used);
                     stored.blur();

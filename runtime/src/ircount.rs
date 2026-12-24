@@ -41,6 +41,15 @@ pub fn guards() -> u64 {
 static ON: AtomicBool = AtomicBool::new(false);
 static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Whether the interpreter counts its steps.
+#[cfg_attr(
+    any(feature = "guest-fold", feature = "null_page_check"),
+    allow(dead_code)
+)]
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Adds `n` instructions to `class`.
 #[inline]
 pub fn add(class: usize, n: u64) {
@@ -64,6 +73,7 @@ pub(crate) fn step(pc: Option<u32>) {
 #[cfg_attr(not(feature = "interp"), allow(dead_code))]
 #[cold]
 fn step_on(pc: Option<u32>) {
+    crate::smc_miss::step();
     #[cfg(feature = "interp")]
     if pc.is_some_and(crate::interp::run_time_code) {
         return add(HEAP, 1);
@@ -82,14 +92,15 @@ pub(crate) fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-/// The totals, as written at exit: one `<class> <count>` line each, then the guards' exits.
+/// The totals, as written at exit: one `<class> <count>` line each, then the guards' exits, in
+/// all and by site, and the entries to untranslated code by address (smc_miss::report).
 pub fn report() -> String {
     let names = ["inline", "helper", "step", "rust", "heap"];
     names
         .iter()
         .zip(&tcir_count)
         .map(|(n, c)| format!("{n} {}\n", c.load(Ordering::Relaxed)))
-        .chain([format!("guard {}\n", guards())])
+        .chain([format!("guard {}\n", guards()), crate::smc_miss::report()])
         .collect()
 }
 
@@ -126,8 +137,14 @@ mod tests {
         add(RUST, 0);
         let r = report();
         let names: Vec<&str> = r.lines().filter_map(|l| l.split(' ').next()).collect();
-        assert_eq!(names, ["inline", "helper", "step", "rust", "heap", "guard"]);
-        assert!(r.lines().all(|l| {
+        // Then the sites other tests' code left at.
+        let (classes, sites) = names.split_at(6);
+        assert_eq!(
+            classes,
+            ["inline", "helper", "step", "rust", "heap", "guard"]
+        );
+        assert!(sites.iter().all(|n| ["site", "entry"].contains(n)));
+        assert!(r.lines().take(6).all(|l| {
             l.split(' ')
                 .nth(1)
                 .is_some_and(|n| n.parse::<u64>().is_ok())

@@ -1,0 +1,314 @@
+//! tc IR mode in flat DOS modules (deusex-web issue 2707): what tc hands the front end, which
+//! functions it refuses, and the wrappers. What the compiled code does is
+//! win32/pe-interp/jit/src/tests_tcexec_dos.rs's.
+
+use super::CodeGen;
+use super::func::{Func, Partition};
+use crate::{Module, State, WindowsModule, front, ir};
+use iced_x86::Mnemonic;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn module(flat_dos: bool) -> State {
+    State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            flat_dos,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The functions (entry, blocks), and the chunks among them: (entry, the whole's).
+fn partition(funcs: &[(u32, &[u32])], split: &[(u32, u32)]) -> Partition {
+    Partition {
+        jump_targets: HashMap::new(),
+        funcs: funcs
+            .iter()
+            .map(|&(entry, b)| Func {
+                entry,
+                blocks: b.iter().copied().collect::<BTreeSet<_>>(),
+            })
+            .collect(),
+        owner: funcs
+            .iter()
+            .flat_map(|&(entry, b)| b.iter().map(move |&x| (x, entry)))
+            .collect::<BTreeMap<_, _>>(),
+        emitted_blocks: funcs.iter().map(|f| f.1.len()).sum(),
+        split: split.iter().copied().collect(),
+    }
+}
+
+type Lowered = Result<ir::Region, (&'static str, Option<(u32, Mnemonic)>)>;
+
+/// One function of these blocks at 0x1000, lowered.
+fn one(flat_dos: bool, code: &[(u32, &[u8])]) -> Lowered {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+    let state = module(flat_dos);
+    let at: Vec<u32> = code.iter().map(|c| c.0).collect();
+    let part = partition(&[(0x1000, &at)], &[]);
+    CodeGen::new(&state, false, false, false).try_ir(
+        &part.funcs[0],
+        &part,
+        &super::tests::blocks32(code),
+    )
+}
+
+fn lower(code: &[(u32, &[u8])]) -> ir::Region {
+    one(true, code).unwrap_or_else(|e| panic!("{e:x?}"))
+}
+
+fn count(r: &ir::Region, what: impl Fn(&ir::Op) -> bool) -> usize {
+    r.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| what(o))
+        .count()
+}
+
+fn is_due(o: &ir::Op) -> bool {
+    matches!(o, ir::Op::DosDue)
+}
+
+fn is_base(o: &ir::Op) -> bool {
+    matches!(o, ir::Op::SegBase(_))
+}
+
+/// `cmp [12345678h], eax; je` to itself, `ret`: the loop a DOS program waits for its timer tick
+/// in. Its head asks for a requested interrupt; a Windows module's doesn't.
+const WAIT: [(u32, &[u8]); 2] = [
+    (0x1000, &[0x39, 0x05, 0x78, 0x56, 0x34, 0x12, 0x74, 0xf8]),
+    (0x1008, &[0xc3]),
+];
+
+#[test]
+fn loop_heads_poll() {
+    let r = lower(&WAIT);
+    assert!(r.dos);
+    assert!(r.blocks[0].ops.iter().any(is_due), "the head");
+    assert_eq!(count(&r, is_due), 1);
+    let w = one(false, &WAIT).unwrap();
+    assert!(!w.dos);
+    assert_eq!(count(&w, is_due), 0);
+    // Straight code (and a jump forward) has no head.
+    let r = lower(&[
+        (0x1000, &[0x85, 0xc0, 0x74, 0x01]),
+        (0x1004, &[0x40]),
+        (0x1005, &[0xc3]),
+    ]);
+    assert_eq!(count(&r, is_due), 0);
+}
+
+/// int, the ports, cli, sti and the flags, iretd, retf and call far, lowered with no exit to
+/// the interpreter (try_ir refuses one).
+#[test]
+fn dos_instructions_lower() {
+    for (name, bytes) in [
+        ("int 21h", &[0xcd, 0x21, 0xc3][..]),
+        ("in al, 60h", &[0xe4, 0x60, 0xc3]),
+        ("in eax, dx", &[0xed, 0xc3]),
+        ("out dx, al", &[0xee, 0xc3]),
+        ("rep outsb", &[0xf3, 0x6e, 0xc3]),
+        ("rep insw", &[0xf3, 0x66, 0x6d, 0xc3]),
+        ("cli; sti", &[0xfa, 0xfb, 0xc3]),
+        ("pushfd; popfd", &[0x9c, 0x9d, 0xc3]),
+        ("pushf; popf", &[0x66, 0x9c, 0x66, 0x9d, 0xc3]),
+        ("push ax; pop bx", &[0x66, 0x50, 0x66, 0x5b, 0xc3]),
+        ("pushaw; popaw", &[0x66, 0x60, 0x66, 0x61, 0xc3]),
+        ("iretd", &[0xcf]),
+        ("retf", &[0xcb]),
+        ("retf 8", &[0xca, 0x08, 0x00]),
+        ("retfw", &[0x66, 0xcb]),
+        ("call fword [ebx]; ret", &[0xff, 0x1b, 0xc3]),
+        ("jmp fword [ebx]", &[0xff, 0x2b]),
+        ("mov ax, [bx+si]", &[0x67, 0x66, 0x8b, 0x00, 0xc3]),
+        ("rep movsd", &[0xf3, 0xa5, 0xc3]),
+        ("insd; outsd", &[0x6d, 0x6f, 0xc3]),
+        ("lar ebx, ebx", &[0x0f, 0x02, 0xdb, 0xc3]),
+        ("lsl eax, [ebx]", &[0x0f, 0x03, 0x03, 0xc3]),
+        ("mov cr0, eax", &[0x0f, 0x22, 0xc0, 0xc3]),
+        ("smsw [ebx]", &[0x66, 0x0f, 0x01, 0x23, 0xc3]),
+        ("sidt [esp]", &[0x0f, 0x01, 0x0c, 0x24, 0xc3]),
+        ("rep stosd", &[0xf3, 0xab, 0xc3]),
+    ] {
+        if let Err(e) = one(true, &[(0x1000, bytes)]) {
+            panic!("{name}: {e:x?}");
+        }
+    }
+}
+
+/// Every conditional jump ends a block of a flat DOS function, short and near: the sixteen of
+/// the Intel SDM's Jcc table (vol. 2A), by opcode 70h + cc and 0f 80h + cc. tc asks for no
+/// test of a jump's mnemonic, as in a Windows module (issue 2852: it asked, and a function
+/// with one of the eleven that tc_supported doesn't list stayed in Rust mode).
+#[test]
+fn every_conditional_jump_lowers() {
+    use Mnemonic::*;
+    use iced_x86::{Decoder, DecoderOptions};
+    let jumps = [
+        Jo, Jno, Jb, Jae, Je, Jne, Jbe, Ja, Js, Jns, Jp, Jnp, Jl, Jge, Jle, Jg,
+    ];
+    for (cc, m) in jumps.into_iter().enumerate() {
+        let cc = cc as u8;
+        // jcc over `inc eax` to `ret`.
+        for jump in [&[0x70 + cc, 0x01][..], &[0x0f, 0x80 + cc, 0x01, 0, 0, 0]] {
+            let i = Decoder::with_ip(32, jump, 0x1000, DecoderOptions::NONE).decode();
+            let next = 0x1000 + jump.len() as u32;
+            assert_eq!(
+                (i.mnemonic(), i.near_branch32(), i.len()),
+                (m, next + 1, jump.len()),
+                "{jump:x?}"
+            );
+            let code = [(0x1000, jump), (next, &[0x40][..]), (next + 1, &[0xc3][..])];
+            for flat_dos in [true, false] {
+                let r = one(flat_dos, &code).unwrap_or_else(|e| panic!("{m:?} {flat_dos}: {e:x?}"));
+                assert_eq!(r.dos, flat_dos);
+                let taken = |o: &ir::Op| matches!(o, ir::Op::BrIf(_, ir::Target::Block(_)));
+                assert!(count(&r, taken) >= 1, "{m:?} {flat_dos}");
+            }
+        }
+    }
+}
+
+/// Every instruction the front end lowers in a flat DOS module has a test (tcir
+/// tc_supported_dos): over the one-byte and 0f maps with their prefixes, as ir_tc_allowlist.
+#[test]
+fn dos_allowlist() {
+    use iced_x86::{Decoder, DecoderOptions};
+    let mut untested = BTreeSet::new();
+    for pre in [
+        &[][..],
+        &[0x66],
+        &[0x67],
+        &[0xf2],
+        &[0xf3],
+        &[0x26],
+        &[0x66, 0x67],
+    ] {
+        for map in [&[][..], &[0x0f]] {
+            for op in 0..=255u8 {
+                for modrm in 0..=255u8 {
+                    for fill in [0x00u8, 0x01, 0xff] {
+                        let mut bytes = [pre, map, &[op, modrm]].concat();
+                        bytes.extend_from_slice(&[fill; 12]);
+                        let i = Decoder::with_ip(32, &bytes, 0x1000, DecoderOptions::NONE).decode();
+                        if !i.is_invalid()
+                            && front::dos_lowers(&i)
+                            && !super::tcir::tc_supported_dos(i.mnemonic())
+                        {
+                            untested.insert(format!("{:?}", i.mnemonic()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        untested.is_empty(),
+        "lowered in flat DOS modules with no test: {untested:?}"
+    );
+}
+
+/// What isn't lowered says so, with the instruction.
+#[test]
+fn refused_with_a_reason() {
+    for (bytes, why, m) in [
+        (
+            &[0x67, 0xa4, 0xc3][..],
+            "16-bit string addressing",
+            Mnemonic::Movsb,
+        ),
+        (&[0x66, 0xc3], "control flow", Mnemonic::Ret),
+        (&[0x66, 0xcf], "control flow", Mnemonic::Iret),
+        (
+            &[0x9a, 0, 0, 0, 0, 0x10, 0x00, 0xc3],
+            "control flow",
+            Mnemonic::Call,
+        ),
+        (&[0x0f, 0x00, 0xe0, 0xc3], "unsupported", Mnemonic::Verr),
+    ] {
+        assert_eq!(
+            one(true, &[(0x1000, bytes)]).err(),
+            Some((why, Some((0x1000, m)))),
+            "{bytes:x?}"
+        );
+    }
+}
+
+/// ds's base is added only where the function loads ds, every chunk of a split one alike.
+#[test]
+fn ds_base_where_the_function_loads_ds() {
+    // mov eax, [ebx]; ret, and with pop ds before it.
+    let plain = lower(&[(0x1000, &[0x8b, 0x03, 0xc3])]);
+    assert_eq!(count(&plain, is_base), 0);
+    let moved = lower(&[(0x1000, &[0x1f, 0x8b, 0x03, 0xc3])]);
+    assert_eq!(count(&moved, is_base), 1);
+    // The load is in one chunk (0x1000, which jumps on to the other), the access in the other.
+    let state = module(true);
+    let code: [(u32, &[u8]); 2] = [(0x1000, &[0x1f, 0xeb, 0x0d]), (0x1010, &[0x8b, 0x03, 0xc3])];
+    let blocks = super::tests::blocks32(&code);
+    let funcs: [(u32, &[u32]); 2] = [(0x1000, &[0x1000]), (0x1010, &[0x1010])];
+    for (split, n) in [(&[(0x1000, 0x1000), (0x1010, 0x1000)][..], 1), (&[][..], 0)] {
+        let part = partition(&funcs, split);
+        let r = CodeGen::new(&state, false, false, false)
+            .try_ir(&part.funcs[1], &part, &blocks)
+            .unwrap();
+        assert_eq!(count(&r, is_base), n, "{split:x?}");
+    }
+}
+
+/// The generated crate: every function through `enter_dos` (the flags pass both ways), calls
+/// through the callees' wrappers (no function's body or facts in another's module), and the
+/// runtime asked whether it can run them.
+#[test]
+fn wrappers_and_modules() {
+    let state = module(true);
+    // 0x1000: call 0x1010; jb +1; inc eax; ret. 0x1010: stc; ret. 0x1020: call [ebx]; ret.
+    let code: [(u32, &[u8]); 6] = [
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0x72, 0x01]),
+        (0x1007, &[0x40]),
+        (0x1008, &[0xc3]),
+        (0x1010, &[0xf9, 0xc3]),
+        (0x1020, &[0xff, 0x13, 0xc3]),
+        (0x1030, &[0xc3]),
+    ];
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(
+        &[
+            (0x1000, &[0x1000, 0x1007, 0x1008]),
+            (0x1010, &[0x1010]),
+            (0x1020, &[0x1020]),
+        ],
+        &[],
+    );
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let mut ir = super::tcir::Ir::default();
+    for f in &part.funcs {
+        let r = cg.try_ir(f, &part, &blocks).unwrap();
+        assert!(!crate::llvm::Indirect::dispatch_candidate(&r));
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.regions.push(r);
+    }
+    let dir = std::env::temp_dir().join(format!("tc-ir-dos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cg.finish_ir(dir.to_str().unwrap(), &ir, &part).unwrap();
+    for f in &part.funcs {
+        let want = format!(
+            "runtime::tcir::enter_dos(ctx, entry, {0:#x}, t_{0:x})",
+            f.entry
+        );
+        assert_eq!(cg.buf.matches(&want).count(), 1, "{want}: {}", cg.buf);
+    }
+    for other in ["call_leaf", "enter_dispatch", "tcir::enter("] {
+        assert!(!cg.buf.contains(other), "{other}: {}", cg.buf);
+    }
+    let check = format!(
+        "runtime::ir_mode_check!(dos {});\n",
+        runtime::exit_kind::ABI
+    );
+    assert!(cg.buf.contains(&check));
+    let caller = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
+    assert!(caller.contains("call i32 @tcc_1010(") || caller.contains("@tcc_1010(ptr"));
+    assert!(!caller.contains("@t_1010("), "{caller}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

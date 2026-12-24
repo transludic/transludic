@@ -45,9 +45,11 @@ use crate::{Context, FuncFn};
 
 #[path = "interp_isa.rs"]
 mod isa;
+mod origin;
 mod real;
 mod steppable;
 pub use isa::Flow;
+pub use origin::keep_image;
 pub use real::{RealHost, run_real};
 pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
 // tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under these).
@@ -290,7 +292,23 @@ pub fn accepts(ctx: &Context, pc: u32) -> bool {
 /// The interpreter as a dispatch target for `pc` (dispatch caches it like a translated function),
 /// or None if it won't take it.
 pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
-    accepts(ctx, pc).then_some(run as FuncFn)
+    let f: FuncFn = if crate::ircount::on() {
+        run_counted
+    } else {
+        run
+    };
+    accepts(ctx, pc).then_some(f)
+}
+
+/// `run` for an address the translation doesn't have, while THESEUS_IRCOUNT is set: its entries
+/// and the instructions interpreted from it are counted (smc_miss.rs).
+fn run_counted(ctx: &mut Context, pc: u32) -> u32 {
+    // Refused as `run` refuses it: not an entry.
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return pc;
+    }
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Untranslated);
+    run(ctx, pc)
 }
 
 // ---- Blocks tc kept no entry for (tc codegen/kept.rs).
@@ -483,9 +501,10 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if is_dropped(ctx, pc) {
+    let translated = ctx.find_func_raw(pc);
+    let mut region = if is_dropped(ctx, pc) {
         "dropped"
-    } else if let Some(f) = ctx.find_func_raw(pc) {
+    } else if let Some(f) = translated {
         if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
             "cold"
         } else {
@@ -503,11 +522,26 @@ fn note_entry(ctx: &Context, pc: u32) {
     } else {
         "image"
     };
+    // With the image kept (DOS programs), its bytes tell a tc gap from the program's own writes.
+    let origin = match translated {
+        Some(_) => None,
+        None => origin::of(ctx, pc),
+    };
+    if let Some(o) = origin {
+        o.log(pc, &code_bytes(ctx, pc));
+        region = match o {
+            origin::Origin::Image { .. } => "image",
+            origin::Origin::Written | origin::Origin::Outside => "heap",
+        };
+    }
     if region == "image" {
         crate::log_missing_addr(pc);
     }
     let p = REPORT.load(Ordering::Relaxed);
     if p.is_null() {
+        if origin.is_some() {
+            return;
+        }
         log::warn!("interp: entered untranslated code at {pc:#x} ({region})");
     } else {
         let f: ReportFn = unsafe { std::mem::transmute(p) };
@@ -516,6 +550,15 @@ fn note_entry(ctx: &Context, pc: u32) {
 }
 
 // ---- Translation gaps.
+
+/// The 16 bytes at `pc`, as hex, for a report.
+fn code_bytes(ctx: &Context, pc: u32) -> String {
+    let at = crate::memory::fold(pc) as usize;
+    let end = ctx.memory.bytes.len().min(at.saturating_add(16));
+    let bytes = ctx.memory.bytes.get(at..end).unwrap_or_default();
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    hex.join(" ")
+}
 
 /// Where tc met an instruction it couldn't translate (an operand form or instruction the code
 /// generators don't handle, typically in data decoded as code), its translation calls this
@@ -536,7 +579,10 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     // run's own entry report would call it "image": this one is the gap's.
     SEEN.with(|s| s.borrow_mut().insert(pc));
     if first {
-        log::warn!("translation gap at {pc:#x} ({what}): interpreting");
+        log::warn!(
+            "translation gap at {pc:#x} ({what}; bytes {}): interpreting",
+            code_bytes(ctx, pc)
+        );
         let p = REPORT.load(Ordering::Relaxed);
         if !p.is_null() {
             let f: ReportFn = unsafe { std::mem::transmute(p) };
@@ -552,7 +598,10 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     } else {
         "the interpreter fallback can't run it here"
     };
-    panic!("translation gap at {pc:#x}: {what} (tc couldn't translate it, and {why})");
+    panic!(
+        "translation gap at {pc:#x}: {what}; bytes {} (tc couldn't translate it, and {why})",
+        code_bytes(ctx, pc)
+    );
 }
 
 // ---- Decoding: predecoded basic blocks (deusex-web issue 2134).
@@ -959,13 +1008,19 @@ fn successor(ctx: &Context, prev: &Block, pc: u32) -> Rc<Block> {
         link.set(linked);
         return b;
     }
-    let b = block(ctx, pc);
+    let b = block_after(ctx, Some(prev), pc);
     link.set(Some((pc, Rc::downgrade(&b))));
     b
 }
 
 /// The block at `pc`: cached if its bytes are unchanged, else decoded (again).
 fn block(ctx: &Context, pc: u32) -> Rc<Block> {
+    block_after(ctx, None, pc)
+}
+
+/// `block`, run after `prev`: only when it is decoded, code tc missed is reported if code the
+/// program wrote jumps there (origin.rs; other ways into it go through `run`).
+fn block_after(ctx: &Context, prev: Option<&Block>, pc: u32) -> Rc<Block> {
     let hit = BLOCKS.with(|c| {
         let c = c.borrow();
         let b = c.get(slot(pc))?.as_ref()?;
@@ -975,6 +1030,9 @@ fn block(ctx: &Context, pc: u32) -> Rc<Block> {
         return b;
     }
     let b = Rc::new(decode_block(ctx, pc));
+    if b.exit == EXIT_NONE && prev.is_some_and(|p| origin::written_jumps_to_gap(ctx, p, pc)) {
+        note_entry(ctx, pc);
+    }
     store_block(pc, &b);
     b
 }
@@ -1429,6 +1487,8 @@ mod tests_maskmov;
 mod tests_mfence;
 #[cfg(test)]
 mod tests_operands;
+#[cfg(test)]
+mod tests_origin;
 #[cfg(test)]
 mod tests_real;
 #[cfg(test)]
