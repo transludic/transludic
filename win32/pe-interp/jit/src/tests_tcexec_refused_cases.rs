@@ -6,9 +6,9 @@
 //! Two harnesses run every case and compare it with the host's CPU (tests_tcexec_refused_cpu.rs):
 //! theseus-jit's (tests_tcexec_refused.rs) one function at a time, the others interpreted,
 //! recorded for the wasm corpus too; and tc's (tc/src/codegen/tests_refused.rs) all of a case's
-//! functions together, translated by the whole of tc. The second also checks which analysis
-//! refuses which function, and why, against doc/tcir-refusals/cases.tsv: an analysis that gets
-//! better changes that file.
+//! functions together, translated by the whole of tc (`Case::undefined_flags` excepted). The
+//! second also checks which analysis refuses which function, and why, against
+//! doc/tcir-refusals/cases.tsv: an analysis that gets better changes that file.
 //!
 //! What a case compares with the CPU: the registers, the x87 stack and control word at the end,
 //! the DATA window and the stack from the final ESP up to the arguments the first function was
@@ -60,6 +60,10 @@ pub struct Case {
     /// eax or word at `RESULT`, where it puts what it finds, and nothing else. tc's run passes
     /// while it does, and fails once the results agree: take the mark away then.
     pub known_wrong: Option<&'static str>,
+    /// The case reads flags left behind a call or a jump through a pointer, which IR mode leaves
+    /// undefined: tc refuses the program and names this function (tc/src/codegen/callflags.rs).
+    /// Its test wants that, and has the case in no program it runs.
+    pub undefined_flags: Option<usize>,
 }
 
 /// Issue 3081: `enter` (runtime/src/tcir.rs) clears the flags where a function is entered at its address;
@@ -199,6 +203,7 @@ fn case(name: &'static str, alone: &'static [(usize, usize)], fns: &[Body]) -> C
         flags: false,
         import: None,
         known_wrong: None,
+        undefined_flags: None,
     }
 }
 
@@ -2027,70 +2032,79 @@ fn flags() -> Vec<Case> {
             )
         },
         // Left by a function called through a pointer, and handed on.
-        case(
-            "flags_from_a_pointer_call",
-            &[(0, 0), (1, 0)],
-            &[
-                |a, e| {
-                    a.mov(dword_ptr(edi + 0x20), e.at[2])?;
-                    a.call(e.at[1] as u64)?;
-                    a.sbb(eax, eax)?;
-                    a.mov(dword_ptr(edi), eax)?;
-                    a.ret()
-                },
-                |a, e| {
-                    a.mov(eax, e.at[2])?;
-                    a.call(eax)?;
-                    a.ret()
-                },
-                |a, _| {
-                    a.mov(edx, int(4))?;
-                    a.cmp(edx, int(3))?;
-                    a.ret()
-                },
-            ],
-        ),
+        Case {
+            undefined_flags: Some(1),
+            ..case(
+                "flags_from_a_pointer_call",
+                &[(0, 0), (1, 0)],
+                &[
+                    |a, e| {
+                        a.mov(dword_ptr(edi + 0x20), e.at[2])?;
+                        a.call(e.at[1] as u64)?;
+                        a.sbb(eax, eax)?;
+                        a.mov(dword_ptr(edi), eax)?;
+                        a.ret()
+                    },
+                    |a, e| {
+                        a.mov(eax, e.at[2])?;
+                        a.call(eax)?;
+                        a.ret()
+                    },
+                    |a, _| {
+                        a.mov(edx, int(4))?;
+                        a.cmp(edx, int(3))?;
+                        a.ret()
+                    },
+                ],
+            )
+        },
         // Left by a function reached by a jump through a pointer (an import's thunk).
-        case(
-            "flags_from_a_computed_jump",
-            &[(0, 0)],
-            &[
-                |a, e| {
-                    a.mov(dword_ptr(edi + 0x20), e.at[2])?;
-                    a.mov(edx, int(2))?;
-                    a.call(e.at[1] as u64)?;
-                    a.mov(eax, 0)?;
-                    a.setle(al)?;
-                    a.mov(dword_ptr(edi), eax)?;
-                    a.ret()
-                },
-                |a, _| a.jmp(dword_ptr(edi + 0x20)),
-                |a, _| {
-                    a.cmp(edx, int(1))?;
-                    a.ret()
-                },
-            ],
-        ),
+        Case {
+            undefined_flags: Some(1),
+            ..case(
+                "flags_from_a_computed_jump",
+                &[(0, 0)],
+                &[
+                    |a, e| {
+                        a.mov(dword_ptr(edi + 0x20), e.at[2])?;
+                        a.mov(edx, int(2))?;
+                        a.call(e.at[1] as u64)?;
+                        a.mov(eax, 0)?;
+                        a.setle(al)?;
+                        a.mov(dword_ptr(edi), eax)?;
+                        a.ret()
+                    },
+                    |a, _| a.jmp(dword_ptr(edi + 0x20)),
+                    |a, _| {
+                        a.cmp(edx, int(1))?;
+                        a.ret()
+                    },
+                ],
+            )
+        },
         // Left by a function that takes its return address off the stack.
-        case(
-            "flags_over_a_return_through_a_register",
-            &[],
-            &[
-                |a, e| {
-                    a.push(int(4))?;
-                    a.call(e.at[1] as u64)?;
-                    a.sbb(eax, eax)?;
-                    a.mov(dword_ptr(edi), eax)?;
-                    a.ret()
-                },
-                |a, _| {
-                    a.pop(ecx)?;
-                    a.pop(edx)?;
-                    a.cmp(edx, int(3))?;
-                    a.jmp(ecx)
-                },
-            ],
-        ),
+        Case {
+            undefined_flags: Some(1),
+            ..case(
+                "flags_over_a_return_through_a_register",
+                &[],
+                &[
+                    |a, e| {
+                        a.push(int(4))?;
+                        a.call(e.at[1] as u64)?;
+                        a.sbb(eax, eax)?;
+                        a.mov(dword_ptr(edi), eax)?;
+                        a.ret()
+                    },
+                    |a, _| {
+                        a.pop(ecx)?;
+                        a.pop(edx)?;
+                        a.cmp(edx, int(3))?;
+                        a.jmp(ecx)
+                    },
+                ],
+            )
+        },
     ]
 }
 

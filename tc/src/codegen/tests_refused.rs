@@ -58,8 +58,7 @@ fn assemble(c: &Case, n: usize, env: &Env) -> (Vec<u8>, Vec<u32>) {
     (r.inner.code_buffer.clone(), at.collect())
 }
 
-fn program() -> Program {
-    let cases = cases();
+fn program(cases: Vec<Case>) -> Program {
     let mut image = vec![0u8; (CODE - IMAGE) as usize];
     let mut at = Vec::new();
     for (k, c) in cases.iter().enumerate() {
@@ -97,7 +96,7 @@ fn program() -> Program {
     Program { cases, at, image }
 }
 
-fn translate(p: &Program, out: &Path) {
+fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -137,7 +136,6 @@ fn translate(p: &Program, out: &Path) {
         ..Default::default()
     });
     s.generate(false, true, false, out.to_str().unwrap())
-        .unwrap();
 }
 
 /// Refusals by case, function, analysis: (case, function, analysis, reason).
@@ -787,11 +785,13 @@ fn refused_functions_child() {
     let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
         return;
     };
-    let p = program();
+    let (undefined, defined): (Vec<_>, Vec<_>) =
+        (cases().into_iter()).partition(|c| c.undefined_flags.is_some());
+    let p = program(defined);
     if let Ok(file) = std::env::var("TC_REFUSED_PE") {
         write_pe(&p, &file);
     }
-    translate(&p, &out);
+    translate(&p, &out).unwrap();
     let got = refusals(&p, &out);
     // The modules are built for this host, and the CPU's results are its own.
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -814,4 +814,16 @@ fn refused_functions_child() {
         assert!(bad.is_empty(), "\n{}", bad.join("\n"));
     }
     check_refusals(&p, &got);
+    for c in undefined {
+        let (name, n) = (c.name, c.undefined_flags.unwrap());
+        let p = program(vec![c]);
+        let dir = out.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let e = format!("{:#}", translate(&p, &dir).expect_err(name));
+        let at = format!("function {:#x}: the flags ", p.at[0][n]);
+        assert!(
+            e.contains(&at) && e.contains("where nothing defines them"),
+            "{name}: {e}"
+        );
+    }
 }
