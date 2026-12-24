@@ -189,17 +189,32 @@ fn pages(root: &Path, mem: &[u8]) -> String {
 }
 
 /// Whether the guest's allocation holds anything but zeros outside `mem` (the Context's
-/// `bytes`, at its start). Natively the allocation covers every 32-bit address, and some tests
-/// put inputs at the top of it, for pointers that wrap. A wasm guest is its `bytes` and what
-/// the build reserves after them: such a run has nothing to read there, so the driver leaves
-/// it out and counts it. Only the pages the kernel has in memory are read (mincore): reading
-/// 4 GiB for each run would take hours. Asked once a run, after it: what a test's `prep`
-/// wrote is still there.
+/// `bytes`, at its start: all a record holds). Natively the allocation covers every 32-bit
+/// address, and some tests put inputs at the top of it, for pointers that wrap, or before a
+/// guard page above `bytes`. A wasm guest is its `bytes` and what the build reserves after
+/// them: such a run has nothing to read there, so the driver leaves it out and counts it.
+/// Only the pages the kernel has in memory are read (mincore): reading 4 GiB for each run
+/// would take hours. Asked once a run, after it: what a test's `prep` wrote is still there,
+/// and it stays for the later runs of the load.
 #[cfg(target_os = "linux")]
 fn beyond(mem: (*const u8, usize)) -> bool {
-    use std::ffi::{c_int, c_void};
+    use std::ffi::{c_int, c_ulong, c_void};
+    #[repr(C)]
+    struct IoVec {
+        base: *mut c_void,
+        len: usize,
+    }
     unsafe extern "C" {
         fn mincore(addr: *mut c_void, length: usize, vec: *mut u8) -> c_int;
+        fn getpid() -> c_int;
+        fn process_vm_readv(
+            pid: c_int,
+            local: *const IoVec,
+            locals: c_ulong,
+            remote: *const IoVec,
+            remotes: c_ulong,
+            flags: c_ulong,
+        ) -> isize;
     }
     thread_local! {
         static RESIDENT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -209,11 +224,29 @@ fn beyond(mem: (*const u8, usize)) -> bool {
     // malloc's block needn't start on a page: the bytes up to the first whole page are read.
     let first = from.next_multiple_of(PAGE);
     let last = to / PAGE * PAGE;
+    // `a..b`, inside one page of the allocation (Memory::leak_new: 4 GiB and a tail). Read by
+    // the kernel into a copy: a page a test has taken access from (a guard page, which may
+    // still be in memory) fails the call where a plain read would end the process, and has
+    // nothing the guest could read.
     let zeros = |a: usize, b: usize| {
-        // Safety: inside the allocation (Memory::leak_new: 4 GiB and a tail).
-        unsafe { std::slice::from_raw_parts(a as *const u8, b - a) }
-            .iter()
-            .all(|x| *x == 0)
+        let mut copy = [0u8; PAGE];
+        let local = IoVec {
+            base: copy.as_mut_ptr().cast(),
+            len: b - a,
+        };
+        let remote = IoVec {
+            base: a as *mut c_void,
+            len: b - a,
+        };
+        // Safety: `local` is `copy`, `b - a` bytes at most a page; the kernel checks `remote`.
+        let n = unsafe { process_vm_readv(getpid(), &local, 1, &remote, 1, 0) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            assert_eq!(e.raw_os_error(), Some(14), "process_vm_readv: {e}");
+            return true;
+        }
+        assert_eq!(n as usize, b - a, "process_vm_readv: a short read");
+        copy[..b - a].iter().all(|x| *x == 0)
     };
     if !zeros(from, first) || !zeros(last, to) {
         return true;
@@ -389,4 +422,37 @@ impl Case {
         );
         append(&dir.join("cases.jsonl"), &line);
     }
+}
+
+/// Bytes above the recorded memory are found wherever they are, and a page a test has taken
+/// access from is passed over, not read (a plain read of it ends the process).
+#[cfg(target_os = "linux")]
+#[test]
+fn beyond_finds_bytes_above_the_record_and_reads_no_guard_page() {
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    }
+    let mut memory = runtime::Memory::leak_new(1 << 20);
+    let mem = (memory.base_ptr().cast_const(), memory.bytes.len());
+    assert!(!beyond(mem));
+    // Inside the record: not beyond it.
+    memory.write::<u8>(0xf_fff0, 7);
+    assert!(!beyond(mem));
+    for at in [0x10_0000u32, 0x20_0123, 0x7fff_f000, u32::MAX - 9, u32::MAX] {
+        memory.write::<u8>(at, 7);
+        assert!(beyond(mem), "{at:#x}");
+        // The page stays in memory, all zeros again.
+        memory.write::<u8>(at, 0);
+        assert!(!beyond(mem), "{at:#x} cleared");
+    }
+    // A whole page above the record that holds a byte, then is a guard page.
+    let page = (mem.0 as usize + 0x30_0000).next_multiple_of(PAGE);
+    let at = (page - mem.0 as usize) as u32 + 5;
+    memory.write::<u8>(at, 7);
+    assert!(beyond(mem));
+    assert_eq!(unsafe { mprotect(page as *mut c_void, PAGE, 0) }, 0);
+    assert!(!beyond(mem));
+    assert_eq!(unsafe { mprotect(page as *mut c_void, PAGE, 3) }, 0);
+    assert!(beyond(mem));
 }

@@ -21,9 +21,11 @@
 //   runner's own interpreter's from the same start. Each is printed with its issue and the
 //   listed instructions the run stepped; any other difference fails, whatever the runner's
 //   interpreter makes of it.
-// - "skipped_beyond": the test put inputs outside the guest's memory (natively the guest's
-//   allocation covers all 32 bits of addresses, and tests use its top for pointers that wrap;
-//   a wasm guest ends where its memory does).
+// - "skipped_beyond": the run started with nonzero bytes above the guest memory a record holds
+//   (its first MiB, all that the other tests use). Natively the guest's allocation covers all
+//   32 bits of addresses: tests put strings at its top for pointers that wrap, where a wasm
+//   guest has no memory, and one puts them before a guard page at 2 MiB. The bytes stay, so the
+//   later runs of the same load are left out with it.
 // - "skipped_rebind": the test's divide-error handler swaps the program's functions.
 //
 //   node tcexec_wasm.mjs --runner <tcexec_wasm.wasm> --dump <dir> --lld <rust-lld>
@@ -380,7 +382,7 @@ function platformOf(got, want, mask, ops) {
 /// trapped }. `platform`: see PLATFORM. After a trap `m` is finished: its stacks were left
 /// mid-way.
 function runCase(m, c) {
-  // Inputs outside the guest's memory (natively the test has all 32 bits of addresses).
+  // Bytes above the recorded memory (natively the test has all 32 bits of addresses).
   if (c.beyond) return { skip: 'beyond' };
   // A divide-error handler that swaps the program's functions for the test's own.
   if (c.div === null) return { skip: 'rebind' };
