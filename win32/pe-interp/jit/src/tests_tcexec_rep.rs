@@ -489,7 +489,7 @@ pub(crate) fn optimized(ll: &str, name: &str) -> Option<String> {
     let src = std::env::temp_dir().join(format!("theseus-{name}-{}-{n}.ll", std::process::id()));
     std::fs::write(&src, ll).unwrap();
     let out = std::process::Command::new(opt)
-        .args(crate::tests_tcexec_fma::tool_args(ll).0)
+        .args(crate::tests_tcexec_opt::opt_args(ll))
         .args(["-S", "-o", "-"])
         .arg(&src)
         .output()
@@ -571,7 +571,6 @@ fn tc_rep_constant_count() {
                     prep: &prep,
                     oracle: &oracle,
                 },
-                false,
                 |ll| {
                     let Some(built) = optimized(ll, "tc_rep_constant_count") else {
                         return;

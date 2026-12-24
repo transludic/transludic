@@ -41,7 +41,7 @@ fn switches(ll: &str) -> Vec<BTreeSet<u32>> {
         .collect()
 }
 
-/// tests_tcexec_ranges.rs paired_float_reloads' loop. Its specialized copy gives up when an
+/// The descending byte lookup from tests_tcexec_ranges.rs. Its specialized copy gives up when an
 /// address wraps and goes on in the general body, at the loop's head: a pc no list from
 /// outside has, and without it in the switch those runs end in EXIT_ENTRY.
 #[test]
@@ -49,47 +49,33 @@ fn a_modules_own_resumes_stay_entries() {
     let code = || {
         b(|a| {
             let mut again = a.create_label();
-            a.nop()?;
+            a.inc(dword_ptr(DATA + 400))?;
+            a.mov(ecx, edi)?;
+            a.sub(esi, edi)?;
+            a.mov(ebp, 8)?;
             a.set_label(&mut again)?;
-            for i in [0, 4] {
-                a.fld(dword_ptr(esi + ecx * 8 + i))?;
-                a.fadd(dword_ptr(edi + i))?;
-                a.fld(dword_ptr(esi + ecx * 8 + (4 - i)))?;
-                a.fsub(dword_ptr(edi + (4 - i)))?;
-                a.faddp(st1, st0)?;
-                a.fstp(dword_ptr(ebx + i))?;
-            }
-            a.add(edi, 8)?;
-            a.add(ebx, 8)?;
-            a.inc(ecx)?;
-            a.cmp(ecx, edx)?;
-            a.jne(again)?;
+            a.movzx(eax, byte_ptr(esi + ecx))?;
+            a.mov(al, byte_ptr(ebx + eax))?;
+            a.mov(byte_ptr(ecx), al)?;
+            a.dec(ecx)?;
+            a.dec(ebp)?;
+            a.jnz(again)?;
+            a.movzx(edx, byte_ptr(edi - 7))?;
             a.ret()
         })
     };
     let r = lower_leaf(CODE, code());
     assert_eq!(r.entries.len(), 3);
-    let head = CODE + 1;
+    let head = r.entries[1].0;
     let prep = |k: usize, ctx: &mut Context| {
-        let (first, second) = (DATA + 32, DATA + 160);
-        // The scaled index wraps on the second trip.
-        let index = 0x1fff_ffff;
-        ctx.cpu.fpu.st_top = 8;
-        ctx.cpu.fpu.control = 0x027f;
-        ctx.cpu.regs.esi = first + 8;
-        ctx.cpu.regs.edi = second;
-        ctx.cpu.regs.ebx = first + (k % 16) as u32 - 5;
-        ctx.cpu.regs.ecx = index;
-        ctx.cpu.regs.edx = index + 4;
-        for addr in [first, second] {
-            for j in 0..8 {
-                ctx.memory.write::<f32>(addr + j * 4, j as f32 - 3.5);
-            }
-        }
+        // The extra byte below the stream would wrap when esi is 7.
+        ctx.cpu.regs.esi = if k % 2 == 0 { 7 } else { DATA + 32 };
+        ctx.cpu.regs.edi = DATA + 64;
+        ctx.cpu.regs.ebx = DATA;
     };
     check_target(
         "kept_own_resumes",
-        [fun("pairs", code(), vec![])],
+        [fun("lookup", code(), vec![])],
         32,
         &Hooks {
             prep: &prep,
@@ -98,7 +84,7 @@ fn a_modules_own_resumes_stay_entries() {
         false,
         |ll| {
             *ll = emit(&r, &[CODE]);
-            let resume = format!("_windows(ptr %st, ptr %mem, i32 {head})");
+            let resume = format!("_resume(ptr %st, ptr %mem, i32 {head})");
             assert!(ll.contains(&resume), "no resume to test:\n{ll}");
             for list in switches(ll) {
                 assert!(list.contains(&head), "{list:x?}");

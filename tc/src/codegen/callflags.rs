@@ -29,14 +29,24 @@ use crate::{Block, Instr};
 use iced_x86::{FlowControl, Mnemonic, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The lowered functions that store the flags word at their returns, or what the scan found.
+/// The lowered functions with flags that cross a call.
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Marks {
+    /// They store the flags word at their returns.
+    pub returned: BTreeSet<u32>,
+    /// They read the arithmetic flags they are entered with, or hand them on.
+    pub read: BTreeSet<u32>,
+    pub bodies: crate::llvm::BodyFacts,
+}
+
+/// The marks of a module, or what the scan found.
 pub(super) fn marks(
     ir: &Ir,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
-) -> Result<BTreeSet<u32>, String> {
+) -> Result<Marks, String> {
     let told = Told::new(ir, part, blocks, image, exports);
     // The context a divide error's handler gets is no reader: natively it holds the callee's
     // flags too, and nothing looks at them.
@@ -53,14 +63,59 @@ pub(super) fn marks(
     if !undefined.is_empty() {
         return Err(undefined.join("\n"));
     }
-    let mut marks = returned(&facts, part);
+    let need = needed(&facts, part);
+    let marked = need.need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
+    let mut returned: BTreeSet<u32> = marked.map(|(&pc, _)| pc).collect();
     let direction = direction_writers(part, blocks);
-    marks.extend(direction.iter().filter(|pc| lowered(pc)));
-    Ok(marks)
+    returned.extend(direction.iter().filter(|pc| lowered(pc)));
+    let read = |pc: &u32| facts.flags_in(&need, *pc) & facts::ARITH != 0;
+    let read = facts.funcs.keys().copied().filter(read).collect();
+    // Reuse the module analysis. Only a known frame can take an exceptional
+    // continuation locally. Everything else unwinds to the trampoline.
+    let mut bodies = crate::llvm::BodyFacts::default();
+    for r in &ir.regions {
+        let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
+            continue;
+        };
+        if f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
+            bodies.fp.insert(r.pc);
+        }
+        let mut entries = BTreeMap::new();
+        for site in &f.sites {
+            if let Some(pc) = site.cont
+                && told
+                    .windows
+                    .get(&site.at)
+                    .is_some_and(|name| func::returns_twice(name))
+                && let Some(offset) = site.esp
+            {
+                // The setjmp family is cdecl, arguments still on the stack.
+                entries.insert(pc, (false, offset));
+            }
+        }
+        if f.live.fs_stores != 0 {
+            for &(pc, b) in &r.entries {
+                let block = &f.blocks[b as usize];
+                if pc != r.pc
+                    && let Some(offset) = block.esp.or(block.ebp)
+                {
+                    entries.insert(pc, (block.esp.is_none(), offset));
+                }
+            }
+        }
+        if !entries.is_empty() {
+            bodies.owners.insert(r.pc, entries);
+        }
+    }
+    Ok(Marks {
+        returned,
+        read,
+        bodies,
+    })
 }
 
-/// The functions whose arithmetic flags a direct caller reads, or may.
-fn returned(facts: &Facts, part: &Partition) -> BTreeSet<u32> {
+/// Which arithmetic flags of a function a direct caller reads, or may.
+fn needed(facts: &Facts, part: &Partition) -> facts::ReturnFlags {
     // Code outside the regions reads nothing: Rust mode's functions drop the flags at every
     // call, and other images' code comes in through a pointer.
     let callers = facts::Callers {
@@ -69,9 +124,7 @@ fn returned(facts: &Facts, part: &Partition) -> BTreeSet<u32> {
         indirect: 0,
         whole: &|pc| part.split.get(&pc).copied(),
     };
-    let need = facts::return_flags(facts, &callers).need;
-    let marked = need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
-    marked.map(|(&pc, _)| pc).collect()
+    facts::return_flags(facts, &callers)
 }
 
 /// The arithmetic flags, as iced names them (tc has no AF).
@@ -300,24 +353,34 @@ fn names(bits: u32) -> String {
 }
 
 /// The functions with an instruction that writes the direction flag.
-/// Every function `marks` stores the arithmetic flags at the returns of (`marks`, less those
-/// that only write the direction flag) is one whose callers func::flag_modes found reading
-/// them after the call (`ret`): the calls to it handed it the flags (front::Formed::need).
+/// Every function `marks` stores the arithmetic flags at the returns of (less those that only
+/// write the direction flag) is one whose callers func::flag_modes found reading them after the
+/// call (`ret`), and every function marked as reading the flags it is entered with is one
+/// flag_modes found reading them at its entry (`entry`): the calls to it handed it the flags
+/// (front::Formed::need).
 pub(super) fn check_returners(
-    marks: &BTreeSet<u32>,
+    marks: &Marks,
+    entry: &std::collections::HashSet<u32>,
     ret: &std::collections::HashSet<u32>,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> Result<(), String> {
     let direction = direction_writers(part, blocks);
     let owner = |pc: u32| part.split.get(&pc).copied().unwrap_or(pc);
-    let missed: Vec<String> = marks
+    let has =
+        |set: &std::collections::HashSet<u32>, m: u32| set.contains(&m) || set.contains(&owner(m));
+    let returned = marks
+        .returned
         .iter()
-        .filter(|&&m| !ret.contains(&m) && !ret.contains(&owner(m)) && !direction.contains(&m))
-        .map(|m| {
-            format!("tc IR: {m:#x} returns flags its callers read, but its calls don't hand them")
-        })
-        .collect();
+        .filter(|&&m| !has(ret, m) && !direction.contains(&m));
+    let returned = returned.map(|m| {
+        format!("tc IR: {m:#x} returns flags its callers read, but its calls don't hand them")
+    });
+    let read = marks.read.iter().filter(|&&m| !has(entry, m));
+    let read = read.map(|m| {
+        format!("tc IR: {m:#x} reads the flags it is entered with, but its calls don't hand them")
+    });
+    let missed: Vec<String> = returned.chain(read).collect();
     if missed.is_empty() {
         Ok(())
     } else {

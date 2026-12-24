@@ -396,12 +396,7 @@ impl Lx<'_> {
         self.label(blocked);
         self.commit_masked(&c.exit.state, !(1 << 6));
         self.store_state(param_off(6), &format!("{me}sp"));
-        vec_copy(
-            &mut self.body,
-            self.vmask,
-            false,
-            &format!("{}blocked", &me[1..]),
-        );
+        self.vec_out();
         self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
         self.label(run);
         self.declare(sig.head(false));

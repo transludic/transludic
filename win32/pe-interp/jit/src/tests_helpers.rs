@@ -160,6 +160,7 @@ fn cases() -> Vec<(&'static str, Call)> {
     case!("tcir_cmpxchg8b", |st| t::tcir_cmpxchg8b(st, DATA, 0, 7));
     case!("tcir_maskmov", |st| t::tcir_maskmov(st, DATA, 7, !0));
     case!("tcir_recursion_room", |st| t::tcir_recursion_room(st));
+    case!("tcir_left", |st| t::tcir_left(st, 1));
     // Every ir::FpuImage.
     for op in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18] {
         case!("tcir_fpu_image", |st| t::tcir_fpu_image(st, op, DATA + 16));

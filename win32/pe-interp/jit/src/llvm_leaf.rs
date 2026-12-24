@@ -1055,14 +1055,14 @@ impl Lx<'_> {
             }
             self.label(slow.clone());
             if private {
-                self.dispatch_state(false, "finish_out");
+                self.dispatch_state(false);
             }
             let _ = writeln!(
                 self.body,
                 "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)"
             );
             if private {
-                self.dispatch_state(true, "finish_in");
+                self.dispatch_state(true);
             }
             let _ = writeln!(self.body, "  br label %{join}");
             extra = format!(", [ {me}other, %{slow} ]");

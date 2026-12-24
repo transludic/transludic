@@ -16,7 +16,8 @@ use crate::{Context, FuncFn, machine::CPU};
 /// elsewhere: EXIT_RET, and the Context unwinding.
 /// EXIT_KEPT: EXIT_RET for the runtime (what it adds is for a compiled caller).
 use crate::exit_kind::{
-    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_UNWIND,
+    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_TRAP,
+    EXIT_UNWIND,
 };
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
@@ -686,6 +687,56 @@ pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
     unsafe { ctx_of(st) }.dispatch(target)
+}
+
+// For bodies that call each other with the registers in host registers (theseus-jit
+// llvm_body.rs): where to go on, as the kind and pc a body leaves with. EXIT_RET: a function
+// returned there. EXIT_JUMP: the program jumped there out of every activation on the way.
+
+fn left(ctx: &mut Context, pc: u32) -> u64 {
+    let jump = std::mem::take(&mut ctx.unwinding);
+    crate::exit_kind::pack(if jump { EXIT_JUMP } else { EXIT_RET }, pc)
+}
+
+/// After a C entry gave `pc` and that isn't the return address, or a divide error's handler went
+/// on there.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
+    left(unsafe { ctx_of(st) }, pc)
+}
+
+/// The jump to `target`, which has no body the compiled code knows.
+///
+/// # Safety
+/// As for `tcir_left`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let pc = ctx.dispatch(target);
+    left(ctx, pc)
+}
+
+/// Out of a body at `pc` with a `kind` that is the runtime's to deal with: EXIT_TRAP, EXIT_GAP,
+/// EXIT_GUARD, EXIT_ENTRY (which doesn't return).
+///
+/// # Safety
+/// As for `tcir_left`.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_leave(st: *mut u8, pc: u32, kind: u32) -> u64 {
+    let word = match kind {
+        EXIT_TRAP => unsafe { tcir_trap(st, pc) },
+        _ => crate::exit_kind::pack(kind, pc),
+    };
+    if crate::exit_kind::unpack(word).0 == EXIT_JUMP {
+        return word;
+    }
+    let ctx = unsafe { ctx_of(st) };
+    let pc = finish(ctx, pc, word);
+    left(ctx, pc)
 }
 
 // irops: lock-prefixed read-modify-write (ticket 2421).

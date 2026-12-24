@@ -196,6 +196,11 @@ impl std::str::FromStr for Target {
     }
 }
 
+/// tc --register-calls: on x86-64 and wasm a direct call between lowered functions passes the guest's
+/// registers in host registers (jit llvm_body.rs). Else every call has them in the CPU state.
+pub static REGISTER_CALLS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The target tc was given (`target` reads it).
 pub static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
 
@@ -907,7 +912,7 @@ pub struct CodeGen<'a> {
     /// Which blocks stay enterable by address (kept.rs): set before any function is generated.
     kept: Option<kept::Kept>,
     /// The IR functions that store the flags they return with (callflags.rs); None: all.
-    returns_flags: Option<std::collections::BTreeSet<u32>>,
+    returns_flags: Option<callflags::Marks>,
     /// IR in a Windows image: the functions a direct call hands flags (func::flag_modes'
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
@@ -1919,14 +1924,15 @@ regs.esp = {stack_pointer:#x};
                     .map_err(anyhow::Error::msg)?;
                 // A function that returns flags its callers read had them handed at its calls
                 // (front::Formed::need): both analyses must say so.
-                if let Some((_, ret)) = &self.ir_call_flags {
-                    callflags::check_returners(&marks, ret, &part, blocks)
+                if let Some((entry, ret)) = &self.ir_call_flags {
+                    callflags::check_returners(&marks, entry, ret, &part, blocks)
                         .map_err(anyhow::Error::msg)?;
                 }
                 log::info!(
-                    "tc IR: {} of {} functions return flags ({} ms)",
-                    marks.len(),
+                    "tc IR: {} of {} functions return flags, {} read them at entry ({} ms)",
+                    marks.returned.len(),
                     ir.regions.len(),
+                    marks.read.len(),
                     start.elapsed().as_millis()
                 );
                 self.returns_flags = Some(marks);

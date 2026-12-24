@@ -101,9 +101,11 @@
 //! register or memory may read every flag it gets. `analyze_closed` gives the rule for PE
 //! images: such a callee is a function of the image whose address is somewhere (in the image's
 //! bytes, or exported), with its own facts, or a Windows function. Any other target (a function
-//! of another image, code found only at run time, code the interpreter runs) is taken to read
-//! the direction flag only and to return none of the arithmetic flags, as a Windows function
-//! is. A jump through a pointer where esp is shown to be the entry esp is a tail call to such a
+//! of another image, code found only at run time, code the interpreter runs) is taken to do what
+//! a Windows function does. No flags go through a pointer (`Options::pointer_flags` off):
+//! every such callee, whatever its own facts, reads the direction flag only and returns none of
+//! the arithmetic flags. `Facts::flags_unfed` names the functions this leaves without a flag
+//! they read. A jump through a pointer where esp is shown to be the entry esp is a tail call to such a
 //! callee (`Options::pointer_tails`, part of the rule); any other jump through a pointer still
 //! reads everything: its target needn't be a function (`longjmp`'s). DOS programs are outside
 //! the rule (their services return errors in the carry flag).
@@ -184,6 +186,9 @@ pub struct Options {
     /// `POINTER_REGS_UNKNOWN`: it may use and return with any. `analyze_closed` finds the
     /// masks as it finds `pointer`.
     pub pointer_regs: [u8; 5],
+    /// Per register of those such a callee may return with as they were (`pointer_regs[2]`):
+    /// the bits of it that may come back (`Summary::pass_bits`).
+    pub pointer_pass: [u32; 8],
     /// A Windows function, and a callee outside the regions that is reached through a
     /// pointer, returns with eax, ecx and edx its own: what the caller had in them doesn't
     /// come back (as it is said to return none of the arithmetic flags). Off: nothing is said
@@ -206,6 +211,19 @@ pub const fn pointer_regs_outside(abi_results: bool) -> [u8; 5] {
     } else {
         [SCRATCH, 0, 0xff, 0, SCRATCH]
     }
+}
+
+/// `Options::pointer_pass` when nothing is known of the callees reached through pointers.
+pub const POINTER_PASS_UNKNOWN: [u32; 8] = [!0; 8];
+/// And for a callee outside the regions (`pointer_regs_outside`).
+pub const fn pointer_pass_outside(abi_results: bool) -> [u32; 8] {
+    let mut m = [!0; 8];
+    if abi_results {
+        m[0] = 0;
+        m[1] = 0;
+        m[2] = 0;
+    }
+    m
 }
 
 /// `Options::pointer` when nothing is known of the callees reached through pointers.
@@ -475,6 +493,13 @@ pub struct Summary {
     /// Registers whose entry value a way out that says nothing may show (a trap, a gap, a
     /// guard, an unwind, a divide error's handler), here or in a callee.
     pub live_side: u8,
+    /// Per register of `live`: the bits of its entry value that may be used (a function that
+    /// reads `cl` uses the low byte of ecx). All of them where that isn't followed.
+    pub live_bits: [u32; 8],
+    /// Per register: the bits of its entry value a normal return may leave in the same bits
+    /// of it (a function that returns a bool in `al` leaves the rest of eax as it was). For a
+    /// register in `must_write`, none.
+    pub pass_bits: [u32; 8],
     /// Registers that at every normal return hold something else than a copy of what the
     /// function was entered with in them: no path hands the register on untouched, restores
     /// it from where it was saved, or returns with a value read from memory or a helper that
@@ -657,6 +682,8 @@ impl Summary {
         live_known: 0,
         live_exposed: 0,
         live_side: 0,
+        live_bits: [0; 8],
+        pass_bits: [0; 8],
         must_write: ALL,
         ret_wild: 0,
         args: 0,
@@ -681,6 +708,8 @@ impl Summary {
             live_known: 0,
             live_exposed: 0,
             live_side: ALL,
+            live_bits: [!0; 8],
+            pass_bits: [!0; 8],
             must_write: 0,
             ret_wild: ALL,
             args: 1 << 31,
@@ -725,10 +754,27 @@ impl Summary {
             live_exposed: (self.live_exposed | o.live_exposed)
                 & !((self.live & !self.live_exposed) | (o.live & !o.live_exposed)),
             live_side: self.live_side | o.live_side,
+            live_bits: std::array::from_fn(|k| self.live_bits[k] | o.live_bits[k]),
+            pass_bits: std::array::from_fn(|k| self.pass_bits[k] | o.pass_bits[k]),
             must_write: self.must_write & o.must_write,
             ret_wild: self.ret_wild | o.ret_wild,
             args: self.args | o.args,
         }
+    }
+
+    /// Per register, the bits of what a caller had in it that a normal return may leave there
+    /// (`keeps`: registers taken to be kept whatever the function does).
+    pub fn through(&self, keeps: u8) -> [u32; 8] {
+        std::array::from_fn(|k| {
+            let b = 1u8 << k;
+            if (self.ret_wild | keeps | !ALL) & b != 0 {
+                !0
+            } else if self.must_write & b != 0 {
+                0
+            } else {
+                self.pass_bits[k]
+            }
+        })
     }
 
     /// The incoming flags the function doesn't overwrite before a read, a way out or a return.
@@ -826,6 +872,10 @@ pub struct Counts {
     /// Stores at a known offset that write a byte of the word at the entry esp (the return
     /// address's slot), and calls that push their return address over it, on reached paths.
     pub ret_slot_stores: u32,
+    /// Stores of four bytes to the function's own frame (private frame) of a value that has
+    /// only some bits of a register's entry value (`mov al, [ecx]` then `push eax`): the
+    /// store counts as a use of them, whatever reads the bytes.
+    pub partial_stores: u32,
     /// Ways out that say nothing, on reached paths: traps, translation gaps, self-modified code
     /// guards, a jump table's arm for an address not in it, other (unwind, entry), polls.
     pub side_trap: u32,
@@ -899,6 +949,8 @@ pub struct Site {
     /// have in the same register at a normal return of the function. With no continuation:
     /// every register used.
     pub regs_after: [u8; 3],
+    /// Per register of the first two of `regs_after`: the bits of it that are used or shown.
+    pub bits_after: [u32; 8],
     /// esp at the call or jump, as an offset from the function's entry esp.
     pub esp: Option<i32>,
     /// A call: the callee's argument words (`Bytes::args`) the continuation may read again
@@ -1100,6 +1152,20 @@ impl Facts {
             .map_or(FLAGS_IN, |f| f.sum.flags_read | f.sum.flags_pass & after)
     }
 
+    /// The functions `open` names (their address is somewhere) that no direct call or jump in
+    /// the regions goes to, and that need arithmetic flags they are entered with (`flags_in`):
+    /// their entries and those flags. With no flags handed through a pointer these get none.
+    pub fn flags_unfed(&self, need: &ReturnFlags, open: &dyn Fn(u32) -> bool) -> Vec<(u32, u32)> {
+        let direct: BTreeSet<u32> = (self.funcs.values().flat_map(|f| &f.sites))
+            .filter_map(|s| self.func_of(s.target?))
+            .collect();
+        (self.funcs.keys())
+            .filter(|&&pc| open(pc) && !direct.contains(&pc))
+            .map(|&pc| (pc, self.flags_in(need, pc) & ARITH))
+            .filter(|&(_, bits)| bits != 0)
+            .collect()
+    }
+
     /// The reason at the end of a chain of callees: the callee's own reason while the reason is
     /// "the callee's cleanup is unknown", "the callee doesn't keep it" or "the callee uses the
     /// flag".
@@ -1278,27 +1344,54 @@ enum Loc {
     Mem(i32),
 }
 
+/// The bits of a value that are the same bits of what was somewhere at the block's entry: a
+/// register's low byte written (`mov al, 1`: front.rs `set_reg` masks and merges) leaves the
+/// other bits a copy.
+type Part = Option<(Loc, u32)>;
+
+/// `p` without the bits outside `m`.
+fn masked(p: Part, m: u32) -> Part {
+    p.and_then(|(l, n)| (n & m != 0).then_some((l, n & m)))
+}
+
 /// Registers and stack bytes whose contents (at a block's entry, at the function's entry) are
 /// used later.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Live {
     pub regs: u8,
+    /// Per register of `regs`: the bits of it that are used.
+    pub bits: [u32; 8],
     pub mem: Bytes,
 }
 
 impl Live {
     fn loc(&mut self, l: Option<Loc>) {
-        match l {
-            Some(Loc::Reg(k)) => self.regs |= 1 << k,
-            Some(Loc::Mem(d)) => self.mem.add(d, d.saturating_add(4)),
+        self.part(l.map(|l| (l, !0)), !0)
+    }
+
+    /// The bits `bits` of a value are used, of which `p` is what was somewhere.
+    fn part(&mut self, p: Part, bits: u32) {
+        match masked(p, bits) {
+            Some((Loc::Reg(k), m)) => {
+                self.regs |= 1 << k;
+                self.bits[k as usize] |= m;
+            }
+            Some((Loc::Mem(d), m)) => {
+                for b in (0..4).filter(|b| m & (0xff << (8 * b)) != 0) {
+                    self.mem.add(d.saturating_add(b), d.saturating_add(b + 1));
+                }
+            }
             None => {}
         }
     }
 
     fn join(&mut self, o: &Live) -> bool {
-        let regs = self.regs | o.regs;
-        let changed = regs != self.regs;
-        self.regs = regs;
+        let mut changed = false;
+        for k in 0..8 {
+            changed |= self.bits[k] | o.bits[k] != self.bits[k];
+            self.bits[k] |= o.bits[k];
+        }
+        self.regs |= o.regs;
         self.mem.join(&o.mem) | changed
     }
 }
@@ -1426,11 +1519,12 @@ impl Stored {
 struct FlowEdge {
     to: usize,
     /// The target's registers as of this block's entry.
-    regs: [Option<Loc>; 8],
+    regs: [Part; 8],
     stored: Stored,
-    /// A call's continuation: the registers the callee may return with as they were, and
-    /// those it may return with a value out of memory (`Summary::ret_wild`).
-    through: u8,
+    /// A call's continuation: per register the bits the callee may return with as they were
+    /// (`Summary::through`), and the registers it may return with a value out of memory
+    /// (`Summary::ret_wild`).
+    through: [u32; 8],
     wild: u8,
     /// A call's continuation, private frame: the stack below this offset was the callee's.
     below: Option<i32>,
@@ -1439,8 +1533,8 @@ struct FlowEdge {
 impl FlowEdge {
     /// What is live at this block's entry for `after` being live at the edge's target.
     fn before(&self, after: &Live, into: &mut Live) {
-        for k in (0..8).filter(|k| after.regs & self.through & (1 << k) != 0) {
-            into.loc(self.regs[k]);
+        for k in 0..8 {
+            into.part(self.regs[k], after.bits[k] & self.through[k]);
         }
         match self.below {
             Some(b) => {
@@ -1910,6 +2004,8 @@ struct Place {
 /// with as they were, and whether it returns at all.
 struct Takes {
     live: u8,
+    /// Per register of `live`, `known` and `seen`: the bits (`Summary::live_bits`).
+    live_bits: [u32; 8],
     known: u8,
     /// Registers whose value it may leave where a callee or a pointer can read it
     /// (`Summary::live_exposed`).
@@ -1918,19 +2014,21 @@ struct Takes {
     wild: u8,
     side: u8,
     args: u32,
-    through: u8,
+    /// Per register: the bits it may return with as they were (`Summary::through`).
+    through: [u32; 8],
     returns: bool,
 }
 
 impl Takes {
     const ANYTHING: Takes = Takes {
         live: 0xff,
+        live_bits: [!0; 8],
         known: 0,
         seen: 0,
         wild: 0xff,
         side: 0xff,
         args: 1 << 31,
-        through: 0xff,
+        through: [!0; 8],
         returns: true,
     };
 }
@@ -2025,8 +2123,11 @@ struct Vals {
     via: Vec<bool>,
     /// The incoming flag bits a value may still hold.
     ft: Vec<Taint>,
-    /// Where the value was at the block's entry, when it is just that.
-    src: Vec<Option<Loc>>,
+    /// The bits of the value that are what was somewhere at the block's entry; all of them
+    /// when it is just that.
+    part: Vec<Part>,
+    /// Bits of the value that are zero whatever it is.
+    zeros: Vec<u32>,
     /// A stack address: the part of the stack it is in (`LOCALS`, `ARGS`, both).
     zone: Vec<u8>,
     /// Out of memory or a helper's state by a way the analysis doesn't follow.
@@ -2057,8 +2158,20 @@ impl Vals {
         self.wild.get(v as usize).copied().unwrap_or(true)
     }
 
+    fn part(&self, v: V) -> Part {
+        self.part.get(v as usize).copied().flatten()
+    }
+
+    /// Where the value was at the block's entry, when it is just that.
     fn src(&self, v: V) -> Option<Loc> {
-        self.src.get(v as usize).copied().flatten()
+        match self.part(v) {
+            Some((l, m)) if m == !0 => Some(l),
+            _ => None,
+        }
+    }
+
+    fn zeros(&self, v: V) -> u32 {
+        self.zeros.get(v as usize).copied().unwrap_or(0)
     }
 
     fn zone(&self, v: V) -> u8 {
@@ -2085,8 +2198,8 @@ impl Vals {
     }
 
     /// The registers of a state as of the block's entry.
-    fn srcs(&self, args: &[V; NP]) -> [Option<Loc>; 8] {
-        std::array::from_fn(|k| self.src(args[k]))
+    fn parts(&self, args: &[V; NP]) -> [Part; 8] {
+        std::array::from_fn(|k| self.part(args[k]))
     }
 
     /// The incoming flag bits in a state's flags word, and those in its registers (or out of
@@ -2180,7 +2293,8 @@ impl Walk<'_> {
             av: Vec::with_capacity(ops.len()),
             via: Vec::with_capacity(ops.len()),
             ft: Vec::with_capacity(ops.len()),
-            src: Vec::with_capacity(ops.len()),
+            part: Vec::with_capacity(ops.len()),
+            zeros: Vec::with_capacity(ops.len()),
             zone: Vec::with_capacity(ops.len()),
             wild: Vec::with_capacity(ops.len()),
         };
@@ -2716,37 +2830,90 @@ impl Walk<'_> {
             // Registers and stack bytes. A value is what was somewhere at the block's entry
             // only as a copy: a register as it came in, a 4-byte load of frame bytes (private
             // frame: of what the block stored there too), a select of the same thing twice.
-            // Any other op uses what its inputs were; a store to the frame at a known offset
-            // (private frame, four bytes) only puts the value there. Edges, exits and calls
-            // account for their state themselves.
-            let s = |v: V| vals.src(v);
+            // A mask by a constant and a merge with bits that are zero keep the bits they let
+            // through a copy (a register's low byte read or written). Any other op uses what
+            // its inputs were; a store to the frame at a known offset (private frame, four
+            // bytes) only puts the value there. Edges, exits and calls account for their
+            // state themselves.
+            let p = |v: V| vals.part(v);
             let private = mode == Mode::Private;
             let mut used = Live::default();
-            let mut src = None;
+            let mut part: Part = None;
+            let zeros = match (op, val) {
+                (_, Av::Const(c)) => !c,
+                (Op::Bin(Bin::And, x, y), _) => vals.zeros(*x) | vals.zeros(*y),
+                (Op::Bin(Bin::Or | Bin::Xor, x, y), _) | (Op::Select(_, x, y), _) => {
+                    vals.zeros(*x) & vals.zeros(*y)
+                }
+                (Op::Bin(Bin::Shl, x, y), _) => match a(*y) {
+                    Av::Const(c) if c < 32 => vals.zeros(*x) << c | !(!0u32 << c),
+                    _ => 0,
+                },
+                (
+                    Op::Load {
+                        size,
+                        signed: false,
+                        ..
+                    },
+                    _,
+                ) if *size < 4 => !0u32 << (8 * *size as u32),
+                _ => 0,
+            };
             // Out of memory or a helper, and not a copy the analysis follows: it may be any
             // value the function was entered with, back from where a store put it.
             let mut wild = false;
             match op {
-                Op::Param(k) if (*k as usize) < 8 => src = Some(Loc::Reg(*k as u8)),
+                Op::Param(k) if (*k as usize) < 8 => part = Some((Loc::Reg(*k as u8), !0)),
                 Op::Br(_) | Op::Call(_) => {}
-                Op::BrIf(c, _) => used.loc(s(*c)),
+                Op::BrIf(c, _) => used.part(p(*c), !0),
                 // A constant whatever the inputs are (`xor eax, eax`, the distance between two
                 // offsets from the same entry value).
                 Op::Bin(..) if matches!(val, Av::Const(_)) => {}
+                // The bits a constant mask lets through are the input's.
+                Op::Bin(Bin::And, x, y) => match (a(*x), a(*y)) {
+                    (_, Av::Const(c)) => part = masked(p(*x), c),
+                    (Av::Const(c), _) => part = masked(p(*y), c),
+                    _ => {
+                        used.part(p(*x), !vals.zeros(*y));
+                        used.part(p(*y), !vals.zeros(*x));
+                    }
+                },
+                // Where one input's bits are zero the other's come through; the rest are
+                // computed from both. Of two inputs out of different places one is followed.
+                Op::Bin(Bin::Or | Bin::Xor, x, y) => {
+                    let (zx, zy) = (vals.zeros(*x), vals.zeros(*y));
+                    let (px, py) = (masked(p(*x), zy), masked(p(*y), zx));
+                    let (keep_x, keep_y) = match (px, py) {
+                        (Some((l, _)), Some((o, _))) if l == o => (true, true),
+                        (Some((_, m)), Some((_, n))) => {
+                            let x = m.count_ones() >= n.count_ones();
+                            (x, !x)
+                        }
+                        _ => (px.is_some(), py.is_some()),
+                    };
+                    part = match (px, py) {
+                        (Some((l, m)), Some((_, n))) if keep_x && keep_y => Some((l, m | n)),
+                        _ if keep_x => px,
+                        _ if keep_y => py,
+                        _ => None,
+                    };
+                    used.part(p(*x), if keep_x { !zy } else { !0 });
+                    used.part(p(*y), if keep_y { !zx } else { !0 });
+                }
                 Op::Select(c, x, y) => {
                     let div = div_bad == Some(*c)
                         && matches!(ops.get(*x as usize), Some(Op::LoadState(_)));
                     if div {
-                        src = s(*y);
+                        part = p(*y);
                     } else {
                         if !forwards {
-                            used.loc(s(*c));
+                            used.part(p(*c), !0);
                         }
-                        if s(*x) == s(*y) {
-                            src = s(*x);
+                        if p(*x) == p(*y) {
+                            part = p(*x);
                         } else {
-                            used.loc(s(*x));
-                            used.loc(s(*y));
+                            used.part(p(*x), !0);
+                            used.part(p(*y), !0);
                         }
                         wild = vals.wild(*x) || vals.wild(*y);
                     }
@@ -2760,11 +2927,11 @@ impl Walk<'_> {
                 }
                 Op::Bin(Bin::Add, x, y) if fs.contains(x) || fs.contains(y) => {
                     fs.push(i as V);
-                    used.loc(s(*x));
-                    used.loc(s(*y));
+                    used.part(p(*x), !0);
+                    used.part(p(*y), !0);
                 }
                 Op::Load { size, addr, .. } => {
-                    used.loc(s(*addr));
+                    used.part(p(*addr), !0);
                     let one = a(*addr)
                         .frame()
                         .filter(|_| *size == 4)
@@ -2772,7 +2939,7 @@ impl Walk<'_> {
                     match one {
                         // A copy of what is there; its use is the read.
                         Some(v) if private => {
-                            src = v;
+                            part = v.map(|l| (l, !0));
                             out.loads_args(a(*addr), Some(4), dirty);
                         }
                         _ => {
@@ -2783,13 +2950,16 @@ impl Walk<'_> {
                     }
                 }
                 Op::Store { size, addr, val } => {
-                    used.loc(s(*addr));
+                    used.part(p(*addr), !0);
                     out.fs_stores += fs.contains(addr) as u32;
                     let keeps = private && *size == 4 && a(*addr).frame().is_some();
-                    if !keeps {
-                        used.loc(s(*val));
+                    let v = if keeps { vals.src(*val) } else { None };
+                    if v.is_none() {
+                        // The bytes it writes; a value that is a copy in some bits only isn't
+                        // followed into the frame.
+                        used.part(p(*val), !0u32 >> (32 - 8 * (*size as u32).clamp(1, 4)));
+                        out.counts.partial_stores += (keeps && p(*val).is_some()) as u32;
                     }
-                    let v = if keeps { s(*val) } else { None };
                     let to = Place {
                         addr: a(*addr),
                         zone: vals.zone(*addr),
@@ -2799,10 +2969,10 @@ impl Walk<'_> {
                 }
                 Op::RepStr { movs, state, .. } => {
                     // ecx, edi, and eax (stos) or esi (movs); a copy reads through esi.
-                    let from = vals.srcs(state);
-                    used.loc(from[1]);
-                    used.loc(from[EDI]);
-                    used.loc(from[if *movs { ESI } else { 0 }]);
+                    let from = vals.parts(state);
+                    used.part(from[1], !0);
+                    used.part(from[EDI], !0);
+                    used.part(from[if *movs { ESI } else { 0 }], !0);
                     if *movs {
                         let esi = state[ESI];
                         self.reads_mem(a(esi), vals.zone(esi), None, &stored, dirty, &mut out);
@@ -2817,10 +2987,10 @@ impl Walk<'_> {
                     dirty = true;
                 }
                 Op::DivError { y, state, .. } => {
-                    used.loc(s(*y));
+                    used.part(p(*y), !0);
                     // The handler's context has every register; it ran on this stack.
-                    for l in vals.srcs(state) {
-                        out.uses[SIDE].loc(l);
+                    for l in vals.parts(state) {
+                        out.uses[SIDE].part(l, !0);
                     }
                     if !self.opt.div_side {
                         stored.blur();
@@ -2829,7 +2999,7 @@ impl Walk<'_> {
                 }
                 // An image's size depends on its kind, and so does whether it is read or written.
                 Op::FpuImage(_, addr) => {
-                    used.loc(s(*addr));
+                    used.part(p(*addr), !0);
                     let (at, zone) = (a(*addr), vals.zone(*addr));
                     self.reads_mem(at, zone, None, &stored, dirty, &mut out);
                     let to = Place {
@@ -2840,13 +3010,13 @@ impl Walk<'_> {
                     self.writes_mem(to, None, &mut stored, &mut dirty, &mut out);
                 }
                 Op::Fallback { .. } | Op::Ext { .. } => {
-                    inputs(op, |v, _| used.loc(s(v)));
+                    inputs(op, |v, _| used.part(p(v), !0));
                     stored.read(i32::MIN, i32::MAX, &mut used);
                     stored.blur();
                     dirty = true;
                 }
                 _ => {
-                    inputs(op, |v, _| used.loc(s(v)));
+                    inputs(op, |v, _| used.part(p(v), !0));
                     wild = matches!(op, Op::CmpXchg8Hi(_));
                     if let Some((addr, store)) = access(op) {
                         wild = true;
@@ -2910,7 +3080,8 @@ impl Walk<'_> {
             vals.av.push(val);
             vals.via.push(via);
             vals.ft.push(ft);
-            vals.src.push(src);
+            vals.part.push(part);
+            vals.zeros.push(zeros);
             vals.zone.push(zone);
             vals.wild.push(wild);
         }
@@ -3027,15 +3198,16 @@ impl Walk<'_> {
     /// and any register may come back to the function's caller as it is.
     fn everything(vals: &Vals, state: &[V; NP], stored: &Stored, out: &mut Found) {
         for k in 0..8 {
-            out.uses[READ].loc(vals.src(state[k]));
-            Self::passes(vals, state, k, out);
+            out.uses[READ].part(vals.part(state[k]), !0);
+            Self::passes(vals, state, k, !0, out);
         }
         stored.read(i32::MIN, i32::MAX, &mut out.uses[READ]);
     }
 
-    /// Register `k` of `state` is what the function's caller gets back in it.
-    fn passes(vals: &Vals, state: &[V; NP], k: usize, out: &mut Found) {
-        out.uses[PASS + k].loc(vals.src(state[k]));
+    /// The bits `bits` of register `k` of `state` are what the function's caller gets back
+    /// in them.
+    fn passes(vals: &Vals, state: &[V; NP], k: usize, bits: u32, out: &mut Found) {
+        out.uses[PASS + k].part(vals.part(state[k]), bits);
         if vals.wild(state[k]) {
             out.pass_wild |= 1 << k;
         }
@@ -3051,12 +3223,13 @@ impl Walk<'_> {
             let keeps = if self.opt.callee_keeps { SAVED } else { 0 };
             return Some(Takes {
                 live: s.live & !s.live_exposed,
+                live_bits: s.live_bits,
                 known: s.live_known,
                 seen: s.live_exposed,
                 wild: s.ret_wild,
                 side: s.live_side,
                 args: s.args,
-                through: !s.must_write | keeps | 1 << ESP,
+                through: s.through(keeps),
                 returns: s.cleanup != Cleanup::NoReturn,
             });
         }
@@ -3066,22 +3239,28 @@ impl Walk<'_> {
             // Any other Windows function: its arguments are on the stack.
             Some(_) => Some(Takes {
                 live: 0,
+                live_bits: [0; 8],
                 known: 0,
                 seen: 0,
                 wild: if self.opt.abi_results { 0 } else { SCRATCH },
                 side: 0,
                 args: 1 << 31,
-                through: if self.opt.abi_results { !SCRATCH } else { 0xff },
+                through: pointer_pass_outside(self.opt.abi_results),
                 returns: true,
             }),
             None if target.is_none() && pointer => Some(Takes {
                 live: self.opt.pointer_regs[0],
+                live_bits: [!0; 8],
                 known: 0,
                 seen: self.opt.pointer_regs[3],
                 wild: self.opt.pointer_regs[4],
                 side: self.opt.pointer_regs[1],
                 args: 1 << 31,
-                through: self.opt.pointer_regs[2] | 1 << ESP,
+                through: std::array::from_fn(|k| match k {
+                    ESP => !0,
+                    _ if self.opt.pointer_regs[2] & (1 << k) == 0 => 0,
+                    _ => self.opt.pointer_pass[k],
+                }),
                 returns: true,
             }),
             // A function that wasn't lowered.
@@ -3200,9 +3379,9 @@ impl Walk<'_> {
                 out.counts.side_poll += e.poll.is_some() as u32;
                 out.flow.push(FlowEdge {
                     to: e.to as usize,
-                    regs: vals.srcs(&e.args),
+                    regs: vals.parts(&e.args),
                     stored: at.stored.clone(),
-                    through: 0xff,
+                    through: [!0; 8],
                     wild: 0,
                     below: None,
                 });
@@ -3298,9 +3477,9 @@ impl Walk<'_> {
 
     /// The registers and stack bytes a way out of the region uses, shows or returns with.
     fn exit_uses(&self, x: &Exit, ops: &[Op], vals: &Vals, stored: &Stored, out: &mut Found) {
-        let srcs = vals.srcs(&x.state);
-        out.uses[READ].loc(vals.src(x.pc));
-        out.uses[KNOWN].loc(vals.src(x.pc));
+        let srcs = vals.parts(&x.state);
+        out.uses[READ].part(vals.part(x.pc), !0);
+        out.uses[KNOWN].part(vals.part(x.pc), !0);
         let esp = vals.at(x.state[ESP]);
         let pc = vals.at(x.pc);
         match x.kind {
@@ -3312,7 +3491,7 @@ impl Walk<'_> {
             }
             EXIT_RET => {
                 for k in 0..8 {
-                    Self::passes(vals, &x.state, k, out);
+                    Self::passes(vals, &x.state, k, !0, out);
                 }
             }
             EXIT_JUMP | EXIT_NEXT => {
@@ -3320,7 +3499,7 @@ impl Walk<'_> {
                     Av::Const(t) => Some(t),
                     _ if self.opt.table_side && Self::table_default(ops, x.pc) => {
                         for l in srcs {
-                            out.uses[SIDE].loc(l);
+                            out.uses[SIDE].part(l, !0);
                         }
                         return;
                     }
@@ -3333,19 +3512,19 @@ impl Walk<'_> {
                 };
                 for (k, l) in srcs.iter().enumerate() {
                     if t.live & (1 << k) != 0 {
-                        out.uses[READ].loc(*l);
+                        out.uses[READ].part(*l, t.live_bits[k]);
                     }
                     if t.known & (1 << k) != 0 {
-                        out.uses[KNOWN].loc(*l);
+                        out.uses[KNOWN].part(*l, t.live_bits[k]);
                     }
                     if t.seen & (1 << k) != 0 {
-                        out.uses[SEEN].loc(*l);
+                        out.uses[SEEN].part(*l, t.live_bits[k]);
                     }
                     if t.side & (1 << k) != 0 {
-                        out.uses[SIDE].loc(*l);
+                        out.uses[SIDE].part(*l, !0);
                     }
-                    if t.returns && t.through & (1 << k) != 0 {
-                        Self::passes(vals, &x.state, k, out);
+                    if t.returns && t.through[k] != 0 {
+                        Self::passes(vals, &x.state, k, t.through[k], out);
                     }
                 }
                 if t.returns {
@@ -3358,7 +3537,7 @@ impl Walk<'_> {
             EXIT_TRAP if (self.outside)(x.at) == Some(0) => {}
             EXIT_TRAP | EXIT_GAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY => {
                 for l in srcs {
-                    out.uses[SIDE].loc(l);
+                    out.uses[SIDE].part(l, !0);
                 }
             }
             _ => Self::everything(vals, &x.state, stored, out),
@@ -3385,6 +3564,7 @@ impl Walk<'_> {
             after: [0; 3],
             outside: (self.outside)(x.at).map(|w| w & FLAGS_IN),
             regs_after: [0; 3],
+            bits_after: [0; 8],
             esp: regs[ESP].frame(),
             reread: 0,
             pushed: 0,
@@ -3506,6 +3686,7 @@ impl Walk<'_> {
             after: [FLAGS_IN, 0, 0],
             outside: (self.outside)(c.exit.at).map(|w| w & FLAGS_IN),
             regs_after: [ALL, 0, 0],
+            bits_after: [!0; 8],
             esp: regs[ESP].frame(),
             reread: !0,
             pushed: regs[ESP]
@@ -3567,24 +3748,24 @@ impl Walk<'_> {
         // address the host pushes, and with an unknown number of them they end in this
         // function's frame. It may read the frame through a pointer if the frame's address is
         // somewhere.
-        let srcs = vals.srcs(&c.exit.state);
-        out.uses[READ].loc(vals.src(c.exit.pc));
-        out.uses[KNOWN].loc(vals.src(c.exit.pc));
+        let srcs = vals.parts(&c.exit.state);
+        out.uses[READ].part(vals.part(c.exit.pc), !0);
+        out.uses[KNOWN].part(vals.part(c.exit.pc), !0);
         let takes = self
             .takes(target, c.exit.at, true, true)
             .unwrap_or(Takes::ANYTHING);
         for (k, l) in srcs.iter().enumerate() {
             if takes.live & (1 << k) != 0 {
-                out.uses[READ].loc(*l);
+                out.uses[READ].part(*l, takes.live_bits[k]);
             }
             if takes.known & (1 << k) != 0 {
-                out.uses[KNOWN].loc(*l);
+                out.uses[KNOWN].part(*l, takes.live_bits[k]);
             }
             if takes.seen & (1 << k) != 0 {
-                out.uses[SEEN].loc(*l);
+                out.uses[SEEN].part(*l, takes.live_bits[k]);
             }
             if takes.side & (1 << k) != 0 {
-                out.uses[SIDE].loc(*l);
+                out.uses[SIDE].part(*l, !0);
             }
         }
         let entry_esp = regs[ESP].frame().map(|d| d.saturating_sub(4));
@@ -3825,6 +4006,7 @@ fn function(
         counts.rets_own += c.rets_own;
         counts.rets_elsewhere += c.rets_elsewhere;
         counts.ret_slot_stores += c.ret_slot_stores;
+        counts.partial_stores += c.partial_stores;
         counts.side_trap += c.side_trap;
         counts.side_gap += c.side_gap;
         counts.side_guard += c.side_guard;
@@ -3971,6 +4153,13 @@ fn function(
         };
         let [used, side, same, seen, _] = regs_of(l);
         s.regs_after = [used | seen, side, same];
+        s.bits_after = std::array::from_fn(|k| {
+            let other = (0..8).filter(|&j| j != k);
+            l[READ].bits[k]
+                | l[SEEN].bits[k]
+                | l[SIDE].bits[k]
+                | other.fold(0, |m, j| m | l[PASS + j].bits[k])
+        });
         // The callee's argument word `i` is at `esp - 4 + 4 * i` here.
         s.reread = esp.map_or(!0, |d| {
             let by = d.saturating_sub(4);
@@ -4083,6 +4272,21 @@ fn function(
         }
         lv.survive &= ALL;
         sum.ret_wild = lv.ret_wild;
+        if let Some(l) = entry.map(|e| &uses[e]) {
+            for k in 0..8 {
+                sum.live_bits[k] = l[READ].bits[k] | l[SEEN].bits[k];
+                for j in (0..8).filter(|&j| j != k) {
+                    sum.live_bits[k] |= l[PASS + j].bits[k];
+                }
+                sum.pass_bits[k] = l[PASS + k].bits[k];
+            }
+        }
+        // (the entry value back by arithmetic: all of it)
+        for (regs, _) in &rets {
+            for k in (0..8).filter(|&k| regs[k] == Av::Entry(k as u8, 0)) {
+                sum.pass_bits[k] = !0;
+            }
+        }
         sum.live = lv.regs | lv.exposed;
         sum.live_known = lv.known;
         sum.live_exposed = lv.exposed & !lv.regs;
@@ -4097,6 +4301,7 @@ fn function(
         let u = Summary::unknown(Why::Dispatch);
         (sum.live, sum.live_side, sum.must_write, sum.args) =
             (u.live, u.live_side, u.must_write, u.args);
+        (sum.live_bits, sum.pass_bits) = (u.live_bits, u.pass_bits);
         sum.ret_wild = u.ret_wild;
         (sum.x87_cw, sum.x87_st, sum.x87_net) = (u.x87_cw, u.x87_st, u.x87_net);
     }
@@ -4373,12 +4578,22 @@ pub fn analyze_closed(
     } else {
         pointer_regs_outside(opt.abi_results)
     };
+    opt.pointer_pass = if floor == POINTER_UNKNOWN {
+        POINTER_PASS_UNKNOWN
+    } else {
+        pointer_pass_outside(opt.abi_results)
+    };
     let mut rounds = 0;
     loop {
         let facts = analyze(regions, opt, outside);
         rounds += 1;
         let (mut found, mut regs) = (opt.pointer, opt.pointer_regs);
+        let mut pass = opt.pointer_pass;
         for (_, f) in facts.funcs.iter().filter(|&(&pc, _)| open(pc)) {
+            let through = f.sum.through(0);
+            for k in 0..8 {
+                pass[k] |= through[k];
+            }
             if opt.pointer_flags {
                 found[0] |= f.sum.flags_read;
                 found[1] |= f.sum.flags_side;
@@ -4390,11 +4605,12 @@ pub fn analyze_closed(
             regs[3] |= f.sum.live_exposed;
             regs[4] |= f.sum.ret_wild;
         }
-        if found == opt.pointer && regs == opt.pointer_regs {
+        if found == opt.pointer && regs == opt.pointer_regs && pass == opt.pointer_pass {
             return (facts, found, rounds);
         }
         opt.pointer = found;
         opt.pointer_regs = regs;
+        opt.pointer_pass = pass;
     }
 }
 

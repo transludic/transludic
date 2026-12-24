@@ -1,7 +1,7 @@
 //! Guest addresses are computed modulo 2^32. Share the host pointer only
 //! where the guest additions are proved not to cross zero.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Peel constant displacements in the same wrapping arithmetic as the guest.
 pub(super) fn base_offset(ops: &[Op], mut v: V) -> (V, i32) {
@@ -27,6 +27,148 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
         return None;
     };
     Some((k, offset))
+}
+
+/// The largest constant, of either sign, that Addresses::Flat adds outside
+/// the 32-bit sum. The runtime reserves NATIVE_GUARD bytes on both sides of
+/// the guest's 4 GiB; 64 of them are for the widest access.
+pub(super) const FLAT_MAX: i32 = (64 << 10) - 64;
+const _: () = assert!(FLAT_MAX as usize + 64 <= runtime::NATIVE_GUARD);
+
+/// Addresses::Checked: the wrapping and the flat index of one access.
+const ADDR_SAME: &str =
+    "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) alwaysinline {
+  %same = icmp eq i64 %wrapping, %flat
+  br i1 %same, label %ok, label %differ
+differ:
+  call void @llvm.trap()
+  unreachable
+ok:
+  ret void
+}";
+
+/// What a flat address widens: a value, or the 32-bit sum of it and a
+/// second one shifted left (an index and its scale).
+pub(super) type Root = (V, Option<(V, u32)>);
+
+/// A guest address as a root and a constant, modulo 2^32. The constant
+/// includes those under either operand of the outermost sum, where
+/// `[base + index * scale + c]` keeps its own: (base + c) + index * scale.
+/// The index is named by its operand and shift: each instruction scales
+/// it anew, and their roots are one.
+pub(super) fn root_offset(ops: &[Op], addr: V) -> (Root, i32) {
+    let (v, c) = base_offset(ops, addr);
+    let Op::Bin(Bin::Add, l, r) = ops[v as usize] else {
+        return ((v, None), c);
+    };
+    let ((l, cl), (r, cr)) = (base_offset(ops, l), base_offset(ops, r));
+    let scaled = |v: V| match ops[v as usize] {
+        Op::Bin(Bin::Shl, x, n) => match ops[n as usize] {
+            Op::Const(n @ 1..=3) => Some((x, n)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let constant = |v: V| matches!(ops[v as usize], Op::Const(_));
+    if constant(l) || constant(r) {
+        return ((v, None), c);
+    }
+    let c = c.wrapping_add(cl).wrapping_add(cr);
+    match (scaled(l), scaled(r)) {
+        (Some(index), None) => ((r, Some(index)), c),
+        (_, index) => ((l, Some(index.unwrap_or((r, 0)))), c),
+    }
+}
+
+/// A block's addresses that keep the wrapping form (neighbours_apart).
+pub(super) type Apart = HashSet<(Root, i32)>;
+
+/// The register values an op hands on: to the state struct (an exit, a
+/// call, a fallback) or to another block's parameters.
+fn states(op: &Op) -> Vec<&[V; NP]> {
+    fn target(t: &Target) -> Vec<&[V; NP]> {
+        match t {
+            Target::Block(e) => {
+                let mut v = vec![&e.args];
+                v.extend(e.poll.as_deref().map(|x| &x.state));
+                v
+            }
+            Target::Out(x) => vec![&x.state],
+        }
+    }
+    match op {
+        Op::Fallback { state, .. } | Op::Ext { state, .. } => vec![state],
+        Op::BrIf(_, t) | Op::Br(t) => target(t),
+        Op::Call(c) => vec![&c.exit.state],
+        _ => Vec::new(),
+    }
+}
+
+/// The register struct and the guest stack hold the same pairs of words:
+/// `push esi; push edi` stores two neighbouring registers to neighbouring
+/// guest words, `pop edi; pop esi` (or arguments read back before a call)
+/// loads them again. Each is two 4-byte loads feeding two 4-byte stores,
+/// one side in the struct and one in guest memory. Where LLVM can prove
+/// both sides adjacent, its SLP vectorizer makes them one 8-byte load and
+/// one 8-byte store. The words it loads were written as two 4-byte stores
+/// a moment before (the pushes of the prologue or of the caller; the
+/// caller's stores to the struct before the call), so the wide load can't
+/// be forwarded from the store buffer and waits for both to retire: about
+/// a dozen cycles at every call or return. The struct's fields are always
+/// adjacent; the flat form is what lets LLVM see the guest words as
+/// adjacent too. So one address of each such pair keeps the wrapping form
+/// (for every access of the block to it: a store and a load of one word
+/// stay one expression):
+///  - two registers that are neighbours in the struct, handed on by the
+///    block as unchanged 4-byte loads of neighbouring words;
+///  - the incoming values of two such registers stored to neighbouring
+///    words.
+/// Only a choice of form; either is right for any address.
+pub(super) fn neighbours_apart(b: &Block) -> Apart {
+    type At = (Root, i32);
+    let pair = |(r0, c0): At, (r1, c1): At| {
+        (r0 == r1 && c0.wrapping_sub(c1).unsigned_abs() == 4).then(|| (r0, c0.min(c1), c0.max(c1)))
+    };
+    let mut pairs = Vec::new();
+    let word = |v: V| match b.ops[v as usize] {
+        Op::Load { size: 4, addr, .. } => Some(root_offset(&b.ops, addr)),
+        _ => None,
+    };
+    for state in b.ops.iter().flat_map(states) {
+        // The eight registers; the flags word after them is no reload.
+        for w in state[..8].windows(2) {
+            if let (Some(at0), Some(at1)) = (word(w[0]), word(w[1])) {
+                pairs.extend(pair(at0, at1));
+            }
+        }
+    }
+    let pushed: Vec<(u32, At)> = b
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::Store { size: 4, addr, val } => match b.ops[val as usize] {
+                Op::Param(k) if k < 8 => Some((k, root_offset(&b.ops, addr))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for (i, &(k0, at0)) in pushed.iter().enumerate() {
+        for &(k1, at1) in &pushed[i + 1..] {
+            if k0.abs_diff(k1) == 1 {
+                pairs.extend(pair(at0, at1));
+            }
+        }
+    }
+    // A run of neighbours (three pops) needs only every second one.
+    pairs.sort_unstable_by_key(|&(_, lo, _)| lo);
+    let mut apart = Apart::new();
+    for (root, lo, hi) in pairs {
+        if !apart.contains(&(root, lo)) {
+            apart.insert((root, hi));
+        }
+    }
+    apart
 }
 
 /// A loop follows a link and retains the successor in a field or
@@ -408,6 +550,12 @@ impl ByteBases {
         c.label("lookup_wrap".into());
         // The predecessor may have written memory already. Continue at
         // the first iteration, with its actual incoming register values.
+        let pc = c.r.blocks[self.head as usize].pc;
+        if c.row.is_some() {
+            c.enter_mid(args, pc);
+            c.label("lookup_start".into());
+            return;
+        }
         for (k, arg) in args.iter().enumerate() {
             c.store_state(param_off(k as u32), arg);
         }
@@ -552,6 +700,10 @@ impl Lx<'_> {
     pub(super) fn resume_block(&mut self, name: &str, _tag: &str) {
         let bi = self.bi;
         let b = &self.r.blocks[bi];
+        if self.row.is_some() {
+            let args: Vec<_> = (0..NP).map(|k| format!("%b{bi}_p{k}")).collect();
+            return self.enter_mid(&args, b.pc);
+        }
         for k in 0..NP as u32 {
             if self.dirty & (1 << k) != 0 {
                 self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
@@ -590,8 +742,137 @@ impl Lx<'_> {
         }
     }
 
+    /// The guest address `addr + below` as a root and the constant that
+    /// Addresses::Flat adds outside the 32-bit sum, if it takes that form.
+    /// (`apart` is of the block being emitted; for a callback's latch in
+    /// its caller's block it only picks another form.)
+    fn flat(&self, addr: V, below: i32) -> Option<(Root, i32)> {
+        if self.addresses == Addresses::Wrapping {
+            return None;
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, c) = root_offset(ops, addr);
+        let c = c.wrapping_add(below);
+        let flat = !matches!(ops[root.0 as usize], Op::Const(_))
+            && c != 0
+            && (-FLAT_MAX..=FLAT_MAX).contains(&c)
+            && !self.apart.contains(&(root, c));
+        flat.then_some((root, c))
+    }
+
+    /// The host pointer `{me}{ptr}` of the guest address `addr + below`,
+    /// in the form guest_ptr documents, and nothing but that form: no
+    /// check made for other accesses applies. `exact` is the guest's own
+    /// 32-bit sum.
+    fn plain_ptr(&mut self, addr: V, below: i32, exact: &str, names: [&str; 3]) -> String {
+        let [me, index, ptr] = names;
+        if let Some((root, c)) = self.flat(addr, below) {
+            let mut base = self.val(root.0);
+            if let Some((x, shift)) = root.1 {
+                let mut other = self.val(x);
+                if shift != 0 {
+                    let _ = writeln!(self.body, "  {me}{index}s = shl i32 {other}, {shift}");
+                    other = format!("{me}{index}s");
+                }
+                let _ = writeln!(self.body, "  {me}{index}r = add i32 {base}, {other}");
+                base = format!("{me}{index}r");
+            }
+            self.flat_ptr(&base, c, exact, names);
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 {exact} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
+            );
+        }
+        format!("{me}{ptr}")
+    }
+
+    /// Where a call's return address goes: `{me}sp`, four below the
+    /// outgoing ESP `sp`. The same form as guest_ptr's, so that another
+    /// access to the slot is visibly the same address.
+    pub(super) fn return_slot(&mut self, sp: V, me: &str) -> String {
+        self.plain_ptr(sp, -4, &format!("{me}sp"), [me, "spz", "spp"])
+    }
+
+    /// The operand of an 8- or 16-byte integer access, which the
+    /// displacement checks behind guest_ptr's other forms leave out.
+    pub(super) fn wide_ptr(&mut self, addr: V, me: &str) -> String {
+        let exact = self.val(addr);
+        self.plain_ptr(addr, 0, &exact, [me, "a", "p"])
+    }
+
+    /// `%mem + zext(base) + d` as `{me}{ptr}`. `exact` is the guest's own
+    /// 32-bit sum, compared first under Addresses::Checked. No `inbounds`
+    /// or `nuw` on either step: where the sum wraps, a 32-bit target must
+    /// wrap with it (wasm folds only a non-wrapping constant into the
+    /// access's offset, which does not wrap).
+    fn flat_ptr(&mut self, base: &str, d: i32, exact: &str, [me, index, ptr]: [&str; 3]) {
+        let _ = writeln!(
+            self.body,
+            "  {me}{index} = zext i32 {base} to i64\n  {me}{ptr}flat = getelementptr i8, ptr %mem, i64 {me}{index}"
+        );
+        if self.addresses == Addresses::Checked {
+            // A call, not a branch: callers name their own blocks in PHIs.
+            self.declare("declare void @llvm.trap()".into());
+            self.declare(ADDR_SAME.into());
+            let _ = writeln!(
+                self.body,
+                "  {me}{index}w = zext i32 {exact} to i64\n  {me}{index}f = add i64 {me}{index}, {d}\n  call void @tcir_addr_same(i64 {me}{index}w, i64 {me}{index}f)"
+            );
+        }
+        let _ = writeln!(
+            self.body,
+            "  {me}{ptr} = getelementptr i8, ptr {me}{ptr}flat, i64 {d}"
+        );
+    }
+
     /// Share the base only for address operands covered by check_displacements.
     /// Keep the short scalar operand names stable in unchanged modules.
+    ///
+    /// Otherwise, under Addresses::Flat, an address `r + c` with a constant
+    /// 0 < |c| <= FLAT_MAX is `%mem + zext(r) + c`, which a host addressing
+    /// mode holds: the wrapping form costs an instruction to form r + c
+    /// first. A field or stack slot is then one expression in every block
+    /// that has the same r. r is a value or the 32-bit sum of two
+    /// (root_offset: a base and a scaled index, whose sum can wrap and so
+    /// stays 32-bit; several fields then share it).
+    ///
+    /// The two forms differ only where r + c leaves the 32-bit range: the
+    /// wrapping form then touches the other end of the guest (its first
+    /// 64 KiB going up, its last going down), this one the bytes the
+    /// runtime reserves beyond the end that was crossed. tc asks for it
+    /// only where neither end is memory the program has (tc tcir.rs
+    /// flat_addresses):
+    ///  - a 32-bit Windows image. Windows maps nothing in the first 64 KiB
+    ///    (the null page and the rest of its allocation unit) or the last
+    ///    (the kernel's), nor does the runtime (mapping.rs LOWEST_AUTO, the
+    ///    image's own mappings checked by tc), so a program that runs on
+    ///    Windows forms such an address only for an access that faults.
+    ///    The runtime raises no exception for one in either form, and the
+    ///    reserve in front has the protection of the guest's top
+    ///    (runtime memory.rs NATIVE_GUARD, winapi crash.rs guard_guest). A
+    ///    null pointer's own field, [0 + c] with c > 0, crosses nothing:
+    ///    one address in both forms;
+    ///  - not a DOS program: its first 64 KiB hold the BIOS data area and
+    ///    the interrupt vectors, and a real mode or flat pointer may wrap
+    ///    into them on purpose;
+    ///  - no runtime feature that gives meaning to an access there:
+    ///    null_page_check reports accesses in the null page, guest-fold
+    ///    maps high addresses onto low ones. IR mode refuses to build
+    ///    with either (runtime ir_mode_check!), and this depends on it.
+    ///
+    /// On a 32-bit target (wasm32) the host pointer itself wraps, both
+    /// forms are the same address and nothing is reserved (flat_ptr keeps
+    /// it so). No step of a guest address carries `inbounds` or `nuw`, here
+    /// or anywhere else in the shared text: with either flag llc for wasm32
+    /// folds the constant into the access's offset operand, which is added
+    /// without wrapping, and the access traps where the guest's sum wraps
+    /// (tests_tcexec_addr.rs guest_steps_may_wrap and
+    /// wasm32_adds_the_constant_before_the_access).
+    ///
+    /// The JIT keeps Addresses::Wrapping, and so does one of two
+    /// neighbouring words that hold neighbouring registers
+    /// (neighbours_apart).
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
         if let Some(plan) = self.byte_bases
@@ -614,11 +895,8 @@ impl Lx<'_> {
                 self.bi
             );
         } else {
-            let a = self.val(addr);
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
-            );
+            let exact = self.val(addr);
+            return self.plain_ptr(addr, 0, &exact, [me, index, ptr]);
         }
         format!("{me}{ptr}")
     }

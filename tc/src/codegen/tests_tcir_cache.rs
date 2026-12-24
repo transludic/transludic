@@ -525,11 +525,17 @@ fn cache_evicts_least_recently_used() {
 fn sse_variant_selected_by_build_target() {
     use super::tcir_build::module_sources;
     let d = scratch("sse");
+    // addps is LLVM's fadd for every target: one module.
     let addps = region(0x4000, &[0x0f, 0x58, 0xc1, 0xc3]);
     let m = texts(&[a(), addps]);
+    assert_eq!(m.len(), 2);
+    assert!(m["t_4000.ll"].contains("fadd <4 x float>"));
+    // cvttps2dq xmm0, xmm1: the instruction itself on x86-64.
+    let cvt = region(0x4000, &[0xf3, 0x0f, 0x5b, 0xc1, 0xc3]);
+    let m = texts(&[a(), cvt]);
     assert_eq!(m.len(), 3);
-    assert!(m["t_4000.ll"].contains("@tcir_result4("));
-    assert!(m["t_4000.ll-x86_64"].contains("asm \"addps"));
+    assert!(m["t_4000.ll"].contains("@llvm.fptosi.sat.v4i32.v4f32("));
+    assert!(m["t_4000.ll-x86_64"].contains("@llvm.x86.sse2.cvttps2dq("));
     for (n, ll) in &m {
         std::fs::write(d.join(n), ll).unwrap();
     }

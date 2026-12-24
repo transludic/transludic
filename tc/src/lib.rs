@@ -9,6 +9,9 @@ pub mod exe;
 // The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
 // than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
 // replaces these once the JIT lanes settle; the JIT lanes own the files.
+#[path = "../../win32/pe-interp/jit/src/calls.rs"]
+#[allow(dead_code, clippy::all)]
+mod calls;
 #[path = "../../win32/pe-interp/jit/src/front.rs"]
 #[allow(dead_code, clippy::all)]
 mod front;
@@ -31,7 +34,7 @@ mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
 }
 pub use codegen::func::x87_test_plan;
-pub use codegen::{RUSTFMT, SSE32, TARGET, Target};
+pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
