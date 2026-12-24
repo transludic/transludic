@@ -32,7 +32,6 @@ fn terminate_other_thread_signals_it_at_once() {
                 k.next_thread_id = k.next_thread_id.max(tid + 1);
                 k.objects.add(Object::thread(tid, true))
             };
-            super::thread::SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // A mutex the target owns.
             ctx.thread_id = tid;
             let m = CreateMutexA(&mut ctx, Ptr::new(0), true, Ptr::new(0));
@@ -49,7 +48,7 @@ fn terminate_other_thread_signals_it_at_once() {
             assert!(!thread_alive(tid));
             assert!(super::thread::terminated_pending(tid));
             assert_eq!(
-                super::thread::SUSPENDED.load(std::sync::atomic::Ordering::Relaxed),
+                SUSPENDED_THREADS.load(std::sync::atomic::Ordering::Relaxed),
                 0
             );
             set_last_error(0xdeadbeef);
