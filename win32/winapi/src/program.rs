@@ -493,7 +493,8 @@ pub(crate) fn web_depth_limit(frame: u32) -> u32 {
         return WEB_UNMEASURED;
     }
     // (Never under 2: 0 is the interrupt request, and at 1 no call at all would nest.)
-    (WEB_SLOTS / frame.max(WEB_FRAME_MIN).saturating_add(WEB_GLUE)).max(2)
+    let level = frame.max(WEB_FRAME_MIN).saturating_add(WEB_GLUE);
+    WEB_SLOTS.checked_div(level).unwrap_or(2).max(2)
 }
 
 /// tc emits unique block addresses in sorted order. A single module already
