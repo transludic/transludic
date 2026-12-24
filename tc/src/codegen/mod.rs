@@ -89,6 +89,8 @@ mod tests_tcir_overlap;
 #[cfg(test)]
 mod tests_tcir_push16;
 #[cfg(test)]
+mod tests_tcir_pushfw;
+#[cfg(test)]
 mod tests_tcir_tables;
 #[cfg(test)]
 mod tests_tcir_whole;

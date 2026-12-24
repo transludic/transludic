@@ -5949,17 +5949,32 @@ impl Fe<'_> {
                 self.set_reg32(Register::EDX, hi);
             }
             // The flags word as the interpreter keeps it pushed, and popped back whole (runtime
-            // interp_isa.rs Pushfd, Popfd; Rust mode's ctx.cpu.flags.bits()). Not in a DOS
-            // program, whose IF is runtime::dos's: tc keeps those in Rust mode.
-            Pushfd => {
+            // interp_isa.rs Pushfd, Popfd; Rust mode's ctx.cpu.flags.bits()). pushfw (66 9c)
+            // pushes its low half, a word (Intel SDM vol. 2B PUSHF). Not in a DOS program,
+            // whose IF is runtime::dos's: tc keeps those in Rust mode.
+            Pushf | Pushfd => {
+                let n = if m == Pushf { 2 } else { 4 };
                 let f = self.cur_flags();
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
                 let esp = self.reg32(Register::ESP);
-                let sp = self.binc(Bin::Sub, esp, 4);
-                self.store(4, sp, f);
+                let sp = self.binc(Bin::Sub, esp, n as u32);
+                self.store(n, sp, f);
                 self.set_reg32(Register::ESP, sp);
+            }
+            // popfw (66 9d): a word into the flags' low half (SDM vol. 2B POPF), which holds
+            // every flag of a pending computation; the upper half stays.
+            Popf => {
+                let esp = self.reg32(Register::ESP);
+                let v = self.load(2, false, esp);
+                let sp = self.binc(Bin::Add, esp, 2);
+                self.set_reg32(Register::ESP, sp);
+                let old = self.old_flags();
+                let kept = self.binc(Bin::And, old, 0xffff_0000);
+                self.flags = Some(self.bin(Bin::Or, kept, v));
+                self.pending = None;
+                self.applied = false;
             }
             Popfd => {
                 let esp = self.reg32(Register::ESP);
@@ -6566,7 +6581,8 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// What the JIT lowers: `supported` but for the tc-only forms. div and idiv: a divide error
 /// leaves at the instruction, which in a JIT region may be its first. fsin, fcos: the wasm
 /// backend has no libm. rdtsc, f2xm1 .. fyl2xp1, rcp/rsqrt: runtime externs (`tcir_*`).
-/// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
+/// pushfd/popfd, pushfw/popfw and the single min/max: lowered for tc first, the JIT's regions
+/// unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
 /// state words (`TC_SREGS`). The fences, emms, femms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
 /// movntq, the XMM packssdw, the rounding conversions (`Op::F32ToI32Near`) and bswap: tc only.
@@ -6742,6 +6758,8 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Cvttpd2pi
                 // Lowered for tc only (tests_tcfn_*); the JIT's regions are unchanged.
                 | Mnemonic::Bswap
+                | Mnemonic::Pushf
+                | Mnemonic::Popf
         )
         && i.code() != Code::Fstp_sti_DFD0
         && i.code() != Code::Fstp_sti_DFD8
@@ -6865,6 +6883,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Shrd
             | Cpuid
             | Rdtsc
+            | Pushf
+            | Popf
             | Pushfd
             | Popfd
             | Wait

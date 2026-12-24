@@ -228,6 +228,8 @@ mod tests_tcfn_overlap;
 #[cfg(test)]
 mod tests_tcfn_push16;
 #[cfg(test)]
+mod tests_tcfn_pushfw;
+#[cfg(test)]
 mod tests_tcfn_tables;
 #[cfg(test)]
 mod tests_tcgeneric;

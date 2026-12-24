@@ -633,6 +633,9 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvttpd2pi
             // jit tests_tcfn_bswap.
             | Bswap
+            // jit tests_tcfn_pushfw.
+            | Pushf
+            | Popf
     )
 }
 
@@ -649,7 +652,9 @@ pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Pushfd
+        Pushf
+            | Popf
+            | Pushfd
             | Popfd
             | Cli
             | Sti
@@ -825,9 +830,9 @@ impl CodeGen<'_> {
                 };
                 return Err((why, Some((i.ip.to_addr(), m))));
             }
-            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
-            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
-            // front end's are the Windows ones.
+            // A flat DOS program's pushfd/popfd and pushfw/popfw carry runtime::dos's IF, and its
+            // port I/O and cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs,
+            // string.rs); the front end's are the Windows ones.
             // And a far jump through memory, which the front end takes as Rust mode does in a
             // Windows module; a DOS module's stays in Rust mode (2968).
             let rust_only = |i: &crate::Instr| {

@@ -10,14 +10,20 @@ use std::collections::HashMap;
 
 /// `<op>; ret` at 0x1000, discovered as tc does: the function's Rust text, and its IR or the
 /// reason it has none.
-pub(super) fn translated(
-    op: &[u8],
-) -> (String, Result<(), (&'static str, Option<(u32, Mnemonic)>)>) {
+pub(super) fn translated(op: &[u8]) -> Translated {
+    translated_in(op, false)
+}
+
+pub(super) type Translated = (String, Result<(), (&'static str, Option<(u32, Mnemonic)>)>);
+
+/// `translated` in a Windows module or a flat DOS one.
+pub(super) fn translated_in(op: &[u8], flat_dos: bool) -> Translated {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             entry_point: 0x1000,
             code_memory: 0x1000..0x2000,
+            flat_dos,
             ..Default::default()
         }),
         ..Default::default()
