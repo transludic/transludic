@@ -270,14 +270,8 @@ pub(crate) fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
         std::fs::write(&src, &text).unwrap();
         let bc = dir.join(format!("{stem}.bc"));
         let o = dir.join(format!("{stem}.o"));
-        run(
-            std::process::Command::new(tool("opt"))
-                .args(crate::tests_tcexec_opt::opt_args(&text))
-                .arg("-o")
-                .arg(&bc)
-                .arg(&src),
-            &format!("opt {stem}.ll"),
-        );
+        let opt = tool("opt");
+        crate::tests_tcexec_opt::optimize(opt.as_ref(), &text, &src, &bc, &[]);
         run(
             std::process::Command::new(tool("llc"))
                 .args(crate::tests_tcexec_opt::llc_args(&text))

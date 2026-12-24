@@ -451,25 +451,16 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
         let obj = dir.join(format!("m{k}.o"));
+        crate::tests_tcexec_opt::optimize(opt.as_ref(), text, &src, &bc, &[]);
         let r = run_cmd(
-            std::process::Command::new(&opt)
-                .args(crate::tests_tcexec_opt::opt_args(text))
+            std::process::Command::new(&llc)
+                .args(crate::tests_tcexec_opt::llc_args(text))
+                .args(["-filetype=obj", "-relocation-model=pic"])
                 .arg("-o")
-                .arg(&bc)
-                .arg(&src),
-            "opt",
-        )
-        .and_then(|_| {
-            run_cmd(
-                std::process::Command::new(&llc)
-                    .args(crate::tests_tcexec_opt::llc_args(text))
-                    .args(["-filetype=obj", "-relocation-model=pic"])
-                    .arg("-o")
-                    .arg(&obj)
-                    .arg(&bc),
-                "llc",
-            )
-        });
+                .arg(&obj)
+                .arg(&bc),
+            "llc",
+        );
         if let Err(e) = r {
             panic!("{name}: {e}\n{text}");
         }

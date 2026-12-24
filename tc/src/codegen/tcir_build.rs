@@ -30,7 +30,7 @@
 // generated init notes it, and the page bounds nested calls by it (issue 3001).
 #![allow(dead_code, deprecated)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hasher, SipHasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -100,6 +100,273 @@ pub fn module_pipeline(ir: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// What a module that `separate_loops` rewrote goes through instead of O2, which it is past: the
+/// loops it chose get a copy under run-time alias checks, whose loads and stores of a fixed
+/// address leave the loop, and whose element accesses can then be paired.
+pub const VERSION_PASSES: &str = "function(loop(loop-versioning-licm),loop-mssa(licm),instcombine,simplifycfg,slp-vectorizer,instcombine)";
+
+const O2_STAGE: &str = "-passes=default<O2>";
+
+fn is_x86_64(pipeline: &str) -> bool {
+    pipeline.starts_with(X86_64_PASSES.trim_end_matches(')'))
+}
+
+/// An x86-64 pipeline that also prints the module `ir` as O2 leaves it, on stderr. Only for one
+/// with a block that stores and that itself or a bare jump after it branches back to: printing
+/// costs a tenth of a run.
+pub fn printing(ir: &str, pipeline: &str) -> Option<String> {
+    let late = pipeline.strip_prefix(O2_STAGE)?;
+    let (mut label, mut block, mut stores) = ("", "", false);
+    let loops = ir.lines().any(|line| {
+        if line.starts_with("  br ") {
+            let mut targets = line.split("label %").skip(1);
+            return stores && targets.any(|t| name(t) == block);
+        }
+        if !line.starts_with(' ') {
+            label = line.split(':').next().unwrap_or("");
+        } else if !label.is_empty() {
+            (block, stores, label) = (label, false, "");
+        }
+        stores |= line.trim_start().starts_with("store ");
+        false
+    });
+    (loops && is_x86_64(pipeline)).then(|| format!("{O2_STAGE},print{late}"))
+}
+
+/// The name at the start of `s`.
+fn name(s: &str) -> &str {
+    let end = s.find([',', ')', ' ']);
+    &s[..end.unwrap_or(s.len())]
+}
+
+/// The module a `printing` run wrote to stderr, rewritten by `separate_loops`, and the pipeline
+/// for it: `pipeline` with `VERSION_PASSES` in the place of O2.
+pub fn second_run(stderr: &str, pipeline: &str) -> Option<(String, String)> {
+    let text = separate_loops(&stderr[stderr.find("; ModuleID = ")?..])?;
+    let late = pipeline.strip_prefix(O2_STAGE)?;
+    Some((text, format!("-passes={VERSION_PASSES}{late}")))
+}
+
+/// The largest loop, in IR instructions, that may be copied (`separate_loops`).
+const VERSIONED_LOOP: usize = 128;
+
+/// Every guest address is an offset from `%mem`, one object to LLVM, so its loop access
+/// analysis never compares two of them at run time: a loop that sums into `*result` stores it
+/// on every trip in case it lies in the arrays read. In `ir`, optimized text, find the inner
+/// loops where such a check would take a load or store out of the loop, give each address root
+/// in them a base of its own (`llvm.ptr.annotation`, which says nothing about aliasing) and
+/// return the text for `VERSION_PASSES`. LLVM takes a loop only while its one exit is on the back
+/// edge, so this is the text before break-crit-edges and sink. A chosen loop
+/// - is one block of at most `VERSIONED_LOOP` instructions, not left over by the vectorizer,
+/// - has a fixed address whose every other possible alias in the loop has another root, and
+/// - calls nothing and has no volatile or atomic access, which LLVM would refuse anyway.
+///
+/// The other loops are marked, so that sharing a root with a chosen one doesn't copy them.
+pub fn separate_loops(ir: &str) -> Option<String> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let mut edits: HashMap<usize, String> = HashMap::new();
+    let mut marks = Vec::new();
+    let mut at = 0;
+    while let Some(start) = (at..lines.len()).find(|&i| lines[i].starts_with("define ")) {
+        let end = (start..lines.len()).find(|&i| lines[i] == "}")?;
+        separate_function(ir, &lines, start..end, &mut edits, &mut marks);
+        at = end;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let id = |l: &&str| l.strip_prefix('!')?.split_once(' ')?.0.parse::<u32>().ok();
+    let mut id = lines.iter().filter_map(id).max().map_or(0, |n| n + 1);
+    let no = id;
+    let mut tail = format!("!{no} = !{{!\"llvm.loop.licm_versioning.disable\"}}\n");
+    for line in marks {
+        id += 1;
+        edits.insert(line, format!("{}, !llvm.loop !{id}", lines[line]));
+        tail += &format!("!{id} = distinct !{{!{id}, !{no}}}\n");
+    }
+    let mut out = String::with_capacity(ir.len() + 4096);
+    for (i, line) in lines.iter().enumerate() {
+        out += edits.get(&i).map_or(*line, String::as_str);
+        out.push('\n');
+    }
+    if !ir.contains("declare ptr @llvm.ptr.annotation.p0.p0(") {
+        out += "declare ptr @llvm.ptr.annotation.p0.p0(ptr, ptr, ptr, i32, ptr)\n";
+    }
+    Some(out + &tail)
+}
+
+/// `separate_loops` for the function at `lines[body]`: its rewritten lines go to `edits`, the
+/// branches of the loops to leave alone to `marks`.
+fn separate_function<'a>(
+    ir: &'a str,
+    lines: &[&'a str],
+    body: std::ops::Range<usize>,
+    edits: &mut HashMap<usize, String>,
+    marks: &mut Vec<usize>,
+) {
+    // Definitions and blocks, in the order of the text.
+    let mut defs: HashMap<&'a str, usize> = HashMap::new();
+    let mut blocks: Vec<(&str, usize)> = Vec::new();
+    for i in body.start + 1..body.end {
+        if let Some(l) = lines[i].strip_prefix("  ") {
+            if let Some((d, _)) = l.split_once(" = ").filter(|_| l.starts_with('%')) {
+                defs.insert(d, i);
+            }
+        } else if let Some((label, _)) = lines[i].split_once(':') {
+            blocks.push((label, i));
+        }
+    }
+    let text = |i: usize| -> &'a str { lines[i].split_once(" = ").map_or("", |(_, t)| t) };
+    let targets = |i: usize| {
+        let labels = lines[i].split("label %").skip(1).map(name);
+        labels.filter(move |_| lines[i].starts_with("  br "))
+    };
+    let order: HashMap<&str, usize> = blocks.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
+    let index = |label: &str| order.get(label).copied();
+    let last = |k: usize| {
+        let end = blocks.get(k + 1).map_or(body.end, |b| b.1);
+        (blocks[k].1 + 1..end).rev().find(|&i| !lines[i].is_empty())
+    };
+    // The gep a pointer starts from: `%mem` plus an index.
+    let root = |mut p: &'a str| loop {
+        let &i = defs.get(p)?;
+        let (_, base) = text(i)
+            .strip_prefix("getelementptr ")?
+            .split_once(", ptr ")?;
+        if name(base) == "%mem" {
+            return Some(i);
+        }
+        p = name(base);
+    };
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut taken = Vec::new();
+    let mut back = Vec::new();
+    let mut keys: HashMap<usize, String> = HashMap::new();
+    for (k, &(label, at)) in blocks.iter().enumerate() {
+        let Some(end) = last(k) else { continue };
+        if targets(end).any(|t| index(t).is_some_and(|t| t <= k)) {
+            back.push(end);
+        }
+        let own = targets(end).any(|t| t == label);
+        let looped = |i: usize| (at..=end).contains(&i);
+        let take = || {
+            let meta = lines[end].split_once("!llvm.loop !").map(|(_, n)| n);
+            let vectorized = meta.is_some_and(|n| {
+                let node = format!("\n!{} = distinct !{{", name(n));
+                let node = ir.split_once(&node).and_then(|(_, t)| t.lines().next());
+                let known =
+                    |r: &str| ir.contains(&format!("\n!{r} = !{{!\"llvm.loop.isvectorized\""));
+                node.is_none_or(|t| t.trim_end_matches('}').split(", !").skip(1).any(known))
+            });
+            if !own || end - at > VERSIONED_LOOP || vectorized {
+                return None;
+            }
+            let mut accesses = Vec::new();
+            for i in at + 1..end {
+                let l = lines[i].trim_start();
+                let op = if l.starts_with('%') { text(i) } else { l };
+                let store = op.starts_with("store ");
+                if op.contains("call ") && !op.contains(" @llvm.") {
+                    return None;
+                }
+                if !store && !op.starts_with("load ") {
+                    continue;
+                }
+                if op.contains(" volatile ") || op.contains(" atomic ") {
+                    return None;
+                }
+                let p = name(op.rsplit_once(", ptr ")?.1);
+                accesses.push((p, store, root(p)?));
+            }
+            Some(accesses)
+        };
+        let Some(accesses) = take() else { continue };
+        let mut key = |g: usize| {
+            let k = keys.entry(g).or_insert_with(|| {
+                let index = text(g).rsplit_once(", i64 ").map_or("", |(_, i)| name(i));
+                index_key(index, |v| defs.get(v).map(|&i| text(i)))
+            });
+            k.clone()
+        };
+        let mut useful = false;
+        for &(p, ..) in accesses
+            .iter()
+            .filter(|a| !defs.get(a.0).is_some_and(|&d| looped(d)))
+        {
+            let own = key(root(p).unwrap());
+            let others = || accesses.iter().filter(|a| a.0 != p);
+            let apart = others()
+                .all(|a| key(a.2) != own || !(a.1 || accesses.iter().any(|b| b.0 == p && b.1)));
+            useful |= apart && others().next().is_some();
+        }
+        if useful {
+            chosen.extend(accesses.iter().map(|a| a.2));
+            taken.push(label);
+        }
+    }
+    if chosen.is_empty() {
+        return;
+    }
+    let mut bases: Vec<&String> = Vec::new();
+    chosen.sort();
+    chosen.dedup();
+    for g in chosen {
+        let key = &keys[&g];
+        let k = bases.iter().position(|b| *b == key).unwrap_or_else(|| {
+            bases.push(key);
+            bases.len() - 1
+        });
+        edits.insert(
+            g,
+            lines[g].replacen("ptr %mem,", &format!("ptr %own_base{k},"), 1),
+        );
+    }
+    let entry = body.start + 1;
+    let mut first = edits
+        .remove(&entry)
+        .unwrap_or_else(|| lines[entry].to_string());
+    let mut calls = String::new();
+    for k in 0..bases.len() {
+        calls += &format!(
+            "  %own_base{k} = call ptr @llvm.ptr.annotation.p0.p0(ptr %mem, ptr null, ptr null, i32 0, ptr null)\n"
+        );
+    }
+    calls.pop();
+    first = if first.starts_with(' ') {
+        format!("{calls}\n{first}")
+    } else {
+        format!("{first}\n{calls}")
+    };
+    edits.insert(entry, first);
+    let free =
+        |i: &usize| !lines[*i].contains("!llvm.loop") && !targets(*i).any(|t| taken.contains(&t));
+    marks.extend(back.into_iter().filter(free));
+}
+
+/// What the index of an address adds a constant to, by name: elements of one array under one
+/// index share it, and so a base (`separate_loops`).
+fn index_key<'a>(mut v: &'a str, def: impl Fn(&str) -> Option<&'a str>) -> String {
+    while v.starts_with('%') {
+        let next = def(v).and_then(|t| {
+            if t.starts_with("zext ") {
+                return t.strip_suffix(" to i64")?.rsplit(' ').next();
+            }
+            let sum = t.starts_with("add ") || t.starts_with("or disjoint ");
+            let (left, right) = t.split_once(", ")?;
+            let constant = right
+                .trim_start_matches('-')
+                .bytes()
+                .all(|b| b.is_ascii_digit());
+            (sum && constant).then(|| left.rsplit(' ').next())?
+        });
+        let Some(next) = next else {
+            return v.to_string();
+        };
+        v = next;
+    }
+    String::new()
 }
 
 const LARGE_SLP_TREES: &str = "-slp-min-tree-size=8";
@@ -288,12 +555,17 @@ impl Config {
     pub fn key(&self) -> String {
         let opt = self.opt_args.join("\0");
         let llc = self.llc_args.join("\0");
-        hash128(&[
+        let mut parts = vec![
             FORMAT,
             opt.as_bytes(),
             llc.as_bytes(),
             self.version.as_bytes(),
-        ])
+        ];
+        let limit = VERSIONED_LOOP.to_le_bytes();
+        if is_x86_64(&self.opt_args[0]) {
+            parts.extend([VERSION_PASSES.as_bytes(), &limit]);
+        }
+        hash128(&parts)
     }
 }
 
@@ -436,12 +708,40 @@ fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
     text
 }
 
-/// Compile to a native object, or keep opt's bitcode for ThinLTO. Piped input
-/// is exactly the text hashed for the cache, including any target specialization.
-fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: Option<&[u8]>) {
+/// Compile to a native object, or keep opt's bitcode for ThinLTO. The text `ir`, if it was read,
+/// is exactly what is hashed for the cache, including any target specialization; it is piped
+/// where it isn't the file's. A module with loops for `separate_loops` is compiled again from
+/// that text.
+fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, ir: Option<&[u8]>) {
+    let input = ir.filter(|_| thin);
+    let text = ir.and_then(|t| std::str::from_utf8(t).ok());
+    let Some(first) = text.and_then(|t| printing(t, &cfg.opt_args[0])) else {
+        run(bin, cfg, ll, obj, thin, input);
+        return;
+    };
+    let with = |pipeline: String| {
+        let mut cfg = cfg.clone();
+        cfg.opt_args[0] = pipeline;
+        cfg
+    };
+    let printed = run(bin, &with(first), ll, obj, thin, input);
+    if let Some((text, passes)) = second_run(&printed, &cfg.opt_args[0]) {
+        run(bin, &with(passes), ll, obj, thin, Some(text.as_bytes()));
+    }
+}
+
+/// One run of opt, and of llc without `thin`. What opt printed.
+fn run(
+    bin: &Path,
+    cfg: &Config,
+    ll: &Path,
+    obj: &Path,
+    thin: bool,
+    input: Option<&[u8]>,
+) -> String {
     let _ = std::fs::remove_file(obj);
     let mut opt = Command::new(bin.join("opt"));
-    opt.args(&cfg.opt_args).arg("-o");
+    opt.args(&cfg.opt_args).arg("-o").stderr(Stdio::piped());
     if thin {
         opt.arg(obj);
     } else {
@@ -464,11 +764,16 @@ fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: O
             .spawn()
             .expect("llc")
     });
+    // opt reads the whole module before it prints.
     let sent = input.is_none_or(|text| opt.stdin.take().unwrap().write_all(text).is_ok());
-    let ost = opt.wait().expect("opt");
+    let out = opt.wait_with_output().expect("opt");
     let linked = llc.is_none_or(|mut llc| llc.wait().expect("llc").success());
-    assert!(ost.success() && sent, "opt {}", ll.display());
+    let printed = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() || !sent {
+        panic!("opt {}\n{printed}", ll.display());
+    }
     assert!(linked, "llc {}", ll.display());
+    printed
 }
 
 /// The largest frame of a wasm object's functions: a function's parameters plus the locals it
@@ -745,14 +1050,7 @@ fn main() {
                             continue;
                         }
                     }
-                    compile(
-                        &bin,
-                        cfg,
-                        ll,
-                        &objs[k],
-                        thin,
-                        input.as_deref().filter(|_| thin),
-                    );
+                    compile(&bin, cfg, ll, &objs[k], thin, input.as_deref());
                     measure(&objs[k]);
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
