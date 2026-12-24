@@ -232,7 +232,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         Op::Dos { a, b, state, .. } => {
             use_v(*a);
             use_v(*b);
-            state.iter().flatten().copied().for_each(use_v);
+            state.iter().flat_map(|s| s.iter()).copied().for_each(use_v);
         }
         Op::RepStr { state, .. } | Op::Fallback { state, .. } | Op::Ext { state, .. } => {
             if let Op::Ext { target, .. } = op {

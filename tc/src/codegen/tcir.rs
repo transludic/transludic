@@ -956,30 +956,53 @@ impl CodeGen<'_> {
                     SiteEmit::Check(site) => (site, 0),
                     SiteEmit::Full(site, n) => (site, n),
                 };
+                // Left to an interpreter step, or a trap: that runs the bytes that are there.
+                let step = |i: &crate::Instr| {
+                    stepped.contains(&i.iced.ip32())
+                        || front::tcfn::is_trap(&i.iced) && !(dos && front::dos_lowers(&i.iced))
+                };
+                if step(i) {
+                    continue;
+                }
                 let c = self.smc_byte_checks(site, i.iced.ip32());
                 if c.is_empty() {
                     continue;
                 }
                 checks.insert(i.iced.ip32(), c);
-                let Some(v) = self.smc_versions(site, i, n, |to| f.blocks.contains(&to)) else {
+                // The code after a step isn't the site's block's: other versions are interpreted.
+                if is.iter().skip(k).take(n).any(step) {
+                    continue;
+                }
+                let Some(mut v) = self.smc_versions(site, i, n, |to| f.blocks.contains(&to)) else {
                     continue;
                 };
-                for i in v.other.iter().flat_map(|o| &o.instrs) {
-                    let lowers = if dos {
-                        front::dos_lowers(i)
-                    } else {
-                        front::supported(i) || n == 0
-                    };
-                    let why = if lowers {
-                        untested(i, dos)
-                    } else {
-                        Some("unsupported")
-                    };
-                    if let Some(why) = why {
-                        return Err((why, Some((i.ip32(), i.mnemonic()))));
+                if dos {
+                    for i in v.other.iter().flat_map(|o| &o.instrs) {
+                        let why = if front::dos_lowers(i) {
+                            untested(i, dos)
+                        } else {
+                            Some("unsupported")
+                        };
+                        if let Some(why) = why {
+                            return Err((why, Some((i.ip32(), i.mnemonic()))));
+                        }
                     }
+                } else if n != 0 {
+                    // A version the IR can't take is interpreted, as other bytes are.
+                    v.other.retain(|o| {
+                        let mut prev = None;
+                        let ok = o.instrs.iter().all(|i| {
+                            front::supported(i) && super::tcir_steps::lowered(i, prev.replace(i))
+                        });
+                        if !ok {
+                            log::info!("smc: a version of {:x} is interpreted", site.start);
+                        }
+                        ok
+                    });
                 }
-                versions.insert(i.iced.ip32(), v);
+                if !v.other.is_empty() {
+                    versions.insert(i.iced.ip32(), v);
+                }
             }
             let left = &stepped;
             let kept = || is.iter().filter(move |i| !left.contains(&i.iced.ip32()));

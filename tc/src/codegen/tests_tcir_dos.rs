@@ -291,7 +291,8 @@ fn wrappers_and_modules() {
     }
     let dir = std::env::temp_dir().join(format!("tc-ir-dos-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    cg.finish_ir(dir.to_str().unwrap(), &ir, &part).unwrap();
+    cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+        .unwrap();
     for f in &part.funcs {
         let want = format!(
             "runtime::tcir::enter_dos(ctx, entry, {0:#x}, t_{0:x})",
