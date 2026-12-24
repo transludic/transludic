@@ -81,6 +81,8 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_bytepair;
+#[cfg(test)]
 mod tests_tcexec_callargs;
 #[cfg(test)]
 mod tests_tcexec_chop;
@@ -88,6 +90,8 @@ mod tests_tcexec_chop;
 mod tests_tcexec_countdown;
 #[cfg(test)]
 mod tests_tcexec_dirty;
+#[cfg(test)]
+mod tests_tcexec_divflags;
 #[cfg(test)]
 mod tests_tcexec_divleaf;
 #[cfg(test)]
@@ -149,6 +153,8 @@ mod tests_tcexec_spintrips;
 #[cfg(test)]
 mod tests_tcexec_storefault;
 #[cfg(test)]
+mod tests_tcexec_tablebase;
+#[cfg(test)]
 mod tests_tcexec_trapcount;
 #[cfg(test)]
 mod tests_tcexec_wrapper;
@@ -166,6 +172,8 @@ mod tests_tcexec_x87pcfixed;
 mod tests_tcexec_x87pcvec;
 #[cfg(test)]
 mod tests_tcexec_x87pcwin;
+#[cfg(test)]
+mod tests_tcexec_x87values;
 #[cfg(test)]
 mod tests_tcexec_x87win;
 #[cfg(test)]

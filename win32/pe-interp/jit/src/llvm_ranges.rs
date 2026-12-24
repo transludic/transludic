@@ -316,6 +316,117 @@ fn byte_lookup_loop(r: &Region, entry: usize) -> Option<B> {
     None
 }
 
+/// Two descending byte streams. Express each address as a constant
+/// host base plus the remaining count. The bounds check covers the
+/// subtraction forming that base, including the unused count-zero
+/// address. The table lookup can depend on earlier stores as usual.
+#[derive(Clone, Copy)]
+pub(super) struct ByteBases {
+    head: B,
+    count: u32,
+    streams: [(V, u32, Option<u32>); 2],
+}
+
+impl ByteBases {
+    /// Only byte_lookup_loop returns a self edge. It proves one input
+    /// with a small positive constant count, decremented until zero.
+    pub(super) fn find(r: &Region, (head, latch): (B, B)) -> Option<Self> {
+        let b = &r.blocks[head as usize];
+        if head != latch
+            || r.split
+            || !r.entries.contains(&(b.pc, head))
+            || r.blocks
+                .iter()
+                .any(|b| matches!(b.ops.last(), Some(Op::Call(_))))
+        {
+            return None;
+        }
+        // A specialized divide or a second loop could emit several
+        // versions of its outgoing edge. Require a single straight-line
+        // predecessor so the two base definitions dominate every use.
+        if !r.blocks.iter().any(|from| {
+            matches!(&from.ops[..], [ops @ .., Op::Br(Target::Block(e))]
+                if e.to == head && ops.iter().all(|op| matches!(op,
+                    Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_)
+                    | Op::Load { .. } | Op::Store { .. })))
+        }) {
+            return None;
+        }
+        let [.., Op::BrIf(cond, Target::Block(back)), _] = &b.ops[..] else {
+            return None;
+        };
+        let ops = &b.ops;
+        let Op::Bin(Bin::Ne, next, _) = ops[*cond as usize] else {
+            return None;
+        };
+        let (count, _) = displacement(ops, next)?;
+        let step = |v: V| {
+            let Op::Param(k) = ops[v as usize] else {
+                return None;
+            };
+            let (root, step) = displacement(ops, back.args[k as usize])?;
+            (root == k).then_some((k, step))
+        };
+        let stream = |addr: V| {
+            if let Some((i, -1)) = step(addr) {
+                return Some((addr, i, None));
+            }
+            let Op::Bin(Bin::Add, a, b) = ops[addr as usize] else {
+                return None;
+            };
+            match (step(a)?, step(b)?) {
+                ((i, -1), (k, 0)) | ((k, 0), (i, -1)) => Some((addr, i, Some(k))),
+                _ => None,
+            }
+        };
+        let source = ops.iter().find_map(|op| match op {
+            Op::Load { size: 1, addr, .. } => stream(*addr),
+            _ => None,
+        })?;
+        let dest = ops.iter().find_map(|op| match op {
+            Op::Store { size: 1, addr, .. } => stream(*addr),
+            _ => None,
+        })?;
+        Some(Self {
+            head,
+            count,
+            streams: [source, dest],
+        })
+    }
+
+    fn guard(self, c: &mut Lx<'_>, args: &[String]) {
+        let n = &args[self.count as usize];
+        for (j, (_, k, extra)) in self.streams.iter().enumerate() {
+            let top = &args[*k as usize];
+            let other = extra.map_or("0", |p| &args[p as usize]);
+            let _ = writeln!(
+                c.body,
+                "  %lookup{j}top = add i32 {top}, {other}
+  %lookup{j}fits = icmp uge i32 %lookup{j}top, {n}
+  %lookup{j}base = sub i32 %lookup{j}top, {n}
+  %lookup{j}offset = zext i32 %lookup{j}base to i64
+  %lookup{j} = getelementptr i8, ptr %mem, i64 %lookup{j}offset"
+            );
+        }
+        c.body += "  %lookup_fits = and i1 %lookup0fits, %lookup1fits
+  br i1 %lookup_fits, label %lookup_start, label %lookup_wrap, !prof !5\n";
+        c.label("lookup_wrap".into());
+        // The predecessor may have written memory already. Continue at
+        // the first iteration, with its actual incoming register values.
+        for (k, arg) in args.iter().enumerate() {
+            c.store_state(param_off(k as u32), arg);
+        }
+        let pc = c.r.blocks[self.head as usize].pc;
+        let _ = writeln!(
+            c.body,
+            "  %lookup_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})
+  ret i64 %lookup_resume",
+            c.r.pc
+        );
+        c.label("lookup_start".into());
+    }
+}
+
 /// A short scalar loop carrying a product across successive byte reads.
 /// This is a cost hint only. Keep every guest load, test and wrapping
 /// pointer update in the loop and leave copies and polled loops alone.
@@ -759,6 +870,144 @@ fn accumulator_end(b: &Block) -> Option<u32> {
     absolute_end(b)
 }
 
+// The block supplying the guard and the current register's i32 offset.
+type FrameOrigin = (usize, i32);
+
+// Carry a checked register and its wrapping displacement through all
+// incoming edges. An independent call continuation has no proof.
+fn frame_inputs(
+    r: &Region,
+    entry: usize,
+    reg: usize,
+    fixed: Option<&x87win::Fixed>,
+    start: impl Fn(usize, Option<FrameOrigin>) -> Option<FrameOrigin>,
+) -> Vec<Option<FrameOrigin>> {
+    // A block starts unvisited. Its first incoming edge can provide a
+    // proof. Disagreement permanently drops it, in which case the block
+    // can still start a new frame with its own check.
+    let mut input = vec![None::<Option<FrameOrigin>>; r.blocks.len()];
+    let mut work = vec![(entry, None)];
+    while let Some((i, incoming)) = work.pop() {
+        let known = match input[i] {
+            None => incoming,
+            Some(old) if old.is_none() || old == incoming => continue,
+            _ => None,
+        };
+        input[i] = Some(known);
+        let base = start(i, known);
+        let ops = &r.blocks[i].ops;
+        for op in ops {
+            match op {
+                // These taken jump-table edges return through the general
+                // copy. They never enter the target's fixed block.
+                Op::BrIf(_, Target::Block(e)) if fixed.is_some_and(|p| p.resumes(i, e.to)) => {}
+                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
+                    let next = base.and_then(|(root, offset)| {
+                        let (k, step) = displacement(ops, e.args[reg])?;
+                        (k as usize == reg).then_some((root, offset.wrapping_add(step)))
+                    });
+                    work.push((e.to as usize, next));
+                }
+                Op::Call(c) => {
+                    if let Some(to) = c.cont {
+                        work.push((to as usize, None));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    input.into_iter().map(Option::flatten).collect()
+}
+
+const EBP: u32 = 7;
+
+#[derive(Clone, Copy)]
+pub(super) struct EbpFrame {
+    root: usize,
+    lo: i32,
+    hi: i32,
+}
+
+/// A counted dot product consumes most of the host registers. Surrounding
+/// setup and tail blocks can otherwise spill a pointer per EBP slot.
+/// Widen an existing guard only. Reuse it for unchanged EBP on every
+/// incoming edge, without reusing any value in guest memory.
+pub(super) fn ebp_frames(
+    r: &Region,
+    fixed: &x87win::Fixed,
+    end: usize,
+    loops: &[Option<Loop>],
+) -> Vec<Option<EbpFrame>> {
+    let bounds: Vec<_> = r
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            // A counted loop can use a predecessor's proof on its ordered
+            // path, but cannot supply one. It skips the block's guard.
+            if i >= end || loops[i].as_ref().is_some_and(|l| !l.counted_dot()) {
+                return None;
+            }
+            let &(lo, hi, n) = all_ranges(b).get(&EBP)?;
+            let guard = loops[i].is_none()
+                && n >= MIN_ACCESSES
+                && lo < hi
+                && r.entries.contains(&(b.pc, i as B));
+            Some((lo.min(0), hi.max(0), guard))
+        })
+        .collect();
+    let mut input = frame_inputs(r, fixed.entry, EBP as usize, Some(fixed), |i, known| {
+        if matches!(bounds[i], Some((_, _, true))) {
+            Some((i, 0))
+        } else {
+            known
+        }
+    });
+    // Keep the shared pointer live only on paths leading to the
+    // countdown. Stop at changes of EBP, a fresh check or a conflict.
+    let mut preds = vec![Vec::new(); r.blocks.len()];
+    let mut work = Vec::new();
+    for (i, b) in r.blocks.iter().enumerate() {
+        if !matches!(input[i], Some((_, 0))) || matches!(bounds[i], Some((_, _, true))) {
+            continue;
+        }
+        if loops[i]
+            .as_ref()
+            .is_some_and(|l| l.counted_dot() && l.input == EBP)
+        {
+            work.push(i);
+        }
+        for op in &b.ops {
+            if let Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) = op
+                && input[e.to as usize] == input[i]
+            {
+                preds[e.to as usize].push(i);
+            }
+        }
+    }
+    let mut frames = vec![None; r.blocks.len()];
+    while let Some(i) = work.pop() {
+        let Some((root, _)) = input[i].take() else {
+            continue;
+        };
+        work.append(&mut preds[i]);
+        let Some((lo, hi, false)) = bounds[i] else {
+            continue;
+        };
+        let (start, last, _) = bounds[root].unwrap();
+        let check = frames[root].get_or_insert(EbpFrame {
+            root,
+            lo: start,
+            hi: last,
+        });
+        check.lo = check.lo.min(lo);
+        check.hi = check.hi.max(hi);
+        frames[i] = Some(EbpFrame { root, lo, hi });
+    }
+    frames
+}
+
 /// Share one ESP check among blocks with the same stack frame. Only a
 /// guarded Fixed function has a single primary entry. Every continuation
 /// starts over, even if another predecessor reaches it with a known ESP.
@@ -815,45 +1064,16 @@ pub(super) fn frames(
     if !bounds.iter().flatten().any(|&(_, _, guarded)| guarded) {
         return Vec::new();
     }
-    // A block starts unvisited. Its first incoming edge can provide a
-    // proof. Disagreement permanently drops it, in which case the block
-    // can still start a new frame with its own check.
-    let mut input = vec![None::<Option<(usize, i32)>>; r.blocks.len()];
-    let mut work = vec![(entry, None)];
-    while let Some((i, incoming)) = work.pop() {
-        let known = match input[i] {
-            None => incoming,
-            Some(old) if old.is_none() || old == incoming => continue,
-            _ => None,
-        };
-        input[i] = Some(known);
-        let base = known.or_else(|| bounds[i].map(|_| (i, 0i32)));
-        let ops = &r.blocks[i].ops;
-        for op in ops {
-            match op {
-                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
-                    let next = base.and_then(|(root, offset)| {
-                        let (k, step) = displacement(ops, e.args[ESP])?;
-                        (k as usize == ESP).then_some((root, offset.wrapping_add(step)))
-                    });
-                    work.push((e.to as usize, next));
-                }
-                Op::Call(c) => {
-                    if let Some(to) = c.cont {
-                        work.push((to as usize, None));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let input = frame_inputs(r, entry, ESP, None, |i, known| {
+        known.or_else(|| bounds[i].map(|_| (i, 0)))
+    });
     // A smaller block can start a frame when a descendant's existing
     // guard can be moved up to cover earlier stack traffic. Require
     // at least one existing guard in the group.
     let mut guarded = vec![false; r.blocks.len()];
     for (i, state) in input.iter().enumerate() {
         if let Some((lo, hi, true)) = bounds[i] {
-            let (root, delta) = state.flatten().unwrap_or((i, 0));
+            let (root, delta) = state.unwrap_or((i, 0));
             if delta.checked_add(lo).is_some() && delta.checked_add(hi).is_some() {
                 guarded[root] = true;
             }
@@ -861,7 +1081,7 @@ pub(super) fn frames(
     }
     let mut frames = vec![None; r.blocks.len()];
     for (i, state) in input.into_iter().enumerate() {
-        let (Some(Some((root, delta))), Some((lo, hi, _))) = (state, bounds[i]) else {
+        let (Some((root, delta)), Some((lo, hi, _))) = (state, bounds[i]) else {
             continue;
         };
         if !guarded[root] {
@@ -2308,6 +2528,11 @@ impl Lx<'_> {
             return;
         }
         let mut ranges = ranges(b);
+        if let Some(EbpFrame { root, lo, hi }) = self.ebp_frame
+            && bi == root
+        {
+            ranges.insert(EBP, (lo, hi, 0));
+        }
         match self.frame {
             Some(Frame::Arguments) => {
                 ranges.remove(&P_ESP);
@@ -2326,6 +2551,7 @@ impl Lx<'_> {
                 // needs only one wrapping add. Keep the inherited ESP proof,
                 // but avoid a per-iteration guard just to widen that add.
                 if ranges.len() == 1
+                    && self.ebp_frame.is_none_or(|f| f.root != bi)
                     && let Some((&k, &(0, 8, _))) = ranges.first_key_value()
                     && b.ops.iter().any(
                         |op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi),
@@ -2511,15 +2737,43 @@ impl Lx<'_> {
         }
     }
 
+    pub(super) fn check_byte_bases(&mut self, to: B, args: &[String]) {
+        if let Some(plan) = self.byte_bases
+            && to == plan.head
+            && self.bi != to as usize
+        {
+            plan.guard(self, args);
+        }
+    }
+
     /// Share the base only for address operands covered by check_displacements.
     /// Keep the short scalar operand names stable in unchanged modules.
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
-        if let Some(&(k, offset)) = self.rows.get(&addr) {
+        if let Some(plan) = self.byte_bases
+            && plan.head as usize == self.bi
+            && let Some(j) = plan.streams.iter().position(|&(v, ..)| v == addr)
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 %b{}_p{} to i64
+  {me}{ptr} = getelementptr i8, ptr %lookup{j}, i64 {me}{index}",
+                self.bi, plan.count
+            );
+        } else if let Some(&(k, offset)) = self.rows.get(&addr) {
             let _ = writeln!(
                 self.body,
                 "  {me}{ptr} = getelementptr i8, ptr %b{}_row{k}, i64 {offset}",
                 self.bi
+            );
+        } else if let Some(EbpFrame { root, lo, hi }) = self.ebp_frame
+            && root != self.bi
+            && let Some((EBP, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
+            && (lo..=hi).contains(&offset)
+        {
+            let _ = writeln!(
+                self.body,
+                "  {me}{ptr} = getelementptr i8, ptr %b{root}_base7, i64 {offset}"
             );
         } else if self.linear_bases != 0
             && let Some((k, offset)) = self
