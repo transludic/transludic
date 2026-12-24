@@ -53,6 +53,8 @@ mod tests_dirflag;
 #[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
+mod tests_exit_kind_lint;
+#[cfg(test)]
 mod tests_ext;
 #[cfg(test)]
 mod tests_flags;
