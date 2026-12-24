@@ -101,10 +101,10 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         }
         _ => {}
     }
-    // Without XMM registers the processor shown has no SSE: an invalid opcode there.
-    #[cfg(not(feature = "x64"))]
-    if isa::takes_xmm(i) {
-        return Did::Left(TrapGo::Unwind(isa::illegal(ctx, i, isa::NO_SSE)));
+    // Where the processor shown has no SSE, an invalid opcode.
+    if super::steppable::is_sse(i) && !crate::exe::has_sse() {
+        let why = "SSE in a program translated without tc --sse, whose cpuid shows none";
+        return Did::Left(TrapGo::Unwind(isa::illegal(ctx, i, why)));
     }
     if !super::can_step(i) {
         isa::unimplemented(

@@ -1485,6 +1485,10 @@ impl<'a> CodeGen<'a> {
         self.line("static TCIR_FRAME_NOTE: [u8; 4] = TCIR_FRAME.to_le_bytes();");
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
         self.line("runtime::interrupt::note_frame(TCIR_FRAME);");
+        // Its SSE instructions are left to interpreter steps, which raise an invalid opcode.
+        if !sse() && self.ir_steps.is_some() && tcir_steps::Steps::apply_to(self.module) {
+            self.line("runtime::no_sse();");
+        }
         // Without TC_ATOMICS its lock-prefixed instructions are plain read-modify-writes: the
         // module says so, and winapi keeps its threads taking turns (issue 2186). With it the
         // module says that instead: guest threads run in parallel by default only when every

@@ -177,6 +177,47 @@ fn faults_leave_for_the_handler() {
     }
 }
 
+/// SSE in a program translated without tc --sse, whose cpuid shows none, is an invalid opcode
+/// (Intel SDM vol. 2A and 2B, ADDPS, LDMXCSR, STMXCSR, CVTTSS2SI, CVTSD2SI: #UD "If
+/// CPUID.01H:EDX.SSE[bit 25] = 0", SSE2 bit 26), also with a runtime that has XMM registers.
+#[test]
+fn sse_where_cpuid_shows_none_is_an_invalid_opcode() {
+    let _serial = serial();
+    for code in [
+        &[0x0f, 0x58, 0xc1][..],            // addps xmm0, xmm1
+        &[0x0f, 0xae, 0x15, 0, 0, 3, 0],    // ldmxcsr [DATA]
+        &[0x0f, 0xae, 0x1d, 0, 0, 3, 0],    // stmxcsr [DATA]
+        &[0xf3, 0x0f, 0x2c, 5, 0, 0, 3, 0], // cvttss2si eax, [DATA]
+        &[0xf2, 0x0f, 0x2d, 5, 0, 0, 3, 0], // cvtsd2si eax, [DATA]
+    ] {
+        let mut ctx = context(code);
+        ctx.cpu.regs.eax = 7;
+        let h = Handler::invalid_opcode(0x6000);
+        crate::no_sse();
+        let go = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            went(step_win(&mut ctx, CODE))
+        }));
+        crate::exe::NO_SSE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(go.ok(), Some(("unwind", 0x6000)), "{code:02x?}");
+        assert_eq!(h.seen(), [(CODE, 7, STACK)], "{code:02x?}");
+        assert_eq!(ctx.cpu.regs.eax, 7, "{code:02x?}");
+        assert_eq!(ctx.memory.read::<u32>(DATA), 0, "{code:02x?}");
+    }
+    // Code the translator didn't find asks the interpreter: the same answer (cpuid; ret).
+    let sse = |noted: bool| {
+        let mut ctx = context(&[0x0f, 0xa2, 0xc3]);
+        ctx.cpu.regs.eax = 1;
+        ctx.push32(DONE);
+        crate::exe::NO_SSE.store(noted, std::sync::atomic::Ordering::Relaxed);
+        let r = super::run(&mut ctx, CODE);
+        crate::exe::NO_SSE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r, DONE);
+        ctx.cpu.regs.edx >> 25 & 3
+    };
+    let has = if cfg!(feature = "x64") { 3 } else { 0 };
+    assert_eq!((sse(true), sse(false)), (0, has));
+}
+
 /// With nothing to deliver them, and for the program's other traps, the report and panic from
 /// before steps.
 #[test]

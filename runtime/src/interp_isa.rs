@@ -14,6 +14,7 @@
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
+use super::steppable::{has_xmm, sse_without_xmm};
 use crate::fault::{divide_truncated, set_quotient};
 use crate::fpu::{FPU, ldmxcsr};
 use crate::ops::*;
@@ -163,37 +164,9 @@ fn readable_selector(sel: u16) -> bool {
     matches!(sel & !3, 0x18 | 0x20 | 0x38)
 }
 
-/// Whether an operand of `i` is an XMM register.
-#[inline(always)]
-fn has_xmm(i: &Instruction) -> bool {
-    (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
-}
-
-/// MXCSR's load and store and the scalar conversions to a general register: SSE instructions
-/// whose operands needn't name an XMM register.
-#[inline(always)]
-fn sse_without_xmm(i: &Instruction) -> bool {
-    matches!(
-        i.mnemonic(),
-        Mnemonic::Ldmxcsr
-            | Mnemonic::Stmxcsr
-            | Mnemonic::Cvttss2si
-            | Mnemonic::Cvtss2si
-            | Mnemonic::Cvttsd2si
-            | Mnemonic::Cvtsd2si
-    )
-}
-
-/// Whether `i` is one of the instructions `step` sends to `sse`.
-#[cfg(not(feature = "x64"))]
-pub(super) fn takes_xmm(i: &Instruction) -> bool {
-    has_xmm(i) || sse_without_xmm(i)
-}
-
 /// Why an SSE instruction is an invalid opcode without the `x64` feature.
 #[cfg(not(feature = "x64"))]
-pub(super) const NO_SSE: &str =
-    "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does";
+const NO_SSE: &str = "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does";
 
 // ---- Registers.
 
@@ -1642,9 +1615,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let v = !get(ctx, i, 0);
             set(ctx, i, 0, v);
         }
-        #[cfg(feature = "x64")]
-        Cpuid => ctx.cpuid_sse2(),
-        #[cfg(not(feature = "x64"))]
+        // As the compiled code's (exe.rs `no_sse`).
+        Cpuid if crate::exe::has_sse() => ctx.cpuid_sse2(),
         Cpuid => ctx.cpuid(),
         Bts | Btr | Btc | Bt => {
             let apply = |v: u32, bit: u32| match m {

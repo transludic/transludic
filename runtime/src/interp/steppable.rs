@@ -94,6 +94,34 @@ pub fn absent(i: &Instruction) -> bool {
         })
 }
 
+/// Whether an operand of `i` is an XMM register.
+#[inline(always)]
+pub fn has_xmm(i: &Instruction) -> bool {
+    (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
+}
+
+/// MXCSR's load and store and the scalar conversions to a general register: SSE instructions
+/// whose operands needn't name an XMM register.
+#[inline(always)]
+pub fn sse_without_xmm(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Ldmxcsr
+            | Mnemonic::Stmxcsr
+            | Mnemonic::Cvttss2si
+            | Mnemonic::Cvtss2si
+            | Mnemonic::Cvttsd2si
+            | Mnemonic::Cvtsd2si
+    )
+}
+
+/// Whether `i` is an SSE instruction, an invalid opcode where cpuid shows a processor without
+/// SSE (a program translated without tc --sse).
+#[allow(dead_code)] // the runtime's builds without step.rs
+pub fn is_sse(i: &Instruction) -> bool {
+    has_xmm(i) || sse_without_xmm(i)
+}
+
 /// The words of the compiled code's state a step works on: bits 0 to 7 the general registers
 /// by x86 number (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI), bit 8 (`FLAGS_WORD`) the flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
