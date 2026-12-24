@@ -104,6 +104,8 @@ mod string;
 mod tests;
 #[cfg(test)]
 mod tests_string_bounds;
+#[cfg(test)]
+mod tests_wcsnlen;
 mod time;
 #[cfg(test)]
 mod time_tests;
