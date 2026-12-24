@@ -601,6 +601,34 @@ pub(crate) fn check_generic(name: &str, ll: &str) {
     note(name, &format!("module\t{what} (beside the native one)"));
 }
 
+/// llvm.rs `module_tc_linked` as it writes each variant of a module: the generic one, which
+/// every target but x86-64 compiles, holds no x86-only text. A test that goes on to load only
+/// the x86-64 variant has the other checked here.
+pub(crate) fn written(native: bool, ll: &str) {
+    if let (false, Some(line)) = (native, x86_only(ll).first()) {
+        fail(
+            "module_tc_linked",
+            format!(
+                "x86-only in the generic variant (wasm32 can't compile it): {}",
+                line.trim()
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_written_generic_variant_with_x86_only_text_fails() {
+    let generic = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {\n  ret i64 0\n}\n";
+    let native = format!("{generic}declare i32 @llvm.x86.sse.cvtss2si(<4 x float>)\n");
+    written(false, generic);
+    written(true, generic);
+    written(true, &native);
+    // TCGENERIC_SOFT (a run that logs every finding) logs this one too and doesn't panic.
+    let soft = std::env::var_os("TCGENERIC_SOFT").is_some();
+    let r = std::panic::catch_unwind(|| written(false, &native));
+    assert_eq!(r.is_err(), !soft);
+}
+
 #[test]
 fn x86_only_text_is_found() {
     let generic = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {\n  %a = fadd double %x, %y\n  ; asm \"comment\"\n  ret i64 0\n}\n";

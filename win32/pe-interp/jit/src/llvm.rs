@@ -3724,6 +3724,8 @@ pub fn module_tc_linked(
         if let Some((stub, _)) = &wrapper {
             ll += stub;
         }
+        #[cfg(test)]
+        crate::tests_tcgeneric::written(native, &ll);
         check::module(ll)
     };
     let ll = emit(false);
