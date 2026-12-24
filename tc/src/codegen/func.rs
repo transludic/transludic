@@ -469,10 +469,9 @@ impl CodeGen<'_> {
         addr: u32,
     ) -> bool {
         let mut heads = self.barrier_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, barrier_heads(self.module, f, part, blocks));
-        }
-        heads.1.contains(&addr)
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, barrier_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.contains(&addr)
     }
 
     /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
@@ -488,10 +487,9 @@ impl CodeGen<'_> {
             return None;
         }
         let mut heads = self.spin_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, spin_heads(f, part, blocks));
-        }
-        heads.1.get(&addr).copied()
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, spin_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.get(&addr).copied()
     }
 
     /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
@@ -674,6 +672,7 @@ const SPIN_MAX: usize = 8;
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
 pub(super) fn spin_heads(
+    module: &crate::Module,
     f: &Func,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
@@ -690,7 +689,7 @@ pub(super) fn spin_heads(
         }
     }
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
         let body: Vec<&iced_x86::Instruction> = f
@@ -927,7 +926,7 @@ pub(super) fn barrier_heads(
     }
     let mut set = std::collections::HashSet::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     for (&head, &last) in &ends {
         let body: Vec<&[Instr]> = f
             .blocks

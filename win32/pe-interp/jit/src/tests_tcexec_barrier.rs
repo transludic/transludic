@@ -543,10 +543,14 @@ fn at_the_loop(mem: usize, thread: &std::thread::JoinHandle<(u32, u32)>) {
     }
 }
 
+/// How long a loop gets to see the write that ends it: only a loop that never does takes this
+/// long, however busy the host is.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Executed: a loop that only another thread's write ends. The thread is in the loop (its
 /// `mov [DATA+4], 1` has run) before the write, and no request is pending, so nothing but the
-/// loop's own load can see the write. No step waits on a clock: each waits for an event that
-/// has to come. Control: `the_barrier_keeps_each_access_in_its_loop`, "waits without a
+/// loop's own load can see the write. No step but LIMIT goes by a clock: each waits for an event
+/// that has to come. Control: `the_barrier_keeps_each_access_in_its_loop`, "waits without a
 /// barrier" (the load is made once, before the loop: this thread would never end).
 #[test]
 fn a_wait_ends_on_another_threads_write() {
@@ -561,6 +565,11 @@ fn a_wait_ends_on_another_threads_write() {
         let (mem, thread) = start_thread(m.fns[0]);
         at_the_loop(mem, &thread);
         word(mem, DATA).store(write, Ordering::SeqCst);
+        let written = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(written.elapsed() < LIMIT, "{name}: the loop never ended");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let (to, _) = thread.join().unwrap();
         assert_eq!(to, DONE, "{name}");
     }
@@ -589,7 +598,7 @@ if (!isMainThread) {
   const poll = () => {
     if (Atomics.load(words, (mem + data + 4) >> 2) !== 1) return setTimeout(poll, 1);
     Atomics.store(words, (mem + data) >> 2, write);
-    if (wait) setTimeout(() => done('waiting'), wait);
+    setTimeout(() => done('waiting'), wait);
   };
   poll();
 }
@@ -680,7 +689,11 @@ fn a_wait_ends_on_another_threads_write_in_wasm() {
                 CODE,
                 DATA,
                 write,
-                if barriers { 0 } else { 2000 },
+                if barriers {
+                    LIMIT.as_millis() as u32
+                } else {
+                    2000
+                },
             ];
             let got = run(std::process::Command::new("node")
                 .arg(&js)
