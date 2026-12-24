@@ -27,6 +27,10 @@ pub struct Indirect<'a> {
     /// The functions that leave the flags word in the CPU state at an ordinary return (tc
     /// codegen/callflags.rs); None: every one does.
     pub(super) returns_flags: Option<BTreeSet<u32>>,
+    /// The functions that read the flags they are entered with; None: every one may.
+    pub reads_flags: Option<BTreeSet<u32>>,
+    /// tc --calls registers: the x86-64 modules are written in llvm_body.rs's form.
+    pub registers: Option<&'static crate::calls::Row>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -444,7 +448,7 @@ impl<'a> Indirect<'a> {
     }
 
     pub fn dispatch_entry(&self, pc: u32) -> bool {
-        self.dispatch.contains(&pc)
+        self.registers.is_none() && self.dispatch.contains(&pc)
     }
 
     /// A cross-module hint is never proof of the current binding. The

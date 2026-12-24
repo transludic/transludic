@@ -408,6 +408,12 @@ impl ByteBases {
         c.label("lookup_wrap".into());
         // The predecessor may have written memory already. Continue at
         // the first iteration, with its actual incoming register values.
+        let pc = c.r.blocks[self.head as usize].pc;
+        if c.row.is_some() {
+            c.resume(args, pc);
+            c.label("lookup_start".into());
+            return;
+        }
         for (k, arg) in args.iter().enumerate() {
             c.store_state(param_off(k as u32), arg);
         }
@@ -552,6 +558,10 @@ impl Lx<'_> {
     pub(super) fn resume_block(&mut self, name: &str, _tag: &str) {
         let bi = self.bi;
         let b = &self.r.blocks[bi];
+        if self.row.is_some() {
+            let args: Vec<_> = (0..NP).map(|k| format!("%b{bi}_p{k}")).collect();
+            return self.enter_mid(&args, b.pc);
+        }
         for k in 0..NP as u32 {
             if self.dirty & (1 << k) != 0 {
                 self.store_state(param_off(k), &format!("%b{bi}_p{k}"));

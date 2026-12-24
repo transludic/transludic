@@ -30,6 +30,8 @@ pub use indirect::Indirect;
 mod abi;
 #[path = "llvm_args.rs"]
 mod args;
+#[path = "llvm_body.rs"]
+mod body;
 #[path = "llvm_check.rs"]
 pub(crate) mod check;
 #[path = "llvm_div.rs"]
@@ -315,6 +317,13 @@ struct Links<'a> {
     returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
+    /// Registers travel in host registers between the functions (llvm_body.rs), as calls are
+    /// made on this target; None: in the state.
+    row: Option<&'static crate::calls::Row>,
+    /// The functions that read the flags they are entered with; None: every one may.
+    reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// The body for the middle takes the function's start too.
+    mid_start: bool,
 }
 
 struct Lx<'a> {
@@ -367,6 +376,12 @@ struct Lx<'a> {
     carry_returns: &'a [u32],
     /// Something may read the flags this function returns with.
     returns_flags: bool,
+    /// As in `Links`.
+    row: Option<&'static crate::calls::Row>,
+    reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    flag_returns: Option<&'a std::collections::BTreeSet<u32>>,
+    /// This is the body for the middle: %esp isn't what it was at the function's start.
+    mid: bool,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -1325,6 +1340,9 @@ impl Lx<'_> {
     }
 
     fn exit(&mut self, x: &Exit) {
+        if self.row.is_some() {
+            return self.exit_body(x);
+        }
         if let Some(plan) = self.self_loop {
             plan.resume(self, x);
         }
@@ -2433,7 +2451,11 @@ impl Lx<'_> {
                     );
                     // Unwinding: the runtime holds the state at the instruction (issue 2433).
                     self.label(unw);
-                    self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
+                    if self.row.is_some() {
+                        self.leave_at(&format!("{me}r"));
+                    } else {
+                        self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
+                    }
                     self.label(back);
                     vec_copy(&mut self.body, self.vmask, true, &format!("{tag}di"));
                     if let Some(d) = self.depth {
@@ -2661,6 +2683,9 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
+        if self.row.is_some() {
+            return self.call_registers(c, me);
+        }
         let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
@@ -3540,6 +3565,28 @@ pub fn module_tc_planned(
     ))
 }
 
+/// `module_tc` with the registers of calls between `regions` in host registers.
+pub fn module_tc_registers(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    row: &'static crate::calls::Row,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+) -> String {
+    let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
+    check::module(module_tc_inner(
+        regions,
+        resolve,
+        row.arch == "x86_64",
+        &[],
+        Links {
+            depths,
+            by_pc: Some(&by_pc),
+            row: Some(row),
+            ..Links::default()
+        },
+    ))
+}
+
 /// The primary entry needs no exit dispatch or observable depth frame.
 /// The same proof is used by the inliner and the public Rust wrapper.
 pub fn tc_return_leaf(r: &Region) -> bool {
@@ -3606,8 +3653,9 @@ pub fn module_tc_linked(
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         returns_flags: plan.returns_flags.as_ref(),
+        ..Links::default()
     };
-    let emit = |native| {
+    let emit = |native, regions: &[&Region], links: Links<'_>| {
         let mut enter = plan.entries_of(r);
         let ll = loop {
             let narrow = enter.as_ref().map(|enter| entries::Narrow {
@@ -3619,7 +3667,7 @@ pub fn module_tc_linked(
                 narrow: narrow.as_ref(),
                 ..links
             };
-            let ll = module_tc_inner(&regions, resolve, native, &regions[1..], links);
+            let ll = module_tc_inner(regions, resolve, native, &regions[1..], links);
             let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
             match &mut enter {
                 Some(enter) if !more.is_empty() => enter.extend(more),
@@ -3630,7 +3678,22 @@ pub fn module_tc_linked(
         crate::tests_tcgeneric::written(native, &ll);
         check::module(ll)
     };
-    let ll = emit(false);
+    let ll = emit(false, &regions, links);
+    if let Some(row) = plan.registers {
+        let mut inlined = leaf::select(r, by_pc, resolve);
+        inlined.retain(|l| leaf::inline_return(l));
+        inlined.insert(0, r);
+        let links = Links {
+            row: Some(row),
+            depths: plan.depths,
+            caller: Some(r),
+            by_pc: Some(by_pc),
+            returns_flags: plan.returns_flags.as_ref(),
+            reads_flags: plan.reads_flags.as_ref(),
+            ..Links::default()
+        };
+        return (ll, Some(emit(true, &inlined, links)));
+    }
     // An inlined body can introduce FIST even if the caller has none.
     let fist = regions
         .iter()
@@ -3668,7 +3731,7 @@ pub fn module_tc_linked(
             .any(|r| division::repeated_divisor(r).is_some())
         || ll.contains("@tcir_result32(")
         || ll.contains("@tcir_result4("))
-    .then(|| emit(true));
+    .then(|| emit(true, &regions, links));
     (ll, native)
 }
 
@@ -3717,7 +3780,13 @@ fn module_tc_inner(
             },
         );
     }
-    for r in regions {
+    if let Some(row) = links.row {
+        for r in regions {
+            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, leaves, links);
+        }
+        body::declarations(row, &mut s, &mut decls);
+    }
+    for r in regions.iter().filter(|_| links.row.is_none()) {
         let primary = (vec_mask(r) & TC_X87 == 0)
             .then(|| {
                 primary_entry(r, leaves).or_else(|| {
@@ -3920,6 +3989,9 @@ fn module_tc_inner(
     }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
+    }
+    if s.contains("!prof !19") {
+        s += "!19 = !{!\"branch_weights\", i32 1, i32 2000}\n";
     }
     if regions.iter().any(|r| load_branch_chain(r)) {
         s += "!tc.load.branch.chain = !{}\n";
@@ -4543,14 +4615,22 @@ fn emit_with<'a>(
     // for divide-fault reloads on paths leading to these callbacks.
     let guarded_compare = vec_mask(r) == 0
         && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
-    let forwarded = leaf::forwardable(r, leaves, guarded_compare);
-    let resumed =
-        if tc.is_some() && sites.is_none() && matches!(mode, EntryMode::Normal) && vec_mask(r) == 0
-        {
-            leaf::split_call_entries(r, leaves, &forwarded)
-        } else {
-            None
-        };
+    let bodies_form = links.row.is_some();
+    let forwarded = if bodies_form {
+        Vec::new()
+    } else {
+        leaf::forwardable(r, leaves, guarded_compare)
+    };
+    let resumed = if tc.is_some()
+        && !bodies_form
+        && sites.is_none()
+        && matches!(mode, EntryMode::Normal)
+        && vec_mask(r) == 0
+    {
+        leaf::split_call_entries(r, leaves, &forwarded)
+    } else {
+        None
+    };
     let r = resumed.as_ref().unwrap_or(r);
     // A pure integer callback can use the same private frame as a direct
     // integer leaf. Check each site independently: a destructor elsewhere
@@ -4598,7 +4678,8 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
-    let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let guarded_regs =
+        !bodies_form && leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
     let borrowed_check =
         links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
@@ -4611,7 +4692,19 @@ fn emit_with<'a>(
         ("ptr %st", "%st")
     };
     let mut eargs = Vec::new();
-    for k in 0..NP as u32 {
+    if bodies_form {
+        eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
+        let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
+        let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
+        if read {
+            let _ = writeln!(
+                entry,
+                "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+            );
+        }
+        eargs.push(if read { "%eflags" } else { "0" }.into());
+    }
+    for k in (0..NP as u32).filter(|_| !bodies_form) {
         if let Some(sig) = values {
             eargs.push(if sig.inputs & (1 << k) != 0 {
                 format!("%e{k}")
@@ -4648,7 +4741,7 @@ fn emit_with<'a>(
             EntryMode::OtherEntry | EntryMode::Normal | EntryMode::Primary(_)
         ))
     .then(|| xmm_paths(r));
-    let split_xmm = r.entries.len() > 1
+    let split_xmm = (r.entries.len() > 1 || bodies_form)
         && r.entries[0] == (r.pc, 0)
         && !matches!(mode, EntryMode::OtherEntry)
         && xmm.as_ref().is_some_and(|paths| paths.live.contains(&0));
@@ -4734,6 +4827,14 @@ fn emit_with<'a>(
             .entry(sig.entry)
             .or_default()
             .push(("entry".into(), eargs));
+    } else if bodies_form && !matches!(mode, EntryMode::OtherEntry) {
+        let b = body::start(r);
+        exchange(&mut entry, depth_at(r.pc).unwrap_or(0), true, "take");
+        let _ = writeln!(entry, "  br label %b{b}");
+        incoming
+            .entry(b as usize)
+            .or_default()
+            .push(("entry".into(), eargs));
     } else if let EntryMode::Primary(b) = mode {
         let _ = writeln!(
             entry,
@@ -4750,6 +4851,9 @@ fn emit_with<'a>(
         // the actual switch. Leave the full search to trampoline resumes.
         // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
+        if bodies_form && !links.mid_start && entries.first().is_some_and(|e| e.0 == r.pc) {
+            entries = &entries[1..];
+        }
         let narrow = links.narrow.filter(|n| n.pc == r.pc);
         let dispatch = if (split_xmm || big_switch) && depth_at(r.pc).unwrap_or(0) == 0 {
             let _ = writeln!(
@@ -4825,7 +4929,17 @@ fn emit_with<'a>(
         }
         // An entry none of the blocks is.
         let _ = writeln!(entry, "noentry:");
-        if tc.is_some() {
+        if bodies_form {
+            // The report and the panic.
+            let _ = writeln!(
+                entry,
+                "  %ne = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {EXIT_ENTRY})\n  unreachable"
+            );
+            let leave = "declare i64 @tcir_leave(ptr, i32, i32)".to_string();
+            if !decls.contains(&leave) {
+                decls.push(leave);
+            }
+        } else if tc.is_some() {
             let _ = writeln!(
                 entry,
                 "  %ne = zext i32 %pc_in to i64\n  %ner = or i64 %ne, {}\n  ret i64 %ner",
@@ -4841,7 +4955,7 @@ fn emit_with<'a>(
     let (recurrence, tail) = match mode {
         // Only a whole function's entry is guaranteed to clear flags
         // on each recursive call (runtime::tcir::enter).
-        EntryMode::Primary(entry) if !r.split => {
+        EntryMode::Primary(entry) if !r.split && !bodies_form => {
             let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
             // Asking the resolver about a function can request a C entry for it.
             if (plans.0.is_some() || plans.1.is_some())
@@ -4857,6 +4971,7 @@ fn emit_with<'a>(
     let self_loop = match mode {
         EntryMode::Primary(i)
             if !r.split
+                && !bodies_form
                 && tail.is_none()
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
@@ -4868,6 +4983,7 @@ fn emit_with<'a>(
     };
     let deferred = self_loop.and_then(|plan| plan.deferred(r));
     let r = deferred.as_ref().unwrap_or(r);
+    let copies = r.blocks.len();
     let divided = match mode {
         EntryMode::Normal if tc.is_some() => division::loop_copy(r),
         _ => None,
@@ -4894,7 +5010,7 @@ fn emit_with<'a>(
     } else {
         Vec::new()
     };
-    let writes = tc.filter(|_| self_loop.is_none()).map(|_| {
+    let writes = tc.filter(|_| self_loop.is_none() && !bodies_form).map(|_| {
         dirty_params(
             r,
             &forwarded,
@@ -4953,7 +5069,16 @@ fn emit_with<'a>(
     let xmm = xmm.as_ref().filter(|_| !direct_xmm && divided.is_none());
     let mut link_slots = Vec::new();
     let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
+    let live = if bodies_form {
+        body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
+    } else {
+        vec![true; r.blocks.len()]
+    };
     for bi in 0..r.blocks.len() {
+        if !live[bi] {
+            bodies.push((String::new(), Vec::new()));
+            continue;
+        }
         let link = predict.then(|| ranges::link(r, bi)).flatten();
         if link.and_then(ranges::Link::store).is_some() {
             link_slots.push(bi);
@@ -5016,6 +5141,10 @@ fn emit_with<'a>(
             returns_flags: guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
+            row: links.row,
+            reads_flags: links.reads_flags,
+            flag_returns: links.returns_flags,
+            mid: matches!(mode, EntryMode::OtherEntry),
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)
                 || guarded_sites.get(bi) == Some(&true),
@@ -5141,7 +5270,16 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
+    let leaf_copy = leaves.iter().any(|l| l.pc == r.pc);
     let head = match (tc.is_some(), &mode) {
+        _ if let Some(row) = links.row => {
+            let (name, linkage, more) = match mode {
+                EntryMode::OtherEntry => (body::mid_symbol(r.pc), "", row.mid_section),
+                _ if leaf_copy => (body::leaf_symbol(r.pc), "internal ", " alwaysinline"),
+                _ => (body::symbol(r.pc), "", ""),
+            };
+            row.define_as(&name, linkage, more).trim_end().to_string()
+        }
         (true, _) if values.is_some() => values.unwrap().head(true),
         (true, EntryMode::OtherEntry) => format!(
             "define internal i64 @t_{:x}_resume({params}, ptr %mem, i32 %pc_in) noinline cold {{",
@@ -5175,6 +5313,8 @@ fn emit_with<'a>(
             r.pc
         ),
     };
+    let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();
+    body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
     for bi in link_slots {
         let _ = writeln!(
@@ -5189,7 +5329,7 @@ fn emit_with<'a>(
         plan.init(out);
     }
     let _ = writeln!(out, "{entry}");
-    for (bi, (body, cold_flags)) in bodies.iter().enumerate() {
+    for (bi, (body, cold_flags)) in bodies.iter().enumerate().filter(|(bi, _)| live[*bi]) {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
         let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));

@@ -29,14 +29,23 @@ use crate::{Block, Instr};
 use iced_x86::{FlowControl, Mnemonic, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The lowered functions that store the flags word at their returns, or what the scan found.
+/// The lowered functions with flags that cross a call.
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Marks {
+    /// They store the flags word at their returns.
+    pub returned: BTreeSet<u32>,
+    /// They read the arithmetic flags they are entered with, or hand them on.
+    pub read: BTreeSet<u32>,
+}
+
+/// The marks of a module, or what the scan found.
 pub(super) fn marks(
     ir: &Ir,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
-) -> Result<BTreeSet<u32>, String> {
+) -> Result<Marks, String> {
     let told = Told::new(ir, part, blocks, image, exports);
     // The context a divide error's handler gets is no reader: natively it holds the callee's
     // flags too, and nothing looks at them.
@@ -53,14 +62,18 @@ pub(super) fn marks(
     if !undefined.is_empty() {
         return Err(undefined.join("\n"));
     }
-    let mut marks = returned(&facts, part);
+    let need = needed(&facts, part);
+    let marked = need.need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
+    let mut returned: BTreeSet<u32> = marked.map(|(&pc, _)| pc).collect();
     let direction = direction_writers(part, blocks);
-    marks.extend(direction.iter().filter(|pc| lowered(pc)));
-    Ok(marks)
+    returned.extend(direction.iter().filter(|pc| lowered(pc)));
+    let read = |pc: &u32| facts.flags_in(&need, *pc) & facts::ARITH != 0;
+    let read = facts.funcs.keys().copied().filter(read).collect();
+    Ok(Marks { returned, read })
 }
 
-/// The functions whose arithmetic flags a direct caller reads, or may.
-fn returned(facts: &Facts, part: &Partition) -> BTreeSet<u32> {
+/// Which arithmetic flags of a function a direct caller reads, or may.
+fn needed(facts: &Facts, part: &Partition) -> facts::ReturnFlags {
     // Code outside the regions reads nothing: Rust mode's functions drop the flags at every
     // call, and other images' code comes in through a pointer.
     let callers = facts::Callers {
@@ -69,9 +82,7 @@ fn returned(facts: &Facts, part: &Partition) -> BTreeSet<u32> {
         indirect: 0,
         whole: &|pc| part.split.get(&pc).copied(),
     };
-    let need = facts::return_flags(facts, &callers).need;
-    let marked = need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
-    marked.map(|(&pc, _)| pc).collect()
+    facts::return_flags(facts, &callers)
 }
 
 /// The arithmetic flags, as iced names them (tc has no AF).

@@ -101,7 +101,12 @@ pub const ROWS: &[Row] = &[
     pure("tcir_fscale"),
     pure("tcir_fyl2x"),
     pure("tcir_fyl2xp1"),
+    // What a body leaves with: a word like any function's, and the state is the guest's again.
+    guest("tcir_jump"),
     pure("tcir_ldmxcsr"),
+    guest("tcir_leave"),
+    // It reads the runtime's own note of a jump, no register.
+    pure("tcir_left"),
     pure("tcir_locked"),
     pure("tcir_maskmov"),
     pure("tcir_port_in"),

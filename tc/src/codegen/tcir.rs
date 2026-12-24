@@ -985,6 +985,8 @@ impl CodeGen<'_> {
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
         plan.depths = Some(&ir.depths);
+        plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
+            .then_some(&theseus_jit::calls::X86_64);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -1022,7 +1024,8 @@ impl CodeGen<'_> {
             part.funcs.iter().map(list).collect()
         });
         if let Some(marks) = self.returns_flags.take() {
-            plan.return_flags(marks);
+            plan.return_flags(marks.returned);
+            plan.reads_flags = Some(marks.read);
         }
         // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
         // not when a player gets there.

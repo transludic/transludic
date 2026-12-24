@@ -574,6 +574,10 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_fprem_cc", "i32", &["double", "double", "i32"]),
     ("tcir_ldmxcsr", "void", &["i32"]),
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
+    // llvm_body.rs:
+    ("tcir_left", "i64", &["ptr", "i32"]),
+    ("tcir_jump", "i64", &["ptr", "i32"]),
+    ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
 ];
 
 /// `EXTERNS`' functions, in its order.
@@ -625,7 +629,37 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_fprem_cc as *const () as usize,
         t::tcir_ldmxcsr as *const () as usize,
         t::tcir_maskmov as *const () as usize,
+        // llvm_body.rs:
+        t::tcir_left as *const () as usize,
+        t::tcir_jump as *const () as usize,
+        t::tcir_leave as *const () as usize,
     ]
+}
+
+/// TCX_REGISTERS=1: `check` runs every case in the form that calls with the registers in host
+/// registers (llvm_body.rs). The caller's text checks are of the other form and aren't made.
+fn registers() -> bool {
+    std::env::var("TCX_REGISTERS").is_ok_and(|v| v == "1")
+}
+
+thread_local! {
+    /// Where a body left to the runtime, and how: what `t_X` returns in the other form.
+    static LEFT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `tcir_jump` for `check`, which goes on in the interpreter itself.
+extern "C-unwind" fn jump_out(_: *mut u8, pc: u32) -> u64 {
+    LEFT.set(Some((ir::EXIT_JUMP, pc)));
+    runtime::exit_kind::pack(ir::EXIT_RET, pc)
+}
+
+/// `tcir_leave` likewise: the runtime's own only for a trap.
+extern "C-unwind" fn leave(st: *mut u8, pc: u32, kind: u32) -> u64 {
+    if kind == ir::EXIT_TRAP {
+        return unsafe { runtime::tcir::tcir_leave(st, pc, kind) };
+    }
+    LEFT.set(Some((kind, pc)));
+    runtime::exit_kind::pack(ir::EXIT_RET, pc)
 }
 
 /// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
@@ -1148,9 +1182,14 @@ fn check_target_ran(
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
-    let mut ll = llvm::module_tc_planned(&refs, &resolve, native_sse, Some(&depths));
+    let registers = registers();
+    let mut ll = if registers {
+        llvm::module_tc_registers(&refs, &resolve, &crate::calls::X86_64, Some(&depths))
+    } else {
+        llvm::module_tc_planned(&refs, &resolve, native_sse, Some(&depths))
+    };
     // What wasm32 and aarch64 compile for these functions: the generic module.
-    if native_sse {
+    if native_sse && !registers {
         let generic = llvm::module_tc_planned(&refs, &resolve, false, Some(&depths));
         crate::tests_tcgeneric::check_generic(name, &generic);
         crate::tests_tcwasm::instead(generic);
@@ -1172,13 +1211,22 @@ fn check_target_ran(
             "BARRIER_SWEEP {name}: heads {heads} barriers {barriers} forks {kinds:?} text {}",
             if same.is_ok() { "same" } else { "CHANGED" }
         );
-    } else {
+    } else if !registers {
         inspect(&mut ll);
     }
-    crate::tests_tcgeneric::expect_native(native_sse);
+    crate::tests_tcgeneric::expect_native(native_sse || registers);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return false;
     };
+    if registers {
+        for ((name, ..), p) in EXTERNS.iter().zip(&m.ptrs) {
+            match *name {
+                "tcir_jump" => unsafe { **p = jump_out as *const () as usize },
+                "tcir_leave" => unsafe { **p = leave as *const () as usize },
+                _ => {}
+            }
+        }
+    }
     let image = ctx.memory.bytes.to_vec();
     let mem = ctx.memory.base_ptr();
     let stp =
@@ -1201,7 +1249,7 @@ fn check_target_ran(
         // Match the guest ABI at a planned function start. Hooks can seed alternate entries.
         let planned = depths.contains_key(&at)
             && ll
-                .split_once(&format!("@t_{at:x}("))
+                .split_once(&format!("@{}_{at:x}(", if registers { "tr" } else { "t" }))
                 .and_then(|(_, body)| body.split_once("\n}"))
                 .is_some_and(|(body, _)| body.contains("%f0 = alloca double"));
         let hooks = &Hooks {
@@ -1252,6 +1300,7 @@ fn check_target_ran(
             WATCH.set(watch(&mut ctx));
             let mut wasm = crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads);
             STEPS.set(0);
+            LEFT.set(None);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
             }));
@@ -1294,7 +1343,12 @@ fn check_target_ran(
                 let got = unsafe { *m.spins };
                 assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
             }
-            let (kind, pc) = runtime::exit_kind::unpack(x);
+            let (kind, pc) = match (LEFT.get(), runtime::exit_kind::unpack(x)) {
+                (Some(left), _) => left,
+                // A jump out of the function, which `t_X` hands on this way.
+                (None, (ir::EXIT_UNWIND, pc)) if registers => (ir::EXIT_JUMP, pc),
+                (None, left) => left,
+            };
             let pc = match kind {
                 ir::EXIT_RET => pc,
                 ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
