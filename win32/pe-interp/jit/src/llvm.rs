@@ -25,7 +25,7 @@ use crate::ir::*;
 #[path = "llvm_indirect.rs"]
 mod indirect;
 pub use body::BodyFacts;
-pub use indirect::Indirect;
+pub use indirect::{Callbacks, Foreign, Indirect};
 
 #[path = "llvm_abi.rs"]
 mod abi;

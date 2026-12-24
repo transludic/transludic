@@ -9237,8 +9237,7 @@ fn tc_foreign_profile_callback() {
     plan.bind_foreign(
         &wrappers,
         &Default::default(),
-        &BTreeSet::new(),
-        &[SLOT].into(),
+        &[(SLOT, [llvm::Foreign::Profile(SLOT)].into())].into(),
     );
     assert!(plan.foreign_entry(SLOT));
     let (provider, _) = llvm::module_tc_linked(
@@ -9249,7 +9248,14 @@ fn tc_foreign_profile_callback() {
     );
     assert!(provider.contains("define hidden i32 @tgp_1200("));
     assert!(provider.contains("i64 %dead_return"));
-    for dead in [false, true] {
+    // The caller names its prediction by the callee or by the function that
+    // was given it (here at 0x4100). Neither is trusted.
+    for (prediction, dead) in [
+        (llvm::Foreign::Profile(SLOT), false),
+        (llvm::Foreign::Profile(SLOT), true),
+        (llvm::Foreign::Setter(0x4100), true),
+    ] {
+        let symbol = prediction.symbol();
         let callers = [install_leaf(
             &mut ctx,
             CODE,
@@ -9264,17 +9270,12 @@ fn tc_foreign_profile_callback() {
             }),
         )];
         let mut plan = llvm::Indirect::new(&callers, &[], |_| false);
-        plan.bind_foreign(
-            &callers,
-            &[(CODE, vec![SLOT])].into(),
-            &[CODE].into(),
-            &Default::default(),
-        );
+        plan.bind_foreign(&callers, &[(CODE, prediction)].into(), &Default::default());
         let (ll, _) =
             llvm::module_tc_linked(&callers[0], &[(CODE, &callers[0])].into(), &|_| None, &plan);
         let call = ll
             .lines()
-            .find(|l| l.contains("call i32 @tcipa_1200("))
+            .find(|l| l.contains(&format!("call i32 @{symbol}(")))
             .unwrap();
         assert!(
             call.ends_with(if dead { "i64 4098)" } else { "i64 -1)" }),
@@ -9286,7 +9287,7 @@ fn tc_foreign_profile_callback() {
             let mut modules = vec![&ll[..]];
             if present {
                 support += &format!(
-                    "declare hidden i32 @tgp_1200(ptr,ptr,i64)\ndefine i32 @tcipa_1200(ptr %s, ptr %m,i32 %t,i64 %n) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %s,ptr %m,i32 %t,i64 %n,ptr @tgp_1200)\n  ret i32 %r\n}}\n",
+                    "declare hidden i32 @tgp_1200(ptr,ptr,i64)\ndefine i32 @{symbol}(ptr %s, ptr %m,i32 %t,i64 %n) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %s,ptr %m,i32 %t,i64 %n,ptr @tgp_1200)\n  ret i32 %r\n}}\n",
                     owner as *const () as usize
                 );
                 modules.push(&provider);
@@ -9334,6 +9335,120 @@ fn tc_foreign_profile_callback() {
     };
     assert_eq!((ctx.depth, ret), (runtime::max_depth(), SLOT));
     assert!(diff(&out(&ctx, ret), &before, u32::MAX).is_empty());
+}
+
+/// The analysis predicts the callback of a slot that a setter fills. tc's
+/// shim compares it with the actual target: a slot that holds another
+/// function by then calls that one.
+#[test]
+fn tc_static_callback_prediction() {
+    let _serial = crate::tests_exec::serial();
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    const CALLBACK: u32 = CODE + SPAN;
+    const OTHER: u32 = CALLBACK + SPAN;
+    const SETTER: u32 = OTHER + SPAN;
+    const INIT: u32 = SETTER + SPAN;
+    static HITS: AtomicU32 = AtomicU32::new(0);
+    fn method(ctx: &mut Context, pc: u32) -> u32 {
+        interp(ctx, pc, 100).unwrap()
+    }
+    // As tc writes it (tc/src/codegen/tcir.rs), and the hits counted.
+    unsafe extern "C-unwind" fn shim(st: *mut u8, target: u32) -> u32 {
+        unsafe {
+            if target == CALLBACK && runtime::tcir::cached_leaf(st, CALLBACK, method) != 0 {
+                HITS.fetch_add(1, Relaxed);
+                return runtime::tcir::shim(st, CALLBACK, method);
+            }
+            runtime::tcir::tcir_dispatch(st, target)
+        }
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(CALLBACK, method), (OTHER, method)],
+    );
+    let regions = [
+        install_leaf(
+            &mut ctx,
+            CODE,
+            b(|a| {
+                a.mov(eax, dword_ptr(DATA))?;
+                a.call(dword_ptr(eax + 4))?;
+                a.adc(eax, ebx)?;
+                a.ret()
+            }),
+        ),
+        install_leaf(
+            &mut ctx,
+            CALLBACK,
+            b(|a| {
+                a.add(eax, 1)?;
+                a.ret()
+            }),
+        ),
+        install_leaf(
+            &mut ctx,
+            OTHER,
+            b(|a| {
+                a.sub(eax, 17)?;
+                a.ret()
+            }),
+        ),
+        install_leaf(
+            &mut ctx,
+            SETTER,
+            b(|a| {
+                a.mov(ecx, dword_ptr(esp + 8))?;
+                a.mov(dword_ptr(eax + 4), ecx)?;
+                a.ret()
+            }),
+        ),
+        install_leaf(
+            &mut ctx,
+            INIT,
+            b(|a| {
+                a.push(CALLBACK as i32)?;
+                a.push(0)?;
+                a.call(SETTER as u64)?;
+                a.add(esp, 8)?;
+                a.ret()
+            }),
+        ),
+    ];
+    let hints = llvm::Callbacks::new(&regions).sites();
+    assert_eq!(hints.values().collect::<Vec<_>>(), [&vec![CALLBACK]]);
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let shims = plan.bind_profile(&regions, &hints, |_| true);
+    let name = &shims[&vec![CALLBACK]];
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &|_| None, &plan).0;
+    assert!(ll.contains(&format!("call i32 @{name}(ptr %st, i32 %")));
+    let support = format!(
+        "{}define i32 @{name}(ptr %st, i32 %t) {{\n  %r = call i32 inttoptr (i64 {} to ptr)(ptr %st, i32 %t)\n  ret i32 %r\n}}\n",
+        stubs(&BTreeSet::new()),
+        shim as *const () as usize
+    );
+    let Some(m) = load(&ll, &support, "tc_static_callback_prediction", &[CODE]) else {
+        return;
+    };
+    // The first call of a function fills the dispatch cache.
+    for (pc, hits) in [
+        (CALLBACK, 0),
+        (CALLBACK, 1),
+        (OTHER, 0),
+        (OTHER, 0),
+        (CALLBACK, 1),
+    ] {
+        HITS.store(0, Relaxed);
+        check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
+            ctx.memory.write::<u32>(DATA, DATA + 16);
+            ctx.memory.write::<u32>(DATA + 20, pc);
+        });
+        assert_eq!(HITS.load(Relaxed), hits, "{pc:#x}");
+    }
 }
 
 #[test]

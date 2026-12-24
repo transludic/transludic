@@ -23,7 +23,10 @@ use iced_x86::{FlowControl, Mnemonic};
 use super::CodeGen;
 use super::func::{self, Func, Partition};
 use crate::layout::{Layout, LayoutModule};
-use crate::{Block, IP, front, ir, llvm, write_if_changed};
+use crate::llvm::Foreign;
+use crate::{Block, IP, Module, front, ir, llvm, write_if_changed};
+
+type ForeignPredictions = (BTreeMap<u32, Foreign>, BTreeMap<u32, BTreeSet<Foreign>>);
 
 /// The functions TC_IR / TC_IR_SKIP pick.
 #[derive(Default)]
@@ -1196,12 +1199,56 @@ impl CodeGen<'_> {
     // A DLL may call back into the executable that imported it. LLVM
     // links that callback without a circular Rust crate dependency. Only
     // the owner can verify that the predicted PC is a primary entry.
-    fn foreign_profiles(&self, part: &Partition) -> (BTreeSet<u32>, BTreeSet<u32>) {
-        let mut imports = BTreeSet::new();
-        let mut exports = BTreeSet::new();
+    // Without a profile the two modules agree on a setter's address in the
+    // layout: the DLL's exported function that keeps the callback, which the
+    // executable looks up by name. A profiled site keeps its profile.
+    // Call site -> prediction, and function here -> predictions it answers to.
+    fn foreign_predictions(
+        &self,
+        part: &Partition,
+        callbacks: &llvm::Callbacks<'_>,
+    ) -> ForeignPredictions {
+        let mut imports = BTreeMap::new();
+        let mut exports = BTreeMap::<u32, BTreeSet<Foreign>>::new();
         let Some((layout, me)) = self.layout else {
             return (imports, exports);
         };
+        let primary = |pc: u32| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
+        if layout.modules[*me].smc {
+            // Its code changes as it runs.
+        } else if *me != 0 {
+            let own = layout.modules[*me].exports.values().copied().collect();
+            for (site, setter) in callbacks.setter_sites(&own) {
+                imports.insert(site, Foreign::Setter(setter));
+            }
+        } else if let Module::Windows(m) = self.module
+            && let Some(lookup) =
+                (m.imports.iter()).find(|i| i.func == "GetProcAddress" && !i.module)
+        {
+            let named = |at: u32| {
+                let text = self.mem.bytes.get(at as usize..).unwrap_or_default();
+                let len = text.iter().take(256).position(|&b| b == 0);
+                let Some(Ok(name)) = len.map(|n| std::str::from_utf8(&text[..n])) else {
+                    return Vec::new();
+                };
+                let others = layout.modules.iter().skip(1).filter(|m| !m.smc);
+                others
+                    .filter_map(|m| m.exports.get(name).copied())
+                    .collect()
+            };
+            for (setter, given) in callbacks.looked_up(lookup.iat_addr, named) {
+                // One strong definition per symbol in the whole program: only the
+                // executable has them, for a setter with one callback.
+                if let (Some(&callback), 1) = (given.first(), given.len())
+                    && primary(callback)
+                {
+                    exports
+                        .entry(callback)
+                        .or_default()
+                        .insert(Foreign::Setter(setter));
+                }
+            }
+        }
         for (&site, targets) in &self.call_guards {
             let [pc] = targets.as_slice() else { continue };
             let (Some(from), Some(to)) = (
@@ -1214,9 +1261,12 @@ impl CodeGen<'_> {
                 continue;
             }
             if *me == from {
-                imports.insert(site);
-            } else if *me == to && part.owner.get(pc) == Some(pc) && !self.cold.contains(pc) {
-                exports.insert(*pc);
+                imports.insert(site, Foreign::Profile(*pc));
+            } else if *me == to && primary(*pc) {
+                exports
+                    .entry(*pc)
+                    .or_default()
+                    .insert(Foreign::Profile(*pc));
             }
         }
         (imports, exports)
@@ -1255,17 +1305,22 @@ impl CodeGen<'_> {
         );
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
+        // What the code itself says of an indirect call's target, and over it a profile of
+        // the program. Every target is compared at the call (below).
+        let callbacks = llvm::Callbacks::new(if dos { &[] } else { &ir.regions[..] });
+        let mut hints = callbacks.sites();
+        hints.extend(self.call_guards.iter().map(|(&at, pcs)| (at, pcs.clone())));
         let profiled = if dos {
             BTreeMap::new()
         } else {
             plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
                 .then_some(&crate::calls::X86_64);
-            plan.bind_profile(&ir.regions, &self.call_guards, available)
+            plan.bind_profile(&ir.regions, &hints, available)
         };
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
-        let (imports, exports) = self.foreign_profiles(part);
-        plan.bind_foreign(&ir.regions, &self.call_guards, &imports, &exports);
+        let (imports, exports) = self.foreign_predictions(part, &callbacks);
+        plan.bind_foreign(&ir.regions, &imports, &exports);
         for f in &part.funcs {
             let pc = f.entry;
             if !pending.contains(&pc) {
@@ -1279,8 +1334,13 @@ impl CodeGen<'_> {
                 ));
                 if plan.foreign_entry(pc) {
                     self.line(format!(
-                        "unsafe extern \"C-unwind\" {{ fn tgp_{pc:x}(st: *mut u8, mem: *mut u8, next: u64) -> u32; }}\n\
-                         #[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcipa_{pc:x}(st: *mut u8, mem: *mut u8, target: u32, next: u64) -> u32 {{ unsafe {{\n\
+                        "unsafe extern \"C-unwind\" {{ fn tgp_{pc:x}(st: *mut u8, mem: *mut u8, next: u64) -> u32; }}"
+                    ));
+                }
+                let answers = exports.get(&pc).filter(|_| plan.foreign_entry(pc));
+                for symbol in answers.into_iter().flatten().map(|f| f.symbol()) {
+                    self.line(format!(
+                        "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, mem: *mut u8, target: u32, next: u64) -> u32 {{ unsafe {{\n\
                             if target == {pc:#x} && runtime::tcir::cached_leaf(st, {pc:#x}, {name}) != 0 {{\n\
                                 return runtime::tcir::enter_profiled_dispatch(st, mem, target, next, tgp_{pc:x});\n\
                             }}\n\
