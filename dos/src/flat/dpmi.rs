@@ -7,6 +7,25 @@ use runtime::Context;
 
 use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
 
+/// Every descriptor's access byte (present, ring 3, writable data) and its flags with the
+/// limit's high four bits (4 KB granularity, 32-bit, limit FFFFFh: 4 GB).
+const ACCESS: u8 = 0xf2;
+const FLAGS_LIMIT: u8 = 0xcf;
+
+/// What lsl and lar answer for `sel` (runtime::dos::descriptor): the descriptor int 31h 000Bh
+/// gives, by the Intel SDM's definitions (vol. 2A LAR, LSL): the limit in bytes, with page
+/// granularity the raw limit << 12 | FFFh; the rights, the second dword & 00F0FF00h (the
+/// limit's bits, 16 to 19, are undefined there: 0 here).
+pub fn descriptor(sel: u16) -> Option<runtime::dos::Descriptor> {
+    state()
+        .selectors
+        .has(sel)
+        .then_some(runtime::dos::Descriptor {
+            limit: 0xffff_ffff,
+            rights: (FLAGS_LIMIT as u32 & 0xf0) << 16 | (ACCESS as u32) << 8,
+        })
+}
+
 /// LDT selectors handed out by DPMI (0000h, 0002h, 000Ah, 0100h) and int 21h 48h, from 0x200 up
 /// to the runtime's 8192 descriptors; freed ones are reused. DOS/4GW's fixed selectors (PSP,
 /// environment, flat code and data) are never handed out or freed.
@@ -43,6 +62,11 @@ impl Selectors {
 
     fn sel(index: usize) -> u16 {
         (index as u16) << 3 | 7 // LDT, ring 3
+    }
+
+    /// Whether `sel` has a descriptor: a fixed one, or one handed out.
+    pub fn has(&self, sel: u16) -> bool {
+        self.used.get((sel >> 3) as usize).is_some_and(|&u| u)
     }
 
     /// `n` consecutive selectors (the lowest free run): the first, or None if none are left.
@@ -874,8 +898,8 @@ pub fn int31(ctx: &mut Context) {
             m.write::<u16>(at, 0xffff);
             m.write::<u16>(at + 2, base as u16);
             m.write::<u8>(at + 4, (base >> 16) as u8);
-            m.write::<u8>(at + 5, 0xf2);
-            m.write::<u8>(at + 6, 0xcf);
+            m.write::<u8>(at + 5, ACCESS);
+            m.write::<u8>(at + 6, FLAGS_LIMIT);
             m.write::<u8>(at + 7, (base >> 24) as u8);
         }
         // Set descriptor from es:edi.

@@ -15,6 +15,17 @@ pub struct Hooks {
     pub port_in: fn(&mut Context, u16, usize) -> u32,
     /// `out` of 8, 16 or 32 bits.
     pub port_out: fn(&mut Context, u16, usize, u32),
+    /// `descriptor` below, for a selector that isn't null.
+    pub descriptor: fn(u16) -> Option<Descriptor>,
+}
+
+/// What lsl and lar answer for a selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    /// The offset of the segment's last byte.
+    pub limit: u32,
+    /// The descriptor's second dword, the bits lar loads (00F0FF00h).
+    pub rights: u32,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -45,6 +56,15 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
 #[inline(never)]
 pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     (hooks().port_out)(ctx, port, size, value)
+}
+
+/// The descriptor of `selector` in the extender's tables; None where there is none, and for the
+/// null selectors (0 to 3).
+pub fn descriptor(selector: u16) -> Option<Descriptor> {
+    if selector & !3 == 0 {
+        return None;
+    }
+    (hooks().descriptor)(selector)
 }
 
 /// Base addresses of the descriptor table's selectors (index = selector >> 3): the DOS

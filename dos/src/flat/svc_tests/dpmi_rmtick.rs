@@ -22,6 +22,7 @@ fn setup() -> Context {
         int: crate::flat::interrupt,
         port_in: crate::flat::hw::port_in,
         port_out: crate::flat::hw::port_out,
+        descriptor: crate::flat::dpmi::descriptor,
     });
     crate::flat::setup_bios(&mut c.memory);
     c.memory.bytes[LIN as usize..LIN as usize + CODE.len()].copy_from_slice(CODE);

@@ -592,6 +592,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         int: interrupt,
         port_in: hw::port_in,
         port_out: hw::port_out,
+        descriptor: dpmi::descriptor,
     });
     runtime::set_divide_error_hook(exc::divide_error);
 

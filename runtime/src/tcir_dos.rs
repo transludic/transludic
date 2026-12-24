@@ -23,12 +23,51 @@ pub const STI: u32 = 8;
 pub const IF_BIT: u32 = 9;
 /// popf and popfd at address b: the interrupt flag is a's bit 9.
 pub const SET_IF: u32 = 10;
+/// lar and lsl for selector a (dos::descriptor): the rights, 0 where there is no descriptor
+/// (no descriptor's rights are 0), and the limit, 0 there.
+pub const LAR: u32 = 11;
+pub const LSL: u32 = 12;
+/// From here up, by `STOPS`' index: the system instruction at address a, in function b, which
+/// no program can run here. Doesn't return.
+pub const STOP: u32 = 0x100;
+
+/// The system instructions a flat DOS program stops at, each with what a ring 3 program under
+/// a DPMI host gets there. The compiled code reports and stops: no interpreter has an arm for
+/// them either.
+pub const STOPS: &[(&str, &str)] = &[
+    // Intel SDM vol. 2A MOV (Move to/from Control Registers), vol. 2A MOV (Debug Registers):
+    // #GP(0) if the current privilege level is not 0. Our DPMI host's selectors are ring 3's
+    // (dos dpmi.rs), as a DPMI host with protection gives its clients, so this faults there.
+    ("mov to or from a control, debug or test register", FAULTS),
+    // The same #GP(0) (Intel SDM vol. 2A CLTS, HLT, INVD, INVLPG, LGDT/LIDT, LLDT, LMSW, LTR,
+    // vol. 2B WBINVD).
+    ("clts", FAULTS),
+    ("invd", FAULTS),
+    ("wbinvd", FAULTS),
+    ("invlpg", FAULTS),
+    ("lgdt", FAULTS),
+    ("lidt", FAULTS),
+    ("lldt", FAULTS),
+    ("lmsw", FAULTS),
+    ("ltr", FAULTS),
+    // These don't fault at ring 3 (Intel SDM vol. 2B SGDT, SIDT, SLDT, STR, without
+    // CR4.UMIP, newer than any DOS program): they store the host's tables, which don't exist
+    // here.
+    ("sgdt", TABLES),
+    ("sidt", TABLES),
+    ("sldt", TABLES),
+    ("str", TABLES),
+];
+const FAULTS: &str = "a general protection fault outside ring 0";
+const TABLES: &str = "it stores the address of a system table that doesn't exist here";
 
 pub const STR_OUT: u32 = 1;
 pub const STR_WORD: u32 = 2;
 pub const STR_REP: u32 = 4;
 /// 16-bit addressing (a 67h prefix): si or di, and cx.
 pub const STR_ADDR16: u32 = 8;
+/// Doublewords (insd, outsd).
+pub const STR_DWORD: u32 = 16;
 pub const STR_SEG: u32 = 8;
 
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
@@ -57,16 +96,39 @@ mod entry {
             STI => dos::set_if(true),
             IF_BIT => return dos::if_bit(),
             SET_IF => dos::set_if_at(a & 0x200 != 0, b),
+            LAR => return dos::descriptor(a as u16).map_or(0, |d| d.rights),
+            LSL => return dos::descriptor(a as u16).map_or(0, |d| d.limit),
+            _ if id >= STOP => stop(id - STOP, a, b),
             _ => unreachable!("tcir_dos: unknown operation {id}"),
         }
         0
+    }
+
+    /// A system instruction (`STOPS`): the log and the failure report name it, its address and
+    /// its function.
+    #[cold]
+    fn stop(which: u32, at: u32, func: u32) -> ! {
+        let (name, why) = STOPS
+            .get(which as usize)
+            .copied()
+            .unwrap_or(("a system instruction", ""));
+        let what = format!("dos: {name} at {at:#x} in function {func:#x}: {why}");
+        log::error!("{what}");
+        crate::note_failure("dos-system-instruction", at);
+        panic!("{what}");
     }
 
     /// One element of ins or outs (Intel SDM vol. 2A INS, vol. 2B OUTS): between dx's port and
     /// es:edi or seg:esi, then the register on by its size, down with DF set.
     fn string_io(ctx: &mut Context, how: u32) {
         let short = how & STR_ADDR16 != 0;
-        let n: u32 = if how & STR_WORD != 0 { 2 } else { 1 };
+        let n: u32 = if how & STR_DWORD != 0 {
+            4
+        } else if how & STR_WORD != 0 {
+            2
+        } else {
+            1
+        };
         let port = ctx.cpu.regs.edx as u16;
         let out = how & STR_OUT != 0;
         let full = if out {
@@ -77,19 +139,19 @@ mod entry {
         let off = if short { full & 0xffff } else { full };
         if out {
             let at = ctx.addr(ctx.get_sreg((how >> STR_SEG) as u8), off);
-            let v = if n == 2 {
-                ctx.memory.read::<u16>(at) as u32
-            } else {
-                ctx.memory.read::<u8>(at) as u32
+            let v = match n {
+                4 => ctx.memory.read::<u32>(at),
+                2 => ctx.memory.read::<u16>(at) as u32,
+                _ => ctx.memory.read::<u8>(at) as u32,
             };
             dos::port_out(ctx, port, 8 * n as usize, v);
         } else {
             let v = dos::port_in(ctx, port, 8 * n as usize);
             let at = ctx.addr(ctx.cpu.regs.es, off);
-            if n == 2 {
-                ctx.memory.write::<u16>(at, v as u16);
-            } else {
-                ctx.memory.write::<u8>(at, v as u8);
+            match n {
+                4 => ctx.memory.write::<u32>(at, v),
+                2 => ctx.memory.write::<u16>(at, v as u16),
+                _ => ctx.memory.write::<u8>(at, v as u8),
             }
         }
         let next = if ctx.cpu.flags.contains(Flags::DF) {
