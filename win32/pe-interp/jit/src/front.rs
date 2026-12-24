@@ -177,6 +177,10 @@ pub struct Formed {
     /// (`Formed::need`), as no compiler's code hands flags there: Rust mode's rule. None (the
     /// JIT, DOS programs): every way out reads all of them.
     call_reads: Option<HashSet<u32>>,
+    /// With `call_reads`: a caller of the function reads the flags after its call (tc
+    /// func::flag_modes' `ret`), so its returns hand them back. Else a return reads none:
+    /// llvm.rs stores no flags at one (callflags.rs' marks, which tc checks are among these).
+    returns_flags: bool,
 }
 
 /// Code bytes that must be as they were when the code was compiled: the `size` (1, 2 or 4) at
@@ -229,8 +233,9 @@ impl Formed {
 
     /// tc, a Windows image: the direct callees that read the flags a call hands them
     /// (`call_reads`).
-    pub fn with_call_reads(mut self, reads: HashSet<u32>) -> Self {
+    pub fn with_call_reads(mut self, reads: HashSet<u32>, returns_flags: bool) -> Self {
         self.call_reads = Some(reads);
+        self.returns_flags = returns_flags;
         self
     }
 
@@ -249,6 +254,8 @@ impl Formed {
             End::CallInd => 0,
             End::Call if reads.contains(&l.near_branch32()) => TRACKED,
             End::Call => 0,
+            // An iretd's flags are the runtime's to restore.
+            End::Ret if !self.returns_flags && l.code() != Code::Iretd => 0,
             // A table's other addresses: none of its targets, so no code that reads what
             // the compare before the table left (Rust mode follows only the table's known
             // targets). A target another chunk or function has still reads them.
@@ -474,6 +481,7 @@ pub fn form(
         patched: HashMap::new(),
         checks: HashMap::new(),
         call_reads: None,
+        returns_flags: true,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -726,9 +734,14 @@ impl Formed {
                     }
                 }
             }
-            (End::Ret, Some(_)) | (End::JmpInd, Some(_)) if b.end == End::Ret || b.frame != 0 => {
-                // A mismatched return address (or a declined Op::Ext) leaves.
-                add(None, false);
+            (End::Ret, Some(l)) | (End::JmpInd, Some(l)) if b.end == End::Ret || b.frame != 0 => {
+                // A mismatched return address (or a declined Op::Ext) leaves; out of the
+                // function itself, a return reads what its callers do (`need`).
+                if b.frame == 0 {
+                    out |= self.need(b.end, l);
+                } else {
+                    add(None, false);
+                }
                 if let Some(s) = self.continuation(b.frame) {
                     add(Some(s), false);
                 }
@@ -1671,7 +1684,12 @@ impl Fe<'_> {
                     let tg = self.target(pc, cf, EXIT_RET, at, n);
                     self.emit(Op::BrIf(same, tg));
                 }
-                let x = self.exit(EXIT_RET, at, n, t, frame, 0);
+                let need = if frame == 0 {
+                    self.f.need(end, i)
+                } else {
+                    TRACKED
+                };
+                let x = self.exit_reading(need, EXIT_RET, at, n, t, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::JmpInd if frame != 0 => {
@@ -7606,6 +7624,7 @@ pub mod tcfn {
             patched: HashMap::new(),
             checks: HashMap::new(),
             call_reads: None,
+            returns_flags: true,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),

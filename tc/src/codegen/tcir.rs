@@ -838,7 +838,11 @@ impl CodeGen<'_> {
             .with_checks(checks.clone())
             .with_count(super::func::count_on());
         let formed = match &self.ir_call_flags {
-            Some((entry, _)) => formed.with_call_reads(entry.iter().copied().collect()),
+            Some((entry, ret)) => {
+                let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+                let returns = ret.contains(&f.entry) || ret.contains(&owner);
+                formed.with_call_reads(entry.iter().copied().collect(), returns)
+            }
             None => formed,
         };
         let formed = match siblings {

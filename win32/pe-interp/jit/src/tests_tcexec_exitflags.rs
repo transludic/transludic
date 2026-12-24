@@ -10,13 +10,14 @@ use crate::tests_tcexec_rep::optimized;
 use crate::{front, ir, llvm};
 
 /// The optimized module of the function in `code` at CODE, its blocks starting at `leaders`
-/// too, with the jump table `jumps` and the callees that read flags `reads` (None: as the JIT
-/// and DOS programs, every way out reads all).
+/// too, with the jump table `jumps`, the callees that read flags `reads` (None: as the JIT and
+/// DOS programs, every way out reads all) and whether a caller reads the flags it returns.
 fn module(
     code: &[u8],
     leaders: &[u32],
     jumps: &[(u32, Vec<u32>)],
     reads: Option<&[u32]>,
+    returns: bool,
     name: &str,
 ) -> Option<String> {
     let blocks = blocks_of(code, CODE, leaders);
@@ -25,7 +26,7 @@ fn module(
         .unwrap()
         .with_jumps(jumps.iter().cloned().collect());
     let f = match reads {
-        Some(r) => f.with_call_reads(r.iter().copied().collect::<HashSet<u32>>()),
+        Some(r) => f.with_call_reads(r.iter().copied().collect::<HashSet<u32>>(), returns),
         None => f,
     };
     let r = front::tcfn::lower(&f).0;
@@ -67,7 +68,7 @@ fn tc_flags_at_calls() {
             true,
         ),
     ] {
-        let Some(ll) = module(code, &[CODE + next], &[], reads, "tc_flags_at_calls") else {
+        let Some(ll) = module(code, &[CODE + next], &[], reads, false, "tc_flags_at_calls") else {
             return;
         };
         assert_eq!(builds_word(&ll), built, "{what}:\n{ll}");
@@ -96,7 +97,30 @@ fn tc_flags_at_a_jump_table() {
         ),
     ] {
         let jumps = [(CODE + 5, table)];
-        let Some(ll) = module(&code, &arms, &jumps, reads, "tc_flags_at_a_jump_table") else {
+        let Some(ll) = module(
+            &code,
+            &arms,
+            &jumps,
+            reads,
+            false,
+            "tc_flags_at_a_jump_table",
+        ) else {
+            return;
+        };
+        assert_eq!(builds_word(&ll), built, "{what}:\n{ll}");
+    }
+}
+
+/// `sub eax, ebx; ret`: the return hands the flags back only when a caller reads them.
+#[test]
+fn tc_flags_at_a_return() {
+    let code = [0x29, 0xd8, 0xc3];
+    for (what, reads, returns, built) in [
+        ("the JIT's rule", None, false, true),
+        ("a caller reads them", Some(&[][..]), true, true),
+        ("no caller reads them", Some(&[][..]), false, false),
+    ] {
+        let Some(ll) = module(&code, &[], &[], reads, returns, "tc_flags_at_a_return") else {
             return;
         };
         assert_eq!(builds_word(&ll), built, "{what}:\n{ll}");
