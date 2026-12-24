@@ -621,7 +621,9 @@ pub(super) fn tc_supported_dos(m: Mnemonic) -> bool {
                 | Outsb
                 | Outsd
                 | Outsw
+                | Popa
                 | Popf
+                | Pusha
                 | Pushf
                 | Sgdt
                 | Sidt

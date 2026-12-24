@@ -163,6 +163,7 @@ pub(super) fn refused(i: &Instruction) -> Option<&'static str> {
         _ if (0..i.op_count()).any(string) => return Some("16-bit string addressing"),
         Push if i.stack_pointer_increment() == -2 => return None,
         Pop if i.stack_pointer_increment() == 2 => return None,
+        Pusha | Popa => return None,
         Xlatb if !(i.has_rep_prefix() || i.has_repne_prefix()) => return None,
         _ => {}
     }
@@ -184,6 +185,18 @@ pub(super) fn flag_use(i: &Instruction) -> Option<(u32, u32)> {
         _ => None,
     }
 }
+
+/// pushaw's order, first pushed first.
+const PUSHAW: [Register; 8] = [
+    Register::AX,
+    Register::CX,
+    Register::DX,
+    Register::BX,
+    Register::SP,
+    Register::BP,
+    Register::SI,
+    Register::DI,
+];
 
 /// The addressing size of a memory operand is 16 bits.
 fn short_address(i: &Instruction) -> bool {
@@ -312,6 +325,28 @@ impl Fe<'_> {
                         self.set_sreg(i.op0_register(), v)
                     }
                     _ => self.set_reg(i.op0_register(), v),
+                }
+            }
+            // pushaw: ax, cx, dx, bx, the sp it started with, bp, si, di (Intel SDM vol. 2B
+            // PUSHA/PUSHAD), on esp.
+            Pusha => {
+                let sp = self.get_reg(Register::SP);
+                for r in PUSHAW {
+                    let v = if r == Register::SP {
+                        sp
+                    } else {
+                        self.get_reg(r)
+                    };
+                    self.push(2, v);
+                }
+            }
+            // The reverse; sp's word is skipped, the registers' upper halves stay.
+            Popa => {
+                for r in PUSHAW.into_iter().rev() {
+                    let v = self.pop(2);
+                    if r != Register::SP {
+                        self.set_reg(r, v);
+                    }
                 }
             }
             Lea if short_address(i) || i.op0_register().size() == 2 => {

@@ -229,6 +229,7 @@ const EBX: usize = 3;
 const ESI: usize = 4;
 const EDI: usize = 5;
 const ESP: usize = 6;
+const EBP: usize = 7;
 
 type Oracle<'a> = &'a dyn Fn(&str, usize, &Pre, &End) -> Vec<String>;
 
@@ -671,6 +672,52 @@ fn tc_dos_smsw() {
                 0x5a5a_0000 | pe_mp_et_ne,
             );
             want(&mut bad, "ZF", e.mem(DATA + 0x40, 1), 1);
+            bad
+        },
+    );
+}
+
+/// pushaw and popaw (Intel SDM vol. 2B PUSHA/PUSHAD, POPA/POPAD): eight words on esp, sp as it
+/// was before the first; popaw skips sp's word and keeps the registers' upper halves.
+#[test]
+fn tc_dos_pushaw_popaw() {
+    if !alone("tc_dos_pushaw_popaw") {
+        return;
+    }
+    let body = case("pushaw; popaw", |a| {
+        a.db(&[0x66, 0x60])?;
+        for k in 0..4 {
+            a.pop(dword_ptr(esi + 0x40 + 4 * k))?;
+        }
+        for k in (0..4).rev() {
+            a.push(dword_ptr(esi + 0x80 + 4 * k))?;
+        }
+        a.db(&[0x66, 0x61])?;
+        a.ret()
+    });
+    // di, si, bp, sp, bx, dx, cx, ax: the words from the lowest address up, as `Pre::regs`.
+    const ORDER: [usize; 8] = [EDI, ESI, EBP, ESP, EBX, EDX, ECX, EAX];
+    let word = |k: usize, n: usize| 0x8001 + 0x0911 * n as u32 + 0x0101 * k as u32;
+    run(
+        "tc_dos_pushaw_popaw",
+        true,
+        one(body),
+        |k, ctx| {
+            for n in 0..8 {
+                let at = DATA + 0x80 + 2 * n as u32;
+                ctx.memory.write::<u16>(at, word(k, n) as u16);
+            }
+        },
+        &|_, k, p, e| {
+            let mut bad = Vec::new();
+            for (n, r) in ORDER.into_iter().enumerate() {
+                let old = p.regs[r];
+                let pushed = e.mem(DATA + 0x40 + 2 * n as u32, 2);
+                want(&mut bad, &format!("pushed {n}"), pushed, old & 0xffff);
+                let new = old & 0xffff_0000 | word(k, n) & 0xffff;
+                let new = if r == ESP { STACK + 4 } else { new };
+                want(&mut bad, &format!("register {r}"), e.out.regs[r], new);
+            }
             bad
         },
     );
