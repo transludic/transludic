@@ -238,16 +238,19 @@ done:
             .arg(&bc));
         assert!(asm.contains(".functype"), "{asm}");
         let count = |list: &str| list.split(',').filter(|t| !t.trim().is_empty()).count();
-        let mut frame = 0;
+        // llc lists a function's type twice: with the file's symbols, and under its label,
+        // where the function begins (the one counted).
+        let (mut frame, mut begun) = (0, false);
         for line in asm.lines().map(str::trim) {
             if let Some(ty) = line.strip_prefix(".functype") {
-                if ty.trim_start().starts_with("t_") {
+                if begun {
                     let params = ty.split_once('(').unwrap().1.split_once(')').unwrap().0;
                     frame += count(params);
                 }
             } else if let Some(locals) = line.strip_prefix(".local") {
                 frame += count(locals);
             }
+            begun = line.starts_with("t_") && line.split('#').next().unwrap().trim().ends_with(':');
         }
         frame as u32
     };
