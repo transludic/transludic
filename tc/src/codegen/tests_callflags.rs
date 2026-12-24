@@ -77,7 +77,7 @@ fn marks_with(
     }
     let image: Vec<u8> = code.iter().flat_map(|f| f.0.to_le_bytes()).collect();
     let exports: Vec<u32> = code.iter().map(|f| f.0).collect();
-    let mut marks = callflags::marks(&ir, &part, &blocks, &image, &exports)?;
+    let mut marks = callflags::marks(&ir, &part, &blocks, &image, &exports, &HashMap::new())?;
     if let super::flaglive::CallFlags::Readers { entry, ret } =
         super::func::flag_modes(&part, &blocks, &Default::default())
     {

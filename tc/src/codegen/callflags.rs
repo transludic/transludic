@@ -51,8 +51,9 @@ pub(super) fn marks(
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
+    slots: &HashMap<u32, u32>,
 ) -> Result<Marks, String> {
-    let told = Told::new(ir, part, blocks, image, exports);
+    let told = Told::new(ir, part, blocks, image, exports, slots);
     // The context a divide error's handler gets is no reader: natively it holds the callee's
     // flags too, and nothing looks at them.
     let options = facts::Options {
