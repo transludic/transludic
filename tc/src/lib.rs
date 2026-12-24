@@ -61,6 +61,10 @@ pub struct WindowsModule {
     pub image_base: u32,
     pub entry_point: u32,
     pub code_memory: std::ops::Range<u32>,
+    /// The sections inside `code_memory` that have neither the CODE nor the EXECUTE flag.
+    /// `code_memory` runs from the first section that has one of them to the last, so data
+    /// sections that lie between two code sections are inside it (Module::is_code).
+    pub data_in_code: Vec<std::ops::Range<u32>>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
     pub vtables: Vec<(String, u32)>,
@@ -192,6 +196,25 @@ impl Module {
             Module::DOS(m) => m.code_memory.clone(),
             Module::Windows(m) => m.code_memory.clone(),
         }
+    }
+
+    /// Whether `addr` is in a data section that lies inside the code range
+    /// (WindowsModule::data_in_code).
+    pub fn in_data_section(&self, addr: u32) -> bool {
+        match self {
+            Module::DOS(_) => false,
+            Module::Windows(m) => m.data_in_code.iter().any(|r| r.contains(&addr)),
+        }
+    }
+
+    /// Whether an address that a scan found (an immediate, a word in memory, a relocated
+    /// pointer, a table's entry) may be code: it is in the code range and in no data section
+    /// there. The strings and constants of a data section between two code sections decode
+    /// as instructions as readily as code does (deusex-web issue 2997). What a call, a jump,
+    /// an export or an entry point leads to is decoded wherever it is, since some old
+    /// programs run code from their data sections: discovery asks this of scan hits only.
+    pub fn is_code(&self, addr: u32) -> bool {
+        self.code_memory().contains(&addr) && !self.in_data_section(addr)
     }
 }
 

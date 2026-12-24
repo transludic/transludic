@@ -39,10 +39,9 @@ impl<'a> Traverse<'a> {
     /// to the interpreter: info. The others are no case (slot 0 of a table the code indexes
     /// from 1, as MSVC's memcpy does, or a table the program fills as it runs): debug.
     fn log_skipped(&self, table: u32, skipped: &[(usize, u32)]) {
-        let code = self.module.code_memory();
         let (in_code, other): (Vec<_>, Vec<_>) = skipped
             .iter()
-            .partition(|(_, target)| code.contains(target));
+            .partition(|(_, target)| self.module.is_code(*target));
         let list = |entries: &[&(usize, u32)]| {
             let some: Vec<String> = entries
                 .iter()

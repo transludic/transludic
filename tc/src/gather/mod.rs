@@ -10,6 +10,8 @@ mod report;
 mod tables;
 mod taken;
 #[cfg(test)]
+mod tests_code_sections;
+#[cfg(test)]
 mod tests_continuations;
 #[cfg(test)]
 mod tests_jump_table;
@@ -79,6 +81,7 @@ impl Gather {
             traverse.stops = stops;
             traverse.discover();
         }
+        traverse.warn_code_in_data_sections();
         traverse.report_coverage();
         let taken = traverse.taken();
         let entries = std::mem::take(&mut traverse.imm_entries);
@@ -349,8 +352,8 @@ impl<'a> Traverse<'a> {
         self.drain();
         // Code addresses that flow through registers and memory to a call, an argument or a
         // store (constflow.rs).
-        let code = self.module.code_memory();
-        let is_code = |a: u32| code.contains(&a);
+        let module = self.module;
+        let is_code = |a: u32| module.is_code(a);
         let is_iat = |a: u32| self.iat_refs.contains_key(&a);
         let entries: HashSet<u32> = self.table_targets.values().flatten().copied().collect();
         let mut flow = constflow::flows(&self.blocks, &entries, &is_code, &is_iat);
@@ -427,7 +430,6 @@ impl<'a> Traverse<'a> {
         let mut refs = std::mem::take(&mut self.table_refs);
         refs.sort_unstable();
         refs.dedup();
-        let code = self.module.code_memory();
         let mut out = Vec::new();
         let mut tables = 0;
         for (x, stored) in refs {
@@ -439,7 +441,7 @@ impl<'a> Traverse<'a> {
             let mut a = x;
             while words.len() < 4096 && self.in_data(a) && self.in_data(a + 3) {
                 let w = self.mem.read::<u32>(a);
-                if !code.contains(&w) || looks_constant(w) || !self.looks_like_code(w) {
+                if !self.module.is_code(w) || looks_constant(w) || !self.looks_like_code(w) {
                     break;
                 }
                 words.push(w);
@@ -459,10 +461,10 @@ impl<'a> Traverse<'a> {
         out
     }
 
-    /// Whether `addr` is in a mapping of the module other than its code (and the null page).
+    /// Whether `addr` is in a mapping of the module other than its code (and the null page):
+    /// a data section between two code sections is one (Module::is_code).
     pub(super) fn in_data(&self, addr: u32) -> bool {
-        let code = self.module.code_memory();
-        !code.contains(&addr)
+        !self.module.is_code(addr)
             && self
                 .mem
                 .mappings
@@ -630,7 +632,7 @@ impl<'a> Traverse<'a> {
 
     /// looks_like_code's other tests: not text, and decodes as instructions.
     fn decodes_like_code(&self, addr: u32) -> bool {
-        if !self.module.code_memory().contains(&addr) {
+        if !self.module.is_code(addr) {
             return false;
         }
         let data = self.mem.slice_all(addr);
@@ -695,7 +697,7 @@ impl<'a> Traverse<'a> {
             for ofs in 0..data.len().saturating_sub(4) {
                 let value =
                     u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
-                if code.contains(&value) {
+                if self.module.is_code(value) {
                     found.push((mapping.addr + ofs as u32, value));
                 }
             }
@@ -704,6 +706,35 @@ impl<'a> Traverse<'a> {
             self.taken.store(at, value);
             self.queue.add_candidate(value);
         }
+    }
+
+    /// The blocks decoded in a data section inside the code range (Module::in_data_section).
+    /// No scan's hit is taken for code there, so a call, a jump, an export or an entry point
+    /// led to each, or the code before it ran on into it.
+    fn code_in_data_sections(&self) -> Vec<u32> {
+        self.blocks
+            .iter()
+            .filter(|(at, block)| {
+                matches!(block.ty, BlockType::Instrs(_)) && self.module.in_data_section(**at)
+            })
+            .map(|(&at, _)| at)
+            .collect()
+    }
+
+    /// Say so when code was decoded in a data section: unusual enough to be a mistake of the
+    /// program's headers or of discovery (issue 2997).
+    fn warn_code_in_data_sections(&self) {
+        let at = self.code_in_data_sections();
+        if at.is_empty() {
+            return;
+        }
+        let some: Vec<String> = at.iter().take(8).map(|a| format!("{a:08x}")).collect();
+        log::warn!(
+            "{} blocks of code are in a section without the CODE or EXECUTE flag, kept since a \
+             call, a jump, an export or an entry point leads there ({})",
+            at.len(),
+            some.join(", ")
+        );
     }
 
     /// Search uncovered code ranges for `push ebp; mov ebp, esp` function
