@@ -318,6 +318,7 @@ impl CodeGen<'_> {
         part: &Partition,
         blocks: &HashMap<u32, Block>,
     ) -> bool {
+        let _at = tcir::At("lowering", f.entry);
         // What the 32-bit pipeline leaves to Rust mode: what TC_IR doesn't pick, what
         // TC_IR_SKIP lists, and tc's cold functions (TC_KEEP_FUNCS).
         let cold = self.cur_cold.get().then_some("cold function");
@@ -376,6 +377,7 @@ impl CodeGen<'_> {
         for f in &long.funcs {
             // For any target, and where it differs the x86-64 one (tcir_build.rs
             // module_sources picks), as tcir.rs writes them.
+            let _at = tcir::At("writing", f.entry);
             let one = std::slice::from_ref(f);
             let (ll, owners) = llvm_long::module(one, false);
             called.extend(owners);

@@ -903,5 +903,5 @@ pub fn module(funcs: &[Func], native: bool) -> (String, BTreeSet<u32>) {
     if !shared.defs.is_empty() {
         s.push_str("!0 = !{!\"branch_weights\", i32 1, i32 2000}\n");
     }
-    (s, owners)
+    (crate::llvm::check::module(s), owners)
 }
