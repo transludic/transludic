@@ -462,6 +462,15 @@ fn note_entry(ctx: &Context, pc: u32) {
 
 // ---- Translation gaps.
 
+/// The 16 bytes at `pc`, as hex, for a report.
+fn code_bytes(ctx: &Context, pc: u32) -> String {
+    let at = crate::memory::fold(pc) as usize;
+    let end = ctx.memory.bytes.len().min(at.saturating_add(16));
+    let bytes = ctx.memory.bytes.get(at..end).unwrap_or_default();
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    hex.join(" ")
+}
+
 /// Where tc met an instruction it couldn't translate (an operand form or instruction the code
 /// generators don't handle, typically in data decoded as code), its translation calls this
 /// with the instruction's address and tc's description instead of panicking: the interpreter
@@ -481,7 +490,10 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     // run's own entry report would call it "image": this one is the gap's.
     SEEN.with(|s| s.borrow_mut().insert(pc));
     if first {
-        log::warn!("translation gap at {pc:#x} ({what}): interpreting");
+        log::warn!(
+            "translation gap at {pc:#x} ({what}; bytes {}): interpreting",
+            code_bytes(ctx, pc)
+        );
         let p = REPORT.load(Ordering::Relaxed);
         if !p.is_null() {
             let f: ReportFn = unsafe { std::mem::transmute(p) };
@@ -493,8 +505,9 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     }
     crate::note_failure("translation-gap", pc);
     panic!(
-        "translation gap at {pc:#x}: {what} (tc couldn't translate it, and the interpreter \
-         fallback can't run it here)"
+        "translation gap at {pc:#x}: {what}; bytes {} (tc couldn't translate it, and the \
+         interpreter fallback can't run it here)",
+        code_bytes(ctx, pc)
     );
 }
 

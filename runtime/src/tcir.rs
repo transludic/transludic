@@ -359,14 +359,7 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
         EXIT_GAP => gap(ctx, pc, "tc IR: a trap or divide error at a block's start"),
         // Code the program rewrote: the bytes there aren't the compiled ones (jit
         // ir::EXIT_GUARD), as at Rust mode's smc sites.
-        EXIT_GUARD => {
-            crate::ircount::guard();
-            gap(
-                ctx,
-                pc,
-                "smc: instruction bytes rewritten to ones tc didn't translate",
-            )
-        }
+        EXIT_GUARD => crate::smc_miss::run(ctx, pc),
         _ => panic!("tcir: function {func:#x}: exit kind {kind} at {pc:#x}"),
     }
 }
@@ -377,7 +370,7 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
 /// would see a return elsewhere.)
 #[cold]
 #[inline(never)]
-fn gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
+pub(crate) fn gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     let depth = ctx.depth;
     ctx.depth = depth.min(crate::interrupt::max_depth().saturating_sub(1));
     let ret = crate::translation_gap(ctx, pc, what);

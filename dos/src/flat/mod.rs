@@ -518,6 +518,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
+    // THESEUS_IRCOUNT=<path>: executed guest instructions by how they ran, and the sites of
+    // rewritten code the interpreter ran, written there at exit (runtime ircount.rs).
+    if let Ok(path) = envvar::var("THESEUS_IRCOUNT") {
+        runtime::ircount::init(&path);
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()

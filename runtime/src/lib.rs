@@ -26,6 +26,7 @@ mod ops;
 mod rcp_tables;
 mod registers;
 mod segofs;
+mod smc_miss;
 mod sse;
 /// tc IR mode's glue. Its compiled functions add guest addresses to `mem` unfolded, so it isn't
 /// built with `guest-fold` (an IR-mode crate then fails to compile instead of running unfolded),
