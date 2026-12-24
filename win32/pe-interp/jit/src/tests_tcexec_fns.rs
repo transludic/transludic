@@ -542,9 +542,8 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_stride
     );
     s += &format!(
-        "@tcir_x87_pc_force = global i16 {}\n@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
-        runtime::x87_pc_force(),
-        runtime::tcir::tcir_depth_off
+        "@tcir_x87_pc_force = global i16 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        runtime::x87_pc_force()
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
         let decl: Vec<String> = params
@@ -1036,7 +1035,7 @@ pub(crate) fn check_target(
                 let got = unsafe { *m.spins };
                 assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
             }
-            let (kind, pc) = ((x >> 32) as u32, x as u32);
+            let (kind, pc) = runtime::exit_kind::unpack(x);
             let pc = match kind {
                 ir::EXIT_RET => pc,
                 ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
@@ -10349,10 +10348,9 @@ fn tc_linked_primary() {
     callee.split = true;
     assert!(emit(&callee).contains("call i32 @tcc_1200("));
     let mut support = stubs(&BTreeSet::new());
-    support += r#"define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {
-  %off = load i64, ptr @tcir_depth_off
-  %dp = getelementptr i8, ptr %st, i64 %off
-  %d = load i32, ptr %dp
+    support += "define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {\n";
+    support += &llvm::depth_slot("%dp");
+    support += r#"  %d = load i32, ptr %dp
   store i32 %d, ptr %st
   %fp = getelementptr i8, ptr %st, i64 52
   %flags = load i32, ptr %fp
@@ -11722,14 +11720,17 @@ fn check_inline_stack_arguments(retry: bool, check_result: bool) {
     // Run the inner callee in the interpreter via the ordinary direct
     // entry, retaining both caller-side depth checks in the generated IR.
     let stubs = stubs(&[INNER].into())
-        + r#"
-define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
+        + &format!(
+            r#"
+define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {{
   %ret = call i32 @tcc_1400(ptr %st, i32 %pc)
   %wide = zext i32 %ret to i64
-  %r = or i64 %wide, 17179869184
+  %r = or i64 %wide, {}
   ret i64 %r
-}
-"#;
+}}
+"#,
+            (crate::ir::EXIT_RET as u64) << 32
+        );
     let Some(m) = load(&ll, &stubs, "tc_inline_stack_arguments", &[CODE]) else {
         return;
     };
@@ -11846,11 +11847,9 @@ fn tc_inline_callback_wrapper() {
     // the dispatched target, with the same limit as translated calls.
     let dispatch = stubs(&Default::default())
         .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
-        + r#"
+        + &r#"
 define i32 @tcir_dispatch(ptr %st, i32 %e) {
-  %off = load i64, ptr @tcir_depth_off
-  %p = getelementptr i8, ptr %st, i64 %off
-  %depth = load i32, ptr %p
+DEPTH_SLOT  %depth = load i32, ptr %p
   store i32 %depth, ptr @tcx_spins
   %limit = load i32, ptr @tcx_limit
   %blocked = icmp uge i32 %depth, %limit
@@ -11861,7 +11860,8 @@ run:
   %pc = call i32 @cb_interpret(ptr %st, i32 %e)
   ret i32 %pc
 }
-"#;
+"#
+        .replace("DEPTH_SLOT", &llvm::depth_slot("%p"));
     let Some(m) = load(&ll, &dispatch, "tc_inline_callback_wrapper", &[CODE]) else {
         return;
     };

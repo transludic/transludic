@@ -8,19 +8,16 @@
 
 use crate::{Context, FuncFn, machine::CPU};
 
-/// The IR's exit kinds (theseus-jit ir.rs) that reach the runtime from tc code. Never the others:
+/// The exit kinds (exit_kind.rs) that reach the runtime from tc code. Never the others:
 /// EXIT_FLOW (tc functions have no fallbacks: llvm.rs tc_check), EXIT_CALL (the compiled code
-/// makes its calls itself), EXIT_TRAP (llvm.rs turns it into the `tcir_trap` call) and front.rs's
-/// 5 to 8 (EXIT_POLL, EXIT_SMC, EXIT_NOTE, EXIT_MODE: the JIT's regions only).
-const EXIT_NEXT: u32 = 0;
-const EXIT_JUMP: u32 = 1;
-const EXIT_RET: u32 = 4;
-const EXIT_ENTRY: u32 = 12;
-/// A call in compiled code returned elsewhere, or a divide error's handler went elsewhere
-/// (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and the Context unwinding.
-const EXIT_UNWIND: u32 = 13;
-const EXIT_GAP: u32 = 9;
-const EXIT_GUARD: u32 = 11;
+/// makes its calls itself), EXIT_TRAP (llvm.rs turns it into the `tcir_trap` call), EXIT_CHUNK
+/// (llvm.rs's own) and EXIT_POLL, EXIT_SMC, EXIT_NOTE, EXIT_MODE (the JIT's regions only).
+/// EXIT_UNWIND: a call in compiled code returned elsewhere, or a divide error's handler went
+/// elsewhere: EXIT_RET, and the Context unwinding.
+/// EXIT_KEPT: EXIT_RET for the runtime (what it adds is for a compiled caller).
+use crate::exit_kind::{
+    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_UNWIND,
+};
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
 const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
@@ -109,16 +106,10 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
-/// An inlined return-only call checks the same two words as
-/// tcir_recursion_room. The offset can be negative on a 32-bit-only build.
-/// The IR loads the bound directly from interrupt.rs's tcir_max_depth.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-pub static tcir_depth_off: i64 =
-    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64;
-
 /// How many further translated calls can enter without a trampoline exit.
-/// A pending interrupt sets the bound to zero.
+/// A pending interrupt sets the bound to zero. An inlined return-only call checks the same
+/// two words itself: the depth at `exit_kind::DEPTH_OFF` from `st`, and the bound, which the
+/// IR loads directly from interrupt.rs's tcir_max_depth.
 ///
 /// # Safety
 /// As for `ctx_of`, the CPU belongs to the currently executing Context.
@@ -192,11 +183,12 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     ctx.cpu.flags = crate::Flags::empty();
     let mem = ctx.memory.base_ptr();
     let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
-    assert!(
-        (result >> 32) as u32 == EXIT_RET,
-        "non-RET exit from tc leaf"
-    );
-    result as u32
+    if (result >> 32) as u32 == EXIT_RET {
+        return result as u32;
+    }
+    let (kind, pc) = crate::exit_kind::unpack(result);
+    assert!(kind == EXIT_KEPT, "non-RET exit from tc leaf");
+    pc
 }
 
 /// An indirect-only body folds the entry flags, exit protocol and depth
@@ -278,34 +270,68 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 #[test]
 fn translated_exit_kinds() {
     use crate::Flags;
+    use crate::exit_kind::{self, pack};
     use crate::machine::{Target, func_slot};
 
     const PC: u32 = 0xfedc_ba98;
     unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
         let ctx = unsafe { ctx_of(st) };
-        ((ctx.cpu.regs.eax as u64) << 32) | PC as u64
+        pack(ctx.cpu.regs.eax, PC)
     }
     fn tail(ctx: &mut Context, entry: u32) -> u32 {
         assert_eq!(ctx.depth, 7);
         entry + 4
     }
+    // An ordinary return is the bare address: what a caller compares with one constant.
+    assert_eq!(pack(EXIT_RET, PC), PC as u64);
+    assert_eq!(exit_kind::unpack(PC as u64), (EXIT_RET, PC));
     let mut ctx = crate::test_context();
     ctx.depth = 7;
     ctx.func_cache[func_slot(PC)] = (PC, Some(Target::Func(tail, PC)));
+    // Every kind there is: what `enter` does with the ones tc code may return, and that it
+    // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
+    // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
+    let mut seen = 0;
     for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::CF)] {
-        for (kind, next) in [
-            (EXIT_RET, PC),
-            (EXIT_UNWIND, PC),
-            (EXIT_NEXT, PC + 4),
-            (EXIT_JUMP, PC + 4),
-        ] {
+        for (kind, name) in exit_kind::ALL {
+            let next = match kind {
+                EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
+                EXIT_NEXT | EXIT_JUMP | EXIT_ENTRY => Some(PC + 4),
+                EXIT_GAP | EXIT_GUARD => continue,
+                _ => None,
+            };
             ctx.cpu.flags = Flags::DF | Flags::CF;
             ctx.unwinding = false;
             ctx.cpu.regs.eax = kind;
-            assert_eq!(enter(&mut ctx, entry, 0x1000, body), next);
-            assert_eq!(ctx.cpu.flags, flags);
-            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND);
-            assert_eq!(ctx.depth, 7);
+            seen += 1;
+            let Some(next) = next else {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    enter(&mut ctx, entry, 0x1000, body)
+                }));
+                let msg = match r {
+                    Ok(pc) => panic!("{name}: accepted, went on at {pc:#x}"),
+                    Err(p) => *p.downcast::<String>().unwrap(),
+                };
+                assert!(msg.contains(&format!("exit kind {kind} ")), "{name}: {msg}");
+                continue;
+            };
+            assert_eq!(enter(&mut ctx, entry, 0x1000, body), next, "{name}");
+            assert_eq!(ctx.cpu.flags, flags, "{name}");
+            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND, "{name}");
+            assert_eq!(ctx.depth, 7, "{name}");
+        }
+    }
+    assert_eq!(seen, 2 * (exit_kind::ALL.len() - 2));
+    // A leaf's wrapper takes either return and nothing else.
+    ctx.depth = 0;
+    for (kind, name) in exit_kind::ALL {
+        ctx.cpu.regs.eax = kind;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call_leaf(&mut ctx, 0x1000, 0x1000, body)
+        }));
+        match kind {
+            EXIT_RET | EXIT_KEPT => assert_eq!(r.ok(), Some(PC), "{name}"),
+            _ => assert!(r.is_err(), "{name}: a leaf's wrapper accepted it"),
         }
     }
 }
@@ -325,9 +351,9 @@ pub unsafe extern "C-unwind" fn tcir_finish(st: *mut u8, func: u32, r: u64) -> u
 #[cold]
 #[inline(never)]
 fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
-    let (kind, pc) = ((r >> 32) as u32, r as u32);
+    let (kind, pc) = crate::exit_kind::unpack(r);
     match kind {
-        EXIT_RET => pc,
+        EXIT_RET | EXIT_KEPT => pc,
         // A call returned elsewhere: up to the trampoline, as Rust mode's calls do. The compiled
         // code's state is in the Context already, so it is the first frame to write its state
         // back: frames above (an --abi-trust Rust caller) must not write theirs (issue 2433).
@@ -581,7 +607,7 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
         TrapGo::Jump(t) => (EXIT_JUMP, t),
         TrapGo::Ret(t) => (EXIT_RET, t),
     };
-    (kind as u64) << 32 | pc as u64
+    crate::exit_kind::pack(kind, pc)
 }
 
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)

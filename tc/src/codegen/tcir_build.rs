@@ -29,8 +29,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Bumped whenever what goes into an object changes outside the key's inputs.
-const FORMAT: &[u8] = b"tcir-obj 1";
+/// Bumped whenever what goes into an object changes outside the key's inputs, and with the
+/// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
+/// fixed offset).
+const FORMAT: &[u8] = b"tcir-obj 3";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 

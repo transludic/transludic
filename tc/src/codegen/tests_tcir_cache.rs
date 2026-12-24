@@ -60,7 +60,9 @@ fn ir_modules_check_the_runtime_features() {
             ..Default::default()
         };
         cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
-        let checks = cg.buf.matches("runtime::ir_mode_check!();\n").count();
+        // With the calling convention's number: the runtime refuses another (ir_mode.rs).
+        let check = format!("runtime::ir_mode_check!({});\n", runtime::exit_kind::ABI);
+        let checks = cg.buf.matches(&check).count();
         assert_eq!(checks, n, "{}", cg.buf);
     }
     std::fs::remove_dir_all(&d).unwrap();

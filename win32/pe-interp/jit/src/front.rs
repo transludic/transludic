@@ -38,26 +38,26 @@ pub const MAX_DEPTH: usize = 3;
 /// interpreter's. Every cycle of a region has one: match each inline call with its `ret`, and the
 /// edges left at the cycle's outermost frame are jumps, fall-throughs and call-to-continuation
 /// steps, of which only a jump can go back.
-pub const EXIT_POLL: u32 = 5;
+pub const EXIT_POLL: u32 = runtime::exit_kind::EXIT_POLL;
 
 /// Exit kind of a store into the region's own code (self-modifying code): the region leaves at
 /// the next instruction, which the interpreter decodes from the new bytes (the host reports it
 /// as `Next`). The region is then stale at its next entry. As interpblk does after a store into
 /// the rest of its block (runtime interp.rs `same_from`).
-pub const EXIT_SMC: u32 = 6;
+pub const EXIT_SMC: u32 = runtime::exit_kind::EXIT_SMC;
 
 /// Exit kind of a fldcw that loaded a control word whose notice (runtime note_control: PC 24 or
 /// 64 bits) wasn't given when the region was compiled (`X87Cfg::unnoted`): the region leaves at
 /// the next instruction, the host gives the notice and compiles the head again, without the
 /// check (deusex-web issue 2552). As interpreted, the notice fires at the fldcw.
-pub const EXIT_NOTE: u32 = 7;
+pub const EXIT_NOTE: u32 = runtime::exit_kind::EXIT_NOTE;
 
 /// Exit kind of a region whose control word isn't of its mode (ir::X87Mode): at its entry
 /// (nothing run) or before an op that rounds by it or its block's last instruction, after
 /// something that may have changed it (fldcw, a fallback, an Op::Ext). The interpreter carries
 /// on there; the host compiles the head again for the control word it is entered with, or for
 /// any (Generic) after two such exits (deusex-web issue 2620).
-pub const EXIT_MODE: u32 = 8;
+pub const EXIT_MODE: u32 = runtime::exit_kind::EXIT_MODE;
 
 /// How a region's x87 ops that round by the control word are lowered (`lower_cfg`).
 #[derive(Clone, Copy, Debug, Default)]
