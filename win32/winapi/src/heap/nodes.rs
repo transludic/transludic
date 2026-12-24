@@ -1,6 +1,13 @@
 //! The free list's nodes: the heap's free ranges, sorted by address, no two adjacent (the free
 //! list coalesces them).
 //!
+//! That order holds while the program keeps to its blocks. It can break without any header being
+//! overwritten: HeapFree of a pointer into the middle of a live block is accepted when the four
+//! bytes before it read as a header (a range inside the block joins the list), and once the
+//! block itself is free, an allocation from it can leave its rest starting past that range.
+//! Searches by address then differ from a search of one sorted array of the same nodes; the
+//! list stays whole, and the first fit stays the lowest index that fits.
+//!
 //! They are kept in chunks of up to CHUNK nodes, each chunk with its first address and a bound
 //! on its sizes beside it: finding the node at an address, the lowest node that fits a size
 //! (the free list is first-fit by address), inserting and removing all touch one chunk and the
@@ -17,7 +24,7 @@ pub(super) struct FreeNode {
 
 impl FreeNode {
     pub fn range(&self) -> std::ops::Range<u32> {
-        self.addr..self.addr + self.size
+        self.addr..self.addr.saturating_add(self.size)
     }
 }
 
@@ -32,9 +39,10 @@ pub(super) struct Pos {
 
 /// The most nodes in a chunk: a full one is split in two.
 const CHUNK: usize = 64;
-/// A chunk with fewer nodes joins the next one when the two fit in MERGED.
-const SPARSE: usize = CHUNK / 4;
-const MERGED: usize = CHUNK / 2;
+/// A chunk with fewer nodes (a quarter of CHUNK) joins the next one when the two fit in MERGED
+/// (half of it).
+const SPARSE: usize = 16;
+const MERGED: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Nodes {
@@ -262,7 +270,8 @@ impl Nodes {
             return;
         };
         let mut upper = Vec::with_capacity(CHUNK.saturating_add(1));
-        upper.extend(nodes.drain(keep..));
+        upper.extend_from_slice(nodes.get(keep..).unwrap_or_default());
+        nodes.truncate(keep);
         let after = chunk.saturating_add(1);
         self.firsts.insert(after, first);
         // (The chunk's bound holds for each half.)
@@ -493,8 +502,8 @@ mod tests {
         }
     }
 
-    /// A program that overwrites a block's header can put ranges into the list that overlap or
-    /// are out of address order. Searches by address are then anyone's guess (as they were in
+    /// A program that overwrites a block's header, or frees a pointer into the middle of a live
+    /// block, can put ranges into the list that overlap or are out of address order. Searches by address are then anyone's guess (as they were in
     /// one sorted array), but the list itself stays whole: the same sequence an array holds
     /// after the same inserts, changes and removals at the same places, every chunk in its
     /// limits, and the first fit still exact.

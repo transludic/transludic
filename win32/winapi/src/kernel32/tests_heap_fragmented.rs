@@ -409,7 +409,15 @@ fn parallel_threads_share_a_fragmented_heap() {
                                     mine.push((p, size, byte));
                                 } else {
                                     let i = rng.next() as usize % mine.len();
-                                    let (p, size, byte) = mine.swap_remove(i);
+                                    // (Remove entry `i`, the last one taking its place.)
+                                    let Some(&(p, size, byte)) = mine.get(i) else {
+                                        continue;
+                                    };
+                                    if let Some(last) = mine.pop()
+                                        && let Some(slot) = mine.get_mut(i)
+                                    {
+                                        *slot = last;
+                                    }
                                     assert!(filled(ctx, p, size, byte), "{p:#x} kept its bytes");
                                     let held = crate::gil::enter("HeapFree");
                                     assert_eq!(HeapSize(ctx, heap, 0, Ptr::new(p)), size);

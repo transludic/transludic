@@ -720,6 +720,10 @@ impl Heap {
         // search for, and nothing at all for a block that went to a bin (no range changed).
         // A block that wasn't checked, or a header in the segment's last bytes (past its
         // blocks), has the range looked up.
+        // (After a stray free the list can hold overlapping ranges, and `live_block` looks only
+        // at the last one starting at or below the header: a range that is all of the segment
+        // can then exist already, and the search that ran after every free would have found
+        // it and released the segment here. It stays until a free makes it again.)
         let all = Self::segment_blocks(r);
         let node = match freed {
             Freed::Binned if segment.is_some() && all.range().contains(&at) => return,
@@ -791,9 +795,12 @@ impl Heap {
             );
             return;
         }
-        if let Some((pos, _)) = f.nodes.starting_at(node.addr) {
-            f.nodes.remove(pos);
-        }
+        // (A free list that a program's stray free put out of order can hide the node from the
+        // search: the segment stays then, as it did when the search for an empty one found none.)
+        let Some((pos, _)) = f.nodes.starting_at(node.addr) else {
+            return;
+        };
+        f.nodes.remove(pos);
         f.size = f.size.saturating_sub(node.size);
         segments.remove(k);
         drop(f);
@@ -1107,13 +1114,13 @@ impl FreeList {
         {
             free = FreeNode {
                 addr: prev.addr,
-                size: prev.size + size,
+                size: prev.size.saturating_add(size),
             };
             joined = Some(pos);
         }
         match self.nodes.get(at) {
             Some(next) if addr + size == next.addr => {
-                free.size += next.size;
+                free.size = free.size.saturating_add(next.size);
                 match joined {
                     Some(pos) => {
                         self.nodes.set(pos, free);
