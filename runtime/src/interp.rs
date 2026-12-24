@@ -933,13 +933,19 @@ fn successor(ctx: &Context, prev: &Block, pc: u32) -> Rc<Block> {
         link.set(linked);
         return b;
     }
-    let b = block(ctx, pc);
+    let b = block_after(ctx, Some(prev), pc);
     link.set(Some((pc, Rc::downgrade(&b))));
     b
 }
 
 /// The block at `pc`: cached if its bytes are unchanged, else decoded (again).
 fn block(ctx: &Context, pc: u32) -> Rc<Block> {
+    block_after(ctx, None, pc)
+}
+
+/// `block`, run after `prev`: only when it is decoded, code tc missed is reported if code the
+/// program wrote jumps there (origin.rs; other ways into it go through `run`).
+fn block_after(ctx: &Context, prev: Option<&Block>, pc: u32) -> Rc<Block> {
     let hit = BLOCKS.with(|c| {
         let c = c.borrow();
         let b = c.get(slot(pc))?.as_ref()?;
@@ -949,6 +955,9 @@ fn block(ctx: &Context, pc: u32) -> Rc<Block> {
         return b;
     }
     let b = Rc::new(decode_block(ctx, pc));
+    if b.exit == EXIT_NONE && prev.is_some_and(|p| origin::written_jumps_to_gap(ctx, p, pc)) {
+        note_entry(ctx, pc);
+    }
     store_block(pc, &b);
     b
 }

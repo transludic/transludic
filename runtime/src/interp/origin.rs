@@ -8,6 +8,7 @@
 //! `of` knows nothing and reports are as they were.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced_x86::FlowControl;
 
@@ -21,6 +22,8 @@ struct Object {
 }
 
 static IMAGE: Mutex<Vec<Object>> = Mutex::new(Vec::new());
+/// Whether IMAGE holds anything.
+static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// Keeps the program's image (`mappings`' sections) as `memory` holds it now: call it once the
 /// image is in place, before any of its code runs. It replaces an image kept before.
@@ -39,7 +42,10 @@ pub fn keep_image(memory: &Memory, mappings: &Mappings) {
         }
     };
     let sections = mappings.vec().iter().filter(|m| m.section);
-    *IMAGE.lock().unwrap() = sections.map(object).collect();
+    let objects: Vec<Object> = sections.map(object).collect();
+    let mut image = IMAGE.lock().unwrap();
+    KEPT.store(!objects.is_empty(), Ordering::Relaxed);
+    *image = objects;
 }
 
 /// Where the code at an address comes from.
@@ -56,10 +62,10 @@ pub(super) enum Origin {
 
 /// Where the code at `pc` comes from; None if no image was kept.
 pub(super) fn of(ctx: &Context, pc: u32) -> Option<Origin> {
-    let image = IMAGE.lock().unwrap();
-    if image.is_empty() {
+    if !KEPT.load(Ordering::Relaxed) {
         return None;
     }
+    let image = IMAGE.lock().unwrap();
     let loaded = |addr: u32| {
         image.iter().find_map(|o| {
             let off = addr.checked_sub(o.addr).filter(|&off| off < o.size)?;
@@ -91,6 +97,31 @@ pub(super) fn of(ctx: &Context, pc: u32) -> Option<Origin> {
         at = instr.next_ip32();
     }
     Some(Origin::Image { changed: None })
+}
+
+/// Whether `prev` is code the program wrote or made and its jump goes to `pc`, the program's own
+/// code: untranslated there, it is a tc gap no dispatch sees. Only a jump: a block also ends
+/// after a call, a store into itself or its longest length, and the code after that needn't be
+/// a block of the translation.
+pub(super) fn written_jumps_to_gap(ctx: &Context, prev: &super::Block, pc: u32) -> bool {
+    if !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let jumps = prev.ins.last().is_some_and(|i| {
+        matches!(
+            i.instr.flow_control(),
+            FlowControl::ConditionalBranch
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+        )
+    });
+    // A store into `prev` may have ended it before its jump.
+    let inside = pc.wrapping_sub(prev.pc) < prev.bytes.len() as u32;
+    let loaded = Some(Origin::Image { changed: None });
+    jumps
+        && !inside
+        && of(ctx, prev.pc) != loaded
+        && matches!(of(ctx, pc), Some(Origin::Image { .. }))
 }
 
 impl Origin {

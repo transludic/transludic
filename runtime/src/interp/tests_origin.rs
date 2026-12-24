@@ -120,3 +120,56 @@ fn untranslated_entries_counted() {
     assert_eq!((got, refused), ([0x1234; 3], FROM));
     assert_eq!(entries(FROM), Some((3, 6)));
 }
+
+/// Whether an entry at `pc` was reported.
+fn reported(pc: u32) -> bool {
+    let e = super::ENTERED.lock().unwrap();
+    e.as_ref().is_some_and(|e| e.contains(&pc))
+}
+
+/// Code the program wrote jumps into its own code that tc missed: that is reported, once, at the
+/// jump's target. Not the jumps inside either piece, nor the way on from a rewritten instruction
+/// past a call, whose return address needn't start a translated block.
+#[test]
+fn a_jump_from_written_code_to_a_gap_is_reported() {
+    // Addresses no other test enters.
+    const MISSED: u32 = 0x2_8000;
+    const NEXT: u32 = MISSED + 0x10;
+    const WROTE: u32 = MISSED + 0x100;
+    const PATCHED: u32 = MISSED + 0x200;
+    const CALLED: u32 = MISSED + 0x300;
+    let _serial = serial();
+    let mut ctx = context(&[]);
+    let put = |ctx: &mut Context, at: u32, code: &[u8]| {
+        ctx.memory.bytes[at as usize..][..code.len()].copy_from_slice(code);
+    };
+    // inc eax; jmp NEXT, where: inc eax; ret.
+    put(&mut ctx, MISSED, &[0x40, 0xeb, 0x0d]);
+    put(&mut ctx, NEXT, &[0x40, 0xc3]);
+    // inc eax; call CALLED (inc eax; ret); inc eax; ret.
+    put(&mut ctx, PATCHED, &[0x40, 0xe8, 0xfa, 0, 0, 0, 0x40, 0xc3]);
+    put(&mut ctx, CALLED, &[0x40, 0xc3]);
+    keep_image(
+        &ctx.memory,
+        &Mappings::from(vec![mapping(MISSED, 0x1000, true)]),
+    );
+    // xor ecx, ecx; jz +2; nop; nop; jmp MISSED.
+    let wrote = [
+        0x31, 0xc9, 0x74, 2, 0x90, 0x90, 0xe9, 0xf5, 0xfe, 0xff, 0xff,
+    ];
+    put(&mut ctx, WROTE, &wrote);
+    // The first instruction: dec eax.
+    put(&mut ctx, PATCHED, &[0x48]);
+    let mut call = |at: u32| {
+        ctx.cpu.regs.eax = 10;
+        ctx.push32(0x1234);
+        (ctx.dispatch(at), ctx.cpu.regs.eax)
+    };
+    let got = [call(WROTE), call(PATCHED)];
+    forget(&ctx);
+    assert_eq!(got, [(0x1234, 12), (0x1234, 11)]);
+    assert!(reported(WROTE) && reported(MISSED));
+    assert!(!reported(WROTE + 6), "a jump inside the written code");
+    assert!(!reported(NEXT), "a jump inside the missed code");
+    assert!(!reported(PATCHED + 6), "a return address");
+}
