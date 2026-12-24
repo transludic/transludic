@@ -215,6 +215,11 @@ impl kernel32::State {
         self.process_heap = process_heap;
 
         let peb_addr = (peb as *const _ as usize - origin) as u32;
+        // PEB.NumberOfProcessors at offset 0x64 (32-bit Windows PEB; Wine include/winternl.h).
+        ctx.memory.write::<u32>(
+            peb_addr.wrapping_add(0x64),
+            super::extra::NUMBER_OF_PROCESSORS,
+        );
         if has_ldr && super::ldr::init(&mut ctx.memory, ldr_data) {
             self.ldr_data = ldr_data;
             self.list_exe(ctx);
