@@ -17,17 +17,6 @@ fn integer_op(op: &Op) -> bool {
     )
 }
 
-/// An integer epilogue can return any x87 state left by a callee.
-/// Exclude faults that can resume in guest code, calls and side exits.
-pub(super) fn integer_epilogue(r: &Region, index: usize) -> bool {
-    matches!(r.blocks[index].ops.as_slice(), [body @ .., Op::Br(Target::Out(x))]
-        if x.kind == EXIT_RET && body.iter().all(integer_op))
-        && r.blocks
-            .iter()
-            .any(|b| matches!(b.ops.last(), Some(Op::Call(c)) if c.cont == Some(index as B)))
-}
-
-/// Scalar operations with no side exits or Context observers.
 fn scalar(op: &Op) -> bool {
     match op {
         Op::LoadState(S_FTOP | S_FCC | S_FCW) | Op::StoreState(S_FCC, _) => true,
@@ -37,85 +26,6 @@ fn scalar(op: &Op) -> bool {
         Op::X87(_) if !op.is_helper() => true,
         _ => integer_op(op),
     }
-}
-
-// Repeated single-precision accumulator spills can also be reduced
-// to the last store in a checked copy of a loop.
-fn float_sum(ops: &[Op], bi: usize) -> bool {
-    let mut spills = ops.iter().filter(|op| {
-        matches!(op, Op::Store { size: 4, val, .. }
-            if matches!(ops[*val as usize], Op::X87(X87::St0F32)))
-    });
-    spills.nth(2).is_some()
-        && ops
-            .iter()
-            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
-        && ops
-            .iter()
-            .any(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 0, _))))
-}
-
-/// A short loop that repeatedly spills its x87 accumulator. All exits
-/// are returns and neither a call nor a helper can observe the frame.
-pub(super) fn accumulator(r: &Region) -> bool {
-    vec_mask(r) == TC_X87
-        && r.blocks.len() <= 4
-        && r.blocks
-            .iter()
-            .enumerate()
-            .any(|(i, b)| x87win::sum_loop(&b.ops, i) || float_sum(&b.ops, i))
-        && eligible(r)
-}
-
-// TOP uses a target-sized slot. Leave room for a 64-bit pointer even
-// when emitting the same module for a 32-bit target.
-pub(super) const FRAME_SIZE: u32 = TC_FPU_TOP + 8 + 4;
-
-/// Passing the hot alloca to a cold noinline body prevents SROA from
-/// promoting even the slots used only on the hot edge. Materialize a
-/// separate frame on guard misses. Copy just the fields visible to the
-/// leaf, including all eight physical FP values on a mid-loop resume.
-pub(super) fn isolated_windows(pc: u32) -> String {
-    let mut out = format!(
-        "define internal i64 @t_{pc:x}_windows(ptr %st, ptr %mem, i32 %pc) alwaysinline {{
-entry:
-  %shadow = alloca [{FRAME_SIZE} x i8], align 8\n"
-    );
-    // Flags, ST and the low word of TOP are contiguous. FCC follows the
-    // *pointer-sized* TOP slot, so handle FCC/FCW as a distinct pair.
-    const _: () = assert!(S_FLAGS + 4 == TC_FPU_ST && TC_FPU_ST + 64 == TC_FPU_TOP);
-    for base in ["st", "shadow"] {
-        let _ = writeln!(
-            out,
-            "  %{base}_flags = getelementptr i8, ptr %{base}, i64 {S_FLAGS}
-  %{base}_top = getelementptr i8, ptr %{base}, i64 {TC_FPU_TOP}
-  %{base}_fcc = getelementptr ptr, ptr %{base}_top, i32 1"
-        );
-    }
-    for (src, dst) in [("st", "shadow"), ("shadow", "st")] {
-        if src == "shadow" {
-            let _ = writeln!(
-                out,
-                "  %r = call i64 @t_{pc:x}_resume(ptr %shadow, ptr %mem, i32 %pc)"
-            );
-        }
-        for (field, ty) in [
-            ("", "[8 x i32]"),
-            ("_flags", "<{ i32, [8 x double], i32 }>"),
-            ("_fcc", "i32"),
-        ] {
-            let _ = writeln!(
-                out,
-                "  %{src}{field}_v = load {ty}, ptr %{src}{field}, align 4, !tbaa !2
-  store {ty} %{src}{field}_v, ptr %{dst}{field}, align 4, !tbaa !2"
-            );
-        }
-    }
-    let _ = write!(
-        out,
-        "  ret i64 %r\n}}\ndefine internal i64 @t_{pc:x}_resume(ptr %st, ptr %mem, i32 %pc_in) noinline cold {{"
-    );
-    out
 }
 
 /// A normal entry to this function has no possible result except EXIT_RET.
@@ -182,122 +92,6 @@ fn return_body(r: &Region, integer: bool) -> bool {
         }
     }
     returns
-}
-
-/// Saving two consecutive registers in reverse order on the stack often
-/// makes SLP load the pair as one i64. A caller publishing each i32
-/// independently then blocks store forwarding on almost every iteration.
-/// This is only a profitability test. All guest reads and writes remain.
-pub(super) fn saves_pair(b: &Block, nonvolatile: bool) -> bool {
-    let mut first = None;
-    for op in &b.ops {
-        if matches!(op, Op::BrIf(..)) {
-            break;
-        }
-        let Op::Store { size: 4, addr, val } = *op else {
-            continue;
-        };
-        let Op::Param(reg @ 0..=5) = b.ops[val as usize] else {
-            continue;
-        };
-        let (base, off) = ranges::base_offset(&b.ops, addr);
-        // ESI and EDI are the one aligned pair of nonvolatile GPRs.
-        let second = if nonvolatile { reg == 5 } else { reg % 2 != 0 };
-        if second && first == Some((reg, base, off)) {
-            return true;
-        }
-        if matches!(b.ops[base as usize], Op::Param(P_ESP))
-            || matches!(b.ops[base as usize], Op::Bin(Bin::And, sp, mask)
-                if matches!(ranges::displacement(&b.ops, sp), Some((P_ESP, _)))
-                    && matches!(b.ops[mask as usize], Op::Const(k) if k.wrapping_neg().is_power_of_two()))
-        {
-            first = Some((reg + 1, base, off.wrapping_sub(4)));
-        }
-    }
-    false
-}
-
-/// Inline just the fixed entry of a branchy x87 leaf at one primary loop
-/// call. Keep the ordinary depth, interrupt and return-PC checks. Limit
-/// expansion to one call site, and leave all cold bodies out of line.
-pub(super) fn loop_primary<'a>(
-    links: Links<'a>,
-    leaves: &[&Region],
-    resolve: &dyn Fn(u32) -> Option<String>,
-) -> Option<(&'a Region, x87win::Fixed)> {
-    let caller = links.caller?;
-    if caller.split || links.sites.is_some() || caller.blocks.len() > 24 || vec_mask(caller) != 0 {
-        return None;
-    }
-    for (i, b) in caller.blocks.iter().enumerate() {
-        let Some(Op::Call(c)) = b.ops.last() else {
-            continue;
-        };
-        let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
-            continue;
-        };
-        if !c.flags_dead || c.cont.is_none() || caller.pc == pc
-            || !links.dead_returns?.contains(&pc)
-            || links.signatures?.contains_key(&pc) || links.summaries?.contains_key(&pc)
-            || leaves.iter().any(|l| l.pc == pc)
-            || resolve(pc) != Some(format!("tcc_{pc:x}"))
-            || caller.blocks.iter().enumerate().any(|(j, o)| j != i
-                && matches!(o.ops.last(), Some(Op::Call(d)) if matches!(o.ops[d.exit.pc as usize], Op::Const(t) if t == pc)))
-            || !caller.blocks[i..].iter().flat_map(|b| &b.ops).any(|op|
-                matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
-                    if e.to as usize <= i && e.poll.is_none()))
-        {
-            continue;
-        }
-        let Some(&r) = links.by_pc?.get(&pc) else {
-            continue;
-        };
-        if r.split
-            || r.pc != pc
-            || !(9..=32).contains(&r.blocks.len())
-            || !r.entries.iter().any(|&(p, _)| p == pc)
-            || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 1536
-            || vec_mask(r) != TC_X87
-            || !return_body(r, false)
-        {
-            continue;
-        }
-        if let Some(plan) = x87win::fixed_stack(r, &[])
-            && !plan.relative()
-            && !plan.directed
-            && !plan.transfer_call
-            && !plan.serial_only()
-            && saves_pair(&r.blocks[plan.entry], false)
-        {
-            return Some((r, plan));
-        }
-    }
-    None
-}
-
-/// A fixed x87 entry keeps the actual FPU and depth on the Context.
-/// A guard miss must materialize the incoming GPRs for the ordinary
-/// public entry, then return its live registers even on redirection.
-pub(super) fn loop_fallback(pc: u32) -> String {
-    let mut out = String::new();
-    for k in 0..NP as u32 {
-        let off = param_off(k);
-        let _ = writeln!(
-            out,
-            "  %cpu{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %e{k}, ptr %cpu{k}, align 4, !tbaa !2"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "  %ret = call i64 @t_{pc:x}_ret(ptr %st, ptr %mem, i32 %pc_in, i64 %dead_return)"
-    );
-    for k in 0..NP {
-        let _ = writeln!(
-            out,
-            "  %out{k} = load i32, ptr %cpu{k}, align 4, !tbaa !2\n  store i32 %out{k}, ptr %e_p{k}, align 4, !tbaa !2"
-        );
-    }
-    out
 }
 
 const GUARDED_BLOCKS: usize = 10;
@@ -606,7 +400,6 @@ pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
-    exact: bool,
 ) -> Vec<&'a Region> {
     // Large switches kept together past the ordinary split limit can
     // contain many calls to the same small integer helper. When
@@ -810,49 +603,7 @@ pub(super) fn select<'a>(
         {
             forwarding = Some((r, minimum == 1));
         }
-        // Tiny FLDCW helpers in math libraries often reload the word
-        // immediately after the caller stored it. Keep the ordinary
-        // frame and control-word notice. Inlining makes the store
-        // visible to the load even when the call has a single site.
-        if !exact
-            && !r.split
-            && cost <= 96
-            && vec_mask(caller) & TC_X87 != 0
-            && r.entries.iter().any(|&(p, _)| p == r.pc)
-            && let [b] = r.blocks.as_slice()
-            && let Some((Op::Br(Target::Out(exit)), prefix)) = b.ops.split_last()
-            && exit.kind == EXIT_RET
-            && prefix
-                .iter()
-                .any(|op| matches!(op, Op::StoreState(S_FCW, _)))
-            && prefix.iter().all(|op| {
-                !matches!(op, Op::X87(_))
-                    && (scalar(op)
-                        || matches!(
-                            op,
-                            Op::StoreState(S_FCW | S_FCWNOTE, _) | Op::LoadState(S_FCWNOTE)
-                        ))
-            })
-        {
-            candidates.push((n, cost, true, r));
-            continue;
-        }
         let conditional = looped && guarded_body(r, n >= 2);
-        // A small rounding helper can read the control word set up
-        // by the caller. Keep its full-stack case behind the TOP guard.
-        if !exact
-            && n == 1
-            && cost <= 48
-            && vec_mask(caller) & TC_X87 != 0
-            && let [b] = r.blocks.as_slice()
-            && b.ops
-                .iter()
-                .any(|op| matches!(op, Op::X87(X87::Un(FUn::Round))))
-            && eligible(r)
-        {
-            candidates.push((n, cost, true, r));
-            continue;
-        }
         // A recursive loop can call one helper to update an object and
         // another to undo the update. Keep the guest registers visible
         // across both calls, including helpers with their own short loops.
@@ -860,26 +611,6 @@ pub(super) fn select<'a>(
             candidates.push((n, cost, true, r));
             continue;
         }
-        // A single call site inside a loop can execute many times. A
-        // short leaf with an inner loop can repeatedly update an x87
-        // accumulator. Expose the caller's addresses to its range guards
-        // even if another helper has already used the large-clone slot.
-        let math_site = !exact && n == 1 && looped && caller.blocks.len() <= 48;
-        if math_site && cost <= 256 && accumulator(r) {
-            candidates.push((n, cost, true, r));
-            continue;
-        }
-        // A terminal window keeps its exact path in a cold function.
-        // Byte stores carry temporary register and flag ops that fold away.
-        let arithmetic = math_site
-            && (cost <= 96 || r.blocks.len() == 1 && x87win::byte_transfer(&r.blocks[0].ops))
-            && x87win::arithmetic_leaf(r);
-        // A loop can pass ST(0) to a conversion leaf on each trip.
-        // Let a single call site reuse the same guarded private frame
-        // that a repeated target gets. Charge the ordinary clone budget.
-        let loop_pop =
-            math_site && cost <= 384 && vec_mask(caller) & TC_X87 != 0 && x87win::popping_leaf(r);
-        let math_loop = arithmetic || loop_pop;
         let single = chain && r.blocks.len() == 1;
         // A small scan can feed another loop (e.g. hash then probe).
         // Forward its live-outs even when the call precedes the loop.
@@ -894,12 +625,11 @@ pub(super) fn select<'a>(
                     matches!(op, Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to as usize <= i)
                 })
             });
-        if !conditional && ((calls < 2 && !single && !math_loop && !loop_helper) || !eligible(r)) {
+        if !conditional && ((calls < 2 && !single && !loop_helper) || !eligible(r)) {
             continue;
         }
         let small = conditional || (r.blocks.len() <= 3 && cost <= 192 && vec_mask(r) == 0);
-        // A lone x87 target also brings its outlined slow path.
-        if n > 1 || small || math_loop || loop_helper || (single && cost <= 96) {
+        if n > 1 || small || loop_helper || (single && cost <= 96) {
             candidates.push((n, cost, small, r));
         }
     }
@@ -1026,7 +756,7 @@ fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool
                 if uses.is_empty() {
                     uses.resize(b.ops.len(), 0usize);
                     for op in &b.ops {
-                        x87win::inputs(op, |v| uses[v as usize] += 1);
+                        inputs(op, |v| uses[v as usize] += 1);
                     }
                 }
                 true
@@ -1062,14 +792,9 @@ pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
 }
 
 /// A private frame lets SROA forward a pure leaf's outputs to the
-/// continuation. Transfer-loop callbacks also have room for x87 state.
+/// continuation.
 /// Exclude callers with implicit register observers.
-pub(super) fn forwardable(
-    r: &Region,
-    leaves: &[&Region],
-    with_x87: bool,
-    allow_divide: bool,
-) -> Vec<u32> {
+pub(super) fn forwardable(r: &Region, leaves: &[&Region], allow_divide: bool) -> Vec<u32> {
     if leaves.is_empty() || !independent_with(r, false, allow_divide) {
         return Vec::new();
     }
@@ -1084,8 +809,7 @@ pub(super) fn forwardable(
     leaves
         .iter()
         .filter(|l| {
-            (vec_mask(l) == 0 || with_x87 && vec_mask(l) == TC_X87) && inline_return(l)
-                || vec_mask(r) == 0 && guarded_regs(l, leaves)
+            vec_mask(l) == 0 && inline_return(l) || vec_mask(r) == 0 && guarded_regs(l, leaves)
         })
         .map(|l| l.pc)
         .collect()
@@ -1193,9 +917,10 @@ impl Lx<'_> {
                 depth_slot(&format!("{me}dp"))
             );
         }
+        let load = self.shared_load(Shared::MaxDepth);
         let _ = writeln!(
             self.body,
-            "  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+            "  {me}limit = {load}, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
@@ -1271,37 +996,9 @@ impl Lx<'_> {
             format!("ptr {regs}")
         };
         let call = match expected {
-            _ if self.ordered_leaf == Some(pc) => {
-                debug_assert!(!self.private_regs);
-                format!("@t_{pc:x}_windows(ptr %st, ptr %mem, i32 {pc})")
-            }
-            Some(ret) if self.checked_self && pc == self.r.pc && !leaf && !self.private_regs => {
-                format!("@t_{pc:x}_recur(ptr %st, ptr %mem, i64 {ret})")
-            }
-            Some(ret) if self.loop_primary == Some(pc) && !leaf => {
-                format!("@tcip_{pc:x}(ptr %st, ptr {regs}, ptr %mem, i32 {pc}, i64 {ret})")
-            }
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
         };
-        // Copy all physical slots (including stale ones) only on the
-        // resolved edge. Inlining removes untouched slots when TOP is known.
-        let scratch = self.private_regs
-            && self
-                .indirect
-                .iter()
-                .chain(self.leaves.iter())
-                .any(|r| r.pc == pc && vec_mask(r) == TC_X87);
-        let mask = TC_X87 | (8 << TC_DEPTH) | (self.vmask & TC_CHECK_CW);
-        if scratch {
-            vec_copy_frame(
-                &mut self.body,
-                mask,
-                false,
-                &format!("{}out", &me[1..]),
-                true,
-            );
-        }
         // Keep the stub's real depth, cleared flags and full dispatch
         // semantics (including cache fills, hooks and redirection).
         let jump = if !leaf
@@ -1335,9 +1032,6 @@ impl Lx<'_> {
   {me}ret = trunc i64 {me}res to i32"
             );
         }
-        if scratch {
-            vec_copy_frame(&mut self.body, mask, true, &format!("{}in", &me[1..]), true);
-        }
         let mut extra = String::new();
         let mut returned = format!("{me}ret");
         if leaf || jump.is_some() {
@@ -1369,14 +1063,14 @@ impl Lx<'_> {
             }
             self.label(slow.clone());
             if private {
-                self.dispatch_state(false, "finish_out");
+                self.dispatch_state(false);
             }
             let _ = writeln!(
                 self.body,
                 "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)"
             );
             if private {
-                self.dispatch_state(true, "finish_in");
+                self.dispatch_state(true);
             }
             let _ = writeln!(self.body, "  br label %{join}");
             extra = format!(", [ {me}other, %{slow} ]");
@@ -1637,65 +1331,9 @@ fn returns_flags(ops: &[Op]) -> bool {
         && !x.state[..P_FLAGS as usize].iter().copied().any(flags)
         && prefix.iter().all(|op| {
             let mut ok = scalar(op);
-            x87win::inputs(op, |v| ok &= !flags(v));
+            inputs(op, |v| ok &= !flags(v));
             ok
         })
-}
-
-/// A common LEAVE/RET can join arithmetic flags from different paths in
-/// an x87 conversion helper. Give an arithmetic predecessor its own small
-/// epilogue so LLVM can sink its flags past the return-PC check. Keep the
-/// block boundary (and the x87 flush) and every guest load in order.
-pub(super) fn split_returns(r: &Region) -> Option<Region> {
-    if vec_mask(r) != TC_X87 || !eligible(r) {
-        return None;
-    }
-    let mut incoming = vec![0; r.blocks.len()];
-    for op in r.blocks.iter().flat_map(|b| &b.ops) {
-        if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
-            incoming[e.to as usize] += 1;
-        }
-    }
-    let mut expanded = None;
-    for (bi, b) in r.blocks.iter().enumerate() {
-        let Some(Op::Br(Target::Block(e))) = b.ops.last() else {
-            continue;
-        };
-        let to = e.to as usize;
-        if to <= bi
-            || incoming[to] <= 1
-            || !matches!(
-                b.ops[e.args[P_FLAGS as usize] as usize],
-                Op::Bin(Bin::Or, ..)
-            )
-        {
-            continue;
-        }
-        let end = &r.blocks[to];
-        if end.ops.len() > 24
-            || !returns_flags(&end.ops)
-            || !end.ops[..end.ops.len() - 1].iter().all(|op| {
-                matches!(
-                    op,
-                    Op::Const(_)
-                        | Op::Param(_)
-                        | Op::Bin(Bin::Add | Bin::Sub, ..)
-                        | Op::Load { .. }
-                )
-            })
-        {
-            continue;
-        }
-        let copy = expanded.get_or_insert_with(|| r.clone());
-        let id = copy.blocks.len() as B;
-        let Some(Op::Br(Target::Block(edge))) = copy.blocks[bi].ops.last_mut() else {
-            unreachable!()
-        };
-        edge.to = id;
-        copy.blocks.push(end.clone());
-        incoming[to] -= 1;
-    }
-    expanded
 }
 
 impl Lx<'_> {
@@ -1756,18 +1394,11 @@ impl Lx<'_> {
         // A forward call can need incoming flags only on a depth
         // failure or a miss in the dispatch cache.
         let forward = to > self.bi && self.late_call_flags.get(to) == Some(&true);
-        // A checked divide in an x87 self-loop can need the incoming
-        // flags only at the error handler. Carry the preserved bits,
-        // then reconstruct the arithmetic bits from the edge operands.
-        let divide_loop = to == self.bi
-            && !self.fixed_tops.is_empty()
-            && self.divisor_source.is_none()
-            && target.iter().any(|op| matches!(op, Op::DivError { .. }));
-        if to >= self.bi && !returning && !forward && !divide_loop {
+        if to >= self.bi && !returning && !forward {
             return;
         }
         let masked_exit = returning || self.div_merges.contains(&to);
-        if !masked_exit && !forward && !divide_loop {
+        if !masked_exit && !forward {
             let Some(Op::Call(c)) = target.last() else {
                 return;
             };
@@ -1787,7 +1418,7 @@ impl Lx<'_> {
             e,
             masked_exit || forward,
             "",
-            divide_loop,
+            false,
         ) {
             // Mask before the PHI so InstCombine can remove bits set by
             // the comparison. A handler can change every bit on resume.

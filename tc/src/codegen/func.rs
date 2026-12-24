@@ -67,11 +67,16 @@ pub struct Partition {
 }
 
 /// Larger functions are split into consecutive chunks, each compiled as its own function,
-/// except for compact IR switches below. LLVM's time grows faster than linearly with function size
-/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own). A chunk can't be
-/// structured, and every call into a split function returns through the trampoline, so its
-/// caller resumes mid-function. Render's OccludeBsp has 485 blocks.
-const MAX_FUNC_BLOCKS: usize = 500;
+/// except for compact IR switches below and, with --target native, every function lowered to
+/// IR. rustc's time grows faster than linearly with function size (SoftDrv's 2127-block
+/// DrawComplexSurface took 20+ minutes on its own; opt and llc take its IR whole in under a
+/// minute), and in a browser a large body with many entries has more locals than its first
+/// compiler tier's frames bear. A split function costs run time: a chunk can't be structured,
+/// a jump into another chunk goes through the trampoline, and the first one after a call
+/// unwinds every caller, which resumes mid-function. (The trampoline also serves interrupts: a
+/// loop without calls in one function isn't interrupted, whatever its size.) Render's OccludeBsp
+/// has 485 blocks.
+pub(super) const MAX_FUNC_BLOCKS: usize = 500;
 
 thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
@@ -231,16 +236,19 @@ pub fn partition(
         module_entry,
         extra_entries,
         |_| false,
+        |_| false,
         None,
     )
 }
 
+/// `whole`: the functions that stay whole at any size, unless `limit` sets one.
 pub(super) fn partition_selected(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
     extra_entries: &[u32],
     wants_ir: impl Fn(u32) -> bool,
+    whole: impl Fn(&Func) -> bool,
     limit: Option<usize>,
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -330,8 +338,9 @@ pub(super) fn partition_selected(
     funcs.retain(|f| {
         if f.blocks.len() <= max
             || (limit.is_none()
-                && f.blocks.iter().copied().all(&wants_ir)
-                && compact_switch(f, blocks, &succs))
+                && (whole(f)
+                    || (f.blocks.iter().copied().all(&wants_ir)
+                        && compact_switch(f, blocks, &succs))))
         {
             return true;
         }
@@ -444,7 +453,9 @@ impl CodeGen<'_> {
     ///   callee may touch anything);
     /// - a loop with `pause` (a spin-wait by its own account);
     /// - a loop of the spin-wait shape (spin_shape: at most SPIN_MAX instructions, no store, not a
-    ///   scan; `while (obj->state == BUSY) {}` through a pointer).
+    ///   scan; `while (obj->state == BUSY) {}` through a pointer);
+    /// - a loop with a way round that waits for another thread by what it reads, however long it
+    ///   is (waits.rs).
     ///
     /// Others, the counted loops over pointers that are most of a game's hot loops, end on their
     /// own: their stores are in memory when they do, and a SuspendThread waits for the next
@@ -658,7 +669,8 @@ const SPIN_MAX: usize = 8;
 /// - the spin-wait shape (spin_shape): no call, no store, at most SPIN_MAX instructions, not a
 ///   scan. A struct member spin through a pointer, `while (obj->state == BUSY) n += obj->seen +
 ///   1;` (two blocks: deusex-web threads/hangs.c statespin), hung. A count, and the hand-over
-///   every 4096 times round, in case a loop of that shape that isn't waiting runs long.
+///   every 4096 times round, in case a loop of that shape that isn't waiting runs long;
+/// - a loop with a way round that waits by what it reads (waits.rs), likewise.
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
 pub(super) fn spin_heads(
@@ -678,6 +690,7 @@ pub(super) fn spin_heads(
         }
     }
     let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut waits = super::waits::Waits::new(f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
         let body: Vec<&iced_x86::Instruction> = f
@@ -689,7 +702,10 @@ pub(super) fn spin_heads(
             .collect();
         if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
             heads.insert(head, true);
-        } else if spin_shape(&mut info, &body) || calling_spin(&mut info, &body, part, blocks) {
+        } else if spin_shape(&mut info, &body)
+            || calling_spin(&mut info, &body, part, blocks)
+            || waits.waits(head)
+        {
             heads.insert(head, false);
         }
     }
@@ -911,6 +927,7 @@ pub(super) fn barrier_heads(
     }
     let mut set = std::collections::HashSet::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut waits = super::waits::Waits::new(f, part, blocks);
     for (&head, &last) in &ends {
         let body: Vec<&[Instr]> = f
             .blocks
@@ -958,7 +975,7 @@ pub(super) fn barrier_heads(
         if spin_shape(&mut info, &flat) {
             needs = true;
         }
-        if needs || !exits {
+        if needs || !exits || waits.waits(head) {
             set.insert(head);
         }
     }
@@ -1093,8 +1110,9 @@ fn uses_fpu_state_image(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
 }
 
 fn is_fpu(instr: &iced_x86::Instruction) -> bool {
-    let n = mnemonic_name(instr.mnemonic());
-    n.starts_with('F') && !is_fpu_control(instr.mnemonic())
+    let m = instr.mnemonic();
+    // femms is 3DNow!'s emms (mmx.rs): an F name, but no x87 instruction.
+    mnemonic_name(m).starts_with('F') && !is_fpu_control(m) && m != Mnemonic::Femms
 }
 
 /// Where a direct call really goes once single-instruction jump thunks are followed.
@@ -1305,7 +1323,13 @@ fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
         // fnsave, which reinitializes the FPU once saved, replaces the stack: the call's result
         // doesn't matter. fnstenv and fxsave only store the state, leaving the stack as it is:
         // look on past them.
-        if replaces_fpu_stack(instr.iced.mnemonic()) {
+        // FXAM can ask whether an empty stack is empty.
+        if replaces_fpu_stack(instr.iced.mnemonic())
+            || matches!(
+                instr.iced.mnemonic(),
+                Mnemonic::Fxam | Mnemonic::Fninit | Mnemonic::Finit
+            )
+        {
             return 0;
         }
         if is_fpu_state_image(instr.iced.mnemonic()) {
@@ -1354,6 +1378,79 @@ fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
     })
 }
 
+fn function_fpu(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
+) -> Result<Option<FpuPlan>, &'static str> {
+    // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
+    // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
+    // the plan has for the block it enters at.
+    let whole = whole_function(f, part);
+    let plan_of = match &whole {
+        Some(w) => Some(w),
+        None if part.split.contains_key(&f.entry) => None,
+        None => Some(f),
+    };
+    plan_of
+        .filter(|_| function_has_fpu(f, blocks))
+        .map(|pf| analyze_fpu_why(pf, part, blocks, ret_depths, extra))
+        .transpose()
+}
+
+/// Project Rust mode's plan onto the IR block entries, including splits within a block.
+pub(super) fn ir_depths(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let mut depths = pcs.map(|pc| (pc, 0)).collect();
+    let plan = function_fpu(f, part, blocks, ret_depths, Some(&mut depths)).ok()??;
+    for (pc, d) in &mut depths {
+        if let Some(&entry) = plan.depth_in.get(pc) {
+            *d = entry;
+        }
+    }
+    Some(depths)
+}
+
+/// Feed the JIT execution tests' decoded blocks through tc's production planner.
+#[doc(hidden)]
+pub fn x87_test_plan(
+    entry: u32,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+    jumps: &HashMap<u32, Vec<u32>>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let blocks = code
+        .iter()
+        .map(|(pc, body)| {
+            (
+                *pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(
+                        body.iter()
+                            .map(|&iced| Instr {
+                                ip: crate::IP::Flat(iced.ip32()),
+                                iced,
+                                hint: None,
+                            })
+                            .collect(),
+                    ),
+                },
+            )
+        })
+        .collect();
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, |_| false, None);
+    let f = part.funcs.iter().find(|f| f.entry == entry)?;
+    ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
+}
+
 /// Compute the static x87 plan for `f`, or None if its stack depth isn't consistent.
 fn analyze_fpu(
     f: &Func,
@@ -1361,7 +1458,7 @@ fn analyze_fpu(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Option<FpuPlan> {
-    analyze_fpu_why(f, part, blocks, ret_depths).ok()
+    analyze_fpu_why(f, part, blocks, ret_depths, None).ok()
 }
 
 /// analyze_fpu, with the reason a plan was rejected.
@@ -1370,14 +1467,29 @@ fn analyze_fpu_why(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
+) -> Result<FpuPlan, &'static str> {
+    analyze_fpu_given(f, part, blocks, ret_depths, None, extra)
+}
+
+/// analyze_fpu_why; `proven` is the facts census's (`fpu_census`), None in every build.
+fn analyze_fpu_given(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    proven: Option<&HashMap<u32, usize>>,
+    extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth {
+        extra,
         part,
         ret_depths,
         after_call: HashMap::new(),
         call_effect: HashMap::new(),
         ret: None,
+        proven,
     };
     let depth_in = dataflow::forward(&cfg, &mut a, f.entry, 0)?;
     Ok(FpuPlan {
@@ -1401,11 +1513,14 @@ fn reject(cfg: &Cfg, instr: &Instr, d: i32, why: &'static str) -> &'static str {
 
 /// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
 struct FpuDepth<'p> {
+    extra: Option<&'p mut HashMap<u32, usize>>,
     part: &'p Partition,
     ret_depths: &'p HashMap<u32, usize>,
     after_call: HashMap<u32, usize>,
     call_effect: HashMap<u32, i32>,
     ret: Option<usize>,
+    /// Function entries whose return depth is shown some other way, for `fpu_census`.
+    proven: Option<&'p HashMap<u32, usize>>,
 }
 
 impl Analysis for FpuDepth<'_> {
@@ -1417,7 +1532,23 @@ impl Analysis for FpuDepth<'_> {
         let block = cfg.code(b);
         let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
+            // tcfn also splits at builtin calls, REP and traps.
+            if k != 0
+                && let Some(slot) = self
+                    .extra
+                    .as_deref_mut()
+                    .and_then(|m| m.get_mut(&instr.ip.to_addr()))
+            {
+                *slot = d as usize;
+            }
             let m = instr.iced.mnemonic();
+            if matches!(m, Mnemonic::Fninit | Mnemonic::Finit) {
+                d = 0;
+                continue;
+            }
+            if m == Mnemonic::Fxam && d == 0 {
+                return Err(reject(cfg, instr, d, "fxam examines the incoming stack"));
+            }
             if is_fpu_state_image(m) {
                 // fnsave empties the stack; the restores are assumed to bring back the depth
                 // they are at (fpu.rs checks it).
@@ -1438,10 +1569,6 @@ impl Analysis for FpuDepth<'_> {
                         d += builtin_fpu_effect(hint)
                             .unwrap_or_else(|| returns_float(blocks, &block[k + 1..]) as i32);
                     } else {
-                        if d != 0 {
-                            // ABI: empty at calls
-                            return Err(reject(cfg, instr, d, "values on the stack at a call"));
-                        }
                         let next = instr.next_ip().to_addr();
                         let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
                         let target =
@@ -1449,11 +1576,22 @@ impl Analysis for FpuDepth<'_> {
                                 CallTarget::Code(c) => c,
                                 CallTarget::Builtin(_) => t,
                             });
+                        // The facts census only (`fpu_census`; None in every build): a callee
+                        // shown to return with this many more values and to leave its
+                        // caller's alone.
+                        let proven = target.and_then(|t| self.proven?.get(&t));
+                        if d != 0 && proven.is_none() {
+                            // ABI: empty at calls
+                            return Err(reject(cfg, instr, d, "values on the stack at a call"));
+                        }
                         // A callee without a known return depth (its own x87 use doesn't
                         // analyze, or it is a thunk into another module): guess, as for
                         // indirect calls.
-                        d = match target.and_then(|t| part.owner.get(&t)) {
-                            Some(o) if self.ret_depths.contains_key(o) => self.ret_depths[o] as i32,
+                        d = match (proven, target.and_then(|t| part.owner.get(&t))) {
+                            (Some(&n), _) => before + n as i32,
+                            (None, Some(o)) if self.ret_depths.contains_key(o) => {
+                                self.ret_depths[o] as i32
+                            }
                             _ => returns_float(blocks, following) as i32,
                         };
                     }
@@ -1550,6 +1688,15 @@ fn whole_function(f: &Func, part: &Partition) -> Option<Func> {
 /// Return depth (0, or 1 for a float result) of every function whose x87 use analyzes
 /// cleanly, iterated to a fixed point since a function may return its callee's result.
 fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
+    fpu_ret_depths_given(part, blocks, None)
+}
+
+/// fpu_ret_depths; `proven` is the facts census's (`fpu_census`), None in every build.
+fn fpu_ret_depths_given(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    proven: Option<&HashMap<u32, usize>>,
+) -> HashMap<u32, usize> {
     let mut ret_depths = HashMap::new();
     for _ in 0..8 {
         let mut changed = false;
@@ -1564,7 +1711,8 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
                 None => None,
             };
             let f = whole.as_ref().unwrap_or(f);
-            if let Some(r) = analyze_fpu(f, part, blocks, &ret_depths).and_then(|p| p.ret) {
+            let plan = analyze_fpu_given(f, part, blocks, &ret_depths, proven, None).ok();
+            if let Some(r) = plan.and_then(|p| p.ret) {
                 if ret_depths.insert(f.entry, r) != Some(r) {
                     changed = true;
                 }
@@ -2237,7 +2385,8 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
-        if self.cold_target(o) {
+        // A profile can name a block that isn't an entry (kept.rs): dispatch's then.
+        if self.cold_target(o) || !self.is_entry(c) {
             return None;
         }
         let w = if part.split.contains_key(&o) || c != o {
@@ -2937,28 +3086,15 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
-        // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
-        // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
-        // the plan has for the block it enters at.
-        let whole = whole_function(f, part);
-        let plan_of = match &whole {
-            Some(w) => Some(w),
-            None if part.split.contains_key(&f.entry) => None,
-            None => Some(f),
-        };
-        let fpu = if let Some(pf) = plan_of.filter(|_| function_has_fpu(f, blocks)) {
-            match analyze_fpu_why(pf, part, blocks, ret_depths) {
-                Ok(p) => Some(p),
-                Err(why) => {
-                    if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                        eprintln!("fpu {:x}: dynamic ({why})", f.entry);
-                    }
-                    *self.fpu_fallbacks.entry(why).or_default() += 1;
-                    None
+        let fpu = match function_fpu(f, part, blocks, ret_depths, None) {
+            Ok(p) => p,
+            Err(why) => {
+                if std::env::var_os("TC_FPU_DEBUG").is_some() {
+                    eprintln!("fpu {:x}: dynamic ({why})", f.entry);
                 }
+                *self.fpu_fallbacks.entry(why).or_default() += 1;
+                None
             }
-        } else {
-            None
         };
         let mmx = function_has_mmx(f, blocks);
         let x87p = function_has_fpu(f, blocks);
@@ -3440,6 +3576,58 @@ pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
     fpu_ret_depths(part, blocks)
 }
 
+/// One function with x87 code, for the facts census.
+pub(super) struct FpuCensusFn {
+    pub entry: u32,
+    /// Its x87 instructions.
+    pub instrs: usize,
+    /// Why it has no static plan as built (None: it has one), and with `proven`.
+    pub refused: Option<&'static str>,
+    pub refused_given: Option<&'static str>,
+}
+
+/// For the facts census (tcir_facts.rs); nothing in a build uses it. The static x87 plans as
+/// the code generator makes them, and as they would be with the return depth of the callees
+/// in `proven` (function entry -> depth, for functions shown to return with that many more
+/// values than they were entered with and to leave their caller's values alone) taken from
+/// there: a call to one of them may then have values on the stack.
+pub(super) fn fpu_census(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    proven: &HashMap<u32, usize>,
+) -> Vec<FpuCensusFn> {
+    let now = fpu_ret_depths(part, blocks);
+    let given = fpu_ret_depths_given(part, blocks, Some(proven));
+    let mut out = Vec::new();
+    for f in part.funcs.iter().filter(|f| function_has_fpu(f, blocks)) {
+        // As gen_function: a chunk of a split function uses the whole function's plan.
+        let whole = whole_function(f, part);
+        let plan_of = match &whole {
+            Some(w) => Some(w),
+            None if part.split.contains_key(&f.entry) => None,
+            None => Some(f),
+        };
+        let code = || {
+            f.blocks
+                .iter()
+                .filter_map(|b| blocks.get(b).and_then(instrs))
+        };
+        let mut c = FpuCensusFn {
+            entry: f.entry,
+            instrs: code().flatten().filter(|i| is_fpu(&i.iced)).count(),
+            refused: Some("chunk of a split function"),
+            refused_given: Some("chunk of a split function"),
+        };
+        if let Some(pf) = plan_of {
+            c.refused = analyze_fpu_given(pf, part, blocks, &now, None, None).err();
+            c.refused_given = analyze_fpu_given(pf, part, blocks, &given, Some(proven), None).err();
+        }
+        out.push(c);
+    }
+    out.sort_by_key(|c| c.entry);
+    out
+}
+
 #[cfg(test)]
 mod returns_float_tests {
     use super::*;
@@ -3483,6 +3671,27 @@ mod returns_float_tests {
             returns_float(&blocks, &decode(&[0xdd, 0x20, 0xd9, 0x18])),
             0
         );
+    }
+
+    /// femms (0f 0e, AMD 3DNow!) is emms (0f 77) but for the registers' contents: not an x87
+    /// instruction that takes a call's result, whatever its name. After a call, each is looked
+    /// past: with fld1 (d9 e8) next, a push, the call returned no float; with fstp dword [eax]
+    /// next, it did.
+    #[test]
+    fn femms_is_looked_past_as_emms_is() {
+        let blocks = HashMap::default();
+        for op in [0x0e, 0x77] {
+            assert_eq!(
+                returns_float(&blocks, &decode(&[0x0f, op, 0xd9, 0xe8])),
+                0,
+                "0f {op:02x}"
+            );
+            assert_eq!(
+                returns_float(&blocks, &decode(&[0x0f, op, 0xd9, 0x18])),
+                1,
+                "0f {op:02x}"
+            );
+        }
     }
 }
 

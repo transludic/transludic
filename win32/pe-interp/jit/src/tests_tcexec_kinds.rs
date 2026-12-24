@@ -124,7 +124,6 @@ fn tc_call_depth_is_just_below_the_state() {
         &caller,
         &[(LEAF, &leaf)].into(),
         &|pc| Some(format!("tcc_{pc:x}")),
-        false,
         &Default::default(),
     );
     assert!(!ll.contains("depth_off"), "an offset loaded:\n{ll}");

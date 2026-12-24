@@ -54,19 +54,9 @@ fn arguments(text: &str) -> Vec<&str> {
 
 /// What the names of compiled functions and of their helpers start with: a function and its other
 /// bodies, a loop's copy of a helper, the helpers of a profiled call in the same module and in
-/// another one, a function's entries for the dispatcher and for a profiled call, and the
-/// outlined parts of an x87 window (llvm_x87.rs: its return and its slow path). Other internal
-/// functions (`tcir_residual_*`, `tcir_result*`) are not looked at.
-const PREFIXES: [&str; 9] = [
-    "@t_",
-    "@tcip_",
-    "@tcig_",
-    "@tcipa_",
-    "@tg_",
-    "@tgp_",
-    "@tgd_",
-    "@x87_return_",
-    "@x87_slow_",
+/// another one, and a function's entries for the dispatcher and for a profiled call.
+const PREFIXES: [&str; 10] = [
+    "@t_", "@tcip_", "@tcig_", "@tcipa_", "@tg_", "@tgp_", "@tgd_", "@tr_", "@tm_", "@tl_",
 ];
 
 /// Each use of a name that starts with one of `PREFIXES`: the word before it that says what it is
@@ -211,20 +201,5 @@ mod tests {
             "(ptr %st, ptr %mem, i32 %pc_in)\n",
             "(ptr %st, i32 %pc_in)\n",
         ));
-    }
-
-    /// The outlined parts of an x87 window are compared too.
-    #[test]
-    #[should_panic(expected = "a call of @x87_slow_1000_x870 has 3 arguments")]
-    fn a_bad_x87_call_is_refused() {
-        let ll = "define internal void @x87_slow_1000_x870(ptr %st, ptr %mem, ptr %vs, ptr %vst) {
-  ret void
-}
-define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
-  call void @x87_slow_1000_x870(ptr %st, ptr %mem, ptr %vs)
-  ret i64 0
-}
-";
-        super::module(ll.to_string());
     }
 }

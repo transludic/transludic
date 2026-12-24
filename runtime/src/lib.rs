@@ -61,8 +61,8 @@ pub mod interp_api {
     /// The block hook (JIT spike): only with the interpreter.
     #[cfg(feature = "interp")]
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, entry_hooked,
-        resume, resumed, set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, dropped, dropped_entries,
+        edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
@@ -129,8 +129,8 @@ pub use fpu_pc::{
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{
-    AtomicWord, FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, fold, folds_contiguous,
-    guest_size, init_guest_size, note_guest_top,
+    AtomicWord, FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, NATIVE_GUARD, fold,
+    folds_contiguous, guest_size, init_guest_size, note_guest_top,
 };
 pub use mmx::MMX;
 pub use ops::*;
@@ -280,6 +280,11 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
         self.depth = depth;
+        // A nested CRT call can temporarily change RC for another callee.
+        // Observe it only after the outer guest dispatch has returned.
+        if depth == 0 && !self.unwinding {
+            fpu_pc::note_x87_rc(self.cpu.fpu.control);
+        }
         if interrupt::take_after_return() {
             interrupt::request();
         }
@@ -489,9 +494,15 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
 
 #[cfg(test)]
 mod litmus_tests;
+// Calls `tcir::tcir_safepoint`: built where `tcir` is (the DOS gate's tests turn null_page_check on).
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_safepoint;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]
 pub(crate) fn test_context() -> Context {
     Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
 }
+
+#[cfg(test)]
+mod tests_refused;

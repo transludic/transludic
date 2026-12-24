@@ -84,7 +84,7 @@ pub(super) fn summary(r: &Region) -> Option<Summary> {
                 | Op::Eqz(_)
                 | Op::Popcnt(_)
                 | Op::Select(..) => {
-                    x87win::inputs(op, &mut read);
+                    inputs(op, &mut read);
                     continue;
                 }
                 _ => return None,
@@ -301,12 +301,9 @@ pub(super) fn signatures(
                 continue;
             }
             let inline = selected.get_or_insert_with(|| {
-                leaf::select(
-                    caller,
-                    &by_pc,
-                    &|p| available(p).then(|| format!("tcc_{p:x}")),
-                    false,
-                )
+                leaf::select(caller, &by_pc, &|p| {
+                    available(p).then(|| format!("tcc_{p:x}"))
+                })
             });
             if !inline.iter().any(|r| r.pc == pc)
                 && let Some(mut sig) = Signature::new(by_pc[&pc], summary)
@@ -399,15 +396,7 @@ impl Lx<'_> {
         self.label(blocked);
         self.commit_masked(&c.exit.state, !(1 << 6));
         self.store_state(param_off(6), &format!("{me}sp"));
-        // An integer block's x87 state is the CPU's already (see call_tc's `send`).
-        if self.x87_live.is_none_or(|mask| mask[self.bi]) {
-            vec_copy(
-                &mut self.body,
-                self.vmask,
-                false,
-                &format!("{}blocked", &me[1..]),
-            );
-        }
+        self.vec_out();
         self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
         self.label(run);
         self.declare(sig.head(false));
@@ -446,7 +435,7 @@ impl Lx<'_> {
         vals
     }
 
-    /// A redirected return or a resumed x87 window needs the real CPU.
+    /// A redirected return needs the real CPU.
     /// The callee has already published its secondary outputs. Preserved
     /// inputs need writing only if they were pending at the call.
     pub(super) fn flush_call(

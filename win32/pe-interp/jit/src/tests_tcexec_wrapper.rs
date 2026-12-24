@@ -61,7 +61,6 @@ fn changed_arguments(name: &str, stdcall: bool, calls: usize) {
         &root,
         &[(WRAP, &wrapper), (INNER, &child)].into(),
         &|pc| Some(format!("tcc_{pc:x}")),
-        false,
         &Default::default(),
     )
     .0;

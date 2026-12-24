@@ -4,11 +4,16 @@
 // rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
-// also enable SSE4 rounding, integer bit operations and hardware FMA for x87 residuals.
+// also enable SSE4 rounding, and integer bit operations.
 //
 // TCIR_THINLTO=1 on x86_64-unknown-linux-gnu caches per-module bitcode and runs
 // a native ThinLTO partial link over this PE before archiving. Rust's own LTO
 // setting is independent. Only opt produces cached files in this mode.
+//
+// TCIR_EXTRA_LLC=<options> is for measurements only and unset in ordinary builds: the options are
+// added to every llc run (for example -align-all-functions=6, to see whether a cycle difference
+// between two builds is code placement). They are llc arguments, so part of the object cache key.
+// With TCIR_THINLTO=1 there is no llc run and they are ignored, with a warning.
 //
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
@@ -19,6 +24,10 @@
 // the cache is capped at TCIR_CACHE_MAX_MB (default 8192), least recently used out first. Any
 // cache failure falls back to compiling; the cache never fails a build. The counts go to
 // $OUT_DIR/tcir-cache.txt (and a cargo warning under TCIR_CACHE_VERBOSE=1).
+//
+// Frames: for a wasm target, the largest frame of the objects linked (`wasm_frame`: parameters
+// plus declared locals) is handed to the crate as the environment variable TCIR_FRAME; the
+// generated init notes it, and the page bounds nested calls by it (issue 3001).
 #![allow(dead_code, deprecated)]
 
 use std::collections::HashSet;
@@ -26,13 +35,14 @@ use std::hash::{Hasher, SipHasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Bumped whenever what goes into an object changes outside the key's inputs, and with the
 /// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
-/// fixed offset).
-const FORMAT: &[u8] = b"tcir-obj 3";
+/// fixed offset; 4: the x87 lowering of Rust mode's static plan, rounding decided at translation
+/// time).
+const FORMAT: &[u8] = b"tcir-obj 4";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 
@@ -58,28 +68,19 @@ pub struct Config {
     pub llc_args: Vec<String>,
     /// Versions of the tools that produce the cached artifact.
     pub version: String,
-    // Only the selected per-module opt flag affects the artifact key.
-    packed_divides: bool,
 }
 
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
 
-/// A counted dot product shares two widened stream addresses. SLP packs
-/// the main loop, but the scalar tail can extract the same lane again at
-/// several joins. A late GVN can reuse extracts on the incoming edges.
-pub fn module_pipeline(ir: &str) -> Option<&'static str> {
-    product_pipeline(ir).or_else(|| {
-        ir.contains("_streamoffset = phi i64 ")
-            .then_some("-passes=default<O2>,function(break-crit-edges,sink,simplifycfg,gvn)")
-    })
-}
+/// wasm32: O2, then critical edges split for llc (`Config::for_target`).
+pub const WASM_PASSES: &str = "-passes=default<O2>,function(break-crit-edges)";
 
 /// Late straight-line strength reduction can share address products
 /// after the main pipeline has simplified guest register arithmetic.
 /// Reserve it for blocks with many variable strides. Running it on
 /// sparse products can increase register pressure in unrelated loops.
-fn product_pipeline(ir: &str) -> Option<&'static str> {
+pub fn module_pipeline(ir: &str) -> Option<&'static str> {
     const MIN_PRODUCTS: usize = 16;
     let mul = " = mul i32 %";
     ir.match_indices(mul).nth(MIN_PRODUCTS - 1)?;
@@ -116,57 +117,9 @@ pub fn native_variant(ll: &Path, text: &[u8]) -> bool {
     ll.extension().is_some_and(|s| s == "ll-x86_64") && !text.starts_with(PLAIN_VARIANT)
 }
 
-/// An ordered subtraction chain consumes one quotient at a time. On
-/// x86-64, pairing just the divides and their inputs creates a shuffle
-/// and extract sequence on the path to the next scalar subtraction.
-/// Keep larger SLP trees eligible. Require a connected chain in one block.
-pub fn quotient_pass(ir: &str) -> Option<&'static str> {
-    const MIN_TERMS: usize = 8;
-    let div = " = fdiv double ";
-    ir.match_indices(div).nth(MIN_TERMS - 1)?;
-    let mut quotient = None;
-    let mut accumulator = None;
-    let mut terms = 0;
-    for line in ir.lines() {
-        if !line.starts_with(' ') {
-            quotient = None;
-            accumulator = None;
-            terms = 0;
-        } else if let Some((v, _)) = line.split_once(div) {
-            quotient = Some(v.trim());
-        } else if let Some((v, inputs)) = line.split_once(" = fsub double ")
-            && let Some((lhs, rhs)) = inputs.split_once(", ")
-            && quotient.take() == Some(rhs)
-        {
-            terms = if accumulator == Some(lhs) {
-                terms + 1
-            } else {
-                1
-            };
-            accumulator = Some(v.trim());
-            if terms == MIN_TERMS {
-                return Some(LARGE_SLP_TREES);
-            }
-        }
-    }
-    None
-}
-
-/// A Fixed frame guard selects scoped or ordered memory accesses. Move
-/// its invariant branch outside the loop so that LICM can promote the
-/// scoped accumulators separately from the volatile ordered accesses.
-/// The serial exchange select needs the same invariant splitting.
-pub fn frame_pass(ir: &str) -> Option<&'static str> {
-    (ir.contains("_scoped, label %b") || ir.contains("!tc.exchange "))
+pub fn exchange_pass(ir: &str) -> Option<&'static str> {
+    ir.contains("!tc.exchange ")
         .then_some("-enable-nontrivial-unswitch")
-}
-
-/// Rotating the outer loop puts the seed load on the back edge and
-/// introduces a loop-carried phi. Keep the load in the body so LLVM
-/// can vectorize across independent results after the dot fully unrolls.
-pub fn dot_pass(ir: &str) -> Option<&'static str> {
-    ir.contains("!tc.nested.dot ")
-        .then_some("-rotation-max-header-size=0")
 }
 
 /// A join containing a store, load, comparison and branch fits LLVM's
@@ -186,6 +139,16 @@ pub fn reduction_pass(ir: &str) -> Option<&'static str> {
 }
 
 impl Config {
+    /// Only tc-generated objects use the multivalue ABI. All calls into Rust
+    /// still have scalar parameters and at most one scalar result.
+    pub fn wasm_bodies(&mut self) {
+        let features = "-mattr=+atomics,+bulk-memory,+simd128,+multivalue,+tail-call";
+        self.opt_args.push(features.into());
+        self.llc_args.retain(|a| !a.starts_with("-mattr="));
+        self.llc_args
+            .extend([features.into(), "-target-abi=experimental-mv".into()]);
+    }
+
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
         let triple = if wasm {
@@ -219,6 +182,11 @@ impl Config {
         // the empty splits. Keep this to the target measured so far.
         let pipeline = if target.starts_with("x86_64-") {
             X86_64_PASSES
+        } else if wasm {
+            // llc gives each value that is live across a critical edge a wasm local of
+            // its own; a function with many entries then has hundreds. Splitting the
+            // edges after O2 gives its coalescing a block to put the copies in.
+            WASM_PASSES
         } else {
             "-O2"
         };
@@ -246,34 +214,14 @@ impl Config {
             opt_args,
             llc_args,
             version,
-            packed_divides: false,
         }
     }
 
-    /// Honor an explicit deployment CPU. Only resolve the build host for
-    /// target-cpu=native. opt already reports it in the version string.
-    pub fn tune_cpu(&mut self, encoded_flags: &str) {
-        let mut flags = encoded_flags.split('\x1f');
-        let mut cpu = None;
-        while let Some(flag) = flags.next() {
-            let option = match flag {
-                "-C" | "--codegen" => flags.next(),
-                _ => flag
-                    .strip_prefix("-C")
-                    .or_else(|| flag.strip_prefix("--codegen=")),
-            };
-            if let Some(name) = option.and_then(|s| s.strip_prefix("target-cpu=")) {
-                cpu = Some(name);
-            }
-        }
-        self.packed_divides = match cpu {
-            Some("raptorlake") => true,
-            Some("native") => self
-                .version
-                .lines()
-                .any(|l| l.trim() == "Host CPU: raptorlake"),
-            _ => false,
-        };
+    /// Extra llc options of a measurement build (TCIR_EXTRA_LLC), split at white space. They join
+    /// `llc_args`, so every key covers them; without any the configuration stays as it was.
+    pub fn extra_llc(&mut self, options: &str) {
+        self.llc_args
+            .extend(options.split_whitespace().map(String::from));
     }
 
     /// These modules already have explicit packed operations. SLP can
@@ -287,39 +235,22 @@ impl Config {
 
     /// Tune only modules containing the relevant operations. All options
     /// participate in the configuration key, including for cached bitcode.
-    pub fn for_module(&self, ir: &[u8], fma: bool) -> Option<Self> {
+    pub fn for_module(&self, ir: &[u8]) -> Option<Self> {
         if self.opt_args[0] != X86_64_PASSES {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
         let pipeline = module_pipeline(text);
-        let slp = if self.opt_args.iter().any(|a| a == LARGE_SLP_TREES) {
-            None
-        } else {
-            // Raptor Lake benefits from packing more independent divides
-            // even with scalar extraction. Deeper SLP search finds the
-            // pairs without reassociating the ordered subtraction chain.
-            quotient_pass(text).map(|flag| {
-                if self.packed_divides {
-                    "-slp-recursion-max-depth=32"
-                } else {
-                    flag
-                }
-            })
-        };
-        let passes = [frame_pass(text), dot_pass(text), slp];
+        let exchange = exchange_pass(text);
         let machine = if self.llc_args.is_empty() {
             [None, None]
         } else {
             [placement_pass(text), reduction_pass(text)]
         };
         let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
-        // Emit fused residuals only when the target supports FMA and AVX.
-        let residuals =
-            fma && (text.contains("@llvm.fma.f64(") || text.contains("@llvm.fma.v2f64("));
         if pipeline.is_none()
-            && passes.iter().chain(&machine).all(Option::is_none)
-            && !residuals
+            && exchange.is_none()
+            && machine.iter().all(Option::is_none)
             && !bounded
         {
             return None;
@@ -328,7 +259,7 @@ impl Config {
         if let Some(pipeline) = pipeline {
             cfg.opt_args[0] = pipeline.to_owned();
         }
-        for flag in passes.into_iter().flatten() {
+        if let Some(flag) = exchange {
             cfg.opt_args.push(flag.into());
         }
         for flag in machine.into_iter().flatten() {
@@ -341,20 +272,6 @@ impl Config {
                 "-jump-table-density=2".into(),
                 "-max-jump-table-size=8192".into(),
             ]);
-        }
-        if !residuals {
-            return Some(cfg);
-        }
-        for args in [&mut cfg.opt_args, &mut cfg.llc_args] {
-            // ThinLTO has no llc invocation.
-            if args.is_empty() {
-                continue;
-            }
-            if let Some(flag) = args.iter_mut().find(|a| a.starts_with("-mattr=")) {
-                flag.push_str(",+fma");
-            } else {
-                args.push("-mattr=+fma".into());
-            }
         }
         Some(cfg)
     }
@@ -378,13 +295,6 @@ impl Config {
             self.version.as_bytes(),
         ])
     }
-}
-
-pub fn target_fma(target: &str, features: &str) -> bool {
-    target.starts_with("x86_64-")
-        && ["avx", "fma"]
-            .iter()
-            .all(|&name| features.split(',').any(|f| f == name))
 }
 
 /// The cache key of the object compiled from module text `ll` under configuration key `config`.
@@ -526,42 +436,6 @@ fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
     text
 }
 
-/// Specialize the portable x87 residual helpers on baseline x86-64.
-/// Inline assembly confines FMA to the guarded arm. In particular, "sideeffect"
-/// forbids speculating the instruction on a machine without FMA or AVX state.
-/// Keep the original LLVM operation for the fallback and all other targets.
-pub fn dynamic_fma(text: &mut Vec<u8>) -> bool {
-    let Ok(ir) = std::str::from_utf8(text) else {
-        return false;
-    };
-    if !ir.contains("; tc.residual.") {
-        return false;
-    }
-    for (marker, op, ty) in [
-        ("; tc.residual.mul\n", "vfmsub213sd", "double"), // a * b - r
-        ("; tc.residual.div\n", "vfnmadd213sd", "double"), // -a * b + r
-        ("; tc.residual.pair\n", "vfmsub213pd", "<2 x double>"),
-    ] {
-        if let Some(i) = std::str::from_utf8(text).unwrap().find(marker) {
-            let branch = format!(
-                r#"  %has = load atomic i8, ptr @tcir_has_fma unordered, align 1, !tbaa !2
-  %hw = icmp ne i8 %has, 0
-  br i1 %hw, label %fused, label %soft, !prof !606
-fused:
-  %e = call {ty} asm sideeffect "{op} $3, $2, $0", "=x,0,x,x"({ty} %a, {ty} %b, {ty} %r) nounwind willreturn memory(none)
-  ret {ty} %e
-soft:
-"#
-            );
-            text.splice(i..i + marker.len(), branch.bytes());
-        }
-    }
-    text.extend_from_slice(
-        b"\n@tcir_has_fma = external global i8\n!606 = !{!\"branch_weights\", i32 128, i32 1}\n",
-    );
-    true
-}
-
 /// Compile to a native object, or keep opt's bitcode for ThinLTO. Piped input
 /// is exactly the text hashed for the cache, including any target specialization.
 fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: Option<&[u8]>) {
@@ -595,6 +469,84 @@ fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: O
     let linked = llc.is_none_or(|mut llc| llc.wait().expect("llc").success());
     assert!(ost.success() && sent, "opt {}", ll.display());
     assert!(linked, "llc {}", ll.display());
+}
+
+/// The largest frame of a wasm object's functions: a function's parameters plus the locals it
+/// declares. A browser's first tier gives every one of them a slot on the stack, live or not
+/// (Safari 16 bytes, Chrome 4), so this, not the shadow stack, is what bounds how deep
+/// translated calls can nest in a worker (winapi program.rs web_depth_limit; issue 3001).
+/// 0 for an object without code; None for anything that isn't an object llc writes for us
+/// (types of one byte only).
+pub fn wasm_frame(obj: &[u8]) -> Option<u32> {
+    fn leb(d: &[u8], p: &mut usize) -> Option<u32> {
+        let mut r = 0u32;
+        for shift in [0, 7, 14, 21, 28] {
+            let b = *d.get(*p)?;
+            *p += 1;
+            r |= ((b & 0x7f) as u32) << shift;
+            if b < 0x80 {
+                return Some(r);
+            }
+        }
+        None
+    }
+    // `n` value types, one byte each (numbers and vectors 0x7b..=0x7f, funcref, externref).
+    fn types(d: &[u8], p: &mut usize, n: u32) -> Option<()> {
+        let end = p.checked_add(n as usize)?;
+        d.get(*p..end)?.iter().all(|&t| t >= 0x6f).then_some(())?;
+        *p = end;
+        Some(())
+    }
+    if obj.get(..8)? != b"\0asm\x01\0\0\0" {
+        return None;
+    }
+    let (mut p, mut params, mut funcs, mut max) = (8, Vec::new(), Vec::new(), 0u32);
+    while p < obj.len() {
+        let id = obj[p];
+        p += 1;
+        let size = leb(obj, &mut p)? as usize;
+        let sec = obj.get(p..p.checked_add(size)?)?;
+        p += size;
+        let mut q = 0;
+        match id {
+            // Types: 0x60, parameters, results.
+            1 => {
+                for _ in 0..leb(sec, &mut q)? {
+                    (*sec.get(q)? == 0x60).then_some(())?;
+                    q += 1;
+                    let n = leb(sec, &mut q)?;
+                    types(sec, &mut q, n)?;
+                    params.push(n);
+                    let results = leb(sec, &mut q)?;
+                    types(sec, &mut q, results)?;
+                }
+            }
+            // Functions: the type of each one the code section defines.
+            3 => {
+                for _ in 0..leb(sec, &mut q)? {
+                    funcs.push(leb(sec, &mut q)?);
+                }
+            }
+            // Code: per function its size, then groups of (count, type) locals, then the body.
+            10 => {
+                (leb(sec, &mut q)? as usize == funcs.len()).then_some(())?;
+                for ty in &funcs {
+                    let size = leb(sec, &mut q)? as usize;
+                    let end = q.checked_add(size).filter(|&e| e <= sec.len())?;
+                    let mut frame = *params.get(*ty as usize)?;
+                    for _ in 0..leb(sec, &mut q)? {
+                        frame = frame.saturating_add(leb(sec, &mut q)?);
+                        types(sec, &mut q, 1)?;
+                    }
+                    (q <= end).then_some(())?;
+                    q = end;
+                    max = max.max(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(max)
 }
 
 fn partial_link(bin: &Path, out: &Path, threads: usize) {
@@ -635,11 +587,18 @@ fn version(tool: &Path) -> String {
 pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
     let mut lls = Vec::new();
     let mut native = HashSet::new();
+    let variant = if target.starts_with("wasm32-") {
+        "ll-wasm32"
+    } else if target.starts_with("x86_64-") {
+        "ll-x86_64"
+    } else {
+        ""
+    };
     for entry in std::fs::read_dir(dir).expect("ir/") {
         let path = entry.expect("ir/ entry").path();
         match path.extension().and_then(|s| s.to_str()) {
             Some("ll") => lls.push(path),
-            Some("ll-x86_64") if target.starts_with("x86_64-") => {
+            Some(ext) if ext == variant => {
                 native.insert(path.with_extension("ll"));
             }
             _ => {}
@@ -648,7 +607,7 @@ pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
     lls.sort();
     for path in &mut lls {
         if native.contains(path) {
-            path.set_extension("ll-x86_64");
+            path.set_extension(variant);
         }
     }
     lls
@@ -669,6 +628,7 @@ fn main() {
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
         "TCIR_THINLTO",
+        "TCIR_EXTRA_LLC",
         "TCIR_CACHE",
         "TCIR_CACHE_DIR",
         "TCIR_CACHE_MAX_MB",
@@ -699,15 +659,22 @@ fn main() {
     let lls = module_sources(&dir, &target);
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let x86_64 = target.starts_with("x86_64-");
-    let fma = target_fma(&target, &features);
     let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
-    if x86_64 && let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-        cfg.tune_cpu(&flags);
-    }
+    let extra = std::env::var("TCIR_EXTRA_LLC").unwrap_or_default();
+    cfg.extra_llc(&extra);
     if thin {
+        if !extra.trim().is_empty() {
+            println!("cargo:warning=TCIR_EXTRA_LLC is ignored with TCIR_THINLTO=1 (no llc run)");
+        }
         cfg.enable_thinlto();
     } else {
         cfg.version += &version(&bin.join("llc"));
+    }
+    if lls
+        .iter()
+        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"))
+    {
+        cfg.wasm_bodies();
     }
     let ckey = cfg.key();
     let sse = cfg.native_sse();
@@ -726,6 +693,19 @@ fn main() {
         .iter()
         .map(|l| out.join(l.file_name().unwrap()).with_extension(ext))
         .collect();
+    // The largest frame of the objects linked (wasm_frame), from the cache or just compiled.
+    // One that can't be measured fails the build: the page would bound nested calls for
+    // frames it knows nothing of.
+    let wasm = target.starts_with("wasm32");
+    let frame = AtomicU32::new(0);
+    let measure = |obj: &Path| {
+        if wasm {
+            let measured = std::fs::read(obj).ok().and_then(|o| wasm_frame(&o));
+            let measured = measured
+                .unwrap_or_else(|| panic!("{}: its frames can't be measured", obj.display()));
+            frame.fetch_max(measured, Ordering::Relaxed);
+        }
+    };
     let next = AtomicUsize::new(0);
     let hits = AtomicUsize::new(0);
     let stored = AtomicUsize::new(0);
@@ -745,10 +725,8 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let mut input =
-                        text.map(|text| if thin { thin_module(ll, text) } else { text });
-                    let dynamic = x86_64 && !fma && input.as_mut().is_some_and(dynamic_fma);
-                    let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir, fma));
+                    let input = text.map(|text| if thin { thin_module(ll, text) } else { text });
+                    let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir));
                     let tuned_key;
                     let (cfg, ckey) = if let Some(ref tuned) = tuned {
                         tuned_key = tuned.key();
@@ -763,6 +741,7 @@ fn main() {
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.get(key, &objs[k]) {
                             hits.fetch_add(1, Ordering::Relaxed);
+                            measure(&objs[k]);
                             continue;
                         }
                     }
@@ -772,8 +751,9 @@ fn main() {
                         ll,
                         &objs[k],
                         thin,
-                        input.as_deref().filter(|_| thin || dynamic),
+                        input.as_deref().filter(|_| thin),
                     );
+                    measure(&objs[k]);
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);
@@ -837,6 +817,9 @@ fn main() {
     let _ = std::fs::write(out.join("tcir-cache.txt"), &report);
     if std::env::var("TCIR_CACHE_VERBOSE").is_ok_and(|v| v == "1") {
         println!("cargo:warning={}", report.trim_end());
+    }
+    if wasm {
+        println!("cargo:rustc-env=TCIR_FRAME={}", frame.into_inner());
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={name}");

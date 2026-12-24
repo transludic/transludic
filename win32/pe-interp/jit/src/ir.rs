@@ -57,6 +57,10 @@ pub enum Bin {
     /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
     /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
     /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    /// llvm.rs lowers these (FDiv, Op::F32Sqrt, the packed and the double forms too) to LLVM's
+    /// own operation and nothing more: a NaN result is some NaN, not necessarily x86's
+    /// (deusex-web issue 15: NaN bits aren't kept). wasm.rs keeps x86's, for the JIT's
+    /// byte-for-byte check against the interpreter.
     FAdd,
     FSub,
     FMul,
@@ -301,6 +305,16 @@ pub enum Op {
     /// 4096th time, by a count from 0 at the function's entry that its loops share. tc only
     /// (`tcir_spin`).
     Spin(bool),
+    /// A loop barrier at the head of a loop another thread may wait on or watch (tc's
+    /// func::barrier_heads, as Rust mode's `runtime::loop_barrier()`), the head block's first
+    /// op, before any spin check: a compiler barrier, so no guest memory access is forwarded,
+    /// hoisted or sunk across it (the loop's reads and writes happen in memory each time
+    /// round), then a safepoint: one load of the runtime's request word
+    /// (`tcir_safepoint_requests`) and, when it isn't 0, a call that returns
+    /// (`tcir_safepoint`: a suspended thread waits there). It reads and writes no guest CPU
+    /// state. A pass that replaces a loop's body, or carries guest memory across its head,
+    /// declines at a block that starts with one. No value. tc only.
+    Barrier,
     /// The value: rdtsc's low 32 bits from one reading of the counter (runtime::rdtsc, as Rust
     /// mode's `rdtsc()`); `RdtscHi` takes the same reading's high 32 bits. tc only
     /// (`tcir_rdtsc`).
@@ -325,6 +339,7 @@ pub enum Op {
     /// The value: the single's square root (bits), round to nearest, by SSE's NaN rules as
     /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
     /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
+    /// llvm.rs: any NaN (Bin::FAdd).
     F32Sqrt(V),
     /// ldmxcsr of the value: MXCSR isn't modelled, so the runtime only reports a mode it would
     /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
@@ -427,8 +442,8 @@ pub enum Op {
 /// are bytes, `W` words, `D` dwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
-    /// Four singles, with the same per-lane NaN bits as Bin::FAdd
-    /// and F32Sqrt. SqrtPs uses only the source (b).
+    /// Four singles, each lane as Bin::FAdd and F32Sqrt (llvm.rs: any NaN, as there). SqrtPs
+    /// uses only the source (b).
     AddPs,
     SubPs,
     MulPs,
@@ -496,6 +511,35 @@ pub enum Packed {
     MaddW,
     /// psadbw: per 8 bytes, the sum of |a - b| of the unsigned bytes, in 16 bits, the rest 0.
     SadB,
+    /// tc only, from here on (front.rs `packed`): the word, dword and qword forms that the
+    /// other back ends compute on the dword lanes.
+    /// paddw, psubw: wrapping words.
+    AddW,
+    SubW,
+    /// paddsw, psubsw: signed saturation; psubusw: unsigned.
+    AddSW,
+    SubSW,
+    SubUW,
+    /// pmaxsw, pminsw.
+    MaxSW,
+    MinSW,
+    /// psllw, psrlw, psraw and pslld, psrld, psrad by the low qword of b (an immediate count
+    /// is that qword as constants). A count past 15 or 31 zeros every lane of the logical
+    /// ones and fills every lane of the arithmetic ones with its sign.
+    ShlW,
+    ShrW,
+    SarW,
+    ShlD,
+    ShrD,
+    SarD,
+    /// packssdw: `a`'s signed dwords to words, saturated, then `b`'s.
+    PackSD,
+    /// pcmpeqd, pcmpgtd (signed): all ones or 0.
+    EqD,
+    GtD,
+    /// paddq, psubq: wrapping qwords.
+    AddQ,
+    SubQ,
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
@@ -550,15 +594,8 @@ pub enum X87 {
     St0I64Lo,
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
-    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
-    /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
-    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
-    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
-    /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
-    /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
-    /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
-    /// 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table 4-7, x87 column).
+    /// fdivr). Leaves condition codes untouched. tc uses FP64 and the browser
+    /// JIT uses the region's X87Mode.
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
@@ -594,7 +631,10 @@ pub enum X87 {
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
 /// front end reloads lanes it holds after one), as the interpreter's (runtime interp_isa.rs sse:
-/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278).
+/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278). llvm.rs gives a NaN
+/// result of Add/Sub/Mul/Div/Sqrt, ToF32 and an F32 source some NaN, not necessarily x86's
+/// (Bin::FAdd); what a NaN operand decides stays x86's: Min/Max's choice, Cmp's flags, ToI32's
+/// 0x8000_0000.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sd {
     /// xmm(d)'s low double = op(it, the source); its high 64 bits are untouched. Add/Sub/Mul/
@@ -990,10 +1030,7 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// tc only: the last control word fldcw loaded in the function whose PC isn't 53 bits, |
-/// 0x10000 (0: none), for the notice at the exit (llvm.rs `fcw_note` -> runtime note_control,
-/// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
-/// fldcw instead (front.rs EXIT_NOTE).
+/// Reserved word below the chain's return address stack.
 pub const S_FCWNOTE: u32 = 396;
 /// The return addresses of a chain's open calls (S_SP).
 pub const S_RETS: u32 = 400;
@@ -1054,7 +1091,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
+                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }

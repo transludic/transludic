@@ -1,12 +1,17 @@
-//! `rep movs` that runs element by element over copied code (issue 2939). A routine is copied
-//! into a buffer and called there, then overwritten by a copy that can't be done in bulk: the next
-//! call runs the new bytes, not the first routine's translation. Expected values: the bytes MOVS
-//! leaves (Intel SDM vol. 2B, MOVS/MOVSB/MOVSW/MOVSD/MOVSQ: with DF set ESI and EDI go down by
-//! the element's size after each element) and what they decode to.
+//! Code the program copied and calls at the copy (code_copy.rs): the original's translation runs
+//! while the copy equals it, else the bytes at the copy are interpreted.
+//!
+//! A routine is copied into a buffer and called there, then overwritten by a `rep movs` that
+//! can't be done in bulk (issue 2939): the next call runs the new bytes, not the first routine's
+//! translation. Expected values: the bytes MOVS leaves (Intel SDM vol. 2B,
+//! MOVS/MOVSB/MOVSW/MOVSD/MOVSQ: with DF set ESI and EDI go down by the element's size after
+//! each element) and what they decode to.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::tests::{context, run_code, serial};
-use crate::Context;
 use crate::flags::Flags;
+use crate::{Context, FuncFn};
 
 const DATA: u32 = 0x30000;
 /// `mov edx, 9; ret`, the program's function at 0x20100 (tests.rs's TAIL2).
@@ -84,4 +89,81 @@ fn backward_copy_over_copied_code_in_64_bit_code() {
         });
         assert_eq!(edx, 5, "element size {size}");
     }
+}
+
+/// `mov eax, 1; mov ebx, 2; mov ecx, 3; mov esi, 4; mov edx, 9; ret`: a function of the program
+/// long enough to be known by its beginning. The immediate of `mov edx` is 21 bytes in.
+const MIX: [u8; 26] = [
+    0xb8, 1, 0, 0, 0, 0xbb, 2, 0, 0, 0, 0xb9, 3, 0, 0, 0, 0xbe, 4, 0, 0, 0, 0xba, 9, 0, 0, 0, 0xc3,
+];
+const MIX_AT: u32 = 0x20700;
+/// Runs of `mix`.
+static MIXED: AtomicU32 = AtomicU32::new(0);
+
+/// The translation of MIX.
+fn mix(ctx: &mut Context, _: u32) -> u32 {
+    MIXED.fetch_add(1, Ordering::Relaxed);
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ebx, r.ecx, r.esi, r.edx) = (1, 2, 3, 4, 9);
+    ctx.pop32()
+}
+
+static MIX_FUNCS: &[(u32, FuncFn)] = &[(MIX_AT, mix)];
+
+/// A program with MIX, which calls `dst`.
+fn mix_context(dst: u32) -> Context {
+    // mov eax, dst; call eax; ret
+    let mut code = vec![0xb8];
+    code.extend_from_slice(&dst.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
+    let mut ctx = context(&code);
+    ctx.memory[MIX_AT..][..MIX.len()].copy_from_slice(&MIX);
+    ctx.funcs = MIX_FUNCS;
+    ctx
+}
+
+/// Code the program copied out of a translated function, by plain stores (no copy is noted when
+/// it is made): a call into it runs the original's translation. Copied and then patched (Galaxy's
+/// non-MMX mixer, whose first patch is 0x102 bytes in): the bytes at the copy are interpreted,
+/// and the call doesn't fail.
+#[test]
+fn patched_code_copy() {
+    let _serial = serial();
+    for (dst, patch, edx, runs) in [(0x42000u32, None, 9, 1), (0x42100, Some(5u8), 5, 0)] {
+        let mut ctx = mix_context(dst);
+        for (i, b) in MIX.iter().enumerate() {
+            ctx.memory.write::<u8>(dst + i as u32, *b);
+        }
+        if let Some(v) = patch {
+            ctx.memory.write::<u8>(dst + 21, v);
+        }
+        MIXED.store(0, Ordering::Relaxed);
+        run_code(&mut ctx);
+        assert_eq!(ctx.cpu.regs.edx, edx, "{dst:#x}");
+        assert_eq!(
+            MIXED.load(Ordering::Relaxed),
+            runs,
+            "{dst:#x}: the translation's runs"
+        );
+    }
+}
+
+/// The limit of that: a copy patched within its first 16 bytes before it is first called is
+/// like no function. It is code only where the interpreter takes code anyway (an executable
+/// allocation), as before it was copied.
+#[test]
+fn copy_patched_at_its_start_is_unknown() {
+    let _serial = serial();
+    let dst = 0x4a200;
+    let mut ctx = mix_context(dst);
+    ctx.memory[dst..][..MIX.len()].copy_from_slice(&MIX);
+    ctx.memory.write::<u8>(dst + 1, 7);
+    assert_eq!(ctx.copied_code(dst), None);
+    assert!(!super::accepts(&ctx, dst));
+    // Its 16th byte on: taken for MIX's changed copy, and interpretable.
+    let dst = 0x4b300;
+    ctx.memory[dst..][..MIX.len()].copy_from_slice(&MIX);
+    ctx.memory.write::<u8>(dst + 16, 7);
+    assert_eq!(ctx.copied_code(dst), None);
+    assert!(super::accepts(&ctx, dst));
 }

@@ -4,8 +4,8 @@ use runtime::Context;
 use crate::{
     Ptr,
     dllexport::win32flags,
-    heap::Heap,
-    kernel32::{self, HANDLE, lock},
+    heap::{Core, Heap},
+    kernel32::{self, HANDLE},
 };
 
 win32flags! {
@@ -28,7 +28,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// one, each is logged and the first is reported as a failure of kind "oom" (THESEUS_FAIL, see
 /// crash.rs). HEAP_GENERATE_EXCEPTIONS would raise STATUS_NO_MEMORY instead, but raising from
 /// here isn't supported (kernel32::seh raises only from raw builtins), so it returns NULL too.
-fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
+fn alloc_failed(api: &str, heap: &Core, flags: HEAP_FLAGS, bytes: u32) {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // HEAP_GENERATE_EXCEPTIONS on the call or given to HeapCreate (Wine: RtlAllocateHeap's
     // heap_set_status raises STATUS_NO_MEMORY for either).
@@ -104,13 +104,19 @@ fn is_large_block(bytes: u32) -> bool {
     u64::from(bytes.max(8)).saturating_add(8 + 7) & !7 >= HEAP_MIN_LARGE_BLOCK_SIZE
 }
 
-/// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
+/// HeapAlloc on `heap`, which is locked for the call: the block, or 0 (NULL) when the heap is
+/// full.
 pub(super) fn heap_alloc(
     heap: &Heap,
     mem: &mut runtime::Memory,
     flags: HEAP_FLAGS,
     bytes: u32,
 ) -> u32 {
+    core_alloc(&heap.lock(), mem, flags, bytes)
+}
+
+/// HeapAlloc on a locked heap: the block, or 0 (NULL) when the heap is full.
+fn core_alloc(heap: &Core, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
     if !heap.growable() && is_large_block(bytes) {
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
@@ -155,9 +161,8 @@ fn zeroed_size(bytes: u32) -> u32 {
 // heap_validate_ptr, heap_validate); dlls/kernelbase/memory.c HeapValidate
 #[win32_derive::dllexport]
 pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) -> bool {
-    let _ = dwFlags; // HEAP_NO_SERIALIZE only: the heap's lock is the kernel32 one here.
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(hHeap) else {
+    let _ = dwFlags; // HEAP_NO_SERIALIZE only: the heap's own lock is taken either way.
+    let Some(heap) = locked(hHeap) else {
         return false;
     };
     if lpMem == 0 {
@@ -176,12 +181,11 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 #[win32_derive::dllexport]
 #[inline(always)]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
-    let state = super::state::lock_inline();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = locked(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    heap_alloc(heap, &mut ctx.memory, dwFlags, dwBytes)
+    core_alloc(&heap, &mut ctx.memory, dwFlags, dwBytes)
 }
 
 #[win32_derive::dllexport]
@@ -308,10 +312,14 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
     if let Some(heap) = state.heaps.remove(hHeap) {
+        let segments = heap.segments();
+        // Dropped under kernel32's lock: from here on no thread finds the heap, by its handle
+        // or through its owner (one that has it locked now is waited for).
+        drop(heap);
         drop(state);
         // VirtualQuery no longer reports HeapCreate's reservation, nor the segments it grew.
         super::vprot::released(hHeap);
-        for (segment, _) in heap.segments() {
+        for (segment, _) in segments {
             super::vprot::released(segment.start);
         }
         crate::faked::faked!(
@@ -335,8 +343,7 @@ pub fn HeapSize(
         log::warn!("HeapSize flags {dwFlags:x}");
     }
     // Wine: dlls/ntdll/heap.c RtlSizeHeap (not a heap: ~0, ERROR_INVALID_PARAMETER)
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = locked(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     };
@@ -365,8 +372,7 @@ pub fn HeapFree(
     if lpMem.addr == 0 {
         return true;
     }
-    let state = super::state::lock_inline();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = locked(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
@@ -380,9 +386,22 @@ pub fn HeapFree(
     true
 }
 
-/// HeapReAlloc on `heap`: the (maybe moved) block, or 0 (NULL) with the block left as it was.
+/// HeapReAlloc on `heap`, which is locked for the call: the (maybe moved) block, or 0 (NULL)
+/// with the block left as it was.
 pub(super) fn heap_realloc(
     heap: &Heap,
+    mem: &mut runtime::Memory,
+    flags: HEAP_FLAGS,
+    addr: u32,
+    bytes: u32,
+) -> u32 {
+    core_realloc(&heap.lock(), mem, flags, addr, bytes)
+}
+
+/// HeapReAlloc on a locked heap: the (maybe moved) block, or 0 (NULL) with the block left as
+/// it was.
+fn core_realloc(
+    heap: &Core,
     mem: &mut runtime::Memory,
     flags: HEAP_FLAGS,
     addr: u32,
@@ -518,12 +537,30 @@ pub fn HeapReAlloc(
     if lpMem.addr == 0 {
         return 0;
     }
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = locked(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    heap_realloc(heap, &mut ctx.memory, dwFlags, lpMem.addr, dwBytes)
+    core_realloc(&heap, &mut ctx.memory, dwFlags, lpMem.addr, dwBytes)
+}
+
+/// The heap behind a heap handle (one from HeapCreate, or the process heap), locked for this
+/// call; None for a handle that is neither. kernel32's lock is taken only when the heap's
+/// table doesn't have the handle: the first time it is asked for, and again after another
+/// heap in the same 64 KiB took its entry (heap/owner.rs).
+#[inline(always)]
+fn locked(hHeap: HANDLE) -> Option<crate::heap::Guard> {
+    // (As kernel32's lock had it: parallel mode reports a guest thread that got here around
+    // the builtins' wrappers.)
+    crate::gil::check_held("kernel32 heap");
+    crate::heap::by_handle(hHeap).or_else(|| locked_by_owner(hHeap))
+}
+
+#[cold]
+#[inline(never)]
+fn locked_by_owner(hHeap: HANDLE) -> Option<crate::heap::Guard> {
+    let state = kernel32::lock();
+    Some(state.heap(hHeap)?.registered())
 }
 
 impl kernel32::State {
@@ -855,13 +892,12 @@ pub fn HeapSummary(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpSummary: u3
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = locked(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
     let (allocated, total) = heap.summary(&mut ctx.memory);
-    drop(state);
+    drop(heap);
     crate::faked::faked!(
         "kernel32",
         "HeapSummary: the heap's whole memory is reported committed (cbCommitted = cbReserved)"
@@ -903,13 +939,12 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
     };
     let data = word(0);
     let flags = (word(8) >> 16) as u16;
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = locked(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
     let next = heap.walk(&ctx.memory, data, flags);
-    drop(state);
+    drop(heap);
     let e = match next {
         Ok(e) => e,
         Err(error) => {
@@ -962,12 +997,10 @@ pub fn HeapQueryInformation(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let state = kernel32::lock();
-    let Some(info) = state.heap(HeapHandle).map(Heap::compat_info) else {
+    let Some(info) = locked(HeapHandle).map(|heap| heap.compat_info()) else {
         kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    drop(state);
     if ReturnLength != 0
         && !crate::guest::write_bytes(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
     {
@@ -1041,8 +1074,7 @@ pub fn HeapSetInformation(
         crate::guest::bad_pointer("HeapSetInformation", HeapInformation);
         return false;
     };
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(HeapHandle) else {
+    let Some(heap) = locked(HeapHandle) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
