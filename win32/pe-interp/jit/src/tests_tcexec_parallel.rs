@@ -32,7 +32,12 @@ impl Site<'_> {
             .filter_map(|l| l.split(',').next())
             .find(|n| n.bytes().all(|c| c.is_ascii_digit()))
             .unwrap_or_else(|| panic!("{at} enters no block\n{}", self.func));
-        let (_, rest) = self.func.split_once(&format!("\nb{to}:\n")).unwrap();
+        self.from(&format!("b{to}"))
+    }
+
+    /// The text from label `at` to the next block.
+    fn from(&self, at: &str) -> &str {
+        let (_, rest) = self.func.split_once(&format!("\n{at}:\n")).unwrap();
         let next = |l: &str| {
             l.strip_prefix('b')
                 .and_then(|l| l.strip_suffix(':'))
@@ -188,8 +193,13 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
 /// How many mode tests of `kind` the module has, each with volatile guest accesses in the
 /// parallel copy, every scalar one, and fewer in the serial one.
 pub(crate) fn copies(ll: &str, kind: &str) -> usize {
-    let sites: Vec<_> = sites(ll).into_iter().filter(|s| s.kind == kind).collect();
-    for s in &sites {
+    accesses(ll, kind).len()
+}
+
+/// `copies`' checks; the guest loads and stores in each parallel copy.
+pub(crate) fn accesses(ll: &str, kind: &str) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for s in sites(ll).into_iter().filter(|s| s.kind == kind) {
         let (serial, parallel) = match kind {
             "range" => (s.block(&s.serial), s.block(&s.parallel)),
             "spill" => {
@@ -215,14 +225,16 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
                     |l: &str| s.between(l, &(l.strip_suffix("fast").unwrap().to_string() + "done"));
                 (copy(&s.serial), copy(&s.parallel))
             }
+            "frame" => (s.from(&s.serial), s.between(&s.parallel, &s.serial)),
             _ => panic!("{kind} has no copies"),
         };
-        for access in ["load ", "store "] {
+        let [loads, stores] = ["load ", "store "].map(|access| {
             let guest = |l: &&str| l.contains(access) && l.contains("!tbaa !4");
-            for l in parallel.lines().filter(guest) {
-                assert!(l.contains(" volatile "), "{kind}, the parallel copy: {l}");
-            }
-        }
+            let of = parallel.lines().filter(guest);
+            of.inspect(|l| assert!(l.contains(" volatile "), "{kind}, the parallel copy: {l}"))
+                .count()
+        });
+        found.push((loads, stores));
         // An x87 loop may keep some accesses volatile for reasons of its own.
         let kept = |t: &str| t.matches(" volatile ").count();
         assert!(
@@ -230,21 +242,115 @@ pub(crate) fn copies(ll: &str, kind: &str) -> usize {
             "{kind}\nserial:\n{serial}\nparallel:\n{parallel}"
         );
     }
-    sites.len()
+    found
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod page {
-    use iced_x86::code_asm::*;
+    use std::collections::BTreeSet;
+    use std::ffi::{c_int, c_void};
 
-    use crate::tests_exec::case;
-    use crate::tests_tcexec_fns::{DATA, Hooks, check_ir, fun};
+    use iced_x86::code_asm::*;
+    use runtime::{CPU, Context, Memory};
+
+    use crate::tests_exec::{Asm, case};
+    use crate::tests_tcexec_fns::{
+        CODE, DATA, DONE, Hooks, STACK, check_ir, diff, load, lower_leaf, out, stubs,
+    };
+    use crate::{ir, llvm};
 
     unsafe extern "C" {
-        fn mprotect(a: *mut std::ffi::c_void, len: usize, prot: std::ffi::c_int)
-        -> std::ffi::c_int;
+        fn mmap(
+            a: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            at: i64,
+        ) -> *mut c_void;
+        fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(a: *mut c_void, len: usize) -> c_int;
     }
 
+    /// A guest page boundary.
+    const END: u32 = 0x10_0000;
+
+    /// Runs `code`, whose loop reads ahead (`kind`, see `sites`), in both modes of the scheduler's
+    /// test. The guest starts `skew` bytes into a host page, and can't read from END - `skew` on:
+    /// a host page starts there. `words`: addresses and their dwords, the rest 0. `start`:
+    /// EAX, EBX and ESI; EDI is DATA. `want`: the registers after it, in `Out`'s order; its last
+    /// instruction is xor ebx, ebx. Nothing else may change.
+    ///
+    /// The guest's memory is a mapping of its own: `Memory`'s starts where the allocator puts it
+    /// (deusex-web issue 2936).
+    fn scan_to_the_end(
+        (name, code): (String, Asm),
+        kind: &str,
+        skew: u32,
+        words: impl Iterator<Item = (u32, u32)>,
+        start: [u32; 3],
+        want: [u32; 8],
+    ) {
+        const PAGE: usize = 4096;
+        const READ_WRITE: c_int = 1 | 2;
+        const PRIVATE_ANONYMOUS: c_int = 2 | 0x20;
+        let region = lower_leaf(CODE, code);
+        let ll = llvm::module_tc(&[&region], &|_| None);
+        assert!(super::sites(&ll).iter().any(|s| s.kind == kind), "{ll}");
+        let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "scan_page", &[region.pc]) else {
+            return;
+        };
+        let len = END as usize + PAGE;
+        let map = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                READ_WRITE,
+                PRIVATE_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map as isize, -1, "mmap");
+        let bad = unsafe { map.byte_add(END as usize) };
+        assert_eq!(unsafe { mprotect(bad, PAGE, 0) }, 0, "mprotect");
+        let base = unsafe { map.byte_add(skew as usize) };
+        let readable = (END - skew) as usize;
+        for (at, v) in words.chain([(STACK, DONE)]) {
+            assert!(at as usize + 4 <= readable);
+            let p = unsafe { base.byte_add(at as usize) };
+            unsafe { p.cast::<u32>().write_unaligned(v.to_le()) };
+        }
+        let memory = || unsafe { std::slice::from_raw_parts(base.cast::<u8>(), readable) };
+        let before = memory().to_vec();
+        // Only its registers are used.
+        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        for parallel in [0, 1] {
+            unsafe { *m.parallel = parallel };
+            ctx.cpu = CPU::default();
+            let r = &mut ctx.cpu.regs;
+            [r.eax, r.ebx, r.esi] = start;
+            (r.edi, r.esp) = (DATA, STACK);
+            let mut after = out(&ctx, DONE);
+            after.regs = want;
+            // xor ebx, ebx: ZF and PF set, CF, SF and OF clear.
+            after.flags = 0x44;
+            let st = unsafe {
+                (&raw mut ctx)
+                    .cast::<u8>()
+                    .add(std::mem::offset_of!(Context, cpu))
+            };
+            let x = unsafe { (m.fns[0])(st, base.cast(), CODE) };
+            assert_eq!(((x >> 32) as u32, x as u32), (ir::EXIT_RET, DONE), "{name}");
+            let bad = diff(&out(&ctx, x as u32), &after, 0x8c5);
+            assert!(bad.is_empty(), "{name}, parallel {parallel}: {bad:?}");
+            assert!(memory() == before, "{name}, parallel {parallel}: memory");
+        }
+        assert_eq!(unsafe { munmap(map, len) }, 0, "munmap");
+    }
+
+    /// The word scan (llvm_scan.rs word_prefix) leaves the last 32 bytes of a guest page to the
+    /// scalar loop: the guest may start 16 bytes into a host page, as malloc's large blocks do.
     #[test]
     fn byte_pair_compare_stops_before_guard_page() {
         use crate::tests_tcexec_ranges::byte_pair_compare;
@@ -283,8 +389,7 @@ mod page {
 
     #[test]
     fn word_scan_stops_before_guard_page() {
-        const PAGE: u32 = 0x20_0000;
-        let (name, code) = case("word scan near a page boundary", |a| {
+        let scan = case("word scan near a page boundary", |a| {
             let mut again = a.create_label();
             a.mov(ecx, esi)?;
             a.set_label(&mut again)?;
@@ -295,28 +400,16 @@ mod page {
             a.xor(ebx, ebx)?;
             a.ret()
         });
-        check_ir(
-            "word_scan_stops_before_guard_page",
-            vec![fun(&name, code, vec![])],
-            2,
-            &Hooks {
-                prep: &|_, ctx| {
-                    let end = ctx.memory.base_ptr() as usize + PAGE as usize;
-                    let host = end & !4095;
-                    assert!(end - host <= 16);
-                    // One scalar word, a complete vector, then four scalar
-                    // words. A second vector would touch the guard page.
-                    let first = PAGE - 68;
-                    for i in 0..13 {
-                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 12));
-                    }
-                    ctx.cpu.regs.esi = first;
-                    assert_eq!(unsafe { mprotect(host as *mut _, 4096, 0) }, 0);
-                },
-                ..Hooks::none()
-            },
-            false,
-            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "wordscan")),
+        // One scalar word, a complete vector, then four scalar words. A second vector would touch
+        // the unreadable page.
+        let first = END - 68;
+        scan_to_the_end(
+            scan,
+            "wordscan",
+            16,
+            [(first + 4 * 12, 1)].into_iter(),
+            [0, 1000, first],
+            [1, first + 4 * 13, 0, 0, first, DATA, STACK + 4, 0],
         );
     }
 
@@ -324,9 +417,7 @@ mod page {
     /// page: the page after the match may be unreadable, where the guest's own loop never gets.
     #[test]
     fn a_words_scan_stays_in_its_page() {
-        // Past the 1 MiB the harness resets between runs, so the page can stay unreadable.
-        const PAGE: u32 = 0x20_0000;
-        let (name, code) = case("a match just before an unreadable page", |a| {
+        let scan = case("a match just before an unreadable page", |a| {
             let mut head = a.create_label();
             let mut latch = a.create_label();
             let mut hit = a.create_label();
@@ -348,41 +439,17 @@ mod page {
             a.xor(ebx, ebx)?;
             a.ret()
         });
-        check_ir(
-            "a_words_scan_stays_in_its_page",
-            vec![fun(&name, code, vec![])],
-            2,
-            &Hooks {
-                prep: &|_, ctx| {
-                    // The host page that holds the guest page's end. The guest's memory starts 16
-                    // bytes into a host page (malloc's header), so that host page starts 16 bytes
-                    // before the end: the words below stop short of it.
-                    let end = ctx.memory.base_ptr() as usize + PAGE as usize;
-                    let host = end & !4095;
-                    assert!(end - host <= 16, "the guest starts {} in", end - host);
-                    // 24 words to the page's end: one vector, then the scalar loop, which stops at
-                    // the match in word 19. A second vector would read the unreadable page.
-                    let first = PAGE - 24 * 4;
-                    for i in 0..20 {
-                        ctx.memory.write::<u32>(first + 4 * i, u32::from(i == 19));
-                        ctx.memory.write::<u32>(DATA + 4 * i, u32::from(i == 19));
-                    }
-                    ctx.cpu.regs.eax = 0;
-                    ctx.cpu.regs.ebx = 1000;
-                    ctx.cpu.regs.esi = first;
-                    ctx.cpu.regs.edi = DATA;
-                    assert_eq!(unsafe { mprotect(host as *mut _, 4096, 0) }, 0, "mprotect");
-                },
-                oracle: &|_, _, c, _| {
-                    if c.regs[0] == 19 {
-                        vec![]
-                    } else {
-                        vec![format!("eax {}, want the match at 19", c.regs[0])]
-                    }
-                },
-            },
-            false,
-            |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "words"), "{ll}"),
+        // 24 words to the page's end: one vector, then the scalar loop, which stops at the match
+        // in word 19. A second vector would read the unreadable page.
+        let first = END - 24 * 4;
+        let at = 19 * 4;
+        scan_to_the_end(
+            scan,
+            "words",
+            0,
+            [(first + at, 1), (DATA + at, 1)].into_iter(),
+            [0, 1000, first],
+            [19, first + at, DATA + at, 0, first, DATA, STACK + 4, 0],
         );
     }
 }

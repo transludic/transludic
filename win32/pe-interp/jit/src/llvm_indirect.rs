@@ -523,7 +523,10 @@ impl<'a> Indirect<'a> {
                     continue;
                 }
                 let name = shims.entry(pcs).or_insert_with_key(|pcs| {
-                    let mut s = String::from("tcip");
+                    // Not `tcip`: with one target that is the name of a loop's own copy of
+                    // the callee (`@tcip_X`, llvm.rs), which the same module can have, and
+                    // opt refuses a module that has a name twice (deusex-web issue 2965).
+                    let mut s = String::from("tcig");
                     for pc in pcs {
                         let _ = write!(s, "_{pc:x}");
                     }
@@ -614,14 +617,30 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
     sites
         .values()
         .flatten()
-        .filter(|r| {
-            leaf::eligible(r) || guards && leaf::guarded(r) && leaf::guarded_regs(r, leaves)
+        .filter(|body| {
+            leaf::eligible(body)
+                || guards
+                    && leaf::guarded(body)
+                    && leaf::guarded_regs(body, leaves)
+                    && !called_by_a_sibling(body, leaves)
         })
         .map(|r| r.pc)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .take(u32::BITS as usize)
         .collect()
+}
+
+/// Whether another private copy calls `body` directly. It has no mask to
+/// pass on, so `body` can't take one (issue 2942).
+fn called_by_a_sibling(body: &Region, leaves: &[&Region]) -> bool {
+    leaves.iter().any(|l| {
+        l.pc != body.pc
+            && l.blocks.iter().any(|b| {
+                matches!(b.ops.last(), Some(Op::Call(c))
+                    if constant(b, c.exit.pc) == Some(body.pc))
+            })
+    })
 }
 
 pub(super) struct CallbackLoops {

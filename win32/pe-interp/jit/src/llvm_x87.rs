@@ -1359,23 +1359,26 @@ fn fixed_barrier(op: &Op, prefixes: &BTreeMap<usize, DividePrefix>, bi: usize) -
 /// counter and yield. Permit it as a barrier only if no branch can get
 /// back to the x87 work or reach a call from this point.
 fn integer_spin_suffix(r: &Region, i: usize) -> bool {
-    r.blocks[i..].iter().flat_map(|b| &b.ops).all(|op| match op {
-        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
-            e.to as usize >= i && e.poll.is_none()
-        }
-        Op::Br(Target::Out(_))
-        | Op::BrIf(_, Target::Out(_))
-        | Op::Param(_)
-        | Op::Const(_)
-        | Op::Bin(..)
-        | Op::Eqz(_)
-        | Op::Popcnt(_)
-        | Op::Select(..)
-        | Op::Load { .. }
-        | Op::Store { .. }
-        | Op::Spin(false) => true,
-        _ => false,
-    })
+    r.blocks[i..]
+        .iter()
+        .flat_map(|b| &b.ops)
+        .all(|op| match op {
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                e.to as usize >= i && e.poll.is_none()
+            }
+            Op::Br(Target::Out(_))
+            | Op::BrIf(_, Target::Out(_))
+            | Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::Spin(false) => true,
+            _ => false,
+        })
 }
 
 /// A leaf can extract the fractional part by subtracting its own
@@ -1488,7 +1491,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
                 Op::Spin(false)
-                    if j == 0 && !hints.is_empty() && r.blocks.len() <= 64
+                    if j == 0
+                        && !hints.is_empty()
+                        && r.blocks.len() <= 64
                         && integer_spin_suffix(r, i) =>
                 {
                     spin = true;
@@ -1561,7 +1566,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                         // continuation if this prediction was wrong.
                         if !hints.is_empty()
                             && let [body @ .., Op::Call(consume)] = next.ops.as_slice()
-                            && !body.iter().any(|op| barrier(op) || matches!(op, Op::X87(_)))
+                            && !body
+                                .iter()
+                                .any(|op| barrier(op) || matches!(op, Op::X87(_)))
                             && let Some(Op::Const(pc)) = body.get(consume.exit.pc as usize)
                             && hints.contains(&(*pc, 1))
                         {
@@ -1689,8 +1696,12 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         return None;
     }
     if forwarded_result
-        && (callback || r.blocks.len() > 64 || calls > 12 || predicted < 2
-            || windows < 2 || !needs_control)
+        && (callback
+            || r.blocks.len() > 64
+            || calls > 12
+            || predicted < 2
+            || windows < 2
+            || !needs_control)
     {
         return None;
     }
@@ -2883,8 +2894,10 @@ precision:
   %error = call <2 x double> @llvm.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %neg)
   ret <2 x double> %error
 }"#.into());
-        // As in directed_result, only normal or zero products stay
-        // on this path. Chop subtracts one ULP from the encoding if
+        // As in directed_result, only zero products and those of 2^-959
+        // or more stay on this path: below that an inexact product's
+        // residual can lie under the subnormals, where the FMA gives
+        // zero (issue 2967). Chop subtracts one ULP from the encoding if
         // the nonzero residual and the nearest product disagree in sign.
         let _ = writeln!(
             self.body,
@@ -2895,7 +2908,7 @@ precision:
   %r = fmul <2 x double> %p, %q
   %bits = bitcast <2 x double> %r to <2 x i64>
   %abs = call <2 x double> @llvm.fabs.v2f64(<2 x double> %r)
-  %tiny = fcmp olt <2 x double> %abs, <double 0x0010000000000000, double 0x0010000000000000>
+  %tiny = fcmp olt <2 x double> %abs, <double 0x0400000000000000, double 0x0400000000000000>
   %finite = fcmp olt <2 x double> %abs, <double 0x7FF0000000000000, double 0x7FF0000000000000>
   %nonzero = fcmp one <2 x double> %r, zeroinitializer
   %bad = and <2 x i1> %tiny, %nonzero
@@ -2967,15 +2980,41 @@ precision:
                 // either operand from the sum stays below 3 * 2^1022,
                 // and recovering the other differs only by rounding.
                 // Retry the top two bins where recovery could overflow.
-                let limit = if !single && add { 2044 } else { 2046 };
+                //
+                // The FMA residual of a product or quotient has bits down
+                // to 2^-105 of the product (the dividend) and rounds to
+                // zero if they lie below the subnormals. Leave those under
+                // 2^-959 to the runtime, which scales them (issue 2937).
+                let (low, limit) = match op {
+                    _ if single => (1, 2046),
+                    FOp::Mul => (64, 1983),
+                    _ if add => (1, 2044),
+                    _ => (1, 2046),
+                };
                 let _ = writeln!(
                     self.body,
                     r#"  {me}exp = lshr i64 {me}bits, 52
   {me}e = and i64 {me}exp, 2047
-  {me}bias = sub i64 {me}e, 1
+  {me}bias = sub i64 {me}e, {low}
   {me}normal = icmp ult i64 {me}bias, {limit}
-  {me}zero = fcmp oeq double {me}r, 0.0
-  {me}ok = or i1 {me}normal, {me}zero
+  {me}zero = fcmp oeq double {me}r, 0.0"#
+                );
+                let mut fits = format!("{me}normal");
+                if !single && matches!(op, FOp::Div | FOp::DivR) {
+                    // The dividend's biased exponent is 64 or more.
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}abits = bitcast double {a} to i64
+  {me}atwice = shl i64 {me}abits, 1
+  {me}large = icmp uge i64 {me}atwice, {}
+  {me}sized = and i1 {fits}, {me}large"#,
+                        64u64 << 53
+                    );
+                    fits = format!("{me}sized");
+                }
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}ok = or i1 {fits}, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
                 );
                 self.label(good);
@@ -2983,10 +3022,9 @@ precision:
         }
         // A widened f32 times a value with at most 29 significant bits
         // fits in f64. A finite, normal product then needs no correction.
-        // At the lowest normal boundary the only possible inexact case
-        // is a half-subnormal tie. Its FMA residual rounds to zero, as it
-        // also does for a product that rounded to zero. The checks above
-        // already sent nonzero subnormal and nonfinite results to general.
+        // The checks above already sent nonfinite and small nonzero results
+        // to general. A product that rounded to zero keeps it: its FMA
+        // residual rounds to zero too.
         let exact = if !single && op == FOp::Mul && (raw_f32.0 || raw_f32.1) {
             if raw_f32.0 && raw_f32.1 {
                 return format!("{me}r");

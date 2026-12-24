@@ -1108,9 +1108,11 @@ pub(super) fn frames(
     }
     // All the offsets are now known. Version at most one accumulator
     // per frame and include the last byte of an m64 in its bound.
+    let planned: Vec<_> = loops.iter().map(Option::is_some).collect();
     for (i, b) in r.blocks.iter().enumerate() {
         if let Some(Frame::Offset { root, delta, .. }) = frames[i]
             && let Some(end) = accumulator_end(b)
+            && !enters_loop(r, i, &planned)
             && let Some(Frame::Check { lo, hi, scope }) = &mut frames[root]
             && scope.is_none()
             && end
@@ -1551,6 +1553,15 @@ fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
     })
 }
 
+/// Does this block branch to another one with a plan? The branch checks the
+/// loop's entry, so there can't be two copies of it.
+fn enters_loop(r: &Region, bi: usize, planned: &[bool]) -> bool {
+    r.blocks[bi].ops.iter().any(|op| {
+        matches!(op, Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e))
+            if e.to as usize != bi && planned[e.to as usize])
+    })
+}
+
 pub(super) fn loops(
     r: &Region,
     fixed: &x87win::Fixed,
@@ -1608,8 +1619,9 @@ pub(super) fn loops(
         .collect();
     let copies = ordinary_copies(r, &mut plans);
     if copies.is_none() && !r.split && !fixed.directed {
+        let planned: Vec<_> = plans.iter().map(Option::is_some).collect();
         for (i, plan) in plans.iter_mut().enumerate() {
-            if plan.is_none() {
+            if plan.is_none() && !enters_loop(r, i, &planned) {
                 *plan = counted::plan(r, i, fixed, decls);
             }
         }
@@ -2663,9 +2675,17 @@ impl Lx<'_> {
             }
         }
         self.resume_vectors(tag);
+        // The cold copy has the function's own parameters.
+        let mut params = "ptr %st".to_string();
+        if self.private_regs {
+            params += ", ptr %leaf_regs";
+        }
+        if self.borrowed_check {
+            params += ", ptr %checked";
+        }
         let _ = writeln!(
             self.body,
-            "  %{name}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
+            "  %{name}_resume = tail call i64 @t_{:x}_windows({params}, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
             self.r.pc, b.pc
         );
     }

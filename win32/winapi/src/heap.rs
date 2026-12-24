@@ -8,6 +8,8 @@ use runtime::Memory;
 
 mod lfh;
 mod nodes;
+#[cfg(test)]
+mod release_tests;
 mod walk;
 
 use nodes::{FreeNode, Nodes};
