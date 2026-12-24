@@ -837,6 +837,10 @@ impl CodeGen<'_> {
             .with_patched(patched)
             .with_checks(checks.clone())
             .with_count(super::func::count_on());
+        let formed = match &self.ir_call_flags {
+            Some((entry, _)) => formed.with_call_reads(entry.iter().copied().collect()),
+            None => formed,
+        };
         let formed = match siblings {
             Some(s) => formed.with_siblings(s),
             None => formed,

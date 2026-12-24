@@ -170,6 +170,13 @@ pub struct Formed {
     /// address: the code bytes to compare before each runs. Others than these leave with
     /// `EXIT_GUARD` there.
     checks: HashMap<u32, Vec<ByteCheck>>,
+    /// tc, a Windows image: the functions whose entry reads arithmetic flags a direct call
+    /// hands them (tc func::flag_modes: they read them before writing them, or pass them back
+    /// to a caller that reads them after the call). A way out through a call to any other
+    /// function, through a pointer, or to an address a jump table doesn't name reads none
+    /// (`Formed::need`), as no compiler's code hands flags there: Rust mode's rule. None (the
+    /// JIT, DOS programs): every way out reads all of them.
+    call_reads: Option<HashSet<u32>>,
 }
 
 /// Code bytes that must be as they were when the code was compiled: the `size` (1, 2 or 4) at
@@ -218,6 +225,43 @@ impl Formed {
     /// A block of a sibling chunk starts at `pc`.
     fn sibling(&self, pc: u32) -> bool {
         self.siblings.as_ref().is_some_and(|s| s.contains(&pc))
+    }
+
+    /// tc, a Windows image: the direct callees that read the flags a call hands them
+    /// (`call_reads`).
+    pub fn with_call_reads(mut self, reads: HashSet<u32>) -> Self {
+        self.call_reads = Some(reads);
+        self
+    }
+
+    /// The arithmetic flags the way out at the end of `l` (a block's last instruction, of
+    /// `end`) reads: a call's callee, or what a jump table's dispatch reaches when its address
+    /// isn't one the table names. Every other way out reads all of them. Liveness
+    /// (`liveness`) and the state the way out takes (`Fe::state`) both come from here.
+    fn need(&self, end: End, l: &Instruction) -> u32 {
+        let Some(reads) = &self.call_reads else {
+            return TRACKED;
+        };
+        match end {
+            // Natively nothing is handed through a pointer or into Windows; the scan
+            // (tc callflags.rs) fails the build of a program whose code reads flags after
+            // such a call.
+            End::CallInd => 0,
+            End::Call if reads.contains(&l.near_branch32()) => TRACKED,
+            End::Call => 0,
+            // A table's other addresses: none of its targets, so no code that reads what
+            // the compare before the table left (Rust mode follows only the table's known
+            // targets). A target another chunk or function has still reads them.
+            End::JmpInd
+                if self
+                    .jumps
+                    .get(&l.ip32())
+                    .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some())) =>
+            {
+                0
+            }
+            _ => TRACKED,
+        }
     }
 
     /// The instructions whose displacement and immediate are read from the code bytes at run
@@ -429,6 +473,7 @@ pub fn form(
         count: false,
         patched: HashMap::new(),
         checks: HashMap::new(),
+        call_reads: None,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -593,13 +638,13 @@ fn liveness(f: &Formed) -> Vec<u32> {
             (*x, *y) = (u, d);
         }
     }
-    let succs: Vec<(Vec<(usize, bool)>, bool)> = (0..n).map(|bi| f.succ(bi)).collect();
+    let succs: Vec<(Vec<(usize, bool)>, u32)> = (0..n).map(|bi| f.succ(bi)).collect();
     let mut live = vec![0u32; n];
     loop {
         let mut changed = false;
         for bi in (0..n).rev() {
-            let (ss, exits) = &succs[bi];
-            let mut out = if *exits { TRACKED } else { 0 };
+            let (ss, need) = &succs[bi];
+            let mut out = *need;
             for &(s, polls) in ss {
                 // Only JIT back edges can exit through a poll.
                 out |= if polls && !f.tc { TRACKED } else { live[s] };
@@ -623,19 +668,20 @@ impl Formed {
 
     /// Block `bi`'s successors in the region (and whether that edge is a back edge, which
     /// polls), and whether it may also leave the region.
-    fn succ(&self, bi: usize) -> (Vec<(usize, bool)>, bool) {
+    fn succ(&self, bi: usize) -> (Vec<(usize, bool)>, u32) {
         let Some(b) = self.blocks.get(bi) else {
-            return (Vec::new(), true);
+            return (Vec::new(), TRACKED);
         };
         let last = self
             .instrs
             .get(b.to.wrapping_sub(1))
             .filter(|_| b.to > b.from);
         let mut v = Vec::new();
-        let mut exits = false;
+        // The flags the ways out read (`need`).
+        let mut out = 0;
         let mut add = |s: Option<usize>, polls: bool| match s {
             Some(s) => v.push((s, polls)),
-            None => exits = true,
+            None => out = TRACKED,
         };
         match (b.end, last) {
             (End::Jcc, Some(l)) => {
@@ -648,9 +694,9 @@ impl Formed {
                 add(self.block_of(t, b.frame), is_back(t, l.ip32()));
             }
             (End::Call | End::CallInd, Some(l)) if self.tc => {
-                add(None, false);
+                out |= self.need(b.end, l);
                 if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                    add(Some(s), false);
+                    v.push((s, false));
                 }
             }
             // Not to itself: an empty block stopped before its own pc (a trap) leaves.
@@ -673,10 +719,10 @@ impl Formed {
                 add(self.block_of(l.next_ip32(), b.frame), false);
             }
             (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
-                add(None, false);
+                out |= self.need(b.end, l);
                 for &t in &self.jumps[&l.ip32()] {
                     if let Some(s) = self.block_of(t, 0) {
-                        add(Some(s), is_back(t, l.ip32()));
+                        v.push((s, is_back(t, l.ip32())));
                     }
                 }
             }
@@ -689,7 +735,7 @@ impl Formed {
             }
             _ => add(None, false),
         }
-        (v, exits)
+        (v, out)
     }
 
     /// The callee's block of a direct call at frame `frame`, if the region runs it inline.
@@ -1133,7 +1179,22 @@ impl Fe<'_> {
     }
 
     fn exit(&mut self, kind: u32, at: u32, count: u32, pc: V, frame: u32, next: u32) -> Exit {
-        let state = self.state(TRACKED);
+        self.exit_reading(TRACKED, kind, at, count, pc, frame, next)
+    }
+
+    /// `exit`, for a way out that reads only the flags `need` (`Formed::need`).
+    #[allow(clippy::too_many_arguments)]
+    fn exit_reading(
+        &mut self,
+        need: u32,
+        kind: u32,
+        at: u32,
+        count: u32,
+        pc: V,
+        frame: u32,
+        next: u32,
+    ) -> Exit {
+        let state = self.state(need);
         Exit {
             kind,
             at,
@@ -1544,7 +1605,8 @@ impl Fe<'_> {
                 } else {
                     self.ind_target(i)
                 };
-                let exit = self.exit(EXIT_CALL, at, n, target, frame, next);
+                let need = self.f.need(end, i);
+                let exit = self.exit_reading(need, EXIT_CALL, at, n, target, frame, next);
                 let cont = if self.f.tc {
                     self.f.block_of(next, frame).map(|b| b as B)
                 } else {
@@ -1667,7 +1729,12 @@ impl Fe<'_> {
                 } else {
                     EXIT_JUMP
                 };
-                let x = self.exit(kind, at, n, t, frame, 0);
+                let need = if frame == 0 {
+                    self.f.need(end, i)
+                } else {
+                    TRACKED
+                };
+                let x = self.exit_reading(need, kind, at, n, t, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::Rep => {
@@ -7538,6 +7605,7 @@ pub mod tcfn {
             count: false,
             patched: HashMap::new(),
             checks: HashMap::new(),
+            call_reads: None,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
