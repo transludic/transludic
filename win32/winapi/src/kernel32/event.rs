@@ -88,8 +88,8 @@ pub(super) static SUSPENDED_THREADS: std::sync::atomic::AtomicU32 =
 
 /// The suspend count's changes, all made under the kernel32 lock.
 // Wine: server/thread.c suspend_thread, resume_thread: one count per thread. A thread that isn't
-// suspended yet is stopped with a signal (stop_thread), wherever it runs; one suspended already
-// isn't signalled again.
+// suspended yet is stopped with a signal (stop_thread), the caller itself too; one suspended
+// already isn't signalled again. Here the caller needs no such request: it waits in the call.
 impl Thread {
     /// SuspendThread: the previous count, or None at the limit (Wine: suspend_thread,
     /// STATUS_SUSPEND_COUNT_EXCEEDED).
@@ -126,7 +126,7 @@ impl Thread {
         prev
     }
 
-    /// The count goes to 0 at once (a terminated thread, one that couldn't be started).
+    /// The count goes to 0 at once (a terminated thread, one whose object goes).
     pub(super) fn unsuspend(&mut self) {
         if self.suspend.get() > 0 {
             self.suspend.set(0);
@@ -135,9 +135,11 @@ impl Thread {
         self.lower();
     }
 
-    /// Suspended, but it may be running guest code: the loop heads look (gil::safepoint).
+    /// Suspended, but it may be running guest code: the loop heads look (gil::safepoint). When
+    /// threads take turns no loop head has anything to do (gil::install sets no hook): a
+    /// suspended thread stops where it takes the turn back.
     pub(super) fn raise(&mut self) {
-        if !std::mem::replace(&mut self.raised, true) {
+        if crate::gil::parallel() && !std::mem::replace(&mut self.raised, true) {
             SAFEPOINT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -150,12 +152,21 @@ impl Thread {
     }
 }
 
+/// The last handle to a thread that ended with its count above 0 (the test bots' turns let a
+/// suspended thread run on), or one the host couldn't start: it leaves nothing in the counts.
+impl Drop for Thread {
+    fn drop(&mut self) {
+        self.unsuspend();
+    }
+}
+
 /// A thread's suspend count (SuspendThread/ResumeThread), which the thread itself reads without
-/// the kernel32 lock: its own clone (thread.rs `self_suspended`) is all it checks at each winapi
+/// the kernel32 lock. Its own clone (thread.rs `self_suspended`) is all it checks at each winapi
 /// entry while some thread is suspended, and at each translated loop head while another thread
-/// suspended one (issue 2199: scanning every kernel32 object there under the lock cost Crysis
-/// 12% of its main thread). It changes only under the kernel32 lock. One count per thread, as Wine's server keeps `thread->suspend`
-/// and stops only that thread (server/thread.c suspend_thread/resume_thread, 929-950).
+/// suspended one. (Scanning every kernel32 object there under the lock cost Crysis 12% of its
+/// main thread: issue 2199.) It changes only under the kernel32 lock. One count per thread, as
+/// Wine's server keeps `thread->suspend` and stops only that thread (server/thread.c
+/// suspend_thread/resume_thread, 929-950).
 #[derive(Clone, Default)]
 pub struct SuspendCount(std::sync::Arc<std::sync::atomic::AtomicU32>);
 
@@ -242,8 +253,7 @@ impl Event {
     /// another event (GRANTED) and a suspended one (`suspended`), which stay registered and
     /// check again when they run; a thread that ended mid-wait is dropped.
     // Wine: server/event.c set_event / event_satisfied, server/thread.c wake_up, check_wait
-    // (a suspended thread's wait isn't satisfied: "if (thread->process->suspend + thread->suspend
-    // > 0) return -1")
+    // (a suspended thread's wait isn't satisfied: "if (is_thread_suspended( thread )) return -1")
     fn set(&mut self, suspended: &[u32]) {
         if !self.manual_reset && !self.signaled {
             self.waiters.retain(|&t| !super::thread::has_ended(t));
@@ -271,7 +281,7 @@ impl Event {
     // Wine: server/event.c event_op PULSE_EVENT: set_event then reset_event; set_event ->
     // event_sync_signal -> wake_up(obj, !manual): every waiter for a manual-reset event, the
     // first for an auto-reset one (whose event_satisfied resets it); check_wait skips a suspended
-    // thread ("if (thread->process->suspend + thread->suspend > 0) return -1").
+    // thread ("if (is_thread_suspended( thread )) return -1").
     fn pulse(&mut self, suspended: &[u32]) {
         self.pulses = self.pulses.wrapping_add(1);
         self.waiters.retain(|&t| !super::thread::has_ended(t));

@@ -1,9 +1,9 @@
 //! Which suspended threads the translated loop heads look for (issue 3025): SAFEPOINT_REQUESTS
 //! counts a thread that another one suspended, since it may be running, and none that suspended
-//! itself or was created suspended: it waits where it is, reading its own count. Wine likewise
-//! signals only a thread that another one suspends while it runs (server/thread.c
-//! suspend_thread, stop_thread). A topic module of its own; each test runs in a process of its
-//! own (the word and the threading mode are the process's).
+//! itself or was created suspended: it waits where it is, reading its own count. (Wine's server
+//! signals the caller too, server/thread.c suspend_thread, stop_thread; what a program sees is
+//! the same.) When threads take turns the word stays 0. A topic module of its own; each test runs
+//! in a process of its own (the word and the threading mode are the process's).
 
 use super::tests_suspend_own::parallel_first_thread;
 use super::*;
@@ -49,15 +49,20 @@ fn turns_first_thread(ctx: &Context) {
     crate::gil::install();
 }
 
-/// The other threads run until `done` (10 s at most).
+/// How long to wait for what must happen, in ms: only a failure takes that long, and a loaded
+/// host may stop a thread for seconds.
+const LIMIT: u32 = 60_000;
+
+/// The other threads run until `done` (LIMIT at most).
 fn until(ctx: &mut Context, what: &str, done: impl Fn() -> bool) {
-    for _ in 0..10_000 {
+    let start = std::time::Instant::now();
+    while start.elapsed().as_millis() < u128::from(LIMIT) {
         if done() {
             return;
         }
         Sleep(ctx, 1);
     }
-    panic!("not within 10 s: {what}");
+    panic!("not within {LIMIT} ms: {what}");
 }
 
 /// The self-suspending thread (`self_suspender`) ran on past its SuspendThread.
@@ -110,7 +115,7 @@ fn self_suspend(ctx: &mut Context) {
     assert_eq!(ResumeThread(ctx, h), 1);
     assert_eq!(counts(), (0, 0));
     until(ctx, "it runs on", || RAN.load(Ordering::SeqCst));
-    assert_eq!(WaitForSingleObject(ctx, h, 5000), 0);
+    assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
     assert_eq!(counts(), (0, 0));
 }
 
@@ -175,40 +180,109 @@ fn suspend_by_another_thread_raises_and_lowers_the_word() {
             assert_eq!(ResumeThread(ctx, other), 1);
             assert_eq!(counts(), (0, 0));
             STOP.store(true, Ordering::SeqCst);
-            assert_eq!(WaitForSingleObject(ctx, h, 5000), 0);
-            assert_eq!(WaitForSingleObject(ctx, other, 5000), 0);
+            assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
+            assert_eq!(WaitForSingleObject(ctx, other, LIMIT), 0);
         },
     );
 }
 
 /// Another thread suspends one that is asleep in its own SuspendThread: it isn't running, so
 /// the word stays 0, and it runs on only when both are resumed.
+fn outside_on_top_of_self(ctx: &mut Context) {
+    let (h, _) = asleep(ctx);
+    assert_eq!(SuspendThread(ctx, h), 1);
+    assert_eq!(counts(), (0, 1));
+    assert_eq!(ResumeThread(ctx, h), 2);
+    assert_eq!(counts(), (0, 1));
+    Sleep(ctx, 50);
+    assert!(!RAN.load(Ordering::SeqCst), "it ran on while suspended");
+    // Resumed, and suspended again before it could look: now it counts, as any thread another
+    // one suspends, and it still waits.
+    assert_eq!(ResumeThread(ctx, h), 1);
+    assert_eq!(SuspendThread(ctx, h), 0);
+    assert_eq!(counts(), (u32::from(crate::gil::parallel()), 1));
+    Sleep(ctx, 50);
+    assert!(!RAN.load(Ordering::SeqCst), "it ran on while suspended");
+    assert_eq!(ResumeThread(ctx, h), 1);
+    assert_eq!(counts(), (0, 0));
+    until(ctx, "it runs on", || RAN.load(Ordering::SeqCst));
+    assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
+}
+
 #[test]
-fn outside_suspend_on_top_of_a_self_suspend() {
+fn outside_suspend_on_top_of_a_self_suspend_in_parallel_mode() {
     in_own_process(
-        concat!(module_path!(), "::outside_suspend_on_top_of_a_self_suspend"),
+        concat!(
+            module_path!(),
+            "::outside_suspend_on_top_of_a_self_suspend_in_parallel_mode"
+        ),
         || {
             let mut ctx = context_of(0x200_0000);
-            let ctx = &mut ctx;
-            parallel_first_thread(ctx);
-            let (h, _) = asleep(ctx);
-            assert_eq!(SuspendThread(ctx, h), 1);
-            assert_eq!(counts(), (0, 1));
-            assert_eq!(ResumeThread(ctx, h), 2);
-            assert_eq!(counts(), (0, 1));
-            Sleep(ctx, 50);
-            assert!(!RAN.load(Ordering::SeqCst), "it ran on while suspended");
-            // Resumed, and suspended again before it could look: now it counts, as any thread
-            // another one suspends, and it still waits.
-            assert_eq!(ResumeThread(ctx, h), 1);
-            assert_eq!(SuspendThread(ctx, h), 0);
-            assert_eq!(counts(), (1, 1));
-            Sleep(ctx, 50);
-            assert!(!RAN.load(Ordering::SeqCst), "it ran on while suspended");
-            assert_eq!(ResumeThread(ctx, h), 1);
-            assert_eq!(counts(), (0, 0));
-            until(ctx, "it runs on", || RAN.load(Ordering::SeqCst));
-            assert_eq!(WaitForSingleObject(ctx, h, 5000), 0);
+            parallel_first_thread(&ctx);
+            outside_on_top_of_self(&mut ctx);
+        },
+    );
+}
+
+#[test]
+fn outside_suspend_on_top_of_a_self_suspend_in_turn_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::outside_suspend_on_top_of_a_self_suspend_in_turn_mode"
+        ),
+        || {
+            let mut ctx = context_of(0x200_0000);
+            turns_first_thread(&ctx);
+            outside_on_top_of_self(&mut ctx);
+        },
+    );
+}
+
+/// A thread suspended after CreateThread and before it ran an instruction runs none until it is
+/// resumed (Wine: server/thread.c suspend_thread counts a thread that is still starting, which
+/// then stops before its entry point).
+fn suspend_before_it_starts(ctx: &mut Context) {
+    // This thread has the turn (or the lock) from the creation to the SuspendThread, and the new
+    // one can't have started.
+    let (h, _) = lock().create_thread(ctx, "new".into(), false, |_| {
+        RAN.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(SuspendThread(ctx, h), 0);
+    Sleep(ctx, 100);
+    assert!(!RAN.load(Ordering::SeqCst), "it ran although suspended");
+    assert_eq!(ResumeThread(ctx, h), 1);
+    assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
+    assert!(RAN.load(Ordering::SeqCst));
+    assert_eq!(counts(), (0, 0));
+}
+
+#[test]
+fn suspend_before_a_thread_starts_in_parallel_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::suspend_before_a_thread_starts_in_parallel_mode"
+        ),
+        || {
+            let mut ctx = context_of(0x200_0000);
+            parallel_first_thread(&ctx);
+            suspend_before_it_starts(&mut ctx);
+        },
+    );
+}
+
+#[test]
+fn suspend_before_a_thread_starts_in_turn_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::suspend_before_a_thread_starts_in_turn_mode"
+        ),
+        || {
+            let mut ctx = context_of(0x200_0000);
+            turns_first_thread(&ctx);
+            suspend_before_it_starts(&mut ctx);
         },
     );
 }
@@ -241,7 +315,7 @@ fn self_suspend_on_top_of_an_outside_suspend() {
             assert_eq!(counts(), (0, 1));
             assert!(!RAN.load(Ordering::SeqCst));
             assert_eq!(ResumeThread(ctx, h), 1);
-            assert_eq!(WaitForSingleObject(ctx, h, 5000), 0);
+            assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
             assert!(RAN.load(Ordering::SeqCst));
 
             let Object::Thread(mut t) = Object::thread(77, false) else {
@@ -290,10 +364,15 @@ fn resume_races_with_self_suspend() {
                     call(ctx, |ctx| ResumeThread(ctx, h));
                 }
             });
-            let start = std::time::Instant::now();
             {
                 let _guest = guest_run();
-                while DONE.load(Ordering::SeqCst) < ROUNDS {
+                // A lost wake-up stops the rounds for good; a loaded host only slows them.
+                let mut last = (0, std::time::Instant::now());
+                while last.0 < ROUNDS {
+                    let done = DONE.load(Ordering::SeqCst);
+                    if done != last.0 {
+                        last = (done, std::time::Instant::now());
+                    }
                     call(ctx, |ctx| {
                         let n = count_of(h);
                         let (word, suspended) = counts();
@@ -304,16 +383,15 @@ fn resume_races_with_self_suspend() {
                         }
                     });
                     assert!(
-                        start.elapsed().as_secs() < 60,
-                        "a wake-up was lost: {} rounds of {ROUNDS}",
-                        DONE.load(Ordering::SeqCst)
+                        last.1.elapsed().as_millis() < u128::from(LIMIT),
+                        "a wake-up was lost: no progress after round {done} of {ROUNDS}"
                     );
                     std::thread::yield_now();
                 }
             }
             // The meddler's last suspend may still hold it: it resumes it itself.
-            assert_eq!(WaitForSingleObject(ctx, h, 10_000), 0);
-            assert_eq!(WaitForSingleObject(ctx, meddler, 10_000), 0);
+            assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
+            assert_eq!(WaitForSingleObject(ctx, meddler, LIMIT), 0);
             assert_eq!(counts(), (0, 0));
         },
     );
@@ -335,32 +413,50 @@ fn terminate_leaves_nothing(ctx: &mut Context, h: HANDLE, id: u32) {
     assert_eq!(counts(), (0, 0));
 }
 
+fn terminate_while_suspended(ctx: &mut Context) {
+    // Asleep in its own SuspendThread.
+    let (h, id) = asleep(ctx);
+    assert_eq!(counts(), (0, 1));
+    terminate_leaves_nothing(ctx, h, id);
+    // The same, suspended by another thread too.
+    let (h, id) = asleep(ctx);
+    assert_eq!(SuspendThread(ctx, h), 1);
+    assert_eq!(counts(), (0, 1));
+    terminate_leaves_nothing(ctx, h, id);
+    // Suspended by another thread only.
+    let (h, id) = spinner(ctx);
+    Sleep(ctx, 5);
+    assert_eq!(SuspendThread(ctx, h), 0);
+    assert_eq!(counts(), (u32::from(crate::gil::parallel()), 1));
+    terminate_leaves_nothing(ctx, h, id);
+}
+
 #[test]
-fn terminate_while_suspended_leaves_the_word_right() {
+fn terminate_while_suspended_leaves_the_word_right_in_parallel_mode() {
     in_own_process(
         concat!(
             module_path!(),
-            "::terminate_while_suspended_leaves_the_word_right"
+            "::terminate_while_suspended_leaves_the_word_right_in_parallel_mode"
         ),
         || {
             let mut ctx = context_of(0x200_0000);
-            let ctx = &mut ctx;
-            parallel_first_thread(ctx);
-            // Asleep in its own SuspendThread.
-            let (h, id) = asleep(ctx);
-            assert_eq!(counts(), (0, 1));
-            terminate_leaves_nothing(ctx, h, id);
-            // The same, suspended by another thread too.
-            let (h, id) = asleep(ctx);
-            assert_eq!(SuspendThread(ctx, h), 1);
-            assert_eq!(counts(), (0, 1));
-            terminate_leaves_nothing(ctx, h, id);
-            // Suspended by another thread only.
-            let (h, id) = spinner(ctx);
-            Sleep(ctx, 5);
-            assert_eq!(SuspendThread(ctx, h), 0);
-            assert_eq!(counts(), (1, 1));
-            terminate_leaves_nothing(ctx, h, id);
+            parallel_first_thread(&ctx);
+            terminate_while_suspended(&mut ctx);
+        },
+    );
+}
+
+#[test]
+fn terminate_while_suspended_leaves_the_word_right_in_turn_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::terminate_while_suspended_leaves_the_word_right_in_turn_mode"
+        ),
+        || {
+            let mut ctx = context_of(0x200_0000);
+            turns_first_thread(&ctx);
+            terminate_while_suspended(&mut ctx);
         },
     );
 }
@@ -411,8 +507,8 @@ fn loops_take_no_slow_path_while_a_thread_sleeps_suspended() {
             assert_eq!(slow_calls(), (0, 0));
             STOP.store(true, Ordering::SeqCst);
             assert_eq!(ResumeThread(ctx, h), 1);
-            assert_eq!(WaitForSingleObject(ctx, h, 5000), 0);
-            assert_eq!(WaitForSingleObject(ctx, other, 5000), 0);
+            assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
+            assert_eq!(WaitForSingleObject(ctx, other, LIMIT), 0);
         },
     );
 }
@@ -446,7 +542,7 @@ fn created_suspended_threads_leave_the_word_alone() {
             assert!(!RAN.load(Ordering::SeqCst));
             assert_eq!(ResumeThread(ctx, h), 1);
             assert_eq!(counts(), (0, 0));
-            assert_eq!(WaitForSingleObject(ctx, h, 5000), 0);
+            assert_eq!(WaitForSingleObject(ctx, h, LIMIT), 0);
             assert!(RAN.load(Ordering::SeqCst));
             assert_eq!(SuspendThread(ctx, h), u32::MAX);
             assert_eq!(ResumeThread(ctx, h), 0);
@@ -491,9 +587,9 @@ fn a_self_suspended_thread_is_still_known_as_suspended() {
 }
 
 /// The program's only thread suspends itself: nothing else could run, so it isn't held there
-/// (gil::hold_suspended) and runs on although suspended. Then the word does count it, so it
-/// stops at its next loop head or call once there are other threads. A thread that ends in that
-/// state is off the word: it runs no more loops.
+/// (gil::hold_suspended) and runs on although suspended. In parallel mode the word then counts
+/// it, so it stops at its next loop head or call. A thread that ends in that state is off the
+/// word, as it runs no more loops, and its object leaves nothing behind when it goes.
 #[test]
 fn a_suspended_thread_that_runs_on_is_counted() {
     in_own_process(
@@ -504,7 +600,7 @@ fn a_suspended_thread_that_runs_on_is_counted() {
         || {
             let mut ctx = context_of(0x200_0000);
             let ctx = &mut ctx;
-            turns_first_thread(ctx);
+            parallel_first_thread(ctx);
             let id = ctx.thread_id;
             let me = {
                 let k = lock();
@@ -530,6 +626,13 @@ fn a_suspended_thread_that_runs_on_is_counted() {
             assert_eq!(word(), 0);
             assert_eq!(ResumeThread(ctx, h), 1);
             assert_eq!(counts(), (0, 0));
+            // The same, never resumed: gone with its last handle.
+            let h = lock().objects.add(Object::thread(10, false));
+            assert_eq!(SuspendThread(ctx, h), 0);
+            thread_ended(h, 10, 0);
+            assert_eq!(counts(), (0, 1));
+            assert!(close(h));
+            assert_eq!(counts(), (0, 0));
         },
     );
 }
@@ -551,7 +654,7 @@ fn suspend_count_stops_at_its_maximum() {
             set_last_error(0xdeadbeef);
             assert_eq!(SuspendThread(ctx, h), u32::MAX);
             assert_eq!(last_error(), 156); // ERROR_SIGNAL_REFUSED
-            assert_eq!(counts(), (1, 1));
+            assert_eq!(counts(), (0, 1));
             assert_eq!(ResumeThread(ctx, h), 127);
         },
     );

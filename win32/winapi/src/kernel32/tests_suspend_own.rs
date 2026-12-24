@@ -105,9 +105,9 @@ fn suspended_thread_stops_at_its_next_winapi_entry() {
     );
 }
 
-/// While a third thread sits suspended by another (so SAFEPOINT_REQUESTS counts it), a thread that isn't suspended runs
-/// its loop heads without taking the GIL and its winapi entries without taking the kernel32
-/// lock; so does the first thread's check.
+/// While a third thread sits suspended by another (so SAFEPOINT_REQUESTS counts it), a thread
+/// that isn't suspended runs its loop heads without taking the GIL and its winapi entries
+/// without taking the kernel32 lock; so does the first thread's check.
 #[test]
 fn unsuspended_thread_takes_no_lock_to_check() {
     in_own_process(

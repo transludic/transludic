@@ -159,6 +159,8 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
             "TerminateThread (THESEUS_THREADS=parallel): the target's handle is signalled while it may still run its own code; it stops at its next winapi call, so a call-free loop never stops (the interpreter has no safepoint)"
         );
     }
+    // ResumeThread of it gives 0 from here on (Wine's kill_thread leaves the count as it was):
+    // the target has to get past its suspension to reach `stop_if_terminated`.
     if let Some(Object::Thread(t)) = kernel32::lock().objects.get_mut(handle) {
         t.unsuspend();
     }
@@ -291,16 +293,16 @@ impl kernel32::State {
                 let ctx = &mut *new_ctx;
                 crate::crash::set_context(ctx);
                 bind_own_suspend(thread_id, count);
-                if suspended {
-                    crate::gil::wait_until(
-                        None,
-                        || match kernel32::lock().objects.get(handle) {
-                            Some(Object::Thread(t)) if t.suspend.get() > 0 => None,
-                            _ => Some(()),
-                        },
-                        || None,
-                    );
-                }
+                // Created suspended, or suspended by another thread since: it runs none of its
+                // code before its count is 0.
+                crate::gil::wait_until(
+                    None,
+                    || match kernel32::lock().objects.get(handle) {
+                        Some(Object::Thread(t)) if t.suspend.get() > 0 => None,
+                        _ => Some(()),
+                    },
+                    || None,
+                );
                 // Terminated before it ever ran (TerminateThread of a new or suspended thread).
                 stop_if_terminated();
                 proc(ctx);
@@ -324,9 +326,7 @@ impl kernel32::State {
             log::warn!("{name} not started: {err}");
             crate::gil::thread_failed(ticket);
             UNSTARTED.lock().unwrap().push(thread_id);
-            if let Some(Object::Thread(mut t)) = self.objects.remove(handle) {
-                t.unsuspend();
-            }
+            self.objects.remove(handle);
             // Its TEB, stack and static TLS copies go too (as end_thread's).
             self.tebs.retain(|&t| t != teb_addr);
             {
@@ -1040,13 +1040,14 @@ fn own_count(id: u32) -> Option<u32> {
 }
 
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
-/// While no thread is, one load (of SUSPENDED_THREADS, which counts this thread too, not of
-/// SAFEPOINT_REQUESTS, which doesn't when it suspended itself). Otherwise the thread reads its own count, with no lock: a
-/// SuspendThread sets its target's count under the kernel32 lock, which the target took and
-/// let go of (the GIL) before it gets here, so it stops at its next check. (Crysis: CRI's ADX
-/// thread in CryRenderD3D9 suspends itself after every round of work and another thread
-/// resumes it, so some thread is suspended nearly all the time; issue 2199.) A context whose
-/// count isn't bound (tests that run a thread id by hand) looks for its object under the lock.
+/// While no thread is, that takes one load, of SUSPENDED_THREADS: it counts every suspended
+/// thread, where SAFEPOINT_REQUESTS leaves out those that suspended themselves. Otherwise the
+/// thread reads its own count, with no lock: a SuspendThread sets its target's count under the
+/// kernel32 lock, which the target took and let go of (the GIL) before it gets here, so it stops
+/// at its next check. (Crysis: CRI's ADX thread in CryRenderD3D9 suspends itself after every
+/// round of work and another thread resumes it, so some thread is suspended nearly all the time;
+/// issue 2199.) A context whose count isn't bound (tests that run a thread id by hand) looks for
+/// its object under the lock.
 pub fn self_suspended() -> bool {
     if kernel32::SUSPENDED_THREADS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return false;
@@ -1123,8 +1124,8 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     }
     if own {
         crate::gil::hold_suspended();
-        // Not held (no other thread, the test bots' turns): it runs on although suspended, so
-        // its next loop head has to look.
+        // Not held (the program has no other thread): it runs on although suspended, and stops
+        // at its next loop head or winapi call.
         if let Some(Object::Thread(t)) = kernel32::lock().objects.get_mut(hThread)
             && t.id == ctx.thread_id
             && t.suspend.get() > 0
