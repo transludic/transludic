@@ -8,9 +8,13 @@ use runtime::Memory;
 
 mod lfh;
 mod nodes;
+mod owner;
 #[cfg(test)]
 mod release_tests;
 mod walk;
+
+pub use owner::Heap;
+pub(crate) use owner::{Guard, by_handle};
 
 use nodes::{FreeNode, Nodes};
 
@@ -19,7 +23,7 @@ use nodes::{FreeNode, Nodes};
 /// room, so its reservation follows what the program uses rather than a guess made up front
 /// (the guest memory's size, runtime GUEST_SIZE, must cover every heap's reservation).
 #[derive(Default)]
-pub struct Heap {
+pub struct Core {
     /// The first segment's address, which is also the heap's handle.
     pub addr: u32,
     desc: String,
@@ -32,7 +36,7 @@ pub struct Heap {
     /// The live blocks allocated with HEAP_ADD_USER_INFO (`alloc_padded`): each is PADDING bytes
     /// longer than its size, which `size` leaves out.
     padded: RefCell<std::collections::BTreeSet<u32>>,
-    /// HeapCreate's growable heaps (`Heap::created`): the size of the next segment, which
+    /// HeapCreate's growable heaps (`Core::created`): the size of the next segment, which
     /// doubles with each one up to WINE_MAX_GROW (Wine's subheap schedule); None for the others,
     /// whose segments are at least `grow`.
     next_grow: Option<std::cell::Cell<u32>>,
@@ -146,10 +150,10 @@ enum LiveBlock {
     Other,
 }
 
-impl Heap {
+impl Core {
     /// A heap of one fixed range (no growth).
     pub fn new(addr: u32, size: u32) -> Self {
-        Heap {
+        Core {
             addr,
             desc: String::new(),
             grow: 0,
@@ -174,16 +178,16 @@ impl Heap {
     pub fn create(desc: &str, size: u32, grow: u32) -> Self {
         let size = runtime::round_to_page(size.max(0x1000));
         let addr = crate::kernel32::mappings().alloc_heap(desc.into(), size);
-        Heap::at(desc, addr, size, grow)
+        Core::at(desc, addr, size, grow)
     }
 
     /// A heap named `desc` over the `size` bytes already mapped at `addr` (HeapCreate's 64 KiB
     /// aligned reservation), growing by segments of at least `grow` bytes.
     pub fn at(desc: &str, addr: u32, size: u32, grow: u32) -> Self {
-        Heap {
+        Core {
             grow,
             desc: desc.into(),
-            ..Heap::new(addr, size)
+            ..Core::new(addr, size)
         }
     }
 
@@ -200,7 +204,7 @@ impl Heap {
         prot: u32,
     ) -> Self {
         let header = header.min(size);
-        Heap {
+        Core {
             desc: desc.into(),
             grow: if growable { WINE_INITIAL_GROW } else { 0 },
             next_grow: growable.then(|| std::cell::Cell::new(WINE_INITIAL_GROW)),
@@ -210,7 +214,7 @@ impl Heap {
                 addr.wrapping_add(header),
                 size.saturating_sub(header),
             )),
-            ..Heap::new(addr, size)
+            ..Core::new(addr, size)
         }
     }
 
@@ -844,7 +848,7 @@ struct FreeList {
     /// The first block's header (`summary`'s walk of the first segment starts there).
     first: u32,
     /// The data addresses of the busy blocks this list handed out, kept from the first
-    /// HeapValidate of a pointer on (Heap::is_busy_block builds it with one walk): None, and no
+    /// HeapValidate of a pointer on (Core::is_busy_block builds it with one walk): None, and no
     /// cost, for a heap that is never validated.
     busy: Option<std::collections::BTreeSet<u32>>,
 }
@@ -1183,7 +1187,7 @@ mod tests {
     #[test]
     fn aligned_with_exact_size() {
         let mut mem = make_memory();
-        let heap = Heap::new(BASE - 4, HEAP_SIZE + 4);
+        let heap = Core::new(BASE - 4, HEAP_SIZE + 4);
         for n in [5, 1, 12, 3] {
             let a = heap.alloc(&mut mem, n);
             assert_eq!(a % 8, 0, "{n}: {a:#x}");
@@ -1210,7 +1214,7 @@ mod tests {
     #[test]
     fn bins_keep_exact_sizes_lifo_and_stats() {
         let mut mem = Memory::leak_new(0x20000);
-        let heap = Heap::new(0x10000, 0x10000);
+        let heap = Core::new(0x10000, 0x10000);
         let before = heap.stats().1;
         let small = heap.alloc(&mut mem, 0);
         let a = heap.alloc(&mut mem, BIN_MAX - 4);
@@ -1230,7 +1234,7 @@ mod tests {
     #[test]
     fn allocations_keep_busy_and_large_indexes_across_bin_hits() {
         let mut mem = Memory::leak_new(0x110000);
-        let h = Heap::new(0x10000, 0x100000);
+        let h = Core::new(0x10000, 0x100000);
         let a = h.alloc(&mut mem, 5);
         assert!(h.is_busy_block(&mem, a));
         assert!(h.free_live(&mut mem, a));
@@ -1251,7 +1255,7 @@ mod tests {
     #[test]
     fn created_heap_keeps_its_only_segment() {
         let mut mem = Memory::leak_new(0x110000);
-        let h = Heap::created("test", 0x10000, 0x100000, 0x484, true, 4);
+        let h = Core::created("test", 0x10000, 0x100000, 0x484, true, 4);
         let initial = h.segments.borrow().clone();
         let small = h.alloc(&mut mem, 16);
         let large = h.alloc(&mut mem, LARGE_BLOCK);
@@ -1268,7 +1272,7 @@ mod tests {
     #[test]
     fn checked_free_keeps_validation_and_padding() {
         let mut mem = Memory::leak_new(0x20000);
-        let h = Heap::new(0x10000, 0x10000);
+        let h = Core::new(0x10000, 0x10000);
         for p in [0, 1, 0x10000, 0x20004, u32::MAX] {
             assert!(!h.free_live(&mut mem, p));
         }
@@ -1288,7 +1292,7 @@ mod tests {
     #[test]
     fn checked_free_rejects_invalid_group_pointers() {
         let mut mem = Memory::leak_new(0x20000);
-        let mut h = Heap::new(0x10000, 0x10000);
+        let mut h = Core::new(0x10000, 0x10000);
         h.lfh = Some(Default::default());
         for _ in 0..17 {
             let p = h.alloc(&mut mem, 8);
@@ -1473,7 +1477,7 @@ mod tests {
         m.set_limit(0x40_0000);
         *crate::kernel32::mappings() = m;
         crate::kernel32::mappings().alloc("low".into(), 0x1000);
-        let heap = Heap::create("test", 0x1000, 0x2000);
+        let heap = Core::create("test", 0x1000, 0x2000);
         let a = heap.alloc(&mut mem, 0x800);
         // Something else maps the memory after the first segment.
         crate::kernel32::mappings().alloc("other".into(), 0x1000);
@@ -1506,8 +1510,8 @@ mod tests {
         m.set_limit(0x400_0000);
         *crate::kernel32::mappings() = m;
         crate::kernel32::mappings().alloc("low".into(), 0x1000);
-        let a = Heap::create("a", 0x1000, 0x1000);
-        let b = Heap::create("b", 0x1000, 0x2000);
+        let a = Core::create("a", 0x1000, 0x1000);
+        let b = Core::create("b", 0x1000, 0x2000);
         let big = a.alloc(&mut mem, BIG + 0x2100);
         assert_eq!(big % 8, 0);
         assert_eq!(a.size(&mut mem, big), BIG + 0x2100);

@@ -75,6 +75,8 @@ mod tests_tcir_barrier;
 #[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
+mod tests_tcir_extra_llc;
+#[cfg(test)]
 mod tests_tcir_femms;
 #[cfg(test)]
 mod tests_tcir_frame;
