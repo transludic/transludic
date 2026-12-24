@@ -28,6 +28,12 @@
 //   later runs of the same load are left out with it.
 // - "skipped_rebind": the test's divide-error handler swaps the program's functions.
 //
+// A run with loop barriers (the record has its loop heads) has a request pending, as on the
+// build host: each barrier calls the runner's safepoint, which is the tests' own (it adds 1 to
+// a word of guest memory, in the interpreter's runs too). The run must reach as many safepoints
+// as the build host's interpreter ran loop heads, each with the guest's memory as the
+// interpreter had it there ("safepoint_runs" and "safepoints" in the summary).
+//
 //   node tcexec_wasm.mjs --runner <tcexec_wasm.wasm> --dump <dir> --lld <rust-lld>
 //        [--shard <i>/<n>] [--only <text in the load's directory name>] [--out <results.jsonl>]
 //   node tcexec_wasm.mjs --runner <tcexec_wasm.wasm> --self-test platform
@@ -208,6 +214,8 @@ function instantiate(load) {
   C.__wasm_call_ctors?.();
   const dv = new DataView(r.memory.buffer);
   dv.setUint32(at('tcx_cb'), r.X.tcx_callee(), true);
+  // What the stubs' tcir_safepoint calls.
+  dv.setUint32(at('tcx_safepoint'), r.X.tcx_at_safepoint(), true);
   for (const name of Object.keys(C)) {
     if (!name.startsWith('tcx_p_')) continue;
     give(r, Buffer.from(name.slice(6)));
@@ -221,7 +229,7 @@ function instantiate(load) {
     new DataView(r.memory.buffer).setBigInt64(at(name), r.X.tcx_layout(k), true);
   });
   const state = {};
-  for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcir_x87_pc_force', 'tcx_limit']) state[name] = at(name);
+  for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcir_x87_pc_force', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
   return { ...r, C, state, st: r.X.tcx_st() >>> 0, mem: r.X.tcx_mem() >>> 0, memLen: r.X.tcx_mem_len() >>> 0 };
 }
 
@@ -297,6 +305,13 @@ function startCase(m, c) {
   for (let k = 0; k < 4; k++) dv.setBigUint64(m.state.tcir_count + 8 * k, 0n, true);
   dv.setUint16(m.state.tcir_x87_pc_force, c.pc_force, true);
   dv.setUint32(m.state.tcx_limit, c.limit, true);
+  // The loop barriers' request word, and the loop heads the runner's interpreter has its
+  // safepoints at (none: a run without loop barriers).
+  dv.setUint32(m.state.tcx_requests, c.requests, true);
+  const heads = Buffer.alloc(4 * c.heads.length);
+  c.heads.forEach((h, k) => heads.writeUInt32LE(h, 4 * k));
+  give(m, heads);
+  X.tcx_watch(c.heads.length);
   X.tcx_failure();
   X.tcx_panic();
   X.tcx_steps(1);
@@ -499,6 +514,18 @@ function runCase(m, c) {
   }
   if (c.trap !== undefined) return { fail: [`returned ${x.toString(16)}, the test's run trapped ("${c.trap}")`] };
   const fail = [];
+  if (c.safe) {
+    // As the tests' `watch_apart`: the safepoints of the compiled run (and of the interpreter
+    // after an exit) against the build host's interpreter's loop heads.
+    const n = X.tcx_safepoints();
+    const at = (k) => BigInt.asUintN(64, X.tcx_safepoint_windows(k, c.safe[k][0])).toString(16).padStart(16, '0');
+    if (n !== c.safe.length) {
+      fail.push(`${n} safepoints, the build host's interpreter ran loop heads ${c.safe.length} times`);
+    } else {
+      const k = c.safe.findIndex(([, want], k) => at(k) !== want);
+      if (k >= 0) fail.push(`safepoint ${k} of ${n}: the guest's memory isn't the build host's interpreter's there`);
+    }
+  }
   dv = new DataView(m.memory.buffer);
   if (c.spin !== null) {
     const spins = dv.getUint32(m.state.tcx_spins, true);
@@ -526,7 +553,7 @@ function runCase(m, c) {
   fail.push(...state);
   if (kind !== c.x[0] || exitPc !== c.x[1]) apart.push(`exit ${x.toString(16)}, the build host's (${c.x[0]}, ${c.x[1].toString(16)})`);
   if (BigInt(c.called) !== called) apart.push(`${called} interpreter steps in callees, the build host's ${c.called}`);
-  return { fail, apart };
+  return { fail, apart, safepoints: c.safe?.length };
 }
 
 // ---- Every load. ----
@@ -537,7 +564,7 @@ const dirs = fs.readdirSync(opts.dump, { withFileTypes: true })
   .sort()
   .filter((_, k) => k % shards === shard);
 
-const total = { loads: 0, loads_without_runs: 0, loads_run: 0, loads_broken: 0, runs: 0, passed: 0, ...Object.fromEntries(PLATFORM.map((p) => [`platform_${p.name}`, 0])), failed: 0, traps: 0, skipped_beyond: 0, skipped_rebind: 0, equal_to_host_compiled: 0, apart_from_host_compiled: 0 };
+const total = { loads: 0, loads_without_runs: 0, loads_run: 0, loads_broken: 0, runs: 0, passed: 0, ...Object.fromEntries(PLATFORM.map((p) => [`platform_${p.name}`, 0])), failed: 0, traps: 0, skipped_beyond: 0, skipped_rebind: 0, equal_to_host_compiled: 0, apart_from_host_compiled: 0, safepoint_runs: 0, safepoints: 0 };
 const outFile = opts.out ? fs.openSync(opts.out, 'w') : null;
 const report = (o) => outFile !== null && fs.writeSync(outFile, JSON.stringify(o) + '\n');
 const shown = { fail: 0, apart: 0, platform: 0 };
@@ -607,6 +634,10 @@ for (const name of dirs) {
     }
     total.passed++;
     res.passed++;
+    if (r.safepoints !== undefined) {
+      total.safepoint_runs++;
+      total.safepoints += r.safepoints;
+    }
     if (r.apart?.length) {
       total.apart_from_host_compiled++;
       res.apart.push({ case: c.f, k: c.k, why: r.apart });

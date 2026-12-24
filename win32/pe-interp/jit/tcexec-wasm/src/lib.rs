@@ -40,6 +40,9 @@ struct Runner {
     /// Which of `PLATFORM_OPS` the interpreter stepped since `tcx_ops` last reset them: a bit
     /// each, in that order.
     ops: u32,
+    /// A run with loop barriers (`tcx_watch`): its loop heads, and the guest's windows
+    /// (state.rs `windows`) at each safepoint since.
+    watch: Option<(Vec<u32>, Vec<Vec<u8>>)>,
 }
 
 /// The instructions whose results the runtime takes from the platform (the math library, the
@@ -86,6 +89,7 @@ pub extern "C" fn tcx_init() {
         panic: String::new(),
         div: (0, 0),
         ops: 0,
+        watch: None,
     });
     runtime::set_divide_error_hook(div_hook);
     unsafe { RUNNER = Box::into_raw(r) };
@@ -158,6 +162,7 @@ fn interp_until(
 ) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
+        note(ctx, Some(pc));
         if Some(pc) == stop {
             return Ok(pc);
         }
@@ -200,6 +205,67 @@ unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_callee() -> usize {
     callee as *const () as usize
+}
+
+/// A safepoint of a run with loop barriers, as tests_tcexec_fns.rs `watch_note`: a loop
+/// barrier of the compiled code calling `safepoint` (no `pc`), or the interpreter about to run
+/// the instruction at `pc`, if that heads a loop. The guest's windows are kept for
+/// `tcx_safepoint_windows`; then the word at POKED gets 1 more, as another thread might write
+/// it between any two rounds.
+fn note(ctx: &mut Context, pc: Option<u32>) {
+    let Some((heads, seen)) = &mut runner().watch else {
+        return;
+    };
+    if pc.is_none_or(|pc| heads.contains(&pc)) {
+        seen.push(state::windows(ctx));
+        let n = ctx.memory.read::<u32>(state::POKED);
+        ctx.memory.write::<u32>(state::POKED, n.wrapping_add(1));
+    }
+}
+
+/// What the stubs' `tcir_safepoint` calls (their `tcx_safepoint`), as tests_tcexec_fns.rs
+/// `at_safepoint`.
+extern "C" fn safepoint() {
+    assert!(
+        runner().watch.is_some(),
+        "a loop barrier's safepoint outside a run with loop barriers"
+    );
+    note(&mut runner().ctx, None);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_at_safepoint() -> usize {
+    safepoint as *const () as usize
+}
+
+/// The next run's loop heads, the buffer's first `heads` words (0: a run without loop
+/// barriers, which reaches no safepoint), and no safepoint seen yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_watch(heads: u32) {
+    let r = runner();
+    let words = r.buf.chunks_exact(4).take(heads as usize);
+    let list: Vec<u32> = words
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(list.len(), heads as usize, "tcx_watch: a short buffer");
+    r.watch = (heads != 0).then(|| (list, Vec::new()));
+}
+
+/// The safepoints since `tcx_watch`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_safepoints() -> u32 {
+    runner()
+        .watch
+        .as_ref()
+        .map_or(0, |(_, seen)| seen.len() as u32)
+}
+
+/// The guest's windows at safepoint `n` as the tests compare them there, the interpreter's
+/// esp being `top` (state.rs `at_safepoint`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_safepoint_windows(n: u32, top: u32) -> u64 {
+    let seen = runner().watch.as_ref().map(|(_, seen)| seen);
+    let windows = seen.and_then(|s| s.get(n as usize));
+    state::at_safepoint(windows.unwrap_or_else(|| panic!("no safepoint {n}")), top)
 }
 
 /// The interpreter from `pc` (the tests' `interp_until`): after an exit that leaves the

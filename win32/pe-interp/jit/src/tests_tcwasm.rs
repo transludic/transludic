@@ -13,7 +13,13 @@
 //! A load whose test doesn't go through `check_target` has no cases.jsonl, and the driver
 //! counts it as not run.
 //!
-//! Without TCEXEC_DUMP nothing here does anything.
+//! A run with loop barriers (`Fun::barrier`) is written with its request word, its loop heads
+//! and what the interpreter's memory was each time it reached one (`Case::safepoints`): the
+//! runner has the tests' safepoint, which writes guest memory, and the driver compares each
+//! of the wasm run's safepoints with those.
+//!
+//! Without TCEXEC_DUMP nothing here does anything, nor in a sweep (TCX_BARRIER_SWEEP: its
+//! safepoints change what a run does, and its runs needn't end as the interpreter's).
 
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hasher};
@@ -23,7 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use runtime::Context;
 
-use crate::tests_tcexec_fns::{DATA, DATA_LEN, Fun, Loaded, Out, STACK, STACK_LO};
+use crate::tests_tcexec_fns::{DATA, DATA_LEN, Fun, Loaded, Out, POKED, STACK, STACK_LO};
 
 // `restore` is the runner's half.
 #[allow(dead_code)]
@@ -36,14 +42,20 @@ const _: () = assert!(
         && state::DATA_LEN == DATA_LEN
         && state::STACK == STACK
         && state::STACK_LO == STACK_LO
+        && state::POKED == POKED
 );
 
 const PAGE: usize = 4096;
 
 fn root() -> Option<&'static Path> {
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| std::env::var_os("TCEXEC_DUMP").map(PathBuf::from))
-        .as_deref()
+    ROOT.get_or_init(|| {
+        let sweep = std::env::var_os("TCX_BARRIER_SWEEP").is_some();
+        std::env::var_os("TCEXEC_DUMP")
+            .filter(|_| !sweep)
+            .map(PathBuf::from)
+    })
+    .as_deref()
 }
 
 /// This thread's last load: its directory, and whether its modules are compiled for wasm32
@@ -319,7 +331,8 @@ fn bytes(o: &Out) -> Vec<u8> {
 pub(crate) struct Case(Option<(PathBuf, String, (*const u8, usize))>);
 
 /// Before the compiled run: the case (`f`, run `k`, the function `t_<at>` entered at `e`),
-/// the state it starts from (`first`: `start`'s), and the stubs' values `m` has for it.
+/// the state it starts from (`first`: `start`'s), the stubs' values `m` has for it, and the
+/// loop heads its safepoints are watched at (`heads`: none unless it is a `Fun::barrier` run).
 pub(crate) fn begin(
     ctx: &Context,
     m: &Loaded,
@@ -327,6 +340,7 @@ pub(crate) fn begin(
     k: usize,
     (at, e): (u32, u32),
     first: &Out,
+    heads: &std::collections::BTreeSet<u32>,
 ) -> Case {
     let Some(root) = root() else {
         return Case(None);
@@ -358,11 +372,14 @@ pub(crate) fn begin(
         .collect();
     let opt = |v: Option<String>| v.unwrap_or("null".to_string());
     let (parallel, pc_force, limit) = unsafe { (*m.parallel, *m.pc_force, *m.limit) };
+    let requests = unsafe { *m.requests };
+    let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();
     let head = format!(
         "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"sites\": [{}], \
          \"spin\": {}, \"count\": {}, \"parallel\": {parallel}, \"pc_force\": {pc_force}, \
-         \"limit\": {limit}, \"tsc\": [{tsc_calls}, \"{tsc_last}\"], \"div\": {}, \"s0\": {}, \"pages\": {}, \"first\": {}",
+         \"limit\": {limit}, \"tsc\": [{tsc_calls}, \"{tsc_last}\"], \"div\": {}, \"s0\": {}, \"pages\": {}, \"first\": {}, \
+         \"requests\": {requests}, \"heads\": [{}]",
         quoted(&f.name),
         f.leaves,
         sites.join(", "),
@@ -372,6 +389,7 @@ pub(crate) fn begin(
         hex(&state::save(ctx)),
         pages(root, &ctx.memory.bytes[..]),
         hex(&bytes(first)),
+        heads.join(", "),
     );
     Case(Some((dir, head, mem)))
 }
@@ -421,6 +439,21 @@ impl Case {
         );
         append(&dir.join("cases.jsonl"), &line);
     }
+
+    /// A `Fun::barrier` run: `want`, the interpreter's memory windows and esp each time it
+    /// reached a loop head (tests_tcexec_fns.rs `Watch`), which the compiled run's safepoints
+    /// had in the same order. Written as [esp, the windows as the tests compare them there
+    /// (state.rs `at_safepoint`)] for each.
+    pub(crate) fn safepoints(&mut self, want: &[(Vec<u8>, u32)]) {
+        let Some((_, head, _)) = &mut self.0 else {
+            return;
+        };
+        let list: Vec<String> = want
+            .iter()
+            .map(|(mem, top)| format!("[{top}, \"{:016x}\"]", state::at_safepoint(mem, *top)))
+            .collect();
+        *head += &format!(", \"safe\": [{}]", list.join(", "));
+    }
 }
 
 /// Bytes above the recorded memory are found wherever they are, and a page a test has taken
@@ -454,4 +487,36 @@ fn beyond_finds_bytes_above_the_record_and_reads_no_guard_page() {
     assert!(!beyond(mem));
     assert_eq!(unsafe { mprotect(page as *mut c_void, PAGE, 3) }, 0);
     assert!(beyond(mem));
+}
+
+/// What a safepoint is written as takes in every byte of the data window and the stack's from
+/// the interpreter's esp up, and nothing below it (tests_tcexec_fns.rs `watch_apart`'s rule).
+#[test]
+fn a_safepoint_is_its_data_window_and_the_stack_from_esp_up() {
+    let memory = runtime::Memory::leak_new(1 << 20);
+    let mut ctx = Context::new(runtime::CPU::default(), 0, 0, memory, &[], &[]);
+    let top = STACK - 0x40;
+    let plain = state::at_safepoint(&state::windows(&ctx), top);
+    let mut with = |at: u32| {
+        ctx.memory.write::<u8>(at, 7);
+        let h = state::at_safepoint(&state::windows(&ctx), top);
+        ctx.memory.write::<u8>(at, 0);
+        h
+    };
+    for at in [DATA, DATA + 1, POKED, POKED + 3, top, top + 1, STACK + 3] {
+        assert_ne!(with(at), plain, "{at:#x}");
+    }
+    // Below esp, and outside the windows.
+    for at in [STACK_LO, top - 1, DATA - 1, DATA + DATA_LEN, STACK + 4] {
+        assert_eq!(with(at), plain, "{at:#x}");
+    }
+    // The same bytes with esp lower: the bytes between count.
+    ctx.memory.write::<u8>(top - 1, 7);
+    let windows = state::windows(&ctx);
+    assert_eq!(state::at_safepoint(&windows, top), plain);
+    assert_ne!(state::at_safepoint(&windows, top - 1), plain);
+    assert_ne!(
+        state::at_safepoint(&windows, top - 1),
+        state::at_safepoint(&windows, STACK_LO)
+    );
 }

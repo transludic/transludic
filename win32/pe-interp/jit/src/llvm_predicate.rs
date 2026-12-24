@@ -538,6 +538,7 @@ pub(super) fn uninterrupted(r: &Region, entry: usize) -> Option<Vec<usize>> {
             | Op::BrIf(_, Target::Block(_))
             | Op::Call(_)
             | Op::Spin(_)
+            | Op::Barrier
             | Op::DivError { .. } => return None,
             op if op.is_helper() => return None,
             _ => {}

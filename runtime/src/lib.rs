@@ -489,6 +489,8 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
 
 #[cfg(test)]
 mod litmus_tests;
+#[cfg(test)]
+mod tests_safepoint;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]

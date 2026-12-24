@@ -85,6 +85,8 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_barrier;
+#[cfg(test)]
 mod tests_tcexec_bytepair;
 #[cfg(test)]
 mod tests_tcexec_callargs;

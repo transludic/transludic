@@ -10,6 +10,9 @@ pub const DATA: u32 = 0xC_0000;
 pub const DATA_LEN: u32 = 0x200;
 pub const STACK: u32 = 0xF_0000;
 pub const STACK_LO: u32 = STACK - 0x200;
+/// The data window's last word: a loop barrier's safepoint adds 1 to it (tests_tcexec_fns.rs
+/// `Watch`).
+pub const POKED: u32 = DATA + DATA_LEN - 4;
 
 pub struct Reader<'a> {
     bytes: &'a [u8],
@@ -155,8 +158,31 @@ pub fn out(c: &Context, ret: u32) -> Vec<u8> {
         x.put(&mut w);
     }
     [m.mm0, m.mm1, m.mm2, m.mm3, m.mm4, m.mm5, m.mm6, m.mm7].put(&mut w);
-    for a in (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4) {
-        w.push(c.memory.read::<u8>(a));
-    }
+    w.extend(windows(c));
     w
+}
+
+/// The bytes of the DATA window, then of STACK_LO..STACK + 4.
+pub fn windows(c: &Context) -> Vec<u8> {
+    let addrs = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4);
+    addrs.map(|a| c.memory.read::<u8>(a)).collect()
+}
+
+/// The windows (`windows`' bytes) at a loop barrier's safepoint, as the tests compare them
+/// there (tests_tcexec_fns.rs `watch_apart`), in 64 bits: every byte of the data window, and
+/// the stack's from `top` up (the interpreter's esp there: what is below it no correct
+/// program can read). FNV-1a, a byte below `top` taken as 0.
+pub fn at_safepoint(windows: &[u8], top: u32) -> u64 {
+    let addrs = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4);
+    assert_eq!(
+        windows.len(),
+        addrs.clone().count(),
+        "windows of another size"
+    );
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (b, a) in windows.iter().zip(addrs) {
+        let b = if (STACK_LO..top).contains(&a) { 0 } else { *b };
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
