@@ -135,6 +135,8 @@ mod tests_tcexec_divflags;
 #[cfg(test)]
 mod tests_tcexec_divleaf;
 #[cfg(test)]
+mod tests_tcexec_dos;
+#[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
 mod tests_tcexec_exitflags;

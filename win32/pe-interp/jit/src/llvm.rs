@@ -40,6 +40,8 @@ mod chunk;
 pub use chunk::PLAIN_VARIANT;
 #[path = "llvm_div.rs"]
 mod division;
+#[path = "llvm_dos.rs"]
+mod dos;
 #[path = "llvm_entries.rs"]
 mod entries;
 pub use entries::handed;
@@ -109,6 +111,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::Barrier
         | Op::Fence
         | Op::Count(_)
+        | Op::DosDue
         | Op::Rdtsc => {}
         Op::StoreState(_, v)
         | Op::StoreSlot(_, v)
@@ -122,6 +125,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::FpuImage(_, v)
         | Op::Ldmxcsr(v)
         | Op::PortIn(v)
+        | Op::SegBase(v)
         | Op::RdtscHi(v)
         | Op::BcdHi(v)
         | Op::CmpXchg8Hi(v)
@@ -224,6 +228,11 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
             use_v(*bad);
             use_v(*y);
             state.iter().copied().for_each(use_v);
+        }
+        Op::Dos { a, b, state, .. } => {
+            use_v(*a);
+            use_v(*b);
+            state.iter().flat_map(|s| s.iter()).copied().for_each(use_v);
         }
         Op::RepStr { state, .. } | Op::Fallback { state, .. } | Op::Ext { state, .. } => {
             if let Op::Ext { target, .. } = op {
@@ -2009,6 +2018,7 @@ impl Lx<'_> {
                         "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                     );
                 }
+                Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
                 Op::PortIn(p) => {
                     let p = self.val(*p);
                     let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
@@ -3584,7 +3594,10 @@ pub fn module_tc_linked(
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
-    let mut regions = leaf::select(r, by_pc, resolve);
+    // A flat DOS callee reads and returns the flags and is entered by its address: no private
+    // leaves, and no narrower protocol.
+    let by_pc = Some(by_pc).filter(|_| !r.dos);
+    let mut regions = by_pc.map_or_else(Vec::new, |by_pc| leaf::select(r, by_pc, resolve));
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
         for &body in sites.values().flatten() {
@@ -3633,7 +3646,7 @@ pub fn module_tc_linked(
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
         carry_returns: &carry_returns,
-        by_pc: (!counted).then_some(by_pc),
+        by_pc: by_pc.filter(|_| !counted),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         addresses: plan.addresses,
         wasm: plan.wasm,
@@ -3643,7 +3656,7 @@ pub fn module_tc_linked(
     let emit =
         |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
     let ll = emit(false, &regions, links);
-    if let Some(row) = plan.registers {
+    if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
         return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
     }
     // The module for every target returns to the trampoline at a jump between chunks; the
@@ -3842,7 +3855,8 @@ fn module_tc_inner(
         body::declarations(row, &mut s, &mut decls);
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
-        let primary = (vec_mask(r) & TC_X87 == 0)
+        // A flat DOS function has its one general entry.
+        let primary = (vec_mask(r) & TC_X87 == 0 && !r.dos)
             .then(|| {
                 primary_entry(r, leaves).or_else(|| {
                     let sites = sites.filter(|_| r.pc == regions[0].pc)?;
@@ -4019,6 +4033,9 @@ fn module_tc_inner(
     }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
+    }
+    if s.contains("@tcir_seg_bases") {
+        s += "@tcir_seg_bases = external hidden global [8192 x i32]\n";
     }
     let limit = s.contains("@tcir_max_depth");
     if limit || links.dispatch.is_some() || (links.row.is_some() && s.contains("!tbaa !9")) {
@@ -4771,7 +4788,7 @@ fn emit_with<'a>(
     }
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     let vectors = vmask & (TC_MM | 0xff) != 0;
-    let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
+    let integer_leaf = tc.is_some() && vmask == 0 && !r.dos && leaf::eligible(r);
     let big_switch = tc.is_some()
         && !r.split
         && !matches!(mode, EntryMode::OtherEntry)
@@ -5283,6 +5300,7 @@ fn emit_with<'a>(
                     lx.copy_vector_prefix(ops);
                 }
                 if lx.vmask == 0
+                    && !r.dos
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {
                     lx.ops(0..first);

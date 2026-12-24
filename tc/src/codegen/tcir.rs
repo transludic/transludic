@@ -131,13 +131,14 @@ pub(super) fn read_list(path: &str) -> HashSet<u32> {
     parse_list(&text).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"))
 }
 
-/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
+/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit code, the Rust-only
 /// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
-/// IR code adds guest addresses to `mem` unfolded; issue 2425).
+/// IR code adds guest addresses to `mem` unfolded; issue 2425). Not a flat DOS module (issue
+/// 2852): its functions are lowered as front_dos.rs has them, each refused for itself
+/// (`try_ir`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct IrBlockers {
     pub long: bool,
-    pub flat_dos: bool,
     pub coverage: bool,
     pub call_profile: bool,
     pub trace: bool,
@@ -146,7 +147,7 @@ pub(super) struct IrBlockers {
 
 /// Whether a module may lower functions to IR.
 pub(super) fn ir_allowed(b: IrBlockers) -> bool {
-    !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
+    !(b.long || b.coverage || b.call_profile || b.trace || b.fold_low)
 }
 
 /// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
@@ -652,6 +653,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Pxor
             | Rcpps
             | Rcpss
+            | Rcl
             | Rcr
             | Rdtsc
             | Ret
@@ -750,32 +752,37 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
 /// test of them): a function with one stays Rust.
 pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 
-/// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
-/// front end only as the latter: the interrupt flag, the ports, and a far return's selector
-/// (ignored in a flat DOS module). And iretd, an interrupt handler's return there (the runtime
-/// restores the flags, runtime::dos): the same translation in both, kept in Rust mode in a DOS
-/// module until IR mode's DOS support takes it (2968).
-pub(super) fn dos_only(m: Mnemonic) -> bool {
+/// `tc_supported` in a flat DOS module: the front end lowers these only there (front_dos.rs;
+/// tests_tcexec_dos.rs has a test of each).
+pub(super) fn tc_supported_dos(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(
-        m,
-        Pushf
-            | Popf
-            | Pushfd
-            | Popfd
-            | Cli
-            | Sti
-            | In
-            | Out
-            | Insb
-            | Insw
-            | Insd
-            | Outsb
-            | Outsw
-            | Outsd
-            | Retf
-            | Iretd
-    )
+    tc_supported(m)
+        || matches!(
+            m,
+            Clts | Insb
+                | Insd
+                | Insw
+                | Invd
+                | Invlpg
+                | Iretd
+                | Lar
+                | Lgdt
+                | Lidt
+                | Lldt
+                | Lmsw
+                | Lsl
+                | Ltr
+                | Outsb
+                | Outsd
+                | Outsw
+                | Popa
+                | Pusha
+                | Sgdt
+                | Sidt
+                | Sldt
+                | Str
+                | Wbinvd
+        )
 }
 
 /// The addresses `r` has a self-modified code guard at (EXIT_GUARD), in order.
@@ -871,6 +878,24 @@ pub(super) fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
     })
 }
 
+/// Why `i` isn't lowered though the front end could: no executed test, or the JIT's only.
+/// `dos`: in a flat DOS module.
+pub(super) fn untested(i: &iced_x86::Instruction, dos: bool) -> Option<&'static str> {
+    let m = i.mnemonic();
+    let no = if dos {
+        front::dos_lowers(i) && !tc_supported_dos(m)
+    } else {
+        front::supported(i) && !tc_supported(m)
+    };
+    no.then(|| {
+        if JIT_ONLY.contains(&m) {
+            "jit only"
+        } else {
+            "no tc test"
+        }
+    })
+}
+
 /// In a crate with IR functions translated without --target wasm: a build for a browser stops.
 const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
 
@@ -919,21 +944,64 @@ impl CodeGen<'_> {
             HashMap::new()
         };
         let mut checks: HashMap<u32, Vec<front::ByteCheck>> = HashMap::new();
+        let mut versions: HashMap<u32, front::Versions> = HashMap::new();
         for &(b, is) in &code {
             // Code the program rewrites (smc.rs): where Rust mode compares a site's bytes, so
             // does the IR (front::Formed::with_checks), other bytes running in the interpreter.
-            // A site with variants Rust mode translates stays Rust.
+            // The variants Rust mode translates are compiled in too (with_versions).
             for (k, i) in is.iter().enumerate() {
                 use super::smc::SiteEmit;
-                let (SiteEmit::Check(site) | SiteEmit::Full(site, _)) = self.smc_emit(is, k) else {
-                    continue;
+                let (site, n) = match self.smc_emit(is, k) {
+                    SiteEmit::None => continue,
+                    SiteEmit::Check(site) => (site, 0),
+                    SiteEmit::Full(site, n) => (site, n),
                 };
-                if site.variants.len() > 1 {
-                    return Err(("smc site", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+                // Left to an interpreter step, or a trap: that runs the bytes that are there.
+                let step = |i: &crate::Instr| {
+                    stepped.contains(&i.iced.ip32())
+                        || front::tcfn::is_trap(&i.iced) && !(dos && front::dos_lowers(&i.iced))
+                };
+                if step(i) {
+                    continue;
                 }
                 let c = self.smc_byte_checks(site, i.iced.ip32());
-                if !c.is_empty() {
-                    checks.insert(i.iced.ip32(), c);
+                if c.is_empty() {
+                    continue;
+                }
+                checks.insert(i.iced.ip32(), c);
+                // The code after a step isn't the site's block's: other versions are interpreted.
+                if is.iter().skip(k).take(n).any(step) {
+                    continue;
+                }
+                let Some(mut v) = self.smc_versions(site, i, n, |to| f.blocks.contains(&to)) else {
+                    continue;
+                };
+                if dos {
+                    for i in v.other.iter().flat_map(|o| &o.instrs) {
+                        let why = if front::dos_lowers(i) {
+                            untested(i, dos)
+                        } else {
+                            Some("unsupported")
+                        };
+                        if let Some(why) = why {
+                            return Err((why, Some((i.ip32(), i.mnemonic()))));
+                        }
+                    }
+                } else if n != 0 {
+                    // A version the IR can't take is interpreted, as other bytes are.
+                    v.other.retain(|o| {
+                        let mut prev = None;
+                        let ok = o.instrs.iter().all(|i| {
+                            front::supported(i) && super::tcir_steps::lowered(i, prev.replace(i))
+                        });
+                        if !ok {
+                            log::info!("smc: a version of {:x} is interpreted", site.start);
+                        }
+                        ok
+                    });
+                }
+                if !v.other.is_empty() {
+                    versions.insert(i.iced.ip32(), v);
                 }
             }
             let left = &stepped;
@@ -941,30 +1009,8 @@ impl CodeGen<'_> {
             if let Some(i) = kept().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
-            if let Some(i) =
-                kept().find(|i| front::supported(&i.iced) && !tc_supported(i.iced.mnemonic()))
-            {
-                let m = i.iced.mnemonic();
-                let why = if JIT_ONLY.contains(&m) {
-                    "jit only"
-                } else {
-                    "no tc test"
-                };
-                return Err((why, Some((i.ip.to_addr(), m))));
-            }
-            // A flat DOS program's pushfd/popfd and pushfw/popfw carry runtime::dos's IF, and its
-            // port I/O and cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs,
-            // string.rs); the front end's are the Windows ones.
-            // And a far jump through memory, which the front end takes as Rust mode does in a
-            // Windows module; a DOS module's stays in Rust mode (2968).
-            let rust_only = |i: &crate::Instr| {
-                dos_only(i.iced.mnemonic()) || i.iced.code() == iced_x86::Code::Jmp_m1632
-            };
-            if let Some(i) = is.iter().find(|i| dos && rust_only(i)) {
-                return Err((
-                    "dos pushfd/popfd, port I/O, cli/sti, retf",
-                    Some((i.ip.to_addr(), i.iced.mnemonic())),
-                ));
+            if let Some((i, why)) = kept().find_map(|i| Some((i, untested(&i.iced, dos)?))) {
+                return Err((why, Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
@@ -1005,7 +1051,19 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let formed = front::tcfn::form_steps(f.entry, &refs, stepped)
+        let formed = if dos {
+            // ds's base counts in every chunk of a split function that loads ds.
+            let whole = part.split.get(&f.entry);
+            let ds_moves = part.funcs.iter().any(|g| {
+                (g.entry == f.entry || whole.is_some() && part.split.get(&g.entry) == whole)
+                    && func::loads_ds(g, blocks)
+            });
+            front::tcfn::form_dos(f.entry, &refs, ds_moves)
+                .map(|x| x.with_due(func::loop_heads(f, part, blocks)))
+        } else {
+            front::tcfn::form_steps(f.entry, &refs, stepped)
+        };
+        let formed = formed
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
@@ -1013,6 +1071,7 @@ impl CodeGen<'_> {
             .with_atomics(self.atomics_on())
             .with_patched(patched)
             .with_checks(checks.clone())
+            .with_versions(versions)
             .with_count(super::func::count_on());
         let formed = match &self.ir_call_flags {
             Some((entry, ret)) => {
@@ -1061,8 +1120,7 @@ impl CodeGen<'_> {
         if barred != barriers {
             return Err(("loop barrier head", None));
         }
-        // Every site guarded: a block's last instruction (a jump, call, ret or rep string
-        // instruction) has no guard in the IR, and the function stays Rust.
+        // Every site guarded.
         let guarded = guard_addrs(&r);
         for (_, is) in &iced {
             if let Some(i) = is
@@ -1080,7 +1138,7 @@ impl CodeGen<'_> {
     }
 
     /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
-    pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>) -> Vec<String> {
+    pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>, dos: bool) -> Vec<String> {
         let code: Vec<(u32, Vec<iced_x86::Instruction>)> = f
             .blocks
             .iter()
@@ -1091,10 +1149,13 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             code.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let mut v: Vec<String> = front::tcfn::blockers(&refs)
-            .into_iter()
-            .map(|(_, m)| format!("{m:?}"))
-            .collect();
+        let refused = if dos {
+            let all = front::tcfn::blockers_dos(&refs);
+            all.into_iter().map(|r| (r.why, r.mnemonic)).collect()
+        } else {
+            front::tcfn::blockers(&refs)
+        };
+        let mut v: Vec<String> = refused.into_iter().map(|(_, m)| format!("{m:?}")).collect();
         for (_, is) in &code {
             v.extend(
                 is.iter()
@@ -1114,12 +1175,14 @@ impl CodeGen<'_> {
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
-        let body = if leaf && !part.split.contains_key(&f.entry) {
+        let dos = self.module.is_flat_dos();
+        let enter = if dos { "enter_dos" } else { "enter" };
+        let body = if leaf && !dos && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
             format!(
                 "if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-                 let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{:x}); ctx.depth -= 1; r",
+                 let r = runtime::tcir::{enter}(ctx, entry, {whole:#x}, t_{:x}); ctx.depth -= 1; r",
                 f.entry
             )
         };
@@ -1176,18 +1239,29 @@ impl CodeGen<'_> {
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
+        let dos = self.module.is_flat_dos();
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
-        let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
+        // A flat DOS module's functions pass their whole state, the flags too, through their
+        // wrappers: no calls between compiled functions (llvm.rs module_tc_linked).
+        let mut plan = if dos {
+            llvm::Indirect::default()
+        } else {
+            llvm::Indirect::new(&ir.regions, &self.mem.bytes, available)
+        };
         plan.addresses = flat_addresses(
             self.module,
             self.mem.mappings.vec(),
             std::env::var("TC_IR_ADDR").ok().as_deref(),
         );
         plan.depths = Some(&ir.depths);
-        plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
-            .then_some(&crate::calls::X86_64);
         plan.wasm = target == Some(super::Target::Wasm);
-        let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
+        let profiled = if dos {
+            BTreeMap::new()
+        } else {
+            plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
+                .then_some(&crate::calls::X86_64);
+            plan.bind_profile(&ir.regions, &self.call_guards, available)
+        };
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
         let (imports, exports) = self.foreign_profiles(part);
@@ -1294,7 +1368,8 @@ impl CodeGen<'_> {
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
         self.line(format!(
-            "runtime::ir_mode_check!({});",
+            "runtime::ir_mode_check!({}{});",
+            if dos { "dos " } else { "" },
             runtime::exit_kind::ABI
         ));
         // Another target's text runs in a browser too, only slower, so nothing else would tell.
@@ -1587,14 +1662,14 @@ mod tests {
         super::flat_addresses(&module, &[], Some("flat"));
     }
 
-    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
+    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425). A flat
+    /// DOS module is none of them (issue 2852; tests_tcir_dos.rs).
     #[test]
     fn ir_blockers() {
         use super::{IrBlockers, ir_allowed};
         assert!(ir_allowed(IrBlockers::default()));
-        let each: [fn(&mut IrBlockers); 6] = [
+        let each: [fn(&mut IrBlockers); 5] = [
             |b| b.long = true,
-            |b| b.flat_dos = true,
             |b| b.coverage = true,
             |b| b.call_profile = true,
             |b| b.trace = true,

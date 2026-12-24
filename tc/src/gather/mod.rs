@@ -4,6 +4,7 @@ mod block;
 mod constflow;
 mod continuations;
 mod coverage;
+mod flat_dos;
 mod ip;
 mod jump_table;
 mod report;
@@ -14,6 +15,8 @@ mod taken;
 mod tests_code_sections;
 #[cfg(test)]
 mod tests_continuations;
+#[cfg(test)]
+mod tests_flat_dos;
 #[cfg(test)]
 mod tests_jump_table;
 #[cfg(test)]
@@ -423,7 +426,9 @@ impl<'a> Traverse<'a> {
         // Mid-instruction in a block, that block is a decode at the wrong offset (the bytes
         // before end a function): decodes may overlap.
         if boundary != Some(true)
-            && (self.queue.invalid.contains(&addr) || !self.looks_like_code(addr))
+            && (self.queue.invalid.contains(&addr)
+                || !self.looks_like_code(addr)
+                || self.reads_as_data(addr))
         {
             return false;
         }
@@ -546,7 +551,7 @@ impl<'a> Traverse<'a> {
                     continue;
                 }
             }
-            if !self.looks_like_code(addr) {
+            if !self.looks_like_code(addr) || self.reads_as_data(addr) {
                 continue;
             }
             self.queue.enqueue(self.module.local_addr(addr));

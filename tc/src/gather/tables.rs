@@ -17,7 +17,7 @@
 //! before the table.
 //!
 //! A table's start is the displacement of a decoded `jmp/call [reg*4 + table]` in the code of
-//! a 32-bit Windows module, where the words at `table` and `table + 4` are both addresses of
+//! a 32-bit module (Windows or flat DOS), where the words at `table` and `table + 4` are both addresses of
 //! code. Both, because a table indexed by a negative register is named by its end, where code
 //! starts (jump_table.rs), and one instruction's bytes can read as a code address (`call
 //! +0x4012` is e8 12 40 00 00).
@@ -63,7 +63,7 @@ impl<'a> Traverse<'a> {
     /// `table` is the displacement of a `jmp/call [reg*4 + table]` (scan_jump_table): note it
     /// if a table starts there.
     pub(super) fn note_table_start(&mut self, table: u32) {
-        if !matches!(self.module, Module::Windows(m) if m.bits == 32 && !m.flat_dos) {
+        if !matches!(self.module, Module::Windows(m) if m.bits == 32) {
             return;
         }
         let code = self.module.code_memory();

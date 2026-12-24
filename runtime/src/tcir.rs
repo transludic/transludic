@@ -103,7 +103,7 @@ fn cpu_ptr(ctx: &mut Context) -> *mut u8 {
 /// # Safety
 /// `st` came from `cpu_ptr`, and the Context is not otherwise in use meanwhile.
 #[inline(always)]
-unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
+pub(crate) unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
@@ -257,6 +257,19 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     } else {
         ctx.cpu.flags.remove(crate::Flags::DF);
     }
+    run(ctx, entry, func, t)
+}
+
+/// `enter` for a flat DOS program's function (tc's WindowsModule::flat_dos): its calls pass
+/// flags both ways, so a function's own entry keeps the caller's too, as in Rust mode.
+#[inline(always)]
+pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    ctx.cpu.flags.remove(crate::Flags::DF);
+    run(ctx, entry, func, t)
+}
+
+#[inline(always)]
+fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
@@ -386,14 +399,7 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
         EXIT_GAP => gap(ctx, pc, "tc IR: a trap or divide error at a block's start"),
         // Code the program rewrote: the bytes there aren't the compiled ones (jit
         // ir::EXIT_GUARD), as at Rust mode's smc sites.
-        EXIT_GUARD => {
-            crate::ircount::guard();
-            gap(
-                ctx,
-                pc,
-                "smc: instruction bytes rewritten to ones tc didn't translate",
-            )
-        }
+        EXIT_GUARD => crate::smc_miss::run(ctx, pc),
         _ => panic!("tcir: function {func:#x}: exit kind {kind} at {pc:#x}"),
     }
 }
@@ -404,7 +410,7 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
 /// would see a return elsewhere.)
 #[cold]
 #[inline(never)]
-fn gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
+pub(crate) fn gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     let depth = ctx.depth;
     ctx.depth = depth.min(crate::interrupt::max_depth().saturating_sub(1));
     let ret = crate::translation_gap(ctx, pc, what);
