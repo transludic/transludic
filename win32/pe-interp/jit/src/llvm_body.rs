@@ -16,7 +16,7 @@
 //! `Context::unwinding` has no kind: right too, the registers and the address are all there is.
 //!
 //! The x87 stack, MMX and XMM live in the state across calls (`carried`), and so do the flags
-//! where a callee reads them at its entry or a caller after a return (`Links`).
+//! where a callee reads them at its entry or a caller after a return (`hand_flags`).
 //!
 //! Rust reaches a body through its C entry and the wrapper `t_X` (`wrapper`), which keep the
 //! registers in the state, and the body reaches everything that isn't a body the same way. A
@@ -24,7 +24,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{EXIT_CHUNK, LEFT_OFF};
+use runtime::exit_kind::{DEPTH_OFF, EXIT_CHUNK, LEFT_OFF};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -226,6 +226,19 @@ impl Lx<'_> {
         whole.is_none() || reads.contains(&pc)
     }
 
+    /// The flags word for who is called or jumped to: `flags` where it reads them. Elsewhere
+    /// only the direction flag could matter, to that function or one it calls, and by the
+    /// calling convention that is clear at every call. The word in the state has it set only
+    /// after a jump between parts of a function, or a step of the interpreter in one, with it
+    /// set; so a function that writes it clears the word, and nobody else stores anything.
+    fn hand_flags(&mut self, flags: &str, reads: bool) {
+        if reads {
+            self.store_state(S_FLAGS, flags);
+        } else if self.writes_direction {
+            self.store_state(S_FLAGS, "0");
+        }
+    }
+
     fn use_body(&mut self, name: &str) {
         let line = self.row().declare(name);
         self.declare(line.trim_end().to_string());
@@ -314,10 +327,8 @@ impl Lx<'_> {
     /// function's entry the activation is over (a longjmp): up to the callers. Else it goes on
     /// in the target's body, which takes this one's place on the host stack. A loop of such
     /// jumps has no other test for attention than the one here.
-    fn jump(&mut self, regs: &Regs, flags: Option<&str>, kind: u32, pc: &str, to: Option<u32>) {
-        if let Some(flags) = flags.filter(|_| self.flags_in(to)) {
-            self.store_state(S_FLAGS, flags);
-        }
+    fn jump(&mut self, regs: &Regs, flags: &str, kind: u32, pc: &str, to: Option<u32>) {
+        self.hand_flags(flags, self.flags_in(to));
         // Part of a function, or entered somewhere in its middle: %esp isn't the entry ESP.
         let any = self.mid && !self.row().mid_apart;
         if (!self.mid || any) && kind != EXIT_CHUNK && !self.r.split {
@@ -377,7 +388,7 @@ impl Lx<'_> {
             // The portable IR represents a transfer to a sibling as a
             // constant RET. A real RET gets its pc from the guest stack.
             EXIT_RET if self.r.split && to.is_some() => {
-                self.jump(&regs, Some(&flags), EXIT_CHUNK, &pc, to)
+                self.jump(&regs, &flags, EXIT_CHUNK, &pc, to)
             }
             EXIT_RET => {
                 if self.returns_flags {
@@ -385,7 +396,7 @@ impl Lx<'_> {
                 }
                 self.leave(&regs, EXIT_RET, &pc);
             }
-            EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => self.jump(&regs, Some(&flags), x.kind, &pc, to),
+            EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => self.jump(&regs, &flags, x.kind, &pc, to),
             kind => {
                 self.store_state(S_FLAGS, &flags);
                 // The interpreter's step in place, or its report and panic; a gap's run.
@@ -438,11 +449,16 @@ impl Lx<'_> {
 
     /// One more or one less in the count of calls in progress.
     fn count_call(&mut self, by: i32) {
+        self.count_on("%st", by);
+    }
+
+    /// `count_call` on the state pointer `st`: the one a callee handed back, where the caller's
+    /// needn't live through the call.
+    fn count_on(&mut self, st: &str, by: i32) {
         let d = format!("%{}", self.fresh("depth"));
         let _ = writeln!(
             self.body,
-            "{}  {d}v = load i32, ptr {d}, align 4, !tbaa !9\n  {d}n = add i32 {d}v, {by}\n  store i32 {d}n, ptr {d}, align 4, !tbaa !9",
-            depth_slot(&d)
+            "  {d} = getelementptr i8, ptr {st}, i64 {DEPTH_OFF}\n  {d}v = load i32, ptr {d}, align 4, !tbaa !9\n  {d}n = add i32 {d}v, {by}\n  store i32 {d}n, ptr {d}, align 4, !tbaa !9"
         );
     }
 
@@ -551,6 +567,119 @@ impl Lx<'_> {
         self.label(go);
     }
 
+    /// A call of what has no body here (a pointer's target, an import, a function in Rust
+    /// mode): the registers in the state, one call of the runtime, which gives the word a body
+    /// would, and the registers back. `t` is the target, constant or not.
+    fn call_runtime(&mut self, regs: &Regs, target: Option<u32>, t: &str) -> (Regs, String) {
+        self.store_regs(regs);
+        let word = match target.and_then(|t| self.tc?(t)) {
+            // A function in Rust mode, by its C entry.
+            Some(name) => {
+                let pc = self.ask("i32", &name, &[t]);
+                // A redirect can name this very continuation. Consume the runtime's
+                // unwinding bit even then, before another call can inherit it.
+                self.ask("i64", "tcir_left", &[&pc])
+            }
+            None => self.ask("i64", "tcir_call", &[t]),
+        };
+        (self.load_regs(), word)
+    }
+
+    /// The bodies of the targets predicted for the call `c` through a pointer
+    /// (`Links::predicted`), each with its pc; a target without a body here is left out.
+    fn predicted_bodies(&self, c: &Call) -> Vec<(u32, String)> {
+        let Some(pcs) = self.predicted.and_then(|m| m.get(&c.exit.at)) else {
+            return vec![];
+        };
+        (pcs.iter())
+            .filter(|&&pc| self.owner(pc) == Some(pc))
+            .filter_map(|&pc| Some((pc, self.body_of(pc)?)))
+            .collect()
+    }
+
+    /// A call through a pointer with predicted targets: the target is compared with each, and
+    /// one of them is called directly, the registers in host registers, as a direct call is.
+    /// Any other target goes through the runtime (`call_runtime`). All come back with a word.
+    fn call_predicted(
+        &mut self,
+        me: &str,
+        regs: &Regs,
+        t: &str,
+        bodies: &[(u32, String)],
+        carried: Carried,
+    ) -> (Regs, Back) {
+        let tag = &me[1..];
+        let (run, full) = self.depth_guard(me);
+        // Refused: the trampoline makes the call, with the return address on the stack.
+        self.label(full);
+        self.carry_rest(carried, &format!("{tag}fo"));
+        self.leave(regs, EXIT_UNWIND, t);
+        self.label(run);
+        let (miss, join) = (self.fresh("miss"), self.fresh("joined"));
+        let hits: Vec<String> = bodies.iter().map(|_| self.fresh("hit")).collect();
+        let _ = writeln!(self.body, "  switch i32 {t}, label %{miss} [");
+        for ((pc, _), hit) in bodies.iter().zip(&hits) {
+            let _ = writeln!(self.body, "    i32 {}, label %{hit}", *pc as i32);
+        }
+        self.body += "  ]\n";
+        let row = self.row();
+        let mut incoming: Vec<(Regs, String, String)> = Vec::new();
+        let mut state = false;
+        for ((pc, name), hit) in bodies.iter().zip(hits) {
+            self.label(hit);
+            self.use_body(name);
+            // Only a body counts: the runtime counts what it enters itself.
+            self.count_call(1);
+            let call = self.fresh("call");
+            // A separate primary body always starts at its own address (`call_body`).
+            let at = if row.mid_apart && *name == symbol(*pc) {
+                "poison".to_string()
+            } else {
+                (*pc as i32).to_string()
+            };
+            let text = row.call(&call, How::Call, &format!("@{name}"), &call_args(regs, &at));
+            self.body += &text;
+            let (text, res) = row.results(&call, "%st", "%mem");
+            self.body += &text;
+            if res.st != "%st" {
+                // After the join the state pointer and memory base come from the slots
+                // (`thread_state`), whichever body came back.
+                let _ = writeln!(
+                    self.body,
+                    "  store ptr {}, ptr %st_at, align 8\n  store ptr {}, ptr %mem_at, align 8",
+                    res.st, res.mem
+                );
+                state = true;
+            }
+            self.count_on(&res.st, -1);
+            self.body += &row.word(&call);
+            incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
+            let _ = writeln!(self.body, "  br label %{join}");
+        }
+        self.label(miss);
+        let (back, word) = self.call_runtime(regs, None, t);
+        incoming.push((back, word, self.cur.clone()));
+        let _ = writeln!(self.body, "  br label %{join}");
+        self.label(join.clone());
+        let regs: Regs = std::array::from_fn(|k| {
+            let arms: Vec<String> = (incoming.iter())
+                .map(|(r, _, from)| format!("[ {}, %{from} ]", r[k]))
+                .collect();
+            let v = format!("%{join}r{k}");
+            let _ = writeln!(self.body, "  {v} = phi i32 {}", arms.join(", "));
+            v
+        });
+        let arms: Vec<String> = (incoming.iter())
+            .map(|(_, w, from)| format!("[ {w}, %{from} ]"))
+            .collect();
+        let word = format!("%{join}w");
+        let _ = writeln!(self.body, "  {word} = phi i64 {}", arms.join(", "));
+        if state {
+            self.body += STATE_MARK;
+        }
+        (regs, Back::Runtime(word))
+    }
+
     /// tc's call in this form. A lowered callee is called by its body, anything else through the runtime.
     pub(super) fn call_registers(&mut self, c: &Call, me: &str) {
         let target = self.constant(c.exit.pc);
@@ -566,11 +695,18 @@ impl Lx<'_> {
             (None, Some(t)) => self.body_of(t),
             (None, None) => None,
         };
-        // Without a body the runtime hands the flags on, for one that reads them all the same.
-        if self.flags_in(target.filter(|_| body.is_some())) {
-            let flags = self.val(c.exit.state[FLAGS]);
-            self.store_state(S_FLAGS, &flags);
-        }
+        // Through a pointer, into Windows or into Rust mode the flags are undefined; without
+        // the facts, anything may read them.
+        let flags_go = match (target, &body) {
+            (Some(t), Some(_)) => self.flags_in(Some(t)),
+            _ => self.reads_flags.is_none(),
+        };
+        let flags = self.val(c.exit.state[FLAGS]);
+        self.hand_flags(&flags, flags_go);
+        let predicted = match target {
+            None => self.predicted_bodies(c),
+            Some(_) => vec![],
+        };
         let (regs, back) = if let (Some(name), Some(t)) = (&body, target) {
             let (run, full) = self.depth_guard(me);
             // Refused: the trampoline makes the call, with the return address on the stack.
@@ -587,16 +723,13 @@ impl Lx<'_> {
                 self.count_call(-1);
             }
             back
-        } else {
-            let direct = target.and_then(|t| self.tc?(t));
-            let name = direct.as_deref().unwrap_or("tcir_dispatch");
+        } else if !predicted.is_empty() {
             let t = self.val(c.exit.pc);
-            self.store_regs(&regs);
-            let pc = self.ask("i32", name, &[&t]);
-            // A redirect can name this very continuation. Consume the runtime's
-            // unwinding bit even then, before another call can inherit it.
-            let word = self.ask("i64", "tcir_left", &[&pc]);
-            (self.load_regs(), Back::Runtime(word))
+            self.call_predicted(me, &regs, &t, &predicted, carried)
+        } else {
+            let t = self.val(c.exit.pc);
+            let (regs, word) = self.call_runtime(&regs, target, &t);
+            (regs, Back::Runtime(word))
         };
         self.come_back(&regs, &back, next, carried);
         // The flags of a return a caller reads: the callee stored them.
@@ -636,7 +769,7 @@ impl Lx<'_> {
             None => {
                 self.carry_rest(carried, &format!("{tag}no"));
                 let pc = (next as i32).to_string();
-                self.jump(&regs, Some(&flags), c.after, &pc, Some(next));
+                self.jump(&regs, &flags, c.after, &pc, Some(next));
             }
         }
     }
@@ -900,6 +1033,7 @@ pub(super) fn declarations(row: &Row, text: &mut String, decls: &mut Vec<String>
     // The wrapper also reports unknown entries when there is no middle body.
     for d in [
         "declare i64 @tcir_leave(ptr, i32, i32)",
+        "declare i64 @tcir_call(ptr, i32)",
         "declare i64 @tcir_jump(ptr, i32)",
         "declare i64 @tcir_left(ptr, i32)",
     ] {

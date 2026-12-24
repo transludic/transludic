@@ -51,7 +51,7 @@ pub use codegen::func::x87_test_plan;
 #[path = "../../runtime/src/interp/steppable.rs"]
 #[allow(dead_code)]
 mod steppable;
-pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, Steps, TARGET, Target};
+pub use codegen::{RUSTFMT, SSE32, Steps, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =

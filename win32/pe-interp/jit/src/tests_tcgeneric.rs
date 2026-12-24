@@ -255,6 +255,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ),
         ("tcir_trap", e!(ucu t::tcir_trap, _, _)),
         ("tcir_left", e!(ucu t::tcir_left, _, _)),
+        ("tcir_call", e!(ucu t::tcir_call, _, _)),
         ("tcir_jump", e!(ucu t::tcir_jump, _, _)),
         ("tcir_leave", e!(ucu t::tcir_leave, _, _, _)),
         ("tcir_xchg", e!(ucu t::tcir_xchg, _, _, _, _)),
@@ -267,6 +268,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_cmpxchg8b", e!(ucu t::tcir_cmpxchg8b, _, _, _, _)),
         ("tcir_port_in", e!(c t::tcir_port_in, _)),
         ("tcir_bcd", e!(c runtime::tcir_bcd, _, _, _, _)),
+        ("tcir_dos", e!(ucu runtime::tcir_dos::tcir_dos, _, _, _, _)),
     ]);
     m
 }

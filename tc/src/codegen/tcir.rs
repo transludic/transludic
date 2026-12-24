@@ -1195,13 +1195,17 @@ impl CodeGen<'_> {
     /// f_X for an IR function: Rust mode's depth check (gen_wrapper), then the compiled code.
     /// A chunk of a split function passes the whole function's entry to `enter`: only there do
     /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
-    /// mode's chunks take from the Context).
+    /// mode's chunks take from the Context). A function that reads its caller's flags is entered
+    /// with them (func::flag_modes' `entry`, which has all of callflags' `read`: that isn't
+    /// known yet).
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
         let dos = self.module.is_flat_dos();
-        let enter = if dos { "enter_dos" } else { "enter" };
-        let body = if leaf && !dos && !part.split.contains_key(&f.entry) {
+        let reads = (self.ir_call_flags.as_ref()).is_some_and(|(entry, _)| entry.contains(&whole));
+        let flags = dos || reads;
+        let enter = if flags { "enter_with_flags" } else { "enter" };
+        let body = if leaf && !flags && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
             format!(
@@ -1334,8 +1338,10 @@ impl CodeGen<'_> {
         let profiled = if dos {
             BTreeMap::new()
         } else {
-            plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
-                .then_some(&crate::calls::X86_64);
+            // Calls between lowered functions pass the guest's registers in host registers on
+            // x86-64 and in locals on wasm (jit llvm_body.rs, calls.rs). Other targets build the
+            // portable modules, which keep them in the CPU state, until they have a row.
+            plan.registers = Some(&crate::calls::X86_64);
             plan.bind_profile(&ir.regions, &hints, available)
         };
         let checked = plan.targets();
@@ -1381,6 +1387,7 @@ impl CodeGen<'_> {
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.reads_flags = Some(marks.read);
+            plan.direction = marks.direction;
             plan.bodies = marks.bodies;
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {

@@ -15,14 +15,14 @@ use runtime::{CPU, Context, Memory};
 use std::collections::{BTreeSet, HashMap};
 
 /// Where function `k` of a case is.
-const fn at(k: u32) -> u32 {
+pub(crate) const fn at(k: u32) -> u32 {
     CODE + k * SPAN
 }
 
-struct Linked {
-    ctx: Context,
-    m: Loaded,
-    text: Vec<String>,
+pub(crate) struct Linked {
+    pub(crate) ctx: Context,
+    pub(crate) m: Loaded,
+    pub(crate) text: Vec<String>,
 }
 
 /// Function k of `funs` at `at(k)`, all lowered and linked; `rust` more are callees that weren't
@@ -46,6 +46,19 @@ fn link_with(
     facts: llvm::BodyFacts,
     returns_flags: Option<&[u32]>,
 ) -> Option<Linked> {
+    link_predicted(name, funs, rust, depths, facts, returns_flags, &[])
+}
+
+/// `link_with`, a profile predicting `predict` at every call through a pointer.
+pub(crate) fn link_predicted(
+    name: &str,
+    funs: Vec<Asm>,
+    rust: Vec<Asm>,
+    depths: &HashMap<u32, HashMap<u32, usize>>,
+    facts: llvm::BodyFacts,
+    returns_flags: Option<&[u32]>,
+    predict: &[u32],
+) -> Option<Linked> {
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let n = funs.len() as u32;
     let regions: Vec<Region> = (0..)
@@ -57,16 +70,49 @@ fn link_with(
         install_leaf(&mut ctx, at(k), f);
         callees.insert(at(k));
     }
+    link_regions(
+        name,
+        ctx,
+        &regions,
+        &callees,
+        |pc| pc,
+        |plan| {
+            plan.depths = Some(depths);
+            plan.bodies = facts;
+            if let Some(marks) = returns_flags {
+                plan.return_flags(marks.iter().copied().collect());
+                plan.reads_flags = Some(BTreeSet::new());
+            }
+            if !predict.is_empty() {
+                // bind_profile keeps the calls whose target isn't a constant.
+                let hints: HashMap<u32, Vec<u32>> = (regions.iter().flat_map(|r| &r.blocks))
+                    .filter_map(|b| match b.ops.last() {
+                        Some(crate::ir::Op::Call(c)) => Some((c.exit.at, predict.to_vec())),
+                        _ => None,
+                    })
+                    .collect();
+                plan.bind_profile(&regions, &hints, |_| true);
+            }
+        },
+    )
+}
+
+/// `regions`, whose code is in `ctx`, each a module in the form with registers in host
+/// registers, linked with stubs for `callees`. `owner` names the region a pc belongs to, and
+/// `set` completes the plan.
+pub(crate) fn link_regions<'a>(
+    name: &str,
+    ctx: Context,
+    regions: &'a [Region],
+    callees: &BTreeSet<u32>,
+    owner: impl Fn(u32) -> u32,
+    set: impl FnOnce(&mut llvm::Indirect<'a>),
+) -> Option<Linked> {
     let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
-    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let mut plan = llvm::Indirect::new(regions, &[], |_| true);
     plan.registers = Some(&X86_64);
-    plan.depths = Some(depths);
-    plan.bodies = facts;
-    if let Some(marks) = returns_flags {
-        plan.return_flags(marks.iter().copied().collect());
-        plan.reads_flags = Some(BTreeSet::new());
-    }
-    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    set(&mut plan);
+    let resolve = |pc| Some(format!("tcc_{:x}", owner(pc)));
     let text: Vec<String> = regions
         .iter()
         .map(|r| {
@@ -74,7 +120,7 @@ fn link_with(
             native.expect("the form is on")
         })
         .collect();
-    let stubs = stubs(&callees);
+    let stubs = stubs(callees);
     let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
     modules.push(&stubs);
     let m = load_modules(&modules, name, &[CODE])?;
@@ -83,7 +129,7 @@ fn link_with(
 
 impl Linked {
     /// Run function 0 from many registers until it returns or arrives at `end`.
-    fn run(&mut self, end: u32, prep: impl Fn(&mut Context)) {
+    pub(crate) fn run(&mut self, end: u32, prep: impl Fn(&mut Context)) {
         for (i, v) in WVALS.into_iter().enumerate() {
             check_linked_call(&mut self.ctx, &self.m, CODE, end, |ctx| {
                 let r = &mut ctx.cpu.regs;
@@ -95,7 +141,7 @@ impl Linked {
     }
 }
 
-fn none(_: &mut Context) {}
+pub(crate) fn none(_: &mut Context) {}
 
 /// Every register goes in and comes back changed, through two calls; arguments on the stack that
 /// the callee pops; flags a caller reads after the return.
@@ -486,7 +532,7 @@ fn vector_parts_in_the_middle() {
             check_linked_call(&mut l.ctx, &l.m, next, DONE, |ctx| {
                 ctx.cpu.regs.eax = v;
                 for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
-                    *x = (v as u128) << (16 * k) ^ 0x3c3c_5a5a_0f0f_9696 << k;
+                    *x = (v as u128) << (16 * (k % 8)) ^ 0x3c3c_5a5a_0f0f_9696 << k;
                 }
             });
         }
