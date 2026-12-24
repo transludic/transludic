@@ -1491,13 +1491,10 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // fnstsw observes the preceding compare and its pops. Keep it
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
-                Op::Spin(false)
-                    if j == 0
-                        && !hints.is_empty()
-                        && r.blocks.len() <= 64
-                        && integer_spin_suffix(r, i) =>
-                {
-                    spin = true;
+                // A spin check heads its block (after a loop barrier, if there is
+                // one), so no window is open at it, and the hook reads no guest state.
+                Op::Spin(false) if !ops[..j].iter().any(|op| matches!(op, Op::X87(_))) => {
+                    spin |= r.blocks.len() > 64 || !integer_spin_suffix(r, i);
                     None
                 }
                 // REP helpers update only the GPRs and guest memory.
@@ -1693,11 +1690,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 && r.blocks.len() <= 128);
     // Several conversions in straight-line code can reuse the same
     // private frame. Bound the number of return checks and the cold copy.
-    if spin && !forwarded_result {
-        return None;
-    }
     if forwarded_result
         && (callback
+            || spin
             || r.blocks.len() > 64
             || calls > 12
             || predicted < 2

@@ -154,26 +154,11 @@ pub(super) fn inline_return(r: &Region) -> bool {
 fn return_body(r: &Region, integer: bool) -> bool {
     let allowed = if integer { integer_op } else { scalar };
     let mut returns = false;
-    let mut terminal_spin = false;
-    for (b, op) in r
-        .blocks
-        .iter()
-        .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
-    {
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
         match op {
             _ if allowed(op) => {}
-            // A backward jump to a shared RET can insert a loop counter.
-            // A single counter in a terminal block can run at most once
-            // per invocation, so it cannot reach the spin helper.
-            Op::Spin(false)
-                if !integer
-                    && !terminal_spin
-                    && !b.ops.iter().any(|op| {
-                        matches!(op, Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)))
-                    }) =>
-            {
-                terminal_spin = true;
-            }
+            // A counted hand-over: the hook gets no CPU state and reads none.
+            Op::Spin(false) if !integer => {}
             Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
             Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
                 returns = true;
