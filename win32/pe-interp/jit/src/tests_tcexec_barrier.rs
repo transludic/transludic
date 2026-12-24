@@ -12,8 +12,9 @@
 //!
 //! Each test has its control: the same check on the same function lowered without the
 //! barrier, which fails (`without` below, and `the_barrier_checks_fail_without_the_barriers`).
-//! The controls of the two tests with a second thread are checks of the optimised output, not
+//! The controls of the tests with a second thread are checks of the optimised output, not
 //! runs: a loop that never ends would stay in the test process.
+//! (`a_wait_with_an_inlined_leaf_ends` runs its controls in children, which end themselves.)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,8 +26,8 @@ use runtime::{CPU, Context, Memory};
 use crate::tests_exec::Asm;
 use crate::tests_ir::tool;
 use crate::tests_tcexec_fns::{
-    BARRIERS_DROPPED, CODE, DATA, DONE, Fun, Hooks, POKED, assemble, b, blocks_of, check_target,
-    fun, init, load, stubs,
+    BARRIERS_DROPPED, CODE, DATA, DONE, Fun, Hooks, Loaded, POKED, SPAN, assemble, b, blocks_of,
+    check_target, fun, init, load, stubs,
 };
 use crate::tests_tcexec_opt::build::Config;
 use crate::{front, ir, llvm};
@@ -516,10 +517,20 @@ fn word(mem: usize, at: u32) -> &'static AtomicU32 {
     unsafe { &*((mem + at as usize) as *const AtomicU32) }
 }
 
+/// How generated Rust calls a compiled function: `runtime::tcir::enter` or `call_leaf`.
+type Enter = fn(&mut Context, u32, u32, runtime::tcir::TFn) -> u32;
+
 /// Run compiled function `t` on a thread of its own, the three words its loop uses at 0: (the
 /// guest memory's base, the thread, which returns where the function returned to and the guest
 /// word at DATA+8).
 fn start_thread(t: runtime::tcir::TFn) -> (usize, std::thread::JoinHandle<(u32, u32)>) {
+    start_thread_by(runtime::tcir::enter, t)
+}
+
+fn start_thread_by(
+    enter: Enter,
+    t: runtime::tcir::TFn,
+) -> (usize, std::thread::JoinHandle<(u32, u32)>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -528,7 +539,7 @@ fn start_thread(t: runtime::tcir::TFn) -> (usize, std::thread::JoinHandle<(u32, 
             ctx.memory.write::<u32>(at, 0);
         }
         tx.send(ctx.memory.base_ptr() as usize).unwrap();
-        let to = runtime::tcir::enter(&mut ctx, CODE, CODE, t);
+        let to = enter(&mut ctx, CODE, CODE, t);
         (to, ctx.memory.read::<u32>(DATA + 8))
     });
     (rx.recv().unwrap(), thread)
@@ -537,15 +548,30 @@ fn start_thread(t: runtime::tcir::TFn) -> (usize, std::thread::JoinHandle<(u32, 
 /// Wait until the thread is at its loop (its `mov [DATA+4], 1` has run). It can't have
 /// returned: nothing has written the word that ends the loop.
 fn at_the_loop(mem: usize, thread: &std::thread::JoinHandle<(u32, u32)>) {
+    let started = std::time::Instant::now();
     while word(mem, DATA + 4).load(Ordering::SeqCst) != 1 {
         assert!(!thread.is_finished(), "the thread ended before its loop");
+        assert!(
+            started.elapsed() < LIMIT,
+            "the thread never got to its loop"
+        );
         std::thread::yield_now();
     }
 }
 
-/// How long a loop gets to see the write that ends it: only a loop that never does takes this
-/// long, however busy the host is.
+/// How long a thread gets to reach its loop, and the loop to see the write that ends it: only
+/// one that never does takes this long, however busy the host is.
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What `thread` returned, once its loop can end.
+fn returned(thread: std::thread::JoinHandle<(u32, u32)>, name: &str) -> (u32, u32) {
+    let started = std::time::Instant::now();
+    while !thread.is_finished() {
+        assert!(started.elapsed() < LIMIT, "{name}: the loop never ended");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    thread.join().unwrap()
+}
 
 /// Executed: a loop that only another thread's write ends. The thread is in the loop (its
 /// `mov [DATA+4], 1` has run) before the write, and no request is pending, so nothing but the
@@ -565,13 +591,446 @@ fn a_wait_ends_on_another_threads_write() {
         let (mem, thread) = start_thread(m.fns[0]);
         at_the_loop(mem, &thread);
         word(mem, DATA).store(write, Ordering::SeqCst);
-        let written = std::time::Instant::now();
-        while !thread.is_finished() {
-            assert!(written.elapsed() < LIMIT, "{name}: the loop never ended");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        assert_eq!(returned(thread, name).0, DONE, "{name}");
+    }
+}
+
+/// What a loop has at its head: nothing, the turn mode's counted check (ir::Op::Spin(false)),
+/// its hand-over every round (ir::Op::Spin(true), for `pause`), or the parallel mode's barrier.
+#[derive(Clone, Copy, PartialEq)]
+enum Head {
+    Bare,
+    Counted,
+    Every,
+    Barrier,
+}
+
+/// `body` at `pc`, lowered with `head` at each of its loop heads.
+fn lowered_with(body: &Asm, pc: u32, head: Head) -> ir::Region {
+    let blocks = blocks_of(&assemble(body, pc, "lowered_with"), pc, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let heads: HashSet<u32> = blocks
+        .iter()
+        .flat_map(|(_, v)| v)
+        .filter(|i| i.op0_kind() == iced_x86::OpKind::NearBranch32 && !i.is_call_near())
+        .filter(|i| i.near_branch32() <= i.ip32())
+        .map(|i| i.near_branch32())
+        .collect();
+    let formed = front::tcfn::form(pc, &refs).unwrap();
+    let formed = match head {
+        Head::Bare => formed,
+        Head::Barrier => formed.with_barriers(heads),
+        Head::Counted => formed.with_spins(heads.into_iter().map(|h| (h, false)).collect()),
+        Head::Every => formed.with_spins(heads.into_iter().map(|h| (h, true)).collect()),
+    };
+    front::tcfn::lower(&formed).0
+}
+
+/// The function a leaf wait's caller calls.
+const LEAF: u32 = CODE + SPAN;
+
+/// A wait for the word at DATA of which a part is in the leaf at LEAF: whether the loop that
+/// waits is the caller's or the leaf's, and what tc's judges (func.rs spin_heads and
+/// barrier_heads; tc's tests_spincall.rs has the same shapes) put at their loop heads.
+struct LeafWait {
+    what: &'static str,
+    caller: Asm,
+    leaf: Asm,
+    callers: bool,
+    heads: (Head, Head),
+}
+
+impl LeafWait {
+    /// The control: the loop that waits has nothing at its head.
+    fn without(&self) -> (Head, Head) {
+        match self.callers {
+            true => (Head::Bare, self.heads.1),
+            false => (self.heads.0, Head::Bare),
         }
-        let (to, _) = thread.join().unwrap();
-        assert_eq!(to, DONE, "{name}");
+    }
+
+    /// The caller's module, with the leaves tc lets it take in.
+    fn module(&self, (caller, leaf): (Head, Head)) -> String {
+        let leaf = lowered_with(&self.leaf, LEAF, leaf);
+        let mut caller = lowered_with(&self.caller, CODE, caller);
+        if self.heads.0 == Head::Barrier {
+            // Entered in the loop, the stack could be anywhere (`polls_apart`).
+            caller.entries.retain(|e| e.0 == CODE);
+        }
+        llvm::module_tc_linked(
+            &caller,
+            &HashMap::from([(LEAF, &leaf)]),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &Default::default(),
+        )
+        .0
+    }
+}
+
+/// `waits` after six forks: more blocks than a leaf with an entry of its own may have
+/// (llvm_leaf.rs GUARDED_BLOCKS), so only the rule for integer leaves takes it in.
+fn waits_after_forks() -> Asm {
+    b(|a| {
+        for bit in 0..6 {
+            let mut next = a.create_label();
+            a.test(ecx, 1 << bit)?;
+            a.jz(next)?;
+            a.add(edx, bit + 1)?;
+            a.set_label(&mut next)?;
+        }
+        let mut again = a.create_label();
+        a.mov(dword_ptr(DATA + 4), 1)?;
+        a.set_label(&mut again)?;
+        a.cmp(dword_ptr(DATA), 0)?;
+        a.je(again)?;
+        a.ret()
+    })
+}
+
+fn leaf_waits() -> Vec<LeafWait> {
+    // call LEAF; ret
+    let calls = || {
+        b(|a| {
+            a.call(LEAF as u64)?;
+            a.ret()
+        })
+    };
+    // mov [DATA+4],1; again: call LEAF; test eax,eax; je again; ret
+    let polls = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(dword_ptr(DATA + 4), 1)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.ret()
+        })
+    };
+    // The same on a stack at a known place. The call stores its return address every round, and as
+    // long as LLVM can't tell that place from DATA it reads the word again without a barrier too.
+    let polls_apart = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(dword_ptr(DATA + 4), 1)?;
+            a.mov(esi, esp)?;
+            a.mov(esp, DATA + 256)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.mov(esp, esi)?;
+            a.ret()
+        })
+    };
+    // mov eax,[DATA]; ret
+    let asks = || {
+        b(|a| {
+            a.mov(eax, dword_ptr(DATA))?;
+            a.ret()
+        })
+    };
+    // Asks at most three times: its count of rounds is from 0 again at each call.
+    let tries = || {
+        b(|a| {
+            let (mut again, mut out) = (a.create_label(), a.create_label());
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(DATA))?;
+            a.test(eax, eax)?;
+            a.jne(out)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.set_label(&mut out)?;
+            a.ret()
+        })
+    };
+    // The words at DATA and DATA+8 in a counted loop, which has no check and no barrier.
+    let sums = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.xor(eax, eax)?;
+            a.mov(edx, DATA)?;
+            a.set_label(&mut again)?;
+            a.or(eax, dword_ptr(edx))?;
+            a.add(edx, 8)?;
+            a.cmp(edx, DATA + 16)?;
+            a.jne(again)?;
+            a.ret()
+        })
+    };
+    use Head::*;
+    let wait = |what, caller, leaf, callers, heads| LeafWait {
+        what,
+        caller,
+        leaf,
+        callers,
+        heads,
+    };
+    vec![
+        wait("the leaf waits", calls(), waits(), false, (Bare, Counted)),
+        wait(
+            "an integer leaf waits",
+            calls(),
+            waits_after_forks(),
+            false,
+            (Bare, Counted),
+        ),
+        wait("turns, asks once", polls(), asks(), true, (Counted, Bare)),
+        wait(
+            "turns, asks thrice",
+            polls(),
+            tries(),
+            true,
+            (Counted, Counted),
+        ),
+        wait("turns, two words", polls(), sums(), true, (Counted, Bare)),
+        wait(
+            "parallel, asks once",
+            polls_apart(),
+            asks(),
+            true,
+            (Barrier, Bare),
+        ),
+        wait(
+            "parallel, two words",
+            polls_apart(),
+            sums(),
+            true,
+            (Barrier, Bare),
+        ),
+    ]
+}
+
+/// The thread of `m` runs to its loop; this one then writes the word that ends the loop: where
+/// threads take turns (`turns`; winapi gil.rs) only once the other has handed its turn over
+/// (`tcir_spin`), as nothing else lets a writer run. Whether the function has returned within
+/// `limit`.
+fn ends(m: &Loaded, enter: Enter, turns: bool, limit: std::time::Duration) -> bool {
+    let handed = unsafe { &*(m.spins as *const AtomicU32) };
+    handed.store(0, Ordering::SeqCst);
+    let (mem, thread) = start_thread_by(enter, m.fns[0]);
+    at_the_loop(mem, &thread);
+    let started = std::time::Instant::now();
+    let soon = || {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        started.elapsed() < limit
+    };
+    while turns && handed.load(Ordering::SeqCst) == 0 {
+        assert!(!thread.is_finished(), "ended before its word was written");
+        if !soon() {
+            return false;
+        }
+    }
+    word(mem, DATA).store(1, Ordering::SeqCst);
+    while !thread.is_finished() {
+        if !soon() {
+            return false;
+        }
+    }
+    assert_eq!(thread.join().unwrap().0, DONE);
+    true
+}
+
+/// A wait goes on handing its turn over, and reading its word again, when the leaf it is made
+/// with is copied into the caller (llvm_leaf.rs): the loop that waits is the leaf's own, or it
+/// is the caller's, and then the optimised text has no call left in it but the hand-over's.
+/// Each runs on a thread that another thread's write ends, the leaf that waits also by the
+/// short way in (`runtime::tcir::call_leaf`).
+///
+/// The controls: the same without what the waiting loop has at its head, each in a child of
+/// this binary that watches its thread for two seconds (they only bound how long it is
+/// watched: it can't end) and exits around it.
+#[test]
+fn a_wait_with_an_inlined_leaf_ends() {
+    const CONTROL: &str = "TCX_LEAF_WAIT_CONTROL";
+    let control = control_of(CONTROL);
+    let name = "a_wait_with_an_inlined_leaf_ends";
+    let _serial = crate::tests_exec::serial();
+    let stubs = stubs(&BTreeSet::from([LEAF]));
+    let turns = |w: &LeafWait| w.heads.0 != Head::Barrier;
+    let all = leaf_waits();
+    if let Some(n) = control {
+        let w = &all[n];
+        watched(CONTROL, &w.module(w.without()), &stubs, turns(w));
+    }
+    for w in &all {
+        let ll = w.module(w.heads);
+        let Some(text) = optimised(&ll, "x86_64", name) else {
+            return;
+        };
+        let what = w.what;
+        let looped = in_loops(&text, &format!("t_{CODE:x}"));
+        let has = |s: &str| looped.iter().any(|l| l.contains(s));
+        assert!(!looped.is_empty(), "{what}: no loop in the caller:\n{text}");
+        assert!(
+            !has("@tcc_"),
+            "{what}: the leaf isn't in its caller:\n{text}"
+        );
+        assert!(has(" = load "), "{what}: nothing read in the loop:\n{text}");
+        let head = ["call void @tcir_spin()", FENCE.trim()][!turns(w) as usize];
+        assert!(has(head), "{what}: no {head} in the loop:\n{text}");
+        let Some(m) = load(&ll, &stubs, name, &[CODE]) else {
+            return;
+        };
+        let ended = ends(&m, runtime::tcir::enter, turns(w), LIMIT);
+        assert!(ended, "{what}: never ended:\n{text}");
+    }
+    let alone = lowered_with(&waits(), CODE, Head::Counted);
+    assert!(llvm::tc_return_leaf(&alone));
+    let Some(m) = load(
+        &llvm::module_tc(&[&alone], &|_| None),
+        &stubs,
+        name,
+        &[CODE],
+    ) else {
+        return;
+    };
+    assert!(ends(&m, runtime::tcir::call_leaf, true, LIMIT), "call_leaf");
+    for (n, w) in all.iter().enumerate() {
+        goes_on(name, CONTROL, n, w.what);
+    }
+}
+
+/// The control this process is a child for (`goes_on`), by env var `control`. Such a child ends
+/// itself after LIMIT, whatever it is at by then, its setup included; its test's first step.
+fn control_of(control: &str) -> Option<usize> {
+    let n = std::env::var(control).ok()?;
+    std::thread::spawn(|| {
+        std::thread::sleep(LIMIT);
+        eprintln!("the control's child took too long");
+        std::process::exit(3);
+    });
+    Some(n.parse().unwrap())
+}
+
+/// A control's child (`control_of`): whether the wait in `ll` ends in the two seconds it is
+/// watched for.
+fn watched(control: &str, ll: &str, stubs: &str, turns: bool) -> ! {
+    let m = load(ll, stubs, control, &[CODE]).unwrap();
+    let watched = std::time::Duration::from_secs(2);
+    let ended = ends(&m, runtime::tcir::enter, turns, watched);
+    println!("{control} {}", if ended { "ended" } else { "waiting" });
+    std::process::exit(0);
+}
+
+/// Runs control `n` of test `name` in a child (`watched`): it must not end.
+fn goes_on(name: &str, control: &str, n: usize, what: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--nocapture"])
+        .env(control, n.to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("{control} waiting")),
+        "{what}: the control: {}\n{text}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A wait in the middle of a block of tc's that runs on past a call (deusex-web issue 3037; tc's
+/// tests_looplist.rs hidden_loop): `mov [DATA+4],1; call LEAF; again: cmp [DATA],0; je again`,
+/// then `ret`. tc has a block at `again` too, which stops before the `je`, so only the front
+/// end's blocks show the loop. With what tc puts at its head (func.rs pieces) it ends on another
+/// thread's write, in both modes; the controls, with nothing there, don't.
+#[test]
+fn a_wait_behind_a_call_in_a_block_ends() {
+    const CONTROL: &str = "TCX_HIDDEN_WAIT_CONTROL";
+    let control = control_of(CONTROL);
+    let name = "a_wait_behind_a_call_in_a_block_ends";
+    let _serial = crate::tests_exec::serial();
+    let body = b(|a| {
+        let mut again = a.create_label();
+        a.mov(dword_ptr(DATA + 4), 1)?;
+        a.call(LEAF as u64)?;
+        a.set_label(&mut again)?;
+        a.cmp(dword_ptr(DATA), 0)?;
+        a.je(again)?;
+        a.ret()
+    });
+    let code: Vec<iced_x86::Instruction> = blocks_of(&assemble(&body, CODE, name), CODE, &[])
+        .into_iter()
+        .flat_map(|(_, v)| v)
+        .collect();
+    let [_, call, cmp, je, ret] = code[..] else {
+        panic!("{code:?}")
+    };
+    let again = call.next_ip32();
+    assert_eq!((cmp.ip32(), je.near_branch32()), (again, again));
+    let blocks = [
+        (CODE, &code[..4]),
+        (again, &code[2..3]),
+        (ret.ip32(), &code[4..]),
+    ];
+    let leaf = lowered_with(&b(|a| a.ret()), LEAF, Head::Bare);
+    let module = |head: Head| {
+        let f = front::tcfn::form(CODE, &blocks).unwrap();
+        let f = match head {
+            Head::Bare => f,
+            Head::Barrier => f.with_barriers(HashSet::from([again])),
+            head => f.with_spins(HashMap::from([(again, head == Head::Every)])),
+        };
+        let mut r = front::tcfn::lower(&f).0;
+        // Entered in the loop, the stack could be anywhere (`polls_apart`).
+        r.entries.retain(|e| e.0 == CODE);
+        let leaves = HashMap::from([(LEAF, &leaf)]);
+        let callee = |pc: u32| Some(format!("tcc_{pc:x}"));
+        llvm::module_tc_linked(&r, &leaves, &callee, &Default::default()).0
+    };
+    let stubs = stubs(&BTreeSet::from([LEAF]));
+    let modes = [
+        ("turns", Head::Counted, true),
+        ("parallel", Head::Barrier, false),
+    ];
+    if let Some(n) = control {
+        watched(CONTROL, &module(Head::Bare), &stubs, modes[n].2);
+    }
+    for (n, &(what, head, turns)) in modes.iter().enumerate() {
+        let Some(m) = load(&module(head), &stubs, name, &[CODE]) else {
+            return;
+        };
+        let ended = ends(&m, runtime::tcir::enter, turns, LIMIT);
+        assert!(ended, "{what}: never ended");
+        goes_on(name, CONTROL, n, what);
+    }
+}
+
+/// A leaf whose loop hands over every round (`pause`), or has the parallel mode's barrier, stays
+/// a call, a small one and one that only the rule for integer leaves would take. (A call in the
+/// loop of a caller keeps nothing in registers over it.)
+#[test]
+fn a_leaf_with_a_pause_or_a_barrier_stays_a_call() {
+    let leaves: [(&'static str, fn() -> Asm); 2] =
+        [("small", waits), ("larger", waits_after_forks)];
+    for (what, leaf) in leaves {
+        for (head, taken) in [
+            (Head::Counted, true),
+            (Head::Every, false),
+            (Head::Barrier, false),
+        ] {
+            let w = LeafWait {
+                what,
+                caller: b(|a| {
+                    a.call(LEAF as u64)?;
+                    a.ret()
+                }),
+                leaf: leaf(),
+                callers: false,
+                heads: (Head::Bare, head),
+            };
+            let ll = w.module(w.heads);
+            let calls = [
+                format!("call i32 @tcc_{LEAF:x}("),
+                format!("call i64 @t_{LEAF:x}("),
+            ];
+            assert_eq!(
+                !calls.iter().any(|c| ll.contains(c)),
+                taken,
+                "{what}:\n{ll}"
+            );
+        }
     }
 }
 
@@ -740,10 +1199,12 @@ fn a_call_free_loop_stops_for_a_suspend() {
     at_the_loop(mem, &thread);
     // SuspendThread.
     requests.store(1, Ordering::SeqCst);
+    let asked = std::time::Instant::now();
     let mut state = PARKED.0.lock().unwrap_or_else(|e| e.into_inner());
     while state.0 == 0 {
         // The interval only bounds how late a thread that left its loop is noticed.
         assert!(!thread.is_finished(), "the thread left its loop");
+        assert!(asked.elapsed() < LIMIT, "the thread never stopped");
         let wait = std::time::Duration::from_millis(50);
         state = PARKED
             .1
@@ -765,7 +1226,7 @@ fn a_call_free_loop_stops_for_a_suspend() {
     state.1 = true;
     PARKED.1.notify_all();
     drop(state);
-    let (to, counted) = thread.join().unwrap();
+    let (to, counted) = returned(thread, "a_call_free_loop_stops_for_a_suspend");
     assert_eq!(to, DONE);
     // The barrier is the head's first code: the round it stopped in ran after the resume, and
     // was the last.

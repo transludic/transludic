@@ -410,17 +410,51 @@ pub fn loop_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
-    let mut set = std::collections::HashSet::new();
-    for &b in &f.blocks {
-        if let Some(is) = instrs(&blocks[&b]) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    set.insert(t);
-                }
-            }
+    let code = pieces(f, blocks);
+    back_edges(&code, part).map(|(_, t)| t).collect()
+}
+
+/// The code of `f` by the blocks it has in the IR. front::tcfn::form starts a block after each
+/// call, trap and repeated string instruction inside a block of tc's, and where two of them start
+/// at one address it keeps the first, from the lowest of tc's blocks (the entry's before all): a
+/// jump to that address goes to the kept one, which may run on past the end of tc's block there,
+/// and jump back to itself (deusex-web issue 3037). So what is said about a function's loops
+/// goes by these.
+pub(super) fn pieces<'a>(f: &Func, blocks: &'a HashMap<u32, Block>) -> BTreeMap<u32, &'a [Instr]> {
+    let ends = |i: &Instr| {
+        matches!(
+            i.iced.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) || crate::front::tcfn::is_trap(&i.iced)
+            || crate::front::tcfn::is_rep_string(&i.iced)
+    };
+    let mut order: Vec<u32> = f.blocks.iter().copied().collect();
+    order.sort_by_key(|&b| (b != f.entry, b));
+    let mut code = BTreeMap::new();
+    for b in order {
+        let mut at = b;
+        let mut rest = blocks.get(&b).and_then(instrs).unwrap_or(&[]);
+        while !rest.is_empty() {
+            let n = rest.iter().position(&ends).map_or(rest.len(), |k| k + 1);
+            let (piece, after) = rest.split_at(n);
+            code.entry(at).or_insert(piece);
+            at = piece[n - 1].next_ip().to_addr();
+            rest = after;
         }
     }
-    set
+    code
+}
+
+/// The jumps back in `code` (`pieces`), as the block each is in and the loop head it goes to.
+pub(super) fn back_edges(
+    code: &BTreeMap<u32, &[Instr]>,
+    part: &Partition,
+) -> impl Iterator<Item = (u32, u32)> {
+    code.iter().flat_map(move |(&b, is)| {
+        let mut to = edges(is, &part.jump_targets).0;
+        to.retain(|t| *t <= b && code.contains_key(t));
+        to.into_iter().map(move |t| (b, t))
+    })
 }
 
 impl CodeGen<'_> {
@@ -688,26 +722,16 @@ pub(super) fn spin_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> HashMap<u32, bool> {
-    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(instrs) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    let e = ends.entry(t).or_insert(b);
-                    *e = (*e).max(b);
-                }
-            }
-        }
-    }
+    let code = pieces(f, blocks);
+    // By rising block: the last one stands.
+    let ends: BTreeMap<u32, u32> = back_edges(&code, part).map(|(b, t)| (t, b)).collect();
     let mut info = iced_x86::InstructionInfoFactory::new();
     let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
-        let body: Vec<&iced_x86::Instruction> = f
-            .blocks
+        let body: Vec<&iced_x86::Instruction> = code
             .range(head..=last)
-            .filter_map(|b| blocks.get(b).and_then(instrs))
-            .flatten()
+            .flat_map(|(_, is)| is.iter())
             .map(|i| &i.iced)
             .collect();
         if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
@@ -947,26 +971,14 @@ pub(super) fn loops(
     blocks: &HashMap<u32, Block>,
 ) -> BTreeMap<u32, Loop> {
     // Each loop head and the furthest block that jumps back to it.
-    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(instrs) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    let e = ends.entry(t).or_insert(b);
-                    *e = (*e).max(b);
-                }
-            }
-        }
-    }
+    let code = pieces(f, blocks);
+    // By rising block: the last one stands.
+    let ends: BTreeMap<u32, u32> = back_edges(&code, part).map(|(b, t)| (t, b)).collect();
     let mut set = BTreeMap::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
     let mut waits = super::waits::Waits::new(module, f, part, blocks);
     for (&head, &last) in &ends {
-        let body: Vec<&[Instr]> = f
-            .blocks
-            .range(head..=last)
-            .filter_map(|b| blocks.get(b).and_then(instrs))
-            .collect();
+        let body: Vec<&[Instr]> = code.range(head..=last).map(|(_, &is)| is).collect();
         let end = body
             .last()
             .and_then(|is| is.last())

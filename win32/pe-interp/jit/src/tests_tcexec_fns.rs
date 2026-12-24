@@ -1560,7 +1560,12 @@ pub(crate) fn check_addressed(
                     f.name
                 );
             }
-            let i = out(&ctx, ret);
+            let mut i = out(&ctx, ret);
+            if sweep && dropped {
+                // The control reaches no safepoint, so the count of them isn't in its memory.
+                let at = (POKED - DATA) as usize;
+                i.mem[at..at + 4].copy_from_slice(&c.mem[at..at + 4]);
+            }
             let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
             let bad = compare(&c, &i, ARITH, stored);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
@@ -8236,12 +8241,19 @@ fn tc_leaf_wrapper() {
             .unwrap()
             .with_spins([(pc, every)].into())
     };
-    // The single counted check in a return block can never fire.
-    // An unconditional helper or a check in a continuing block stays out.
-    assert!(!llvm::tc_return_leaf(
-        &front::tcfn::lower(&with_spin(CODE + 1, true)).0
-    ));
-    assert!(!llvm::tc_return_leaf(
+    // A hand-over every round (`pause`) and the parallel mode's barrier stay out, in any block.
+    // A counted check may be in, also in the block of a loop: it comes along with the copy
+    // (tests_tcexec_barrier.rs a_wait_with_an_inlined_leaf_ends).
+    for pc in [CODE, CODE + 1] {
+        assert!(!llvm::tc_return_leaf(
+            &front::tcfn::lower(&with_spin(pc, true)).0
+        ));
+        let barred = front::tcfn::form(CODE, &refs)
+            .unwrap()
+            .with_barriers([pc].into());
+        assert!(!llvm::tc_return_leaf(&front::tcfn::lower(&barred).0));
+    }
+    assert!(llvm::tc_return_leaf(
         &front::tcfn::lower(&with_spin(CODE, false)).0
     ));
     let f = with_spin(CODE + 1, false);

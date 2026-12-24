@@ -4,8 +4,8 @@
 use super::CodeGen;
 use super::func;
 use super::looplist::{self, Exit};
-use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
-use std::collections::{BTreeSet, HashMap};
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule, ir};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A Win32 module with `code`'s bytes, and tc's blocks as given (each decoded from its address
 /// to its end, so they may overlap).
@@ -182,19 +182,27 @@ pub(super) fn hidden_loop() -> (State, HashMap<u32, Block>) {
 }
 
 #[test]
-fn a_loop_tc_never_saw_is_listed() {
+fn a_loop_behind_a_call_in_a_block_is_judged() {
     let (state, blocks) = hidden_loop();
     let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
     let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
     assert_eq!(f.blocks, BTreeSet::from([0x1000, 0x100a, 0x100e]));
-    assert!(func::loop_heads(f, &part, &blocks).is_empty());
+    let head = HashSet::from([0x100a]);
+    assert_eq!(func::loop_heads(f, &part, &blocks), head);
+    // Neither the call before it nor what follows is in the loop: a spin, that hands over.
+    let turns = func::spin_heads(&state.module, f, &part, &blocks);
+    assert_eq!(turns, HashMap::from([(0x100a, false)]));
     super::LOOP_BARRIER_TEST.set(Some(true));
     let r = CodeGen::new(&state, false, true, false).try_ir(f, &part, &blocks);
     super::LOOP_BARRIER_TEST.set(None);
     let r = r.unwrap();
+    // The lowered loop has both at its head.
+    let ops = &r.blocks.iter().find(|b| b.pc == 0x100a).unwrap().ops;
+    assert!(ops.iter().any(|op| matches!(op, ir::Op::Barrier)));
+    assert!(ops.iter().any(|op| matches!(op, ir::Op::Spin(false))));
     let loops = func::loops(&state.module, f, &part, &blocks);
-    let line = looplist::line(f, &part, &blocks, &loops, &r);
-    assert_eq!(line, "1000 0:1000 1:100a 2:100e !100a>100a\n");
+    let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
+    assert_eq!(line, "1000 0:1000 1:100a:bar-spin+turn:100a 2:100e\n");
     if let Some(dir) = std::env::var_os("TC_LOOPLIST_DUMP") {
         let dir = std::path::Path::new(&dir).join("ir");
         std::fs::create_dir_all(&dir).unwrap();

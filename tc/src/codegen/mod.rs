@@ -1956,7 +1956,7 @@ regs.esp = {stack_pointer:#x};
                 ir.lowered.push((f.entry, n, instrs));
                 if func::loop_barriers() && !self.module.is_flat_dos() {
                     let loops = func::loops(self.module, f, &part, blocks);
-                    let line = looplist::line(f, &part, blocks, &loops, &r);
+                    let line = looplist::line(f, &part, blocks, &loops, &r, self.module);
                     ir.loops.push_str(&line);
                 }
                 self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));

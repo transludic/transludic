@@ -105,3 +105,40 @@ fn the_ir_of_a_loop_polling_a_reading_leaf_has_a_spin_check() {
         "a storing callee got Op::Spin"
     );
 }
+
+/// The callee has a loop of its own, of a few rounds a call: the caller's loop is the one that
+/// waits, and it has the check (threads in turns) and the barrier (in parallel) whatever the
+/// callee has. The callee's own check would count from 0 at every call and never hand over. A
+/// jit test runs both shapes with the callee copied into the loop (tests_tcexec_barrier.rs
+/// a_wait_with_an_inlined_leaf_ends).
+#[test]
+fn a_loop_polling_a_leaf_with_a_short_loop_has_its_own_check() {
+    // mov edx,3; h: cmp dword ptr [ecx],0; jne out; dec edx; jnz h; out: setne al; ret 4
+    let tries: &[(u32, &[u8])] = &[
+        (0x1100, &[0xba, 0x03, 0x00, 0x00, 0x00]),
+        (0x1105, &[0x83, 0x39, 0x00, 0x75, 0x03]),
+        (0x110a, &[0x4a, 0x75, 0xf8]),
+        (0x110d, &[0x0f, 0x95, 0xc0, 0xc2, 0x04, 0x00]),
+    ];
+    // xor eax,eax; lea edx,[ecx+10h]; h: or eax,[ecx]; add ecx,8; cmp ecx,edx; jne h; ret 4
+    let sums: &[(u32, &[u8])] = &[
+        (0x1100, &[0x31, 0xc0, 0x8d, 0x51, 0x10]),
+        (
+            0x1105,
+            &[0x0b, 0x01, 0x83, 0xc1, 0x08, 0x39, 0xd1, 0x75, 0xf7],
+        ),
+        (0x110e, &[0xc2, 0x04, 0x00]),
+    ];
+    for (what, callee, own) in [("tries", tries, true), ("sums", sums, false)] {
+        let mut s = poll(callee[0].1);
+        s.blocks.extend(state(false, callee).blocks);
+        let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        for (entry, head, want) in [(0x1000, 0x1000, true), (0x1100, 0x1105, own)] {
+            let f = part.funcs.iter().find(|f| f.entry == entry).unwrap();
+            let spins = super::func::spin_heads(&s.module, f, &part, &s.blocks);
+            let barred = super::func::barrier_heads(&s.module, f, &part, &s.blocks);
+            let got = (spins.get(&head) == Some(&false), barred.contains(&head));
+            assert_eq!(got, (want, want), "{what}: {head:x}");
+        }
+    }
+}
