@@ -77,3 +77,16 @@ fn a_short_loops_head_is_judged_by_what_follows() {
     assert!(exit_ok(&at(&[0xeb, 0xfe]), PC));
     assert!(!exit_ok(&at(&[0x49, 0xff, 0xe0]), PC));
 }
+
+/// A jump past the end of memory isn't followed (on wasm the read would trap).
+#[test]
+fn a_target_past_the_end_of_memory_is_not_read() {
+    // jmp far; dec ecx, jz far, ret
+    let ctx = at(&[0xe9, 0x00, 0x00, 0x00, 0x70]);
+    assert!(PC as usize + 0x7000_0005 > ctx.memory.bytes.len());
+    assert!(!exit_ok(&ctx, PC));
+    assert!(!exit_ok(
+        &at(&[0x49, 0x0f, 0x84, 0x00, 0x00, 0x00, 0x70, 0xc3]),
+        PC
+    ));
+}

@@ -766,13 +766,18 @@ const FLAGS: u32 =
 /// a function in dispatcher form starts from zeroed flags (tc gen_prologue), so the interpreter
 /// only hands over where nothing reads a flag before writing it. A call or ret ends a path
 /// (flags are dead across both by the ABI), a direct jump goes on at its targets, any other
-/// counts as reading them. Following jumps matters at the head of a short loop, whose
-/// `dec`/`inc` leaves CF to be seen at the branch, and which may be the loop's one entry.
+/// counts as reading them, and so does code past the end of memory. Following jumps matters at
+/// the head of a short loop, whose `dec`/`inc` leaves CF to be seen at the branch, and which
+/// may be the loop's one entry.
 fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
     // Jump targets to go on at, with the flags written on the way, and those done.
     let (mut paths, mut done): (Vec<(u32, u32)>, Vec<(u32, u32)>) = Default::default();
     let mut written = 0;
     for _ in 0..64 {
+        // A jump goes anywhere, and on wasm a read past the end traps.
+        if crate::fold(pc) as u64 + 16 > ctx.memory.bytes.len() as u64 {
+            return false;
+        }
         let (i, _) = decode_at(ctx, pc);
         if i.is_invalid() || i.rflags_read() & FLAGS & !written != 0 {
             return false;
