@@ -67,6 +67,9 @@ pub struct Config {
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
 
+/// wasm32: O2, then critical edges split for llc (`Config::for_target`).
+pub const WASM_PASSES: &str = "-passes=default<O2>,function(break-crit-edges)";
+
 /// A counted dot product shares two widened stream addresses. SLP packs
 /// the main loop, but the scalar tail can extract the same lane again at
 /// several joins. A late GVN can reuse extracts on the incoming edges.
@@ -208,6 +211,11 @@ impl Config {
         // the empty splits. Keep this to the target measured so far.
         let pipeline = if target.starts_with("x86_64-") {
             X86_64_PASSES
+        } else if wasm {
+            // llc gives each value that is live across a critical edge a wasm local of
+            // its own; a function with many entries then has hundreds. Splitting the
+            // edges after O2 gives its coalescing a block to put the copies in.
+            WASM_PASSES
         } else {
             "-O2"
         };
