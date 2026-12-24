@@ -115,6 +115,7 @@ try {
     const held = [0x41, ...sleb(at | 0), 0x21, 0];
     const again = [0x20, 0, 0x28, 2, 0];
     silent("the address in a local", at, [...held, ...loop(again, [0x0d, 0])]);
+    silent("the address through a local", at, loop([0x41, ...sleb(at | 0), 0x22, 0, 0x28, 2, 0], [0x0d, 0]));
     reads("the address in a local, a call", at, [...held, ...again, drop, ...loop(again, [0x10, 0], [0x0d, 0])], 2, 1);
   }
   const at = ADDRESSES[0];
