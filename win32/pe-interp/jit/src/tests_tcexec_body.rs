@@ -414,6 +414,85 @@ fn vector_parts_cross_calls() {
     }
 }
 
+/// A chain of calls between functions that change and read registers in parts around each
+/// call: refused at each depth (left at the callee with the registers in the state), then
+/// made.
+#[test]
+fn vector_parts_at_the_depth_bound() {
+    use crate::tests_tcexec_simd::{vec_next, vec_ops};
+    let _serial = crate::tests_exec::serial();
+    for i in 0..8u64 {
+        let link_one = |k: u32| {
+            b(move |a| {
+                let mut s = 0x2545_f491_4f6c_dd1d ^ (i << 32 | k as u64);
+                let n = vec_next(&mut s) % 4;
+                vec_ops(a, &mut s, n + 1)?;
+                if k < 3 {
+                    a.call(at(k + 1) as u64)?;
+                    let n = vec_next(&mut s) % 4;
+                    vec_ops(a, &mut s, n)?;
+                }
+                a.ret()
+            })
+        };
+        let funs = (0..4).map(link_one).collect();
+        let Some(mut l) = link("body_vector_bound", funs, vec![]) else {
+            return;
+        };
+        let prep = |ctx: &mut Context| {
+            for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
+                *x = 0x7654_3210_fedc_ba98_8796_a5b4_c3d2_e1f0 >> (k % 8) ^ (k as u128) << 64;
+            }
+        };
+        for (limit, end) in [(2, at(1)), (3, at(2)), (4, at(3))] {
+            unsafe { *l.m.limit = limit };
+            l.run(end, prep);
+        }
+        unsafe { *l.m.limit = 9 };
+        l.run(DONE, prep);
+    }
+}
+
+/// Entered at the return address of a call the trampoline made, with registers the function
+/// changed before it in the state, and read and changed in parts after it.
+#[test]
+fn vector_parts_in_the_middle() {
+    use crate::tests_tcexec_simd::{vec_next, vec_ops};
+    let _serial = crate::tests_exec::serial();
+    for i in 0..8u64 {
+        let funs = vec![
+            b(move |a| {
+                let mut s = 0x9e6c_63d0_676a_9a99 ^ i << 32;
+                a.movups(xmm1, xmmword_ptr(esi))?;
+                a.call(at(1) as u64)?;
+                vec_ops(a, &mut s, 3)?;
+                a.movups(xmmword_ptr(edi + 0x60), xmm1)?;
+                a.movups(xmmword_ptr(edi + 0x70), xmm2)?;
+                a.ret()
+            }),
+            b(move |a| {
+                let mut s = 0x6a09_e667_f3bc_c908 ^ i << 32;
+                let n = 1 + vec_next(&mut s) % 3;
+                vec_ops(a, &mut s, n)?;
+                a.ret()
+            }),
+        ];
+        let Some(mut l) = link("body_vector_middle", funs, vec![]) else {
+            return;
+        };
+        // movups and call are 3 + 5 bytes.
+        let next = CODE + 8;
+        for v in WVALS {
+            check_linked_call(&mut l.ctx, &l.m, next, DONE, |ctx| {
+                ctx.cpu.regs.eax = v;
+                for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
+                    *x = (v as u128) << (16 * k) ^ 0x3c3c_5a5a_0f0f_9696 << k;
+                }
+            });
+        }
+    }
+}
+
 /// Entered at a block in its middle: the return address of a call the trampoline made.
 #[test]
 fn entries_in_the_middle() {

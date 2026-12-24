@@ -566,11 +566,11 @@ impl Lx<'_> {
         );
     }
 
-    /// Push the double whose bits are `w` (ir::X87): nothing at top 0.
+    /// Push the double `w` (ir::X87): nothing at top 0.
     fn x87_push(&mut self, w: &str, me: &str) {
         if let Some(d) = self.depth {
             self.bad_depth |= d >= 8;
-            let _ = writeln!(self.body, "  store i64 {w}, ptr %f{d}, align 8");
+            let _ = writeln!(self.body, "  store double {w}, ptr %f{d}, align 8");
             self.depth = Some(d + 1);
             return;
         }
@@ -578,7 +578,7 @@ impl Lx<'_> {
         let (base, bias) = self.sbase(S_ST);
         let _ = writeln!(
             self.body,
-            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load i64, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, i64 {me}old, i64 {w}\n  store i64 {me}w, ptr {me}p, align 8"
+            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load double, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, double {me}old, double {w}\n  store double {me}w, ptr {me}p, align 8"
         );
         let t = format!("{me}t");
         self.store_state(S_FTOP, &t);
@@ -730,10 +730,11 @@ impl Lx<'_> {
         self.widen32_nan(v, me, 0x7ff8_0000_0000_0000);
     }
 
+    /// The single whose bits are `v`, widened: the double `{me}e`.
     fn extend32(&mut self, v: &str, me: &str) {
         let _ = writeln!(
             self.body,
-            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double\n  {me}w = bitcast double {me}e to i64"
+            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double"
         );
     }
 
@@ -745,39 +746,46 @@ impl Lx<'_> {
         );
     }
 
-    /// The double (bits) X87::Arith's or X87::Com's source operand holds, as `{me}y`: st(k), a
-    /// single widened (`widen32`), or a double's halves joined.
-    fn x87_src(&mut self, src: FSrc, me: &str) {
+    /// The double X87::Arith's or X87::Com's source operand holds, by its name: st(k), a single
+    /// widened, a double in memory or a double's halves joined.
+    fn x87_src(&mut self, src: FSrc, me: &str) -> String {
         match src {
             FSrc::St(k) => {
                 let q = format!("{me}q");
                 self.st_ptr(k, &q);
-                let _ = writeln!(self.body, "  {me}y = load i64, ptr {q}, align 8");
+                let _ = writeln!(self.body, "  {me}y = load double, ptr {q}, align 8");
             }
             FSrc::F32(v) => {
                 let v = self.val(v);
                 self.extend32(&v, &format!("{me}c"));
-                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+                return format!("{me}ce");
             }
             FSrc::Mem64(a) => {
                 let p = self.guest_ptr(a, me, true);
-                let _ = writeln!(self.body, "  {me}y = load i64, ptr {p}, align 1, !tbaa !4");
-            }
-            FSrc::F64(lo, hi) => {
-                let (lo, hi) = (self.val(lo), self.val(hi));
                 let _ = writeln!(
                     self.body,
-                    "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
+                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4"
                 );
+            }
+            FSrc::F64(lo, hi) => {
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}yi = sitofp i32 {v} to double\n  {me}y = bitcast double {me}yi to i64"
-                );
+                let _ = writeln!(self.body, "  {me}y = sitofp i32 {v} to double");
             }
         }
+        format!("{me}y")
+    }
+
+    /// The double whose halves are `lo` and `hi`, as the bits `{me}yw`.
+    fn join64(&mut self, lo: V, hi: V, me: &str) {
+        let (lo, hi) = (self.val(lo), self.val(hi));
+        let _ = writeln!(
+            self.body,
+            "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}yw = or i64 {me}yh2, {me}yl"
+        );
     }
 
     /// An Sd op's source double (bits) as `{me}y`.
@@ -791,7 +799,10 @@ impl Lx<'_> {
                     "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
                 );
             }
-            SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi), me),
+            SdSrc::Mem(lo, hi) => {
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}y = or i64 {me}yw, 0");
+            }
             SdSrc::I32(v) => {
                 let v = self.val(v);
                 let _ = writeln!(
@@ -933,8 +944,7 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
                         self.depth = Some(d + 1);
                     } else {
-                        let _ = writeln!(self.body, "  {me}w = bitcast double {me}d to i64");
-                        self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                        self.x87_push(&format!("{me}d"), &format!("{me}_"));
                     }
                 } else {
                     let _ = writeln!(
@@ -946,19 +956,16 @@ impl Lx<'_> {
             X87::PushF32(v) => {
                 let v = self.val(v);
                 self.extend32(&v, me);
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                self.x87_push(&format!("{me}e"), &format!("{me}_"));
             }
             X87::PushF64(lo, hi) => {
-                let (lo, hi) = (self.val(lo), self.val(hi));
-                let _ = writeln!(
-                    self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}w = or i64 {me}h2, {me}l"
-                );
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}w = bitcast i64 {me}yw to double");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::PushSt(k) => {
                 self.st_ptr(k, &format!("{me}p"));
-                let _ = writeln!(self.body, "  {me}w = load i64, ptr {me}p, align 8");
+                let _ = writeln!(self.body, "  {me}w = load double, ptr {me}p, align 8");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::SetSt(k) => {
@@ -966,7 +973,7 @@ impl Lx<'_> {
                 self.st_ptr(k, &format!("{me}d"));
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}s, align 8\n  store i64 {me}w, ptr {me}d, align 8"
+                    "  {me}w = load double, ptr {me}s, align 8\n  store double {me}w, ptr {me}d, align 8"
                 );
             }
             X87::Patan => {
@@ -1016,7 +1023,7 @@ impl Lx<'_> {
                 }
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {me}p, align 8\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
+                    "  {me}xd = load double, ptr {me}p, align 8\n  {me}x = bitcast double {me}xd to i64\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
                 );
             }
             // irsimd: fcomi, fucomi (ir::X87::Comi): st(0) against st(i), as Sd::Cmp's bits.
@@ -1037,7 +1044,7 @@ impl Lx<'_> {
                 self.st_ptr(k, &pk);
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {p0}, align 8\n  {me}y = load i64, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, i64 {me}y, i64 {me}x\n  store i64 {me}r, ptr {p0}, align 8"
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, double {me}y, double {me}x\n  store double {me}r, ptr {p0}, align 8"
                 );
             }
             // irsimd: fprem, fprem1 (ir::X87::Prem): runtime fpu.rs FPU::remainder through its
@@ -1086,16 +1093,13 @@ impl Lx<'_> {
                 let sh = if *x == X87::St0Hi { 32 } else { 0 };
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
+                    "  {me}d = load double, ptr {me}p, align 8\n  {me}w = bitcast double {me}d to i64\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
                 );
             }
             X87::PushI32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}d = sitofp i32 {v} to double\n  {me}w = bitcast double {me}d to i64"
-                );
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                let _ = writeln!(self.body, "  {me}d = sitofp i32 {v} to double");
+                self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::PushF80(lo, hi, se) => {
                 // f80_to_f64: exponent 0x7fff is inf (mantissa << 1 == 0) or the default NaN; a
@@ -1145,7 +1149,8 @@ impl Lx<'_> {
   {me}is = select i1 {me}neg, i64 -4503599627370496, i64 9218868437227405312
   {me}iv = select i1 {me}inf, i64 {me}is, i64 9221120237041090560
   {me}top = icmp eq i32 {me}ex, 32767
-  {me}w = select i1 {me}top, i64 {me}iv, i64 {me}vz"
+  {me}wi = select i1 {me}top, i64 {me}iv, i64 {me}vz
+  {me}w = bitcast i64 {me}wi to double"
                 );
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
@@ -1153,16 +1158,16 @@ impl Lx<'_> {
                 let (lo, hi) = (self.val(lo), self.val(hi));
                 let _ = writeln!(
                     self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double\n  {me}w = bitcast double {me}d to i64"
+                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double"
                 );
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::Xch(k) => {
                 self.st_ptr(0, &format!("{me}a"));
                 self.st_ptr(k, &format!("{me}b"));
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {me}a, align 8\n  {me}y = load i64, ptr {me}b, align 8\n  store i64 {me}x, ptr {me}b, align 8\n  store i64 {me}y, ptr {me}a, align 8"
+                    "  {me}x = load double, ptr {me}a, align 8\n  {me}y = load double, ptr {me}b, align 8\n  store double {me}x, ptr {me}b, align 8\n  store double {me}y, ptr {me}a, align 8"
                 );
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
@@ -1173,12 +1178,13 @@ impl Lx<'_> {
                 // fsubr/fdivr), r = a op b.
                 let p = format!("{me}p");
                 self.st_ptr(d, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}x = load double, ptr {p}, align 8");
+                let y = self.x87_src(src, me);
+                let x = format!("{me}x");
                 let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
-                    (format!("{me}y"), format!("{me}x"))
+                    (y, x)
                 } else {
-                    (format!("{me}x"), format!("{me}y"))
+                    (x, y)
                 };
                 let ins = match op {
                     FOp::Add => "fadd",
@@ -1186,12 +1192,8 @@ impl Lx<'_> {
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double"
-                );
                 if self.rc == Some(0) {
-                    let _ = writeln!(self.body, "  {me}rf = {ins} double {me}af, {me}bf");
+                    let _ = writeln!(self.body, "  {me}rf = {ins} double {a}, {b}");
                 } else {
                     let op = match op {
                         FOp::Add => TC_X87_ADD,
@@ -1199,28 +1201,25 @@ impl Lx<'_> {
                         FOp::Mul => TC_X87_MUL,
                         FOp::Div | FOp::DivR => TC_X87_DIV,
                     };
-                    self.helper(
-                        &format!("{me}rf"),
-                        op,
-                        &format!("{me}af"),
-                        &format!("{me}bf"),
-                    );
+                    self.helper(&format!("{me}rf"), op, &a, &b);
                 }
                 let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Un(op) => {
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                let _ = writeln!(self.body, "  {me}xf = load double, ptr {p}, align 8");
                 match op {
                     FUn::Chs => {
-                        let _ = writeln!(self.body, "  {me}r = xor i64 {me}x, {}", i64::MIN);
+                        let _ = writeln!(self.body, "  {me}rf = fneg double {me}xf");
                     }
                     FUn::Abs => {
-                        let _ = writeln!(self.body, "  {me}r = and i64 {me}x, {}", i64::MAX);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}rf = call double @llvm.fabs.f64(double {me}xf)"
+                        );
                     }
                     FUn::Sqrt | FUn::Round => {
-                        let _ = writeln!(self.body, "  {me}xf = bitcast i64 {me}x to double");
                         let sqrt = matches!(op, FUn::Sqrt);
                         let (dst, src) = (format!("{me}rf"), format!("{me}xf"));
                         if sqrt && self.rc != Some(0) {
@@ -1234,28 +1233,24 @@ impl Lx<'_> {
                                 );
                             });
                         }
-                        let _ = writeln!(self.body, "  {me}r = bitcast double {me}rf to i64");
                     }
                     FUn::Sin | FUn::Cos | FUn::Tan => {
                         let f = trig_function(op);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @{f}(double {me}xf)\n  {me}r = bitcast double {me}rf to i64"
-                        );
+                        let _ = writeln!(self.body, "  {me}rf = call double @{f}(double {me}xf)");
                     }
                 }
-                let _ = writeln!(self.body, "  store i64 {me}r, ptr {p}, align 8");
+                let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Com(src) => {
                 // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
                 // (unordered; runtime fpu.rs FPU::compared).
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}af = load double, ptr {p}, align 8");
+                let b = self.x87_src(src, me);
                 let _ = writeln!(
                     self.body,
-                    "  {me}af = bitcast i64 {me}x to double\n  {me}bf = bitcast i64 {me}y to double\n  {me}lt = fcmp olt double {me}af, {me}bf\n  {me}eq = fcmp oeq double {me}af, {me}bf\n  {me}gt = fcmp ogt double {me}af, {me}bf\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
+                    "  {me}lt = fcmp olt double {me}af, {b}\n  {me}eq = fcmp oeq double {me}af, {b}\n  {me}gt = fcmp ogt double {me}af, {b}\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
                 );
             }
         }
@@ -2694,7 +2689,13 @@ impl Lx<'_> {
             && self.tail.is_none();
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let kept = self.vec.is_some_and(|f| f.kept(self.bi));
-        assert!(self.vec.is_none() || kept == (integer || fast.is_some()));
+        // A call `Flow` thinks leaves the registers alone has to be one of these: the copies
+        // stay as they are across it.
+        assert!(
+            !kept || integer || fast.is_some(),
+            "{:x}: kept call",
+            self.r.pc
+        );
         // By the whole function, as `forwardable` and `dirty_params` go: a block without vector
         // state has `vmask` 0 in any function.
         let conditional = vec_mask(self.r) == 0
@@ -4920,7 +4921,7 @@ fn emit_with<'a>(
             c.cont.is_some()
                 && !guarded
                 && match leaves.iter().find(|l| l.pc == pc) {
-                    Some(l) => vec_mask(l) == 0 && leaf::inline_return(l),
+                    Some(l) => tail.is_none() && vec_mask(l) == 0 && leaf::inline_return(l),
                     None if bodies_form => false,
                     None => {
                         let site = calls.get(bi).copied().flatten();
