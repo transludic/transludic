@@ -30,12 +30,6 @@ pub enum Flow {
     Ret(u32),
 }
 
-thread_local! {
-    /// The end of the last `ffree st(0)` interpreted: a `fincstp` right there is part of the
-    /// pop (tc fpu.rs FFREE_ST0_END).
-    static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
 #[cfg(test)]
 thread_local! {
     /// The orderings of the host fences guest fence instructions have run on this thread, in
@@ -2157,20 +2151,12 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             set(ctx, i, 0, v);
         }
         Fnclex | Fnop => {}
-        // `ffree st(0)` is a pop, and a `fincstp` right after it part of that pop (see tc
-        // fpu.rs); `ffree st(i)` for i > 0 does nothing.
-        Ffree if i.op0_register() == Register::ST0 => {
-            FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
-            ctx.cpu.fpu.pop();
-        }
-        Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
-        Ffree => {}
-        // ffreep st(i): the register freed (no tags in the model), then a pop.
-        Ffreep => ctx.cpu.fpu.pop(),
+        Ffree => ctx.cpu.fpu.free(st_index(i.op0_register())),
+        Ffreep => ctx.cpu.fpu.freep(st_index(i.op0_register())),
+        Fincstp => ctx.cpu.fpu.incstp(),
         // fneni, fndisi: the 8087's interrupt mask; no-ops from the 80287 on.
         Fneni | Fndisi => {}
-        // fdecstp: TOP - 1 mod 8 (an empty stack's 8 is TOP 0, so 7).
-        Fdecstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top + 7) & 7,
+        Fdecstp => ctx.cpu.fpu.decstp(),
         Fxtract => ctx.cpu.fpu.fxtract(),
         Fbld => {
             let a = ea(ctx, i);
@@ -2181,11 +2167,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.fbstp(a);
         }
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
-        Fninit => {
-            ctx.cpu.fpu.set_control(0x037f);
-            ctx.cpu.fpu.cc = 0;
-            ctx.cpu.fpu.st_top = 8;
-        }
+        Fninit => ctx.cpu.fpu.init(),
         // The environment and state images, through the runtime's (as tc). The 16-bit operand
         // size forms store the 14/94-byte formats.
         Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {

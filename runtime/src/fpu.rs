@@ -13,14 +13,16 @@ bitflags! {
     }
 }
 
-/// `repr(C)`: tc IR mode's compiled functions read and write st, st_top and control at fixed
-/// offsets from the CPU (tcir.rs).
+/// `repr(C)`: tc IR mode's compiled functions read and write st, st_top, cc and control at
+/// fixed offsets from the CPU (tcir.rs). `occupied` and `ring` sit after `control` so those
+/// offsets never move.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FPU {
     /// FPU ST0 through ST7 registers.
     pub st: [f64; 8],
-    /// Index of top of FPU stack; 8 when stack empty.
+    /// Index of top of FPU stack; 8 when stack empty (linear mode), or physical TOP (0..8)
+    /// when `ring` is true.
     pub st_top: usize,
     /// The status word's condition codes (C0-C3), as the last fcom/ftst/fxam set them.
     pub cc: u16,
@@ -28,6 +30,14 @@ pub struct FPU {
     /// frndint (`round`), precision and rounding control by arithmetic and fst m32 (fpu_pc.rs,
     /// issue 2463). Loads go through `set_control`, which reports what stays approximate.
     pub control: u16,
+    /// Occupied-slot bitmask (bit j = 1 iff physical register Rj is non-empty), active when
+    /// `ring` is true.
+    pub occupied: u8,
+    /// False in linear mode (occupied slots are `st_top..8`, `st_top` in `0..=8`, directly
+    /// compatible with tc/JIT compiled code and tests that mutate `st_top`). True when
+    /// non-linear tag/TOP state is active (`ffree`, `ffreep`, `fincstp`, `fdecstp`, or
+    /// non-contiguous/shifted `fldenv`/`frstor`/`fxrstor`).
+    pub ring: bool,
 }
 
 impl Default for FPU {
@@ -36,13 +46,19 @@ impl Default for FPU {
         Self {
             st: [0.; 8],
             st_top: 8,
-            cc: Status::C3.bits(),
+            cc: 0,
             control: 0x037f,
+            occupied: 0,
+            ring: false,
         }
     }
 }
 
 impl FPU {
+    /// QNaN floating-point indefinite (Intel SDM Vol. 1 Table 4-3): written on x87 stack
+    /// overflow and returned on stack underflow in ring mode.
+    pub const QNAN_INDEF: f64 = f64::from_bits(0xfff8_0000_0000_0000);
+
     #[inline]
     fn exception(_msg: &str) {
         // TODO: modify state bits etc.
@@ -54,14 +70,64 @@ impl FPU {
         // log::warn!("{}", msg);
     }
 
+    #[inline]
+    fn enter_ring(&mut self) {
+        if !self.ring {
+            self.occupied = if self.st_top >= 8 {
+                0
+            } else {
+                0xffu8 << self.st_top
+            };
+            self.st_top &= 7;
+            self.ring = true;
+        }
+    }
+
+    /// Collapse back to linear mode (`ring = false`, `st_top` in `0..=8`) whenever `(top,
+    /// occupied)` is lossless in linear encoding: empty at TOP=0 (`st_top = 8`) or a
+    /// contiguous valid suffix `top..8` (`occupied == 0xff << top`).
+    #[inline]
+    fn try_collapse_linear(&mut self) {
+        if !self.ring {
+            return;
+        }
+        let top = self.st_top & 7;
+        if self.occupied == 0 && top == 0 {
+            self.st_top = 8;
+            self.ring = false;
+        } else if self.occupied != 0 && self.occupied == (0xffu8 << top) {
+            self.st_top = top;
+            self.ring = false;
+        }
+    }
+
     /// Get st(0), the current top of the FPU stack.
     #[inline]
     pub fn st0(&mut self) -> &mut f64 {
-        &mut self.st[self.st_top]
+        let idx = if self.ring {
+            self.st_top & 7
+        } else {
+            self.st_top
+        };
+        &mut self.st[idx]
     }
 
     #[inline]
     pub fn push(&mut self, val: f64) {
+        if self.ring {
+            let new_top = (self.st_top + 7) & 7;
+            self.st_top = new_top;
+            if (self.occupied >> new_top) & 1 != 0 {
+                Self::exception("fpu stack overflow");
+                self.st[new_top] = Self::QNAN_INDEF;
+                self.cc |= Status::C1.bits();
+            } else {
+                self.st[new_top] = val;
+                self.occupied |= 1u8 << new_top;
+            }
+            self.try_collapse_linear();
+            return;
+        }
         if self.st_top == 0 {
             Self::exception("fpu stack overflow");
             return;
@@ -72,6 +138,17 @@ impl FPU {
 
     #[inline]
     pub fn pop(&mut self) {
+        if self.ring {
+            let cur = self.st_top & 7;
+            if (self.occupied >> cur) & 1 == 0 {
+                Self::exception("fpu stack underflow");
+                self.cc &= !Status::C1.bits();
+            }
+            self.occupied &= !(1u8 << cur);
+            self.st_top = (cur + 1) & 7;
+            self.try_collapse_linear();
+            return;
+        }
         if self.st_top == 8 {
             Self::exception("fpu stack underflow");
             return;
@@ -79,7 +156,44 @@ impl FPU {
         self.st_top += 1;
     }
 
-    /// Index in self.st for a given ST0, ST1 etc reg.
+    /// `FFREE ST(ofs)`: mark physical register `(TOP + ofs) & 7` empty without changing TOP.
+    #[inline]
+    pub fn free(&mut self, ofs: usize) {
+        self.enter_ring();
+        let j = (self.st_top + ofs) & 7;
+        self.occupied &= !(1u8 << j);
+        self.try_collapse_linear();
+    }
+
+    /// `FFREEP ST(ofs)`: mark physical register `(TOP + ofs) & 7` empty and increment TOP mod 8.
+    #[inline]
+    pub fn freep(&mut self, ofs: usize) {
+        self.enter_ring();
+        let j = (self.st_top + ofs) & 7;
+        self.occupied &= !(1u8 << j);
+        self.st_top = (self.st_top + 1) & 7;
+        self.try_collapse_linear();
+    }
+
+    /// `FINCSTP`: increment TOP mod 8 without changing tags, and clear C1 (Intel SDM Vol. 2A).
+    #[inline]
+    pub fn incstp(&mut self) {
+        self.enter_ring();
+        self.st_top = (self.st_top + 1) & 7;
+        self.cc &= !Status::C1.bits();
+        self.try_collapse_linear();
+    }
+
+    /// `FDECSTP`: decrement TOP mod 8 without changing tags, and clear C1 (Intel SDM Vol. 2A).
+    #[inline]
+    pub fn decstp(&mut self) {
+        self.enter_ring();
+        self.st_top = (self.st_top + 7) & 7;
+        self.cc &= !Status::C1.bits();
+        self.try_collapse_linear();
+    }
+
+    /// Index in self.st for a given ST0, ST1 etc reg (linear mode).
     #[inline]
     fn st_offset(&self, ofs: usize) -> usize {
         let new = self.st_top + ofs;
@@ -92,6 +206,18 @@ impl FPU {
 
     #[inline]
     pub fn swap(&mut self, o1: usize, o2: usize) {
+        if self.ring {
+            let j1 = (self.st_top + o1) & 7;
+            let j2 = (self.st_top + o2) & 7;
+            self.st.swap(j1, j2);
+            let b1 = (self.occupied >> j1) & 1;
+            let b2 = (self.occupied >> j2) & 1;
+            if b1 != b2 {
+                self.occupied ^= (1u8 << j1) | (1u8 << j2);
+            }
+            self.try_collapse_linear();
+            return;
+        }
         let o1 = self.st_offset(o1);
         let o2 = self.st_offset(o2);
         self.st.swap(o1, o2);
@@ -99,11 +225,26 @@ impl FPU {
 
     #[inline]
     pub fn get(&self, ofs: usize) -> f64 {
+        if self.ring {
+            let j = (self.st_top + ofs) & 7;
+            if (self.occupied >> j) & 1 == 0 {
+                Self::exception("fpu stack underflow");
+                return Self::QNAN_INDEF;
+            }
+            return self.st[j];
+        }
         self.st[self.st_offset(ofs)]
     }
 
     #[inline]
     pub fn set(&mut self, ofs: usize, val: f64) {
+        if self.ring {
+            let j = (self.st_top + ofs) & 7;
+            self.st[j] = val;
+            self.occupied |= 1u8 << j;
+            self.try_collapse_linear();
+            return;
+        }
         self.st[self.st_offset(ofs)] = val;
     }
 
@@ -146,13 +287,14 @@ impl FPU {
         (Status::C3 | Status::C0 | sign).bits()
     }
 
-    /// fxam of st(0). The stack is empty when `st_top` is 8 (there is no tag word: a register
-    /// is in use exactly while it is on the stack), and st(0) is then physical register 0,
-    /// `st[0]`, whose stale sign goes to C1 (`examine_empty`).
+    /// fxam of st(0): checks physical slot `TOP` against the tag state, reporting Empty
+    /// (`C3 | C0 | sign`) whenever the slot is empty or freed.
     pub fn examine_st0(&self) -> u16 {
-        match self.st.get(self.st_top) {
-            Some(&v) => Self::examine(v),
-            None => Self::examine_empty(self.st[0]),
+        let j = self.top();
+        if self.valid(j) {
+            Self::examine(self.st[j])
+        } else {
+            Self::examine_empty(self.st[j])
         }
     }
 
@@ -760,7 +902,11 @@ impl FPU {
     /// Physical register j holds a value.
     #[inline]
     fn valid(&self, j: usize) -> bool {
-        j >= self.st_top
+        if self.ring {
+            (self.occupied >> j) & 1 != 0
+        } else {
+            j >= self.st_top
+        }
     }
 
     /// The full tag word (fnstenv/fnsave): two bits per physical register, 00 valid, 01 zero,
@@ -798,31 +944,35 @@ impl FPU {
         }
     }
 
-    /// Take TOP and the valid registers from an image: the stack is the run of valid registers
-    /// from TOP up (in a consistent image, TOP..8). `regs`: the image's registers in stack order
-    /// (frstor, fxrstor), which also give the MMX registers; None keeps the registers' contents
-    /// (fldenv).
+    /// Take TOP and the valid registers from an image, preserving exact TOP and sparse tag
+    /// masks across all 8 physical slots (collapsing back to linear mode whenever the restored
+    /// state is representable as `st_top..8` or empty at TOP=0). `regs`: the image's registers
+    /// in stack order (frstor, fxrstor), which also give the MMX registers; None keeps the
+    /// registers' contents (fldenv).
     fn load_stack(
         &mut self,
         top: usize,
         valid: impl Fn(usize) -> bool,
         regs: Option<(&[[u8; 10]; 8], &mut MMX)>,
     ) {
-        let depth = (0..8).take_while(|&k| valid((top + k) & 7)).count();
-        let old = self.st;
-        self.st_top = 8 - depth;
-        for k in 0..depth {
-            self.st[self.st_top + k] = match &regs {
-                Some((r, _)) => f80_to_f64(r[k]),
-                None => old[(top + k) & 7],
-            };
+        let top = top & 7;
+        let mut occupied = 0u8;
+        for j in 0..8 {
+            if valid(j) {
+                occupied |= 1u8 << j;
+            }
         }
         if let Some((r, mmx)) = regs {
-            for j in 0..8 {
-                let k = (j + 8 - top) & 7;
+            for k in 0..8 {
+                let j = (top + k) & 7;
+                self.st[j] = f80_to_f64(r[k]);
                 mm_set(mmx, j, u64::from_le_bytes(r[k][..8].try_into().unwrap()));
             }
         }
+        self.st_top = top;
+        self.occupied = occupied;
+        self.ring = true;
+        self.try_collapse_linear();
     }
 
     /// The environment image fnstenv stores, in the 32-bit protected-mode format: 28 bytes,
@@ -861,11 +1011,13 @@ impl FPU {
         (top, tags)
     }
 
-    /// fninit's state, which fnsave leaves.
-    fn init(&mut self) {
+    /// fninit's state, which fnsave also leaves.
+    pub fn init(&mut self) {
         self.set_control(0x037f);
         self.cc = 0;
         self.st_top = 8;
+        self.occupied = 0;
+        self.ring = false;
     }
 }
 
@@ -1233,6 +1385,28 @@ mod image_tests {
         );
         ctx.frstor(0x400, false);
         assert_eq!((ctx.cpu.fpu.st_top, ctx.cpu.fpu.get(2)), (5, 1.5));
+
+        // E6.1: frstor/fldenv/fxrstor preserve shifted TOP and sparse tag masks.
+        let mut sparse = [0u8; 108];
+        sparse[0..2].copy_from_slice(&0x037fu16.to_le_bytes()); // CW
+        sparse[4..6].copy_from_slice(&(3u16 << 11).to_le_bytes()); // SW: TOP = 3
+        sparse[8..10].copy_from_slice(&0xff3fu16.to_le_bytes()); // TW: only R3 valid (00)
+        sparse[28..38].copy_from_slice(&f64_to_f80(1.0)); // ST(0) = R3 = 1.0
+        for (i, &b) in sparse.iter().enumerate() {
+            ctx.memory.write::<u8>(0x500 + i as u32, b);
+        }
+        ctx.frstor(0x500, true);
+        assert!(ctx.cpu.fpu.ring);
+        assert_eq!(ctx.cpu.fpu.status() & 0x3800, 3 << 11);
+        assert_eq!(ctx.cpu.fpu.tag_word(), 0xff3f);
+        assert_eq!(ctx.cpu.fpu.get(0), 1.0);
+        assert_eq!(ctx.cpu.fpu.examine_st0(), 0x0400);
+        // Empty slot ST(1) = R4 reads QNaN indefinite in ring mode.
+        assert_eq!(ctx.cpu.fpu.get(1).to_bits(), FPU::QNAN_INDEF.to_bits());
+        // fnstenv preserves TOP=3 and tag_word=0xff3f verbatim.
+        ctx.fnstenv(0x600, true);
+        assert_eq!(ctx.memory.read::<u16>(0x604), 3 << 11);
+        assert_eq!(ctx.memory.read::<u16>(0x608), 0xff3f);
     }
 
     #[test]
