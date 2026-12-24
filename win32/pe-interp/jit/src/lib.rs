@@ -185,6 +185,16 @@ mod tests_tcexec_x87win3;
 #[cfg(test)]
 mod tests_tcexec_x87wrap;
 #[cfg(test)]
+mod tests_tcfn_farjmp;
+#[cfg(test)]
+mod tests_tcfn_femms;
+#[cfg(test)]
+mod tests_tcfn_iretd;
+#[cfg(test)]
+mod tests_tcfn_overlap;
+#[cfg(test)]
+mod tests_tcfn_tables;
+#[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]
 mod tests_x87;
