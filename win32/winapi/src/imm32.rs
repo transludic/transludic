@@ -67,6 +67,43 @@ pub fn ImmReleaseContext(_ctx: &mut Context, _hWnd: u32, _hIMC: u32) -> bool {
     true
 }
 
+static IME_DISABLED_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IME_DISABLED_THREADS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn disable_thread_ime(ctx: &Context, idThread: u32) -> bool {
+    if idThread == u32::MAX {
+        IME_DISABLED_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    if idThread == 0 || idThread == ctx.thread_id {
+        let mut threads = IME_DISABLED_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !threads.contains(&ctx.thread_id) {
+            threads.push(ctx.thread_id);
+        }
+        return true;
+    }
+    false
+}
+
+/// ImmDisableIME: disable IME for the current thread (`0` or current thread id) or all
+/// threads in the process (`-1` / `u32::MAX`); another thread id fails and returns FALSE.
+// provenance: wine-informed dlls/win32u/imm.c NtUserDisableThreadIme, dlls/imm32/imm32.spec
+// Wine: dlls/win32u/imm.c NtUserDisableThreadIme
+#[win32_derive::dllexport]
+pub fn ImmDisableIME(ctx: &mut Context, idThread: u32) -> bool {
+    disable_thread_ime(ctx, idThread)
+}
+
+/// ImmDisableIme: alias of ImmDisableIME (both forward to NtUserDisableThreadIme in Wine).
+// provenance: wine-informed dlls/win32u/imm.c NtUserDisableThreadIme, dlls/imm32/imm32.spec
+// Wine: dlls/win32u/imm.c NtUserDisableThreadIme
+#[win32_derive::dllexport]
+pub fn ImmDisableIme(ctx: &mut Context, idThread: u32) -> bool {
+    disable_thread_ime(ctx, idThread)
+}
+
 /// Input contexts ImmCreateContext made (the default one is always there).
 static CREATED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// Each context's INPUTCONTEXT in guest memory (allocated at its first ImmLockIMC).

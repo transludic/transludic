@@ -206,18 +206,33 @@ fn now_ms() -> u32 {
 /// other message is pending (`idle`), and none for a timer whose WM_TIMER is still queued
 /// (`queued`).
 /// Each as (hwnd, id, callback, time).
+#[cfg(test)]
 pub(super) fn due_timers(
     idle: bool,
     queued: impl Fn(u32, u32) -> bool,
 ) -> Vec<(u32, u32, u32, u32)> {
-    let mut timers = TIMERS.lock().unwrap();
-    if !idle || timers.is_empty() {
+    if !idle {
+        return Vec::new();
+    }
+    due_timers_for(|_| true, queued)
+}
+
+/// Due SetTimer timers whose window matches `want_hwnd` and aren't already queued.
+// Wine: server/queue.c get_message -> find_expired_timer (matched against the caller's hwnd filter)
+pub(super) fn due_timers_for(
+    want_hwnd: impl Fn(u32) -> bool,
+    queued: impl Fn(u32, u32) -> bool,
+) -> Vec<(u32, u32, u32, u32)> {
+    let mut timers = TIMERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timers.is_empty() {
         return Vec::new();
     }
     let now = now_ms();
     let mut out = Vec::new();
     for t in timers.iter_mut() {
-        if now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
+        if want_hwnd(t.hwnd) && now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
             t.due = now.wrapping_add(t.elapse);
             out.push((t.hwnd, t.id, t.proc_, now));
         }
