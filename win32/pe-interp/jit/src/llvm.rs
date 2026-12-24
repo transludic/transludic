@@ -44,6 +44,8 @@ mod division;
 mod dos;
 #[path = "llvm_entries.rs"]
 mod entries;
+#[path = "llvm_frame.rs"]
+mod frame;
 pub use entries::handed;
 #[path = "llvm_leaf.rs"]
 mod leaf;
@@ -301,6 +303,8 @@ struct Links<'a> {
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// `Indirect::words`.
     words: Option<&'a std::collections::BTreeMap<u32, crate::facts::words::Words>>,
+    /// `Indirect::frames`; in the body form only.
+    frames: Option<&'a std::collections::BTreeMap<u32, crate::facts::frame::Frame>>,
     /// The module's function has an instruction that writes the direction flag.
     writes_direction: bool,
     /// The body for the middle takes the function's start too.
@@ -392,6 +396,8 @@ struct Lx<'a> {
     /// addresses that keep the wrapping one.
     addresses: Addresses,
     apart: ranges::Apart,
+    /// What the block's accesses are to the function's frame.
+    frame: frame::Tags,
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
@@ -846,9 +852,10 @@ impl Lx<'_> {
             }
             FSrc::Mem64(a) => {
                 let p = self.guest_ptr(a, me, true);
+                let tag = self.frame.of(self.at);
                 let _ = writeln!(
                     self.body,
-                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4"
+                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}"
                 );
             }
             FSrc::F64(lo, hi) => {
@@ -1014,9 +1021,10 @@ impl Lx<'_> {
                 let p = self.guest_ptr(addr, me, true);
                 let load = matches!(x, X87::LoadF64(_));
                 let vol = self.guest_volatile();
+                let tag = self.frame.of(self.at);
                 let src = if load { vol } else { "" };
                 let from = if load {
-                    format!("{p}, align 1, !tbaa !4")
+                    format!("{p}, align 1, !tbaa !4{tag}")
                 } else {
                     self.st_ptr(0, &format!("{me}st"));
                     format!("{me}st, align 8")
@@ -1033,7 +1041,7 @@ impl Lx<'_> {
                 } else {
                     let _ = writeln!(
                         self.body,
-                        "  store {vol}double {me}d, ptr {p}, align 1, !tbaa !4"
+                        "  store {vol}double {me}d, ptr {p}, align 1, !tbaa !4{tag}"
                     );
                 }
             }
@@ -2218,36 +2226,39 @@ impl Lx<'_> {
                 Op::Load128(addr) | Op::Store128(addr, _) => {
                     let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
+                    let tag = self.frame.of(v);
                     if let Op::Store128(_, lanes) = op {
                         let values = lanes.map(|v| self.val(v));
                         let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
+                            "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
                         );
                     }
                 }
                 Op::Store64(addr, lanes) => {
                     let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
+                    let tag = self.frame.of(v);
                     let values = lanes.map(|v| self.val(v));
                     let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                     let _ = writeln!(
                         self.body,
-                        "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
+                        "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
                     );
                 }
                 Op::Load64(addr) => {
                     let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
+                    let tag = self.frame.of(v);
                     let _ = writeln!(
                         self.body,
-                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                     );
                 }
                 Op::Load { size, signed, addr } => {
@@ -2261,9 +2272,10 @@ impl Lx<'_> {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    let tag = self.frame.of(v);
                     let _ = writeln!(
                         self.body,
-                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4"
+                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}"
                     );
                     if self
                         .exchange
@@ -2295,10 +2307,11 @@ impl Lx<'_> {
                     let x = self.val(*val);
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
+                    let tag = self.frame.of(v);
                     if *size == 4 {
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4"
+                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
                         );
                         if self.fast.is_empty()
                             && self.link.and_then(ranges::Link::store) == Some(v)
@@ -2312,7 +2325,7 @@ impl Lx<'_> {
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4"
+                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
                         );
                     }
                 }
@@ -3779,6 +3792,7 @@ pub fn module_tc_body(
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
         words: plan.words.as_ref(),
+        frames: plan.frames.as_ref(),
         writes_direction: plan.direction.contains(&r.pc),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
@@ -4044,6 +4058,7 @@ fn module_tc_inner(
     if regions.iter().any(|r| load_branch_chain(r)) {
         s += "!tc.load.branch.chain = !{}\n";
     }
+    s += &frame::scopes(&s);
     s += FOOTER;
     s
 }
@@ -5120,6 +5135,8 @@ fn emit_with<'a>(
         }
     }
     let mut link_slots = Vec::new();
+    let frame = (links.frames.and_then(|f| f.get(&r.pc)))
+        .map(|f| frame::Words::new(f, r, matches!(mode, EntryMode::OtherEntry)));
     let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
     let live = if bodies_form {
         body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
@@ -5224,11 +5241,13 @@ fn emit_with<'a>(
             div_merges: &mut div_merges,
             linear_bases: 0,
             addresses: links.addresses,
-            apart: if links.addresses == Addresses::Wrapping {
+            // In the body form the registers are in no struct.
+            apart: if links.addresses == Addresses::Wrapping || links.row.is_some() {
                 ranges::Apart::default()
             } else {
                 ranges::neighbours_apart(&r.blocks[bi])
             },
+            frame: (frame.as_ref()).map_or_else(Default::default, |f| f.tags(r, bi)),
             native_sse,
             dirty: write.pending,
             resumed: write.resumed,

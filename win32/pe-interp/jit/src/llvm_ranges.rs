@@ -766,7 +766,15 @@ impl Lx<'_> {
     /// 32-bit sum.
     fn plain_ptr(&mut self, addr: V, below: i32, exact: &str, names: [&str; 3]) -> String {
         let [me, index, ptr] = names;
-        if let Some((root, c)) = self.flat(addr, below) {
+        if below == 0
+            && self.fast.is_empty()
+            && self.addresses != Addresses::Wrapping
+            && let Some((base, d)) = self.frame.slot(self.at, addr)
+            && (-FLAT_MAX..=FLAT_MAX).contains(&d)
+        {
+            let base = base.to_string();
+            self.flat_ptr(&base, d, exact, names);
+        } else if let Some((root, c)) = self.flat(addr, below) {
             let mut base = self.val(root.0);
             if let Some((x, shift)) = root.1 {
                 let mut other = self.val(x);

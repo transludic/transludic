@@ -35,7 +35,7 @@ use iced_x86::{FlowControl, Mnemonic, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The lowered functions with flags that cross a call.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug)]
 pub(super) struct Marks {
     /// They store the flags word at their returns.
     pub returned: BTreeSet<u32>,
@@ -46,6 +46,8 @@ pub(super) struct Marks {
     pub bodies: crate::llvm::BodyFacts,
     /// What each hands over of the vector registers at its calls and ways out.
     pub words: BTreeMap<u32, facts::words::Words>,
+    /// The words of each one's frame that no pointer reaches.
+    pub frames: BTreeMap<u32, facts::frame::Frame>,
 }
 
 /// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
@@ -164,6 +166,7 @@ pub(super) fn marks(
         read,
         direction,
         bodies,
+        frames: told.frames(&facts, options),
         words: (told.lanes(ir, &facts).into_iter())
             .map(|(pc, f)| (pc, f.words))
             .collect(),

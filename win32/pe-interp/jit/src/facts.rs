@@ -113,6 +113,9 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// Which words of a frame no pointer reaches.
+#[path = "facts_frame.rs"]
+pub mod frame;
 /// The words of the vector registers across calls.
 #[path = "facts_lanes.rs"]
 pub mod lanes;
@@ -979,6 +982,7 @@ pub struct FuncFacts {
     pub live: LiveFacts,
     /// How the function returns (`Options::pops`).
     pub returns: pops::Sum,
+    own: frame::Own,
 }
 
 /// What a function uses of the registers and the stack it is entered with, from the backward
@@ -1793,6 +1797,10 @@ struct Found {
     x87_low: i16,
     /// An access to the arguments at an unknown offset.
     args_indexed: bool,
+    /// The loads and stores: the op, its address, what it touches (facts_frame.rs).
+    touch: Vec<(V, V, frame::Touch)>,
+    /// The interpreter runs an instruction for the function.
+    steps: bool,
 }
 
 /// What happens to incoming flag bits.
@@ -2151,6 +2159,8 @@ impl Walk<'_> {
         let mut stored = Stored::default();
         // The values that are an address in the FS segment.
         let mut fs: Vec<V> = Vec::new();
+        // The values a stack address was subtracted from: subtracted in turn, they give it back.
+        let mut less: Vec<V> = Vec::new();
         // The `bad` of the block's last DivError; the registers at its last RepStr.
         let mut div_bad: Option<V> = None;
         let mut rep: Option<[Av; 8]> = None;
@@ -2200,6 +2210,8 @@ impl Walk<'_> {
             if let Some((addr, store)) = access(op) {
                 let c = &mut out.counts;
                 if store { &mut c.stores } else { &mut c.loads }.count(a(addr));
+                out.touch
+                    .push((i as V, addr, frame::Touch::of(a(addr), access_size(op))));
             }
             // The op only hands its inputs on: no use of an entry value, no stack address
             // going anywhere new.
@@ -2273,9 +2285,15 @@ impl Walk<'_> {
                             Av::Stack(p.why().unwrap_or(Why::EspDynamic))
                         }
                         _ if q.stacky() && add => Av::Stack(q.why().unwrap_or(Why::EspDynamic)),
+                        _ if !add && less.contains(y) => Av::Stack(Why::Computed),
                         // The distance between two addresses is no address.
                         _ => Av::Unknown(p.why().or(q.why()).unwrap_or(Why::Computed)),
                     };
+                    if !add && !p.stacky() && q.stacky()
+                        || add && (less.contains(x) || less.contains(y)) && !v.stacky()
+                    {
+                        less.push(i as V);
+                    }
                     forwards = matches!(v, Av::Entry(..) | Av::Const(_));
                     via = vals.through(*x) || vals.through(*y);
                     v
@@ -3397,7 +3415,11 @@ impl Walk<'_> {
                 out.reads |= returned(&after);
                 out.rets.push((after, via));
             }
-            EXIT_TRAP => out.counts.side_trap += 1,
+            EXIT_TRAP => {
+                out.counts.side_trap += 1;
+                // Not a breakpoint.
+                out.steps |= (self.outside)(x.at) != Some(0);
+            }
             EXIT_GAP => out.counts.side_gap += 1,
             EXIT_GUARD => out.counts.side_guard += 1,
             EXIT_UNWIND | EXIT_ENTRY => out.counts.side_other += 1,
@@ -3685,6 +3707,8 @@ fn function(
     let mut uses_escaped: Vec<[Live; 2]> = Vec::with_capacity(n);
     let mut flow: Vec<Vec<FlowEdge>> = Vec::with_capacity(n);
     let mut lv = LiveFacts::default();
+    let mut touch = Vec::with_capacity(n);
+    let mut steps = false;
     // A block entered by dispatch: esp is a stack address, ebp may be one.
     let mut nowhere = State {
         regs: [Av::Unknown(Why::Dispatch); 8],
@@ -3701,6 +3725,8 @@ fn function(
         uses.push(std::mem::take(&mut f.uses));
         uses_escaped.push(std::mem::take(&mut f.uses_escaped));
         flow.push(std::mem::take(&mut f.flow));
+        touch.push(std::mem::take(&mut f.touch));
+        steps |= f.steps;
         if st.is_some() {
             lv.escaped |= f.escaped;
             lv.escaped_at.extend(f.escaped_at.iter().copied());
@@ -4038,6 +4064,11 @@ fn function(
         sum.ret_wild = u.ret_wild;
         (sum.x87_st, sum.x87_net) = (u.x87_st, u.x87_net);
     }
+    let own = if r.split || r.dos || steps || counts.unreached != 0 {
+        frame::Own::default()
+    } else {
+        frame::Own::new(r, states, &touch, &lv)
+    };
     FuncFacts {
         pc: r.pc,
         split: r.split,
@@ -4053,6 +4084,7 @@ fn function(
         siblings,
         live: lv,
         returns: pops.map_or(pops::Sum::Unknown, |p| p.sum),
+        own,
     }
 }
 

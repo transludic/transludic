@@ -43,6 +43,9 @@ pub struct Indirect<'a> {
     /// Which dwords of the vector registers each function hands over at its calls and ways out;
     /// None, or a function not in it: all of them.
     pub words: Option<std::collections::BTreeMap<u32, crate::facts::words::Words>>,
+    /// The words of each function's frame that no pointer reaches (llvm_frame.rs); None, or a
+    /// function not in it: every access may be to any of them.
+    pub frames: Option<BTreeMap<u32, crate::facts::frame::Frame>>,
     /// The functions with an instruction that writes the direction flag (tc callflags.rs): what
     /// they do about it is llvm_body.rs `hand_flags`.
     pub direction: BTreeSet<u32>,
