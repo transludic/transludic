@@ -3100,6 +3100,15 @@ impl Walk<'_> {
         }
     }
 
+    /// The exit goes to a word it pops: a `ret`, and not a jump through a pointer.
+    fn pops(x: &Exit, ops: &[Op]) -> bool {
+        let op = |v: V| ops.get(v as usize);
+        match (op(x.pc), op(x.state[ESP])) {
+            (Some(Op::Load { size: 4, addr, .. }), Some(Op::Bin(Bin::Add, a, _))) => a == addr,
+            _ => false,
+        }
+    }
+
     /// The incoming flags at a way out of the region.
     fn exit_flags(&self, x: &Exit, ops: &[Op], vals: &Vals, out: &mut Found) {
         let (word, regs) = vals.flag_state(&x.state);
@@ -3358,7 +3367,21 @@ impl Walk<'_> {
             pushed: 0,
         };
         match x.kind {
-            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => out.lost.push((i, Why::Split)),
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => {
+                out.lost.push((i, Why::Split));
+                // A jump to a sibling chunk stays in the function, and a `ret` returns from it;
+                // a jump out of it is a tail call as from any function. The front end leaves
+                // for a sibling and for an address out of a pointer with `EXIT_RET` too.
+                let target = match pc {
+                    Av::Const(_) if x.kind == EXIT_RET => return,
+                    Av::Const(t) => Some(t),
+                    _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
+                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => return,
+                    _ => None,
+                };
+                out.sites.push(jump(target));
+                out.conts.push(None);
+            }
             EXIT_RET => {
                 out.counts.rets += 1;
                 out.may_write |= written(&regs);
@@ -4415,6 +4438,8 @@ pub struct Callers<'a> {
     /// The flags that continuations outside the regions may read after a call through a
     /// pointer.
     pub indirect: u32,
+    /// A chunk of a split function: the function's entry.
+    pub whole: &'a dyn Fn(u32) -> Option<u32>,
 }
 
 /// The flags each function's normal returns must leave (`return_flags`).
@@ -4434,11 +4459,13 @@ pub struct ReturnFlags {
 /// - what the continuation of a direct call to it reads, or leaves with by a way out that says
 ///   nothing (`Site::after`), and what that continuation hands to its own function's return
 ///   if that function needs it;
-/// - what a function that jumps to it (to its entry or into it) needs;
+/// - what a function that jumps to it (to its entry or into it) needs; for a jump out of a
+///   chunk of a split function, what the callers of that function read (`Callers::whole`);
 /// - what the continuations of calls through a pointer read, if its address is somewhere
 ///   (`Callers::open`), and whatever a function that jumps through a pointer needs;
-/// - everything, when code outside the regions calls it, it is a chunk of a split function, or
-///   one of its `ret`s is known to pop another word than its return address;
+/// - everything, when code outside the regions calls it, it is a chunk of a split function
+///   whose first chunk has no facts here (`Callers::whole`), or one of its `ret`s is known to
+///   pop another word than its return address;
 /// - what a function needs whose activations may return from this one's code
 ///   (`Facts::shared`).
 ///
@@ -4465,8 +4492,9 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
     }
     let mut need: BTreeMap<u32, (u32, Option<Reader>)> =
         facts.funcs.keys().map(|&pc| (pc, (0, None))).collect();
+    let whole = |pc| (callers.whole)(pc).filter(|w| facts.funcs.contains_key(w));
     for (&pc, f) in &facts.funcs {
-        if f.split {
+        if f.split && whole(pc).is_none() {
             add(&mut need, pc, FLAGS_IN, Reader::Split);
         }
         if f.counts.rets_elsewhere > 0 {
@@ -4513,6 +4541,14 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
             let bits = need.get(&b).map_or(0, |n| n.0);
             changed |= add(&mut need, a, bits, Reader::Shared(b));
         }
+        // The chunks of a function return to the same callers.
+        for (&pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+            let Some(w) = whole(pc) else { continue };
+            for (a, b) in [(pc, w), (w, pc)] {
+                let other = need[&b];
+                changed |= add(&mut need, a, other.0, Reader::Split);
+            }
+        }
         if indirect != 0 {
             let why = match indirect_at {
                 Some(at) => Reader::Indirect(at),
@@ -4525,6 +4561,10 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
         if !changed {
             break;
         }
+    }
+    // A chunk's way to a sibling chunk is a return to the trampoline.
+    for (pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+        need.insert(*pc, (FLAGS_IN, Some(Reader::Split)));
     }
     ReturnFlags {
         need,
@@ -4543,8 +4583,9 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
 /// continuations of calls through a pointer use.
 pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u32, u8>, u8) {
     let mut need: BTreeMap<u32, u8> = facts.funcs.keys().map(|&pc| (pc, 0)).collect();
+    let whole = |pc| (callers.whole)(pc).filter(|w| facts.funcs.contains_key(w));
     for (&pc, f) in &facts.funcs {
-        if f.split || f.counts.rets_elsewhere > 0 {
+        if f.split && whole(pc).is_none() || f.counts.rets_elsewhere > 0 {
             need.insert(pc, ALL);
         }
     }
@@ -4583,12 +4624,22 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
             let bits = need.get(&b).copied().unwrap_or(0);
             changed |= add(&mut need, a, bits);
         }
+        for (&pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+            let Some(w) = whole(pc) else { continue };
+            for (a, b) in [(pc, w), (w, pc)] {
+                let other = need[&b];
+                changed |= add(&mut need, a, other);
+            }
+        }
         for &pc in facts.funcs.keys().filter(|&&pc| (callers.open)(pc)) {
             changed |= add(&mut need, pc, indirect);
         }
         if !changed {
             break;
         }
+    }
+    for (pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+        need.insert(*pc, ALL);
     }
     (need, indirect)
 }

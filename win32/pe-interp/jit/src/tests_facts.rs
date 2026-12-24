@@ -1313,6 +1313,7 @@ fn flags_needed_at_returns() {
         open: &|_| false,
         direct: &none,
         indirect: 0,
+        whole: &|_| None,
     };
     let sites = ips(F, f);
     let need = |regions: &[Region], callers: &Callers| {
@@ -1375,6 +1376,7 @@ fn flags_needed_at_returns() {
         open: &|pc| pc == OPEN,
         direct: &direct,
         indirect: ARITH,
+        whole: &|_| None,
     };
     let (n, indirect, _) = need(&regions, &outside);
     assert_eq!(n[&H], (FLAGS_IN, Some(Reader::Outside)));
@@ -1421,6 +1423,7 @@ fn flags_needed_through_a_jump_into_a_function() {
             open: &|_| false,
             direct: &none,
             indirect: 0,
+            whole: &|_| None,
         },
     );
     assert_eq!(r.need[&M].0, ZF);
@@ -1438,6 +1441,7 @@ fn flags_needed_through_a_jump_into_a_function() {
             open: &|_| false,
             direct: &none,
             indirect: 0,
+            whole: &|_| None,
         },
     );
     assert_eq!(r.need[&F], (FLAGS_IN, Some(Reader::Split)));
@@ -1624,6 +1628,7 @@ fn whose_return() {
             open: &|_| false,
             direct: &none,
             indirect: 0,
+            whole: &|_| None,
         },
     );
     assert_eq!(r.need[&F], (CF, Some(Reader::Call(ips(H, h)[0]))));
@@ -1685,6 +1690,7 @@ fn callees_through_pointers() {
         open: &|pc| pc == G,
         direct: &nobody,
         indirect: 0,
+        whole: &|_| None,
     };
     let need = return_flags(&closed, &callers);
     assert_eq!(need.need[&G].0 & ARITH, 1 << 6);
@@ -2079,6 +2085,7 @@ fn live_after_a_return() {
             open: &|_| false,
             direct: &none,
             indirect: 0,
+            whole: &|_| None,
         };
         let (need, indirect) = return_regs(&got, &nobody, 0);
         assert_eq!(need[&G], EAX | EDX);
@@ -2915,4 +2922,68 @@ fn esp_after_a_cleanup_that_isnt_known() {
     let ff = &got.funcs[&F];
     assert!(!ff.live.args_indexed);
     assert_eq!(ff.sum.args, 0b1);
+}
+
+#[test]
+fn a_jump_out_of_a_split_function_is_a_tail_call() {
+    // F is two chunks: its entry's goes to the sibling B, which jumps to G. K reads ZF and eax
+    // after its call to F, and G is what returns there.
+    const B: u32 = F + 0x100;
+    const K: u32 = 0x3000;
+    let k: Body = |a| {
+        let mut l = a.create_label();
+        a.call(F as u64)?;
+        a.jz(l)?;
+        a.mov(ecx, eax)?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let chunk = |pc, body, sibling| {
+        region_with(pc, body, &[], |f| f.with_siblings(HashSet::from([sibling])))
+    };
+    let whole = |pc| [F, B].contains(&pc).then_some(F);
+    let need = |regions: &[Region], open: u32, whole: &dyn Fn(u32) -> Option<u32>| {
+        let all = facts(regions, STRICT);
+        let callers = Callers {
+            open: &|pc| pc == open,
+            direct: &BTreeSet::new(),
+            indirect: 0,
+            whole,
+        };
+        let flags = return_flags(&all, &callers);
+        assert_eq!(flags.need[&F], (FLAGS_IN, Some(Reader::Split)));
+        assert_eq!(flags.need[&B], (FLAGS_IN, Some(Reader::Split)));
+        let regs = return_regs(&all, &callers, 0).0;
+        assert_eq!((regs[&F], regs[&B]), (ALL, ALL));
+        (flags.need[&G], regs[&G])
+    };
+    let tail: Body = |a| a.jmp(G as u64);
+    let through: Body = |a| a.jmp(edx);
+    let memory: Body = |a| a.jmp(dword_ptr(edx + 8));
+    let returns: Body = |a| a.ret_1(8);
+    for (jump, open) in [(tail, NOWHERE), (through, G), (memory, G)] {
+        let regions = [
+            chunk(F, |a| a.jmp(B as u64), B),
+            chunk(B, jump, F),
+            region(G, |a| a.ret()),
+            region(K, k),
+        ];
+        let (flags, regs) = need(&regions, open, &whole);
+        assert_eq!((flags.0, regs & EAX), (ZF, EAX));
+        // Without knowing whose chunk it is: everything.
+        assert_eq!(need(&regions, open, &|_| None).0.0, FLAGS_IN);
+        // Nobody calls F: nobody reads.
+        assert_eq!(need(&regions[..3], open, &whole), ((0, None), 0));
+    }
+    // A chunk that returns jumps to nothing.
+    let regions = [
+        chunk(F, |a| a.jmp(B as u64), B),
+        chunk(B, returns, F),
+        region(G, |a| a.ret()),
+        region(K, k),
+    ];
+    assert_eq!(need(&regions, G, &whole), ((0, None), 0));
+    let all = facts(&regions, STRICT);
+    assert!(all.funcs[&B].sites.is_empty() && all.funcs[&F].sites.is_empty());
 }

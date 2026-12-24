@@ -322,12 +322,14 @@ struct Told<'b> {
     rustcalls: String,
     /// Functions with a block that another function has too.
     sharing: usize,
+    /// Chunk -> the function it was split from.
+    split: &'b HashMap<u32, u32>,
 }
 
 impl<'b> Told<'b> {
     fn new(
         ir: &Ir,
-        part: &Partition,
+        part: &'b Partition,
         blocks: &'b HashMap<u32, Block>,
         image: &[u8],
         exports: &[u32],
@@ -382,6 +384,7 @@ impl<'b> Told<'b> {
         }
         Told {
             sharing: sharing.len(),
+            split: &part.split,
             taken: in_image(image, &entries),
             exported: exports.iter().copied().collect(),
             windows,
@@ -433,6 +436,7 @@ impl<'b> Told<'b> {
                 &self.unseen_direct
             },
             indirect: 0,
+            whole: &|pc| self.split.get(&pc).copied(),
         };
         let result = 0b101;
         let pointer = match self.unseen_indirect && !seen_only {
@@ -459,6 +463,7 @@ impl<'b> Told<'b> {
                     true => facts::FLAGS_IN,
                     false => 0,
                 },
+                whole: &|pc| self.split.get(&pc).copied(),
             },
         )
     }
