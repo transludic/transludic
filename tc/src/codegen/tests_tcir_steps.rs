@@ -2,10 +2,10 @@
 //! lowered with them, where they leave the compiled code, and what tc reports.
 
 use super::CodeGen;
-use super::tcir_steps::{Site, Steps, list};
+use super::tcir_steps::{Kind, Site, Steps, list};
 use crate::gather::{EntryPoint, Gather, IP};
 use crate::{Module, State, WindowsModule, ir};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 /// A function whose loop has an instruction the IR doesn't lower and the runtime steps (verr),
 /// and one with an instruction neither takes (sldt), by their encodings:
@@ -24,11 +24,16 @@ use std::collections::{BTreeSet, HashSet};
 ///   1030: 83 c0 02            add eax, 2
 ///   1033: c3                  ret
 fn state(steps: Option<Steps>) -> State {
+    module(steps, false)
+}
+
+fn module(steps: Option<Steps>, flat_dos: bool) -> State {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             code_memory: 0x1000..0x2000,
             entry_point: 0x1000,
+            flat_dos,
             ..Default::default()
         }),
         ir_steps: steps,
@@ -78,30 +83,25 @@ fn traps(r: &ir::Region) -> BTreeSet<u32> {
     v
 }
 
-fn on(interp: bool, forced: &[u32]) -> Option<Steps> {
+fn on(forced: &[u32]) -> Option<Steps> {
     Some(Steps {
-        interp,
-        forced: forced.iter().copied().collect::<HashSet<_>>(),
+        forced: forced.iter().copied().collect(),
     })
 }
 
-/// By default nothing changes: the functions stay in Rust mode for the reason they always did.
+/// A DOS program's code gets no step: its functions are refused, for the instruction.
 #[test]
-fn ir_steps_off_by_default() {
-    for steps in [None, on(false, &[])] {
-        let s = state(steps);
-        assert_eq!(lower(&s, 0x1000).err(), Some(("unsupported", 0x1002)));
-        assert_eq!(lower(&s, 0x1020).err(), Some(("unsupported", 0x1020)));
-        assert!(lower(&s, 0x1030).is_ok());
-    }
+fn ir_steps_none_in_dos_code() {
+    let s = module(on(&[]), true);
+    assert_eq!(lower(&s, 0x1000).err(), Some(("unsupported", 0x1002)));
+    assert_eq!(lower(&s, 0x1020).err(), Some(("unsupported", 0x1020)));
 }
 
-/// With TC_IR_FALLBACK=interp both are lowered: out of the compiled code at each such
-/// instruction, and in again after it. tc says which one is in a loop, and which would stop the
-/// program.
+/// Both are lowered: out of the compiled code at each such instruction, and in again after it.
+/// tc says which one is in a loop, and which would stop the program.
 #[test]
 fn ir_steps_lower_the_function() {
-    let s = state(on(true, &[]));
+    let s = state(on(&[]));
     let (r, sites) = lower(&s, 0x1000).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(traps(&r), BTreeSet::from([0x1002, 0x100b]));
     let entries: BTreeSet<u32> = r.entries.iter().map(|e| e.0).collect();
@@ -111,18 +111,31 @@ fn ir_steps_lower_the_function() {
         0x1000, 0x1002, 0x1005, 0x1007, 0x1008, 0x100b, 0x100e, 0x1013,
     ];
     assert_eq!(entries, BTreeSet::from(want));
-    let site = |func, at, text: &str, bytes: &[u8], runs, in_loop| Site {
+    let site = |func, at, text: &str, bytes: &[u8], kind, in_loop| Site {
         func,
         at,
         text: text.into(),
         bytes: bytes.to_vec(),
-        runs,
-        forced: false,
+        kind,
         in_loop,
     };
     let verrs = [
-        site(0x1000, 0x1002, "verr ax", &[0x0f, 0x00, 0xe0], true, true),
-        site(0x1000, 0x100b, "verr cx", &[0x0f, 0x00, 0xe1], true, false),
+        site(
+            0x1000,
+            0x1002,
+            "verr ax",
+            &[0x0f, 0x00, 0xe0],
+            Kind::Step,
+            true,
+        ),
+        site(
+            0x1000,
+            0x100b,
+            "verr cx",
+            &[0x0f, 0x00, 0xe1],
+            Kind::Step,
+            false,
+        ),
     ];
     assert_eq!(sites, verrs);
     let (r, sites) = lower(&s, 0x1020).unwrap_or_else(|e| panic!("{e:?}"));
@@ -132,7 +145,7 @@ fn ir_steps_lower_the_function() {
         0x1020,
         "sldt eax",
         &[0x0f, 0x00, 0xc0],
-        false,
+        Kind::Stops,
         false,
     );
     assert_eq!(sites, [sldt.clone()]);
@@ -147,8 +160,8 @@ fn ir_steps_lower_the_function() {
     );
 }
 
-/// A function without such an instruction is lowered to the same IR in every mode, though the
-/// module has steps.
+/// A function without such an instruction is lowered to the same IR as without steps, though
+/// the module has some.
 #[test]
 fn ir_steps_leave_the_others_alone() {
     let text = |steps| {
@@ -158,20 +171,20 @@ fn ir_steps_leave_the_others_alone() {
         format!("{r:?}")
     };
     let plain = text(None);
-    assert_eq!(text(on(true, &[])), plain);
-    assert_eq!(text(on(false, &[0x1007])), plain);
+    assert_eq!(text(on(&[])), plain);
+    assert_eq!(text(on(&[0x1007])), plain);
 }
 
 /// TC_IR_STEP: instructions the IR lowers are stepped where asked, the function's first one
-/// and one in the middle of a block, whatever TC_IR_FALLBACK says.
+/// and one in the middle of a block.
 #[test]
 fn ir_steps_forced() {
-    let s = state(on(false, &[0x1030]));
+    let s = state(on(&[0x1030]));
     let (r, sites) = lower(&s, 0x1030).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(traps(&r), BTreeSet::from([0x1030]));
-    let at: Vec<_> = sites.iter().map(|s| (s.at, s.forced)).collect();
-    assert_eq!(at, [(0x1030, true)]);
-    let s = state(on(true, &[0x1023]));
+    let at: Vec<_> = sites.iter().map(|s| (s.at, s.kind)).collect();
+    assert_eq!(at, [(0x1030, Kind::Forced)]);
+    let s = state(on(&[0x1023]));
     let (r, _) = lower(&s, 0x1020).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(traps(&r), BTreeSet::from([0x1020, 0x1023]));
 }
@@ -181,7 +194,7 @@ fn ir_steps_forced() {
 #[test]
 fn ir_steps_need_the_split() {
     let mut s = state(None);
-    s.ir_steps = on(true, &[]);
+    s.ir_steps = on(&[]);
     assert_eq!(
         lower(&s, 0x1000).err(),
         Some(("step inside a block", 0x1002))
