@@ -486,7 +486,7 @@ fn vector_parts_in_the_middle() {
             check_linked_call(&mut l.ctx, &l.m, next, DONE, |ctx| {
                 ctx.cpu.regs.eax = v;
                 for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
-                    *x = (v as u128) << (16 * k) ^ 0x3c3c_5a5a_0f0f_9696 << k;
+                    *x = (v as u128).rotate_left(16 * k as u32) ^ 0x3c3c_5a5a_0f0f_9696 << k;
                 }
             });
         }
