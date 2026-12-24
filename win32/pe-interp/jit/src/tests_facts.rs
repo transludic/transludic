@@ -23,6 +23,7 @@ const STRICT: Options = Options {
     callee_keeps: false,
     pointer: POINTER_UNKNOWN,
     fault_flags: true,
+    pointer_tails: false,
 };
 const PRIVATE: Options = Options {
     mode: Mode::Private,
@@ -330,6 +331,7 @@ fn callee_summaries_carry() {
             // It returns with the flags it was entered with.
             flags: [0, 0, FLAGS_IN],
             flags_sibling: 0,
+            returns: true,
         };
         assert_eq!(f.blocks[1], cont);
         assert_eq!(f.reg_why[EBX], Some(Why::CalleeWrites(G, EBX as u8)));
@@ -1494,6 +1496,54 @@ fn recursion_comes_down() {
 }
 
 #[test]
+fn decimal_adjusts() {
+    // aas reads AF alone, which isn't followed, and sets CF; daa reads CF too and sets all
+    // but OF (runtime ops/bcd.rs).
+    let (s, _) = both(|a| {
+        a.aas()?;
+        a.ret()
+    });
+    assert_eq!(
+        (s.sum.flags_read, s.sum.flags_side, s.sum.flags_pass),
+        (0, 0, FLAGS_IN & !CF)
+    );
+    let (s, _) = both(|a| {
+        a.daa()?;
+        a.ret()
+    });
+    assert_eq!(
+        (s.sum.flags_read, s.sum.flags_side, s.sum.flags_pass),
+        (CF, 0, 1 << 11 | DF)
+    );
+}
+
+#[test]
+fn tail_jumps_through_pointers() {
+    // A virtual thunk's jump goes to a callee as a call through a pointer does, when asked
+    // for; a jump through a pointer with something pushed reads everything either way.
+    let thunk: Body = |a| {
+        a.mov(eax, dword_ptr(ecx))?;
+        a.jmp(dword_ptr(eax + 0x30))
+    };
+    let pushed: Body = |a| {
+        a.push(ebx)?;
+        a.jmp(dword_ptr(eax))
+    };
+    let regions = [region(F, thunk), region(G, pushed)];
+    let all = facts(&regions, STRICT);
+    assert_eq!(all.funcs[&F].sum.flags_read, FLAGS_IN);
+    let tails = Options {
+        pointer_tails: true,
+        pointer: [DF, 0, DF],
+        ..STRICT
+    };
+    let all = facts(&regions, tails);
+    let s = all.funcs[&F].sum;
+    assert_eq!((s.flags_read, s.flags_side, s.flags_pass), (DF, 0, DF));
+    assert_eq!(all.funcs[&G].sum.flags_read, FLAGS_IN);
+}
+
+#[test]
 fn whose_return() {
     // F's last block is also a function, L: an activation of F resumed there by dispatch
     // returns from L's code, so L's return has to leave what F's caller reads.
@@ -1526,15 +1576,29 @@ fn whose_return() {
         a.call(eax)?;
         a.ret()
     };
+    // T's last block is a function too, which only traps: no return of it runs for T. (`ud2`:
+    // the test's block splitter takes a last `int3` for padding.)
+    const T: u32 = 0x6000;
+    let t: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.ud2()
+    };
+    let trap = ips(T, t)[3];
     let regions = [
         region(F, f),
         region(l, |a| a.ret()),
         region(H, h),
         region(E, e),
         region(P, p),
+        region(T, t),
+        region(trap, |a| a.ud2()),
     ];
     let all = facts(&regions, STRICT);
-    assert_eq!(all.shared, BTreeSet::from([(l, F)]));
+    assert_eq!(all.shared, BTreeSet::from([(l, F), (F, l)]));
     let none = BTreeSet::new();
     let r = return_flags(
         &all,
@@ -1550,6 +1614,12 @@ fn whose_return() {
     assert_eq!(r.need[&P].0, 0);
     let placed = |pc: u32| all.funcs[&pc].returns_placed();
     assert!(placed(F) && placed(l) && placed(H));
+    let returns = |pc: u32| {
+        let f = &all.funcs[&pc];
+        f.blocks.iter().map(|b| b.returns).collect::<Vec<_>>()
+    };
+    assert_eq!(returns(T), [true, true, false]);
+    assert_eq!(returns(trap), [false]);
     assert!(!placed(E) && !placed(P));
     let c = all.funcs[&E].counts;
     assert_eq!((c.rets, c.rets_own, c.rets_elsewhere), (1, 0, 1));

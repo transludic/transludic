@@ -97,8 +97,9 @@
 //! of another image, code found only at run time, code the interpreter runs) is taken to read
 //! the direction flag only and to return none of the arithmetic flags, as a Windows function
 //! is. A jump through a pointer isn't covered: its target needn't be a function, and it still
-//! reads everything. DOS programs are outside the rule (their services return errors in the
-//! carry flag).
+//! reads everything (`Options::pointer_tails` takes one with esp at the entry esp for a tail
+//! call to such a callee: a variant, not the rule). DOS programs are outside the rule (their
+//! services return errors in the carry flag).
 
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -157,6 +158,11 @@ pub struct Options {
     /// as a way out that shows them (`flags_side`). Off: it doesn't count; the flags a divide
     /// error's handler is shown are then whatever they are.
     pub fault_flags: bool,
+    /// A jump through a pointer with esp at the entry esp (a tail call: `jmp [eax+0x30]` in a
+    /// virtual thunk) goes to a callee as a call through a pointer does (`pointer`). Off: it
+    /// reads every flag, as a jump through a pointer anywhere else does (its target needn't
+    /// be a function).
+    pub pointer_tails: bool,
 }
 
 /// `Options::pointer` when nothing is known of the callees reached through pointers.
@@ -467,6 +473,9 @@ pub struct BlockFacts {
     /// site's `after` count them as read; once such a jump stays in compiled code they can
     /// take what the sibling's block does with them (`FuncFacts::siblings` names the blocks).
     pub flags_sibling: u32,
+    /// From the block on, the region may be left by a return, or for code nothing is known of
+    /// (by anything but a trap, a gap, a guard, an unwind, a call that doesn't come back).
+    pub returns: bool,
 }
 
 /// Guest loads or stores by their address.
@@ -658,8 +667,9 @@ pub struct Facts {
     pub funcs: BTreeMap<u32, FuncFacts>,
     /// The function each other block start belongs to (the first region that has it).
     pub owner: BTreeMap<u32, u32>,
-    /// Pairs of functions with a block at the same address (one's entry may be the other's
-    /// block): an activation of one resumed there by dispatch may run the other's code.
+    /// Pairs (a, b) of functions with a block at the same address (one's entry may be the
+    /// other's block), where a return can be reached from that block in a's region: an
+    /// activation of b resumed there by dispatch may return from a's code.
     pub shared: BTreeSet<(u32, u32)>,
 }
 
@@ -981,6 +991,9 @@ struct Found {
     flags_sibling: u32,
     siblings: Vec<u32>,
     flags_why: Option<Why>,
+    /// The block has a way out that may be a return, or goes on in code nothing is known of
+    /// (anything but a trap, a gap, a guard, an unwind).
+    leaves: bool,
 }
 
 /// What happens to incoming flag bits.
@@ -1531,6 +1544,27 @@ impl Walk<'_> {
                     helper_flags = Some(word);
                     Taint::NONE
                 }
+                // aaa and aas read AF alone (not followed) and keep OF SF ZF PF; daa and das read
+                // CF too and keep OF (runtime ops/bcd.rs).
+                Op::Bcd { op, eax, flags, .. } => {
+                    let word = t(*flags);
+                    let decimal = matches!(*op, runtime::BCD_DAA | runtime::BCD_DAS);
+                    read(t(*eax).bits);
+                    read(match (word.shift, decimal) {
+                        (0, false) => 0,
+                        (0, true) => word.bits & 1,
+                        _ => word.bits,
+                    });
+                    Taint::NONE
+                }
+                Op::BcdHi(x) => match ops.get(*x as usize) {
+                    Some(Op::Bcd { op, flags, .. }) if t(*flags).shift == 0 => {
+                        let decimal = matches!(*op, runtime::BCD_DAA | runtime::BCD_DAS);
+                        // CF; PF ZF SF.
+                        t(*flags).and(if decimal { !0xc5 } else { !1 })
+                    }
+                    _ => Taint::NONE,
+                },
                 _ => {
                     let mut m = 0;
                     inputs(op, |v, _| m |= t(v).bits);
@@ -1592,6 +1626,15 @@ impl Walk<'_> {
                     }
                 },
                 _ if self.opt.table_side && Self::table_default(ops, x.pc) => {}
+                _ if self.opt.pointer_tails
+                    && (self.outside)(x.at).is_none()
+                    && vals.at(x.state[ESP]) == Av::Entry(ESP as u8, 0) =>
+                {
+                    let [read, side, pass] = self.opt.pointer;
+                    out.flag_use(FlagUse::Read, word & read, Why::IndirectJump);
+                    out.flag_use(FlagUse::Side, word & side, Why::IndirectJump);
+                    out.flag_use(FlagUse::Pass, word & pass, Why::IndirectJump);
+                }
                 _ => out.flag_use(FlagUse::Read, word & said, Why::IndirectJump),
             },
             EXIT_TRAP => {
@@ -1643,6 +1686,10 @@ impl Walk<'_> {
 
     fn exit(&self, x: &Exit, i: usize, ops: &[Op], vals: &Vals, out: &mut Found) {
         self.exit_flags(x, ops, vals, out);
+        out.leaves |= !matches!(
+            x.kind,
+            EXIT_TRAP | EXIT_GAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY
+        );
         let (regs, via) = vals.state(&x.state);
         let pc = vals.at(x.pc);
         let jump = |target| Site {
@@ -1802,6 +1849,7 @@ impl Walk<'_> {
         let t = target.unwrap_or(0);
         let Some(cont) = c.cont else {
             // On at the return address by dispatch: out of the function, or in a sibling chunk.
+            out.leaves = true;
             if self.r.split {
                 out.flag_use(FlagUse::Sibling, word & s.flags_pass, flags_why);
                 out.siblings.push(c.exit.next);
@@ -1952,6 +2000,7 @@ fn function(
             ebp,
             flags: [0; 3],
             flags_sibling: 0,
+            returns: false,
         });
         let c = &f.counts;
         counts.calls_direct += c.calls_direct;
@@ -1986,10 +2035,12 @@ fn function(
     let mut live = vec![[0u32; 4]; n];
     let mut succ: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
     let mut siblings = BTreeSet::new();
+    let mut returns = vec![false; n];
     for (bi, st) in states.iter().enumerate() {
         let mut input = st.clone().unwrap_or_else(|| nowhere.clone());
         input.flags = FLAGS_IN;
         let f = w.block(bi, &input);
+        returns[bi] = f.leaves;
         live[bi] = [f.flags_read, f.flags_side, f.flags_pass, f.flags_sibling];
         siblings.extend(f.siblings);
         succ[bi] = f
@@ -2003,6 +2054,8 @@ fn function(
         let mut changed = false;
         for bi in (0..n).rev() {
             for &(to, mask) in &succ[bi] {
+                changed |= returns[to] && !returns[bi];
+                returns[bi] |= returns[to];
                 for k in 0..4 {
                     let more = live[bi][k] | live[to][k] & mask;
                     changed |= more != live[bi][k];
@@ -2021,9 +2074,10 @@ fn function(
             s.after = live.get(*b).map_or([FLAGS_IN, 0, 0], strict);
         }
     }
-    for (b, l) in blocks.iter_mut().zip(&live) {
+    for (bi, (b, l)) in blocks.iter_mut().zip(&live).enumerate() {
         b.flags = [l[0], l[1], l[2]];
         b.flags_sibling = l[3];
+        b.returns = returns[bi];
     }
     let flags_live = entry.map_or([FLAGS_IN, 0, 0], |e| strict(&live[e]));
     let conts: BTreeSet<B> = r
@@ -2281,16 +2335,25 @@ pub fn analyze(regions: &[&Region], opt: Options, outside: Outside) -> Facts {
         }
     }
     let mut owner = BTreeMap::new();
-    let mut shared = BTreeSet::new();
-    for r in &order {
-        for b in r.blocks.iter().filter(|b| b.pc != r.pc) {
-            let first = match at.contains_key(&b.pc) {
-                true => b.pc,
-                false => *owner.entry(b.pc).or_insert(r.pc),
-            };
-            if first != r.pc {
-                shared.insert((first, r.pc));
+    // Per block address: the functions that have a block there, and whether a return can be
+    // reached from it in each.
+    let mut having: BTreeMap<u32, Vec<(u32, bool)>> = BTreeMap::new();
+    for (r, f) in order.iter().zip(&done) {
+        for (bi, b) in r.blocks.iter().enumerate() {
+            if !at.contains_key(&b.pc) {
+                owner.entry(b.pc).or_insert(r.pc);
             }
+            let returns = f
+                .as_ref()
+                .and_then(|f| f.blocks.get(bi))
+                .is_none_or(|b| b.returns);
+            having.entry(b.pc).or_default().push((r.pc, returns));
+        }
+    }
+    let mut shared = BTreeSet::new();
+    for fs in having.values() {
+        for &(a, _) in fs.iter().filter(|f| f.1) {
+            shared.extend(fs.iter().filter(|f| f.0 != a).map(|f| (a, f.0)));
         }
     }
     Facts {
@@ -2355,7 +2418,8 @@ pub enum Reader {
     /// it goes isn't known.
     Elsewhere,
     /// A function (its entry) that needs them has a block at the same address as one of this
-    /// function's: resumed there by dispatch, its activation may return from this one's code.
+    /// function's, from which this one can return: resumed there by dispatch, its activation
+    /// may return from this one's code.
     Shared(u32),
 }
 
@@ -2421,7 +2485,8 @@ pub struct ReturnFlags {
 ///   (`Callers::open`), and whatever a function that jumps through a pointer needs;
 /// - everything, when code outside the regions calls it, it is a chunk of a split function, or
 ///   one of its `ret`s is known to pop another word than its return address;
-/// - what a function it shares a block with needs (`Facts::shared`).
+/// - what a function needs whose activations may return from this one's code
+///   (`Facts::shared`).
 ///
 /// A `ret` reached with esp unknown is taken to return to the activation's caller, as
 /// everywhere in these facts; `FuncFacts::returns_placed` says where that is shown.
@@ -2491,9 +2556,8 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
             }
         }
         for &(a, b) in &facts.shared {
-            let both = need.get(&a).map_or(0, |n| n.0) | need.get(&b).map_or(0, |n| n.0);
-            changed |= add(&mut need, a, both, Reader::Shared(b));
-            changed |= add(&mut need, b, both, Reader::Shared(a));
+            let bits = need.get(&b).map_or(0, |n| n.0);
+            changed |= add(&mut need, a, bits, Reader::Shared(b));
         }
         if indirect != 0 {
             let why = match indirect_at {
