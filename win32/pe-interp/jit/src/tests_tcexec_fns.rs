@@ -13919,3 +13919,75 @@ fn tc_x87_saved_rounding_word() {
         },
     );
 }
+
+#[test]
+fn tc_call_fallthrough_flags() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            a.add(eax, 1)?;
+            a.ret()
+        }),
+    );
+    for case in 0..4 {
+        let caller = install_leaf(
+            &mut ctx,
+            CODE,
+            b(move |a| {
+                let mut other = a.create_label();
+                a.std()?;
+                a.stc()?;
+                match case {
+                    0 => a.cmp(eax, edx)?,
+                    1 => a.test(ax, dx)?,
+                    2 => a.dec(al)?,
+                    _ => a.sbb(eax, edx)?,
+                }
+                a.jne(other)?;
+                a.pushfd()?;
+                a.pop(edi)?;
+                a.call(LEAF as u64)?;
+                a.ret()?;
+                a.set_label(&mut other)?;
+                a.pushfd()?;
+                a.pop(ebx)?;
+                a.call(LEAF as u64)?;
+                a.ret()
+            }),
+        );
+        let ll = llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &Default::default(),
+        )
+        .0;
+        let folded = ll
+            .lines()
+            .any(|l| l.contains(" = or i32 ") && l.ends_with(", 68"));
+        assert_eq!(folded, case != 3);
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_call_fallthrough_flags",
+            &[CODE],
+        ) else {
+            return;
+        };
+        // PUSHFD also observes DF and DEC's input carry. A zero SBB
+        // result can still borrow when the subtrahend is all ones.
+        for (limit, stop) in [(2, LEAF), (3, DONE)] {
+            unsafe { *m.limit = limit };
+            for (a, b) in [(1, 1), (0, u32::MAX), (0x8000_0000, 1), (0x81, 0x80)] {
+                assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                    ctx.cpu.regs.eax = a;
+                    ctx.cpu.regs.edx = b;
+                }));
+            }
+        }
+    }
+}

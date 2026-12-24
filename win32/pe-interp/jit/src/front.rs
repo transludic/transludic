@@ -1379,11 +1379,20 @@ impl Fe<'_> {
         } else {
             (i.next_ip32(), EXIT_NEXT)
         };
-        // Reuse a word already materialized for the other edge. In
-        // particular leave adjacent loop branches available for cloning.
+        // If both arms of a forward JNE lead to calls, the taken edge
+        // may already have materialized flags for a failed depth check.
+        // Give the equal edge its own value so LLVM can sink the full
+        // computation to the other arm. Leave loop branches alone.
         if self.f.tc
             && equal
-            && !self.applied
+            && (!self.applied
+                || !taken
+                    && !is_back(i.near_branch32(), i.ip32())
+                    && [pc, i.near_branch32()].into_iter().all(|target| {
+                        self.f
+                            .block_of(target, frame)
+                            .is_some_and(|b| b > self.bi && self.f.blocks[b].end == End::Call)
+                    }))
             && let Some(p) = self.pending
             && matches!(p.kind, Fk::Sub | Fk::Logic)
             && !self
