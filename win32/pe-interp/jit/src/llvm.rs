@@ -490,7 +490,7 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
 
 impl Lx<'_> {
     /// `shared_load` for this module's target.
-    fn shared_load(&self, word: Shared) -> &'static str {
+    pub(super) fn shared_load(&self, word: Shared) -> &'static str {
         shared_load(word, self.wasm)
     }
 
