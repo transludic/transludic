@@ -1,7 +1,7 @@
 //! facts.rs (deusex-web issue 2972): each fact on a small function, strict and private frame.
 //! The functions are x86 through tc's front end (`tcfn::form`, `lower`), as tc makes them.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, IcedError};
@@ -22,6 +22,7 @@ const STRICT: Options = Options {
     table_side: true,
     callee_keeps: false,
     pointer: POINTER_UNKNOWN,
+    pointer_flags: true,
     fault_flags: true,
     pointer_tails: false,
     pointer_regs: POINTER_REGS_UNKNOWN,
@@ -1473,6 +1474,147 @@ fn flags_needed_through_a_jump_into_a_function() {
         (ZF | DF, 0, FLAGS_IN)
     );
     assert!(!f.returns_placed());
+}
+
+#[test]
+fn flags_a_function_is_entered_with() {
+    const H: u32 = 0x3000;
+    const K: u32 = 0x4000;
+    const T: u32 = 0x5000;
+    const V: u32 = 0x6000;
+    let none = BTreeSet::new();
+    let nobody = Callers {
+        open: &|_| false,
+        direct: &none,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let entered = |facts: &Facts| {
+        let need = return_flags(facts, &nobody);
+        facts
+            .funcs
+            .keys()
+            .map(|&pc| (pc, facts.flags_in(&need, pc) & ARITH))
+            .collect::<BTreeMap<_, _>>()
+    };
+    // The C library's acos and asin: H compares, G branches on H's compare after a push and an
+    // fnstcw. H's own compare kills what it is entered with.
+    let f: Body = |a| {
+        a.call(H as u64)?;
+        a.call(G as u64)?;
+        a.add(esp, 0xci32)?;
+        a.ret()
+    };
+    let h: Body = |a| {
+        let mut l = a.create_label();
+        a.cmp(eax, 0x7ff0_0000i32)?;
+        a.je(l)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.cmp(ecx, 0i32)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        let mut l = a.create_label();
+        a.push(edx)?;
+        a.fnstcw(word_ptr(esp))?;
+        a.je(l)?;
+        a.cmp(eax, 1i32)?;
+        a.set_label(&mut l)?;
+        a.pop(edx)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g), region(H, h)];
+    let all = facts(&regions, STRICT);
+    assert_eq!(entered(&all), BTreeMap::from([(F, 0), (G, ZF), (H, 0)]));
+    assert_eq!(return_flags(&all, &nobody).need[&H].0 & ARITH, ZF);
+    // cmp; call; jc: K only moves registers, so the carry it is entered with is the one read
+    // after it. Nobody reads the others it returns with. (An inc leaves the carry alone, an add sets it.)
+    let cmp_call: Body = |a| {
+        let mut l = a.create_label();
+        a.cmp(eax, ecx)?;
+        a.call(K as u64)?;
+        a.jc(l)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut l)?;
+        a.xor(edx, edx)?;
+        a.ret()
+    };
+    let moves: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.lea(eax, dword_ptr(eax + 8))?;
+        a.not(eax)?;
+        a.ret()
+    };
+    let by = |k: Body| entered(&facts(&[region(F, cmp_call), region(K, k)], STRICT));
+    assert_eq!(by(moves), BTreeMap::from([(F, 0), (K, CF)]));
+    let inc: Body = |a| {
+        a.inc(eax)?;
+        a.ret()
+    };
+    assert_eq!(by(inc)[&K], CF);
+    let add: Body = |a| {
+        a.add(eax, 1i32)?;
+        a.ret()
+    };
+    assert_eq!(by(add)[&K], 0);
+    // Through a callee that leaves the flags alone, and through a tail call: K calls T, which
+    // jumps to G, which only returns.
+    let regions = [
+        region(F, cmp_call),
+        region(K, |a| {
+            a.push(esi)?;
+            a.call(T as u64)?;
+            a.pop(esi)?;
+            a.ret()
+        }),
+        region(T, |a| a.jmp(G as u64)),
+        region(G, moves),
+    ];
+    let all = facts(&regions, STRICT);
+    assert_eq!(
+        entered(&all),
+        BTreeMap::from([(F, 0), (G, CF), (K, CF), (T, CF)])
+    );
+    // The same, with G reading the zero flag before it overwrites them all: nothing of the
+    // caller's comes back.
+    let mut read = regions.to_vec();
+    read[3] = region(G, |a| {
+        let mut l = a.create_label();
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert_eq!(
+        entered(&facts(&read, STRICT)),
+        BTreeMap::from([(F, 0), (G, ZF), (K, ZF), (T, ZF)])
+    );
+    // A function without facts gets everything.
+    let need = return_flags(&all, &nobody);
+    assert_eq!(all.flags_in(&need, NOWHERE), FLAGS_IN);
+    // Through a pointer: V's address is somewhere and it reads the carry. A function that
+    // calls through a pointer reads it too, unless no flags go that way; V still does.
+    let regions = [
+        region(F, |a| {
+            a.call(edx)?;
+            a.ret()
+        }),
+        region(V, |a| {
+            a.sbb(eax, eax)?;
+            a.ret()
+        }),
+    ];
+    let refs = regions.iter().collect::<Vec<_>>();
+    for (pointer_flags, f) in [(true, CF), (false, 0)] {
+        let opt = Options {
+            pointer_flags,
+            ..STRICT
+        };
+        let (all, ..) = analyze_closed(&refs, opt, &|_| None, &|pc| pc == V, [0; 3]);
+        assert_eq!(entered(&all), BTreeMap::from([(F, f), (V, CF)]));
+    }
 }
 
 #[test]

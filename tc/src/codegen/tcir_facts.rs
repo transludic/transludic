@@ -84,8 +84,8 @@ pub(super) fn on() -> bool {
 /// read every flag, not as the tail call to a callee reached through a pointer that the rule
 /// takes it for; with nothing said of the registers a Windows function, or a callee outside
 /// the image that is reached through a pointer, returns with (`-thru`: what the caller had in
-/// eax, ecx and edx may come back).
-const VARIANTS: [(&str, Options, Pointers); 13] = {
+/// eax, ecx and edx may come back); with no flags handed through a pointer (`-none`).
+const VARIANTS: [(&str, Options, Pointers); 14] = {
     const fn opt(mode: Mode, div_side: bool, table_side: bool, callee_keeps: bool) -> Options {
         Options {
             mode,
@@ -93,6 +93,7 @@ const VARIANTS: [(&str, Options, Pointers); 13] = {
             table_side,
             callee_keeps,
             pointer: facts::POINTER_UNKNOWN,
+            pointer_flags: true,
             fault_flags: true,
             pointer_tails: false,
             pointer_regs: facts::POINTER_REGS_UNKNOWN,
@@ -136,6 +137,14 @@ const VARIANTS: [(&str, Options, Pointers); 13] = {
             Closed,
         ),
         (
+            "strict+ptr-none",
+            Options {
+                pointer_flags: false,
+                ..RULE.1
+            },
+            Closed,
+        ),
+        (
             "strict+ptr-thru",
             Options {
                 abi_results: false,
@@ -164,6 +173,7 @@ const RULE: (&str, Options, Pointers) = (
         table_side: true,
         callee_keeps: false,
         pointer: facts::POINTER_UNKNOWN,
+        pointer_flags: true,
         fault_flags: true,
         pointer_tails: true,
         pointer_regs: facts::POINTER_REGS_UNKNOWN,

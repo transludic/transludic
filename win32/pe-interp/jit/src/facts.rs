@@ -73,6 +73,10 @@
 //! reached, and every block's sites count. A function's needs also cover the activations of
 //! other functions that may run its code after a dispatch (`Facts::shared`).
 //!
+//! **Flags a function is entered with** (`Facts::flags_in`) are the two together: the bits it
+//! may read, and the bits it may return with where something after the return reads them. A
+//! caller has to hand it those and no others.
+//!
 //! **Windows functions** are annotated, not analysed (`Outside`): a callee outside the regions
 //! reads the incoming flags it is said to and returns none of the arithmetic flags, so a
 //! continuation that reads them after such a call (`Site::outside` with `Site::reads_after`)
@@ -157,6 +161,11 @@ pub struct Options {
     /// them all. `analyze_closed` finds the masks that hold when every such callee is a
     /// function whose address is somewhere, or a Windows function.
     pub pointer: [u32; 3],
+    /// Whether flags go through a call or a tail call through a pointer. Off, `analyze_closed`
+    /// takes every such callee to read the direction flag only and to return no arithmetic
+    /// flag, whatever the functions whose address is somewhere do: the calling form doesn't
+    /// hand them any.
+    pub pointer_flags: bool,
     /// A divide error's handler sees the flags in its context record, so a divide error counts
     /// as a way out that shows them (`flags_side`). Off: it doesn't count; the flags a divide
     /// error's handler is shown are then whatever they are.
@@ -1077,6 +1086,18 @@ impl Facts {
             true => Some(t),
             false => self.owner.get(&t).copied(),
         }
+    }
+
+    /// The bits of the flags word (of `FLAGS_IN`) function `pc` has to be entered with: those
+    /// it, a callee or the target of a tail call may read before overwriting them, and those it
+    /// may return with that `need` (`return_flags` of these facts) says are read after a
+    /// return of it. Every bit for a function without facts. What a trap's context would show
+    /// (`Summary::flags_side`) isn't in it.
+    pub fn flags_in(&self, need: &ReturnFlags, pc: u32) -> u32 {
+        let after = need.need.get(&pc).map_or(FLAGS_IN, |n| n.0);
+        self.funcs
+            .get(&pc)
+            .map_or(FLAGS_IN, |f| f.sum.flags_read | f.sum.flags_pass & after)
     }
 
     /// The reason at the end of a chain of callees: the callee's own reason while the reason is
@@ -4356,9 +4377,11 @@ pub fn analyze_closed(
         rounds += 1;
         let (mut found, mut regs) = (opt.pointer, opt.pointer_regs);
         for (_, f) in facts.funcs.iter().filter(|&(&pc, _)| open(pc)) {
-            found[0] |= f.sum.flags_read;
-            found[1] |= f.sum.flags_side;
-            found[2] |= f.sum.flags_pass;
+            if opt.pointer_flags {
+                found[0] |= f.sum.flags_read;
+                found[1] |= f.sum.flags_side;
+                found[2] |= f.sum.flags_pass;
+            }
             regs[0] |= f.sum.live & !f.sum.live_exposed;
             regs[1] |= f.sum.live_side;
             regs[2] |= !f.sum.must_write;
