@@ -398,8 +398,9 @@ fn a_helper_that_makes_room() {
     }
     assert_eq!(popped(f(F)), [Proved(-0x2340), Proved(4)]);
     assert_eq!(popped(f(F + 0x200)), [Unknown]);
-    // The argument's word holds ebp: 24 bytes, three registers.
-    assert_eq!(popped(f(F + 0x400))[0], Proved(-(0x18 + 12)));
+    // The argument's word holds ebp. Below it: the return address's old slot, 24 bytes, three
+    // registers.
+    assert_eq!(popped(f(F + 0x400))[0], Proved(-(4 + 0x18 + 12)));
     for (pc, n) in [(F, 0), (F + 0x200, 0), (F + 0x400, 8)] {
         assert_eq!((f(pc).returns, f(pc).returns_placed()), (Sum::Own(n), true));
     }
