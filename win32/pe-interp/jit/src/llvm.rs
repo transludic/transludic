@@ -239,6 +239,21 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
     }
 }
 
+/// How a guest address `r + c`, c a small constant, reaches the host
+/// (ranges::guest_ptr). The guest computes it modulo 2^32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Addresses {
+    /// `%mem + zext(r + c mod 2^32)`: exact for every r and c.
+    #[default]
+    Wrapping,
+    /// `%mem + zext(r) + c`. The same address unless `r + c` leaves the
+    /// 32-bit range, where this one reaches the runtime's reserve before
+    /// or after the guest's 4 GiB.
+    Flat,
+    /// Flat, after comparing it with Wrapping: a difference traps.
+    Checked,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
@@ -267,6 +282,7 @@ struct Links<'a> {
     /// The body for the middle takes the function's start too.
     mid_start: bool,
     facts: Option<&'a BodyFacts>,
+    addresses: Addresses,
 }
 
 struct Lx<'a> {
@@ -296,6 +312,10 @@ struct Lx<'a> {
     private_regs: bool,
     can_forward: bool,
     forward_callbacks: bool,
+    /// The form of a guest address with a small constant, and the block's
+    /// addresses that keep the wrapping one.
+    addresses: Addresses,
+    apart: ranges::Apart,
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
@@ -2076,42 +2096,38 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "{w}");
                 }
                 Op::Load128(addr) | Op::Store128(addr, _) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
-                    );
                     if let Op::Store128(_, lanes) = op {
                         let values = lanes.map(|v| self.val(v));
                         let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}<4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                            "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}v = load {vol}<4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
                         );
                     }
                 }
                 Op::Store64(addr, lanes) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let values = lanes.map(|v| self.val(v));
                     let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  store {vol}<2 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                        "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
                     );
                 }
                 Op::Load64(addr) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}v = load {vol}<2 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                     );
                 }
                 Op::Load { size, signed, addr } => {
@@ -2729,9 +2745,11 @@ impl Lx<'_> {
         }
         let next = c.exit.next as i32;
         let esp = self.val(c.exit.state[6]);
+        let _ = writeln!(self.body, "  {me}sp = sub i32 {esp}, 4");
+        let slot = self.return_slot(c.exit.state[6], &me);
         let _ = writeln!(
             self.body,
-            "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
+            "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
         );
         if fast.is_none() {
             self.store_state(param_off(6), &format!("{me}sp"));
@@ -3466,16 +3484,26 @@ pub fn module_tc_planned(
     native_sse: bool,
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
 ) -> String {
-    check::module(module_tc_inner(
-        regions,
-        resolve,
-        native_sse,
-        &[],
-        Links {
-            depths,
-            ..Links::default()
-        },
-    ))
+    let form = Addresses::Wrapping;
+    module_tc_addressed(regions, resolve, native_sse, depths, form)
+}
+
+/// As module_tc_planned, with the guest address form tc chooses for the
+/// image (tc tcir.rs flat_addresses). Every other entry here keeps
+/// Addresses::Wrapping, as the JIT's `emit` does.
+pub fn module_tc_addressed(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    native_sse: bool,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+    addresses: Addresses,
+) -> String {
+    let links = Links {
+        depths,
+        addresses,
+        ..Links::default()
+    };
+    check::module(module_tc_inner(regions, resolve, native_sse, &[], links))
 }
 
 /// `module_tc` with the registers of calls between `regions` in host registers.
@@ -3565,6 +3593,7 @@ pub fn module_tc_linked(
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
+        addresses: plan.addresses,
         returns_flags: plan.returns_flags.as_ref(),
         ..Links::default()
     };
@@ -3672,6 +3701,7 @@ pub fn module_tc_body(
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
         facts: Some(&plan.bodies),
+        addresses: plan.addresses,
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &inlined, links)
@@ -3717,6 +3747,7 @@ fn module_tc_inner(
             &[],
             Links {
                 dead_returns: links.dead_returns,
+                addresses: links.addresses,
                 returns_flags: links.returns_flags,
                 ..Links::default()
             },
@@ -5117,6 +5148,12 @@ fn emit_with<'a>(
             self_loop,
             div_merges: &mut div_merges,
             linear_bases: 0,
+            addresses: links.addresses,
+            apart: if links.addresses == Addresses::Wrapping {
+                ranges::Apart::default()
+            } else {
+                ranges::neighbours_apart(&r.blocks[bi])
+            },
             native_sse,
             dirty: write.pending,
             resumed: write.resumed,

@@ -655,7 +655,7 @@ unsafe impl MemoryCreator for Creator {
         reserved: Option<usize>,
         guard: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
-        // The runtime's allocation: 4 GiB plus runtime::memory NATIVE_TAIL (64 KiB).
+        // The runtime's allocation: 4 GiB, then runtime::NATIVE_GUARD (64 KiB).
         if reserved.unwrap_or(1 << 32) > 1 << 32 || guard > 64 << 10 {
             return Err(format!(
                 "guest memory: reservation {reserved:?} guard {guard}"
