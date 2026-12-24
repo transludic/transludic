@@ -35,7 +35,7 @@ declare i64 @t_1400(ptr, ptr, i32) nounwind
 define internal i64 @t_1200(ptr noalias %st, ptr %regs, ptr %checked, ptr %mem, i32 %pc) {
   ret i64 0
 }
-define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
+define i64 @t_1000(ptr %st, ptr %mem, ptr %r, ptr %checked, { i32, i32 } %x, <4 x float> %y) {
   %a = call i64 @t_1200(ptr %st, ptr %r, ptr %checked, ptr %mem, i32 4608)
   %b = tail call { i32, i32 } @t_1300_fast({ i32, i32 } %x, <4 x float> %y)
   ret i64 %a

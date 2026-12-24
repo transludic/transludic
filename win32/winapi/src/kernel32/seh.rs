@@ -601,6 +601,10 @@ mod tests_divide;
 mod tests_illegal;
 
 #[cfg(test)]
+#[path = "seh_refused_tests.rs"]
+mod tests_refused;
+
+#[cfg(test)]
 mod tests {
     // provenance: wine-data dlls/ntdll/tests/exception.c test_unwind, unwind_handler (i386 test
     // expectations)

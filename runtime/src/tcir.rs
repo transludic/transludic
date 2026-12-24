@@ -388,6 +388,14 @@ pub extern "C" fn tcir_spin() {
     crate::spin_wait();
 }
 
+/// A loop barrier's safepoint (jit ir::Op::Barrier), called only while the request word
+/// (`tcir_safepoint_requests`, interrupt.rs SAFEPOINT_REQUESTS) isn't 0: what Rust mode's
+/// `runtime::loop_barrier()` calls then. It returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_safepoint() {
+    crate::interrupt::safepoint();
+}
+
 /// rdtsc (jit ir::Op::Rdtsc): `runtime::rdtsc`, as Rust mode's `rdtsc()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_rdtsc() -> u64 {

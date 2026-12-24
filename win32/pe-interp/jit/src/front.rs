@@ -119,6 +119,8 @@ pub struct Formed {
     jumps: HashMap<u32, Vec<u32>>,
     /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
     spins: HashMap<u32, bool>,
+    /// tc: the loop heads with a loop barrier (`ir::Op::Barrier`).
+    barriers: HashSet<u32>,
     /// tc: cpuid's leaves, as Rust mode's (`runtime::cpuid_leaves`, sse or not); none, it stays
     /// a fallback (the JIT's, 64-bit code's).
     cpuid: Option<bool>,
@@ -228,6 +230,13 @@ impl Formed {
     /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
     pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
         self.spins = spins;
+        self
+    }
+
+    /// tc: a loop barrier (`ir::Op::Barrier`) heads each of these blocks (tc's
+    /// func::barrier_heads: where Rust mode calls `runtime::loop_barrier()`).
+    pub fn with_barriers(mut self, barriers: HashSet<u32>) -> Self {
+        self.barriers = barriers;
         self
     }
 
@@ -388,6 +397,7 @@ pub fn form(
         tc: false,
         jumps: HashMap::new(),
         spins: HashMap::new(),
+        barriers: HashSet::new(),
         cpuid: None,
         atomics: false,
         siblings: None,
@@ -1177,6 +1187,7 @@ impl Fe<'_> {
         let b = &self.f.blocks[self.f.block_of(target, self.frame)?];
         if b.end != End::Jcc
             || self.f.spins.contains_key(&target)
+            || self.f.barriers.contains(&target)
             || self.f.checks.contains_key(&target)
         {
             return None;
@@ -1532,7 +1543,14 @@ impl Fe<'_> {
                 } else {
                     0
                 };
-                let imm = if far { imm.wrapping_add(4) } else { imm };
+                // irops: iretd (tc only): eip popped, then cs and eflags dropped unread, as
+                // Rust mode's and the interpreter's (tc codegen func.rs; runtime interp_isa.rs
+                // control_flow).
+                let imm = match i.code() {
+                    Code::Iretd => 8,
+                    _ if far => imm.wrapping_add(4),
+                    _ => imm,
+                };
                 let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
                 self.set_reg32(Register::ESP, sp);
                 // Back into the inline caller when the address is the one its call pushed.
@@ -5546,8 +5564,10 @@ impl Fe<'_> {
             // (the spin check, ir::Op::Spin, is the loop head's).
             Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
             // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
-            // x87's, so emms has nothing to do); mfence a fence where Rust mode emits one.
-            Sfence | Lfence | Emms => {}
+            // x87's, so emms has nothing to do, nor has 3DNow!'s femms, which is emms but for
+            // leaving the registers' contents undefined); mfence a fence where Rust mode emits
+            // one.
+            Sfence | Lfence | Emms | Femms => {}
             Mfence => {
                 if self.f.atomics {
                     // A load after the fence reads memory, not a store from before it: another
@@ -5945,6 +5965,11 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             frame: b.frame,
             n: 0,
         };
+        // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
+        // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
+        if f.barriers.contains(&b.pc) {
+            fe.emit(Op::Barrier);
+        }
         // A spin check heads the loop's head block, before its code (Rust mode's place).
         if let Some(&every) = f.spins.get(&b.pc) {
             fe.emit(Op::Spin(every));
@@ -6207,7 +6232,7 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// backend has no libm. rdtsc, f2xm1 .. fyl2xp1, rcp/rsqrt: runtime externs (`tcir_*`).
 /// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
-/// state words (`TC_SREGS`). The fences, emms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
+/// state words (`TC_SREGS`). The fences, emms, femms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
 /// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
@@ -6300,6 +6325,7 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Lfence
                 | Mnemonic::Mfence
                 | Mnemonic::Emms
+                | Mnemonic::Femms
                 | Mnemonic::Bt
                 | Mnemonic::Bts
                 | Mnemonic::Btr
@@ -6509,6 +6535,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Lfence
             | Mfence
             | Emms
+            | Femms
             | Bt
             | Bts
             | Btr
@@ -7200,6 +7227,11 @@ pub mod tcfn {
             FlowControl::IndirectBranch if ind_operand_ok(i) && i.mnemonic() == Mnemonic::Jmp => {
                 End::JmpInd
             }
+            // irops: a far jump through memory (`jmp m16:32`), to the pointer's offset: the
+            // dword `ind_target` loads at the operand's address. The selector is not read, as
+            // in Rust mode and the interpreter (tc codegen func.rs indirect_target; runtime
+            // interp_isa.rs control_flow).
+            FlowControl::IndirectBranch if i.code() == Code::Jmp_m1632 && mem_ok(i) => End::JmpInd,
             FlowControl::Return
                 if i.mnemonic() == Mnemonic::Ret
                     && matches!(i.op_count(), 0 | 1)
@@ -7209,6 +7241,8 @@ pub mod tcfn {
             }
             // irops: a far return with 32-bit operands.
             FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
+            // irops: iretd, the return Rust mode makes of it (eip, then 8 bytes dropped).
+            FlowControl::Return if i.code() == Code::Iretd => End::Ret,
             _ => return Some(Err(())),
         }))
     }
@@ -7274,6 +7308,40 @@ pub mod tcfn {
         v
     }
 
+    /// What `form` refuses a function for when two of its pieces start at one address and
+    /// aren't the same code.
+    const TWICE: &str = "block twice";
+
+    /// The piece of one of tc's blocks that starts at `pc`, `f.instrs[from..]`, ending with
+    /// `end`: a block of the function. tc's blocks may overlap (one decoded from the middle of
+    /// another's instruction, a false entry a scan found, falls back into step with it), and
+    /// each is split after its calls, so two of them can each hold a piece starting at the
+    /// same address. Both were decoded from the same bytes there, so they are the same code as
+    /// far as the shorter goes, and where one stops first it falls through to the block that
+    /// holds the rest: the function keeps the first and drops this one. Err: the two differ
+    /// in their first instruction (none: the piece is only a trap's stop), which decoding the
+    /// same bytes can't give.
+    fn piece(f: &mut Formed, pc: u32, from: usize, end: End) -> Result<(), ()> {
+        if let Some(&k) = f.index.get(&(pc, 0)) {
+            let first = |from: usize, to: usize| f.instrs[from..to].first().map(|i| (i.ip32(), *i));
+            let kept = &f.blocks[k];
+            if first(kept.from, kept.to) != first(from, f.instrs.len()) {
+                return Err(());
+            }
+            f.instrs.truncate(from);
+            return Ok(());
+        }
+        f.index.insert((pc, 0), f.blocks.len());
+        f.blocks.push(SBlock {
+            pc,
+            frame: 0,
+            from,
+            to: f.instrs.len(),
+            end,
+        });
+        Ok(())
+    }
+
     /// The function at `entry` from its blocks (start address, instructions; the entry's block
     /// first is not required). A block runs on past calls (tc's builtin calls): it is split
     /// after each, the next instruction starting a block of its own. All or nothing: Err names
@@ -7291,6 +7359,7 @@ pub mod tcfn {
             tc: true,
             jumps: HashMap::new(),
             spins: HashMap::new(),
+            barriers: HashSet::new(),
             cpuid: None,
             atomics: false,
             siblings: None,
@@ -7321,16 +7390,7 @@ pub mod tcfn {
                     // resume, starts a block. (An EXIT_NEXT at the trap would have the
                     // interpreter step it, or, at the start of one of tc's blocks, a dispatch
                     // entry of this function, come straight back.)
-                    if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
-                    }
-                    f.blocks.push(SBlock {
-                        pc: at,
-                        frame: 0,
-                        from,
-                        to: f.instrs.len(),
-                        end: End::Gap(i.ip32()),
-                    });
+                    piece(&mut f, at, from, End::Gap(i.ip32())).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
                     continue;
@@ -7343,28 +7403,12 @@ pub mod tcfn {
                     // A block of its own, looping on itself (End::Rep); the block so far falls
                     // into it, the code after it starts another.
                     if at != i.ip32() {
-                        if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                            return Err(reject(i, "block twice"));
-                        }
-                        f.blocks.push(SBlock {
-                            pc: at,
-                            frame: 0,
-                            from,
-                            to: f.instrs.len(),
-                            end: End::Stop(i.ip32()),
-                        });
+                        piece(&mut f, at, from, End::Stop(i.ip32()))
+                            .map_err(|()| reject(i, TWICE))?;
                     }
-                    if f.index.insert((i.ip32(), 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
-                    }
+                    let rep = f.instrs.len();
                     f.instrs.push(*i);
-                    f.blocks.push(SBlock {
-                        pc: i.ip32(),
-                        frame: 0,
-                        from: f.instrs.len() - 1,
-                        to: f.instrs.len(),
-                        end: End::Rep,
-                    });
+                    piece(&mut f, i.ip32(), rep, End::Rep).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
                     continue;
@@ -7381,16 +7425,7 @@ pub mod tcfn {
                     Some(Ok(e)) => e,
                 };
                 f.instrs.push(*i);
-                if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                    return Err(reject(i, "block twice"));
-                }
-                f.blocks.push(SBlock {
-                    pc: at,
-                    frame: 0,
-                    from,
-                    to: f.instrs.len(),
-                    end,
-                });
+                piece(&mut f, at, from, end).map_err(|()| reject(i, TWICE))?;
                 at = i.next_ip32();
                 from = f.instrs.len();
                 if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) {
@@ -7400,16 +7435,7 @@ pub mod tcfn {
             if from < f.instrs.len() {
                 // Falls through to the next block.
                 let next = f.instrs.last().map_or(at, |l| l.next_ip32());
-                if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                    return Err(reject(&ins[0], "block twice"));
-                }
-                f.blocks.push(SBlock {
-                    pc: at,
-                    frame: 0,
-                    from,
-                    to: f.instrs.len(),
-                    end: End::Stop(next),
-                });
+                piece(&mut f, at, from, End::Stop(next)).map_err(|()| reject(&ins[0], TWICE))?;
             }
         }
         if f.blocks.first().is_none_or(|b| b.pc != entry) {

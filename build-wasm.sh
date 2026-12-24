@@ -239,6 +239,10 @@ for package in $packages; do
         # function for cold (it compares translations by pointer).
         skip=${cold_list:+--skip-pass=duplicate-function-elimination}
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g $skip -o "$path" "$path"; fi
+        # tc's IR mode: the page bounds nested translated calls by the largest frame the
+        # program's crates measured before the link. The module that will run must still fit
+        # that (web/wasm_frames.py; issue 3001), or the build fails here.
+        python3 -I web/wasm_frames.py $out_dir/${file}/${file}_bg.wasm
     fi
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
