@@ -1700,6 +1700,7 @@ impl Lx<'_> {
         let mut merged_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
+        let mut products = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
             let op = &b.ops[v];
@@ -1763,6 +1764,23 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                 }
                 Op::Bin(bo, x, y) => {
+                    // Stay in one SSA scope. An outlined suffix may have
+                    // the incremented index as an input but not its base.
+                    if *bo == Bin::Mul
+                        && start == 0
+                        && self.tc.is_some()
+                        && self.fast.is_empty()
+                        && self.copy_flags.is_none()
+                        && let Some((base, stride, op)) =
+                            reduce::neighbor_product(&b.ops[..end], &mut products, *x, *y)
+                    {
+                        let (base, stride) = (self.val(base), self.val(stride));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}row = mul i32 {base}, {stride}\n  {me} = {op} i32 {me}row, {stride}"
+                        );
+                        continue;
+                    }
                     if let Some((m, index)) = mask
                         && v == m as usize
                     {

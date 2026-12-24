@@ -4,6 +4,46 @@
 use super::*;
 use ranges::displacement;
 
+/// Reuse the same product for adjacent rows. LLVM often keeps three
+/// multiplies for (i-1)*stride, i*stride, (i+1)*stride. The low half
+/// distributes over wrapping addition even when the index overflows.
+/// Match SSA operands, never two loads from the same guest address.
+pub(super) fn neighbor_product(
+    ops: &[Op],
+    products: &mut Option<std::collections::BTreeSet<(V, V, i32)>>,
+    x: V,
+    y: V,
+) -> Option<(V, V, &'static str)> {
+    let row = |i, stride| {
+        let (base, offset) = ranges::base_offset(ops, i);
+        (base, stride, offset)
+    };
+    for (i, stride) in [(x, y), (y, x)] {
+        if matches!(ops[stride as usize], Op::Const(_)) {
+            continue;
+        }
+        let (base, _, offset) = row(i, stride);
+        let op = match offset {
+            1 => "add",
+            -1 => "sub",
+            _ => continue,
+        };
+        let products = products.get_or_insert_with(|| {
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::Bin(Bin::Mul, a, b) => Some([row(*a, *b), row(*b, *a)]),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        });
+        if products.contains(&(base, stride, 0)) && products.contains(&(base, stride, -offset)) {
+            return Some((base, stride, op));
+        }
+    }
+    None
+}
+
 /// A variable bit test which also carries the one-hot mask to a successor.
 /// For a test alone, LLVM can use BT. With the second use that can leave
 /// both BT and a variable shift through CL in the loop.
