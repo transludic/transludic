@@ -121,7 +121,7 @@ fn calls(r: &Region) -> impl Iterator<Item = (usize, &Block, &Call)> {
         .iter()
         .enumerate()
         .filter_map(|(i, b)| match b.ops.last() {
-            Some(Op::Call(c)) => Some((i, b, c)),
+            Some(Op::Call(c)) => Some((i, b, &**c)),
             _ => None,
         })
 }
