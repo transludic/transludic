@@ -151,6 +151,8 @@ mod tests_tcexec_fastint;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
+mod tests_tcexec_frame;
+#[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
 #[cfg(test)]
 mod tests_tcexec_fscale;

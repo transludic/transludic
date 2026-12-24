@@ -723,7 +723,7 @@ fn null_pointer_fields_are_the_same_bytes() {
 /// `ll` after the passes the generated crate runs (tests_tcexec_opt), for
 /// the same target: without its triple the vectorizers know no vector
 /// registers and do nothing. None without llvm-tools.
-fn optimized(ll: &str) -> Option<String> {
+pub(crate) fn optimized(ll: &str) -> Option<String> {
     let opt = crate::tests_ir::tool("opt")?;
     let mut args = vec!["-mtriple=x86_64-unknown-linux-gnu"];
     args.extend(crate::tests_tcexec_opt::opt_args(ll));

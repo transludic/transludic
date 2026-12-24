@@ -418,6 +418,29 @@ impl<'b> Told<'b> {
         }
     }
 
+    /// The words of each function's frame that no pointer reaches (`facts::frame`). `opt`: the
+    /// options `facts` were found with.
+    pub(super) fn frames(&self, facts: &Facts, opt: Options) -> BTreeMap<u32, facts::frame::Frame> {
+        // A second return from setjmp finds the frame as the longjmp's callers left it.
+        let twice = |pc: u32| {
+            let of = |s: &facts::Site| self.windows.get(&s.at).copied();
+            facts.funcs[&pc]
+                .sites
+                .iter()
+                .filter_map(of)
+                .any(super::func::returns_twice)
+        };
+        let around = facts::frame::Around {
+            open: &|pc| self.open(pc),
+            unseen: &|pc| {
+                self.unseen_direct.contains(&pc) && !self.exported.contains(&pc)
+                    || self.unseen_indirect && self.open(pc)
+            },
+            skip: &twice,
+        };
+        facts.frames(opt, &around)
+    }
+
     /// The registers something after a normal return of each function may use, and those the
     /// continuations of calls through pointers use. Code that wasn't seen is taken to use
     /// every register it gets back (`seen_only` off) or none; a caller outside the image (a

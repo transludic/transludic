@@ -1359,6 +1359,7 @@ impl CodeGen<'_> {
             plan.return_flags(marks.returned);
             plan.read_flags(marks.read);
             plan.words = Some(marks.words);
+            plan.frames = Some(marks.frames);
             plan.direction = marks.direction;
             plan.bodies = marks.bodies;
             if let Some(kept) = kept {
