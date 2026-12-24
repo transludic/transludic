@@ -1041,8 +1041,12 @@ impl CodeGen<'_> {
                 }
             }
         }
-        // A compile error with a runtime whose features IR functions would ignore.
-        self.line("runtime::ir_mode_check!();");
+        // A compile error with a runtime whose features IR functions would ignore, or whose IR
+        // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
+        self.line(format!(
+            "runtime::ir_mode_check!({});",
+            runtime::exit_kind::ABI
+        ));
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }

@@ -99,38 +99,38 @@ pub struct Exit {
 }
 
 /// Interpret on at `pc` (`at` was an ordinary instruction).
-pub const EXIT_NEXT: u32 = 0;
+pub const EXIT_NEXT: u32 = runtime::exit_kind::EXIT_NEXT;
 /// The jump at `at` goes to `pc`.
-pub const EXIT_JUMP: u32 = 1;
+pub const EXIT_JUMP: u32 = runtime::exit_kind::EXIT_JUMP;
 /// A fallback instruction changed control flow (the host keeps its Flow).
-pub const EXIT_FLOW: u32 = 2;
+pub const EXIT_FLOW: u32 = runtime::exit_kind::EXIT_FLOW;
 /// The call at `at` calls `pc`, returning to `next` (the host pushes `next`).
-pub const EXIT_CALL: u32 = 3;
+pub const EXIT_CALL: u32 = runtime::exit_kind::EXIT_CALL;
 /// The `ret` at `at` returned to `pc` (already popped).
-pub const EXIT_RET: u32 = 4;
+pub const EXIT_RET: u32 = runtime::exit_kind::EXIT_RET;
 /// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
 /// (5 to 8 are front.rs's EXIT_POLL, EXIT_SMC, EXIT_NOTE and EXIT_MODE, which the JIT's regions
 /// use; tc's kinds are numbered apart from them.)
-pub const EXIT_ENTRY: u32 = 12;
+pub const EXIT_ENTRY: u32 = runtime::exit_kind::EXIT_ENTRY;
 /// tc's flavour only: a call returned to `pc`, not its return address, or a divide error's
 /// handler goes on at `pc` (Op::DivError); out as EXIT_RET would (`pc` is where to go on), the
 /// runtime marking the unwind (runtime tcir.rs, issue 2433).
-pub const EXIT_UNWIND: u32 = 13;
+pub const EXIT_UNWIND: u32 = runtime::exit_kind::EXIT_UNWIND;
 /// tc: the instruction at `pc` starts a block of the function and the compiled code doesn't run
 /// it (a trap): the runtime runs it in the interpreter, as Rust mode's translation gap does, and
 /// goes on where that ends. (EXIT_NEXT there would dispatch straight back into the function.)
-pub const EXIT_GAP: u32 = 9;
+pub const EXIT_GAP: u32 = runtime::exit_kind::EXIT_GAP;
 /// tc: the instruction at `pc` is a trap (int3, int1, ud2, hlt, int n; a retf to another code
 /// segment), which the compiled code leaves to the runtime as Rust mode's translation gap
 /// does: the state written back, it calls `tcir_trap(st, pc)`, which does what the
 /// interpreter's step there does (the `interp-unimplemented` report and panic, or the
 /// instruction run), and leaves with the exit it returns. llvm.rs turns it into that call: the
 /// kind never reaches the runtime.
-pub const EXIT_TRAP: u32 = 10;
+pub const EXIT_TRAP: u32 = runtime::exit_kind::EXIT_TRAP;
 /// tc: the program rewrote the instruction at `pc` (front::Formed::with_checks): its code bytes
 /// aren't the ones the compiled code was made from. The runtime runs it in the interpreter, as
 /// for EXIT_GAP, and counts it (runtime ircount::guard).
-pub const EXIT_GUARD: u32 = 11;
+pub const EXIT_GUARD: u32 = runtime::exit_kind::EXIT_GUARD;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -498,6 +498,35 @@ pub enum Packed {
     MaddW,
     /// psadbw: per 8 bytes, the sum of |a - b| of the unsigned bytes, in 16 bits, the rest 0.
     SadB,
+    /// tc only, from here on (front.rs `packed`): the word, dword and qword forms that the
+    /// other back ends compute on the dword lanes.
+    /// paddw, psubw: wrapping words.
+    AddW,
+    SubW,
+    /// paddsw, psubsw: signed saturation; psubusw: unsigned.
+    AddSW,
+    SubSW,
+    SubUW,
+    /// pmaxsw, pminsw.
+    MaxSW,
+    MinSW,
+    /// psllw, psrlw, psraw and pslld, psrld, psrad by the low qword of b (an immediate count
+    /// is that qword as constants). A count past 15 or 31 zeros every lane of the logical
+    /// ones and fills every lane of the arithmetic ones with its sign.
+    ShlW,
+    ShrW,
+    SarW,
+    ShlD,
+    ShrD,
+    SarD,
+    /// packssdw: `a`'s signed dwords to words, saturated, then `b`'s.
+    PackSD,
+    /// pcmpeqd, pcmpgtd (signed): all ones or 0.
+    EqD,
+    GtD,
+    /// paddq, psubq: wrapping qwords.
+    AddQ,
+    SubQ,
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
