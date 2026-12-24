@@ -334,3 +334,185 @@ fn seg_bases_and_fs_base_on_strings_and_xlat() {
     crate::dos::set_seg_base(ds_sel, 0);
     crate::dos::set_seg_base(es_sel, 0);
 }
+
+/// E4.1: 16-bit string addressing (`67` prefix) in 32-bit mode uses CX/SI/DI, wraps SI/DI at
+/// 16 bits while preserving upper halves of ECX/ESI/EDI, treats CX == 0 as a no-op preserving
+/// flags, and honors segment overrides (including FS:) on the source while keeping ES on dest.
+#[test]
+fn addr16_string_instructions() {
+    let _serial = serial();
+    let mut ctx = context(&[0xc3]);
+    ctx.memory.null_page = false;
+    ctx.cpu.regs.fs_base = 0x2_0000;
+    ctx.cpu.flags.remove(crate::Flags::DF);
+
+    // 1. CX == 0 with nonzero upper ECX: 0 iterations, flags and memory unchanged.
+    let saved_flags = crate::Flags::CF | crate::Flags::ZF | crate::Flags::SF | crate::Flags::PF;
+    ctx.memory.write::<u32>(0x1000, 0x1122_3344);
+    ctx.memory.write::<u32>(0x2000, 0x5566_7788);
+    for bytes in [
+        &[0x67, 0xf3, 0xa4][..], // addr16 rep movsb
+        &[0x67, 0xf3, 0xab][..], // addr16 rep stosd
+        &[0x67, 0xf3, 0xad][..], // addr16 rep lodsd
+        &[0x67, 0xf3, 0xa7][..], // addr16 repe cmpsd
+        &[0x67, 0xf2, 0xae][..], // addr16 repne scasb
+    ] {
+        ctx.cpu.regs.ecx = 0x0001_0000;
+        ctx.cpu.regs.esi = 0x0002_1000;
+        ctx.cpu.regs.edi = 0x0003_2000;
+        ctx.cpu.regs.eax = 0xdead_beef;
+        ctx.cpu.flags = saved_flags;
+        step(&mut ctx, &decode32(bytes));
+        assert_eq!(ctx.cpu.regs.ecx, 0x0001_0000, "{bytes:02x?}");
+        assert_eq!(ctx.cpu.regs.esi, 0x0002_1000, "{bytes:02x?}");
+        assert_eq!(ctx.cpu.regs.edi, 0x0003_2000, "{bytes:02x?}");
+        assert_eq!(ctx.cpu.regs.eax, 0xdead_beef, "{bytes:02x?}");
+        assert_eq!(ctx.cpu.flags, saved_flags, "{bytes:02x?}");
+        assert_eq!(ctx.memory.read::<u32>(0x2000), 0x5566_7788, "{bytes:02x?}");
+    }
+
+    // 2. 67 F3 A4 (addr16 rep movsb) with SI wrapping 0xFFFF -> 0x0000 and upper halves kept.
+    ctx.memory.write::<u8>(0xffff, 0xaa);
+    ctx.memory.write::<u8>(0x0000, 0xbb);
+    ctx.memory.write::<u8>(0x2000, 0);
+    ctx.memory.write::<u8>(0x2001, 0);
+    ctx.cpu.flags.remove(crate::Flags::DF);
+    ctx.cpu.regs.ecx = 0x0001_0002;
+    ctx.cpu.regs.esi = 0x0002_ffff;
+    ctx.cpu.regs.edi = 0x0003_2000;
+    step(&mut ctx, &decode32(&[0x67, 0xf3, 0xa4]));
+    assert_eq!(ctx.memory.read::<u8>(0x2000), 0xaa);
+    assert_eq!(ctx.memory.read::<u8>(0x2001), 0xbb);
+    assert_eq!(ctx.cpu.regs.ecx, 0x0001_0000);
+    assert_eq!(ctx.cpu.regs.esi, 0x0002_0001);
+    assert_eq!(ctx.cpu.regs.edi, 0x0003_2002);
+
+    // 3. DF = 1 wrap: 0x0000 -> 0xFFFF on 67 F3 A4 (addr16 rep movsb) and DI wrap.
+    ctx.memory.write::<u8>(0x3000, 0x11);
+    ctx.memory.write::<u8>(0x2fff, 0x22);
+    ctx.memory.write::<u8>(0x0000, 0);
+    ctx.memory.write::<u8>(0xffff, 0);
+    ctx.cpu.flags.insert(crate::Flags::DF);
+    ctx.cpu.regs.ecx = 0xabcd_0002;
+    ctx.cpu.regs.esi = 0x1234_3000;
+    ctx.cpu.regs.edi = 0x5678_0000;
+    step(&mut ctx, &decode32(&[0x67, 0xf3, 0xa4]));
+    assert_eq!(ctx.memory.read::<u8>(0x0000), 0x11);
+    assert_eq!(ctx.memory.read::<u8>(0xffff), 0x22);
+    assert_eq!(ctx.cpu.regs.ecx, 0xabcd_0000);
+    assert_eq!(ctx.cpu.regs.esi, 0x1234_2ffe);
+    assert_eq!(ctx.cpu.regs.edi, 0x5678_fffe);
+    ctx.cpu.flags.remove(crate::Flags::DF);
+
+    // 4. 67 F3 AA / 67 66 F3 AB / 67 F3 AB (addr16 rep stosb/w/d)
+    ctx.memory.write::<u32>(0x4000, 0);
+    ctx.memory.write::<u32>(0x4004, 0);
+    ctx.cpu.regs.eax = 0x1234_5678;
+    ctx.cpu.regs.ecx = 0x9999_0002;
+    ctx.cpu.regs.edi = 0x8888_4000;
+    step(&mut ctx, &decode32(&[0x67, 0xf3, 0xab])); // addr16 rep stosd
+    assert_eq!(ctx.memory.read::<u32>(0x4000), 0x1234_5678);
+    assert_eq!(ctx.memory.read::<u32>(0x4004), 0x1234_5678);
+    assert_eq!(ctx.cpu.regs.ecx, 0x9999_0000);
+    assert_eq!(ctx.cpu.regs.edi, 0x8888_4008);
+
+    // 67 F3 AA with DI wrap 0xFFFF -> 0x0000
+    ctx.memory.write::<u8>(0xffff, 0);
+    ctx.memory.write::<u8>(0x0000, 0);
+    ctx.cpu.regs.eax = 0x5a;
+    ctx.cpu.regs.ecx = 0x4321_0002;
+    ctx.cpu.regs.edi = 0x7777_ffff;
+    step(&mut ctx, &decode32(&[0x67, 0xf3, 0xaa]));
+    assert_eq!(ctx.memory.read::<u8>(0xffff), 0x5a);
+    assert_eq!(ctx.memory.read::<u8>(0x0000), 0x5a);
+    assert_eq!(ctx.cpu.regs.ecx, 0x4321_0000);
+    assert_eq!(ctx.cpu.regs.edi, 0x7777_0001);
+
+    // 5. 67 AC / 67 66 AD / 67 AD (addr16 lodsb/w/d) and 64 67 F3 A4 (fs: addr16 rep movsb)
+    let fs_base = ctx.cpu.regs.fs_base;
+    ctx.memory.write::<u8>(fs_base + 0xffff, 0xe1);
+    ctx.memory.write::<u8>(fs_base + 0x0000, 0xe2);
+    ctx.memory.write::<u8>(0x4100, 0);
+    ctx.memory.write::<u8>(0x4101, 0);
+    ctx.cpu.regs.ecx = 0x00ff_0002;
+    ctx.cpu.regs.esi = 0xaaaa_ffff;
+    ctx.cpu.regs.edi = 0xbbbb_4100;
+    step(&mut ctx, &decode32(&[0x64, 0x67, 0xf3, 0xa4])); // fs: addr16 rep movsb
+    assert_eq!(ctx.memory.read::<u8>(0x4100), 0xe1);
+    assert_eq!(ctx.memory.read::<u8>(0x4101), 0xe2);
+    assert_eq!(ctx.cpu.regs.ecx, 0x00ff_0000);
+    assert_eq!(ctx.cpu.regs.esi, 0xaaaa_0001);
+    assert_eq!(ctx.cpu.regs.edi, 0xbbbb_4102);
+
+    // 6. 64 67 F3 A6 (fs: addr16 repe cmpsb) early exit on mismatch
+    ctx.memory.write::<u8>(fs_base + 0x0100, 0x10);
+    ctx.memory.write::<u8>(fs_base + 0x0101, 0x20);
+    ctx.memory.write::<u8>(fs_base + 0x0102, 0x30);
+    ctx.memory.write::<u8>(0x4200, 0x10);
+    ctx.memory.write::<u8>(0x4201, 0x99);
+    ctx.memory.write::<u8>(0x4202, 0x30);
+    ctx.cpu.regs.ecx = 0xfeed_0003;
+    ctx.cpu.regs.esi = 0xcafe_0100;
+    ctx.cpu.regs.edi = 0xbabe_4200;
+    step(&mut ctx, &decode32(&[0x64, 0x67, 0xf3, 0xa6]));
+    assert!(!ctx.cpu.flags.contains(crate::Flags::ZF));
+    assert_eq!(ctx.cpu.regs.ecx, 0xfeed_0001);
+    assert_eq!(ctx.cpu.regs.esi, 0xcafe_0102);
+    assert_eq!(ctx.cpu.regs.edi, 0xbabe_4202);
+
+    // 7. 67 F2 AE (addr16 repne scasb) early exit on match, with DI wrap
+    ctx.memory.write::<u8>(0xffff, 0x01);
+    ctx.memory.write::<u8>(0x0000, 0x42);
+    ctx.memory.write::<u8>(0x0001, 0x03);
+    ctx.cpu.regs.eax = 0x42;
+    ctx.cpu.regs.ecx = 0x1111_0005;
+    ctx.cpu.regs.edi = 0x2222_ffff;
+    step(&mut ctx, &decode32(&[0x67, 0xf2, 0xae]));
+    assert!(ctx.cpu.flags.contains(crate::Flags::ZF));
+    assert_eq!(ctx.cpu.regs.ecx, 0x1111_0003);
+    assert_eq!(ctx.cpu.regs.edi, 0x2222_0001);
+
+    // 8. 67 D7 (addr16 xlatb, default DS) wraps [BX + AL] at 16 bits
+    ctx.memory.write::<u8>(0x0002, 0x7e);
+    ctx.cpu.regs.ebx = 0xdead_fffe;
+    ctx.cpu.regs.eax = 0x3344_5504;
+    step(&mut ctx, &decode32(&[0x67, 0xd7]));
+    assert_eq!(ctx.cpu.regs.eax, 0x3344_557e);
+
+    // 9. Cross-check 64 67 (fs: addr16) LODSB/W/D and REP LODSB against the real x86 CPU.
+    let n = native();
+    n.thread_segment(BASE);
+    ctx.cpu.regs.fs_base = BASE;
+    let pattern: Vec<u8> = (0..SIZE).map(|k| (k * 17 + (k >> 8) + 9) as u8).collect();
+    ctx.memory[BASE..][..SIZE as usize].copy_from_slice(&pattern);
+    for (bytes, esi_v, ecx_v, df) in [
+        (&[0x67, 0xac][..], 0x1234_ffff_u32, 0x5555_0003_u32, false),
+        (&[0x67, 0xf3, 0xac][..], 0x1234_fffe, 0x5555_0004, false),
+        (&[0x67, 0xf3, 0xac][..], 0x1234_0001, 0x5555_0004, true),
+        (&[0x67, 0xf3, 0xac][..], 0x1234_0010, 0x5555_0000, false),
+        (&[0x67, 0x66, 0xad][..], 0xabcd_fffe, 0x1111_0000, false),
+        (&[0x67, 0xad][..], 0xabcd_fffc, 0x1111_0000, false),
+    ] {
+        let regs = [0x9988_7766, ecx_v, 0, 0, STACK, 0, esi_v, 0];
+        let flags_in = if df { 0x400 } else { 0 };
+        let (code, i) = with_prefix(0x64, bytes);
+        let (native_code, _) = with_prefix(0x65, bytes);
+        n.put(INS, &native_code);
+        n.pad(INS + native_code.len() as u32);
+        n.put(BASE, &pattern);
+        let want = n.run(INS, regs, flags_in);
+        assert_eq!(want.pc, INS + code.len() as u32);
+
+        let r = &mut ctx.cpu.regs;
+        [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = regs;
+        ctx.cpu.flags.set(crate::Flags::DF, df);
+        step(&mut ctx, &i);
+        let r = &ctx.cpu.regs;
+        let got = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi];
+        assert_eq!(
+            got, want.regs,
+            "{bytes:02x?} esi={esi_v:#x} ecx={ecx_v:#x} df={df}"
+        );
+    }
+    ctx.cpu.flags.remove(crate::Flags::DF);
+}

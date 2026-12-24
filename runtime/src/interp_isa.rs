@@ -1231,13 +1231,15 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
         Movsw | Stosw | Lodsw | Cmpsw | Scasw => 2,
         _ => 4,
     };
-    let src_base = |ctx: &Context| {
+    let seg_base = |ctx: &Context, r: Register| {
         if ctx.cpu.real_mode {
-            crate::segofs::segofs(reg_get(ctx, i.memory_segment()) as u16, 0)
+            crate::segofs::segofs(reg_get(ctx, r) as u16, 0)
         } else {
-            segment_base(ctx, i.memory_segment())
+            segment_base(ctx, r)
         }
     };
+    let addr16 =
+        (0..i.op_count()).any(|k| matches!(i.op_kind(k), OpKind::MemorySegSI | OpKind::MemoryESDI));
     let rep = i.has_rep_prefix() || i.has_repne_prefix();
     let cond_rep = i.has_repe_prefix() || i.has_repne_prefix();
     let rep_kind = if i.has_repe_prefix() {
@@ -1245,9 +1247,62 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
     } else {
         Rep::REPNE
     };
+    if addr16 {
+        let dst_base = seg_base(ctx, Register::ES);
+        match m {
+            Movsb | Movsw | Movsd => {
+                let sb = seg_base(ctx, i.memory_segment());
+                if rep {
+                    ctx.rep16(Rep::REP, |ctx: &mut Context| {
+                        ctx.movs16_base(size, sb, dst_base)
+                    });
+                } else {
+                    ctx.movs16_base(size, sb, dst_base);
+                }
+            }
+            Stosb | Stosw | Stosd => {
+                if rep {
+                    ctx.rep16(Rep::REP, |ctx: &mut Context| {
+                        ctx.stos16_base(size, dst_base)
+                    });
+                } else {
+                    ctx.stos16_base(size, dst_base);
+                }
+            }
+            Lodsb | Lodsw | Lodsd => {
+                let sb = seg_base(ctx, i.memory_segment());
+                if rep {
+                    ctx.rep16(Rep::REP, |ctx: &mut Context| ctx.lods16_base(size, sb));
+                } else {
+                    ctx.lods16_base(size, sb);
+                }
+            }
+            Cmpsb | Cmpsw | Cmpsd => {
+                let sb = seg_base(ctx, i.memory_segment());
+                if cond_rep {
+                    ctx.rep16(rep_kind, |ctx: &mut Context| {
+                        ctx.cmps16_base(size, sb, dst_base)
+                    });
+                } else {
+                    ctx.cmps16_base(size, sb, dst_base);
+                }
+            }
+            Scasb | Scasw | Scasd => {
+                if cond_rep {
+                    ctx.rep16(rep_kind, |ctx: &mut Context| {
+                        ctx.scas16_base(size, dst_base)
+                    });
+                } else {
+                    ctx.scas16_base(size, dst_base);
+                }
+            }
+            _ => unreachable!(),
+        }
+        return true;
+    }
     match m {
         Movsb | Movsw | Movsd => {
-            let sb = src_base(ctx);
+            let sb = seg_base(ctx, i.memory_segment());
             if rep {
                 ctx.rep_movs32_base(size, sb);
             } else {
@@ -1266,7 +1321,7 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Lodsb | Lodsw | Lodsd => {
-            let sb = src_base(ctx);
+            let sb = seg_base(ctx, i.memory_segment());
             if rep {
                 ctx.rep32(Rep::REP, |ctx: &mut Context| ctx.lods32_base(size, sb));
             } else {
@@ -1274,7 +1329,7 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Cmpsb | Cmpsw | Cmpsd => {
-            let sb = src_base(ctx);
+            let sb = seg_base(ctx, i.memory_segment());
             if cond_rep {
                 ctx.rep32(rep_kind, |ctx: &mut Context| ctx.cmps32_base(size, sb));
             } else {

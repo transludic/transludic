@@ -138,9 +138,15 @@ impl Context {
             return;
         }
         match size {
-            1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movs_base::<u8>(sb, db)),
-            2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movs_base::<u16>(sb, db)),
-            _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movs_base::<u32>(sb, db)),
+            1 => self.rep32(Rep::REP, |ctx: &mut Context| {
+                ctx.movs_base::<u8, false>(sb, db)
+            }),
+            2 => self.rep32(Rep::REP, |ctx: &mut Context| {
+                ctx.movs_base::<u16, false>(sb, db)
+            }),
+            _ => self.rep32(Rep::REP, |ctx: &mut Context| {
+                ctx.movs_base::<u32, false>(sb, db)
+            }),
         }
     }
 
@@ -221,23 +227,65 @@ impl Context {
         }
     }
 
-    fn lods_base<S: StringInt>(&mut self, src_base: u32) {
-        self.memory
-            .read::<S>(src_base.wrapping_add(self.cpu.regs.esi))
-            .set_eax(&mut self.cpu.regs);
-        let step = std::mem::size_of::<S>() as u32;
-        if self.cpu.flags.contains(Flags::DF) {
+    #[inline]
+    fn step_si<const ADDR16: bool>(&mut self, step: u32) {
+        if ADDR16 {
+            let si = self.cpu.regs.get_si();
+            let next = if self.cpu.flags.contains(Flags::DF) {
+                si.wrapping_sub(step as u16)
+            } else {
+                si.wrapping_add(step as u16)
+            };
+            self.cpu.regs.set_si(next);
+        } else if self.cpu.flags.contains(Flags::DF) {
             self.cpu.regs.esi = self.cpu.regs.esi.wrapping_sub(step);
         } else {
             self.cpu.regs.esi = self.cpu.regs.esi.wrapping_add(step);
         }
     }
 
+    #[inline]
+    fn step_di<const ADDR16: bool>(&mut self, step: u32) {
+        if ADDR16 {
+            let di = self.cpu.regs.get_di();
+            let next = if self.cpu.flags.contains(Flags::DF) {
+                di.wrapping_sub(step as u16)
+            } else {
+                di.wrapping_add(step as u16)
+            };
+            self.cpu.regs.set_di(next);
+        } else if self.cpu.flags.contains(Flags::DF) {
+            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_sub(step);
+        } else {
+            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_add(step);
+        }
+    }
+
+    fn lods_base<S: StringInt, const ADDR16: bool>(&mut self, src_base: u32) {
+        let si = if ADDR16 {
+            self.cpu.regs.get_si() as u32
+        } else {
+            self.cpu.regs.esi
+        };
+        self.memory
+            .read::<S>(src_base.wrapping_add(si))
+            .set_eax(&mut self.cpu.regs);
+        self.step_si::<ADDR16>(std::mem::size_of::<S>() as u32);
+    }
+
     pub fn lods32_base(&mut self, size: u32, src_base: u32) {
         match size {
-            1 => self.lods_base::<u8>(src_base),
-            2 => self.lods_base::<u16>(src_base),
-            _ => self.lods_base::<u32>(src_base),
+            1 => self.lods_base::<u8, false>(src_base),
+            2 => self.lods_base::<u16, false>(src_base),
+            _ => self.lods_base::<u32, false>(src_base),
+        }
+    }
+
+    pub fn lods16_base(&mut self, size: u32, src_base: u32) {
+        match size {
+            1 => self.lods_base::<u8, true>(src_base),
+            2 => self.lods_base::<u16, true>(src_base),
+            _ => self.lods_base::<u32, true>(src_base),
         }
     }
 
@@ -263,6 +311,25 @@ impl Context {
         self.lods::<u32>(segment)
     }
 
+    fn stos_base<S: StringInt, const ADDR16: bool>(&mut self, dst_base: u32) {
+        let di = if ADDR16 {
+            self.cpu.regs.get_di() as u32
+        } else {
+            self.cpu.regs.edi
+        };
+        self.memory
+            .write::<S>(dst_base.wrapping_add(di), S::from_eax(self.cpu.regs.eax));
+        self.step_di::<ADDR16>(std::mem::size_of::<S>() as u32);
+    }
+
+    pub fn stos16_base(&mut self, size: u32, dst_base: u32) {
+        match size {
+            1 => self.stos_base::<u8, true>(dst_base),
+            2 => self.stos_base::<u16, true>(dst_base),
+            _ => self.stos_base::<u32, true>(dst_base),
+        }
+    }
+
     fn stos<S: StringInt>(&mut self) {
         // Note: no segment override allowed.
         self.memory.write::<S>(
@@ -285,6 +352,25 @@ impl Context {
     }
     pub fn stosd(&mut self) {
         self.stos::<u32>()
+    }
+
+    fn scas_base<S: StringInt, const ADDR16: bool>(&mut self, dst_base: u32) {
+        let di = if ADDR16 {
+            self.cpu.regs.get_di() as u32
+        } else {
+            self.cpu.regs.edi
+        };
+        let mem = self.memory.read::<S>(dst_base.wrapping_add(di));
+        let _ = sub::<S>(S::from_eax(self.cpu.regs.eax), mem, &mut self.cpu.flags);
+        self.step_di::<ADDR16>(std::mem::size_of::<S>() as u32);
+    }
+
+    pub fn scas16_base(&mut self, size: u32, dst_base: u32) {
+        match size {
+            1 => self.scas_base::<u8, true>(dst_base),
+            2 => self.scas_base::<u16, true>(dst_base),
+            _ => self.scas_base::<u32, true>(dst_base),
+        }
     }
 
     fn scas<S: StringInt>(&mut self) {
@@ -320,30 +406,39 @@ impl Context {
         }
     }
 
-    fn cmps_base<S: StringInt>(&mut self, src_base: u32, dst_base: u32) {
-        let src = self
-            .memory
-            .read::<S>(src_base.wrapping_add(self.cpu.regs.esi));
-        let dst = self
-            .memory
-            .read::<S>(dst_base.wrapping_add(self.cpu.regs.edi));
+    fn cmps_base<S: StringInt, const ADDR16: bool>(&mut self, src_base: u32, dst_base: u32) {
+        let si = if ADDR16 {
+            self.cpu.regs.get_si() as u32
+        } else {
+            self.cpu.regs.esi
+        };
+        let di = if ADDR16 {
+            self.cpu.regs.get_di() as u32
+        } else {
+            self.cpu.regs.edi
+        };
+        let src = self.memory.read::<S>(src_base.wrapping_add(si));
+        let dst = self.memory.read::<S>(dst_base.wrapping_add(di));
         let _ = sub::<S>(src, dst, &mut self.cpu.flags);
         let step = std::mem::size_of::<S>() as u32;
-        if self.cpu.flags.contains(Flags::DF) {
-            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_sub(step);
-            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_sub(step);
-        } else {
-            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_add(step);
-            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_add(step);
-        }
+        self.step_si::<ADDR16>(step);
+        self.step_di::<ADDR16>(step);
     }
 
     pub fn cmps32_base(&mut self, size: u32, src_base: u32) {
         let db = self.es_base();
         match size {
-            1 => self.cmps_base::<u8>(src_base, db),
-            2 => self.cmps_base::<u16>(src_base, db),
-            _ => self.cmps_base::<u32>(src_base, db),
+            1 => self.cmps_base::<u8, false>(src_base, db),
+            2 => self.cmps_base::<u16, false>(src_base, db),
+            _ => self.cmps_base::<u32, false>(src_base, db),
+        }
+    }
+
+    pub fn cmps16_base(&mut self, size: u32, src_base: u32, dst_base: u32) {
+        match size {
+            1 => self.cmps_base::<u8, true>(src_base, dst_base),
+            2 => self.cmps_base::<u16, true>(src_base, dst_base),
+            _ => self.cmps_base::<u32, true>(src_base, dst_base),
         }
     }
 
@@ -373,28 +468,38 @@ impl Context {
         self.cmps::<u32>(segment)
     }
 
-    fn movs_base<S: StringInt>(&mut self, src_base: u32, dst_base: u32) {
-        let val = self
-            .memory
-            .read::<S>(src_base.wrapping_add(self.cpu.regs.esi));
-        self.memory
-            .write::<S>(dst_base.wrapping_add(self.cpu.regs.edi), val);
-        let step = std::mem::size_of::<S>() as u32;
-        if self.cpu.flags.contains(Flags::DF) {
-            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_sub(step);
-            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_sub(step);
+    fn movs_base<S: StringInt, const ADDR16: bool>(&mut self, src_base: u32, dst_base: u32) {
+        let si = if ADDR16 {
+            self.cpu.regs.get_si() as u32
         } else {
-            self.cpu.regs.esi = self.cpu.regs.esi.wrapping_add(step);
-            self.cpu.regs.edi = self.cpu.regs.edi.wrapping_add(step);
-        }
+            self.cpu.regs.esi
+        };
+        let di = if ADDR16 {
+            self.cpu.regs.get_di() as u32
+        } else {
+            self.cpu.regs.edi
+        };
+        let val = self.memory.read::<S>(src_base.wrapping_add(si));
+        self.memory.write::<S>(dst_base.wrapping_add(di), val);
+        let step = std::mem::size_of::<S>() as u32;
+        self.step_si::<ADDR16>(step);
+        self.step_di::<ADDR16>(step);
     }
 
     pub fn movs32_base(&mut self, size: u32, src_base: u32) {
         let db = self.es_base();
         match size {
-            1 => self.movs_base::<u8>(src_base, db),
-            2 => self.movs_base::<u16>(src_base, db),
-            _ => self.movs_base::<u32>(src_base, db),
+            1 => self.movs_base::<u8, false>(src_base, db),
+            2 => self.movs_base::<u16, false>(src_base, db),
+            _ => self.movs_base::<u32, false>(src_base, db),
+        }
+    }
+
+    pub fn movs16_base(&mut self, size: u32, src_base: u32, dst_base: u32) {
+        match size {
+            1 => self.movs_base::<u8, true>(src_base, dst_base),
+            2 => self.movs_base::<u16, true>(src_base, dst_base),
+            _ => self.movs_base::<u32, true>(src_base, dst_base),
         }
     }
 
