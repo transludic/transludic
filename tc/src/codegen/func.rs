@@ -1093,8 +1093,9 @@ fn uses_fpu_state_image(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
 }
 
 fn is_fpu(instr: &iced_x86::Instruction) -> bool {
-    let n = mnemonic_name(instr.mnemonic());
-    n.starts_with('F') && !is_fpu_control(instr.mnemonic())
+    let m = instr.mnemonic();
+    // femms is 3DNow!'s emms (mmx.rs): an F name, but no x87 instruction.
+    mnemonic_name(m).starts_with('F') && !is_fpu_control(m) && m != Mnemonic::Femms
 }
 
 /// Where a direct call really goes once single-instruction jump thunks are followed.
@@ -3483,6 +3484,27 @@ mod returns_float_tests {
             returns_float(&blocks, &decode(&[0xdd, 0x20, 0xd9, 0x18])),
             0
         );
+    }
+
+    /// femms (0f 0e, AMD 3DNow!) is emms (0f 77) but for the registers' contents: not an x87
+    /// instruction that takes a call's result, whatever its name. After a call, each is looked
+    /// past: with fld1 (d9 e8) next, a push, the call returned no float; with fstp dword [eax]
+    /// next, it did.
+    #[test]
+    fn femms_is_looked_past_as_emms_is() {
+        let blocks = HashMap::default();
+        for op in [0x0e, 0x77] {
+            assert_eq!(
+                returns_float(&blocks, &decode(&[0x0f, op, 0xd9, 0xe8])),
+                0,
+                "0f {op:02x}"
+            );
+            assert_eq!(
+                returns_float(&blocks, &decode(&[0x0f, op, 0xd9, 0x18])),
+                1,
+                "0f {op:02x}"
+            );
+        }
     }
 }
 

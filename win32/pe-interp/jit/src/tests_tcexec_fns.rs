@@ -188,6 +188,15 @@ pub(crate) struct Fun {
     /// function's own address, the compiled function and the interpreter alike: tc's dispatch
     /// enters a function at any block (front::tcfn::lower's entries).
     pub enter: usize,
+    /// Overlapping blocks (deusex-web issue 2968): for each of these offsets into the body, one
+    /// more of tc's blocks, decoded from that byte (the middle of an instruction: a false
+    /// entry) to the end of the block the decode runs into.
+    pub overlap: Vec<u32>,
+    /// Code tc has no block for (deusex-web issue 2968): at each of these offsets into the
+    /// body the block before ends, where a jump table starts (tc gather/tables.rs), and no
+    /// block starts before the next branch target. A run that gets there leaves for the
+    /// interpreter (`leaves`).
+    pub cut: Vec<u32>,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -209,6 +218,8 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         writable: false,
         site: None,
         enter: 0,
+        overlap: Vec::new(),
+        cut: Vec::new(),
     }
 }
 
@@ -869,7 +880,25 @@ pub(crate) fn check_target(
         for (o, x) in b.iter().enumerate() {
             ctx.memory.write::<u8>(at + o as u32, *x);
         }
-        let blocks = blocks_of(&b, at, &targets);
+        let cut: Vec<u32> = f.cut.iter().map(|o| at + o).collect();
+        let mut blocks = blocks_of(&b, at, &[&targets[..], &cut[..]].concat());
+        assert!(
+            cut.iter().all(|c| blocks.iter().any(|(p, _)| p == c)),
+            "{}: a cut isn't at an instruction",
+            f.name
+        );
+        blocks.retain(|(p, _)| !cut.contains(p));
+        for &o in &f.overlap {
+            let mut late = blocks_of(&b[o as usize..], at + o, &[]);
+            late.truncate(1);
+            let end = late[0].1.last().unwrap().next_ip32();
+            assert!(
+                blocks.iter().all(|(p, _)| *p != at + o) && blocks.iter().any(|(p, _)| *p == end),
+                "{}: a block from byte {o} isn't an overlapping one",
+                f.name
+            );
+            blocks.extend(late);
+        }
         starts.push(blocks.iter().map(|(p, _)| *p).collect::<BTreeSet<u32>>());
         let mut jumps = std::collections::HashMap::new();
         if let Some((t, _)) = &f.table {
@@ -3418,18 +3447,8 @@ fn tc_jump_table() {
         Ok(())
     });
     let cases = vec![Fun {
-        name: "switch".into(),
-        body,
-        callees: Vec::new(),
         table: Some((TABLE, labels)),
-        leaves: false,
-        spin: None,
-        atomics: false,
-        notice: None,
-        count: None,
-        writable: false,
-        site: None,
-        enter: 0,
+        ..fun("switch", body, Vec::new())
     }];
     check("tc_jump_table", cases, 32);
 }
