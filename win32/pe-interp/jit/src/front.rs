@@ -3497,9 +3497,21 @@ impl Fe<'_> {
                 let d = vr(i.op0_register());
                 let (d0, d1) = (self.xget(d, 0), self.xget(d, 1));
                 let (s0, s1) = (get(self, 1, 0), get(self, 1, 1));
-                let lo = self.pack16(d0, d1);
-                let hi = self.pack16(s0, s1);
-                put(self, &[lo, hi]);
+                // tc: whole (ir::Op::Packed), as `packed`'s forms.
+                if self.f.tc {
+                    let of = self.emit(Op::Packed {
+                        op: Packed::PackSD,
+                        wide: false,
+                        a: [d0, d1, d0, d1],
+                        b: [s0, s1, s0, s1],
+                    });
+                    let hi = self.emit(Op::PackedLane { of, lane: 1 });
+                    put(self, &[of, hi]);
+                } else {
+                    let lo = self.pack16(d0, d1);
+                    let hi = self.pack16(s0, s1);
+                    put(self, &[lo, hi]);
+                }
             }
             // The XMM form: d's four dwords, then the source's (runtime ops/mmx.rs packssdw).
             // tc only.
@@ -3507,13 +3519,27 @@ impl Fe<'_> {
                 let d = vr(i.op0_register());
                 let dl: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
                 let sl: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
-                let w = [
-                    self.pack16(dl[0], dl[1]),
-                    self.pack16(dl[2], dl[3]),
-                    self.pack16(sl[0], sl[1]),
-                    self.pack16(sl[2], sl[3]),
-                ];
-                put(self, &w);
+                if self.f.tc {
+                    let of = self.emit(Op::Packed {
+                        op: Packed::PackSD,
+                        wide: true,
+                        a: [dl[0], dl[1], dl[2], dl[3]],
+                        b: [sl[0], sl[1], sl[2], sl[3]],
+                    });
+                    let mut r = vec![of];
+                    for lane in 1..4 {
+                        r.push(self.emit(Op::PackedLane { of, lane }));
+                    }
+                    put(self, &r);
+                } else {
+                    let w = [
+                        self.pack16(dl[0], dl[1]),
+                        self.pack16(dl[2], dl[3]),
+                        self.pack16(sl[0], sl[1]),
+                        self.pack16(sl[2], sl[3]),
+                    ];
+                    put(self, &w);
+                }
             }
             Cvttps2pi_mm_xmmm64 | Cvtps2pi_mm_xmmm64 => {
                 let near = i.code() == Cvtps2pi_mm_xmmm64;
@@ -3768,8 +3794,30 @@ impl Fe<'_> {
                 Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
                 Psllq_mm_mmm64 | Psllq_xmm_xmmm128 => Some(Packed::ShlQ),
                 Psrlq_mm_mmm64 | Psrlq_xmm_xmmm128 => Some(Packed::ShrQ),
+                // The word, dword and qword forms that are shifts and masks on the lanes
+                // below: whole, a chain of them with the forms above and `packed_moves`'s
+                // stays in a vector register.
+                Paddw_mm_mmm64 | Paddw_xmm_xmmm128 => Some(Packed::AddW),
+                Psubw_mm_mmm64 | Psubw_xmm_xmmm128 => Some(Packed::SubW),
+                Paddsw_mm_mmm64 | Paddsw_xmm_xmmm128 => Some(Packed::AddSW),
+                Psubsw_mm_mmm64 | Psubsw_xmm_xmmm128 => Some(Packed::SubSW),
+                Psubusw_mm_mmm64 | Psubusw_xmm_xmmm128 => Some(Packed::SubUW),
+                Pmaxsw_mm_mmm64 | Pmaxsw_xmm_xmmm128 => Some(Packed::MaxSW),
+                Pminsw_mm_mmm64 | Pminsw_xmm_xmmm128 => Some(Packed::MinSW),
+                Psllw_mm_mmm64 | Psllw_xmm_xmmm128 => Some(Packed::ShlW),
+                Psrlw_mm_mmm64 | Psrlw_xmm_xmmm128 => Some(Packed::ShrW),
+                Psraw_mm_mmm64 | Psraw_xmm_xmmm128 => Some(Packed::SarW),
+                Pslld_mm_mmm64 | Pslld_xmm_xmmm128 => Some(Packed::ShlD),
+                Psrld_mm_mmm64 | Psrld_xmm_xmmm128 => Some(Packed::ShrD),
+                Psrad_mm_mmm64 | Psrad_xmm_xmmm128 => Some(Packed::SarD),
+                Pcmpeqd_mm_mmm64 | Pcmpeqd_xmm_xmmm128 => Some(Packed::EqD),
+                Pcmpgtd_mm_mmm64 | Pcmpgtd_xmm_xmmm128 => Some(Packed::GtD),
+                Paddq_mm_mmm64 | Paddq_xmm_xmmm128 => Some(Packed::AddQ),
+                Psubq_mm_mmm64 | Psubq_xmm_xmmm128 => Some(Packed::SubQ),
                 _ => None,
             };
+            // A register with itself: on the lanes whatever is a constant or the register
+            // there (pxor, psubw, pcmpeqd, pand ..).
             let op = op.filter(|o| {
                 d != s
                     || matches!(
@@ -3779,6 +3827,15 @@ impl Fe<'_> {
                             | Packed::MulHUW
                             | Packed::ShlQ
                             | Packed::ShrQ
+                            | Packed::AddW
+                            | Packed::AddSW
+                            | Packed::ShlW
+                            | Packed::ShrW
+                            | Packed::SarW
+                            | Packed::ShlD
+                            | Packed::ShrD
+                            | Packed::SarD
+                            | Packed::AddQ
                     )
             });
             if let Some(op) = op {
@@ -3916,6 +3973,13 @@ impl Fe<'_> {
                 if k > 15 && op != Bin::ShrS {
                     let z = self.c(0);
                     vec![z; n]
+                } else if self.f.tc && k != 0 {
+                    let whole = match op {
+                        Bin::Shl => Packed::ShlW,
+                        Bin::ShrU => Packed::ShrW,
+                        _ => Packed::SarW,
+                    };
+                    self.packed_by(whole, d, k.min(15))
                 } else {
                     let kv = self.c(k.min(15));
                     d.iter().map(|&x| self.wshift(op, x, kv)).collect()
@@ -4001,6 +4065,11 @@ impl Fe<'_> {
             Psllq_mm_imm8 | Psllq_xmm_imm8 | Psrlq_mm_imm8 | Psrlq_xmm_imm8 => {
                 let k = i.immediate8() as u32;
                 let left = matches!(c, Psllq_mm_imm8 | Psllq_xmm_imm8);
+                // tc: whole, but for the counts that only move or clear lanes.
+                if self.f.tc && !matches!(k, 0 | 32 | 64..) {
+                    let whole = if left { Packed::ShlQ } else { Packed::ShrQ };
+                    return self.packed_by(whole, d, k);
+                }
                 let mut r = Vec::with_capacity(n);
                 for q in 0..n / 2 {
                     let (lo, hi) = (d[2 * q], d[2 * q + 1]);
@@ -4075,6 +4144,13 @@ impl Fe<'_> {
                 if k > 31 {
                     let z = self.c(0);
                     vec![z; n]
+                } else if self.f.tc && k != 0 {
+                    let whole = match op {
+                        Bin::Shl => Packed::ShlD,
+                        Bin::ShrU => Packed::ShrD,
+                        _ => Packed::SarD,
+                    };
+                    self.packed_by(whole, d, k)
                 } else {
                     d.iter().map(|&x| self.binc(op, x, k)).collect()
                 }
@@ -4111,6 +4187,24 @@ impl Fe<'_> {
         }
     }
 
+    /// tc: a shift of ir::Packed (ShlW .. SarD, ShlQ, ShrQ) of the lanes `d` by the count `k`
+    /// of an immediate form, which the caller has brought into the form's range.
+    fn packed_by(&mut self, op: Packed, d: &[V], k: u32) -> Vec<V> {
+        let n = d.len();
+        let (kv, z) = (self.c(k), self.c(0));
+        let of = self.emit(Op::Packed {
+            op,
+            wide: n == 4,
+            a: [d[0], d[1], d[n - 2], d[n - 1]],
+            b: [kv, z, z, z],
+        });
+        let mut r = vec![of];
+        for lane in 1..n as u8 {
+            r.push(self.emit(Op::PackedLane { of, lane }));
+        }
+        r
+    }
+
     /// `packed`'s lane moves (unpacks, shufps) and single arithmetic.
     fn packed_moves(
         &mut self,
@@ -4139,8 +4233,9 @@ impl Fe<'_> {
             r
         };
         // tc: one shuffle of the two registers (ir::Packed::UnpackB, UnpackW). The MMX low
-        // forms' 32-bit memory source stays on the lanes.
-        if self.f.tc && s.len() == n {
+        // forms read 32 bits of their source, register or memory: its upper lane, which the
+        // low shuffle doesn't select, is given as 0, and a memory source's load stays 32 bits.
+        if self.f.tc {
             let op = match c {
                 Punpcklbw_mm_mmm32 | Punpcklbw_xmm_xmmm128 => Some(Packed::UnpackB(false)),
                 Punpckhbw_mm_mmm64 | Punpckhbw_xmm_xmmm128 => Some(Packed::UnpackB(true)),
@@ -4149,7 +4244,19 @@ impl Fe<'_> {
                 _ => None,
             };
             if let Some(op) = op {
-                return pk(self, op);
+                if s.len() == n {
+                    return pk(self, op);
+                }
+                if let (2, &[low], Packed::UnpackB(false) | Packed::UnpackW(false)) = (n, s, op) {
+                    let z = self.c(0);
+                    let of = self.emit(Op::Packed {
+                        op,
+                        wide: false,
+                        a: [d[0], d[1], d[0], d[1]],
+                        b: [low, z, low, z],
+                    });
+                    return vec![of, self.emit(Op::PackedLane { of, lane: 1 })];
+                }
             }
         }
         match c {

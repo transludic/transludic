@@ -323,6 +323,23 @@ struct Input {
     g: [u32; 4],
 }
 
+impl Input {
+    /// Into the registers and the memory operand at esi + MEM.
+    fn set(&self, ctx: &mut runtime::Context) {
+        let i = self;
+        ctx.cpu64.xmm[..4].copy_from_slice(&i.x);
+        let m = &mut ctx.cpu.mmx;
+        (m.mm0, m.mm1, m.mm2, m.mm3) = (i.mm[0], i.mm[1], i.mm[2], i.mm[3]);
+        let r = &mut ctx.cpu.regs;
+        (r.eax, r.ecx, r.edx, r.ebx) = (i.g[0], i.g[1], i.g[2], i.g[3]);
+        let at = r.esi + MEM as u32;
+        for b in 0..4 {
+            ctx.memory
+                .write::<u32>(at + 4 * b, (i.m >> (32 * b)) as u32);
+        }
+    }
+}
+
 fn input(k: usize) -> Input {
     let mut r = 0x5eed ^ (k as u64) << 20;
     // One kind for the operands of a run mostly (a NaN beside a NaN), else a kind each.
@@ -334,6 +351,28 @@ fn input(k: usize) -> Input {
     let x = std::array::from_fn(|_| q(&mut r));
     let m = q(&mut r);
     let mm = std::array::from_fn(|_| q(&mut r) as u64);
+    let g = std::array::from_fn(|_| mix(&mut r) as u32);
+    Input { x, m, mm, g }
+}
+
+/// Run k's inputs for a shift by a count in a register or in memory: each count of `COUNTS`
+/// in turn as the source (xmm1, mm1, memory), and on odd runs in xmm3 and mm3, which shift
+/// themselves; words, bytes or random bits to shift everywhere else.
+fn shift_input(k: usize) -> Input {
+    let mut r = 0x51f7 ^ (k as u64) << 20;
+    let count = COUNTS[k % 14];
+    let own = COUNTS[k / 2 % 14];
+    let data = |r: &mut u64| quad(r, [4, 5, 7][k / 14 % 3]);
+    let wide = |r: &mut u64, c: u64| c as u128 | (mix(r) as u128) << 64;
+    let x3 = if k % 2 == 1 {
+        wide(&mut r, own)
+    } else {
+        data(&mut r)
+    };
+    let x = [data(&mut r), wide(&mut r, count), data(&mut r), x3];
+    let m = wide(&mut r, count);
+    let third = if k % 2 == 1 { own } else { data(&mut r) as u64 };
+    let mm = [data(&mut r) as u64, count, data(&mut r) as u64, third];
     let g = std::array::from_fn(|_| mix(&mut r) as u32);
     Input { x, m, mm, g }
 }
@@ -385,9 +424,8 @@ struct Want {
 }
 
 impl Want {
-    /// The three results the host gives for run k, against the compiled run's end.
-    fn check(&self, k: usize, c: &Out) -> Vec<String> {
-        let i = input(k);
+    /// The three results the host gives for a run's inputs, against the compiled run's end.
+    fn check(&self, i: &Input, c: &Out) -> Vec<String> {
         let f = &self.form;
         // A general register source: ecx, or ebx in the (3, 3) run (the compiled run's g[1],
         // g[3]).
@@ -453,6 +491,11 @@ impl Want {
 
 /// Each form (with each of its immediates) over `runs` inputs.
 fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
+    native_with(name, forms, runs, input)
+}
+
+/// `native` with run k's inputs from `inp`.
+fn native_with(name: &str, forms: &[(Code, &[u8])], runs: usize, inp: fn(usize) -> Input) {
     let mut page = Page::new();
     let mut want: HashMap<String, Want> = HashMap::new();
     let mut cases = Vec::new();
@@ -470,21 +513,9 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
             want.insert(f.label(), Want { form: f, reg, mem });
         }
     }
-    let prep = |k: usize, ctx: &mut runtime::Context| {
-        let i = input(k);
-        ctx.cpu64.xmm[..4].copy_from_slice(&i.x);
-        let m = &mut ctx.cpu.mmx;
-        (m.mm0, m.mm1, m.mm2, m.mm3) = (i.mm[0], i.mm[1], i.mm[2], i.mm[3]);
-        let r = &mut ctx.cpu.regs;
-        (r.eax, r.ecx, r.edx, r.ebx) = (i.g[0], i.g[1], i.g[2], i.g[3]);
-        let at = r.esi + MEM as u32;
-        for b in 0..4 {
-            ctx.memory
-                .write::<u32>(at + 4 * b, (i.m >> (32 * b)) as u32);
-        }
-    };
+    let prep = |k: usize, ctx: &mut runtime::Context| inp(k).set(ctx);
     let oracle = |n: &str, k: usize, c: &Out, _: &Out| match want.get(n) {
-        Some(w) => w.check(k, c),
+        Some(w) => w.check(&inp(k), c),
         None => vec![format!("no form {n}")],
     };
     // The harness's code window holds a limited number of functions.
@@ -669,6 +700,233 @@ fn tc_native_packed() {
     v.push((Pinsrw_mm_r32m16_imm8, &[0, 1, 2, 3, 6]));
     v.push((Pinsrw_xmm_r32m16_imm8, &[0, 3, 5, 7, 14]));
     native("tc_native_packed", &v, 400);
+}
+
+/// The word, dword and qword forms that tc keeps whole (ir::Packed::AddW .. SubQ with those of
+/// `tc_native_packed`), the dword unpacks between them, and every shift by an immediate: 0, in
+/// range, the last count in range, the first past it and beyond.
+#[test]
+fn tc_native_packed_words() {
+    let mut v: Vec<(Code, &[u8])> = Vec::new();
+    for c in [
+        Paddw_mm_mmm64,
+        Paddw_xmm_xmmm128,
+        Psubw_mm_mmm64,
+        Psubw_xmm_xmmm128,
+        Paddsw_mm_mmm64,
+        Paddsw_xmm_xmmm128,
+        Psubsw_mm_mmm64,
+        Psubsw_xmm_xmmm128,
+        Psubusw_mm_mmm64,
+        Psubusw_xmm_xmmm128,
+        Packssdw_mm_mmm64,
+        Packssdw_xmm_xmmm128,
+        Punpckldq_mm_mmm32,
+        Punpckldq_xmm_xmmm128,
+        Punpckhdq_mm_mmm64,
+        Punpckhdq_xmm_xmmm128,
+        Punpcklbw_mm_mmm32,
+        Punpcklwd_mm_mmm32,
+        Punpckhbw_mm_mmm64,
+        Punpckhwd_mm_mmm64,
+        Pmullw_mm_mmm64,
+        Pmullw_xmm_xmmm128,
+        Pmulhw_mm_mmm64,
+        Pmulhuw_mm_mmm64,
+        Paddd_mm_mmm64,
+        Psubd_mm_mmm64,
+    ] {
+        v.push((c, &[]));
+    }
+    const BY: &[u8] = &[0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 255];
+    for c in [
+        Psllw_mm_imm8,
+        Psllw_xmm_imm8,
+        Psrlw_mm_imm8,
+        Psrlw_xmm_imm8,
+        Psraw_mm_imm8,
+        Psraw_xmm_imm8,
+        Pslld_mm_imm8,
+        Pslld_xmm_imm8,
+        Psrld_mm_imm8,
+        Psrld_xmm_imm8,
+        Psrad_mm_imm8,
+        Psrad_xmm_imm8,
+        Psllq_mm_imm8,
+        Psllq_xmm_imm8,
+        Psrlq_mm_imm8,
+        Psrlq_xmm_imm8,
+    ] {
+        v.push((c, BY));
+    }
+    native("tc_native_packed_words", &v, 160);
+}
+
+/// Every shift by a count in a register or in memory, each count of `COUNTS` (0, in range,
+/// the last in range, the first past it, 64 and more, a low dword in range below a non-zero
+/// high one) against words, bytes and random bits (`shift_input`).
+#[test]
+fn tc_native_shift_counts() {
+    let v: Vec<(Code, &[u8])> = [
+        Psllw_mm_mmm64,
+        Psllw_xmm_xmmm128,
+        Psrlw_mm_mmm64,
+        Psrlw_xmm_xmmm128,
+        Psraw_mm_mmm64,
+        Psraw_xmm_xmmm128,
+        Pslld_mm_mmm64,
+        Pslld_xmm_xmmm128,
+        Psrld_mm_mmm64,
+        Psrld_xmm_xmmm128,
+        Psrad_mm_mmm64,
+        Psrad_xmm_xmmm128,
+        Psllq_mm_mmm64,
+        Psllq_xmm_xmmm128,
+        Psrlq_mm_mmm64,
+        Psrlq_xmm_xmmm128,
+    ]
+    .into_iter()
+    .map(|c| (c, &[][..]))
+    .collect();
+    native_with("tc_native_shift_counts", &v, 420, shift_input);
+}
+
+/// A chain of the word, dword and qword forms (a pixel blend and a colour row: unpack,
+/// multiply, add, shift, pack) is one vector operation each in tc's module, and no word is
+/// cut out of a dword lane with a shift or a mask between them. Its values against the
+/// interpreter's, on `input`'s and on `shift_input`'s (mm1 a count).
+#[test]
+fn tc_packed_words_whole() {
+    let chain = || {
+        case("", |a| -> Result<(), IcedError> {
+            a.movq(mm0, qword_ptr(esi + MEM))?;
+            a.punpcklbw(mm0, mm1)?;
+            a.pmullw(mm0, mm2)?;
+            a.punpcklwd(mm0, dword_ptr(esi + MEM + 4))?;
+            a.paddw(mm0, mm3)?;
+            a.psrlw(mm0, 8)?;
+            a.psubw(mm0, mm2)?;
+            a.paddsw(mm0, mm3)?;
+            a.psubsw(mm0, mm2)?;
+            a.psubusw(mm0, mm1)?;
+            a.pmaxsw(mm0, mm2)?;
+            a.pminsw(mm0, mm3)?;
+            a.psllw(mm0, mm1)?;
+            a.psraw(mm0, 3)?;
+            a.pmaddwd(mm0, mm2)?;
+            a.psrad(mm0, 3)?;
+            a.pslld(mm0, 1)?;
+            a.psrld(mm0, mm1)?;
+            a.packssdw(mm0, mm3)?;
+            a.pcmpgtd(mm0, mm2)?;
+            a.pcmpeqd(mm0, mm3)?;
+            a.paddq(mm0, mm1)?;
+            a.psubq(mm0, mm2)?;
+            a.psllq(mm0, 5)?;
+            a.psrlq(mm0, 3)?;
+            a.packuswb(mm0, mm1)?;
+            a.movq(qword_ptr(esi + MEM + 8), mm0)?;
+            a.ret()
+        })
+        .1
+    };
+    let whole = [
+        "shufflevector <8 x i8>",
+        "shufflevector <4 x i16>",
+        "mul <4 x i16>",
+        "add <4 x i16>",
+        "lshr <4 x i16>",
+        "sub <4 x i16>",
+        "@llvm.sadd.sat.v4i16(",
+        "@llvm.ssub.sat.v4i16(",
+        "@llvm.usub.sat.v4i16(",
+        "@llvm.smax.v4i16(",
+        "@llvm.smin.v4i16(",
+        "shl <4 x i16>",
+        "ashr <4 x i16>",
+        "ashr <2 x i32>",
+        "shl <2 x i32>",
+        "lshr <2 x i32>",
+        "@llvm.smin.v4i32(",
+        "icmp sgt <2 x i32>",
+        "icmp eq <2 x i32>",
+        "add <1 x i64>",
+        "sub <1 x i64>",
+        "shl <1 x i64>",
+        "lshr <1 x i64>",
+    ];
+    for (name, inp) in [
+        ("tc_packed_words_whole", input as fn(usize) -> Input),
+        ("tc_packed_words_whole_counts", shift_input),
+    ] {
+        let prep = |k: usize, ctx: &mut runtime::Context| inp(k).set(ctx);
+        crate::tests_tcexec_fns::check_ir(
+            name,
+            vec![fun("chain", chain(), Vec::new())],
+            200,
+            &Hooks {
+                prep: &prep,
+                oracle: &|_, _, _, _| Vec::new(),
+            },
+            false,
+            |ll| {
+                let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
+                let code = code.join("\n");
+                for w in whole {
+                    assert!(code.contains(w), "no {w} in:\n{code}");
+                }
+                // A word taken out of a lane, or put into one.
+                for l in code.lines() {
+                    let lane = [" = lshr i32 ", " = shl i32 ", " = ashr i32 "]
+                        .iter()
+                        .any(|o| l.contains(o))
+                        || l.contains(" = and i32 ") && l.ends_with(", 65535");
+                    assert!(!lane, "on the lanes: {l}\n{code}");
+                }
+            },
+        );
+    }
+}
+
+/// The browser JIT's wasm back end has no `ir::Op::Packed` (wasm.rs: tc only, it panics on
+/// one). The word, dword and qword forms tc keeps whole stay on the lanes in a JIT region, or
+/// fall back, and give the interpreter's results there.
+#[test]
+fn jit_packed_words_stay_on_the_lanes() {
+    crate::tests_exec::check(
+        vec![case("mmx words", |a| {
+            a.movq(mm0, qword_ptr(esi))?;
+            a.punpcklbw(mm0, mm1)?;
+            a.pmullw(mm0, mm2)?;
+            a.punpcklwd(mm0, dword_ptr(esi + 4))?;
+            a.paddw(mm0, mm3)?;
+            a.psrlw(mm0, 8)?;
+            a.psubw(mm0, mm2)?;
+            a.paddsw(mm0, mm3)?;
+            a.psubsw(mm0, mm2)?;
+            a.psubusw(mm0, mm1)?;
+            a.pmaxsw(mm0, mm2)?;
+            a.pminsw(mm0, mm3)?;
+            a.psllw(mm0, mm1)?;
+            a.psraw(mm0, 3)?;
+            a.pmaddwd(mm0, mm2)?;
+            a.psrad(mm0, 3)?;
+            a.pslld(mm0, 1)?;
+            a.psrld(mm0, mm1)?;
+            a.packssdw(mm0, mm3)?;
+            a.pcmpgtd(mm0, mm2)?;
+            a.pcmpeqd(mm0, mm3)?;
+            a.paddq(mm0, mm1)?;
+            a.psubq(mm0, mm2)?;
+            a.psllq(mm0, 5)?;
+            a.psrlq(mm0, 3)?;
+            a.packuswb(mm0, mm1)?;
+            a.movq(qword_ptr(edi + 8), mm0)?;
+            a.movd(eax, mm0)?;
+            a.ret()
+        })],
+        false,
+    );
 }
 
 /// Every SSE, SSE2, SSE3, MMX and x87 form a 32-bit program can hold is lowered (ticket 2421's

@@ -3166,11 +3166,14 @@ fn packed(
     let (m, e) = match op {
         AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
         | CvtPs2Dq(_) => (n, "float"),
-        And | Or | Xor | AndN | AddD | SubD => (n, "i32"),
-        ShlQ | ShrQ => (n / 2, "i64"),
+        And | Or | Xor | AndN | AddD | SubD | ShlD | ShrD | SarD | PackSD | EqD | GtD => (n, "i32"),
+        ShlQ | ShrQ | AddQ | SubQ => (n / 2, "i64"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
-        | MulHUW => (2 * n, "i16"),
-        _ => (4 * n, "i8"),
+        | MulHUW | AddW | SubW | AddSW | SubSW | SubUW | MaxSW | MinSW | ShlW | ShrW | SarW => {
+            (2 * n, "i16")
+        }
+        AddB | SubB | AddSB | SubSB | AddUB | SubUB | AvgB | MinUB | MaxUB | EqB | GtB
+        | UnpackB(_) | SadB => (4 * n, "i8"),
     };
     let t = format!("<{m} x {e}>");
     for (name, x) in [("a", a), ("b", b)] {
@@ -3309,18 +3312,62 @@ fn packed(
                 "  {me}n = xor {t} {p}, {ones}\n  {me}r = and {t} {me}n, {q}"
             );
         }
-        AddB | SubB => {
-            let o = if op == AddB { "add" } else { "sub" };
+        AddB | SubB | AddW | SubW | AddQ | SubQ => {
+            let o = if matches!(op, AddB | AddW | AddQ) {
+                "add"
+            } else {
+                "sub"
+            };
             let _ = writeln!(s, "  {me}r = {o} {t} {p}, {q}");
         }
-        AddSB | SubSB | AddUB | SubUB | AddUW | MinUB | MaxUB => {
+        // The count is b's low qword, whole: one out of range gives what the instruction
+        // does, where LLVM's shift would be poison (which the select discards).
+        ShlW | ShrW | SarW | ShlD | ShrD | SarD => {
+            let bits = if e == "i16" { 16 } else { 32 };
+            let qv = format!("<{} x i64>", n / 2);
+            let _ = writeln!(
+                s,
+                "  {me}cq = bitcast {dv} {me}b{} to {qv}\n  {me}count = extractelement {qv} {me}cq, i32 0\n  {me}ok = icmp ult i64 {me}count, {bits}",
+                n - 1
+            );
+            let splat_count = |s: &mut String, c: &str| {
+                let _ = writeln!(
+                    s,
+                    "  {me}ct = trunc i64 {c} to {e}\n  {me}ci = insertelement {t} poison, {e} {me}ct, i32 0\n  {me}counts = shufflevector {t} {me}ci, {t} poison, <{m} x i32> zeroinitializer"
+                );
+            };
+            if matches!(op, SarW | SarD) {
+                let _ = writeln!(
+                    s,
+                    "  {me}cl = select i1 {me}ok, i64 {me}count, i64 {}",
+                    bits - 1
+                );
+                splat_count(s, &format!("{me}cl"));
+                let _ = writeln!(s, "  {me}r = ashr {t} {p}, {me}counts");
+            } else {
+                let shift = if matches!(op, ShlW | ShlD) {
+                    "shl"
+                } else {
+                    "lshr"
+                };
+                splat_count(s, &format!("{me}count"));
+                let _ = writeln!(
+                    s,
+                    "  {me}shift = {shift} {t} {p}, {me}counts\n  {me}r = select i1 {me}ok, {t} {me}shift, {t} zeroinitializer"
+                );
+            }
+        }
+        AddSB | SubSB | AddUB | SubUB | AddUW | MinUB | MaxUB | AddSW | SubSW | SubUW | MaxSW
+        | MinSW => {
             let f = match op {
-                AddSB => "sadd.sat",
-                SubSB => "ssub.sat",
+                AddSB | AddSW => "sadd.sat",
+                SubSB | SubSW => "ssub.sat",
                 AddUB | AddUW => "uadd.sat",
-                SubUB => "usub.sat",
+                SubUB | SubUW => "usub.sat",
                 MinUB => "umin",
-                _ => "umax",
+                MaxUB => "umax",
+                MaxSW => "smax",
+                _ => "smin",
             };
             let _ = writeln!(s, "  {me}r = call {t} @llvm.{f}.v{m}{e}({t} {p}, {t} {q})");
         }
@@ -3333,23 +3380,32 @@ fn packed(
                 "  {me}wa = zext {t} {p} to {w}\n  {me}wb = zext {t} {q} to {w}\n  {me}ws = add {w} {me}wa, {me}wb\n  {me}w1 = add {w} {me}ws, {one}\n  {me}wr = lshr {w} {me}w1, {one}\n  {me}r = trunc {w} {me}wr to {t}"
             );
         }
-        EqB | EqW | GtB | GtW => {
-            let c = if matches!(op, EqB | EqW) { "eq" } else { "sgt" };
+        EqB | EqW | EqD | GtB | GtW | GtD => {
+            let c = if matches!(op, EqB | EqW | EqD) {
+                "eq"
+            } else {
+                "sgt"
+            };
             let _ = writeln!(
                 s,
                 "  {me}c = icmp {c} {t} {p}, {q}\n  {me}r = sext <{m} x i1> {me}c to {t}"
             );
         }
-        PackSS | PackUS => {
-            let (lo, hi) = if op == PackSS { (-128, 127) } else { (0, 255) };
-            let w = format!("<{} x i16>", 2 * m);
-            let (lo, hi) = (splat(2 * m, "i16", lo), splat(2 * m, "i16", hi));
-            rt = format!("<{} x i8>", 2 * m);
+        PackSS | PackUS | PackSD => {
+            // Both operands' lanes in one vector, clamped, then each lane's low half.
+            let (lo, hi, half) = match op {
+                PackSS => (-128, 127, "i8"),
+                PackUS => (0, 255, "i8"),
+                _ => (-0x8000, 0x7fff, "i16"),
+            };
+            let w = format!("<{} x {e}>", 2 * m);
+            let (lo, hi) = (splat(2 * m, e, lo), splat(2 * m, e, hi));
+            rt = format!("<{} x {half}>", 2 * m);
             let all = mask(2 * m, &|i| i);
             let k = 2 * m;
             let _ = writeln!(
                 s,
-                "  {me}w = shufflevector {t} {p}, {t} {q}, {all}\n  {me}x = call {w} @llvm.smin.v{k}i16({w} {me}w, {w} {hi})\n  {me}y = call {w} @llvm.smax.v{k}i16({w} {me}x, {w} {lo})\n  {me}r = trunc {w} {me}y to {rt}"
+                "  {me}w = shufflevector {t} {p}, {t} {q}, {all}\n  {me}x = call {w} @llvm.smin.v{k}{e}({w} {me}w, {w} {hi})\n  {me}y = call {w} @llvm.smax.v{k}{e}({w} {me}x, {w} {lo})\n  {me}r = trunc {w} {me}y to {rt}"
             );
         }
         MaddW => {
@@ -4030,6 +4086,25 @@ fn module_tc_inner(
     ] {
         if s.contains(&format!("@{name}(")) {
             s += &format!("declare {sig}\n");
+        }
+    }
+    // `packed`'s word and dword forms (HEADER declares the byte ones).
+    for (f, lanes) in [
+        ("sadd.sat", "i16"),
+        ("ssub.sat", "i16"),
+        ("usub.sat", "i16"),
+        ("smax", "i16"),
+        ("smin", "i16"),
+        ("smax", "i32"),
+        ("smin", "i32"),
+    ] {
+        for k in [4, 8] {
+            // v8i16's smax and smin are HEADER's.
+            let name = format!("@llvm.{f}.v{k}{lanes}(");
+            if s.contains(&name) && !HEADER.contains(&name) {
+                let t = format!("<{k} x {lanes}>");
+                s += &format!("declare {t} {name}{t}, {t})\n");
+            }
         }
     }
     if s.contains("@llvm.sqrt.v4f32(") {
