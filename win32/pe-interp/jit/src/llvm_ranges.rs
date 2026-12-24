@@ -52,6 +52,39 @@ ok:
   ret void
 }";
 
+/// What a flat address widens: a value, or the 32-bit sum of it and a
+/// second one shifted left (an index and its scale).
+pub(super) type Root = (V, Option<(V, u32)>);
+
+/// A guest address as a root and a constant, modulo 2^32. The constant
+/// includes those under either operand of the outermost sum, where
+/// `[base + index * scale + c]` keeps its own: (base + c) + index * scale.
+/// The index is named by its operand and shift: each instruction scales
+/// it anew, and their roots are one.
+pub(super) fn root_offset(ops: &[Op], addr: V) -> (Root, i32) {
+    let (v, c) = base_offset(ops, addr);
+    let Op::Bin(Bin::Add, l, r) = ops[v as usize] else {
+        return ((v, None), c);
+    };
+    let ((l, cl), (r, cr)) = (base_offset(ops, l), base_offset(ops, r));
+    let scaled = |v: V| match ops[v as usize] {
+        Op::Bin(Bin::Shl, x, n) => match ops[n as usize] {
+            Op::Const(n @ 1..=3) => Some((x, n)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let constant = |v: V| matches!(ops[v as usize], Op::Const(_));
+    if constant(l) || constant(r) {
+        return ((v, None), c);
+    }
+    let c = c.wrapping_add(cl).wrapping_add(cr);
+    match (scaled(l), scaled(r)) {
+        (Some(index), None) => ((r, Some(index)), c),
+        (_, index) => ((l, Some(index.unwrap_or((r, 0)))), c),
+    }
+}
+
 /// Which of a block's addresses can't be flat.
 #[derive(Default)]
 pub(super) struct Kept {
@@ -2778,21 +2811,24 @@ impl Lx<'_> {
     /// Addresses::Flat adds outside the 32-bit sum, if it takes that form.
     /// (`kept` is of the block being emitted. A callback's latch emitted in
     /// its caller's block names every op.)
-    fn flat(&self, addr: V, below: i32) -> Option<(V, i32)> {
+    fn flat(&self, addr: V, below: i32) -> Option<(Root, i32)> {
         if self.addresses == Addresses::Wrapping {
             return None;
         }
         let ops = &self.r.blocks[self.bi].ops;
-        let (root, c) = base_offset(ops, addr);
+        let (root, c) = root_offset(ops, addr);
         // The address itself exists here; what it was computed from need
         // not, past the end of an x87 window's own function.
-        let i = root as usize;
-        let named = matches!(ops[i], Op::Param(_))
-            || self.fast.contains(&i)
-            || !self.kept.windows.iter().any(|w| w.contains(&i));
+        let named = |v: V| {
+            let i = v as usize;
+            matches!(ops[i], Op::Param(_))
+                || self.fast.contains(&i)
+                || !self.kept.windows.iter().any(|w| w.contains(&i))
+        };
         let c = c.wrapping_add(below);
-        let flat = !matches!(ops[i], Op::Const(_))
-            && named
+        let flat = !matches!(ops[root.0 as usize], Op::Const(_))
+            && named(root.0)
+            && root.1.is_none_or(|(x, _)| named(x))
             && c != 0
             && (-FLAT_MAX..=FLAT_MAX).contains(&c);
         flat.then_some((root, c))
@@ -2805,7 +2841,16 @@ impl Lx<'_> {
     fn plain_ptr(&mut self, addr: V, below: i32, exact: &str, names: [&str; 3]) -> String {
         let [me, index, ptr] = names;
         if let Some((root, c)) = self.flat(addr, below) {
-            let base = self.val(root);
+            let mut base = self.val(root.0);
+            if let Some((x, shift)) = root.1 {
+                let mut other = self.val(x);
+                if shift != 0 {
+                    let _ = writeln!(self.body, "  {me}{index}s = shl i32 {other}, {shift}");
+                    other = format!("{me}{index}s");
+                }
+                let _ = writeln!(self.body, "  {me}{index}r = add i32 {base}, {other}");
+                base = format!("{me}{index}r");
+            }
             self.flat_ptr(&base, c, exact, names);
         } else {
             let _ = writeln!(
@@ -2862,8 +2907,9 @@ impl Lx<'_> {
     /// 0 < |c| <= FLAT_MAX is `%mem + zext(r) + c`, which a host addressing
     /// mode holds: the wrapping form costs an instruction to form r + c
     /// first. A field or stack slot is then one expression in every block
-    /// that has the same r. (An address with an index register is one 32-bit
-    /// sum, its constant included.)
+    /// that has the same r. r is a value or the 32-bit sum of two
+    /// (root_offset: a base and a scaled index, whose sum can wrap and so
+    /// stays 32-bit; several fields then share it).
     ///
     /// The two forms differ only where r + c leaves the 32-bit range: the
     /// wrapping form then touches the other end of the guest (its first

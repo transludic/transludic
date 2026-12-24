@@ -210,9 +210,12 @@ fn constant_and_indexed_addresses() {
         BOTH,
         Addresses::Flat,
         |ll| {
-            // Nor does the constant leave a sum with an index.
+            // Only esi + edi*4 + 12, on the 32-bit sum of base and index.
             let main = ll.split("\n}\n").next().unwrap();
-            assert!(!main.contains("flat"), "{main}");
+            assert_eq!(main.matches("flat = getelementptr").count(), 1, "{main}");
+            assert_eq!(flat(main, 12), 1, "{main}");
+            assert!(main.contains("as = shl i32 %b0_p5, 2\n"), "{main}");
+            assert!(main.contains("ar = add i32 %b0_p4, %b0_v"), "{main}");
         },
     );
 }
@@ -327,7 +330,7 @@ fn wide_accesses_are_flat() {
             a.movdqu(xmm1, xmmword_ptr(esi + 16))?;
             a.movdqu(xmmword_ptr(esi - 48), xmm1)?;
             a.movdqu(xmm2, xmmword_ptr(esi))?;
-            a.movdqu(xmmword_ptr(esi + 64), xmm2)?;
+            a.movdqu(xmmword_ptr(esi + edi * 4 + 64), xmm2)?;
             a.ret()
         });
         check_addressed(
@@ -337,6 +340,7 @@ fn wide_accesses_are_flat() {
             &Hooks {
                 prep: &|k, ctx| {
                     ctx.cpu.regs.esi = DATA + 64;
+                    ctx.cpu.regs.edi = k as u32;
                     for i in 0..8 {
                         let word = 0x0302_0100 + 0x0404_0404 * i + ((k as u32) << 28);
                         ctx.memory.write::<u32>(DATA + 64 + 4 * i, word);
@@ -575,6 +579,52 @@ fn wasm32_adds_the_constant_before_the_access() {
             assert_ne!(offsets(&nuw, "nuw"), 0, "{nuw}");
         },
     );
+}
+
+/// Fields of an indexed element share the 32-bit sum of base and index,
+/// which may wrap (a negative index, a biased base) and stays as it is.
+#[test]
+fn indexed_fields_share_the_sum() {
+    for bias in [0u32, 0x4000_0000, 0xffff_0000] {
+        let (name, code) = case("fields of an element", |a| {
+            a.mov(eax, dword_ptr(esi + edi * 8 + 4))?;
+            a.add(eax, dword_ptr(esi + edi * 8 + 8))?;
+            a.movzx(ecx, word_ptr(esi + edi * 8 + 14))?;
+            a.mov(dword_ptr(esi + edi * 8 + 16), eax)?;
+            a.mov(edx, dword_ptr(esi + edi * 8 - 4))?;
+            a.ret()
+        });
+        check_addressed(
+            "indexed_fields_share_the_sum",
+            [fun(&name, code, vec![])],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Index -2..5 around an element in the data window.
+                    let index = (k as u32).wrapping_sub(2);
+                    let at = DATA + 64;
+                    ctx.cpu.regs.edi = index.wrapping_add(bias / 8);
+                    ctx.cpu.regs.esi = at.wrapping_sub(index.wrapping_mul(8)).wrapping_sub(bias);
+                    for i in 0..8 {
+                        ctx.memory
+                            .write::<u32>(at - 4 + 4 * i, 0x0101_0101 * (i + k as u32));
+                    }
+                },
+                ..Hooks::none()
+            },
+            BOTH,
+            Addresses::Flat,
+            |ll| {
+                let main = ll.split("\n}\n").next().unwrap();
+                for d in [4, 8, 14, 16, -4] {
+                    assert_eq!(flat(main, d), 1, "{d}: {main}");
+                }
+                // The index stays in the 32-bit sum under each.
+                assert_eq!(main.matches("flat = getelementptr").count(), 5, "{main}");
+                assert_eq!(main.matches("as = shl i32 %b0_p5, 3\n").count(), 5);
+            },
+        );
+    }
 }
 
 /// Where the guest's sum leaves the 32-bit range the two forms are
