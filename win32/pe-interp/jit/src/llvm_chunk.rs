@@ -17,12 +17,12 @@
 //! split function is one guest frame, as it is one native frame.
 //!
 //! What a trip through the trampoline did and a jump must still do:
-//! - The flags at a chunk's entry (runtime tcir::enter): none at the whole function's own
-//!   entry, DF clear elsewhere.
 //! - Interrupts and thread switches. The trampoline serves a requested interrupt
 //!   (`tcir_max_depth` is 0 while one is) and takes the deferred request
 //!   (`tcir_after_return`, runtime interrupt::request_after_return). With either pending the
 //!   chunk returns the address as before, so a loop across chunks is interrupted where it was.
+//!
+//! The flags word is left as it is, the direction flag too: it is a jump inside the function.
 
 use super::*;
 
@@ -68,18 +68,15 @@ impl Lx<'_> {
     /// Leave for block `pc` of chunk `chunk` (`chunk_target`), everything already in the
     /// Context as for a return: the jump, or the return of `pc` while an interrupt is wanted.
     pub(super) fn chunk_jump(&mut self, chunk: u32, pc: u32) {
-        let whole = self.r.whole;
-        self.tail_jump(&format!("@t_{chunk:x}"), pc, pc == whole);
+        self.tail_jump(&format!("@t_{chunk:x}"), pc);
         self.declare(format!("declare i64 @t_{chunk:x}(ptr, ptr, i32)"));
     }
 
     /// Ends the block by entering `callee` (an `i64 (ptr st, ptr mem, i32 pc)` function, as
     /// this body must be) at `pc` in place of this function: its result is this function's.
-    /// The state is in the Context. `fresh`: `pc` is a function's own entry, which starts with
-    /// no flags; elsewhere DF is cleared (runtime tcir::enter). While an interrupt is requested
-    /// or one is owed at the next return to the trampoline, returns `pc` instead, the flags
-    /// as they are: the trampoline's `enter` sets them.
-    pub(super) fn tail_jump(&mut self, callee: &str, pc: u32, fresh: bool) {
+    /// The state is in the Context. While an interrupt is requested or one is owed at the next
+    /// return to the trampoline, returns `pc` instead.
+    pub(super) fn tail_jump(&mut self, callee: &str, pc: u32) {
         let t = self.fresh("tj");
         let (jump, stay) = (self.fresh("jump"), self.fresh("stay"));
         let _ = writeln!(
@@ -98,18 +95,6 @@ impl Lx<'_> {
             runtime::exit_kind::pack(EXIT_RET, pc)
         );
         self.label(jump);
-        let flags = if fresh {
-            "0".to_string()
-        } else {
-            let old = self.load_state(param_off(P_FLAGS));
-            let _ = writeln!(
-                self.body,
-                "  %{t}fl = and i32 {old}, {}",
-                !(runtime::Flags::DF.bits() as i32)
-            );
-            format!("%{t}fl")
-        };
-        self.store_state(param_off(P_FLAGS), &flags);
         let _ = writeln!(
             self.body,
             "  %{t}r = musttail call i64 {callee}(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{t}r"

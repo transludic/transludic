@@ -8266,9 +8266,10 @@ fn tc_leaf_wrapper() {
             } else {
                 assert_eq!(pc, DONE);
                 assert_eq!(ctx.cpu.regs.esp, STACK + 4);
-                // A side entry preserves carry. Both entries clear DF.
+                // A side entry preserves the flags, the function's own clears DF.
                 assert_eq!(ctx.cpu.regs.eax, if entry == CODE { 1 } else { 2 });
-                assert!(!ctx.cpu.flags.contains(runtime::Flags::DF));
+                let down = ctx.cpu.flags.contains(runtime::Flags::DF);
+                assert_eq!(down, entry != CODE);
             }
         }
     }

@@ -249,24 +249,25 @@ fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
 /// contract: returns the address its `ret` returned to. The function reads no flags of its
 /// caller's (`enter_with_flags` is for one that does): at its own entry they are empty, so that
-/// no old direction flag is left in the state. At the others they are the Context's with DF
-/// clear.
+/// no old direction flag is left in the state. At the others it goes on in the middle of the
+/// function (a jump from another part of a split one, or from an interpreter step), and the
+/// flags are the Context's, the direction flag too: `rep movs` can come after a `std` there.
 #[inline(always)]
 pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry == func {
         ctx.cpu.flags = crate::Flags::empty();
-    } else {
-        ctx.cpu.flags.remove(crate::Flags::DF);
     }
     run(ctx, entry, func, t)
 }
 
 /// `enter` for a function whose own entry keeps the caller's flags too, as the CPU does: one that
 /// reads them or hands them on (tc callflags.rs), and every one of a flat DOS program (tc's
-/// WindowsModule::flat_dos), whose calls pass flags both ways.
+/// WindowsModule::flat_dos), whose calls pass flags both ways. The direction flag is clear there.
 #[inline(always)]
 pub fn enter_with_flags(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
-    ctx.cpu.flags.remove(crate::Flags::DF);
+    if entry == func {
+        ctx.cpu.flags.remove(crate::Flags::DF);
+    }
     run(ctx, entry, func, t)
 }
 
@@ -313,7 +314,7 @@ fn translated_exit_kinds() {
     // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
     // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
     let mut seen = 0;
-    for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::CF)] {
+    for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::DF | Flags::CF)] {
         for (kind, name) in exit_kind::ALL {
             let next = match kind {
                 EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),

@@ -1121,7 +1121,7 @@ impl Lx<'_> {
 }
 
 /// Fuse the dispatch-only entry with the translated body. The primary
-/// starts with empty flags. A side entry clears DF only. Complete any
+/// starts with empty flags. A side entry leaves them alone. Complete any
 /// redirects and faults before popping this frame, just like tcir::enter.
 pub(super) fn emit_dispatch_entry(out: &mut String, pc: u32, foreign: bool) {
     let call = if foreign {
@@ -1152,8 +1152,7 @@ define internal i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 %pc, i64 %cont) alwaysinl
   %primary = icmp eq i32 %pc, {pc}
   br i1 %primary, label %entered, label %alternate, !prof !{{!"branch_weights", i32 1000, i32 1}}
 alternate:
-  %flags0 = load i32, ptr %fp, align 4, !tbaa !2
-  %side = and i32 %flags0, {keep}
+  %side = load i32, ptr %fp, align 4, !tbaa !2
   br label %entered
 entered:
   %flags = phi i32 [ 0, %entry ], [ %side, %alternate ]
@@ -1174,7 +1173,6 @@ done:
   ret i32 %next
 }}"#,
         flags = param_off(P_FLAGS),
-        keep = !(runtime::Flags::DF.bits() as i32),
         depth = depth_slot("%slot")
     );
 }
