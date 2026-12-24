@@ -36,6 +36,7 @@ mod d3dx_imports_tests;
 mod difftime;
 #[cfg(test)]
 mod dir_exports_tests;
+mod ecvt;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
@@ -105,6 +106,8 @@ mod tests;
 #[cfg(test)]
 mod tests_path_mbcs;
 #[cfg(test)]
+mod tests_printf_ecvt;
+#[cfg(test)]
 mod tests_string_bounds;
 #[cfg(test)]
 mod tests_wcsnlen;
@@ -125,6 +128,7 @@ mod wide;
 pub use cxx::*;
 pub use cxx_eh::*;
 pub use difftime::*;
+pub use ecvt::*;
 pub use environ::*;
 pub use error_mode::*;
 pub use heap::*;
@@ -325,7 +329,9 @@ impl Tls {
     const WASCTIME: u32 = 192;
     /// fgetc's byte, past _wasctime's 52 bytes (issue 0910: it was at 240, inside them).
     const SCRATCH: u32 = 244;
-    const SIZE: u32 = 248;
+    /// _ecvt/_fcvt digit buffer (349 digits + NUL).
+    const CVT: u32 = 248;
+    const SIZE: u32 = 608;
 }
 
 fn tls(ctx: &mut Context) -> u32 {

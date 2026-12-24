@@ -486,6 +486,15 @@ pub(super) enum FileOut {
     File(u32),
 }
 
+/// Whether `out` is open in text mode (false for binary streams).
+pub(super) fn is_text_out(ctx: &mut Context, out: &FileOut) -> bool {
+    let file = match *out {
+        FileOut::Stdout => iob(ctx) + file_size(ctx),
+        FileOut::File(f) => f,
+    };
+    text_stream(ctx, file)
+}
+
 pub(super) fn write_out(ctx: &mut Context, out: FileOut, data: &[u8]) -> Result<(), ()> {
     let file = match out {
         FileOut::Stdout => iob(ctx) + file_size(ctx),

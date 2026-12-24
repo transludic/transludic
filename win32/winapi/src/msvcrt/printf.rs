@@ -388,6 +388,55 @@ pub fn format(
                 }
                 sign = 0;
             }
+            b'Z' => {
+                // MSVC extension: ANSI_STRING (%Z, %hZ) or UNICODE_STRING (%wZ, %lZ).
+                // 32-bit layout: { Length: u16, MaximumLength: u16, Buffer: u32 };
+                // 64-bit layout: { Length: u16, MaximumLength: u16, pad: u32, Buffer: u64 }.
+                let addr = args.ptr(ctx);
+                let wide_str = f.wide || f.long;
+                let buf_off = if ctx.cpu.long_mode() { 8u32 } else { 4u32 };
+                let (byte_len, buf_ptr) = if addr == 0 {
+                    (0usize, 0u32)
+                } else {
+                    let len = ctx.memory.read::<u16>(addr) as usize;
+                    let bp = super::read_ptr(ctx, addr.wrapping_add(buf_off));
+                    (len, bp)
+                };
+                if addr == 0 || buf_ptr == 0 {
+                    cp = b"(null)".iter().map(|&b| C(b)).collect();
+                } else if wide_str {
+                    let count = byte_len >> 1;
+                    let take = if prec >= 0 {
+                        count.min(prec as usize)
+                    } else {
+                        count
+                    };
+                    let mut v = Vec::with_capacity(take);
+                    if let Some(raw) =
+                        crate::guest::bytes(&ctx.memory, buf_ptr, take.saturating_mul(2))
+                    {
+                        for chunk in raw.chunks_exact(2) {
+                            v.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                        }
+                    }
+                    if !wide_api && v.iter().any(|&u| u > 0xff) {
+                        return Err(Unrepresentable);
+                    }
+                    cp = v;
+                } else {
+                    let take = if prec >= 0 {
+                        byte_len.min(prec as usize)
+                    } else {
+                        byte_len
+                    };
+                    cp = crate::guest::bytes(&ctx.memory, buf_ptr, take)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|&b| C(b))
+                        .collect();
+                }
+                sign = 0;
+            }
             b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                 let v = args.f64(ctx);
                 if v.is_sign_negative() {
@@ -775,14 +824,25 @@ fn print_buffer(
     }
 }
 
-/// Format to a stream: printf, fprintf and the wide forms (whose text the narrow stream
-/// gets as bytes). Returns the count of characters.
+/// Format to a stream: printf, fprintf and the wide forms. On a binary-mode stream
+/// (`_O_BINARY`), wide functions write UTF-16LE code units directly; on a text stream they
+/// narrow to bytes. Returns the count of characters.
 fn print_file(ctx: &mut Context, file: FileOut, fmt: u32, mut args: Args, wide: bool) -> i32 {
     let fmt = read_fmt(ctx, fmt, wide);
     let units = match format(ctx, &fmt, &mut args, wide) {
         Ok(units) => units,
         Err(Unrepresentable) => return -1,
     };
+    if wide && !stdio::is_text_out(ctx, &file) {
+        let mut raw = Vec::with_capacity(units.len().saturating_mul(2));
+        for &u in &units {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        return match stdio::write_out(ctx, file, &raw) {
+            Ok(()) => units.len() as i32,
+            Err(()) => -1,
+        };
+    }
     if wide && units.iter().any(|&u| u > 0xff) {
         return -1;
     }
