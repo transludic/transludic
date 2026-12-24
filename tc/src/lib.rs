@@ -6,6 +6,11 @@ mod codegen;
 pub mod com;
 pub mod dosreport;
 pub mod exe;
+/// What a function's blocks read and keep, shared with the jit crate (its tests are there:
+/// tests_facts*.rs).
+#[path = "../../win32/pe-interp/jit/src/facts.rs"]
+#[allow(dead_code, clippy::all)]
+mod facts;
 // The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
 // than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
 // replaces these once the JIT lanes settle; the JIT lanes own the files.
