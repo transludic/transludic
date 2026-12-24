@@ -260,3 +260,112 @@ fn flags_of_a_function_that_was_not_lowered() {
     );
     marks_of(&[(ADD, ADD_CODE), (READER, ignores)], &[], &[ADD]).unwrap();
 }
+
+/// Nor does one that is reached by a jump, whoever was called: the reader's callee is lowered.
+#[test]
+fn flags_of_a_function_that_returns_for_a_lowered_one() {
+    let call = reader(PASSER);
+    let reads: &[(u32, &[u8])] = &[
+        (READER, &call),
+        (READER + 5, &[0x72, 0x01]),
+        (READER + 7, &[0xc3]),
+        (READER + 8, &[0xc3]),
+    ];
+    // nop (or the call would be resolved to ADD); jmp ADD.
+    let jumps: &[(u32, &[u8])] = &[(PASSER, &[0x90, 0xe9, 0xba, 0xff, 0xff, 0xff])];
+    let code: Code = &[(ADD, ADD_CODE), (READER, reads), (PASSER, jumps)];
+    assert_eq!(marks_of(code, &[], &[]).unwrap(), [ADD, PASSER].into());
+    let e = marks_of(code, &[], &[ADD]).unwrap_err();
+    assert!(
+        e.contains("CF are read after the return of a function IR mode didn't lower at 0x1003,"),
+        "{e}"
+    );
+    // Into Windows from there: jmp eax.
+    let open: Code = &[
+        (ADD, &[(ADD, &[0x83, 0xc0, 0x01, 0xff, 0xe0])]),
+        (READER, reads),
+        (PASSER, jumps),
+    ];
+    let e = marks_of(open, &[], &[ADD]).unwrap_err();
+    assert!(
+        e.contains("jump through a pointer or into Windows at 0x1003,"),
+        "{e}"
+    );
+    // A split function whose second chunk returns: nop; jmp NEXT, and ret.
+    const NEXT: u32 = PASSER + 0x10;
+    let split: Code = &[
+        (READER, reads),
+        (PASSER, &[(PASSER, &[0x90, 0xeb, 0x0d])]),
+        (NEXT, &[(NEXT, &[0xc3])]),
+    ];
+    marks_of(split, &[(NEXT, PASSER)], &[]).unwrap();
+    let e = marks_of(split, &[(NEXT, PASSER)], &[NEXT]).unwrap_err();
+    assert!(e.contains("didn't lower at 0x1050,"), "{e}");
+}
+
+/// Rust mode drops the flags at every call: a reader in it neither fails the build nor marks.
+#[test]
+fn a_reader_in_rust_mode_is_left_alone() {
+    let call = reader(ADD);
+    let reads: &[(u32, &[u8])] = &[
+        (READER, &call),
+        (READER + 5, &[0x72, 0x01]),
+        (READER + 7, &[0xc3]),
+        (READER + 8, &[0xc3]),
+    ];
+    let code: Code = &[(ADD, ADD_CODE), (READER, reads)];
+    assert_eq!(marks_of(code, &[], &[READER]).unwrap(), [].into());
+    assert_eq!(marks_of(code, &[], &[ADD, READER]).unwrap(), [].into());
+}
+
+/// A block two functions share has one of them as its owner: a jump there from the other isn't
+/// a jump into the owner, whose own returns nobody's flags are read after.
+#[test]
+fn a_shared_block_belongs_to_each_function_it_is_in() {
+    const SHARED: (u32, &[u8]) = (0x1060, &[0x5e, 0xc3]); // pop esi; ret
+    let call = reader(ADD);
+    let m = marks(&[
+        // add eax, 1; jmp SHARED
+        (ADD, &[(ADD, &[0x83, 0xc0, 0x01, 0xeb, 0x5b]), SHARED]),
+        (
+            READER,
+            &[
+                (READER, &call),
+                (READER + 5, &[0x72, 0x01]),
+                (READER + 7, &[0xc3]),
+                (READER + 8, &[0xc3]),
+            ],
+        ),
+        // call eax; jmp SHARED
+        (
+            PASSER,
+            &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0xeb, 0x1c]), SHARED],
+        ),
+    ]);
+    assert!(m.unwrap().contains(&ADD));
+}
+
+/// A callee that leaves the flags alone doesn't define them: `jc` reads what `call eax` left.
+#[test]
+fn a_read_behind_a_callee_that_passes_the_flags_on() {
+    const KEEPS: u32 = 0x1060;
+    let body: &[(u32, &[u8])] = &[
+        (PASSER, &[0xff, 0xd0]),
+        (PASSER + 2, &[0xe8, 0x19, 0x00, 0x00, 0x00]),
+        (PASSER + 7, &[0x72, 0x01]),
+        (PASSER + 9, &[0xc3]),
+        (PASSER + 10, &[0xc3]),
+    ];
+    // mov eax, 1; ret, and add eax, 1; ret.
+    let keeps: Code = &[
+        (PASSER, body),
+        (KEEPS, &[(KEEPS, &[0xb8, 1, 0, 0, 0, 0xc3])]),
+    ];
+    let sets: Code = &[
+        (PASSER, body),
+        (KEEPS, &[(KEEPS, &[0x83, 0xc0, 0x01, 0xc3])]),
+    ];
+    let e = marks(keeps).unwrap_err();
+    assert!(e.contains("or into Windows at 0x1040,"), "{e}");
+    marks(sets).unwrap();
+}

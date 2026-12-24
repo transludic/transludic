@@ -9,11 +9,15 @@
 //! - **The scan.** After a call through a pointer or into Windows the flags are undefined: no
 //!   compiler's code reads them there. A program that does fails its build with the address,
 //!   and doesn't run on a flag nobody set. So does one that reads the flags of a function that
-//!   stayed in Rust mode, which returns none.
+//!   stayed in Rust mode, which returns none, or that such a function returns for another.
+//!   Reads in a function that stayed in Rust mode aren't looked at: Rust mode drops the flags
+//!   at every call, as it always did.
 //!
 //! The facts take what they can't follow (a jump to an unknown address, another chunk of a
 //! split function) as a read. That is right for a mark, which costs a store, and wrong for
-//! refusing a program, so the scan goes by the instructions that read flags (`Reads`).
+//! refusing a program, so the scan goes by the instructions that read flags (`Reads`). An
+//! instruction that writes flags counts as writing them whatever its count is: a read behind
+//! `shl edx, cl` or `repe cmpsb` isn't found, where a count of 0 leaves the flags alone.
 //!
 //! Not for DOS programs, whose code is often written by hand: they keep every flag.
 
@@ -44,7 +48,7 @@ pub(super) fn marks(
     };
     let facts = told.analyze(ir, options, RULE.2).0;
     let lowered = |pc: &u32| facts.funcs.contains_key(pc);
-    let reads = Reads::new(part, blocks);
+    let reads = Reads::new(part, blocks, &lowered);
     let undefined = reads.undefined(&lowered);
     if !undefined.is_empty() {
         return Err(undefined.join("\n"));
@@ -96,12 +100,17 @@ struct Reads<'a> {
     blocks: &'a HashMap<u32, Block>,
     /// What a block does with the flags it is entered with.
     entry: HashMap<u32, Fate>,
-    /// Function (a split one whole) -> the flags its direct callers read when it returns.
+    /// Function (a split one whole) -> the flags its lowered direct callers read when it
+    /// returns.
     after: BTreeMap<u32, u32>,
 }
 
 impl<'a> Reads<'a> {
-    fn new(part: &'a Partition, blocks: &'a HashMap<u32, Block>) -> Reads<'a> {
+    fn new(
+        part: &'a Partition,
+        blocks: &'a HashMap<u32, Block>,
+        lowered: &dyn Fn(&u32) -> bool,
+    ) -> Reads<'a> {
         let mut r = Reads {
             part,
             blocks,
@@ -126,14 +135,17 @@ impl<'a> Reads<'a> {
             let mut more: Vec<(u32, u32)> = Vec::new();
             for f in &part.funcs {
                 let own = r.after(f.entry);
+                let reads = if lowered(&f.entry) { ARITH } else { 0 };
                 for code in f.blocks.iter().filter_map(|b| r.code(*b)) {
                     r.walk(code, &mut |_, callee, then| {
                         if let Callee::Code(t) = callee {
-                            more.push((t, then.read | then.pass & own));
+                            more.push((t, then.read & reads | then.pass & own));
                         }
                     });
-                    // A jump into another function: that one returns for this.
-                    more.extend(r.successors(code).into_iter().map(|t| (t, own)));
+                    // A jump into another function: that one returns for this. (A block of
+                    // this one can have another function as its owner.)
+                    let jumps = r.successors(code).into_iter();
+                    more.extend(jumps.filter(|t| !f.blocks.contains(t)).map(|t| (t, own)));
                 }
             }
             let mut changed = false;
@@ -224,10 +236,10 @@ impl<'a> Reads<'a> {
         now
     }
 
-    /// The flags read where nothing defines them, in the functions `lowered` holds.
+    /// The flags read where nothing defines them. `lowered`: the functions in IR mode.
     fn undefined(&self, lowered: &dyn Fn(&u32) -> bool) -> Vec<String> {
         let mut found = BTreeSet::new();
-        for f in self.part.funcs.iter().filter(|f| lowered(&f.entry)) {
+        for f in &self.part.funcs {
             let own = self.after(f.entry);
             let mut report = |i: &Instr, bits: u32, what: &str| {
                 if bits != 0 {
@@ -241,6 +253,18 @@ impl<'a> Reads<'a> {
                 }
             };
             for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                let end = code.last().map(|i| (i, i.iced.flow_control()));
+                if let Some((i, FlowControl::IndirectBranch)) = end
+                    && self.successors(code).is_empty()
+                {
+                    report(i, own, "jump through a pointer or into Windows");
+                }
+                if !lowered(&f.entry) {
+                    if let Some((i, FlowControl::Return)) = end {
+                        report(i, own, "return of a function IR mode didn't lower");
+                    }
+                    continue;
+                }
                 self.walk(code, &mut |i, callee, then| {
                     let bits = then.read | then.pass & own;
                     match callee {
@@ -256,12 +280,6 @@ impl<'a> Reads<'a> {
                         }
                     }
                 });
-                if let Some(i) = code.last()
-                    && i.iced.flow_control() == FlowControl::IndirectBranch
-                    && self.successors(code).is_empty()
-                {
-                    report(i, own, "jump through a pointer or into Windows");
-                }
             }
         }
         found.into_iter().collect()
