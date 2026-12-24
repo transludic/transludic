@@ -1,0 +1,68 @@
+id	root	status	probe	samples	share_pct	ratio	weight	excess_cycles	weighted_exposed_cycles	am_exposure_pp
+d3simd	Address induction and alias barriers	ranked	t_42c810	16844	27.1788	1.264065664	20	15023974494	81666771828	0.85952
+Shootout-C++__lists	Heap and library adapters	ranked	HeapAlloc + HeapFree + run_builtin	236	57.627	1.899172821	1	286788463	165267588	0.31028
+Shootout__methcall	Indirect calls and state copies	ranked	t_401050_ret	283	98.94	1.497109973	1	512116121	506687690	0.29452
+Stanford__Perm	Recursion and return checks	ranked	t_401000_ret	215	79.535	1.587666631	1	21914463	17429668	0.27988
+Misc__perlin	Checked floating point and conversions	ranked	t_401000_ret	814	71.744	1.615151196	1	1350108245	968621659	0.26427
+Shootout-C++__lists1	Heap and library adapters	ranked	HeapAlloc + HeapFree + run_builtin	224	46.429	1.934528613	1	106525997	49458955	0.25982
+Stanford__Towers	Recursion and return checks	ranked	t_4010f0_ret	208	80.769	1.454306776	1	17865917	14430123	0.21972
+Stanford__Queens	Recursion and return checks	ranked	t_401000_ret	206	69.902	1.507005437	1	13024776	9104579	0.21222
+Misc__richards_benchmark	Indirect calls and state copies	ranked	t_401040	254	95.276	1.368747683	1	74268622	70760172	0.21038
+Shootout-C++__strcat	Heap and library adapters	ranked	t_4019d0_ret	220	40.909	1.760849211	1	47875605	19585431	0.18638
+Misc-C++__Large-ray	Indirect calls and state copies	ranked	tg_404240	338	46.154	1.656819161	1	735519205	339471534	0.18153
+Polybench__gramschmidt	Guest CRT formatting	ranked	t_40729c_ret	205	34.635	1.835434355	1	21270421	7367010	0.17327
+Stanford__FloatMM	Address induction and alias barriers	ranked	t_401160_ret	242	98.76	1.283817336	1	310248411	306401331	0.16784
+Shootout-C++__methcall	Indirect calls and state copies	ranked	t_401510_ret	386	99.482	1.265157166	1	363506176	361623214	0.15795
+BenchmarkGame__partialsums	Checked floating point and conversions	ranked	t_402729	287	50.871	1.512830091	1	472223203	240224666	0.15622
+Misc__fp-convert	Checked floating point and conversions	ranked	t_401090_ret	363	61.983	1.420584428	1	608448612	377134703	0.1561
+Linpack__linpack-pc	Address induction and alias barriers	ranked	t_4012a0_ret	417	68.825	1.377432551	1	539464976	371286770	0.15555
+Misc__matmul_f64_4x4	Address induction and alias barriers	ranked	t_401000	222	68.018	1.314779016	1	33481217	22773254	0.12821
+Shootout__heapsort	Indexed loads and branching	ranked	t_401000	270	95.185	1.223784392	1	90254977	85909200	0.12755
+Shootout-C++__heapsort	Indexed loads and branching	ranked	t_401000	274	94.891	1.216708649	1	87270399	82811754	0.12314
+Stanford__Oscar	Checked floating point and conversions	ranked	t_4011e0_ret	143	27.964	1.65631812	1	2779015	777124	0.1099
+Misc__oourafft	Checked floating point and conversions	ranked	t_401e40_ret	212	51.415	1.324242608	1	137775295	70837168	0.09983
+Dhrystone__fldry	Indirect calls and state copies	ranked	t_4010b0_ret	289	32.18	1.477255358	1	160427803	51625667	0.09196
+BenchmarkGame__fannkuch	Indexed loads and branching	ranked	t_401000	1993	99.799	1.147489491	1	985322536	983342038	0.08814
+Shootout__sieve	Indexed loads and branching	ranked	t_401000_ret	191	97.382	1.149316526	1	168262085	163856984	0.08707
+q3	Address induction and alias barriers	ranked	t_406af0_ret	7701	4.9214	1.140332937	20	4250474185	4183689693	0.08271
+Misc__himenobmtxpa	Address induction and alias barriers	ranked	t_4010f0	768	97.266	1.129064919	1	489218581	475843345	0.07517
+Stanford__Treesort	Recursion and return checks	ranked	t_4011a0_ret	220	45.909	1.269936958	1	60492506	27771505	0.07421
+McGill__queens	Recursion and return checks	ranked	t_401120_ret	276	99.275	1.116490245	1	111961886	111150162	0.06925
+Adobe-C++__functionobjects	Indexed loads and branching	ranked	t_401050_ret	440	30.455	1.373531629	1	500046537	152289173	0.06812
+Shootout__hash	Guest CRT formatting	ranked	t_402a42_ret	412	19.66	1.567622563	1	352241387	69250657	0.06682
+Adobe-C++__stepanov_vector	Address induction and alias barriers	ranked	t_4024e0_ret	211	30.806	1.330123945	1	9411765	2899388	0.0609
+Shootout-C++__hash	Guest CRT formatting	ranked	t_40969c_ret	227	14.978	1.583571427	1	68460181	10253966	0.05234
+McGill__chomp	Indexed loads and branching	ranked	t_401160_ret	309	70.55	1.115076267	1	99867269	70456358	0.04861
+Misc-C++__stepanov_container	Heap and library adapters	ranked	t_404a20_ret	5011	15.326	1.526583707	1	6539545181	1002250694	0.04833
+Misc-C++__stepanov_v1p2	Address induction and alias barriers	ranked	t_4016b0_ret	282	23.05	1.334031945	1	258344887	59548496	0.0461
+Polybench__ludcmp	Address induction and alias barriers	ranked	t_401000	181	29.28	1.191852083	1	1934839	566521	0.03364
+Shootout__lists	Heap and library adapters	ranked	t_401140	431	63.573	1.086360562	1	147724070	93912623	0.03288
+Adobe-C++__loop_unroll	Address induction and alias barriers	ranked	t_405560_ret	255	10.98	1.444435123	1	88782122	9748277	0.02922
+Shootout-C++__matrix	Address induction and alias barriers	ranked	t_401940_ret	261	98.084	1.049627226	1	24791570	24316564	0.02915
+CoyoteBench__huffbench	Indexed loads and branching	ranked	t_401100_ret	879	97.156	1.048614264	1	159020335	154497797	0.02828
+Stanford__Quicksort	Recursion and return checks	ranked	t_4011a0_ret	231	89.61	1.046447695	1	4476339	4011247	0.02492
+Adobe-C++__simple_types_loop_invariant	Address induction and alias barriers	ranked	t_402d00	216	10.648	1.133371939	1	54146819	5765553	0.0085
+Shootout-C++__sieve	Heap and library adapters	ranked	t_403de0_ret	230	56.522	1.01895174	1	10565432	5971793	0.00641
+Misc-C++__bigfib	Heap and library adapters	ranked	t_4058e0_ret	247	21.458	1.040874405	1	5363936	1150993	0.00525
+Misc__ffbench	Checked floating point and conversions	ranked	t_401000_ret	339	99.115	1.003720431	1	6667440	6608433	0.00221
+Polybench__seidel-2d	Address induction and alias barriers	ranked	t_401110	200	45.499	1.003648205	1	62541	28456	0.00099
+qbench	Address induction and alias barriers	kernel ahead	t_40b5e0	652	23.0061	1.231663972	20	514176742	0	0.0
+Shootout-C++__reversefile	Startup and short inputs	short	[unknown]	10	0	4.141503292	1	173700	0	0.0
+Shootout-C++__nestedloop	Startup and short inputs	short	[unknown]	7	0	2.769193984	1	196078	0	0.0
+Shootout-C++__sumcol	Startup and short inputs	short	[unknown]	10	0	2.652243053	1	231699	0	0.0
+Shootout-C++__spellcheck	Startup and short inputs	short	[unknown]	9	0	2.64227814	1	209893	0	0.0
+Shootout-C++__hello	Startup and short inputs	short	[unknown]	9	0	2.40106807	1	108615	0	0.0
+Shootout-C++__wc	Startup and short inputs	short	[unknown]	9	0	2.38263219	1	201108	0	0.0
+Shootout__nestedloop	Startup and short inputs	short	[unknown]	9	0	1.948352748	1	20841	0	0.0
+Polybench__durbin	Startup and short inputs	short	[unknown]	8	0	1.723831058	1	334533	0	0.0
+Polybench__gesummv	Startup and short inputs	short	[unknown]	8	0	1.657978862	1	174748	0	0.0
+Polybench__bicg	Startup and short inputs	short	[unknown]	9	0	1.517898394	1	175320	0	0.0
+Polybench__gemver	Startup and short inputs	short	_dl_start	91	0	1.390790158	1	313257	0	0.0
+Shootout-C++__wordfreq	Startup and short inputs	short	[unknown]	7	0	1.350515661	1	18319	0	0.0
+Adobe-C++__stepanov_abstraction	Address induction and alias barriers	unresolved	[unknown]	119	0	1.258336718	1	1029640	0	0.0
+Polybench__atax	Startup and short inputs	short	_dl_start	9	0	1.167423808	1	58709	0	0.0
+Stanford__IntMM	Address induction and alias barriers	unresolved	[unknown]	106	0	1.14940073	1	229435	0	0.0
+Shootout-C++__ary2	Heap and library adapters	unresolved	[unknown]	179	0	1.09822867	1	574417	0	0.0
+Stanford__RealMM	Address induction and alias barriers	unresolved	[unknown]	105	0	1.057992346	1	137904	0	0.0
+Polybench__mvt	Startup and short inputs	short	_dl_start	9	0	1.02888342	1	16045	0	0.0
+qbench_asm	Checked floating point and conversions	output	t_4327bb_pc53	909	4.7305	2.392728222	20	2271277247	0	0.0

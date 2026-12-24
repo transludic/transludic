@@ -199,7 +199,7 @@ impl Lx<'_> {
   %{id}bias = add i32 %{id}delta, {}
   %{id}far = icmp uge i32 %{id}bias, {}
   %{id}good = and i1 %{id}far, %{id}count
-  br i1 %{id}good, label %{id}fast, label %{id}slow",
+  br i1 %{id}good, label %{id}fast, label %{id}slow, !prof !5",
             count.load,
             cursor.load,
             trips - 1,

@@ -1822,7 +1822,10 @@ impl Fe<'_> {
         }
         let f = self.aff(addr);
         let hit = |s: &Self, off: u32| {
-            let g = Aff { root: f.root, off: f.off.wrapping_add(off) };
+            let g = Aff {
+                root: f.root,
+                off: f.off.wrapping_add(off),
+            };
             s.mem.iter().any(|(a, n, _)| *a == g && *n == 4)
         };
         if hit(self, 0) || hit(self, 4) {
@@ -3745,7 +3748,11 @@ impl Fe<'_> {
                 d != s
                     || matches!(
                         o,
-                        Packed::MulLW | Packed::MulHW | Packed::MulHUW | Packed::ShlQ | Packed::ShrQ
+                        Packed::MulLW
+                            | Packed::MulHW
+                            | Packed::MulHUW
+                            | Packed::ShlQ
+                            | Packed::ShrQ
                     )
             });
             if let Some(op) = op {

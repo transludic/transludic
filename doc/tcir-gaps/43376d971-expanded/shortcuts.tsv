@@ -1,0 +1,31 @@
+view	reason	reference	id	family	revision	ref_revision	ref_cpu	weight	cpu	ir_cycles	ref_cycles	ratio	instruction_ratio	cpi_ratio	am_gap	log_gap	clang_output_vs_pe
+net	Fibonacci rewrite	rust	BenchmarkGame__recursive	Calls, recursion and dispatch	43376d971	68974e5c7	3	1	3	2465243447	8920418902	0.2763596053	0.41203231	0.6707231414	0	0	yes
+net	Repeated identical passes	rust	Misc-C++__mandel-text	Floating point and math	43376d971	68974e5c7	3	1	3	8578533	47860934	0.1792387294	0.1964150527	0.9125508815	0	0	yes
+net	Early stop at a fixed point	rust	Misc__whetstone	Floating point and math	43376d971	68974e5c7	3	1	3	55839631	76620826	0.7287787657	0.8156951721	0.893444991	0	0	no
+net	Fibonacci rewrite	rust	Shootout-C++__fibo	Calls, recursion and dispatch	43376d971	68974e5c7	3	1	3	299092	6336929357	4.719825378e-05	1.596109578e-05	2.957081045	0	0	yes
+net	Fibonacci rewrite	rust	Shootout__fib2	Calls, recursion and dispatch	43376d971	68974e5c7	3	1	3	14156	6334486287	2.234751069e-06	1.505733757e-06	1.484160834	0	0	yes
+net	Fibonacci rewrite	vc71	BenchmarkGame__recursive	Calls, recursion and dispatch	43376d971	VC7.1	3	1	3	2465243447	3780769101	0.6520481365	2.061693756	0.3162681823	0	0	yes
+net	Repeated identical passes	vc71	Misc-C++__mandel-text	Floating point and math	43376d971	VC7.1	3	1	3	8578533	55754022	0.1538639311	0.2300497961	0.6688288088	0	0	yes
+net	Early stop at a fixed point	vc71	Misc__whetstone	Floating point and math	43376d971	VC7.1	3	1	3	55839631	198647152	0.28109958	2.627403877	0.1069875791	0	0	no
+net	Fibonacci rewrite	vc71	Shootout-C++__fibo	Calls, recursion and dispatch	43376d971	VC7.1	3	1	3	299092	1745448555	0.0001713553798	8.512581856e-05	2.012966015	0	0	yes
+net	Fibonacci rewrite	vc71	Shootout__fib2	Calls, recursion and dispatch	43376d971	VC7.1	3	1	3	14156	1685303157	8.399675715e-06	8.030512418e-06	1.04597008	0	0	yes
+net	Fibonacci rewrite	clang	BenchmarkGame__recursive	Calls, recursion and dispatch	43376d971	Clang21	3	1	3	2465243447	3292014780	0.7488555221	2.211504509	0.3386181304	0	0	yes
+net	Repeated identical passes	clang	Misc-C++__mandel-text	Floating point and math	43376d971	Clang21	3	1	3	8578533	44206785	0.1940546683	0.3209350958	0.6046539342	0	0	yes
+net	Early stop at a fixed point	clang	Misc__whetstone	Floating point and math	43376d971	Clang21	3	1	3	55839631	66351016	0.8415791403	1.096524426	0.7674969391	0	0	no
+net	Fibonacci rewrite	clang	Shootout-C++__fibo	Calls, recursion and dispatch	43376d971	Clang21	3	1	3	299092	1132822441	0.0002640237244	0.0001079839748	2.445026912	0	0	yes
+net	Fibonacci rewrite	clang	Shootout__fib2	Calls, recursion and dispatch	43376d971	Clang21	3	1	3	14156	1127168665	1.255890129e-05	1.019227663e-05	1.232197844	0	0	yes
+whole	Fibonacci rewrite	rust	BenchmarkGame__recursive	Calls, recursion and dispatch	43376d971	68974e5c7	3	1	3	2467707339	8922888414	0.2765592513	0.4120883986	0.671116324	0	0	yes
+whole	Repeated identical passes	rust	Misc-C++__mandel-text	Floating point and math	43376d971	68974e5c7	3	1	3	11047130	50328909	0.2194986981	0.2163869653	1.014380407	0	0	yes
+whole	Early stop at a fixed point	rust	Misc__whetstone	Floating point and math	43376d971	68974e5c7	3	1	3	58308228	79088801	0.7372501196	0.8194315484	0.8997092205	0	0	no
+whole	Fibonacci rewrite	rust	Shootout-C++__fibo	Calls, recursion and dispatch	43376d971	68974e5c7	3	1	3	2761495	6339391092	0.0004356088716	0.0001265313715	3.442694616	0	0	yes
+whole	Fibonacci rewrite	rust	Shootout__fib2	Calls, recursion and dispatch	43376d971	68974e5c7	3	1	3	2474921	6336953797	0.0003905537391	0.0001121089914	3.483696841	0	0	yes
+whole	Fibonacci rewrite	vc71	BenchmarkGame__recursive	Calls, recursion and dispatch	43376d971	VC7.1	3	1	3	2467707339	3793123680	0.6505739193	2.056989523	0.3162747851	0	0	yes
+whole	Repeated identical passes	vc71	Misc-C++__mandel-text	Floating point and math	43376d971	VC7.1	3	1	3	11047130	68056508	0.1623229038	0.2242917214	0.7237133085	0	0	yes
+whole	Early stop at a fixed point	vc71	Misc__whetstone	Floating point and math	43376d971	VC7.1	3	1	3	58308228	210949638	0.2764082866	2.015592964	0.1371349729	0	0	no
+whole	Fibonacci rewrite	vc71	Shootout-C++__fibo	Calls, recursion and dispatch	43376d971	VC7.1	3	1	3	2761495	1757873329	0.00157092946	0.0006727953517	2.334929123	0	0	yes
+whole	Fibonacci rewrite	vc71	Shootout__fib2	Calls, recursion and dispatch	43376d971	VC7.1	3	1	3	2474921	1697713403	0.001457796702	0.000596103499	2.445542938	0	0	yes
+whole	Fibonacci rewrite	clang	BenchmarkGame__recursive	Calls, recursion and dispatch	43376d971	Clang21	3	1	3	2467707339	3292293566	0.7495404919	2.211946831	0.3388600854	0	0	yes
+whole	Repeated identical passes	clang	Misc-C++__mandel-text	Floating point and math	43376d971	Clang21	3	1	3	11047130	44483165	0.2483440645	0.3615594981	0.6868691485	0	0	yes
+whole	Early stop at a fixed point	clang	Misc__whetstone	Floating point and math	43376d971	Clang21	3	1	3	58308228	66627396	0.8751389293	1.121070127	0.7806281765	0	0	no
+whole	Fibonacci rewrite	clang	Shootout-C++__fibo	Calls, recursion and dispatch	43376d971	Clang21	3	1	3	2761495	1133100908	0.002437113041	0.0008560977975	2.846769433	0	0	yes
+whole	Fibonacci rewrite	clang	Shootout__fib2	Calls, recursion and dispatch	43376d971	Clang21	3	1	3	2474921	1127448515	0.002195152122	0.0007589130394	2.892494934	0	0	yes

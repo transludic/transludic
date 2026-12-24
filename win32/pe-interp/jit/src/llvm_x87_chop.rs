@@ -226,9 +226,6 @@ impl Lx<'_> {
             FOp::Div | FOp::DivR => "fdiv",
         };
         let _ = writeln!(self.body, "  {me}r = {ins} double {a}, {b}");
-        if matches!(op, FOp::Div | FOp::DivR) {
-            let _ = writeln!(self.body, "  {me}zero = fcmp oeq double {me}r, 0.0");
-        }
         let result = if self.chop.unwrap().exact.contains(&(self.bi, i)) {
             format!("{me}r")
         } else {

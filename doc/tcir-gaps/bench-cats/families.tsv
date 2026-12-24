@@ -1,0 +1,56 @@
+reference	view	family	slower	AM_share_pct	log_share_pct	AM_penalty	GM_factor	largest
+rust	ranked	Array and matrix loops	1	100	100	0.002063836608	1.002049081	Cats__lencod
+rust	all_positive	Array and matrix loops	1	100	100	0.002063836608	1.002049081	Cats__lencod
+rust	whole	Array and matrix loops	1	100	100	0.002059498439	1.002044804	Cats__lencod
+rust	matched	Array and matrix loops	1	100	100	0.002063836608	1.002049081	Cats__lencod
+rust	matched_positive	Array and matrix loops	1	100	100	0.002063836608	1.002049081	Cats__lencod
+vc71	ranked	Floating point and math	2	48.1777792	43.55440304	0.2589872309	1.194510376	Cats__timberwolf
+vc71	ranked	Array and matrix loops	2	22.85772821	24.18524859	0.1228753138	1.103729524	Cats__jpeg
+vc71	ranked	Containers, strings and allocation	1	12.07715811	12.81318117	0.06492266328	1.053679055	Cats__health
+vc71	ranked	Other	2	9.483778394	10.98028057	0.05098154265	1.045827271	Cats__rijndael
+vc71	ranked	Calls, recursion and dispatch	1	7.403556081	8.466886632	0.03979898037	1.035155427	Cats__obsequi
+vc71	all_positive	Floating point and math	2	48.1777792	43.55440304	0.2589872309	1.194510376	Cats__timberwolf
+vc71	all_positive	Array and matrix loops	2	22.85772821	24.18524859	0.1228753138	1.103729524	Cats__jpeg
+vc71	all_positive	Containers, strings and allocation	1	12.07715811	12.81318117	0.06492266328	1.053679055	Cats__health
+vc71	all_positive	Other	2	9.483778394	10.98028057	0.05098154265	1.045827271	Cats__rijndael
+vc71	all_positive	Calls, recursion and dispatch	1	7.403556081	8.466886632	0.03979898037	1.035155427	Cats__obsequi
+vc71	whole	Floating point and math	2	48.74633063	44.0790702	0.2565517793	1.193078887	Cats__timberwolf
+vc71	whole	Array and matrix loops	2	22.67116867	24.06601586	0.1193182869	1.101182624	Cats__jpeg
+vc71	whole	Containers, strings and allocation	1	12.23236195	12.9661219	0.0643788811	1.053301473	Cats__health
+vc71	whole	Other	2	9.070281418	10.54424542	0.04773686155	1.043134209	Cats__rijndael
+vc71	whole	Calls, recursion and dispatch	1	7.27985733	8.344546622	0.03831386541	1.033984743	Cats__obsequi
+vc71	matched	Floating point and math	2	48.1777792	43.55440304	0.2589872309	1.194510376	Cats__timberwolf
+vc71	matched	Array and matrix loops	2	22.85772821	24.18524859	0.1228753138	1.103729524	Cats__jpeg
+vc71	matched	Containers, strings and allocation	1	12.07715811	12.81318117	0.06492266328	1.053679055	Cats__health
+vc71	matched	Other	2	9.483778394	10.98028057	0.05098154265	1.045827271	Cats__rijndael
+vc71	matched	Calls, recursion and dispatch	1	7.403556081	8.466886632	0.03979898037	1.035155427	Cats__obsequi
+vc71	matched_positive	Floating point and math	2	48.1777792	43.55440304	0.2589872309	1.194510376	Cats__timberwolf
+vc71	matched_positive	Array and matrix loops	2	22.85772821	24.18524859	0.1228753138	1.103729524	Cats__jpeg
+vc71	matched_positive	Containers, strings and allocation	1	12.07715811	12.81318117	0.06492266328	1.053679055	Cats__health
+vc71	matched_positive	Other	2	9.483778394	10.98028057	0.05098154265	1.045827271	Cats__rijndael
+vc71	matched_positive	Calls, recursion and dispatch	1	7.403556081	8.466886632	0.03979898037	1.035155427	Cats__obsequi
+clang	ranked	Floating point and math	2	44.95312031	37.19878663	0.7093222782	1.399254609	Cats__bullet
+clang	ranked	Other	2	20.97447909	23.1940314	0.3309595682	1.233016611	Cats__rijndael
+clang	ranked	Array and matrix loops	2	20.34591614	22.81522521	0.3210413757	1.228805701	Cats__jpeg
+clang	ranked	Containers, strings and allocation	1	9.598082357	10.98606167	0.1514496346	1.104302997	Cats__health
+clang	ranked	Calls, recursion and dispatch	1	4.128402107	5.805895089	0.06514269905	1.053831571	Cats__obsequi
+clang	all_positive	Floating point and math	2	44.95312031	37.19878663	0.7093222782	1.399254609	Cats__bullet
+clang	all_positive	Other	2	20.97447909	23.1940314	0.3309595682	1.233016611	Cats__rijndael
+clang	all_positive	Array and matrix loops	2	20.34591614	22.81522521	0.3210413757	1.228805701	Cats__jpeg
+clang	all_positive	Containers, strings and allocation	1	9.598082357	10.98606167	0.1514496346	1.104302997	Cats__health
+clang	all_positive	Calls, recursion and dispatch	1	4.128402107	5.805895089	0.06514269905	1.053831571	Cats__obsequi
+clang	whole	Floating point and math	2	44.90800685	37.16731206	0.7096986002	1.399391848	Cats__bullet
+clang	whole	Other	2	21.00501298	23.2131667	0.3319503437	1.233524213	Cats__rijndael
+clang	whole	Array and matrix loops	2	20.357726	22.8216284	0.3217210171	1.229165278	Cats__jpeg
+clang	whole	Containers, strings and allocation	1	9.589807825	10.97865309	0.1515514419	1.104353824	Cats__health
+clang	whole	Calls, recursion and dispatch	1	4.139446349	5.819239754	0.06541727157	1.054021672	Cats__obsequi
+clang	matched	Floating point and math	2	44.95312031	37.19878663	0.7093222782	1.399254609	Cats__bullet
+clang	matched	Other	2	20.97447909	23.1940314	0.3309595682	1.233016611	Cats__rijndael
+clang	matched	Array and matrix loops	2	20.34591614	22.81522521	0.3210413757	1.228805701	Cats__jpeg
+clang	matched	Containers, strings and allocation	1	9.598082357	10.98606167	0.1514496346	1.104302997	Cats__health
+clang	matched	Calls, recursion and dispatch	1	4.128402107	5.805895089	0.06514269905	1.053831571	Cats__obsequi
+clang	matched_positive	Floating point and math	2	44.95312031	37.19878663	0.7093222782	1.399254609	Cats__bullet
+clang	matched_positive	Other	2	20.97447909	23.1940314	0.3309595682	1.233016611	Cats__rijndael
+clang	matched_positive	Array and matrix loops	2	20.34591614	22.81522521	0.3210413757	1.228805701	Cats__jpeg
+clang	matched_positive	Containers, strings and allocation	1	9.598082357	10.98606167	0.1514496346	1.104302997	Cats__health
+clang	matched_positive	Calls, recursion and dispatch	1	4.128402107	5.805895089	0.06514269905	1.053831571	Cats__obsequi
