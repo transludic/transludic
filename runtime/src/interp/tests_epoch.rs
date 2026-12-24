@@ -71,16 +71,6 @@ fn in_child(var: &str, name: &str) -> bool {
     false
 }
 
-const SITES: [Site; 7] = [
-    Site::Interp,
-    Site::Builtin,
-    Site::Enter,
-    Site::Turn,
-    Site::JitFallback,
-    Site::JitStore,
-    Site::JitPush,
-];
-
 /// Nothing has read the epoch (a program of translated code, without a JIT): a bump is no
 /// locked add, and the count stays. The first `get` turns the bumps on, and every bump after
 /// it moves the epoch: no reader can hold a value that a bump left alone.
@@ -96,7 +86,7 @@ fn bumps_move_the_epoch_only_once_it_is_read() {
 
     assert!(!read(), "something read the epoch before the test");
     let start = raw();
-    for site in SITES {
+    for site in Site::ALL {
         bump(site);
     }
     {
@@ -111,7 +101,7 @@ fn bumps_move_the_epoch_only_once_it_is_read() {
     assert_eq!(recorded, start);
     // Every site moves it from now on, by one each: the recorded value never matches again.
     let mut last = recorded;
-    for site in SITES {
+    for site in Site::ALL {
         bump(site);
         let now = get();
         assert_eq!(now, last + 1, "{site:?} didn't move the epoch by one");

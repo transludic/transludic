@@ -35,7 +35,8 @@
 //!
 //! Until something reads it (`get`) it doesn't move either: a program of translated code only,
 //! which has no JIT, would pay a locked add at every builtin's return for a count nobody
-//! compares. Why no reader misses a change it saw before:
+//! compares (nor is such a bump counted: `counts` are of the moves since the first `get`). Why
+//! no reader misses a change it saw before:
 //! - A reader records an epoch only after a `get`, and the first `get` turns the bumps on
 //!   before it loads the count, so no recorded value is older than a bump that was left out.
 //! - Every bump is made by a guest thread (the list above; no host thread bumps). With turns, a
@@ -72,6 +73,27 @@ pub enum Site {
     JitPush,
 }
 
+impl Site {
+    /// Every site, in `SITES`' order.
+    pub const ALL: [Site; SITES.len()] = [
+        Site::Interp,
+        Site::Builtin,
+        Site::Enter,
+        Site::Turn,
+        Site::JitFallback,
+        Site::JitStore,
+        Site::JitPush,
+    ];
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < Site::ALL.len() {
+        assert!(Site::ALL[i] as usize == i);
+        i += 1;
+    }
+};
+
 pub const SITES: [&str; 7] = [
     "interp",
     "builtin",
@@ -100,21 +122,23 @@ fn first_read() {
 }
 
 /// Whether the bumps move the epoch yet (tests).
-#[cfg(test)]
+#[cfg(all(test, feature = "interp"))]
 pub(crate) fn read() -> bool {
     READ.load(Relaxed)
 }
 
 /// The count itself, without turning the bumps on (tests).
-#[cfg(test)]
+#[cfg(all(test, feature = "interp"))]
 pub(crate) fn raw() -> u64 {
     EPOCH.load(Acquire)
 }
 
 /// Guest memory may have changed (`site`). An atomic add (Release, `get` Acquire): bumps on
-/// two threads at once (a host thread's builtin beside a guest thread, test threads) neither
-/// lose one nor move the epoch back to a value a region recorded, and a check that reads the
-/// bumped epoch sees the writes made before the bump.
+/// two threads at once (test threads, and guest threads around a change of the parallel mode;
+/// with turns one guest thread runs at a time, and no host thread bumps: the module's note)
+/// neither lose one nor move the epoch back to a value a region recorded, and a check that
+/// reads the bumped epoch sees the writes made before the bump. Nothing moves, and nothing is
+/// counted, before the first `get`.
 #[inline(always)]
 pub fn bump(site: Site) {
     if !READ.load(Relaxed) || crate::interrupt::atomic_locked() {
@@ -131,12 +155,13 @@ pub(crate) fn moved() {
     EPOCH.fetch_add(1, Release);
 }
 
-/// Count the bumps by site from now on (the JIT's stats).
+/// Count the bumps that move the epoch, by site, from now on (the JIT's stats).
 pub fn count(on: bool) {
     COUNT.store(on, Relaxed);
 }
 
-/// The bumps by site (`SITES`) while counted.
+/// The bumps that moved the epoch, by site (`SITES`), while counted: none before the first
+/// `get`, which the JIT makes at its first entry check.
 pub fn counts() -> [u64; 7] {
     std::array::from_fn(|i| BY[i].load(Relaxed))
 }
