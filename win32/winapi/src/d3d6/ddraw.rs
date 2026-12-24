@@ -1420,6 +1420,76 @@ pub mod IDirectDrawSurface4 {
             );
             return DDERR_CANNOTATTACHSURFACE;
         }
+        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
+        // surface_attachable_for_flip branch).
+        if for_flip {
+            if t.caps & DDSCAPS_PRIMARYSURFACE != 0 && lock().exclusive_owner == 0 {
+                return DDERR_NOEXCLUSIVEMODE;
+            }
+            if t.flip_next == a {
+                return DDERR_SURFACEALREADYATTACHED;
+            }
+            let a_linked = x.flip_next != 0
+                || !x.attached.is_empty()
+                || lock().surfaces.values().any(|y| y.attached.contains(&a));
+            if a_linked || (x.width, x.height) != (t.width, t.height) || x.format != t.format {
+                return DDERR_CANNOTATTACHSURFACE;
+            }
+            {
+                let mut st = lock();
+                if let Some(xs) = st.surfaces.get_mut(&a) {
+                    xs.saved_caps = xs.caps & !DDSCAPS_FRONTBUFFER;
+                    xs.flip_chain_start = false;
+                    xs.caps |= DDSCAPS_FLIP;
+                }
+                let old_next = st.surfaces.get(&this).map_or(0, |ts| ts.flip_next);
+                if old_next == 0 {
+                    let mut t_has_back = false;
+                    if let Some(ts) = st.surfaces.get_mut(&this) {
+                        ts.flip_chain_start = true;
+                        ts.flip_next = a;
+                        if !ts.attached.contains(&a) {
+                            ts.attached.push(a);
+                        }
+                        ts.saved_caps = ts.caps & !DDSCAPS_FRONTBUFFER;
+                        ts.caps |= DDSCAPS_FLIP;
+                        if ts.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER) == 0 {
+                            ts.caps |= DDSCAPS_FRONTBUFFER;
+                        }
+                        t_has_back = ts.caps & DDSCAPS_BACKBUFFER != 0;
+                    }
+                    if let Some(xs) = st.surfaces.get_mut(&a) {
+                        xs.flip_next = this;
+                        if !xs.attached.contains(&this) {
+                            xs.attached.push(this);
+                        }
+                        if t_has_back {
+                            xs.caps |= DDSCAPS_FRONTBUFFER;
+                        } else {
+                            xs.caps |= DDSCAPS_BACKBUFFER;
+                        }
+                    }
+                } else {
+                    if let Some(ts) = st.surfaces.get_mut(&this) {
+                        ts.attached.retain(|&y| y != old_next);
+                        if !ts.attached.contains(&a) {
+                            ts.attached.push(a);
+                        }
+                        ts.flip_next = a;
+                    }
+                    if let Some(xs) = st.surfaces.get_mut(&a) {
+                        xs.flip_next = old_next;
+                        if !xs.attached.contains(&old_next) {
+                            xs.attached.push(old_next);
+                        }
+                    }
+                }
+            }
+            update_backbuffer_count(this, true);
+            surface_addref(a);
+            refresh_screen_objects();
+            return DD_OK;
+        }
         // Already attached somewhere (Wine: ddraw_surface_attach_surface's next_attached /
         // first_attached check): attached to a surface, holding attachments of its own, or
         // made with another surface (a chain's buffers, mip levels).
@@ -1430,17 +1500,6 @@ pub mod IDirectDrawSurface4 {
             || lock().surfaces.values().any(|y| y.attached.contains(&a));
         if attached_somewhere {
             return DDERR_SURFACEALREADYATTACHED;
-        }
-        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
-        // surface_attachable_for_flip branch, which makes both flippable and links them in a
-        // ring): not built here. Less than Wine, said loudly; v4 surfaces attach plainly, as in
-        // Wine.
-        if for_flip {
-            crate::faked::faked!(
-                "d3d6",
-                "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand): refused (DDERR_CANNOTATTACHSURFACE)"
-            );
-            return DDERR_CANNOTATTACHSURFACE;
         }
         if let Some(s) = lock().surfaces.get_mut(&this) {
             s.attached.push(a);
@@ -1553,6 +1612,10 @@ pub mod IDirectDrawSurface4 {
         let Some(x) = surf(a) else {
             return DDERR_CANNOTDETACHSURFACE;
         };
+        const NOT_FLIP: u32 = DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY;
+        if x.v1 && x.root == 0 && x.caps & NOT_FLIP == 0 {
+            return detach_from_flip(ctx, this, a);
+        }
         if !surf(this).is_some_and(|t| t.attached.contains(&a)) {
             return DDERR_CANNOTDETACHSURFACE;
         }
