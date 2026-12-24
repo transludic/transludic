@@ -824,6 +824,74 @@ pub(crate) struct Out {
     pub(crate) xmm: [u128; 8],
     pub(crate) mmx: [u64; 8],
     pub(crate) mem: Vec<u8>,
+    /// The widths (4 for singles, 8 for doubles, or both) of the results of the function's SSE
+    /// arithmetic and conversions that llvm.rs lowers to LLVM's own operations (`plain_fp`):
+    /// where this run holds a NaN of that width, the run or the hardware it is compared with
+    /// may hold any other (`diff`, `Out::same`). 0 from `out`; `check_target` sets it on the
+    /// compiled run.
+    pub(crate) plain_fp: u8,
+}
+
+/// The widths of the NaN results `r`'s operations leave to LLVM (ir::Bin::FAdd: NaN bits
+/// aren't kept, deusex-web issue 15), 4 for singles and 8 for doubles, or'd: single and double
+/// add, subtract, multiply, divide and square root, scalar or packed, and the conversions
+/// between the two widths. Not the operations where a NaN operand decides something else (min,
+/// max, the compares, the conversions to integers): those must match bit for bit, so a region
+/// with only those gives 0.
+pub(crate) fn plain_fp(r: &ir::Region) -> u8 {
+    use ir::Packed::{AddPs, DivPs, MulPs, SqrtPs, SubPs};
+    use ir::{Bin, Op, Sd, SdOp, SdSrc};
+    let width = |op: &Op| match op {
+        Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, ..) | Op::F32Sqrt(_) => 4,
+        Op::Packed { op, .. } if matches!(op, AddPs | SubPs | MulPs | DivPs | SqrtPs) => 4,
+        Op::Sd(Sd::ToF32(_)) => 4,
+        Op::Sd(Sd::Arith(op, _, src) | Sd::ArithHi(op, _, src))
+            if !matches!(op, SdOp::Min | SdOp::Max | SdOp::Mov) || matches!(src, SdSrc::F32(_)) =>
+        {
+            8
+        }
+        _ => 0,
+    };
+    (r.blocks.iter().flat_map(|b| &b.ops)).fold(0, |w, op| w | width(op))
+}
+
+/// The first byte at which `got` and `want` differ. With `widths` (4, 8 or both), not inside a
+/// single or a double of such a width (at any offset: stores aren't aligned) that is a NaN in
+/// both: one NaN is as good as another there, and everything else, a NaN against a number
+/// included, must be equal. The bytes carry no types, so with both widths the upper half of a
+/// double that is an infinity or above 2^1016 reads as a single NaN, and passes against a
+/// double NaN: only a function that has results of both widths is compared that loosely.
+pub(crate) fn first_apart(got: &[u8], want: &[u8], widths: u8) -> Option<usize> {
+    assert_eq!(got.len(), want.len());
+    let nan = |b: &[u8]| match b.len() {
+        4 => f32::from_le_bytes(b.try_into().unwrap()).is_nan(),
+        _ => f64::from_le_bytes(b.try_into().unwrap()).is_nan(),
+    };
+    let mut o = 0;
+    'bytes: while o < got.len() {
+        if got[o] == want[o] {
+            o += 1;
+            continue;
+        }
+        for w in [4usize, 8].into_iter().filter(|w| widths as usize & w != 0) {
+            for s in (o + 1).saturating_sub(w)..=o {
+                if s + w <= got.len() && nan(&got[s..s + w]) && nan(&want[s..s + w]) {
+                    o = s + w;
+                    continue 'bytes;
+                }
+            }
+        }
+        return Some(o);
+    }
+    None
+}
+
+impl Out {
+    /// Whether this run's bytes `got` are the reference's `want`, any NaN for a NaN where the
+    /// function's arithmetic is LLVM's (`plain_fp`).
+    pub(crate) fn same(&self, got: &[u8], want: &[u8]) -> bool {
+        first_apart(got, want, self.plain_fp).is_none()
+    }
 }
 
 pub(crate) fn out(ctx: &Context, ret: u32) -> Out {
@@ -846,41 +914,33 @@ pub(crate) fn out(ctx: &Context, ret: u32) -> Out {
         xmm,
         mmx,
         mem,
+        plain_fp: 0,
     }
-}
-
-// Compare floating-point outputs by bits except for the choice of NaN.
-pub(crate) fn same_nan(a: &[u8], b: &[u8], i: usize) -> bool {
-    let nan = |bytes: &[u8], width| {
-        let at = i / width * width;
-        let Some(x) = bytes.get(at..at + width) else {
-            return false;
-        };
-        if width == 4 {
-            f32::from_le_bytes(x.try_into().unwrap()).is_nan()
-        } else {
-            f64::from_le_bytes(x.try_into().unwrap()).is_nan()
-        }
-    };
-    [4, 8]
-        .into_iter()
-        .any(|width| nan(a, width) && nan(b, width))
 }
 
 pub(crate) fn same_double(a: u64, b: u64) -> bool {
     a == b || (f64::from_bits(a).is_nan() && f64::from_bits(b).is_nan())
 }
 
+/// What differs between the compiled run (`c`) and the interpreter's (`i`); a NaN in both of a
+/// width in `c.plain_fp` counts as the same (`Out::same`).
 pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
-    compare(c, i, flags_mask, false)
+    compare(c, i, flags_mask, c.plain_fp)
 }
 
-fn compare(c: &Out, i: &Out, flags_mask: u32, floating_stores: bool) -> Vec<String> {
+/// The widths (`first_apart`) of the NaNs a function that has results of `plain` widths, and x87
+/// code or not, may leave in memory: an x87 store's type isn't known here, so both.
+fn stored_fp(plain: u8, x87: bool) -> u8 {
+    plain | if x87 { 4 | 8 } else { 0 }
+}
+
+/// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`).
+fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
     }
-    if c.regs != i.regs {
+    if (c.regs.iter().zip(&i.regs)).any(|(x, y)| !c.same(&x.to_le_bytes(), &y.to_le_bytes())) {
         bad.push(format!("regs {:x?} interp {:x?}", c.regs, i.regs));
     }
     if c.sregs != i.sregs {
@@ -899,15 +959,13 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, floating_stores: bool) -> Vec<Stri
     {
         bad.push(format!("x87 {:x?} interp {:x?}", c.fpu, i.fpu));
     }
-    if c.xmm != i.xmm {
+    if (c.xmm.iter().zip(&i.xmm)).any(|(x, y)| !c.same(&x.to_le_bytes(), &y.to_le_bytes())) {
         bad.push(format!("xmm {:x?} interp {:x?}", c.xmm, i.xmm));
     }
     if c.mmx != i.mmx {
         bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
-    if let Some(o) = (0..c.mem.len())
-        .find(|&o| c.mem[o] != i.mem[o] && !(floating_stores && same_nan(&c.mem, &i.mem, o)))
-    {
+    if let Some(o) = first_apart(&c.mem, &i.mem, stored) {
         let a = if (o as u32) < DATA_LEN {
             DATA + o as u32
         } else {
@@ -1150,6 +1208,7 @@ fn check_target_ran(
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
+    let plain: Vec<u8> = refs.iter().map(|r| plain_fp(r)).collect();
     let registers = registers();
     let mut ll = if registers {
         llvm::module_tc_registers(&refs, &resolve, &crate::calls::X86_64, Some(&depths))
@@ -1200,7 +1259,7 @@ fn check_target_ran(
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
     let watched = cases.iter().zip(&starts).zip(regions.iter().zip(&m.fns));
-    for (((f, starts), (r, t)), heads) in watched.zip(heads) {
+    for ((((f, starts), (r, t)), heads), &plain_fp) in watched.zip(heads).zip(&plain) {
         let at = r.pc;
         let e = *starts
             .iter()
@@ -1280,7 +1339,10 @@ fn check_target_ran(
                     // the same start, must report and panic alike, in the same state.
                     let got = (panic_text(&*p), runtime::take_failure());
                     let at = got.1.map_or(0, |(_, a)| a);
-                    let c = out(&ctx, at);
+                    let c = Out {
+                        plain_fp,
+                        ..out(&ctx, at)
+                    };
                     start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
                     let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         interp(&mut ctx, e, 100_000)
@@ -1352,7 +1414,10 @@ fn check_target_ran(
                 }
                 _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
             };
-            let c = out(&ctx, pc);
+            let c = Out {
+                plain_fp,
+                ..out(&ctx, pc)
+            };
             // The callees ran in the interpreter (`callee`): the runtime counts those as steps.
             let (counted, called) = (unsafe { *m.count }, STEPS.get());
             let safepoints =
@@ -1385,7 +1450,8 @@ fn check_target_ran(
                 );
             }
             let i = out(&ctx, ret);
-            let bad = compare(&c, &i, ARITH, llvm::vec_mask(r) & llvm::TC_X87 != 0);
+            let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
+            let bad = compare(&c, &i, ARITH, stored);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             // The by-hand expectations know nothing of a sweep's safepoint writes.
             let bad = if sweep {
@@ -1399,7 +1465,7 @@ fn check_target_ran(
                 f.name,
                 bad.join("; ")
             );
-            wasm.end(x, called, (&c, &i), ARITH, STEPS.get());
+            wasm.end(x, called, (&c, &i), ARITH, (stored, STEPS.get()));
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
         if let Some((_, n)) = &f.site {
@@ -4453,54 +4519,6 @@ fn tc_partial_flags() {
             ),
         ],
         32,
-    );
-}
-
-#[test]
-fn tc_scalar_nan_path() {
-    let body = b(|a| {
-        a.movss(xmm0, dword_ptr(esi))?;
-        a.mulss(xmm0, dword_ptr(esi + 4))?;
-        a.sqrtss(xmm1, xmm0)?;
-        a.addss(xmm1, xmm0)?;
-        a.ret()
-    });
-    check_ir(
-        "tc_scalar_nan_path",
-        vec![fun("scalar NaN repairs", body, vec![])],
-        16,
-        &Hooks::none(),
-        |ll| {
-            assert_eq!(ll.matches("call i32 @tcir_result32(").count(), 3);
-            assert_eq!(ll.matches("define internal i32 @tcir_nan32(").count(), 1);
-        },
-    );
-}
-
-#[test]
-fn tc_packed_nan_path() {
-    let body = b(|a| {
-        a.movups(xmm0, xmmword_ptr(esi + 1))?;
-        a.mulps(xmm0, xmmword_ptr(esi + 16))?;
-        a.sqrtps(xmm1, xmm0)?;
-        a.addps(xmm1, xmm0)?;
-        a.movups(xmmword_ptr(edi + 3), xmm1)?;
-        a.ret()
-    });
-    check_ir(
-        "tc_packed_nan_path",
-        vec![fun("packed NaN repairs", body, vec![])],
-        16,
-        &Hooks::none(),
-        |ll| {
-            assert_eq!(ll.matches("call <4 x i32> @tcir_result4(").count(), 3);
-            assert_eq!(ll.matches(" = load <4 x i32>").count(), 2);
-            // The guest's store, and each of the four results into its register.
-            assert_eq!(ll.matches("  store <4 x i32>").count(), 5);
-            assert!(ll.contains("fmul <4 x float>"));
-            assert!(ll.contains("fadd <4 x float>"));
-            assert!(!ll.contains("@tcir_result32("));
-        },
     );
 }
 
@@ -8137,7 +8155,7 @@ pub(crate) fn check_linked_call(
     STEPS.set(0);
     let pc = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
-    let bad = compare(&out(ctx, pc), &expected, ARITH, m.x87);
+    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
     STEPS.get() != 0
 }

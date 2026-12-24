@@ -57,6 +57,10 @@ pub enum Bin {
     /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
     /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
     /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    /// llvm.rs lowers these (FDiv, Op::F32Sqrt, the packed and the double forms too) to LLVM's
+    /// own operation and nothing more: a NaN result is some NaN, not necessarily x86's
+    /// (deusex-web issue 15: NaN bits aren't kept). wasm.rs keeps x86's, for the JIT's
+    /// byte-for-byte check against the interpreter.
     FAdd,
     FSub,
     FMul,
@@ -327,6 +331,7 @@ pub enum Op {
     /// The value: the single's square root (bits), round to nearest, by SSE's NaN rules as
     /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
     /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
+    /// llvm.rs: any NaN (Bin::FAdd).
     F32Sqrt(V),
     /// ldmxcsr of the value: MXCSR isn't modelled, so the runtime only reports a mode it would
     /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
@@ -429,8 +434,8 @@ pub enum Op {
 /// are bytes, `W` words, `D` dwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
-    /// Four singles, with the same per-lane NaN bits as Bin::FAdd
-    /// and F32Sqrt. SqrtPs uses only the source (b).
+    /// Four singles, each lane as Bin::FAdd and F32Sqrt (llvm.rs: any NaN, as there). SqrtPs
+    /// uses only the source (b).
     AddPs,
     SubPs,
     MulPs,
@@ -618,7 +623,10 @@ pub enum X87 {
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
 /// front end reloads lanes it holds after one), as the interpreter's (runtime interp_isa.rs sse:
-/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278).
+/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278). llvm.rs gives a NaN
+/// result of Add/Sub/Mul/Div/Sqrt, ToF32 and an F32 source some NaN, not necessarily x86's
+/// (Bin::FAdd); what a NaN operand decides stays x86's: Min/Max's choice, Cmp's flags, ToI32's
+/// 0x8000_0000.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sd {
     /// xmm(d)'s low double = op(it, the source); its high 64 bits are untouched. Add/Sub/Mul/
