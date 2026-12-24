@@ -129,6 +129,39 @@ fn dos_instructions_lower() {
     }
 }
 
+/// Every conditional jump ends a block of a flat DOS function, short and near: the sixteen of
+/// the Intel SDM's Jcc table (vol. 2A), by opcode 70h + cc and 0f 80h + cc. tc asks for no
+/// test of a jump's mnemonic, as in a Windows module (issue 2852: it asked, and a function
+/// with one of the eleven that tc_supported doesn't list stayed in Rust mode).
+#[test]
+fn every_conditional_jump_lowers() {
+    use Mnemonic::*;
+    use iced_x86::{Decoder, DecoderOptions};
+    let jumps = [
+        Jo, Jno, Jb, Jae, Je, Jne, Jbe, Ja, Js, Jns, Jp, Jnp, Jl, Jge, Jle, Jg,
+    ];
+    for (cc, m) in jumps.into_iter().enumerate() {
+        let cc = cc as u8;
+        // jcc over `inc eax` to `ret`.
+        for jump in [&[0x70 + cc, 0x01][..], &[0x0f, 0x80 + cc, 0x01, 0, 0, 0]] {
+            let i = Decoder::with_ip(32, jump, 0x1000, DecoderOptions::NONE).decode();
+            let next = 0x1000 + jump.len() as u32;
+            assert_eq!(
+                (i.mnemonic(), i.near_branch32(), i.len()),
+                (m, next + 1, jump.len()),
+                "{jump:x?}"
+            );
+            let code = [(0x1000, jump), (next, &[0x40][..]), (next + 1, &[0xc3][..])];
+            for flat_dos in [true, false] {
+                let r = one(flat_dos, &code).unwrap_or_else(|e| panic!("{m:?} {flat_dos}: {e:x?}"));
+                assert_eq!(r.dos, flat_dos);
+                let taken = |o: &ir::Op| matches!(o, ir::Op::BrIf(_, ir::Target::Block(_)));
+                assert!(count(&r, taken) >= 1, "{m:?} {flat_dos}");
+            }
+        }
+    }
+}
+
 /// Every instruction the front end lowers in a flat DOS module has a test (tcir
 /// tc_supported_dos): over the one-byte and 0f maps with their prefixes, as ir_tc_allowlist.
 #[test]

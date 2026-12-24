@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use iced_x86::code_asm::*;
 use runtime::{Context, Flags, dos, interrupt};
 
-use crate::tests_exec::{Asm, case};
+use crate::tests_exec::{Asm, case, jcc};
 use crate::tests_tcexec_fns::{DATA, DATA_LEN, DONE, Dos, Hooks, Out, STACK, STACK_LO};
 use crate::tests_tcexec_fns::{check_hooked, fun};
 
@@ -1082,6 +1082,139 @@ fn tc_dos_flags_across_calls() {
             bad
         },
     );
+}
+
+// ---- Conditional jumps.
+
+/// The condition codes in opcode order (70h + cc), as `tests_exec::jcc` numbers them.
+const CC: [&str; 16] = [
+    "o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g",
+];
+
+/// CF, PF, ZF, SF, OF.
+type Status = (bool, bool, bool, bool, bool);
+
+/// Whether `j<cc>` jumps: the conditions of the Intel SDM's Jcc table (vol. 2A, "Jcc: Jump if
+/// Condition Is Met").
+fn jumps(cc: &str, (cf, pf, zf, sf, of): Status) -> bool {
+    match cc {
+        "o" => of,
+        "no" => !of,
+        "b" => cf,
+        "ae" => !cf,
+        "e" => zf,
+        "ne" => !zf,
+        "be" => cf || zf,
+        "a" => !cf && !zf,
+        "s" => sf,
+        "ns" => !sf,
+        "p" => pf,
+        "np" => !pf,
+        "l" => sf != of,
+        "ge" => sf == of,
+        "le" => zf || sf != of,
+        "g" => !zf && sf == of,
+        _ => panic!("{cc}: no condition code"),
+    }
+}
+
+/// Each of the sixteen conditional jumps, taken and not, on the flags the function is entered
+/// with (its caller's: every combination of CF, PF, ZF, SF and OF, twice) and on those of a
+/// `cmp` before it (eight values against each other: equal, either side of the signed and the
+/// unsigned wrap). The flags leave the function as they were at the jump.
+#[test]
+fn tc_dos_conditional_jumps() {
+    if !alone("tc_dos_conditional_jumps") {
+        return;
+    }
+    const VALUES: [u32; 8] = [
+        0,
+        1,
+        2,
+        0x7fff_fffe,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x8000_0001,
+        0xffff_ffff,
+    ];
+    const CMP: &str = " after cmp";
+    fn entered(k: usize) -> Status {
+        let bit = |n: usize| k >> n & 1 != 0;
+        (bit(0), bit(1), bit(2), bit(3), bit(4))
+    }
+    let mut cases = Vec::new();
+    for (cc, name) in CC.iter().enumerate() {
+        for cmp in [false, true] {
+            let name = format!("j{name}{}", if cmp { CMP } else { " at entry" });
+            let (n, body) = case(name, move |a| {
+                let mut taken = a.create_label();
+                if cmp {
+                    a.cmp(eax, edx)?;
+                }
+                jcc(a, cc, taken)?;
+                a.mov(ecx, 0x100)?;
+                a.ret()?;
+                a.set_label(&mut taken)?;
+                a.mov(ecx, 0x101)?;
+                a.ret()
+            });
+            cases.push((n, body, Vec::new()));
+        }
+    }
+    // Per case: the runs that must not jump, and those that must.
+    let seen: Mutex<BTreeMap<String, [u32; 2]>> = Mutex::new(BTreeMap::new());
+    run(
+        "tc_dos_conditional_jumps",
+        true,
+        cases,
+        |k, ctx| {
+            let (cf, pf, zf, sf, of) = entered(k);
+            let f = &mut ctx.cpu.flags;
+            f.set(Flags::CF, cf);
+            f.set(Flags::PF, pf);
+            f.set(Flags::ZF, zf);
+            f.set(Flags::SF, sf);
+            f.set(Flags::OF, of);
+            ctx.cpu.regs.eax = VALUES[k % 8];
+            ctx.cpu.regs.edx = VALUES[k / 8 % 8];
+        },
+        &|name, k, p, e| {
+            let mut bad = Vec::new();
+            let cc = name[1..].split(' ').next().expect("the condition code");
+            let status = if name.ends_with(CMP) {
+                // cmp's flags are sub's (Intel SDM vol. 2A CMP, vol. 2B SUB): CF a borrow, OF
+                // a signed overflow, PF the low byte's even parity.
+                let (x, y) = (p.regs[EAX], p.regs[EDX]);
+                let r = x.wrapping_sub(y);
+                (
+                    x < y,
+                    (r as u8).count_ones() % 2 == 0,
+                    r == 0,
+                    r >> 31 != 0,
+                    (x as i32).checked_sub(y as i32).is_none(),
+                )
+            } else {
+                entered(k)
+            };
+            let jump = jumps(cc, status);
+            seen.lock().unwrap().entry(name.to_string()).or_default()[jump as usize] += 1;
+            want(&mut bad, "ecx", e.out.regs[ECX], 0x100 | jump as u32);
+            let (cf, pf, zf, sf, of) = status;
+            let word = [(cf, 0), (pf, 2), (zf, 6), (sf, 7), (of, 11)]
+                .iter()
+                .fold(0, |w, &(on, bit)| w | (on as u32) << bit);
+            want(&mut bad, "flags out", e.out.flags & 0x8c5, word);
+            bad
+        },
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 32, "{seen:?}");
+    for (name, [stays, goes]) in seen.iter() {
+        assert!(
+            *stays != 0 && *goes != 0,
+            "{name}: {stays} not taken, {goes} taken"
+        );
+    }
 }
 
 // ---- The interrupt check at loop heads.

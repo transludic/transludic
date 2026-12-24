@@ -60,12 +60,18 @@ pub fn loads_ds(i: &Instruction) -> bool {
             && i.op0_register() == Register::DS
 }
 
-/// Whether a flat DOS module's `i` is lowered, at a block's end or inside it (tc then asks for
-/// a test of its mnemonic).
+/// Whether tc asks for a test of `i`'s mnemonic before a flat DOS module's function with it is
+/// lowered (tc tcir.rs tc_supported_dos): what `supported` says of the instruction a Windows
+/// module has too, a block's end included (its jumps, calls and near returns are never asked
+/// about, there or here); otherwise whether it is lowered here, inside a block or as one of
+/// the ends only a flat DOS module has (a far return, iretd, `call m16:32`).
 pub fn dos_lowers(i: &Instruction) -> bool {
-    match end_of(i, tcfn::end_of) {
-        None => refused(i).is_none(),
+    match end_of(i, |_| None) {
         Some(end) => end.is_ok(),
+        None if i.code() != Code::Int_imm8 && tcfn::end_of(&bare(i)).is_some() => {
+            supported(&bare(i))
+        }
+        None => refused(i).is_none(),
     }
 }
 
