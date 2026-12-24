@@ -3412,6 +3412,7 @@ entry:
         // so its input arguments and the values it computes have their usual names.
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
+        let outer = std::mem::replace(&mut self.outlined, true);
         let mut exact = w.range.clone();
         if !prefix && !direct {
             let parts = prefixes(&self.r.blocks[self.bi].ops, exact.clone());
@@ -3451,6 +3452,7 @@ entry:
         }
         self.ops(exact, None);
         self.vmask = saved;
+        self.outlined = outer;
         let attr = if inline {
             "alwaysinline"
         } else {
