@@ -24,7 +24,7 @@ fn only_valid_predictions_are_called_by_their_bodies() {
     regions.extend(sites[..8].iter().map(|s| caller(s.0)));
     // From 0x4805: 0x1000 - 0x4805 = -0x3805.
     regions.push(region(0x4800, &[0xe8, 0xfb, 0xc7, 0xff, 0xff, 0xc3]));
-    let mut owner: std::collections::HashMap<u32, u32> =
+    let mut owner: std::collections::BTreeMap<u32, u32> =
         regions.iter().map(|r| (r.pc, r.pc)).collect();
     owner.extend([(0x1002, 0x1000), (0x1600, 0x1600)]);
     let part = crate::codegen::func::Partition {

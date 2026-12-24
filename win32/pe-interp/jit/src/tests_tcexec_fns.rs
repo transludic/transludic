@@ -154,17 +154,20 @@ pub(crate) fn interp_until(
     limit: usize,
     stop: Option<u32>,
 ) -> Result<u32, String> {
-    interp_served(ctx, pc, limit, stop, &BTreeSet::new())
+    interp_served(ctx, pc, limit, stop, &BTreeSet::new(), None)
 }
 
 /// `interp_until`; `heads`: where a flat DOS function serves a requested interrupt (its loop
-/// heads).
+/// heads). `unwind_esp`: when set (called from `callee`), a jump whose `esp` has already moved
+/// past the caller-pushed return address slot (a `longjmp` out of the callee) marks
+/// `ctx.unwinding` and returns the jump target.
 fn interp_served(
     ctx: &mut Context,
     mut pc: u32,
     limit: usize,
     stop: Option<u32>,
     heads: &BTreeSet<u32>,
+    unwind_esp: Option<u32>,
 ) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
@@ -184,7 +187,15 @@ fn interp_served(
         let next = ins.next_ip32();
         match step_instr(ctx, &ins) {
             Flow::Next => pc = next,
-            Flow::Jump(t) => pc = t,
+            Flow::Jump(t) => {
+                if let Some(entry_esp) = unwind_esp
+                    && ctx.cpu.regs.esp.wrapping_sub(entry_esp).wrapping_sub(1) < 0x8000_0000
+                {
+                    ctx.unwinding = true;
+                    return Ok(t);
+                }
+                pc = t;
+            }
             Flow::Call(t) => {
                 ctx.push32(next);
                 depth += 1;
@@ -209,7 +220,16 @@ unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
     if !ctx.funcs.is_empty() {
         return ctx.dispatch(target);
     }
-    interp(ctx, target, 100_000).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
+    let entry_esp = ctx.cpu.regs.esp;
+    interp_served(
+        ctx,
+        target,
+        100_000,
+        None,
+        &BTreeSet::new(),
+        Some(entry_esp),
+    )
+    .unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
 }
 
 /// The function's blocks as tc's partition gives them: starts at the entry, each branch target
@@ -1652,7 +1672,7 @@ fn check_form(
                 WATCH.with_borrow_mut(|w| w.as_mut().map(|w| std::mem::take(&mut w.seen)));
             start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
             STEPS.set(0);
-            let ret = interp_served(&mut ctx, e, 100_000, gap, due)
+            let ret = interp_served(&mut ctx, e, 100_000, gap, due, None)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(got) = safepoints {
                 let want = WATCH.take().map_or(Vec::new(), |w| w.seen);
