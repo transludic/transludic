@@ -204,7 +204,8 @@ fn ir_steps_need_the_split() {
 
 /// Data behind a call that doesn't return, taken for code (bc's yyparse calls its fatal error
 /// function, and a table follows): the function is lowered whole, in the blocks it has without
-/// that data, and leaves the compiled code only at the instruction no processor runs there.
+/// that data, and leaves the compiled code only at the data's two instructions (the runtime
+/// steps lock adc; the program would stop at arpl).
 ///   1000: 33 c0               xor eax, eax
 ///   1002: 85 c9               test ecx, ecx
 ///   1004: 75 06               jne 0x100c
@@ -259,20 +260,20 @@ fn ir_steps_data_behind_a_call_that_does_not_return() {
         own.map(|b| (b.pc, b.ops.len())).collect::<Vec<_>>()
     };
     assert_eq!(real(&r), real(&plain));
-    // The entry point's calls and jumps lead to both; the build log names them.
+    // The entry point's calls and jumps lead to both; the build log names the one that stops.
     let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
     mark_reach(&mut sites, &s.module, &part, &s.blocks);
     let seen: Vec<_> = sites.iter().map(|s| (s.at, s.kind, s.reach)).collect();
     assert_eq!(
         seen,
         [
-            (0x1011, Kind::Stops, Reach::Direct),
+            (0x1011, Kind::Step, Reach::Direct),
             (0x1015, Kind::Stops, Reach::Direct)
         ]
     );
     let warning = stops_warning(&sites).expect("a warning");
     assert!(
-        warning.contains("STOPS at 2 instructions") && warning.contains("1011 lock adc"),
+        warning.contains("STOPS at 1 instructions") && warning.contains("1015 arpl"),
         "{warning}"
     );
 }
