@@ -30,7 +30,7 @@ pub mod stubreport;
 mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
 }
-pub use codegen::{RUSTFMT, SSE32};
+pub use codegen::{RUSTFMT, SSE32, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
