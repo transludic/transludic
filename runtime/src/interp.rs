@@ -43,8 +43,10 @@ use crate::{Context, FuncFn};
 
 #[path = "interp_isa.rs"]
 mod isa;
+mod origin;
 mod real;
 pub use isa::Flow;
+pub use origin::keep_image;
 pub use real::{RealHost, run_real};
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
@@ -278,7 +280,23 @@ pub fn accepts(ctx: &Context, pc: u32) -> bool {
 /// The interpreter as a dispatch target for `pc` (dispatch caches it like a translated function),
 /// or None if it won't take it.
 pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
-    accepts(ctx, pc).then_some(run as FuncFn)
+    let f: FuncFn = if crate::ircount::on() {
+        run_counted
+    } else {
+        run
+    };
+    accepts(ctx, pc).then_some(f)
+}
+
+/// `run` for an address the translation doesn't have, while THESEUS_IRCOUNT is set: its entries
+/// and the instructions interpreted from it are counted (smc_miss.rs).
+fn run_counted(ctx: &mut Context, pc: u32) -> u32 {
+    // Refused as `run` refuses it: not an entry.
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return pc;
+    }
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Untranslated);
+    run(ctx, pc)
 }
 
 // ---- Functions dropped from the code map (THESEUS_INTERP_FORCE), to run real code here.
@@ -430,7 +448,8 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if let Some(f) = ctx.find_func_raw(pc) {
+    let translated = ctx.find_func_raw(pc);
+    let mut region = if let Some(f) = translated {
         if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
             "cold"
         } else {
@@ -448,11 +467,26 @@ fn note_entry(ctx: &Context, pc: u32) {
     } else {
         "image"
     };
+    // With the image kept (DOS programs), its bytes tell a tc gap from the program's own writes.
+    let origin = match translated {
+        Some(_) => None,
+        None => origin::of(ctx, pc),
+    };
+    if let Some(o) = origin {
+        o.log(pc, &code_bytes(ctx, pc));
+        region = match o {
+            origin::Origin::Image { .. } => "image",
+            origin::Origin::Written | origin::Origin::Outside => "heap",
+        };
+    }
     if region == "image" {
         crate::log_missing_addr(pc);
     }
     let p = REPORT.load(Ordering::Relaxed);
     if p.is_null() {
+        if origin.is_some() {
+            return;
+        }
         log::warn!("interp: entered untranslated code at {pc:#x} ({region})");
     } else {
         let f: ReportFn = unsafe { std::mem::transmute(p) };
@@ -1355,6 +1389,8 @@ mod tests_maskmov;
 mod tests_mfence;
 #[cfg(test)]
 mod tests_operands;
+#[cfg(test)]
+mod tests_origin;
 #[cfg(test)]
 mod tests_real;
 #[cfg(test)]

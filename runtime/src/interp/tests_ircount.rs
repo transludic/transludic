@@ -56,7 +56,7 @@ fn site(pc: u32) -> Option<(u64, u64)> {
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 #[test]
 fn rewritten_site_counted() {
-    use crate::smc_miss;
+    use crate::smc_miss::{self, Why};
     let _serial = super::tests::serial();
     // xor eax, ecx; stc; adc eax, 1; ret
     let mut ctx = super::tests::context(&[0x31, 0xc8, 0xf9, 0x83, 0xd0, 0x01, 0xc3]);
@@ -80,9 +80,9 @@ fn rewritten_site_counted() {
     go(true);
     assert_eq!(site(0x1_0000), Some((2, 8)));
 
-    let outer = smc_miss::enter(0x2_0000);
+    let outer = smc_miss::enter(0x2_0000, Why::Rewritten);
     let e = std::panic::catch_unwind(|| {
-        let _inner = smc_miss::enter(0x3_0000);
+        let _inner = smc_miss::enter(0x3_0000, Why::Rewritten);
         smc_miss::step();
         std::panic::resume_unwind(Box::new(()));
     });

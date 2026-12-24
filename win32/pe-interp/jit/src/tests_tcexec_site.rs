@@ -352,6 +352,72 @@ fn tc_site_unknown_version() {
     }
 }
 
+/// Compiled code that writes a routine and calls it through a pointer, as a flat DOS program
+/// does: the runtime's dispatch finds no translation there and gives it to the interpreter, and
+/// the caller gets what an interpreter-only run gives (registers, memory, and the flags, which
+/// flat DOS calls pass both ways). The routine's bytes change from run to run.
+#[test]
+fn tc_calls_a_routine_it_wrote() {
+    use crate::{front, ir, llvm};
+    let _serial = crate::tests_exec::serial();
+    const ROUTINE: u32 = CODE + 0x80;
+    // xor esi, eax; stc; sbb (adc) eax, ebx; nop; ret; nop.
+    let routines: [[u8; 8]; 2] = [
+        [0x31, 0xc6, 0xf9, 0x19, 0xd8, 0x90, 0xc3, 0x90],
+        [0x31, 0xc6, 0xf9, 0x11, 0xd8, 0x90, 0xc3, 0x90],
+    ];
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(ecx, ROUTINE).unwrap();
+    // The routine's two halves come from the data (its bytes differ by run).
+    a.mov(edx, dword_ptr(edi)).unwrap();
+    a.mov(dword_ptr(ecx), edx).unwrap();
+    a.mov(edx, dword_ptr(edi + 4)).unwrap();
+    a.mov(dword_ptr(ecx + 4), edx).unwrap();
+    a.call(ecx).unwrap();
+    // The routine's carry.
+    a.adc(edx, 0).unwrap();
+    a.mov(dword_ptr(edi + 8), eax).unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(CODE as u64).unwrap();
+    assert!(code.len() < 0x80);
+    let blocks = blocks_of(&code, CODE, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let r = front::tcfn::lower(&front::tcfn::form_dos(CODE, &refs, false).unwrap()).0;
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let ll = llvm::module_tc_target(&[&r], &|_| None, false, false);
+    assert!(ll.contains("call i32 @tcir_dispatch("), "{ll}");
+    let Some(m) = load(&ll, &stubs(&Default::default()), "wrote_routine", &[CODE]) else {
+        return;
+    };
+    // A program with a function table: the stubs' calls go through its dispatch. The table has
+    // nothing at ROUTINE.
+    fn never(_: &mut runtime::Context, pc: u32) -> u32 {
+        panic!("dispatched to the caller, {pc:#x}")
+    }
+    static FUNCS: &[(u32, runtime::FuncFn)] = &[(CODE, never)];
+    runtime::interp_api::set_enabled(true);
+    runtime::interp_api::add_code_range(CODE, CODE + 0x100, true);
+    let memory = runtime::Memory::leak_new(1 << 20);
+    let mut ctx = runtime::Context::new(runtime::CPU::default(), 0, 0, memory, &[], FUNCS);
+    ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
+    for k in 0..16 {
+        let start = |ctx: &mut runtime::Context| {
+            init(ctx, k);
+            ctx.memory.bytes[ROUTINE as usize..][..8].fill(0xcc);
+            let from = ctx.cpu.regs.edi as usize;
+            ctx.memory.bytes[from..][..8].copy_from_slice(&routines[k / 2 % 2]);
+        };
+        start(&mut ctx);
+        let ret = interp_until(&mut ctx, CODE, 100, None).unwrap();
+        let want = out(&ctx, ret);
+        start(&mut ctx);
+        let ret = runtime::tcir::enter_dos(&mut ctx, CODE, CODE, m.fns[0]);
+        let bad = diff(&out(&ctx, ret), &want, 0x8c5);
+        assert!(bad.is_empty(), "run {k}: {}", bad.join("; "));
+    }
+}
+
 /// What `aam 10` leaves for AL (Intel SDM vol. 2A AAM: AH = AL / 10, AL = AL % 10; SF, ZF and
 /// PF by the new AL, the others undefined): AX, ZF, SF, PF.
 fn aam_10(value: u8) -> (u32, bool, bool, bool) {

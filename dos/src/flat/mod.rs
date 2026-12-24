@@ -574,6 +574,8 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     let mut mappings = Mappings::default();
     mappings.set_limit(runtime::guest_size());
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // The image as loaded tells code tc missed from code the program writes (interp/origin.rs).
+    runtime::interp_api::keep_image(&memory, &mappings);
     // Where the program's objects end: the PSP's 0x5c (DOS/4GW) tells Watcom's startup code.
     let top = mappings
         .vec()

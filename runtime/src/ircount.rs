@@ -91,7 +91,7 @@ pub(crate) fn set_on(on: bool) {
 }
 
 /// The totals, as written at exit: one `<class> <count>` line each, then the guards' exits, in
-/// all and by site (`site <address> <exits> <instructions interpreted from there>`).
+/// all and by site, and the entries to untranslated code by address (smc_miss::report).
 pub fn report() -> String {
     let names = ["inline", "helper", "step", "rust", "heap"];
     names
@@ -141,7 +141,7 @@ mod tests {
             classes,
             ["inline", "helper", "step", "rust", "heap", "guard"]
         );
-        assert!(sites.iter().all(|n| *n == "site"));
+        assert!(sites.iter().all(|n| ["site", "entry"].contains(n)));
         assert!(r.lines().take(6).all(|l| {
             l.split(' ')
                 .nth(1)
