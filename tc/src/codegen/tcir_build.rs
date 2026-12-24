@@ -19,6 +19,10 @@
 // the cache is capped at TCIR_CACHE_MAX_MB (default 8192), least recently used out first. Any
 // cache failure falls back to compiling; the cache never fails a build. The counts go to
 // $OUT_DIR/tcir-cache.txt (and a cargo warning under TCIR_CACHE_VERBOSE=1).
+//
+// Frames: for a wasm target, the largest frame of the objects linked (`wasm_frame`: parameters
+// plus declared locals) is handed to the crate as the environment variable TCIR_FRAME; the
+// generated init notes it, and the page bounds nested calls by it (issue 3001).
 #![allow(dead_code, deprecated)]
 
 use std::collections::HashSet;
@@ -26,7 +30,7 @@ use std::hash::{Hasher, SipHasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Bumped whenever what goes into an object changes outside the key's inputs, and with the
@@ -64,6 +68,9 @@ pub struct Config {
 
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
+
+/// wasm32: O2, then critical edges split for llc (`Config::for_target`).
+pub const WASM_PASSES: &str = "-passes=default<O2>,function(break-crit-edges)";
 
 /// A counted dot product shares two widened stream addresses. SLP packs
 /// the main loop, but the scalar tail can extract the same lane again at
@@ -206,6 +213,11 @@ impl Config {
         // the empty splits. Keep this to the target measured so far.
         let pipeline = if target.starts_with("x86_64-") {
             X86_64_PASSES
+        } else if wasm {
+            // llc gives each value that is live across a critical edge a wasm local of
+            // its own; a function with many entries then has hundreds. Splitting the
+            // edges after O2 gives its coalescing a block to put the copies in.
+            WASM_PASSES
         } else {
             "-O2"
         };
@@ -584,6 +596,84 @@ fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: O
     assert!(linked, "llc {}", ll.display());
 }
 
+/// The largest frame of a wasm object's functions: a function's parameters plus the locals it
+/// declares. A browser's first tier gives every one of them a slot on the stack, live or not
+/// (Safari 16 bytes, Chrome 4), so this, not the shadow stack, is what bounds how deep
+/// translated calls can nest in a worker (winapi program.rs web_depth_limit; issue 3001).
+/// 0 for an object without code; None for anything that isn't an object llc writes for us
+/// (types of one byte only).
+pub fn wasm_frame(obj: &[u8]) -> Option<u32> {
+    fn leb(d: &[u8], p: &mut usize) -> Option<u32> {
+        let mut r = 0u32;
+        for shift in [0, 7, 14, 21, 28] {
+            let b = *d.get(*p)?;
+            *p += 1;
+            r |= ((b & 0x7f) as u32) << shift;
+            if b < 0x80 {
+                return Some(r);
+            }
+        }
+        None
+    }
+    // `n` value types, one byte each (numbers and vectors 0x7b..=0x7f, funcref, externref).
+    fn types(d: &[u8], p: &mut usize, n: u32) -> Option<()> {
+        let end = p.checked_add(n as usize)?;
+        d.get(*p..end)?.iter().all(|&t| t >= 0x6f).then_some(())?;
+        *p = end;
+        Some(())
+    }
+    if obj.get(..8)? != b"\0asm\x01\0\0\0" {
+        return None;
+    }
+    let (mut p, mut params, mut funcs, mut max) = (8, Vec::new(), Vec::new(), 0u32);
+    while p < obj.len() {
+        let id = obj[p];
+        p += 1;
+        let size = leb(obj, &mut p)? as usize;
+        let sec = obj.get(p..p.checked_add(size)?)?;
+        p += size;
+        let mut q = 0;
+        match id {
+            // Types: 0x60, parameters, results.
+            1 => {
+                for _ in 0..leb(sec, &mut q)? {
+                    (*sec.get(q)? == 0x60).then_some(())?;
+                    q += 1;
+                    let n = leb(sec, &mut q)?;
+                    types(sec, &mut q, n)?;
+                    params.push(n);
+                    let results = leb(sec, &mut q)?;
+                    types(sec, &mut q, results)?;
+                }
+            }
+            // Functions: the type of each one the code section defines.
+            3 => {
+                for _ in 0..leb(sec, &mut q)? {
+                    funcs.push(leb(sec, &mut q)?);
+                }
+            }
+            // Code: per function its size, then groups of (count, type) locals, then the body.
+            10 => {
+                (leb(sec, &mut q)? as usize == funcs.len()).then_some(())?;
+                for ty in &funcs {
+                    let size = leb(sec, &mut q)? as usize;
+                    let end = q.checked_add(size).filter(|&e| e <= sec.len())?;
+                    let mut frame = *params.get(*ty as usize)?;
+                    for _ in 0..leb(sec, &mut q)? {
+                        frame = frame.saturating_add(leb(sec, &mut q)?);
+                        types(sec, &mut q, 1)?;
+                    }
+                    (q <= end).then_some(())?;
+                    q = end;
+                    max = max.max(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(max)
+}
+
 fn partial_link(bin: &Path, out: &Path, threads: usize) {
     // llvm-tools ships a GNU-flavor wrapper in gcc-ld. Standalone LLVM
     // normally puts ld.lld alongside opt.
@@ -713,6 +803,19 @@ fn main() {
         .iter()
         .map(|l| out.join(l.file_name().unwrap()).with_extension(ext))
         .collect();
+    // The largest frame of the objects linked (wasm_frame), from the cache or just compiled.
+    // One that can't be measured fails the build: the page would bound nested calls for
+    // frames it knows nothing of.
+    let wasm = target.starts_with("wasm32");
+    let frame = AtomicU32::new(0);
+    let measure = |obj: &Path| {
+        if wasm {
+            let measured = std::fs::read(obj).ok().and_then(|o| wasm_frame(&o));
+            let measured = measured
+                .unwrap_or_else(|| panic!("{}: its frames can't be measured", obj.display()));
+            frame.fetch_max(measured, Ordering::Relaxed);
+        }
+    };
     let next = AtomicUsize::new(0);
     let hits = AtomicUsize::new(0);
     let stored = AtomicUsize::new(0);
@@ -748,6 +851,7 @@ fn main() {
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.get(key, &objs[k]) {
                             hits.fetch_add(1, Ordering::Relaxed);
+                            measure(&objs[k]);
                             continue;
                         }
                     }
@@ -759,6 +863,7 @@ fn main() {
                         thin,
                         input.as_deref().filter(|_| thin || dynamic),
                     );
+                    measure(&objs[k]);
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);
@@ -822,6 +927,9 @@ fn main() {
     let _ = std::fs::write(out.join("tcir-cache.txt"), &report);
     if std::env::var("TCIR_CACHE_VERBOSE").is_ok_and(|v| v == "1") {
         println!("cargo:warning={}", report.trim_end());
+    }
+    if wasm {
+        println!("cargo:rustc-env=TCIR_FRAME={}", frame.into_inner());
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={name}");

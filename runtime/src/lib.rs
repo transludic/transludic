@@ -283,7 +283,7 @@ impl Context {
         if interrupt::take_after_return() {
             interrupt::request();
         }
-        self.indirect32(ret)
+        self.resume(ret)
     }
 
     /// A translation gap in dispatcher-form code (tc's gen_block): run the instruction at `pc`
@@ -298,7 +298,7 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = translation_gap(self, pc, what);
         self.depth = depth;
-        self.indirect32(ret)
+        self.resume(ret)
     }
 
     pub fn return_from_x86(&mut self) -> Cont {
@@ -498,3 +498,6 @@ mod tests_safepoint;
 pub(crate) fn test_context() -> Context {
     Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
 }
+
+#[cfg(test)]
+mod tests_refused;
