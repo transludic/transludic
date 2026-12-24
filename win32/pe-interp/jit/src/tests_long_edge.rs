@@ -22,7 +22,7 @@
 
 use crate::front_long::{Env, Target};
 use crate::ir;
-use crate::ir_long::{self, Bin, Callee, Cast, Cc, Flag, Func, Op, Term};
+use crate::ir_long::{self, Bin, Callee, Cast, Cc, Flag, Func, Op, SseOp, Term};
 use crate::llvm_long;
 use crate::tests_long_hw::{
     Built, Case, Lib, Mem, State, Xl, assemble, case, check, compile, differences, host_runs,
@@ -59,7 +59,7 @@ fn at(b: &Built, m: Mnemonic) -> u32 {
 
 /// The functions compiled and loaded: `funcs[k]` is `built[k]`'s.
 fn load(built: &[&Built], funcs: &[Func], name: &str, extra: &[(&str, usize)]) -> (Xl, Lib) {
-    let (ll, _) = llvm_long::module(funcs);
+    let (ll, _) = llvm_long::module(funcs, true);
     let lib = compile(&ll, name, extra);
     let with: Vec<(&Built, TFn)> = built.iter().map(|b| (*b, lib.sym(b.start))).collect();
     (Xl::new(&lay(), &with), lib)
@@ -186,7 +186,7 @@ fn a_divide_error_is_raised_at_the_instruction() {
     let l = lay();
     let (cases, ms): (Vec<Case>, Vec<Mnemonic>) = faulting().into_iter().unzip();
     let built = assemble(&cases, &l);
-    let (mut xl, _lib) = translate(&built, "edge-de", &|_| {});
+    let (mut xl, _lib) = translate(&built, "edge-de", true, &|_| {});
     let (state, mem) = inputs(&l).swap_remove(0);
     let mut wrong = Vec::new();
     for (b, m) in built.iter().zip(ms) {
@@ -355,7 +355,7 @@ fn a_trap_instruction_is_a_translation_gap() {
             wrong.push(format!("{}: doesn't leave with EXIT_GAP", b.name));
         }
     }
-    let (mut xl, _lib) = translate(&built, "edge-gap", &|_| {});
+    let (mut xl, _lib) = translate(&built, "edge-gap", true, &|_| {});
     let (state, mem) = inputs(&l).swap_remove(0);
     for (b, m) in built.iter().zip(traps) {
         let ip = at(b, m);
@@ -410,7 +410,7 @@ fn only_the_low_half_of_an_address_counts() {
         a.ret()
     })];
     let built = assemble(&cases, &l);
-    let (mut xl, _lib) = translate(&built, "edge-ea", &|_| {});
+    let (mut xl, _lib) = translate(&built, "edge-ea", true, &|_| {});
     for (state, mem) in inputs(&l) {
         let (out, after) = xl.run(built[0].start, &state, &mem);
         assert_eq!(out.gpr[0], u64_at(&mem, 0x100), "the load");
@@ -439,7 +439,7 @@ fn gs_addresses_the_teb() {
         a.ret()
     })];
     let built = assemble(&cases, &l);
-    let (mut xl, _lib) = translate(&built, "edge-gs", &|_| {});
+    let (mut xl, _lib) = translate(&built, "edge-gs", true, &|_| {});
     for (state, mem) in inputs(&l) {
         let (out, after) = xl.run(built[0].start, &state, &mem);
         assert_eq!(out.gpr[0], u64_at(&mem, 0x830));
@@ -463,21 +463,51 @@ fn what_the_front_end_refuses() {
     r("lock prefix", Mnemonic::Inc, |a| {
         a.lock().inc(dword_ptr(rsi))
     });
-    r("xchg with memory", Mnemonic::Xchg, |a| {
-        a.xchg(qword_ptr(rsi), rax)
-    });
     r("fs segment", Mnemonic::Mov, |a| {
         a.mov(rax, qword_ptr(0x30).fs())
     });
-    r("x87", Mnemonic::Fld, |a| a.fld(dword_ptr(rsi)));
-    r("x87", Mnemonic::Fstp, |a| a.fstp(qword_ptr(rsi)));
-    r("mmx register", Mnemonic::Paddb, |a| a.paddb(mm0, mm1));
-    r("mmx register", Mnemonic::Movq, |a| {
-        a.movq(mm2, qword_ptr(rsi))
+    // No program here has these.
+    r("no test", Mnemonic::Fbld, |a| a.fbld(tbyte_ptr(rsi)));
+    r("no test", Mnemonic::Fcomi, |a| a.fcomi(st0, st1));
+    r("no test", Mnemonic::Cvtpi2ps, |a| a.cvtpi2ps(xmm0, mm1));
+    // An x87 stack whose depth isn't the function's own business.
+    r("x87 stack over- or underflow", Mnemonic::Fstp, |a| {
+        a.fstp(qword_ptr(rsi))
     });
-    r("no test", Mnemonic::Bswap, |a| a.bswap(rax));
-    r("no test", Mnemonic::Cmpxchg, |a| {
-        a.cmpxchg(qword_ptr(rsi), rcx)
+    r("x87 stack over- or underflow", Mnemonic::Fadd, |a| {
+        a.fld1()?;
+        a.fadd_2(st0, st1)?;
+        a.fstp(st0)
+    });
+    r("x87 stack over- or underflow", Mnemonic::Fldz, |a| {
+        for _ in 0..8 {
+            a.fld1()?;
+        }
+        a.fldz()
+    });
+    r(
+        "values on the x87 stack where it leaves",
+        Mnemonic::Ret,
+        |a| a.fld(dword_ptr(rsi)),
+    );
+    r(
+        "values on the x87 stack where it leaves",
+        Mnemonic::Call,
+        |a| {
+            a.fld1()?;
+            a.call(rax)?;
+            a.fstp(st0)
+        },
+    );
+    r("x87 stack depths differ", Mnemonic::Fldz, |a| {
+        let mut l = a.create_label();
+        a.fld1()?;
+        a.test(eax, eax)?;
+        a.je(l)?;
+        a.fld1()?;
+        a.set_label(&mut l)?;
+        a.fldz()?;
+        a.fcompp()
     });
     r("no test", Mnemonic::Rdtsc, |a| a.rdtsc());
     // 16-bit pushes and pops move the stack by 2: no compiler here emits them.
@@ -645,6 +675,7 @@ fn builtin_calls_and_redirects() {
         instrs: built[0].instrs.clone(),
         blocks: vec![(built[0].start, built[0].instrs.clone())],
         undef: built[0].undef,
+        x87: built[0].x87,
     };
     let funcs: Vec<Func> = built.iter().map(lower_with_builtins).collect();
     // A builtin call is a call that may leave the function (EXIT_UNWIND) with what the
@@ -730,7 +761,7 @@ fn a_module_lists_the_c_entries_it_calls() {
     let l = lay();
     let built = assemble(&builtin_cases()[2..], &l);
     let f = lower_with_builtins(&built[0]);
-    let (ll, owners) = llvm_long::module(&[f]);
+    let (ll, owners) = llvm_long::module(&[f], true);
     assert_eq!(owners.into_iter().collect::<Vec<_>>(), [built[0].start]);
     let entry = format!("declare i32 @tcc_{:x}(ptr, i32)", built[0].start);
     assert!(ll.contains(&entry), "{ll}");
@@ -756,6 +787,7 @@ fn split(b: &Built, n: usize) -> (Built, Built) {
         instrs: blocks.iter().flat_map(|(_, is)| is.clone()).collect(),
         blocks: blocks.to_vec(),
         undef: b.undef,
+        x87: b.x87,
     };
     (
         part("first chunk", b.start, &b.blocks[..n]),
@@ -828,7 +860,7 @@ fn a_split_function_runs_as_the_whole_one() {
         *jump,
         Term::Jump(ir_long::To::Out(ir::EXIT_RET, one.blocks[1].0)),
     );
-    let (ll, owners) = llvm_long::module(&funcs);
+    let (ll, owners) = llvm_long::module(&funcs, true);
     assert_eq!(owners.into_iter().collect::<Vec<_>>(), [two.start]);
     let lib = compile(&ll, "edge-split", &[]);
     let with = [(&one, lib.sym(one.start)), (&two, lib.sym(two.start))];
@@ -844,9 +876,6 @@ fn a_split_function_runs_as_the_whole_one() {
     }
 }
 
-// ---- cpuid.
-
-/// cpuid is the runtime's (`Context::cpuid64`, which Rust mode calls): the same registers.
 // ---- Spin checks.
 
 thread_local! {
@@ -938,10 +967,13 @@ fn spin_checks_run_where_rust_mode_has_them() {
     // Without a check in the map, none: the same function lowers to no call at all.
     let built = assemble(&[two_loops(5, 3)], &l);
     let plain = lower(&built[0]).unwrap();
-    let (ll, _) = llvm_long::module(std::slice::from_ref(&plain));
+    let (ll, _) = llvm_long::module(std::slice::from_ref(&plain), true);
     assert!(!ll.contains("tcir_spin"));
 }
 
+// ---- cpuid.
+
+/// cpuid is the runtime's (`Context::cpuid64`, which Rust mode calls): the same registers.
 #[test]
 fn cpuid_is_the_runtimes() {
     let l = lay();
@@ -957,7 +989,7 @@ fn cpuid_is_the_runtimes() {
         })
         .collect();
     let built = assemble(&cases, &l);
-    let (mut xl, _lib) = translate(&built, "edge-cpuid", &|_| {});
+    let (mut xl, _lib) = translate(&built, "edge-cpuid", true, &|_| {});
     let (state, mem) = inputs(&l).swap_remove(0);
     for (b, leaf) in built.iter().zip([0u32, 1, 7, 0x8000_0000, 0x8000_0001]) {
         let (out, _) = xl.run(b.start, &state, &mem);
@@ -1056,6 +1088,19 @@ fn sample() -> Vec<Case> {
             a.pxor(xmm8, xmm9)?;
             a.ret()
         }),
+        case("packed integers on mm registers", |a, _| {
+            a.paddusb(mm0, mm1)?;
+            a.punpcklbw(mm2, mm3)?;
+            a.ret()
+        }),
+        case("x87 arithmetic", |a, l| {
+            a.fild(word_ptr(l.data + 0x100))?;
+            a.fild(word_ptr(l.data + 0x108))?;
+            a.fmul_2(st0, st1)?;
+            a.fsubrp(st1, st0)?;
+            a.fstp(qword_ptr(l.data + 0x110))?;
+            a.ret()
+        }),
         // xmm0 with xmm7 and xmm3 with xmm4 are two different NaNs in some inputs.
         case("floats", |a, _| {
             a.addss(xmm0, xmm7)?;
@@ -1082,15 +1127,6 @@ fn mutants() -> Vec<(&'static str, fn(&mut Op) -> bool)> {
             _ => false,
         }
     }
-    fn sym(op: &mut Op, from: &str, to: &str) -> bool {
-        match op {
-            Op::Call { sym, .. } if sym == from => {
-                *sym = to.to_string();
-                true
-            }
-            _ => false,
-        }
-    }
     fn drop_flag(op: &mut Op, f: Flag) -> bool {
         match op {
             Op::SetFlag(g, _) if *g == f => {
@@ -1107,7 +1143,62 @@ fn mutants() -> Vec<(&'static str, fn(&mut Op) -> bool)> {
     m("shl as lshr", |op| bin(op, Bin::Shl, Bin::Lshr));
     // (sar shifts its operand sign-extended to 128 bits, where an arithmetic and a logical
     // shift give the same low half: the sign extension is the mutant for it.)
-    m("fmul as fadd", |op| bin(op, Bin::FMul, Bin::FAdd));
+    m("x87 multiply as add", |op| bin(op, Bin::FMul, Bin::FAdd));
+    m("a saturating sum as a plain one", |op| {
+        bin(op, Bin::AddSatU, Bin::Add)
+    });
+    m("a plain difference as a saturating one", |op| {
+        bin(op, Bin::Sub, Bin::SubSatS)
+    });
+    m("SSE multiply as add", |op| match op {
+        Op::Sse(o @ SseOp::Mul, ..) => {
+            *o = SseOp::Add;
+            true
+        }
+        _ => false,
+    });
+    m("min as max", |op| match op {
+        Op::Cmp(c @ Cc::FOlt, ..) => {
+            *c = Cc::FOgt;
+            true
+        }
+        _ => false,
+    });
+    m("equal as greater", |op| match op {
+        Op::Cmp(c @ Cc::Eq, ..) => {
+            *c = Cc::Sgt;
+            true
+        }
+        _ => false,
+    });
+    m("a truncating conversion as a rounding one", |op| match op {
+        Op::ToInt(r @ false, ..) => {
+            *r = true;
+            true
+        }
+        _ => false,
+    });
+    m("lanes picked one off", |op| match op {
+        Op::Shuffle(_, _, l) => {
+            l.rotate_left(1);
+            true
+        }
+        _ => false,
+    });
+    m("st(0) and st(1) confused", |op| match op {
+        Op::St(n) => {
+            *n ^= 1;
+            true
+        }
+        _ => false,
+    });
+    m("mm1 read as mm2", |op| match op {
+        Op::Mm(n @ 1) => {
+            *n = 2;
+            true
+        }
+        _ => false,
+    });
     m("equal as not equal", |op| match op {
         Op::Cmp(c @ Cc::Eq, ..) => {
             *c = Cc::Ne;
@@ -1170,23 +1261,11 @@ fn mutants() -> Vec<(&'static str, fn(&mut Op) -> bool)> {
         _ => false,
     });
     m("a NaN's operands exchanged", |op| match op {
-        Op::FixNan(a, b, _) if a != b => {
+        Op::Sse(SseOp::Add | SseOp::Mul, a, b) if a != b => {
             std::mem::swap(a, b);
             true
         }
         _ => false,
-    });
-    m("paddb as psubb", |op| {
-        sym(op, "tcir_long_paddb", "tcir_long_psubb")
-    });
-    m("psubw as psubsw", |op| {
-        sym(op, "tcir_long_psubw", "tcir_long_psubsw")
-    });
-    m("pcmpeqd as pcmpgtd", |op| {
-        sym(op, "tcir_long_pcmpeqd", "tcir_long_pcmpgtd")
-    });
-    m("minps as maxps", |op| {
-        sym(op, "tcir_long_minps", "tcir_long_maxps")
     });
     list
 }
@@ -1199,7 +1278,7 @@ fn wrong_lowerings_are_seen() {
     let mut unseen = Vec::new();
     for (k, (name, change)) in mutants().into_iter().enumerate() {
         let hits = Cell::new(0);
-        let d = differences(sample(), &format!("edge-mutant{k}"), &|f| {
+        let d = differences(&sample(), &format!("edge-mutant{k}"), &[true], &|f| {
             for b in &mut f.blocks {
                 for op in &mut b.ops {
                     if change(op) {
@@ -1216,7 +1295,7 @@ fn wrong_lowerings_are_seen() {
     }
     // A branch's arms exchanged.
     let hits = Cell::new(0);
-    let d = differences(sample(), "edge-mutant-br", &|f| {
+    let d = differences(&sample(), "edge-mutant-br", &[true], &|f| {
         for b in &mut f.blocks {
             if let Term::Br(_, t, e) = &mut b.term {
                 std::mem::swap(t, e);

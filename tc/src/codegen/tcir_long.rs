@@ -380,9 +380,18 @@ impl CodeGen<'_> {
         let mut names = HashSet::new();
         let mut called = BTreeSet::new();
         for f in &long.funcs {
-            let (ll, owners) = llvm_long::module(std::slice::from_ref(f));
+            // For any target, and where it differs the x86-64 one (tcir_build.rs
+            // module_sources picks), as tcir.rs writes them.
+            let one = std::slice::from_ref(f);
+            let (ll, owners) = llvm_long::module(one, false);
             called.extend(owners);
+            let (native, _) = llvm_long::module(one, true);
             let name = format!("t_{:x}.ll", f.entry);
+            if native != ll {
+                let name = format!("{name}-x86_64");
+                write_if_changed(&format!("{dir}/{name}"), native.as_bytes())?;
+                names.insert(name);
+            }
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }

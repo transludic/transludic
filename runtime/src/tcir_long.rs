@@ -8,9 +8,8 @@
 //!   build instead of running;
 //! - where the registers are from `st` (`tcir_long_regs_off`, and the order of `Regs64`'s
 //!   fields, asserted below); the XMM registers are at tcir.rs's `tcir_xmm_off`;
-//! - the `tcir_long_*` entries' signatures, which llvm_long.rs declares from the IR's calls:
-//!   a 128-bit argument comes by address and a 128-bit result goes through a first out
-//!   pointer.
+//! - the `tcir_long_*` entries' signatures, which llvm_long.rs declares from the IR's calls.
+//!   Where an instruction means the same in 32-bit code, both pipelines call tcir.rs's entry.
 
 /// The version of the convention between long-mode compiled code and this file. Change it
 /// with any change to the offsets or to an entry's signature or meaning.
@@ -134,183 +133,36 @@ mod imp {
         std::mem::take(&mut ctx.redirect)
     }
 
-    // The SSE operations the compiled code doesn't do inline: the runtime's own functions,
-    // which Rust mode's translation calls by the same names (tc codegen/sse.rs, mmx.rs).
-
-    /// `tcir_long_<name>(out, x, y)`.
-    macro_rules! binary {
-        ($($name:ident)*) => {$(
-            /// # Safety
-            /// The pointers are to 16 readable (`out`: writable) bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(out: *mut u128, x: *const u128, y: *const u128) {
-                unsafe { out.write_unaligned(crate::$name(x.read_unaligned(), y.read_unaligned())) }
-            }
-        )*};
-    }
-    binary! {
-        minps minpd maxps maxpd
-        paddb paddw paddd paddq psubb psubw psubd psubq
-        paddsb paddsw psubsb psubsw paddusb paddusw psubusb psubusw
-        pmullw pmulhw pmulhuw pmaddwd pmuludq
-        pminub pmaxub pminsw pmaxsw pavgb pavgw psadbw
-        pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd
-        packsswb packssdw packuswb
-        punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq
-    }
-
-    /// The packed float arithmetic, with the processor's NaNs (Intel SDM vol. 1 table 4-7)
-    /// whatever the host's operation gives: `tcir_long_<name>(out, x, y)`.
-    macro_rules! arith {
-        ($($name:ident $fix:ident)*) => {$(
-            /// # Safety
-            /// The pointers are to 16 readable (`out`: writable) bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(out: *mut u128, x: *const u128, y: *const u128) {
-                let (x, y) = unsafe { (x.read_unaligned(), y.read_unaligned()) };
-                unsafe { out.write_unaligned(crate::$fix(x, y, crate::$name(x, y))) }
-            }
-        )*};
-    }
-    arith! {
-        addps x86_nan_ps subps x86_nan_ps mulps x86_nan_ps divps x86_nan_ps
-        addpd x86_nan_pd subpd x86_nan_pd mulpd x86_nan_pd divpd x86_nan_pd
-        haddps x86_nan_hps hsubps x86_nan_hps haddpd x86_nan_hpd hsubpd x86_nan_hpd
-    }
-
-    /// `tcir_long_<name>(out, x)`.
-    macro_rules! unary {
-        ($($name:ident)*) => {$(
-            /// # Safety
-            /// The pointers are to 16 readable (`out`: writable) bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(out: *mut u128, x: *const u128) {
-                unsafe { out.write_unaligned(crate::$name(x.read_unaligned())) }
-            }
-        )*};
-    }
-    unary! {
-        sqrtps sqrtpd rcpps rsqrtps movsldup movshdup
-        cvtps2pd cvtpd2ps cvtdq2ps cvtdq2pd cvttps2dq cvtps2dq cvttpd2dq cvtpd2dq
-    }
-
-    /// `tcir_long_<name>(out, x, imm)`.
-    macro_rules! unary_imm {
-        ($($name:ident)*) => {$(
-            /// # Safety
-            /// The pointers are to 16 readable (`out`: writable) bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(out: *mut u128, x: *const u128, imm: u32) {
-                unsafe { out.write_unaligned(crate::$name(x.read_unaligned(), imm as u8)) }
-            }
-        )*};
-    }
-    unary_imm! { pshufd pshuflw pshufhw psrldq pslldq }
-
-    /// `tcir_long_<name>(out, x, y, imm)`.
-    macro_rules! binary_imm {
-        ($($name:ident)*) => {$(
-            /// # Safety
-            /// The pointers are to 16 readable (`out`: writable) bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(
-                out: *mut u128,
-                x: *const u128,
-                y: *const u128,
-                imm: u32,
-            ) {
-                let (x, y) = unsafe { (x.read_unaligned(), y.read_unaligned()) };
-                unsafe { out.write_unaligned(crate::$name(x, y, imm as u8)) }
-            }
-        )*};
-    }
-    binary_imm! { shufps shufpd cmpps cmppd }
-
-    /// The shifts by a count (an immediate, or the low 64 bits of the count operand):
-    /// `tcir_long_<name>(out, x, n)`.
-    macro_rules! shift {
-        ($($name:ident)*) => {$(
-            /// # Safety
-            /// The pointers are to 16 readable (`out`: writable) bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(out: *mut u128, x: *const u128, n: u64) {
-                unsafe { out.write_unaligned(crate::$name(x.read_unaligned(), n)) }
-            }
-        )*};
-    }
-    shift! { psllw pslld psllq psrlw psrld psrlq psraw psrad }
-
-    /// addsubps, addsubpd: `tcir_long_<name>(out, x, y)`. Lane by lane a subtraction or an
-    /// addition of x and y, so the NaN rule is theirs.
+    /// xchg of 8 bytes with memory at `addr`, atomically: the old value (the smaller sizes
+    /// are tcir.rs's `tcir_xchg`).
     ///
     /// # Safety
-    /// The pointers are to 16 readable (`out`: writable) bytes.
-    #[unsafe(export_name = "tcir_long_addsubps")]
-    pub unsafe extern "C" fn addsubps(out: *mut u128, x: *const u128, y: *const u128) {
-        let (x, y) = unsafe { (x.read_unaligned(), y.read_unaligned()) };
-        unsafe { out.write_unaligned(crate::x86_nan_ps(x, y, crate::addsubps(x, y))) }
-    }
-    /// # Safety
-    /// The pointers are to 16 readable (`out`: writable) bytes.
-    #[unsafe(export_name = "tcir_long_addsubpd")]
-    pub unsafe extern "C" fn addsubpd(out: *mut u128, x: *const u128, y: *const u128) {
-        let (x, y) = unsafe { (x.read_unaligned(), y.read_unaligned()) };
-        unsafe { out.write_unaligned(crate::x86_nan_pd(x, y, crate::addsubpd(x, y))) }
+    /// As for `tcir_long_string`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_long_xchg(st: *mut u8, addr: u32, val: u64) -> u64 {
+        unsafe { ctx_of(st) }.memory.atomic_swap::<u64>(addr, val)
     }
 
-    /// pinsrw: word `imm & 7` of x replaced by v's low 16 bits.
-    ///
-    /// # Safety
-    /// The pointers are to 16 readable (`out`: writable) bytes.
-    #[unsafe(export_name = "tcir_long_pinsrw")]
-    pub unsafe extern "C" fn pinsrw(out: *mut u128, x: *const u128, v: u32, imm: u32) {
-        unsafe { out.write_unaligned(crate::pinsrw(x.read_unaligned(), v, imm as u8 & 7)) }
+    /// fld of an 80-bit float: its significand (`low`), and its sign and exponent.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tcir_long_fld80(low: u64, high: u32) -> f64 {
+        let mut b = [0; 10];
+        b[..8].copy_from_slice(&low.to_le_bytes());
+        b[8..].copy_from_slice(&(high as u16).to_le_bytes());
+        crate::fpu::f80_to_f64(b)
     }
 
-    /// pextrw: word `imm & 7` of x.
-    ///
-    /// # Safety
-    /// `x` points to 16 readable bytes.
-    #[unsafe(export_name = "tcir_long_pextrw")]
-    pub unsafe extern "C" fn pextrw(x: *const u128, imm: u32) -> u32 {
-        crate::pextrw(unsafe { x.read_unaligned() }, imm as u8 & 7)
+    /// fstp to an 80-bit float: its significand.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tcir_long_fst80_low(v: f64) -> u64 {
+        let [b @ .., _, _] = crate::fpu::f64_to_f80(v);
+        u64::from_le_bytes(b)
     }
 
-    /// The sign-bit masks: `tcir_long_<name>(x)`.
-    macro_rules! mask {
-        ($($name:ident)*) => {$(
-            /// # Safety
-            /// `x` points to 16 readable bytes.
-            #[unsafe(export_name = concat!("tcir_long_", stringify!($name)))]
-            pub unsafe extern "C" fn $name(x: *const u128) -> u32 {
-                crate::$name(unsafe { x.read_unaligned() })
-            }
-        )*};
-    }
-    mask! { movmskps movmskpd pmovmskb }
-
-    /// A double to an i32 (cvttsd2si, cvtsd2si and the single forms, widened): truncating, or
-    /// with `round` to nearest even; the indefinite integer for a NaN or out of range.
-    #[unsafe(export_name = "tcir_long_cvt_i32")]
-    pub extern "C" fn cvt_i32(v: f64, round: u32) -> u32 {
-        crate::cvt_i32(v, round != 0)
-    }
-    /// `cvt_i32` to an i64.
-    #[unsafe(export_name = "tcir_long_cvt_i64")]
-    pub extern "C" fn cvt_i64(v: f64, round: u32) -> u64 {
-        crate::cvt_i64(v, round != 0)
-    }
-    #[unsafe(export_name = "tcir_long_rcpss")]
-    pub extern "C" fn rcpss(x: u32) -> u32 {
-        crate::rcpss(x)
-    }
-    #[unsafe(export_name = "tcir_long_rsqrtss")]
-    pub extern "C" fn rsqrtss(x: u32) -> u32 {
-        crate::rsqrtss(x)
-    }
-    /// ldmxcsr: MXCSR isn't modelled; a mode it asks for is reported (fpu.rs).
-    #[unsafe(export_name = "tcir_long_ldmxcsr")]
-    pub extern "C" fn ldmxcsr(v: u32) {
-        crate::ldmxcsr(v);
+    /// fstp to an 80-bit float: its sign and exponent.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tcir_long_fst80_high(v: f64) -> u32 {
+        let [.., a, b] = crate::fpu::f64_to_f80(v);
+        u16::from_le_bytes([a, b]) as u32
     }
 }

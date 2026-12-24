@@ -816,6 +816,52 @@ fn misc() -> Vec<Case> {
     ]
 }
 
+/// Exchanges with memory, plain and locked, for each operand size: a compare that fails (the
+/// inputs' data) and one that succeeds.
+fn atomics() -> Vec<Case> {
+    vec![
+        case("cmpxchg that fails or succeeds", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.lock().cmpxchg(qword_ptr(rsi), rcx)?;
+            a.lock().cmpxchg(qword_ptr(rsi), rcx)?;
+            a.mov(rdx, rax)?;
+            a.lock().cmpxchg(dword_ptr(rsi + 8), ecx)?;
+            a.lock().cmpxchg(dword_ptr(rsi + 8), ecx)?;
+            a.mov(r8, rax)?;
+            a.lock().cmpxchg(word_ptr(rsi + 16), cx)?;
+            a.lock().cmpxchg(word_ptr(rsi + 16), cx)?;
+            a.mov(r9, rax)?;
+            a.lock().cmpxchg(byte_ptr(rsi + 24), cl)?;
+            a.lock().cmpxchg(byte_ptr(rsi + 24), cl)?;
+            a.ret()
+        }),
+        // Its flags are the comparison's.
+        case("lock cmpxchg flags", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.mov(rax, r14)?;
+            a.mov(qword_ptr(rsi), r15)?;
+            a.lock().cmpxchg(qword_ptr(rsi), rcx)?;
+            a.ret()
+        }),
+        // The upper half of rax: kept when the 32-bit comparison succeeds.
+        case("lock cmpxchg of 32 bits, equal", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.mov(dword_ptr(rsi), eax)?;
+            a.lock().cmpxchg(dword_ptr(rsi), ecx)?;
+            a.ret()
+        }),
+        case("xchg with memory", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.xchg(qword_ptr(rsi), rax)?;
+            a.lock().xchg(qword_ptr(rsi + 8), rcx)?;
+            a.lock().xchg(dword_ptr(rsi + 16), edx)?;
+            a.xchg(word_ptr(rsi + 24), bx)?;
+            a.xchg(byte_ptr(rsi + 32), dh)?;
+            a.ret()
+        }),
+    ]
+}
+
 /// Longer sequences, as compilers emit them.
 fn programs() -> Vec<Case> {
     vec![
@@ -964,6 +1010,7 @@ pub(crate) fn all() -> Vec<Case> {
         strings(),
         addressing(),
         misc(),
+        atomics(),
         programs(),
     ]
     .into_iter()
@@ -1009,4 +1056,9 @@ fn addressing_cases() {
 #[test]
 fn other_cases() {
     check(misc().into_iter().chain(programs()).collect(), "flow-other");
+}
+
+#[test]
+fn atomic_cases() {
+    check(atomics(), "flow-atomics");
 }

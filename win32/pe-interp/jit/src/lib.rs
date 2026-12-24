@@ -72,6 +72,8 @@ mod tests_long_gen;
 #[cfg(test)]
 mod tests_long_hw;
 #[cfg(test)]
+mod tests_long_x87;
+#[cfg(test)]
 mod tests_lowered2;
 #[cfg(test)]
 mod tests_lowered3;

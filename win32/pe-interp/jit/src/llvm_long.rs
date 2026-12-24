@@ -14,16 +14,22 @@
 //!   gs_base after them; the XMM registers 16 u128 at `st + @tcir_xmm_off`; the flags the u32
 //!   at `st + ir::S_FLAGS`, with EFLAGS's bit numbers;
 //! - it calls `i32 @tcc_<owner>(ptr %st, i32 %pc)` (a translated function),
-//!   `i32 @tcir_dispatch(ptr %st, i32 %pc)` (any address) and the `tcir_long_*` entries; a
-//!   128-bit argument goes by address, a 128-bit result through a first out pointer.
+//!   `i32 @tcir_dispatch(ptr %st, i32 %pc)` (any address) and runtime entries on scalars;
+//! - the MMX registers' values are the u64 at `st + @tcir_mmx_off + n * @tcir_mmx_stride`, the
+//!   x87 control word the u16 at `st + @tcir_fpu_cw_off`.
 //!
 //! Registers and flags are locals (allocas, which LLVM promotes), read from the state at
 //! entry and after every call that may change them, written back before such a call and
-//! before leaving. XMM registers and gs_base are read and written in the state.
+//! before leaving. XMM and MMX registers and gs_base are read and written in the state. The
+//! x87 stack is the function's own (empty at entry and wherever it leaves).
+//!
+//! A module has two texts, as the 32-bit pipeline's: for an x86-64 build (`native`), where
+//! SSE's float operations are the instructions themselves, and for any other, where LLVM's
+//! operation is followed by a check that gives a NaN x86's sign and payload.
 
 use crate::ir;
 use crate::ir_long::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// A function's result for leaving with `kind` at `pc`. (The one place the packing is
@@ -39,21 +45,49 @@ fn label(l: Label) -> String {
 struct Emit<'a> {
     f: &'a Func,
     s: String,
-    decls: &'a mut BTreeSet<String>,
+    m: &'a mut Shared,
+    native: bool,
     /// A number for each temporary and label the emitter makes itself.
     n: u32,
 }
 
+/// What a module's functions share: the declarations, and the helper functions by name.
+#[derive(Default)]
+struct Shared {
+    decls: BTreeSet<String>,
+    defs: BTreeMap<String, String>,
+}
+
 const GS_BASE: u32 = 16 * 8;
 
+/// The runtime's offsets a module reads.
+pub const GLOBALS: [&str; 5] = [
+    "tcir_long_regs_off",
+    "tcir_xmm_off",
+    "tcir_mmx_off",
+    "tcir_mmx_stride",
+    "tcir_fpu_cw_off",
+];
+
 impl<'a> Emit<'a> {
-    fn new(f: &'a Func, decls: &'a mut BTreeSet<String>) -> Self {
+    fn new(f: &'a Func, m: &'a mut Shared, native: bool) -> Self {
         Emit {
             f,
             s: String::new(),
-            decls,
+            m,
+            native,
             n: 0,
         }
+    }
+
+    /// `call <ret> @<name>(<args>)`, declared from the arguments' types.
+    fn call(&mut self, ret: &str, name: &str, args: &[(String, String)]) -> String {
+        let types: Vec<&str> = args.iter().map(|(t, _)| &t[..]).collect();
+        self.m
+            .decls
+            .insert(format!("declare {ret} @{name}({})", types.join(", ")));
+        let list: Vec<String> = args.iter().map(|(t, x)| format!("{t} {x}")).collect();
+        format!("call {ret} @{name}({})", list.join(", "))
     }
 
     fn line(&mut self, l: impl AsRef<str>) {
@@ -164,10 +198,16 @@ impl<'a> Emit<'a> {
         for fl in Flag::ALL {
             self.line(format!("%f{} = alloca i1", fl.bit()));
         }
-        // Where 128-bit arguments and results of runtime calls go.
-        for x in ["%x0", "%x1", "%xr"] {
-            self.line(format!("{x} = alloca i128, align 16"));
+        self.line("%mmx_off = load i64, ptr @tcir_mmx_off");
+        self.line("%mmx_stride = load i64, ptr @tcir_mmx_stride");
+        self.line("%mmx = getelementptr i8, ptr %st, i64 %mmx_off");
+        self.line("%fcw_off = load i64, ptr @tcir_fpu_cw_off");
+        self.line("%fcw = getelementptr i8, ptr %st, i64 %fcw_off");
+        for n in 0..8 {
+            self.line(format!("%x87_{n} = alloca double"));
         }
+        self.line("%fcc = alloca i16");
+        self.line("store i16 0, ptr %fcc");
         // The spin checks' count of times round (Op::Spin), one for the function's loops.
         self.line("%spins = alloca i32");
         self.line("store i32 0, ptr %spins");
@@ -194,12 +234,18 @@ impl<'a> Emit<'a> {
 
     fn op(&mut self, bi: usize, k: usize, op: &Op, tys: &[Option<Ty>]) {
         let v = |x: V| format!("%v{bi}_{x}");
-        let ty = |x: V| tys[x as usize].expect("llvm_long: typed value").ll();
+        let of = |x: V| tys[x as usize].expect("llvm_long: typed value");
+        let ty = |x: V| of(x).ll();
         let me = format!("%v{bi}_{k}");
         match op {
             // A value so that every use is a name: `add T 0, c`.
             Op::Const(t, c) => match t {
                 Ty::I1 => self.line(format!("{me} = or i1 false, {}", *c != 0)),
+                Ty::V(l, _) => self.line(format!(
+                    "{me} = or {} zeroinitializer, splat ({} {c})",
+                    t.ll(),
+                    l.ll()
+                )),
                 _ => self.line(format!("{me} = or {} 0, {c}", t.ll())),
             },
             Op::Reg(n) => self.line(format!("{me} = load i64, ptr %r{n}")),
@@ -220,6 +266,21 @@ impl<'a> Emit<'a> {
                 ));
                 self.line(format!("store i128 {}, ptr {me}_p, align 1", v(*x)));
             }
+            Op::Mm(n) => {
+                let p = self.mm_ptr(&me, *n);
+                self.line(format!("{me} = load i64, ptr {p}, align 8"));
+            }
+            Op::SetMm(n, x) => {
+                let p = self.mm_ptr(&me, *n);
+                self.line(format!("store i64 {}, ptr {p}, align 8", v(*x)));
+            }
+            Op::St(n) => self.line(format!("{me} = load double, ptr %x87_{n}")),
+            Op::SetSt(n, x) => self.line(format!("store double {}, ptr %x87_{n}", v(*x))),
+            Op::Fcc => self.line(format!("{me} = load i16, ptr %fcc")),
+            Op::SetFcc(x) => self.line(format!("store i16 {}, ptr %fcc", v(*x))),
+            Op::Fcw => self.line(format!("{me} = load i16, ptr %fcw, align 2")),
+            Op::SetFcw(x) => self.line(format!("store i16 {}, ptr %fcw, align 2", v(*x))),
+            Op::RoundCw(x) => self.round_cw(&me, &format!("g{bi}_{k}"), &v(*x)),
             Op::GsBase => {
                 self.line(format!(
                     "{me}_p = getelementptr i8, ptr %regs, i64 {GS_BASE}"
@@ -253,6 +314,21 @@ impl<'a> Emit<'a> {
                     Bin::FSub => "fsub",
                     Bin::FMul => "fmul",
                     Bin::FDiv => "fdiv",
+                    Bin::AddSatS | Bin::AddSatU | Bin::SubSatS | Bin::SubSatU => {
+                        let name = match o {
+                            Bin::AddSatS => "sadd",
+                            Bin::AddSatU => "uadd",
+                            Bin::SubSatS => "ssub",
+                            _ => "usub",
+                        };
+                        let t = of(*a);
+                        let c = self.call(
+                            &t.ll(),
+                            &format!("llvm.{name}.sat.{}", t.suffix()),
+                            &[(t.ll(), v(*a)), (t.ll(), v(*b))],
+                        );
+                        return self.line(format!("{me} = {c}"));
+                    }
                 };
                 self.line(format!("{me} = {name} {} {}, {}", ty(*a), v(*a), v(*b)));
             }
@@ -285,7 +361,8 @@ impl<'a> Emit<'a> {
             Op::Select(c, a, b) => {
                 let t = ty(*a);
                 self.line(format!(
-                    "{me} = select i1 {}, {t} {}, {t} {}",
+                    "{me} = select {} {}, {t} {}, {t} {}",
+                    ty(*c),
                     v(*c),
                     v(*a),
                     v(*b)
@@ -304,48 +381,70 @@ impl<'a> Emit<'a> {
                 self.line(format!("{me} = {name} {} {} to {}", ty(*x), v(*x), to.ll()));
             }
             Op::Parity(x) => {
-                self.decls
+                self.m
+                    .decls
                     .insert("declare i8 @llvm.ctpop.i8(i8)".to_string());
                 self.line(format!("{me}_c = call i8 @llvm.ctpop.i8(i8 {})", v(*x)));
                 self.line(format!("{me}_o = trunc i8 {me}_c to i1"));
                 self.line(format!("{me} = xor i1 {me}_o, true"));
             }
-            Op::Sqrt(x) => {
-                let t = ty(*x);
-                let n = if t == "float" { "f32" } else { "f64" };
-                self.decls
-                    .insert(format!("declare {t} @llvm.sqrt.{n}({t})"));
-                self.line(format!("{me} = call {t} @llvm.sqrt.{n}({t} {})", v(*x)));
-            }
-            Op::FixNan(a, b, r) => {
-                let t = ty(*a);
-                let (it, quiet, default) = if t == "float" {
-                    ("i32", 0x0040_0000u64, 0xffc0_0000u64)
-                } else {
-                    ("i64", 0x0008_0000_0000_0000, 0xfff8_0000_0000_0000)
+            Op::Fun(o, x) => {
+                let name = match o {
+                    Fun::Bswap => "bswap",
+                    Fun::Cttz => "cttz",
+                    Fun::Ctlz => "ctlz",
+                    Fun::Sqrt => "sqrt",
+                    Fun::Fabs => "fabs",
+                    Fun::Sin => "sin",
+                    Fun::Cos => "cos",
                 };
-                let (a, b, r) = (v(*a), v(*b), v(*r));
-                self.line(format!("{me}_rn = fcmp uno {t} {r}, {r}"));
-                self.line(format!("{me}_an = fcmp uno {t} {a}, {a}"));
-                self.line(format!("{me}_bn = fcmp uno {t} {b}, {b}"));
-                self.line(format!("{me}_ab = bitcast {t} {a} to {it}"));
-                self.line(format!("{me}_bb = bitcast {t} {b} to {it}"));
-                self.line(format!("{me}_rb = bitcast {t} {r} to {it}"));
-                self.line(format!("{me}_aq = or {it} {me}_ab, {quiet}"));
-                self.line(format!("{me}_bq = or {it} {me}_bb, {quiet}"));
-                self.line(format!(
-                    "{me}_o = select i1 {me}_bn, {it} {me}_bq, {it} {default}"
-                ));
-                self.line(format!(
-                    "{me}_n = select i1 {me}_an, {it} {me}_aq, {it} {me}_o"
-                ));
-                self.line(format!(
-                    "{me}_s = select i1 {me}_rn, {it} {me}_n, {it} {me}_rb"
-                ));
-                self.line(format!("{me} = bitcast {it} {me}_s to {t}"));
+                let t = of(*x);
+                let mut args = vec![(t.ll(), v(*x))];
+                if matches!(o, Fun::Cttz | Fun::Ctlz) {
+                    // A zero operand gives the width, not poison.
+                    args.push(("i1".into(), "false".into()));
+                }
+                let c = self.call(&t.ll(), &format!("llvm.{name}.{}", t.suffix()), &args);
+                self.line(format!("{me} = {c}"));
             }
+            Op::Shuffle(a, b, m) => {
+                let t = ty(*a);
+                let m: Vec<String> = m.iter().map(|k| format!("i32 {k}")).collect();
+                self.line(format!(
+                    "{me} = shufflevector {t} {}, {t} {}, <{} x i32> <{}>",
+                    v(*a),
+                    v(*b),
+                    m.len(),
+                    m.join(", ")
+                ));
+            }
+            Op::Extract(a, l) => self.line(format!(
+                "{me} = extractelement {} {}, i32 {l}",
+                ty(*a),
+                v(*a)
+            )),
+            Op::Insert(a, x, l) => self.line(format!(
+                "{me} = insertelement {} {}, {} {}, i32 {l}",
+                ty(*a),
+                v(*a),
+                ty(*x),
+                v(*x)
+            )),
+            Op::Mask(a) => {
+                let (t, n) = (ty(*a), of(*a).lanes());
+                self.line(format!("{me}_c = icmp slt {t} {}, zeroinitializer", v(*a)));
+                self.line(format!("{me}_b = bitcast <{n} x i1> {me}_c to i{n}"));
+                self.line(format!("{me} = zext i{n} {me}_b to i32"));
+            }
+            Op::Sse(o, a, b) => self.sse(&me, *o, of(*a), &v(*a), &v(*b)),
+            Op::SseCvt(x) => {
+                let to = op.ty(tys).expect("llvm_long: typed value");
+                self.sse_cvt(&me, of(*x), to, &v(*x));
+            }
+            Op::ToInt(round, to, x) => self.to_int(&me, *round, of(*x), *to, &v(*x)),
             Op::Guard(c, at) => {
-                self.decls
+                self.m
+                    .decls
                     .insert("declare void @tcir_long_divide_error(ptr, i32)".to_string());
                 let g = format!("g{bi}_{k}");
                 self.line(format!("br i1 {}, label %{g}_de, label %{g}_ok", v(*c)));
@@ -358,7 +457,7 @@ impl<'a> Emit<'a> {
                 self.mark(&format!("{g}_ok"));
             }
             Op::Spin(every) => {
-                self.decls.insert("declare void @tcir_spin()".to_string());
+                self.m.decls.insert("declare void @tcir_spin()".to_string());
                 if *every {
                     self.line("call void @tcir_spin()");
                 } else {
@@ -383,49 +482,282 @@ impl<'a> Emit<'a> {
                 args,
                 ret,
             } => {
-                let mut params: Vec<(&str, String)> = Vec::new();
-                if *ret == Some(Ty::I128) {
-                    params.push(("ptr", "%xr".to_string()));
-                }
+                let mut params: Vec<(String, String)> = Vec::new();
                 if *st {
-                    params.push(("ptr", "%st".to_string()));
+                    params.push(("ptr".into(), "%st".into()));
                 }
-                let mut wide = 0;
-                for a in args {
-                    if ty(*a) == "i128" {
-                        let slot = ["%x0", "%x1"][wide];
-                        wide += 1;
-                        self.line(format!("store i128 {}, ptr {slot}, align 16", v(*a)));
-                        params.push(("ptr", slot.to_string()));
-                    } else {
-                        params.push((ty(*a), v(*a)));
-                    }
-                }
-                let rt = match ret {
-                    None | Some(Ty::I128) => "void",
-                    Some(t) => t.ll(),
-                };
-                let types: Vec<&str> = params.iter().map(|p| p.0).collect();
-                self.decls
-                    .insert(format!("declare {rt} @{sym}({})", types.join(", ")));
-                let list: Vec<String> = params.iter().map(|(t, x)| format!("{t} {x}")).collect();
+                params.extend(args.iter().map(|a| (ty(*a), v(*a))));
+                let rt = ret.map_or("void".to_string(), |t| t.ll());
+                let call = self.call(&rt, sym, &params);
                 if *sync {
                     self.store_state();
                 }
-                let call = format!("call {rt} @{sym}({})", list.join(", "));
-                match ret {
-                    None => self.line(call),
-                    Some(Ty::I128) => {
-                        self.line(call);
-                        self.line(format!("{me} = load i128, ptr %xr, align 16"));
-                    }
-                    Some(_) => self.line(format!("{me} = {call}")),
-                }
+                self.line(match ret {
+                    None => call,
+                    Some(_) => format!("{me} = {call}"),
+                });
                 if *sync {
                     self.load_state();
                 }
             }
         }
+    }
+
+    /// The address of MMX register `n`.
+    fn mm_ptr(&mut self, me: &str, n: u8) -> String {
+        self.line(format!("{me}_o = mul i64 %mmx_stride, {n}"));
+        self.line(format!("{me}_p = getelementptr i8, ptr %mmx, i64 {me}_o"));
+        format!("{me}_p")
+    }
+
+    /// An f64 rounded to an integer as the control word's bits 10 and 11 say. A branch, as
+    /// in the 32-bit pipeline (llvm.rs x87_round): some targets make a library call of each.
+    fn round_cw(&mut self, me: &str, g: &str, x: &str) {
+        self.line(format!("{me}_w = load i16, ptr %fcw, align 2"));
+        self.line(format!("{me}_c = and i16 {me}_w, 3072"));
+        self.line(format!(
+            "switch i16 {me}_c, label %{g}_roundeven [ i16 1024, label %{g}_floor i16 2048, \
+             label %{g}_ceil i16 3072, label %{g}_trunc ]"
+        ));
+        let mut from = Vec::new();
+        for f in ["roundeven", "floor", "ceil", "trunc"] {
+            self.mark(&format!("{g}_{f}"));
+            let c = self.call(
+                "double",
+                &format!("llvm.{f}.f64"),
+                &[("double".into(), x.into())],
+            );
+            self.line(format!("{me}_{f} = {c}"));
+            self.line(format!("br label %{g}_done"));
+            from.push(format!("[ {me}_{f}, %{g}_{f} ]"));
+        }
+        self.mark(&format!("{g}_done"));
+        self.line(format!("{me} = phi double {}", from.join(", ")));
+    }
+
+    /// `Op::Sse` on values of type `t`.
+    fn sse(&mut self, me: &str, o: SseOp, t: Ty, a: &str, b: &str) {
+        let ll = t.ll();
+        let name = match o {
+            SseOp::Add => "add",
+            SseOp::Sub => "sub",
+            SseOp::Mul => "mul",
+            SseOp::Div => "div",
+            SseOp::Sqrt => "sqrt",
+        };
+        if self.native {
+            // The instruction: its NaNs are the processor's. The first operand is tied to the
+            // destination, so that a commutative one keeps its operands' order.
+            let form = match (t.lane(), t.lanes()) {
+                (Ty::F32, 1) => "ss",
+                (Ty::F64, 1) => "sd",
+                (Ty::F32, _) => "ps",
+                _ => "pd",
+            };
+            return self.line(if o == SseOp::Sqrt {
+                format!(r#"{me} = call {ll} asm "sqrt{form} $1, $0", "=x,x"({ll} {b})"#)
+            } else {
+                format!(
+                    r#"{me} = call {ll} asm "{name}{form} $2, $0", "=x,0,x"({ll} {a}, {ll} {b})"#
+                )
+            });
+        }
+        if o == SseOp::Sqrt {
+            let c = self.call(
+                &ll,
+                &format!("llvm.sqrt.{}", t.suffix()),
+                &[(ll.clone(), b.into())],
+            );
+            self.line(format!("{me}_r = {c}"));
+        } else {
+            self.line(format!("{me}_r = f{name} {ll} {a}, {b}"));
+        }
+        let fix = self.sse_result(t);
+        self.line(format!(
+            "{me} = call {ll} @{fix}({ll} {me}_r, {ll} {a}, {ll} {b})"
+        ));
+    }
+
+    /// The function that gives a float operation's result (r, of a and b) x86's NaNs, as
+    /// llvm.rs F32_RESULT and F32X4_RESULT: one check, and the fix out of line. LLVM may give
+    /// any NaN, and wasm's and ARM's own is the positive one.
+    fn sse_result(&mut self, t: Ty) -> String {
+        let suffix = t.suffix();
+        let name = format!("sse_result_{suffix}");
+        if self.m.defs.contains_key(&name) {
+            return name;
+        }
+        let (ll, i1) = (t.ll(), t.with(Ty::I1).ll());
+        let (it, quiet, default) = match t.lane() {
+            Ty::F32 => (Ty::I32, 0x0040_0000u64, 0xffc0_0000u64),
+            _ => (Ty::I64, 0x0008_0000_0000_0000, 0xfff8_0000_0000_0000),
+        };
+        let il = t.with(it).ll();
+        let c = |x: u64| {
+            if t.lanes() == 1 {
+                format!("{x}")
+            } else {
+                format!("splat ({} {x})", it.ll())
+            }
+        };
+        let any = if t.lanes() == 1 {
+            "%any = or i1 %nan, false".to_string()
+        } else {
+            let args = [(i1.clone(), "%nan".to_string())];
+            let f = format!("llvm.vector.reduce.or.v{}i1", t.lanes());
+            format!("%any = {}", self.call("i1", &f, &args))
+        };
+        let text = format!(
+            "define internal {ll} @{name}({ll} %r, {ll} %a, {ll} %b) alwaysinline {{
+  %nan = fcmp uno {ll} %r, %r
+  {any}
+  br i1 %any, label %fix, label %ok, !prof !0
+ok:
+  ret {ll} %r
+fix:
+  %x = call {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b)
+  ret {ll} %x
+}}
+define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold {{
+  %rn = fcmp uno {ll} %r, %r
+  %an = fcmp uno {ll} %a, %a
+  %bn = fcmp uno {ll} %b, %b
+  %ri = bitcast {ll} %r to {il}
+  %ai = bitcast {ll} %a to {il}
+  %bi = bitcast {ll} %b to {il}
+  %aq = or {il} %ai, {quiet}
+  %bq = or {il} %bi, {quiet}
+  %o = select {i1} %bn, {il} %bq, {il} {default}
+  %n = select {i1} %an, {il} %aq, {il} %o
+  %s = select {i1} %rn, {il} %n, {il} %ri
+  %x = bitcast {il} %s to {ll}
+  ret {ll} %x
+}}
+",
+            quiet = c(quiet),
+            default = c(default),
+        );
+        self.m.defs.insert(name.clone(), text);
+        name
+    }
+
+    /// `Op::SseCvt` from `t` to `to`.
+    fn sse_cvt(&mut self, me: &str, t: Ty, to: Ty, x: &str) {
+        let (fl, tl) = (t.ll(), to.ll());
+        let widen = t.lane() == Ty::F32;
+        let name = if widen { "fpext" } else { "fptrunc" };
+        if self.native {
+            // cvtss2sd, cvtsd2ss and their packed forms.
+            return self.line(format!("{me} = {name} {fl} {x} to {tl}"));
+        }
+        let (fi, ti) = if widen {
+            (t.with(Ty::I32), t.with(Ty::I64))
+        } else {
+            (t.with(Ty::I64), t.with(Ty::I32))
+        };
+        let c = |i: Ty, x: u64| {
+            if i.lanes() == 1 {
+                format!("{x}")
+            } else {
+                format!("splat ({} {x})", i.lane().ll())
+            }
+        };
+        let (fl_i, tl_i, i1) = (fi.ll(), ti.ll(), t.with(Ty::I1).ll());
+        self.line(format!("{me}_r = {name} {fl} {x} to {tl}"));
+        self.line(format!("{me}_n = fcmp uno {fl} {x}, {x}"));
+        self.line(format!("{me}_i = bitcast {fl} {x} to {fl_i}"));
+        self.line(format!("{me}_ri = bitcast {tl} {me}_r to {tl_i}"));
+        // The sign and the payload's bits in their places, with the quiet NaN's.
+        let quiet = if widen {
+            let sign = c(ti, 0x8000_0000);
+            self.line(format!("{me}_w = zext {fl_i} {me}_i to {tl_i}"));
+            self.line(format!("{me}_s0 = and {tl_i} {me}_w, {sign}"));
+            self.line(format!("{me}_s = shl {tl_i} {me}_s0, {}", c(ti, 32)));
+            self.line(format!("{me}_p0 = and {tl_i} {me}_w, {}", c(ti, 0x7f_ffff)));
+            self.line(format!("{me}_p = shl {tl_i} {me}_p0, {}", c(ti, 29)));
+            c(ti, 0x7ff8_0000_0000_0000)
+        } else {
+            self.line(format!("{me}_s0 = lshr {fl_i} {me}_i, {}", c(fi, 32)));
+            self.line(format!("{me}_s1 = trunc {fl_i} {me}_s0 to {tl_i}"));
+            let sign = c(ti, 0x8000_0000);
+            self.line(format!("{me}_s = and {tl_i} {me}_s1, {sign}"));
+            self.line(format!("{me}_p0 = lshr {fl_i} {me}_i, {}", c(fi, 29)));
+            self.line(format!("{me}_p1 = trunc {fl_i} {me}_p0 to {tl_i}"));
+            let payload = c(ti, 0x7f_ffff);
+            self.line(format!("{me}_p = and {tl_i} {me}_p1, {payload}"));
+            c(ti, 0x7fc0_0000)
+        };
+        self.line(format!("{me}_q0 = or {tl_i} {me}_s, {me}_p"));
+        self.line(format!("{me}_q = or {tl_i} {me}_q0, {quiet}"));
+        self.line(format!(
+            "{me}_b = select {i1} {me}_n, {tl_i} {me}_q, {tl_i} {me}_ri"
+        ));
+        self.line(format!("{me} = bitcast {tl_i} {me}_b to {tl}"));
+    }
+
+    /// `Op::ToInt` from `t` to `to`.
+    fn to_int(&mut self, me: &str, round: bool, t: Ty, to: Ty, x: &str) {
+        let (tl, il) = (t.ll(), to.ll());
+        if self.native {
+            // The instruction. MXCSR is never changed from round to nearest.
+            let c = if round { "cvt" } else { "cvtt" };
+            let (single, n) = (t.lane() == Ty::F32, t.lanes());
+            let sse = if single { "sse" } else { "sse2" };
+            let wide = if single {
+                "<4 x float>"
+            } else {
+                "<2 x double>"
+            };
+            if n == 1 {
+                let from = if single { "ss2si" } else { "sd2si" };
+                let bits = if to == Ty::I64 { "64" } else { "" };
+                self.line(format!(
+                    "{me}_v = insertelement {wide} poison, {tl} {x}, i32 0"
+                ));
+                let arg = [(wide.to_string(), format!("{me}_v"))];
+                let call = self.call(&il, &format!("llvm.x86.{sse}.{c}{from}{bits}"), &arg);
+                return self.line(format!("{me} = {call}"));
+            }
+            let from = if single { "ps2dq" } else { "pd2dq" };
+            let arg = [(wide.to_string(), x.to_string())];
+            let call = self.call("<4 x i32>", &format!("llvm.x86.sse2.{c}{from}"), &arg);
+            if n == 4 {
+                return self.line(format!("{me} = {call}"));
+            }
+            self.line(format!("{me}_w = {call}"));
+            return self.line(format!(
+                "{me} = shufflevector <4 x i32> {me}_w, <4 x i32> poison, <2 x i32> <i32 0, i32 1>"
+            ));
+        }
+        let mut r = x.to_string();
+        if round {
+            let arg = [(tl.clone(), r)];
+            let call = self.call(&tl, &format!("llvm.roundeven.{}", t.suffix()), &arg);
+            self.line(format!("{me}_r = {call}"));
+            r = format!("{me}_r");
+        }
+        let f = format!("llvm.fptosi.sat.{}.{}", to.suffix(), t.suffix());
+        let call = self.call(&il, &f, &[(tl.clone(), r.clone())]);
+        self.line(format!("{me}_k = {call}"));
+        // Below the range the saturated value is the lowest already; above it, and for a NaN,
+        // the comparison is false.
+        let bits = to.lane().bits();
+        let min = 1u128 << (bits - 1);
+        // (LLVM writes a float constant of either width as the double's bits.)
+        let limit = format!("0x{:016X}", (min as f64).to_bits());
+        let (limit, min) = if t.lanes() == 1 {
+            (limit, format!("{min}"))
+        } else {
+            (
+                format!("splat ({} {limit})", t.lane().ll()),
+                format!("splat ({} {min})", to.lane().ll()),
+            )
+        };
+        let i1 = t.with(Ty::I1).ll();
+        self.line(format!("{me}_c = fcmp olt {tl} {r}, {limit}"));
+        self.line(format!(
+            "{me} = select {i1} {me}_c, {il} {me}_k, {il} {min}"
+        ));
     }
 
     /// The label that goes to `to`: a block's own, or a new one that leaves.
@@ -480,18 +812,21 @@ impl<'a> Emit<'a> {
                 // The address the call came back to, and the one that means "go on".
                 let (call, expect) = match callee {
                     Callee::Func { owner, pc } => {
-                        self.decls
+                        self.m
+                            .decls
                             .insert(format!("declare i32 @tcc_{owner:x}(ptr, i32)"));
                         (format!("@tcc_{owner:x}(ptr %st, i32 {pc})"), *next)
                     }
                     Callee::Dispatch(t) => {
-                        self.decls
+                        self.m
+                            .decls
                             .insert("declare i32 @tcir_dispatch(ptr, i32)".to_string());
                         self.line(format!("%c{k}_t = trunc i64 {} to i32", v(*t)));
                         (format!("@tcir_dispatch(ptr %st, i32 %c{k}_t)"), *next)
                     }
                     Callee::BuiltinAt(addr) => {
-                        self.decls
+                        self.m
+                            .decls
                             .insert("declare i32 @tcir_long_builtin_at(ptr, i32, i32)".to_string());
                         (
                             format!("@tcir_long_builtin_at(ptr %st, i32 {next}, i32 {addr})"),
@@ -499,7 +834,7 @@ impl<'a> Emit<'a> {
                         )
                     }
                     Callee::Builtin(sym) => {
-                        self.decls.insert(format!("declare i32 @{sym}(ptr, i32)"));
+                        self.m.decls.insert(format!("declare i32 @{sym}(ptr, i32)"));
                         (format!("@{sym}(ptr %st, i32 {next})"), 0)
                     }
                 };
@@ -520,14 +855,14 @@ impl<'a> Emit<'a> {
     }
 }
 
-/// The module with `funcs`: its text, and the C entries of translated functions it calls
-/// (`tcc_<owner>`), which tc defines for it.
-pub fn module(funcs: &[Func]) -> (String, BTreeSet<u32>) {
-    let mut decls = BTreeSet::new();
+/// The module with `funcs`: its text, for an x86-64 build (`native`) or any other, and the
+/// C entries of translated functions it calls (`tcc_<owner>`), which tc defines for it.
+pub fn module(funcs: &[Func], native: bool) -> (String, BTreeSet<u32>) {
+    let mut shared = Shared::default();
     let mut body = String::new();
     let mut owners = BTreeSet::new();
     for f in funcs {
-        let mut e = Emit::new(f, &mut decls);
+        let mut e = Emit::new(f, &mut shared, native);
         e.body();
         body.push_str(&e.s);
         for b in &f.blocks {
@@ -540,15 +875,20 @@ pub fn module(funcs: &[Func]) -> (String, BTreeSet<u32>) {
             }
         }
     }
-    let mut s = String::from(
-        "; tc IR mode, 64-bit code (theseus-jit llvm_long.rs)\n\
-         @tcir_xmm_off = external global i64\n\
-         @tcir_long_regs_off = external global i64\n",
-    );
-    for d in &decls {
+    let mut s = String::from("; tc IR mode, 64-bit code (theseus-jit llvm_long.rs)\n");
+    for g in GLOBALS {
+        let _ = writeln!(s, "@{g} = external global i64");
+    }
+    for d in &shared.decls {
         s.push_str(d);
         s.push('\n');
     }
+    for d in shared.defs.values() {
+        s.push_str(d);
+    }
     s.push_str(&body);
+    if !shared.defs.is_empty() {
+        s.push_str("!0 = !{!\"branch_weights\", i32 1, i32 2000}\n");
+    }
     (s, owners)
 }

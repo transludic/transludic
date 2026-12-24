@@ -90,6 +90,7 @@ pub(crate) struct State {
     pub gpr: [u64; 16],
     pub flags: u64,
     pub xmm: [u128; 16],
+    pub mm: [u64; 8],
 }
 
 #[repr(C)]
@@ -106,6 +107,7 @@ pub(crate) const SIX: u64 = 0x1 | 0x4 | 0x40 | 0x80 | 0x400 | 0x800;
 const GPRS: [AsmRegister64; 16] = [
     rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15,
 ];
+const MMS: [AsmRegisterMm; 8] = [mm0, mm1, mm2, mm3, mm4, mm5, mm6, mm7];
 const XMMS: [AsmRegisterXmm; 16] = [
     xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14,
     xmm15,
@@ -115,10 +117,11 @@ const XMMS: [AsmRegisterXmm; 16] = [
 fn trampoline(at: u64) -> (Vec<u8>, u64, u64) {
     let input = offset_of!(Io, input) as i32;
     let output = offset_of!(Io, output) as i32;
-    let (gpr, flags, xmm) = (
+    let (gpr, flags, xmm, mm) = (
         offset_of!(State, gpr) as i32,
         offset_of!(State, flags) as i32,
         offset_of!(State, xmm) as i32,
+        offset_of!(State, mm) as i32,
     );
     let (host_rsp, entry) = (
         offset_of!(Io, host_rsp) as i32,
@@ -142,6 +145,12 @@ fn trampoline(at: u64) -> (Vec<u8>, u64, u64) {
         for (n, x) in XMMS.into_iter().enumerate() {
             a.movups(x, xmmword_ptr(rdi + (input + xmm + 16 * n as i32)))?;
         }
+        // The MMX registers' values stay when fninit empties the x87 stack they alias (and
+        // sets its control word to 0x37f, a new Context's).
+        for (n, m) in MMS.into_iter().enumerate() {
+            a.movq(m, qword_ptr(rdi + (input + mm + 8 * n as i32)))?;
+        }
+        a.fninit()?;
         a.push(qword_ptr(rdi + (input + flags)))?;
         a.popfq()?;
         // mov changes no flag. rsp and rdi last.
@@ -171,6 +180,10 @@ fn trampoline(at: u64) -> (Vec<u8>, u64, u64) {
         for (n, x) in XMMS.into_iter().enumerate() {
             a.movups(xmmword_ptr(rax + (output + xmm + 16 * n as i32)), x)?;
         }
+        for (n, m) in MMS.into_iter().enumerate() {
+            a.movq(qword_ptr(rax + (output + mm + 8 * n as i32)), m)?;
+        }
+        a.fninit()?;
         a.cld()?;
         for r in saved.into_iter().rev() {
             a.pop(r)?;
@@ -265,6 +278,9 @@ pub(crate) struct Built {
     /// Its blocks as tc cuts them: at branch targets and after every branch, call and ret.
     pub blocks: Vec<(u32, Vec<Instruction>)>,
     pub undef: u64,
+    /// It has x87 instructions, which on the processor write the registers the MMX ones
+    /// alias: those are not compared.
+    pub x87: bool,
 }
 
 fn eflags(bits: u32) -> u64 {
@@ -322,6 +338,9 @@ pub(crate) fn assemble(cases: &[Case], lay: &Lay) -> Vec<Built> {
             }
             blocks.last_mut().unwrap().1.push(*i);
         }
+        let x87 = instrs
+            .iter()
+            .any(|i| i.fpu_stack_increment_info().increment() != 0);
         out.push(Built {
             name: c.name.clone(),
             start: at as u32,
@@ -330,6 +349,7 @@ pub(crate) fn assemble(cases: &[Case], lay: &Lay) -> Vec<Built> {
             instrs,
             blocks,
             undef,
+            x87,
         });
         at = (end + 15) & !15;
         assert!(at <= lay.base + CODE_LEN, "too much code in one batch");
@@ -398,47 +418,16 @@ fn run_tool(cmd: &mut std::process::Command, what: &str) {
 /// The runtime's entries a long module may call, by symbol.
 fn runtime_syms() -> HashMap<String, usize> {
     let mut m = HashMap::new();
-    macro_rules! long {
-        ($($n:ident)*) => {$(
-            m.insert(
-                concat!("tcir_long_", stringify!($n)).to_string(),
-                tcir_long::$n as *const () as usize,
-            );
+    macro_rules! entries {
+        ($from:ident: $($n:ident)*) => {$(
+            m.insert(stringify!($n).to_string(), $from::$n as *const () as usize);
         )*};
     }
-    long! {
-        minps minpd maxps maxpd paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw
-        psubsb psubsw paddusb paddusw psubusb psubusw pmullw pmulhw pmulhuw pmaddwd pmuludq
-        pminub pmaxub pminsw pmaxsw pavgb pavgw psadbw pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw
-        pcmpgtd packsswb packssdw packuswb punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw
-        punpckhwd punpckhdq punpckhqdq addps subps mulps divps addpd subpd mulpd divpd haddps
-        hsubps haddpd hsubpd sqrtps sqrtpd rcpps rsqrtps movsldup movshdup cvtps2pd cvtpd2ps
-        cvtdq2ps cvtdq2pd cvttps2dq cvtps2dq cvttpd2dq cvtpd2dq pshufd pshuflw pshufhw psrldq
-        pslldq shufps shufpd cmpps cmppd psllw pslld psllq psrlw psrld psrlq psraw psrad
-        addsubps addsubpd pinsrw pextrw movmskps movmskpd pmovmskb cvt_i32 cvt_i64 rcpss
-        rsqrtss ldmxcsr
-    }
-    for (n, p) in [
-        (
-            "tcir_long_string",
-            tcir_long::tcir_long_string as *const () as usize,
-        ),
-        (
-            "tcir_long_cpuid",
-            tcir_long::tcir_long_cpuid as *const () as usize,
-        ),
-        (
-            "tcir_long_divide_error",
-            tcir_long::tcir_long_divide_error as *const () as usize,
-        ),
-        (
-            "tcir_long_builtin_at",
-            tcir_long::tcir_long_builtin_at as *const () as usize,
-        ),
-        ("tcir_dispatch", tcir::tcir_dispatch as *const () as usize),
-    ] {
-        m.insert(n.to_string(), p);
-    }
+    entries! { tcir_long: tcir_long_string tcir_long_cpuid tcir_long_divide_error
+    tcir_long_builtin_at tcir_long_xchg tcir_long_fld80 tcir_long_fst80_low
+    tcir_long_fst80_high }
+    entries! { tcir: tcir_dispatch tcir_rcpss tcir_rsqrtss tcir_ldmxcsr tcir_xchg tcir_cmpxchg
+    tcir_cmpxchg8b tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fprem tcir_fprem_cc }
     m
 }
 
@@ -447,15 +436,22 @@ fn runtime_syms() -> HashMap<String, usize> {
 /// `extra` names to the addresses given.
 fn stubs(ll: &str, extra: &[(&str, usize)]) -> String {
     let syms = runtime_syms();
-    let mut s = format!(
-        "@tcir_xmm_off = global i64 {}\n@tcir_long_regs_off = global i64 {}\n",
-        tcir::tcir_xmm_off,
-        tcir_long::tcir_long_regs_off
-    );
+    let mut s = String::new();
+    for (name, v) in [
+        ("tcir_long_regs_off", tcir_long::tcir_long_regs_off),
+        ("tcir_xmm_off", tcir::tcir_xmm_off),
+        ("tcir_mmx_off", tcir::tcir_mmx_off),
+        ("tcir_mmx_stride", tcir::tcir_mmx_stride),
+        ("tcir_fpu_cw_off", tcir::tcir_fpu_cw_off),
+    ] {
+        assert!(llvm_long::GLOBALS.contains(&name));
+        s += &format!("@{name} = global i64 {v}\n");
+    }
     for d in ll.lines().filter_map(|l| l.strip_prefix("declare ")) {
         let (rt, rest) = d.split_once(" @").unwrap();
         let (name, params) = rest.split_once('(').unwrap();
-        if name.starts_with("llvm.") {
+        // LLVM's own, and libm's.
+        if name.starts_with("llvm.") || name == "atan2" {
             continue;
         }
         let to = match extra.iter().find(|(n, _)| *n == name) {
@@ -541,7 +537,8 @@ pub(crate) fn compile(ll: &str, name: &str, extra: &[(&str, usize)]) -> Lib {
             .arg("-shared")
             .arg("-o")
             .arg(&so)
-            .args(&objs),
+            .args(&objs)
+            .arg("-lm"),
         "cc -shared",
     );
     let path = CString::new(so.to_str().unwrap()).unwrap();
@@ -739,6 +736,10 @@ impl Xl {
         }
         ctx.cpu64.xmm = state.xmm;
         ctx.cpu.flags = runtime::Flags::from_bits_retain(state.flags as u32);
+        ctx.cpu.fpu.control = 0x37f;
+        for (n, v) in state.mm.iter().enumerate() {
+            unsafe { *mm(ctx, n) = *v };
+        }
         (ctx.unwinding, ctx.depth, ctx.redirect) = (false, 0, 0);
         let mut pc = entry;
         let mut steps = 0;
@@ -756,9 +757,18 @@ impl Xl {
             ],
             flags: ctx.cpu.flags.bits() as u64 & SIX,
             xmm: ctx.cpu64.xmm,
+            mm: std::array::from_fn(|n| unsafe { *mm(ctx, n) }),
         };
         (out, unsafe { Mem::get(ctx.memory.base_ptr(), &self.lay) })
     }
+}
+
+/// MMX register `n`'s value, where compiled code has it.
+fn mm(ctx: &mut Context, n: usize) -> *mut u64 {
+    let st = &mut ctx.cpu as *mut CPU as *mut u8;
+    let off = tcir::tcir_mmx_off as usize + n * tcir::tcir_mmx_stride as usize;
+    assert!(n < 8 && off + 8 <= std::mem::size_of::<CPU>());
+    unsafe { st.add(off) as *mut u64 }
 }
 
 /// The inputs every case is run from: registers, XMM registers and memory of several kinds
@@ -817,7 +827,7 @@ pub(crate) fn inputs(lay: &Lay) -> Vec<(State, Mem)> {
         (-0.5f64).to_bits(),
     ];
     let mut out = Vec::new();
-    for seed in 0..12u64 {
+    for seed in 0..16u64 {
         let mut x = (seed + 1).wrapping_mul(0xd134_2543_de82_ef95) | 1;
         let mut rnd = || {
             x ^= x << 13;
@@ -863,9 +873,101 @@ pub(crate) fn inputs(lay: &Lay) -> Vec<(State, Mem)> {
                 _ => (0..16).fold(0, |a, l| a | ((rnd() % 5) as u128) << (8 * l)),
             };
         }
+        // Values where the packed operations have an edge: by register or qword of data `n`
+        // and qword of it `l`.
+        let edges = |n: usize, l: usize| -> u64 {
+            let q = 2 * n + l;
+            match seed {
+                // Shift counts (the low qword of the operand) at and around the lane widths.
+                12 => [
+                    1u64,
+                    0,
+                    15,
+                    7,
+                    16,
+                    8,
+                    17,
+                    31,
+                    32,
+                    33,
+                    63,
+                    64,
+                    65,
+                    1 << 32,
+                    1 << 63,
+                    3,
+                ][n % 16]
+                    .wrapping_add(l as u64 * 0x0123_4567_89ab_cdef),
+                // Words where sums and packs saturate, both ways and just not.
+                13 => (0..4).fold(0, |a, k| {
+                    const W: [u16; 13] = [
+                        0x8000, 0x7fff, 0xffff, 0, 1, 0x80, 0x7f, 0xff, 0x100, 0xff80, 0xff7f,
+                        0x7f80, 0x8001,
+                    ];
+                    a | (W[(q * 4 + k) % 13] as u64) << (16 * k)
+                }),
+                // Zeros of both signs against each other, and singles at the i32 range's ends
+                // and halfway between integers.
+                14 => (0..2).fold(0, |a, k| {
+                    const F: [f32; 11] = [
+                        0.0,
+                        -0.0,
+                        2147483520.0,
+                        2147483648.0,
+                        -2147483648.0,
+                        -2147483904.0,
+                        0.5,
+                        2.5,
+                        -1.5,
+                        9.223_372e18,
+                        -9.223_372e18,
+                    ];
+                    a | (F[(q * 2 + k + n) % 11].to_bits() as u64) << (32 * k)
+                }),
+                // The same for doubles and i32 and i64.
+                _ => {
+                    const F: [f64; 13] = [
+                        0.0,
+                        -0.0,
+                        2147483647.5,
+                        2147483647.0,
+                        2147483646.5,
+                        -2147483648.5,
+                        -2147483649.0,
+                        0.5,
+                        2.5,
+                        -3.5,
+                        9223372036854774784.0,
+                        9223372036854775808.0,
+                        -9223372036854775808.0,
+                    ];
+                    F[(q + n) % 13].to_bits()
+                }
+            }
+        };
+        if seed >= 12 {
+            for (n, v) in xmm.iter_mut().enumerate() {
+                *v = edges(n, 0) as u128 | (edges(n, 1) as u128) << 64;
+            }
+            // Zeros of opposite signs, in both orders, for the operand pairs (0, 1) and
+            // (8, 13) of tests_long_gen.rs.
+            if seed >= 14 {
+                let z = if seed == 14 { 0x8000_0000_u64 } else { 1 << 63 };
+                (xmm[0], xmm[1]) = (z as u128, (z as u128) << (z.trailing_zeros() + 1));
+                (xmm[8], xmm[13]) = (xmm[0], xmm[1]);
+            }
+        }
+        let mm = std::array::from_fn(|n| {
+            // Both halves of the XMM values, and two mm registers alike in none.
+            (xmm[n] >> (64 * (n % 2))) as u64
+        });
         let mut mem = Mem::seeded(seed, lay);
         // Float seeds have float values in the data too.
         for (k, c) in mem.data.chunks_exact_mut(8).enumerate() {
+            if seed >= 12 {
+                c.copy_from_slice(&edges(k / 2, k % 2).to_le_bytes());
+                continue;
+            }
             match seed % 4 {
                 0 => {
                     let v = f32s[(k * 2 + seed as usize) % 16] as u64
@@ -876,13 +978,19 @@ pub(crate) fn inputs(lay: &Lay) -> Vec<(State, Mem)> {
                 _ => {}
             }
         }
-        out.push((State { gpr, flags: 0, xmm }, mem));
+        let state = State {
+            gpr,
+            flags: 0,
+            xmm,
+            mm,
+        };
+        out.push((state, mem));
     }
     out
 }
 
 /// What differs between the host's result and the translated one.
-fn diff(host: &(State, Mem), xl: &(State, Mem), undef: u64) -> Vec<String> {
+fn diff(host: &(State, Mem), xl: &(State, Mem), b: &Built) -> Vec<String> {
     const NAMES: [&str; 16] = [
         "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
         "r13", "r14", "r15",
@@ -902,7 +1010,15 @@ fn diff(host: &(State, Mem), xl: &(State, Mem), undef: u64) -> Vec<String> {
             ));
         }
     }
-    let (hf, xf) = (host.0.flags & !undef, xl.0.flags & !undef);
+    for n in 0..8 {
+        if host.0.mm[n] != xl.0.mm[n] && !b.x87 {
+            d.push(format!(
+                "mm{n}: host {:#x}, translated {:#x}",
+                host.0.mm[n], xl.0.mm[n]
+            ));
+        }
+    }
+    let (hf, xf) = (host.0.flags & !b.undef, xl.0.flags & !b.undef);
     if hf != xf {
         d.push(format!("flags: host {hf:#x}, translated {xf:#x}"));
     }
@@ -923,9 +1039,11 @@ fn diff(host: &(State, Mem), xl: &(State, Mem), undef: u64) -> Vec<String> {
 }
 
 /// The module of the cases' functions, compiled, and the translated runner for them.
+/// `native`: the module's text for x86-64 builds, else the one for every other target.
 pub(crate) fn translate(
     built: &[Built],
     name: &str,
+    native: bool,
     change: &dyn Fn(&mut ir_long::Func),
 ) -> (Xl, Lib) {
     let funcs: Vec<ir_long::Func> = built
@@ -936,7 +1054,7 @@ pub(crate) fn translate(
             f
         })
         .collect();
-    let (ll, _) = llvm_long::module(&funcs);
+    let (ll, _) = llvm_long::module(&funcs, native);
     let lib = compile(&ll, name, &[]);
     let with: Vec<(&Built, TFn)> = built.iter().map(|b| (b, lib.sym(b.start))).collect();
     (Xl::new(&lay(), &with), lib)
@@ -944,41 +1062,58 @@ pub(crate) fn translate(
 
 /// Every case from every input on the host and translated: the differences, as lines.
 /// `change` alters each lowered function first (the mutation checks; nothing otherwise).
+/// `natives`: the texts to run (`translate`).
 pub(crate) fn differences(
-    cases: Vec<Case>,
+    cases: &[Case],
     name: &str,
+    natives: &[bool],
     change: &dyn Fn(&mut ir_long::Func),
 ) -> Vec<String> {
     let lay = lay();
-    let built = assemble(&cases, &lay);
+    let built = assemble(cases, &lay);
     let inputs = inputs(&lay);
-    let (mut xl, _lib) = translate(&built, name, change);
     let host = host_runs(&built, &inputs);
     let mut out = Vec::new();
-    for (b, host) in built.iter().zip(&host) {
+    for &native in natives {
+        differ(&built, &inputs, &host, name, native, change, &mut out);
+    }
+    out
+}
+
+fn differ(
+    built: &[Built],
+    inputs: &[(State, Mem)],
+    host: &[Vec<(State, Mem)>],
+    name: &str,
+    native: bool,
+    change: &dyn Fn(&mut ir_long::Func),
+    out: &mut Vec<String>,
+) {
+    let text = if native { "x86-64 text" } else { "other text" };
+    let (mut xl, _lib) = translate(built, name, native, change);
+    for (b, host) in built.iter().zip(host) {
         for (k, ((state, mem), host)) in inputs.iter().zip(host).enumerate() {
             // A wrong lowering (the mutation checks) may also end in a panic: a difference.
             let run = std::panic::AssertUnwindSafe(|| xl.run(b.start, state, mem));
             let Ok(got) = std::panic::catch_unwind(run) else {
                 out.push(format!(
-                    "{} (input {k}): the translated run panicked",
+                    "{} (input {k}, {text}): the translated run panicked",
                     b.name
                 ));
                 continue;
             };
-            let d = diff(host, &got, b.undef);
+            let d = diff(host, &got, b);
             if !d.is_empty() {
-                out.push(format!("{} (input {k}): {}", b.name, d.join("; ")));
+                out.push(format!("{} (input {k}, {text}): {}", b.name, d.join("; ")));
             }
         }
     }
-    out
 }
 
-/// Run the cases; fail on any difference from the host processor.
+/// Run the cases in both of a module's texts; fail on any difference from the host processor.
 pub(crate) fn check(cases: Vec<Case>, name: &str) {
     let n = cases.len();
-    let d = differences(cases, name, &|_| {});
+    let d = differences(&cases, name, &[true, false], &|_| {});
     assert!(
         d.is_empty(),
         "{} of {n} cases' runs differ from the host processor:\n{}",
@@ -1037,7 +1172,7 @@ fn the_harness_itself() {
         ]
     };
     check(cases(), "harness");
-    let wrong = differences(cases(), "harness-mutant", &|f| {
+    let wrong = differences(&cases(), "harness-mutant", &[true], &|f| {
         for b in &mut f.blocks {
             for op in &mut b.ops {
                 if let ir_long::Op::Bin(o @ ir_long::Bin::Add, ..) = op {

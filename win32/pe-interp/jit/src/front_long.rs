@@ -14,6 +14,11 @@ use crate::ir_long::*;
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{HashMap, HashSet};
 
+#[path = "front_long_vec.rs"]
+mod vec;
+#[path = "front_long_x87.rs"]
+mod x87;
+
 /// Why a function is not lowered: the reason, and the instruction.
 #[derive(Debug, Clone)]
 pub struct Refusal {
@@ -53,16 +58,16 @@ pub const LOWERED: &[Mnemonic] = {
     use Mnemonic::*;
     &[
         // Integer.
-        Adc, Add, And, Bt, Btc, Btr, Bts, Call, Cbw, Cdq, Cdqe, Clc, Cld, Cmc, Cmova, Cmovae,
+        Adc, Add, And, Bsf, Bsr, Bswap, Bt, Btc, Btr, Bts, Call, Cbw, Cdq, Cdqe, Clc, Cld, Cmc, Cmova, Cmovae,
         Cmovb, Cmovbe, Cmove, Cmovg, Cmovge, Cmovl, Cmovle, Cmovne, Cmovno, Cmovnp, Cmovns,
-        Cmovo, Cmovp, Cmovs, Cmp, Cmpsb, Cmpsd, Cmpsq, Cmpsw, Cpuid, Cqo, Cwd, Cwde, Dec, Div,
+        Cmovo, Cmovp, Cmovs, Cmp, Cmpsb, Cmpsd, Cmpsq, Cmpsw, Cmpxchg, Cpuid, Cqo, Cwd, Cwde, Dec, Div,
         Idiv, Imul, Inc, Ja, Jae, Jb, Jbe, Je, Jg, Jge, Jl, Jle, Jmp, Jne, Jno, Jnp, Jns, Jo,
         Jp, Jrcxz, Js, Lea, Leave, Lodsb, Lodsd, Lodsq, Lodsw, Mov, Movsb, Movsd, Movsq,
-        Movsw, Movsx, Movsxd, Movzx, Mul, Neg, Nop, Not, Or, Pop, Push, Ret, Rol, Ror, Sar,
+        Movsw, Movsx, Movsxd, Movzx, Mul, Neg, Nop, Not, Or, Pop, Push, Ret, Rol, Ror, Sahf, Sal, Sar,
         Sbb, Scasb, Scasd, Scasq, Scasw, Seta, Setae, Setb, Setbe, Sete, Setg, Setge, Setl,
         Setle, Setne, Setno, Setnp, Setns, Seto, Setp, Sets, Shl, Shr, Std, Stc, Stosb, Stosd,
         Stosq, Stosw, Sub, Test, Xchg, Xor,
-        // SSE, SSE2, SSE3 on the XMM registers.
+        // SSE, SSE2, SSE3 and MMX.
         Addpd, Addps, Addsd, Addss, Addsubpd, Addsubps, Andnpd, Andnps, Andpd, Andps, Cmppd,
         Cmpps, Cmpss, Comisd, Comiss, Cvtdq2pd, Cvtdq2ps, Cvtpd2dq, Cvtpd2ps, Cvtps2dq,
         Cvtps2pd, Cvtsd2si, Cvtsd2ss, Cvtsi2sd, Cvtsi2ss, Cvtss2sd, Cvtss2si, Cvttpd2dq,
@@ -80,6 +85,12 @@ pub const LOWERED: &[Mnemonic] = {
         Punpckldq, Punpcklqdq, Punpcklwd, Pxor, Rcpps, Rcpss, Rsqrtps, Rsqrtss, Shufpd,
         Shufps, Sqrtpd, Sqrtps, Sqrtsd, Sqrtss, Stmxcsr, Subpd, Subps, Subsd, Subss, Ucomisd,
         Ucomiss, Unpckhpd, Unpckhps, Unpcklpd, Unpcklps, Xorpd, Xorps,
+        // x87.
+        F2xm1, Fabs, Fadd, Faddp, Fchs, Fcom, Fcomp, Fcompp, Fcos, Fdiv, Fdivp, Fdivr, Fdivrp,
+        Fild, Fist, Fistp, Fisttp, Fld, Fld1, Fldcw, Fldl2e, Fldl2t, Fldlg2, Fldln2, Fldpi,
+        Fldz, Fmul, Fmulp, Fninit, Fnstcw, Fnstsw, Fpatan, Fprem, Fprem1, Frndint, Fscale, Fsin,
+        Fsqrt, Fst, Fstp, Fsub, Fsubp, Fsubr, Fsubrp, Fucom, Fucomp, Fucompp, Fxam, Fxch, Fyl2x,
+        Fyl2xp1, Wait,
     ]
 };
 
@@ -101,20 +112,6 @@ fn gpr(r: Register) -> R<(u8, bool)> {
     }
     let high = matches!(r, Register::AH | Register::CH | Register::DH | Register::BH);
     Ok((r.full_register().number() as u8, high))
-}
-
-fn xn(r: Register) -> R<u8> {
-    if r.is_xmm() && r.number() < 16 {
-        Ok(r.number() as u8)
-    } else if r.is_mm() {
-        Err("mmx register")
-    } else {
-        Err("not an xmm register")
-    }
-}
-
-fn is_x(i: &Instruction, n: u32) -> bool {
-    i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm()
 }
 
 /// An operand's size in bytes.
@@ -142,6 +139,8 @@ fn int(bytes: u32) -> R<Ty> {
 struct B {
     ops: Vec<Op>,
     tys: Vec<Option<Ty>>,
+    /// How many values are on the x87 stack here (front_long_x87.rs).
+    depth: u8,
 }
 
 enum Step {
@@ -497,7 +496,7 @@ impl B {
         let one = self.c(w, 1);
         let m = i.mnemonic();
         let (res, cf, of) = match m {
-            Mnemonic::Shl => {
+            Mnemonic::Shl | Mnemonic::Sal => {
                 let aw = self.zx(w, a);
                 let rw = self.bin(Bin::Shl, aw, c);
                 let res = self.zx(t, rw);
@@ -757,431 +756,102 @@ impl B {
         Ok(())
     }
 
-    // ---- SSE.
-
-    /// An XMM register or memory operand as 128 bits (memory of the operand's own size,
-    /// zero-extended).
-    fn xrd(&mut self, i: &Instruction, n: u32) -> R<V> {
-        match i.op_kind(n) {
-            OpKind::Register => {
-                let k = xn(i.op_register(n))?;
-                Ok(self.op(Op::Xmm(k)))
-            }
-            OpKind::Memory => {
-                let t = match i.memory_size().size() {
-                    s @ (2 | 4 | 8 | 16) => Ty::int(s as u32),
-                    _ => return Err("operand size"),
-                };
-                let a = self.ea(i)?;
-                let v = self.op(Op::Load(t, a));
-                Ok(self.zx(Ty::I128, v))
-            }
-            _ => Err("operand kind"),
-        }
-    }
-
-    fn xset(&mut self, r: Register, v: V) -> R<()> {
-        let k = xn(r)?;
-        self.op(Op::SetXmm(k, v));
-        Ok(())
-    }
-
-    /// `x` with its low lane (v's width) replaced by `v`.
-    fn with_lo(&mut self, x: V, v: V) -> V {
-        let bits = self.ty(v).bits();
-        let keep = self.c(Ty::I128, !((1u128 << bits) - 1));
-        let kept = self.bin(Bin::And, x, keep);
-        let w = self.zx(Ty::I128, v);
-        self.bin(Bin::Or, kept, w)
-    }
-
-    /// A scalar float operand: an XMM register's low lane, or memory.
-    fn frd(&mut self, i: &Instruction, n: u32, double: bool) -> R<V> {
-        let (it, ft) = if double {
-            (Ty::I64, Ty::F64)
-        } else {
-            (Ty::I32, Ty::F32)
-        };
-        let bits = match i.op_kind(n) {
-            OpKind::Register => {
-                let k = xn(i.op_register(n))?;
-                let x = self.op(Op::Xmm(k));
-                self.zx(it, x)
-            }
-            OpKind::Memory => {
-                let a = self.ea(i)?;
-                self.op(Op::Load(it, a))
-            }
-            _ => return Err("operand kind"),
-        };
-        Ok(self.cast(Cast::Bits, ft, bits))
-    }
-
-    /// Set the low lane of the XMM register operand 0 to a float (or an integer of a lane's
-    /// width); the rest stays.
-    fn fset(&mut self, i: &Instruction, v: V) -> R<()> {
-        let k = xn(i.op_register(0))?;
-        let bits = match self.ty(v) {
-            Ty::F32 => self.cast(Cast::Bits, Ty::I32, v),
-            Ty::F64 => self.cast(Cast::Bits, Ty::I64, v),
-            _ => v,
-        };
-        let x = self.op(Op::Xmm(k));
-        let nx = self.with_lo(x, bits);
-        self.op(Op::SetXmm(k, nx));
-        Ok(())
-    }
-
-    /// A runtime function `tcir_long_<name>` on values.
-    fn call(&mut self, name: &str, args: Vec<V>, ret: Option<Ty>) -> V {
+    /// A runtime function on scalar values; `st`: with the state's address first.
+    fn call(&mut self, sym: &str, st: bool, args: Vec<V>, ret: Option<Ty>) -> V {
         self.op(Op::Call {
-            sym: format!("tcir_long_{name}"),
-            st: false,
+            sym: sym.into(),
+            st,
             sync: false,
             args,
             ret,
         })
     }
 
-    /// The SSE instructions; false for any other.
-    fn sse(&mut self, i: &Instruction) -> R<bool> {
-        use Mnemonic::*;
-        let m = i.mnemonic();
-        let name = format!("{m:?}").to_lowercase();
-        let double = matches!(
-            m,
-            Movsd
-                | Addsd
-                | Subsd
-                | Mulsd
-                | Divsd
-                | Minsd
-                | Maxsd
-                | Sqrtsd
-                | Cvtsi2sd
-                | Cvttsd2si
-                | Cvtsd2si
-                | Ucomisd
-                | Comisd
-                | Cmpsd
-        );
-        let it = if double { Ty::I64 } else { Ty::I32 };
-        match m {
-            // Scalar moves: register to register merges the low lane, a load clears the rest.
-            Movss | Movsd => {
-                if !is_x(i, 0) && !is_x(i, 1) {
-                    return Ok(false);
-                }
-                if !is_x(i, 0) {
-                    let x = self.xrd(i, 1)?;
-                    let v = self.zx(it, x);
-                    self.wr(i, 0, v)?;
-                } else if is_x(i, 1) {
-                    let s = self.xrd(i, 1)?;
-                    let v = self.zx(it, s);
-                    self.fset(i, v)?;
-                } else {
-                    let v = self.xrd(i, 1)?;
-                    self.xset(i.op_register(0), v)?;
-                }
+    /// bsf, bsr (Intel SDM vol. 2A): ZF is a zero source, which leaves the destination.
+    fn scan(&mut self, i: &Instruction) -> R<()> {
+        let src = self.rd(i, 1)?;
+        let t = self.ty(src);
+        let zero = self.is0(src);
+        self.setf(Flag::ZF, zero);
+        let at = if i.mnemonic() == Mnemonic::Bsf {
+            self.op(Op::Fun(Fun::Cttz, src))
+        } else {
+            let above = self.op(Op::Fun(Fun::Ctlz, src));
+            let top = self.c(t, t.bits() as u128 - 1);
+            self.bin(Bin::Sub, top, above)
+        };
+        self.keep_if(zero, i.op_register(0), at)
+    }
+
+    /// Write a general register, or where `keep` holds leave all 64 bits of it.
+    fn keep_if(&mut self, keep: V, r: Register, v: V) -> R<()> {
+        let (n, _) = gpr(r)?;
+        let old = self.reg(n);
+        self.sreg(r, v)?;
+        let new = self.reg(n);
+        let v = self.sel(keep, old, new);
+        self.op(Op::SetReg(n, v));
+        Ok(())
+    }
+
+    /// cmpxchg (Intel SDM vol. 2A): with memory atomic, as with a lock prefix. The flags are
+    /// the comparison's; the accumulator is written only when it isn't equal.
+    fn cmpxchg(&mut self, i: &Instruction) -> R<()> {
+        let src = self.rd(i, 1)?;
+        let t = self.ty(src);
+        let ar = match t {
+            Ty::I8 => Register::AL,
+            Ty::I16 => Register::AX,
+            Ty::I32 => Register::EAX,
+            _ => Register::RAX,
+        };
+        let acc = self.greg(ar)?;
+        let old = if i.op_kind(0) == OpKind::Memory {
+            let at = self.ea(i)?;
+            let at = self.zx(Ty::I32, at);
+            if t == Ty::I64 {
+                self.call("tcir_cmpxchg8b", true, vec![at, acc, src], Some(t))
+            } else {
+                let n = self.c(Ty::I32, t.bits() as u128 / 8);
+                let (a, s) = (self.zx(Ty::I32, acc), self.zx(Ty::I32, src));
+                let v = self.call("tcir_cmpxchg", true, vec![n, at, a, s], Some(Ty::I32));
+                self.zx(t, v)
             }
-            // 128-bit moves; the non-temporal stores are plain ones.
-            Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Movntps | Movntpd | Movntdq => {
-                if is_x(i, 0) {
-                    let v = self.xrd(i, 1)?;
-                    self.xset(i.op_register(0), v)?;
-                } else {
-                    let v = self.xrd(i, 1)?;
-                    self.wr(i, 0, v)?;
-                }
-            }
-            // movd, movq between XMM and general registers or memory: zero-extended into XMM.
-            Movd | Movq => {
-                if is_x(i, 0) {
-                    let v = if is_x(i, 1) {
-                        let x = self.xrd(i, 1)?;
-                        self.zx(Ty::I64, x)
-                    } else {
-                        self.rd(i, 1)?
-                    };
-                    let v = self.zx(Ty::I128, v);
-                    self.xset(i.op_register(0), v)?;
-                } else {
-                    if i.op_kind(1) != OpKind::Register {
-                        return Err("operand kind");
-                    }
-                    let k = xn(i.op_register(1))?;
-                    let t = int(size(i, 0)?)?;
-                    let x = self.op(Op::Xmm(k));
-                    let v = self.zx(t, x);
-                    self.wr(i, 0, v)?;
-                }
-            }
-            Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd => {
-                let (a, b) = (self.frd(i, 0, double)?, self.frd(i, 1, double)?);
-                let o = match m {
-                    Addss | Addsd => Bin::FAdd,
-                    Subss | Subsd => Bin::FSub,
-                    Mulss | Mulsd => Bin::FMul,
-                    _ => Bin::FDiv,
-                };
-                let r = self.bin(o, a, b);
-                let v = self.op(Op::FixNan(a, b, r));
-                self.fset(i, v)?;
-            }
-            // min, max: the second operand when unordered or both zero (SDM MINSS).
-            Minss | Minsd | Maxss | Maxsd => {
-                let (a, b) = (self.frd(i, 0, double)?, self.frd(i, 1, double)?);
-                let cc = if matches!(m, Minss | Minsd) {
-                    Cc::FOlt
-                } else {
-                    Cc::FOgt
-                };
-                let c = self.cmp(cc, a, b);
-                let v = self.sel(c, a, b);
-                self.fset(i, v)?;
-            }
-            Sqrtss | Sqrtsd => {
-                let b = self.frd(i, 1, double)?;
-                let r = self.op(Op::Sqrt(b));
-                let v = self.op(Op::FixNan(b, b, r));
-                self.fset(i, v)?;
-            }
-            Rcpss | Rsqrtss => {
-                let x = self.xrd(i, 1)?;
-                let x = self.zx(Ty::I32, x);
-                let v = self.call(&name, vec![x], Some(Ty::I32));
-                self.fset(i, v)?;
-            }
-            Xorps | Xorpd | Pxor | Andps | Andpd | Pand | Orps | Orpd | Por | Andnps | Andnpd
-            | Pandn => {
-                let (a, b) = (self.xrd(i, 0)?, self.xrd(i, 1)?);
-                let v = match m {
-                    Xorps | Xorpd | Pxor => self.bin(Bin::Xor, a, b),
-                    Andps | Andpd | Pand => self.bin(Bin::And, a, b),
-                    Orps | Orpd | Por => self.bin(Bin::Or, a, b),
-                    _ => {
-                        let na = self.not(a);
-                        self.bin(Bin::And, na, b)
-                    }
-                };
-                self.xset(i.op_register(0), v)?;
-            }
-            Cvtsi2ss | Cvtsi2sd => {
-                let v = self.rd(i, 1)?;
-                if !matches!(self.ty(v), Ty::I32 | Ty::I64) {
-                    return Err("operand size");
-                }
-                let ft = if double { Ty::F64 } else { Ty::F32 };
-                let f = self.cast(Cast::SiToFp, ft, v);
-                self.fset(i, f)?;
-            }
-            // To an integer: the runtime's conversion (truncating, or to nearest even), which
-            // gives the indefinite integer for a NaN or out of range.
-            Cvttss2si | Cvttsd2si | Cvtss2si | Cvtsd2si => {
-                let round = matches!(m, Cvtss2si | Cvtsd2si);
-                let mut v = self.frd(i, 1, double)?;
-                if !double {
-                    v = self.cast(Cast::FpExt, Ty::F64, v);
-                }
-                let r = self.c(Ty::I32, round as u128);
-                let t = int(size(i, 0)?)?;
-                let f = if t == Ty::I64 { "cvt_i64" } else { "cvt_i32" };
-                let v = self.call(f, vec![v, r], Some(t));
-                self.wr(i, 0, v)?;
-            }
-            Cvtss2sd => {
-                let v = self.frd(i, 1, false)?;
-                let v = self.cast(Cast::FpExt, Ty::F64, v);
-                self.fset(i, v)?;
-            }
-            Cvtsd2ss => {
-                let v = self.frd(i, 1, true)?;
-                let v = self.cast(Cast::FpTrunc, Ty::F32, v);
-                self.fset(i, v)?;
-            }
-            // ZF, PF, CF: all set when unordered, else ZF for equal, CF for less; OF and SF
-            // clear (SDM UCOMISS).
-            Ucomiss | Ucomisd | Comiss | Comisd => {
-                let (a, b) = (self.frd(i, 0, double)?, self.frd(i, 1, double)?);
-                let z = self.cmp(Cc::FUeq, a, b);
-                let p = self.cmp(Cc::FUno, a, b);
-                let c = self.cmp(Cc::FUlt, a, b);
-                self.setf(Flag::ZF, z);
-                self.setf(Flag::PF, p);
-                self.setf(Flag::CF, c);
-                let no = self.c(Ty::I1, 0);
-                self.setf(Flag::OF, no);
-                self.setf(Flag::SF, no);
-            }
-            // cmpss, cmpsd with a predicate: an all-ones or zero mask in the low lane.
-            Cmpss | Cmpsd => {
-                if !is_x(i, 0) {
-                    return Ok(false);
-                }
-                let (a, b) = (self.frd(i, 0, double)?, self.frd(i, 1, double)?);
-                // Only the predicate's low three bits count without VEX.
-                let cc = match i.immediate8() & 7 {
-                    0 => Cc::FOeq,
-                    1 => Cc::FOlt,
-                    2 => Cc::FOle,
-                    3 => Cc::FUno,
-                    4 => Cc::FUne,
-                    5 => Cc::FUge,
-                    6 => Cc::FUgt,
-                    _ => Cc::FOrd,
-                };
-                let c = self.cmp(cc, a, b);
-                let (ones, zero) = (self.c(it, u128::MAX), self.c(it, 0));
-                let v = self.sel(c, ones, zero);
-                self.fset(i, v)?;
-            }
-            // Packed operations of (destination, source): the runtime's.
-            Addps | Addpd | Subps | Subpd | Mulps | Mulpd | Divps | Divpd | Minps | Minpd
-            | Maxps | Maxpd | Haddps | Haddpd | Hsubps | Hsubpd | Addsubps | Addsubpd | Paddsb
-            | Paddsw | Paddusb | Pmullw | Pmulhw | Packuswb | Psubusb | Psubw | Paddb | Paddw
-            | Paddd | Paddusw | Psubb | Psubd | Psubsb | Psubsw | Psubusw | Pmaddwd | Packsswb
-            | Packssdw | Punpckhbw | Punpckhwd | Punpckhdq | Pcmpeqb | Pcmpeqw | Pcmpeqd
-            | Pcmpgtb | Pcmpgtw | Pcmpgtd | Paddq | Psubq | Pmuludq | Pmulhuw | Pminub | Pmaxub
-            | Pminsw | Pmaxsw | Pavgb | Pavgw | Psadbw | Punpcklqdq | Punpckhqdq | Punpcklbw
-            | Punpcklwd | Punpckldq | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd => {
-                // The float unpacks are the integer ones on dword and qword lanes.
-                let f = match m {
-                    Unpcklps => "punpckldq",
-                    Unpckhps => "punpckhdq",
-                    Unpcklpd => "punpcklqdq",
-                    Unpckhpd => "punpckhqdq",
-                    _ => &name,
-                };
-                if i.op_kind(1) == OpKind::Memory && i.memory_size().size() != 16 {
-                    return Err("operand size");
-                }
-                let (a, b) = (self.xrd(i, 0)?, self.xrd(i, 1)?);
-                let v = self.call(f, vec![a, b], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            // Of the source alone.
-            Sqrtps | Sqrtpd | Rcpps | Rsqrtps | Cvtps2pd | Cvtpd2ps | Cvtdq2ps | Cvttps2dq
-            | Cvtps2dq | Cvtdq2pd | Cvttpd2dq | Cvtpd2dq | Movsldup | Movshdup => {
-                let b = self.xrd(i, 1)?;
-                let v = self.call(&name, vec![b], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            Pshufd | Pshuflw | Pshufhw => {
-                let b = self.xrd(i, 1)?;
-                let imm = self.c(Ty::I32, i.immediate8() as u128);
-                let v = self.call(&name, vec![b, imm], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            Psrldq | Pslldq => {
-                let a = self.xrd(i, 0)?;
-                let imm = self.c(Ty::I32, i.immediate8() as u128);
-                let v = self.call(&name, vec![a, imm], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            Shufps | Shufpd | Cmpps | Cmppd => {
-                let (a, b) = (self.xrd(i, 0)?, self.xrd(i, 1)?);
-                // A compare's predicate is the low three bits (without VEX).
-                let mask = if matches!(m, Cmpps | Cmppd) { 7 } else { 0xff };
-                let imm = self.c(Ty::I32, (i.immediate8() & mask) as u128);
-                let v = self.call(&name, vec![a, b, imm], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            // Shifts by an immediate, or by the low 64 bits of an XMM register or memory.
-            Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad => {
-                let a = self.xrd(i, 0)?;
-                let n = if i.op_kind(1) == OpKind::Immediate8 {
-                    self.c(Ty::I64, i.immediate8() as u128)
-                } else {
-                    let x = self.xrd(i, 1)?;
-                    self.zx(Ty::I64, x)
-                };
-                let v = self.call(&name, vec![a, n], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            Pinsrw => {
-                let a = self.xrd(i, 0)?;
-                let v = self.rd(i, 1)?;
-                let v = self.zx(Ty::I32, v);
-                let imm = self.c(Ty::I32, i.immediate8() as u128);
-                let v = self.call(&name, vec![a, v, imm], Some(Ty::I128));
-                self.xset(i.op_register(0), v)?;
-            }
-            Pextrw | Movmskps | Movmskpd | Pmovmskb => {
-                if i.op_kind(0) != OpKind::Register || i.op_kind(1) != OpKind::Register {
-                    return Err("operand kind");
-                }
-                let k = xn(i.op_register(1))?;
-                let b = self.op(Op::Xmm(k));
-                let mut args = vec![b];
-                if m == Pextrw {
-                    args.push(self.c(Ty::I32, i.immediate8() as u128));
-                }
-                let v = self.call(&name, args, Some(Ty::I32));
-                let v = self.zx(int(size(i, 0)?)?, v);
-                self.wr(i, 0, v)?;
-            }
-            // Moves of one 64-bit half: to memory a store; between registers and from memory
-            // they replace the destination's low or high half.
-            Movhps | Movhpd | Movlps | Movlpd | Movhlps | Movlhps | Movddup => {
-                let high = matches!(m, Movhps | Movhpd);
-                let c64 = self.c(Ty::I128, 64);
-                if !is_x(i, 0) {
-                    let mut x = self.xrd(i, 1)?;
-                    if high {
-                        x = self.bin(Bin::Lshr, x, c64);
-                    }
-                    let v = self.zx(Ty::I64, x);
-                    self.wr(i, 0, v)?;
-                    return Ok(true);
-                }
-                let (d, s) = (self.xrd(i, 0)?, self.xrd(i, 1)?);
-                let lo = self.c(Ty::I128, u64::MAX as u128);
-                let hi = self.c(Ty::I128, (u64::MAX as u128) << 64);
-                let s_lo = self.bin(Bin::And, s, lo);
-                let v = match m {
-                    Movhps | Movhpd | Movlhps => {
-                        let d = self.bin(Bin::And, d, lo);
-                        let s = self.bin(Bin::Shl, s_lo, c64);
-                        self.bin(Bin::Or, d, s)
-                    }
-                    Movlps | Movlpd => {
-                        let d = self.bin(Bin::And, d, hi);
-                        self.bin(Bin::Or, d, s_lo)
-                    }
-                    Movhlps => {
-                        let d = self.bin(Bin::And, d, hi);
-                        let s = self.bin(Bin::Lshr, s, c64);
-                        self.bin(Bin::Or, d, s)
-                    }
-                    _ => {
-                        let up = self.bin(Bin::Shl, s_lo, c64);
-                        self.bin(Bin::Or, up, s_lo)
-                    }
-                };
-                self.xset(i.op_register(0), v)?;
-            }
-            // MXCSR: round to nearest with every exception masked is all that is modelled
-            // (Rust mode's too); the runtime reports another value loaded.
-            Stmxcsr => {
-                let v = self.c(Ty::I32, 0x1f80);
-                self.wr(i, 0, v)?;
-            }
-            Ldmxcsr => {
-                let v = self.rd(i, 0)?;
-                self.call("ldmxcsr", vec![v], None);
-            }
-            // No MMX register is lowered, so there is no x87 tag word to clear.
-            Emms => {}
-            _ => return Ok(false),
+        } else {
+            self.greg(i.op_register(0))?
+        };
+        self.sub(acc, old, None, true);
+        let equal = self.cmp(Cc::Eq, acc, old);
+        self.keep_if(equal, ar, old)?;
+        if i.op_kind(0) == OpKind::Register {
+            let v = self.sel(equal, src, old);
+            self.sreg(i.op_register(0), v)?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// xchg with memory, which is atomic without a lock prefix too (Intel SDM vol. 2D).
+    fn xchg_mem(&mut self, i: &Instruction) -> R<()> {
+        let r = i.op_register(1);
+        let v = self.greg(r)?;
+        let t = self.ty(v);
+        let at = self.ea(i)?;
+        let at = self.zx(Ty::I32, at);
+        let old = if t == Ty::I64 {
+            self.call("tcir_long_xchg", true, vec![at, v], Some(t))
+        } else {
+            let n = self.c(Ty::I32, t.bits() as u128 / 8);
+            let v = self.zx(Ty::I32, v);
+            let v = self.call("tcir_xchg", true, vec![n, at, v], Some(Ty::I32));
+            self.zx(t, v)
+        };
+        self.sreg(r, old)
     }
 
     /// One instruction that goes on to the next.
     fn instr(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic::*;
-        if self.sse(i)? {
+        if self.vector(i)? || self.x87(i)? {
             return Ok(());
         }
         let m = i.mnemonic();
@@ -1268,7 +938,7 @@ impl B {
                 let r = self.not(a);
                 self.wr(i, 0, r)?;
             }
-            Shl | Shr | Sar => self.shift(i)?,
+            Shl | Sal | Shr | Sar => self.shift(i)?,
             Rol | Ror => self.rotate(i)?,
             Mul | Div | Idiv => self.muldiv1(i)?,
             Imul if i.op_count() == 1 => self.muldiv1(i)?,
@@ -1331,11 +1001,29 @@ impl B {
                 self.wr(i, 0, v)?;
             }
             Bt | Bts | Btr | Btc => self.bit(i)?,
-            // With memory it is an atomic exchange (Rust mode's too): not lowered yet.
-            Xchg => {
-                if i.op_kind(0) != OpKind::Register || i.op_kind(1) != OpKind::Register {
-                    return Err("xchg with memory");
+            Bsf | Bsr => self.scan(i)?,
+            Bswap => {
+                let v = self.rd(i, 0)?;
+                if self.ty(v) == Ty::I16 {
+                    // Undefined (SDM BSWAP).
+                    return Err("operand size");
                 }
+                let v = self.op(Op::Fun(Fun::Bswap, v));
+                self.wr(i, 0, v)?;
+            }
+            // ah's bits into SF, ZF, PF and CF.
+            Sahf => {
+                let ah = self.greg(Register::AH)?;
+                for f in [Flag::SF, Flag::ZF, Flag::PF, Flag::CF] {
+                    let n = self.c(Ty::I8, f.bit() as u128);
+                    let v = self.bin(Bin::Lshr, ah, n);
+                    let v = self.cast(Cast::Trunc, Ty::I1, v);
+                    self.setf(f, v);
+                }
+            }
+            Cmpxchg => self.cmpxchg(i)?,
+            Xchg if i.op_kind(0) == OpKind::Memory => self.xchg_mem(i)?,
+            Xchg => {
                 let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
                 self.wr(i, 0, b)?;
                 self.wr(i, 1, a)?;
@@ -1379,15 +1067,10 @@ impl B {
             return Ok(Step::Gap);
         }
         if !LOWERED.contains(&m) {
-            // Every x87 mnemonic starts with F (wait is its own).
-            let x87 = format!("{m:?}").starts_with('F') || m == Mnemonic::Wait;
-            return Err(if x87 { "x87" } else { "no test" });
+            return Err("no test");
         }
-        if i.has_lock_prefix() {
+        if i.has_lock_prefix() && !matches!(m, Mnemonic::Cmpxchg | Mnemonic::Xchg) {
             return Err("lock prefix");
-        }
-        if (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_mm()) {
-            return Err("mmx register");
         }
         let next = i.next_ip32();
         let near = |i: &Instruction| match i.op_kind(0) {
@@ -1506,6 +1189,14 @@ fn lower_or(
         gaps: Vec::new(),
         siblings,
     };
+    let depths = x87::depths(entry, code).unwrap_or_else(|r| {
+        refused.push(r);
+        HashMap::new()
+    });
+    let no_depths = !refused.is_empty();
+    if no_depths && !every {
+        return Err(refused);
+    }
     for &(pc, is) in code {
         if is.is_empty() {
             refused.push(Refusal {
@@ -1519,7 +1210,10 @@ fn lower_or(
             }
             return Err(refused);
         }
-        let mut b = B::default();
+        let mut b = B {
+            depth: depths.get(&pc).copied().unwrap_or(0),
+            ..B::default()
+        };
         if let Some(&each) = env.spins.get(&pc) {
             b.op(Op::Spin(each));
         }
@@ -1579,6 +1273,12 @@ fn lower_or(
                 break;
             }
         }
+    }
+    if no_depths {
+        // Its x87 instructions were lowered from an unknown depth: one reason is enough.
+        let first = refused.remove(0);
+        refused.retain(|r| r.why != x87::DEPTH);
+        refused.insert(0, first);
     }
     if !refused.is_empty() {
         return Err(refused);

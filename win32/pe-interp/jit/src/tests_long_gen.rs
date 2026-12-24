@@ -102,6 +102,10 @@ const IMM8: [i64; 13] = [0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 0x81, 0xff];
 /// By hand in tests_long_flow.rs (and the gaps and refusals in tests_long_edge.rs).
 fn by_hand(m: Mnemonic) -> bool {
     use Mnemonic::*;
+    // The x87 instructions (tests_long_x87.rs) need values on the stack, and none left.
+    if format!("{m:?}").starts_with('F') || m == Wait {
+        return true;
+    }
     matches!(
         m,
         Call | Jmp
@@ -145,6 +149,9 @@ fn gpr(bits: u32, n: u32, high8: bool) -> Register {
         _ => Register::RAX + n,
     }
 }
+
+/// An MMX operand among the sizes in bits.
+const MM: u32 = 65;
 
 /// One instance: the instruction and what its case needs set up.
 pub(crate) struct Inst {
@@ -195,6 +202,8 @@ fn instance(code: Code, v: usize, imm: Option<i64>, l: &Lay) -> Result<Option<In
             K::r64_reg | K::r64_rm | K::r64_opcode => (64, false),
             K::xmm_or_mem => (128, true),
             K::xmm_reg | K::xmm_rm => (128, false),
+            K::mm_or_mem => (MM, true),
+            K::mm_reg | K::mm_rm => (MM, false),
             K::mem => (0, true),
             K::mem_offs => (0, true),
             _ => (1, false),
@@ -329,6 +338,7 @@ fn instance(code: Code, v: usize, imm: Option<i64>, l: &Lay) -> Result<Option<In
                         used = Some(m);
                         name.push_str(&format!(" {m:?}"));
                     }
+                    None if bits == MM => reg(&mut i, Register::MM0 + var.regs[pos] % 8, &mut name),
                     None if bits == 128 => reg(&mut i, Register::XMM0 + var.regs[pos], &mut name),
                     None => reg(&mut i, gpr(bits, num(bits), var.high8), &mut name),
                 }
@@ -410,8 +420,8 @@ fn case_of(inst: &Inst) -> Case {
 /// The forms the front end refuses, by mnemonic and reason: every instance of them, and no
 /// other instance, is refused.
 const REFUSED: &[(Mnemonic, &str)] = &[
-    // An exchange with memory is atomic (an implicit lock): not lowered yet.
-    (Mnemonic::Xchg, "xchg with memory"),
+    // Undefined with a 16-bit register.
+    (Mnemonic::Bswap, "operand size"),
     // SSE4.1's store form; the SSE2 form (to a register) is lowered.
     (Mnemonic::Pextrw, "operand kind"),
 ];
@@ -485,21 +495,12 @@ fn the_refused_forms_are_the_listed_ones() {
         );
     }
     // The forms no instance was made of are the ones with operands outside this pipeline:
-    // MMX, segment, control and debug registers. (tests_long_edge.rs has the front end
-    // refuse a sample of them.)
+    // segment, control and debug registers. (tests_long_edge.rs has the front end refuse a
+    // sample of them.)
     let kinds: Vec<&str> = left.keys().map(String::as_str).collect();
     for k in &kinds {
         assert!(
-            [
-                "mm_reg",
-                "mm_rm",
-                "mm_or_mem",
-                "seg_reg",
-                "cr_reg",
-                "dr_reg",
-                "tr_reg"
-            ]
-            .contains(k)
+            ["seg_reg", "cr_reg", "dr_reg", "tr_reg"].contains(k)
                 || k.starts_with("seg_r")
                 || k.starts_with("es_r"),
             "forms left out for operand kind {k}: {:?}",
@@ -518,7 +519,7 @@ fn the_refused_forms_are_the_listed_ones() {
 }
 
 /// Every mnemonic in `LOWERED` is in a case that is run and compared: an instance here, or
-/// a case by hand in tests_long_flow.rs; cpuid alone is checked against the runtime's own
+/// a case by hand in tests_long_flow.rs or tests_long_x87.rs; cpuid alone is checked against the runtime's own
 /// (tests_long_edge.rs), having no fixed result.
 #[test]
 fn every_lowered_mnemonic_has_an_executed_case() {
@@ -531,8 +532,10 @@ fn every_lowered_mnemonic_has_an_executed_case() {
             run.insert(inst.code.mnemonic());
         }
     }
-    for b in assemble(&crate::tests_long_flow::all(), &l) {
-        run.extend(b.instrs.iter().map(|i| i.mnemonic()));
+    for cases in [crate::tests_long_flow::all(), crate::tests_long_x87::all()] {
+        for b in assemble(&cases, &l) {
+            run.extend(b.instrs.iter().map(|i| i.mnemonic()));
+        }
     }
     run.insert(Mnemonic::Cpuid);
     let missing: Vec<_> = LOWERED.iter().filter(|m| !run.contains(m)).collect();

@@ -125,7 +125,7 @@ fn a_function_lowers_and_gets_its_wrapper() {
     assert_eq!(long.lowered, [(0x1000, 1, 2)]);
     assert!(long.refused.is_empty() && long.gaps.is_empty());
     assert_eq!(text, wrapper(0x1000, 0x1000) + "\n");
-    let (ll, called) = llvm_long::module(&long.funcs);
+    let (ll, called) = llvm_long::module(&long.funcs, true);
     assert!(
         ll.contains("define i64 @t_1000(ptr %st, ptr %mem, i32 %entry)"),
         "{ll}"
@@ -142,11 +142,11 @@ fn a_function_not_picked_stays_rust_mode() {
     assert!(text.is_empty() && long.lowered.is_empty() && long.refused.is_empty());
 }
 
-/// fld st(0); ret, and nop; lock inc dword [rax]; fld st(0); ret.
+/// rdtsc; ret, and nop; lock inc dword [rax]; rdtsc; ret.
 fn two_refused() -> State {
     state(&[
-        (0x1000, &[0xd9, 0xc0, 0xc3], None),
-        (0x1010, &[0x90, 0xf0, 0xff, 0x00, 0xd9, 0xc0, 0xc3], None),
+        (0x1000, &[0x0f, 0x31, 0xc3], None),
+        (0x1010, &[0x90, 0xf0, 0xff, 0x00, 0x0f, 0x31, 0xc3], None),
     ])
 }
 
@@ -171,9 +171,9 @@ fn a_refused_function_stays_rust_mode_with_every_reason() {
     assert_eq!(
         refused,
         [
-            (0x1000, "x87", Some((0x1000, Mnemonic::Fld))),
+            (0x1000, "no test", Some((0x1000, Mnemonic::Rdtsc))),
             (0x1010, "lock prefix", Some((0x1011, Mnemonic::Inc))),
-            (0x1010, "x87", Some((0x1014, Mnemonic::Fld))),
+            (0x1010, "no test", Some((0x1014, Mnemonic::Rdtsc))),
         ]
     );
     // With the instruction's text.
@@ -185,7 +185,7 @@ fn a_refused_function_stays_rust_mode_with_every_reason() {
         r.unwrap().1.text.to_lowercase()
     };
     assert!(text(0x1011).contains("inc") && text(0x1011).contains("[rax]"));
-    assert!(text(0x1014).starts_with("fld"));
+    assert!(text(0x1014).starts_with("rdtsc"));
     let (lowered, unlowered, gaps) = reports(&long);
     assert_eq!(lowered.lines().count(), 1);
     assert_eq!(gaps.lines().count(), 1);
@@ -193,9 +193,9 @@ fn a_refused_function_stays_rust_mode_with_every_reason() {
     assert_eq!(
         lines,
         [
-            "1000 x87 1000 Fld",
+            "1000 no test 1000 Rdtsc",
             "1010 lock prefix 1011 Inc",
-            "1010 x87 1014 Fld"
+            "1010 no test 1014 Rdtsc"
         ],
         "{unlowered}"
     );
@@ -207,7 +207,7 @@ fn a_refused_function_stays_rust_mode_with_every_reason() {
         "{s}"
     );
     assert!(
-        s.contains("\"x87 Fld\": 2") && s.contains("\"lock prefix Inc\": 1"),
+        s.contains("\"no test Rdtsc\": 2") && s.contains("\"lock prefix Inc\": 1"),
         "{s}"
     );
 }
@@ -243,7 +243,7 @@ fn where_everything_must_lower_tc_fails_with_the_whole_list() {
         "{e}"
     );
     assert!(
-        lines[3].starts_with("  function 1010: 1014 fld") && lines[3].ends_with(": x87"),
+        lines[3].starts_with("  function 1010: 1014 rdtsc") && lines[3].ends_with(": no test"),
         "{e}"
     );
     // The list is in the file too; nothing else is written.
@@ -462,6 +462,6 @@ fn a_spin_wait_loop_gets_rust_mode_s_spin_check() {
         })
         .collect();
     assert_eq!(spins, [(0x1002, true)]);
-    let (ll, _) = llvm_long::module(&long.funcs);
+    let (ll, _) = llvm_long::module(&long.funcs, true);
     assert!(ll.contains("call void @tcir_spin()"), "{ll}");
 }

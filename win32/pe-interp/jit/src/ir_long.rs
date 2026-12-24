@@ -19,9 +19,47 @@ pub enum Ty {
     I128,
     F32,
     F64,
+    /// A vector: a lane's type, and how many (`Ty::vec`). The operations on it are the
+    /// scalar ones on each lane.
+    V(&'static Ty, u8),
 }
 
 impl Ty {
+    /// `n` lanes of `lane`; one lane is the scalar itself.
+    pub fn vec(lane: Ty, n: u32) -> Ty {
+        let t: &'static Ty = match lane {
+            Ty::I1 => &Ty::I1,
+            Ty::I8 => &Ty::I8,
+            Ty::I16 => &Ty::I16,
+            Ty::I32 => &Ty::I32,
+            Ty::I64 => &Ty::I64,
+            Ty::F32 => &Ty::F32,
+            Ty::F64 => &Ty::F64,
+            Ty::I128 | Ty::V(..) => panic!("ir_long: no vector of {lane:?}"),
+        };
+        if n == 1 { lane } else { Ty::V(t, n as u8) }
+    }
+
+    /// A lane's type (a scalar's own).
+    pub fn lane(self) -> Ty {
+        match self {
+            Ty::V(t, _) => *t,
+            t => t,
+        }
+    }
+
+    pub fn lanes(self) -> u32 {
+        match self {
+            Ty::V(_, n) => n as u32,
+            _ => 1,
+        }
+    }
+
+    /// The same number of lanes of another type.
+    pub fn with(self, lane: Ty) -> Ty {
+        Ty::vec(lane, self.lanes())
+    }
+
     pub fn bits(self) -> u32 {
         match self {
             Ty::I1 => 1,
@@ -30,6 +68,7 @@ impl Ty {
             Ty::I32 | Ty::F32 => 32,
             Ty::I64 | Ty::F64 => 64,
             Ty::I128 => 128,
+            Ty::V(t, n) => t.bits() * n as u32,
         }
     }
 
@@ -46,19 +85,30 @@ impl Ty {
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Ty::F32 | Ty::F64)
+        matches!(self.lane(), Ty::F32 | Ty::F64)
     }
 
-    pub fn ll(self) -> &'static str {
+    pub fn ll(self) -> String {
         match self {
-            Ty::I1 => "i1",
-            Ty::I8 => "i8",
-            Ty::I16 => "i16",
-            Ty::I32 => "i32",
-            Ty::I64 => "i64",
-            Ty::I128 => "i128",
-            Ty::F32 => "float",
-            Ty::F64 => "double",
+            Ty::I1 => "i1".into(),
+            Ty::I8 => "i8".into(),
+            Ty::I16 => "i16".into(),
+            Ty::I32 => "i32".into(),
+            Ty::I64 => "i64".into(),
+            Ty::I128 => "i128".into(),
+            Ty::F32 => "float".into(),
+            Ty::F64 => "double".into(),
+            Ty::V(t, n) => format!("<{n} x {}>", t.ll()),
+        }
+    }
+
+    /// Its name in an overloaded intrinsic's (`llvm.sqrt.v4f32`).
+    pub fn suffix(self) -> String {
+        match self {
+            Ty::F32 => "f32".into(),
+            Ty::F64 => "f64".into(),
+            Ty::V(t, n) => format!("v{n}{}", t.suffix()),
+            t => t.ll(),
         }
     }
 }
@@ -112,10 +162,53 @@ pub enum Bin {
     Urem,
     Sdiv,
     Srem,
+    /// The x87's float operations: a result that is a NaN is any NaN (`Op::Sse` for SSE's).
     FAdd,
     FSub,
     FMul,
     FDiv,
+    /// Saturating to the lane's signed or unsigned range.
+    AddSatS,
+    AddSatU,
+    SubSatS,
+    SubSatU,
+}
+
+impl Bin {
+    fn is_float(self) -> bool {
+        matches!(self, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv)
+    }
+}
+
+/// SSE's float operations, on a scalar (ss, sd) or on lanes (ps, pd).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SseOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// Of the second operand (the first is the same value).
+    Sqrt,
+}
+
+/// LLVM intrinsics of one value that give its type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fun {
+    Bswap,
+    /// The zero bits below the lowest one bit, or above the highest: the width for zero.
+    Cttz,
+    Ctlz,
+    /// The x87's fsqrt, fabs, fsin, fcos.
+    Sqrt,
+    Fabs,
+    Sin,
+    Cos,
+}
+
+impl Fun {
+    pub fn is_float(self) -> bool {
+        !matches!(self, Fun::Bswap | Fun::Cttz | Fun::Ctlz)
+    }
 }
 
 /// Integer and float comparisons (LLVM's icmp and fcmp predicates).
@@ -150,16 +243,18 @@ pub enum Cast {
     Trunc,
     Zext,
     Sext,
-    /// The same bits as the other kind of the same width (i32 and f32, i64 and f64).
+    /// The same bits as another type of the same width.
     Bits,
     /// Signed integer to float, rounding to nearest.
     SiToFp,
+    /// The x87's conversions between float widths (`Op::SseCvt` for SSE's).
     FpExt,
     FpTrunc,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Op {
+    /// An integer, or a vector with it in every lane.
     Const(Ty, u128),
     /// General register `n` (0 rax, 1 rcx, 2 rdx, 3 rbx, 4 rsp, 5 rbp, 6 rsi, 7 rdi, 8-15):
     /// its 64 bits.
@@ -171,6 +266,21 @@ pub enum Op {
     /// An XMM register's 128 bits.
     Xmm(u8),
     SetXmm(u8, V),
+    /// An MMX register's 64 bits. (The runtime keeps them apart from the x87 stack.)
+    Mm(u8),
+    SetMm(u8, V),
+    /// Slot `n` of the x87 stack, 0 at its bottom, as an f64: st(i) at stack depth d is slot
+    /// d - 1 - i (front_long_x87.rs works the depths out). The slots are the function's own.
+    St(u8),
+    SetSt(u8, V),
+    /// The x87 condition codes as fnstsw stores them (an i16), the function's own.
+    Fcc,
+    SetFcc(V),
+    /// The x87 control word (an i16), in the state.
+    Fcw,
+    SetFcw(V),
+    /// An f64 rounded to an integer by the control word's rounding control (frndint).
+    RoundCw(V),
     /// The gs segment's base (the TEB's flat address).
     GsBase,
     /// Guest memory at an i64 address, of which only the low 32 bits count (as Rust mode's
@@ -183,12 +293,24 @@ pub enum Op {
     Cast(Cast, Ty, V),
     /// The parity flag of a byte: set when its count of one bits is even.
     Parity(V),
-    /// Square root (f32, f64).
-    Sqrt(V),
-    /// x86's result for a float add, sub, mul or div of the first two values whose result is
-    /// the third: that result, or for a NaN the first operand's NaN quieted, else the
-    /// second's, else the default NaN (Intel SDM vol. 1 table 4-7).
-    FixNan(V, V, V),
+    Fun(Fun, V),
+    /// The lanes the list picks out of the two vectors' lanes, the first's numbered first.
+    Shuffle(V, V, Vec<u8>),
+    /// A lane, and the vector with a lane replaced.
+    Extract(V, u8),
+    Insert(V, V, u8),
+    /// The top bit of each lane, lane 0's lowest, as an i32 (movmskps, pmovmskb).
+    Mask(V),
+    /// An SSE float operation. A result that is a NaN is x86's: the first operand's NaN
+    /// quieted, else the second's, else the default NaN, which is negative (Intel SDM vol. 1
+    /// table 4-7), as in the 32-bit pipeline (llvm.rs F32_RESULT).
+    Sse(SseOp, V, V),
+    /// cvtss2sd, cvtsd2ss and their packed forms: to the other float width, a NaN quieted
+    /// with its sign and the payload's upper bits.
+    SseCvt(V),
+    /// cvt(t)ss2si and the like: to an i32 or i64 (or lanes of them), to nearest even when
+    /// set, else truncated; the lowest integer for a NaN or out of range.
+    ToInt(bool, Ty, V),
     /// A divide error (#DE) at instruction `at` when the i1 is set: the state is written back
     /// and the runtime raises it (it doesn't return).
     Guard(V, u32),
@@ -197,9 +319,8 @@ pub enum Op {
     /// with one come round. It reads and writes no guest state.
     Spin(bool),
     /// A runtime function. `sync`: it reads or writes the registers and flags in the Context,
-    /// so the locals are written back before it and read again after. An I128 argument is
-    /// passed by address, and an I128 result through a first out pointer; `st` is passed
-    /// first when `st` is set.
+    /// so the locals are written back before it and read again after. `st` is passed first
+    /// when `st` is set.
     Call {
         sym: String,
         st: bool,
@@ -283,16 +404,34 @@ impl Op {
     pub fn ty(&self, tys: &[Option<Ty>]) -> Option<Ty> {
         let of = |v: V| tys[v as usize].expect("ir_long: a value with no type used");
         Some(match self {
-            Op::Const(t, _) | Op::Load(t, _) | Op::Cast(_, t, _) => *t,
-            Op::Reg(_) | Op::GsBase => Ty::I64,
-            Op::Flag(_) | Op::Cmp(..) | Op::Parity(_) => Ty::I1,
+            Op::Const(t, _) | Op::Load(t, _) | Op::Cast(_, t, _) | Op::ToInt(_, t, _) => *t,
+            Op::Reg(_) | Op::GsBase | Op::Mm(_) => Ty::I64,
+            Op::Flag(_) | Op::Parity(_) => Ty::I1,
+            Op::Cmp(_, a, _) => of(*a).with(Ty::I1),
             Op::Xmm(_) => Ty::I128,
-            Op::Bin(_, a, _) | Op::Sqrt(a) | Op::FixNan(a, _, _) => of(*a),
+            Op::St(_) | Op::RoundCw(_) => Ty::F64,
+            Op::Fcc | Op::Fcw => Ty::I16,
+            Op::Mask(_) => Ty::I32,
+            Op::Bin(_, a, _) | Op::Fun(_, a) | Op::Sse(_, a, _) | Op::Insert(a, ..) => of(*a),
+            Op::Shuffle(a, _, m) => Ty::vec(of(*a).lane(), m.len() as u32),
+            Op::Extract(a, _) => of(*a).lane(),
+            Op::SseCvt(a) => {
+                let t = of(*a);
+                t.with(if t.lane() == Ty::F32 {
+                    Ty::F64
+                } else {
+                    Ty::F32
+                })
+            }
             Op::Select(_, a, _) => of(*a),
             Op::Call { ret, .. } => return *ret,
             Op::SetReg(..)
             | Op::SetFlag(..)
             | Op::SetXmm(..)
+            | Op::SetMm(..)
+            | Op::SetSt(..)
+            | Op::SetFcc(_)
+            | Op::SetFcw(_)
             | Op::Store(..)
             | Op::Guard(..)
             | Op::Spin(_) => {
@@ -300,6 +439,11 @@ impl Op {
             }
         })
     }
+}
+
+/// The operand shapes SSE's float instructions have: ss, sd, ps, pd.
+fn sse_shape(t: Ty) -> bool {
+    matches!((t.lane(), t.lanes()), (Ty::F32, 1 | 4) | (Ty::F64, 1 | 2))
 }
 
 /// The types of a block's values, and that each op's operands exist and have the types it
@@ -316,19 +460,30 @@ pub fn verify(f: &Func) -> Result<(), String> {
             let get = |v: V| tys.get(v as usize).copied().flatten();
             let is = |v: V, t: Ty| get(v) == Some(t);
             let ok = match op {
-                Op::Const(..) | Op::Reg(_) | Op::Flag(_) | Op::Xmm(_) | Op::GsBase => true,
+                Op::Const(t, _) => !t.is_float(),
+                Op::Reg(n) => *n < 16,
+                Op::Xmm(n) => *n < 16,
+                Op::Mm(n) | Op::St(n) => *n < 8,
+                Op::Flag(_) | Op::GsBase | Op::Fcc | Op::Fcw => true,
                 Op::SetReg(n, v) => *n < 16 && is(*v, Ty::I64),
                 Op::SetFlag(_, v) => is(*v, Ty::I1),
                 Op::SetXmm(n, v) => *n < 16 && is(*v, Ty::I128),
-                Op::Load(t, a) => is(*a, Ty::I64) && !t.is_float() && *t != Ty::I1,
-                Op::Store(a, v) => is(*a, Ty::I64) && get(*v).is_some_and(|t| t != Ty::I1),
+                Op::SetMm(n, v) => *n < 8 && is(*v, Ty::I64),
+                Op::SetSt(n, v) => *n < 8 && is(*v, Ty::F64),
+                Op::SetFcc(v) | Op::SetFcw(v) => is(*v, Ty::I16),
+                Op::RoundCw(v) => is(*v, Ty::F64),
+                Op::Load(t, a) => {
+                    is(*a, Ty::I64) && !t.is_float() && t.lanes() == 1 && *t != Ty::I1
+                }
+                Op::Store(a, v) => {
+                    is(*a, Ty::I64) && get(*v).is_some_and(|t| t != Ty::I1 && t.lanes() == 1)
+                }
                 Op::Bin(o, a, c) => {
-                    let float = matches!(o, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv);
                     let logic = matches!(o, Bin::And | Bin::Or | Bin::Xor);
                     get(*a) == get(*c)
-                        && get(*a).is_some_and(|t| match t {
+                        && get(*a).is_some_and(|t| match t.lane() {
                             Ty::I1 => logic,
-                            t => t.is_float() == float,
+                            l => l.is_float() == o.is_float(),
                         })
                 }
                 Op::Cmp(cc, a, c) => {
@@ -347,27 +502,60 @@ pub fn verify(f: &Func) -> Result<(), String> {
                     );
                     get(*a).is_some_and(|t| t.is_float() == float) && get(*a) == get(*c)
                 }
-                Op::Select(c, a, d) => is(*c, Ty::I1) && get(*a).is_some() && get(*a) == get(*d),
-                Op::Cast(c, to, v) => get(*v).is_some_and(|from| match c {
-                    Cast::Trunc => !from.is_float() && !to.is_float() && to.bits() < from.bits(),
-                    Cast::Zext | Cast::Sext => {
-                        !from.is_float() && !to.is_float() && to.bits() > from.bits()
-                    }
-                    Cast::Bits => from.is_float() != to.is_float() && from.bits() == to.bits(),
-                    Cast::SiToFp => matches!(from, Ty::I32 | Ty::I64) && to.is_float(),
-                    Cast::FpExt => from == Ty::F32 && *to == Ty::F64,
-                    Cast::FpTrunc => from == Ty::F64 && *to == Ty::F32,
+                Op::Select(c, a, d) => {
+                    get(*a) == get(*d)
+                        && get(*a).is_some_and(|t| is(*c, Ty::I1) || is(*c, t.with(Ty::I1)))
+                }
+                Op::Cast(Cast::Bits, to, v) => {
+                    get(*v).is_some_and(|from| from != *to && from.bits() == to.bits())
+                }
+                Op::Cast(c, to, v) => get(*v).is_some_and(|from| {
+                    let (f, t) = (from.lane(), to.lane());
+                    let ints = !f.is_float() && !t.is_float();
+                    from.lanes() == to.lanes()
+                        && match c {
+                            Cast::Trunc => ints && t.bits() < f.bits(),
+                            Cast::Zext | Cast::Sext => ints && t.bits() > f.bits(),
+                            Cast::SiToFp => matches!(f, Ty::I32 | Ty::I64) && t.is_float(),
+                            Cast::FpExt => f == Ty::F32 && t == Ty::F64,
+                            Cast::FpTrunc => f == Ty::F64 && t == Ty::F32,
+                            Cast::Bits => false,
+                        }
                 }),
                 Op::Parity(v) => is(*v, Ty::I8),
-                Op::Sqrt(v) => get(*v).is_some_and(Ty::is_float),
-                Op::FixNan(a, c, r) => {
-                    get(*a).is_some_and(Ty::is_float) && get(*a) == get(*c) && get(*a) == get(*r)
+                Op::Fun(o, v) => get(*v).is_some_and(|t| t.is_float() == o.is_float()),
+                Op::Shuffle(a, c, m) => {
+                    get(*a) == get(*c)
+                        && get(*a).is_some_and(|t| {
+                            t.lanes() > 1 && m.iter().all(|&k| (k as u32) < 2 * t.lanes())
+                        })
                 }
+                Op::Extract(a, k) => {
+                    get(*a).is_some_and(|t| t.lanes() > 1 && (*k as u32) < t.lanes())
+                }
+                Op::Insert(a, x, k) => get(*a)
+                    .is_some_and(|t| t.lanes() > 1 && (*k as u32) < t.lanes() && is(*x, t.lane())),
+                Op::Mask(a) => {
+                    get(*a).is_some_and(|t| !t.is_float() && matches!(t.lanes(), 2 | 4 | 8 | 16))
+                }
+                Op::Sse(_, a, c) => get(*a).is_some_and(sse_shape) && get(*a) == get(*c),
+                Op::SseCvt(a) => {
+                    get(*a).is_some_and(|t| t.is_float() && matches!(t.lanes(), 1 | 2))
+                }
+                Op::ToInt(_, to, a) => get(*a).is_some_and(|f| {
+                    f.is_float()
+                        && match (f.lanes(), to.lane()) {
+                            (1, Ty::I32 | Ty::I64) => to.lanes() == 1,
+                            // cvtps2dq's and cvtpd2dq's shapes.
+                            (n, Ty::I32) => sse_shape(f) && to.lanes() == n,
+                            _ => false,
+                        }
+                }),
                 Op::Guard(c, _) => is(*c, Ty::I1),
                 Op::Spin(_) => true,
                 Op::Call { args, ret, .. } => {
-                    args.iter().all(|a| get(*a).is_some_and(|t| t != Ty::I1))
-                        && *ret != Some(Ty::I1)
+                    let plain = |t: Ty| t != Ty::I1 && t != Ty::I128 && t.lanes() == 1;
+                    args.iter().all(|a| get(*a).is_some_and(plain)) && ret.is_none_or(plain)
                 }
             };
             if !ok {
