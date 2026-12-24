@@ -72,6 +72,8 @@ mod tests_flags;
 #[cfg(test)]
 mod tests_helpers;
 #[cfg(test)]
+mod tests_hostrun;
+#[cfg(test)]
 mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
@@ -108,6 +110,8 @@ mod tests_tcexec_callargs;
 #[cfg(test)]
 mod tests_tcexec_chop;
 #[cfg(test)]
+mod tests_tcexec_chunks;
+#[cfg(test)]
 mod tests_tcexec_countdown;
 #[cfg(test)]
 mod tests_tcexec_decided;
@@ -120,13 +124,13 @@ mod tests_tcexec_divleaf;
 #[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
+mod tests_tcexec_exitflags;
+#[cfg(test)]
 mod tests_tcexec_fastint;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
-#[cfg(test)]
-mod tests_tcexec_chunks;
 #[cfg(test)]
 mod tests_tcexec_fscale;
 #[cfg(test)]
@@ -174,8 +178,6 @@ mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
-mod tests_tcexec_exitflags;
-#[cfg(test)]
 mod tests_tcexec_repflags;
 #[cfg(test)]
 mod tests_tcexec_returnflags;
@@ -216,6 +218,8 @@ mod tests_tcexec_x87win3;
 #[cfg(test)]
 mod tests_tcexec_x87wrap;
 #[cfg(test)]
+mod tests_tcfn_bswap;
+#[cfg(test)]
 mod tests_tcfn_farjmp;
 #[cfg(test)]
 mod tests_tcfn_femms;
@@ -223,6 +227,12 @@ mod tests_tcfn_femms;
 mod tests_tcfn_iretd;
 #[cfg(test)]
 mod tests_tcfn_overlap;
+#[cfg(test)]
+mod tests_tcfn_push16;
+#[cfg(test)]
+mod tests_tcfn_pushfw;
+#[cfg(test)]
+mod tests_tcfn_smsw;
 #[cfg(test)]
 mod tests_tcfn_tables;
 #[cfg(test)]

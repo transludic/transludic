@@ -73,6 +73,8 @@ mod tests_tcir;
 #[cfg(test)]
 mod tests_tcir_barrier;
 #[cfg(test)]
+mod tests_tcir_bswap;
+#[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_chunk;
@@ -84,6 +86,12 @@ mod tests_tcir_femms;
 mod tests_tcir_frame;
 #[cfg(test)]
 mod tests_tcir_overlap;
+#[cfg(test)]
+mod tests_tcir_push16;
+#[cfg(test)]
+mod tests_tcir_pushfw;
+#[cfg(test)]
+mod tests_tcir_smsw;
 #[cfg(test)]
 mod tests_tcir_tables;
 #[cfg(test)]
