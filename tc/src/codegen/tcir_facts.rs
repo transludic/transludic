@@ -321,7 +321,7 @@ pub(super) struct Told<'b> {
     taken: HashSet<u32>,
     exported: HashSet<u32>,
     /// The calls and jumps that end in a Windows function.
-    windows: HashMap<u32, &'b str>,
+    pub(super) windows: HashMap<u32, &'b str>,
     breakpoints: HashSet<u32>,
     lowered: HashSet<u32>,
     /// The code that wasn't lowered: where it calls and jumps to, and whether it calls

@@ -410,7 +410,7 @@ impl ByteBases {
         // the first iteration, with its actual incoming register values.
         let pc = c.r.blocks[self.head as usize].pc;
         if c.row.is_some() {
-            c.resume(args, pc);
+            c.enter_mid(args, pc);
             c.label("lookup_start".into());
             return;
         }

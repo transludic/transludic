@@ -30,6 +30,7 @@ pub struct Indirect<'a> {
     /// The functions that read the flags they are entered with; None: every one may.
     pub reads_flags: Option<BTreeSet<u32>>,
     /// tc --calls registers: the x86-64 modules are written in llvm_body.rs's form.
+    pub bodies: BodyFacts,
     pub registers: Option<&'static crate::calls::Row>,
 }
 

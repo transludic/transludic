@@ -235,6 +235,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_rcpss", e!(c t::tcir_rcpss, _)),
         ("tcir_rsqrtss", e!(c t::tcir_rsqrtss, _)),
         ("tcir_f2xm1", e!(c t::tcir_f2xm1, _)),
+        ("tcir_fist", e!(c t::tcir_fist, _, _, _)),
         ("tcir_fscale", e!(c t::tcir_fscale, _, _)),
         ("tcir_fyl2x", e!(c t::tcir_fyl2x, _, _)),
         ("tcir_fyl2xp1", e!(c t::tcir_fyl2xp1, _, _)),
@@ -434,7 +435,10 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
     let (Some(opt), Some(llc)) = (llvm_tool("opt"), llvm_tool("llc")) else {
         return Ok(false);
     };
-    let cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
+    let mut cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
+    if ll.contains(" @tr_") {
+        cfg.wasm_bodies();
+    }
     let src = obj.with_extension("ll");
     let bc = obj.with_extension("bc");
     std::fs::write(&src, ll).map_err(|e| format!("{}: {e}", src.display()))?;

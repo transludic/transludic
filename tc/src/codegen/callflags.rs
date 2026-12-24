@@ -36,6 +36,7 @@ pub(super) struct Marks {
     pub returned: BTreeSet<u32>,
     /// They read the arithmetic flags they are entered with, or hand them on.
     pub read: BTreeSet<u32>,
+    pub bodies: crate::llvm::BodyFacts,
 }
 
 /// The marks of a module, or what the scan found.
@@ -69,7 +70,48 @@ pub(super) fn marks(
     returned.extend(direction.iter().filter(|pc| lowered(pc)));
     let read = |pc: &u32| facts.flags_in(&need, *pc) & facts::ARITH != 0;
     let read = facts.funcs.keys().copied().filter(read).collect();
-    Ok(Marks { returned, read })
+    // Reuse the module analysis. Only a known frame can take an exceptional
+    // continuation locally. Everything else unwinds to the trampoline.
+    let mut bodies = crate::llvm::BodyFacts::default();
+    for r in &ir.regions {
+        let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
+            continue;
+        };
+        if f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
+            bodies.fp.insert(r.pc);
+        }
+        let mut entries = BTreeMap::new();
+        for site in &f.sites {
+            if let Some(pc) = site.cont
+                && told
+                    .windows
+                    .get(&site.at)
+                    .is_some_and(|name| func::returns_twice(name))
+                && let Some(offset) = site.esp
+            {
+                // The setjmp family is cdecl, arguments still on the stack.
+                entries.insert(pc, (false, offset));
+            }
+        }
+        if f.live.fs_stores != 0 {
+            for &(pc, b) in &r.entries {
+                let block = &f.blocks[b as usize];
+                if pc != r.pc
+                    && let Some(offset) = block.esp.or(block.ebp)
+                {
+                    entries.insert(pc, (block.esp.is_none(), offset));
+                }
+            }
+        }
+        if !entries.is_empty() {
+            bodies.owners.insert(r.pc, entries);
+        }
+    }
+    Ok(Marks {
+        returned,
+        read,
+        bodies,
+    })
 }
 
 /// Which arithmetic flags of a function a direct caller reads, or may.

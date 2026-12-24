@@ -210,7 +210,7 @@ impl Row {
     /// `declare` of the body `name`.
     pub fn declare(&self, name: &str) -> String {
         format!(
-            "declare {}{} @{name}({}){}\n",
+            "declare dso_local {}{} @{name}({}){}\n",
             space(self.convention),
             self.result(),
             self.list([""; 8], ["ptr".into(), "ptr".into(), "i32".into()], ""),

@@ -78,7 +78,7 @@ fn call_body(row: &Row, name: &str, callee: &str, other: &str) -> String {
 
 /// The machine code of `ll`'s functions for `row`, a line each, without directives and
 /// comments; None without llvm-tools.
-fn asm(row: &Row, ll: &str) -> Option<Vec<String>> {
+pub(crate) fn asm(row: &Row, ll: &str) -> Option<Vec<String>> {
     let (opt, llc) = (tool("opt")?, tool("llc")?);
     let triple = match row.arch {
         "x86_64" => "x86_64-unknown-linux-gnu",
@@ -192,7 +192,7 @@ fn a_call_is_a_call() {
         match row.arch {
             "x86_64" => {
                 assert_eq!(count(&format!("cmpq ${NEXT}, %r15")), 1, "{text}");
-                assert_eq!((count("callq"), count("jmpq")), (1, 1), "{text}");
+                assert_eq!((count("callq g"), count("jmp h")), (1, 1), "{text}");
                 // One push aligns the stack.
                 assert_eq!((count("pushq"), count("(%rsp)")), (1, 0), "{text}");
             }

@@ -986,7 +986,7 @@ impl CodeGen<'_> {
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
         plan.depths = Some(&ir.depths);
         plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
-            .then_some(&theseus_jit::calls::X86_64);
+            .then_some(&crate::calls::X86_64);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -1026,6 +1026,12 @@ impl CodeGen<'_> {
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.reads_flags = Some(marks.read);
+            plan.bodies = marks.bodies;
+            if let Some(kept) = kept {
+                for entries in plan.bodies.owners.values_mut() {
+                    entries.retain(|pc, _| kept.keeps(*pc));
+                }
+            }
         }
         // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
         // not when a player gets there.
@@ -1071,7 +1077,9 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64")) && !names.contains(&n) {
+                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                    && !names.contains(&n)
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -1222,7 +1230,13 @@ pub(crate) fn modules<'a>(
     regions.iter().flat_map(move |r| {
         let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
-        std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
+        let wasm = plan.registers.map(|_| {
+            let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
+            (format!("t_{:x}.ll-wasm32", r.pc), body)
+        });
+        std::iter::once((format!("t_{:x}.ll", r.pc), ll))
+            .chain(native)
+            .chain(wasm)
     })
 }
 

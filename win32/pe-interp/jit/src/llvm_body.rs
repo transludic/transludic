@@ -24,7 +24,53 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::LEFT_OFF;
+use runtime::exit_kind::{EXIT_CHUNK, LEFT_OFF};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Facts shared by all modules. A continuation identifies the activation
+/// by its ESP (or EBP) relative to the function's entry ESP.
+#[derive(Default, Debug, PartialEq)]
+pub struct BodyFacts {
+    pub owners: BTreeMap<u32, BTreeMap<u32, (bool, i32)>>,
+    pub fp: BTreeSet<u32>,
+}
+
+impl BodyFacts {
+    pub(super) fn owner(&self, pc: u32) -> bool {
+        self.owners
+            .get(&pc)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
+    // One switch per owner, shared by its cold edges. -1 cannot be a
+    // zero-extended ESP. Subtraction wraps at the guest address width.
+    fn frame(&self, out: &mut String, pc: u32) {
+        let entries = &self.owners[&pc];
+        let _ = writeln!(
+            out,
+            "define internal i64 @frame_{pc:x}(i32 %pc, i32 %sp, i32 %bp) noinline {{
+  switch i32 %pc, label %unknown ["
+        );
+        for k in entries.keys() {
+            let _ = writeln!(out, "    i32 {k}, label %at{k}");
+        }
+        let _ = writeln!(
+            out,
+            "    i32 {pc}, label %start\n  ]\nstart:\n  %entry = zext i32 %sp to i64\n  ret i64 %entry\nunknown:\n  ret i64 -1"
+        );
+        for (k, &(bp, offset)) in entries {
+            let reg = if bp { "%bp" } else { "%sp" };
+            let _ = writeln!(
+                out,
+                "at{k}:
+  %e{k} = sub i32 {reg}, {offset}
+  %z{k} = zext i32 %e{k} to i64
+  ret i64 %z{k}"
+            );
+        }
+        *out += "}\n";
+    }
+}
 
 /// The eight guest registers, as operands, in the order of ir::Op::Param.
 pub(super) type Regs = [String; 8];
@@ -76,7 +122,7 @@ struct Carried {
 enum Back {
     /// From a body: the name of the call's result.
     Body(String),
-    /// From the runtime: the address, an i32 operand.
+    /// From the runtime: the packed exit word.
     Runtime(String),
 }
 
@@ -195,7 +241,28 @@ impl Lx<'_> {
     fn leave(&mut self, regs: &Regs, kind: u32, pc: &str) {
         let tag = self.fresh("out");
         let to = Leave { kind, pc };
-        let text = self.row().ret(&tag, &call_args(regs, "0"), &to, "poison");
+        let fp = if kind == EXIT_RET
+            && self.vmask & TC_X87 != 0
+            && self.facts.is_some_and(|f| f.fp.contains(&self.r.pc))
+        {
+            if self.depth == Some(1) {
+                let _ = writeln!(self.body, "  %{tag}fp = load double, ptr %f0, align 8");
+            } else {
+                // A rejected static plan leaves ST(0) in its real slot.
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}top = getelementptr i8, ptr %st, i64 {TC_FPU_TOP}
+  %{tag}v = load i32, ptr %{tag}top, align 4
+  %{tag}i = and i32 %{tag}v, 7
+  %{tag}p = getelementptr double, ptr %vst, i32 %{tag}i
+  %{tag}fp = load double, ptr %{tag}p, align 8"
+                );
+            }
+            format!("%{tag}fp")
+        } else {
+            "poison".into()
+        };
+        let text = self.row().ret(&tag, &call_args(regs, "0"), &to, &fp);
         self.body += &text;
     }
 
@@ -227,9 +294,8 @@ impl Lx<'_> {
         let w = format!("%{}", self.fresh("w"));
         let args: String = rest.iter().map(|a| format!(", i32 {a}")).collect();
         let _ = writeln!(self.body, "  {w} = call {ty} @{name}(ptr %st{args})");
-        if !HEADER.contains(&format!("@{name}(")) {
-            let more = ", i32".repeat(rest.len());
-            self.declare(format!("declare {ty} @{name}(ptr{more})"));
+        if name.starts_with("tcc_") {
+            self.declare(format!("declare i32 @{name}(ptr, i32)"));
         }
         w
     }
@@ -261,7 +327,8 @@ impl Lx<'_> {
             self.store_state(S_FLAGS, flags);
         }
         // Part of a function, or entered somewhere in its middle: %esp isn't the entry ESP.
-        if !self.mid && kind != EXIT_CHUNK && !self.r.split {
+        let any = self.mid && !self.row().mid_apart;
+        if (!self.mid || any) && kind != EXIT_CHUNK && !self.r.split {
             let (up, on) = (self.fresh("up"), self.fresh("stay"));
             let t = format!("%{up}");
             let _ = writeln!(
@@ -269,9 +336,19 @@ impl Lx<'_> {
                 "  {t}d = sub i32 {}, %esp\n  {t}a = icmp sgt i32 {t}d, 0",
                 regs[ESP]
             );
+            let cond = if any {
+                let _ = writeln!(
+                    self.body,
+                    "  {t}start = icmp eq i32 %pc_in, {}\n  {t}both = and i1 {t}start, {t}a",
+                    self.r.pc
+                );
+                "both"
+            } else {
+                "a"
+            };
             let _ = writeln!(
                 self.body,
-                "  br i1 {t}a, label %{up}, label %{on}, !prof !19"
+                "  br i1 {t}{cond}, label %{up}, label %{on}, !prof !19"
             );
             self.label(up);
             self.leave(regs, EXIT_JUMP, pc);
@@ -305,6 +382,11 @@ impl Lx<'_> {
         self.park(&tag);
         let to = self.constant(x.pc);
         match x.kind {
+            // The portable IR represents a transfer to a sibling as a
+            // constant RET. A real RET gets its pc from the guest stack.
+            EXIT_RET if self.r.split && to.is_some() => {
+                self.jump(&regs, Some(&flags), EXIT_CHUNK, &pc, to)
+            }
             EXIT_RET => {
                 if self.returns_flags {
                     self.store_state(S_FLAGS, &flags);
@@ -375,8 +457,14 @@ impl Lx<'_> {
     /// Call the body `name`. The caller has room for it.
     fn call_body(&mut self, name: &str, regs: &Regs, pc: u32) -> (Regs, Back) {
         let tag = self.fresh("call");
-        let pc = (pc as i32).to_string();
         let row = self.row();
+        // A separate primary body always starts at its own address. Its pc
+        // operand is unused, unlike a middle entry or wasm's shared switch.
+        let pc = if row.mid_apart && name == symbol(pc) {
+            "poison".into()
+        } else {
+            (pc as i32).to_string()
+        };
         let text = row.call(&tag, How::Call, &format!("@{name}"), &call_args(regs, &pc));
         self.body += &text;
         let (text, res) = row.results(&tag, "%st", "%mem");
@@ -403,10 +491,9 @@ impl Lx<'_> {
                 self.body += &row.returned(tag, next);
                 format!("%{tag}here")
             }
-            Back::Runtime(pc) => {
-                let next = next as i32;
-                let _ = writeln!(self.body, "  {pc}here = icmp eq i32 {pc}, {next}");
-                format!("{pc}here")
+            Back::Runtime(w) => {
+                let _ = writeln!(self.body, "  {w}here = icmp eq i64 {w}, {next}");
+                format!("{w}here")
             }
         };
         let _ = writeln!(
@@ -419,13 +506,12 @@ impl Lx<'_> {
                 self.body += &row.left(tag);
                 format!("%{tag}")
             }
-            Back::Runtime(pc) => {
-                let w = self.ask("i64", "tcir_left", &[pc]);
+            Back::Runtime(w) => {
                 let _ = writeln!(
                     self.body,
                     "  {w}k = lshr i64 {w}, 32\n  {w}kind = trunc i64 {w}k to i32\n  {w}pc = trunc i64 {w} to i32"
                 );
-                w
+                w.clone()
             }
         };
         // C4 must add the ESP test here (ticket 3044). A JUMP to `next` goes on in whichever
@@ -441,6 +527,34 @@ impl Lx<'_> {
         self.label(out);
         let tag = self.fresh("po");
         self.carry_rest(carried, &tag);
+        let pc = self.r.pc;
+        if self.facts.is_some_and(|f| f.owner(pc)) {
+            let name = if row.mid_apart {
+                mid_symbol(pc)
+            } else {
+                symbol(pc)
+            };
+            let _ = writeln!(
+                self.body,
+                "  %{tag}jump = icmp ne i32 {left}kind, {EXIT_UNWIND}
+  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
+{tag}check:
+  %{tag}entry = call i64 @frame_{pc:x}(i32 {left}pc, i32 {}, i32 {})
+  %{tag}same = icmp eq i64 %{tag}entry, %activation
+  %{tag}known = icmp ne i64 %{tag}entry, -1
+  %{tag}ok = and i1 %{tag}same, %{tag}known
+  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
+{tag}resume:",
+                regs[ESP], regs[7]
+            );
+            self.body += &row.call(
+                &tag,
+                How::Jump,
+                &format!("@{name}"),
+                &call_args(regs, &format!("{left}pc")),
+            );
+            self.label(format!("{tag}pass"));
+        }
         self.cold(regs, &format!("{left}kind"), &format!("{left}pc"));
         self.label(go);
     }
@@ -466,14 +580,7 @@ impl Lx<'_> {
             self.store_state(S_FLAGS, &flags);
         }
         let (regs, back) = if let (Some(name), Some(t)) = (&body, target) {
-            let (run, full) = (self.fresh("run"), self.fresh("full"));
-            let d = format!("%{}", self.fresh("depth"));
-            let limit = self.limit();
-            let _ = writeln!(
-                self.body,
-                "{}  {d}v = load i32, ptr {d}, align 4, !tbaa !9\n  {d}c = icmp ult i32 {d}v, {limit}\n  br i1 {d}c, label %{run}, label %{full}, !prof !5",
-                depth_slot(&d)
-            );
+            let (run, full) = self.depth_guard(me);
             // Refused: the trampoline makes the call, with the return address on the stack.
             self.label(full);
             self.carry_rest(carried, &format!("{tag}fo"));
@@ -492,8 +599,12 @@ impl Lx<'_> {
             let direct = target.and_then(|t| self.tc?(t));
             let name = direct.as_deref().unwrap_or("tcir_dispatch");
             let t = self.val(c.exit.pc);
-            let (regs, pc) = self.runtime(&regs, "i32", name, &[&t]);
-            (regs, Back::Runtime(pc))
+            self.store_regs(&regs);
+            let pc = self.ask("i32", name, &[&t]);
+            // A redirect can name this very continuation. Consume the runtime's
+            // unwinding bit even then, before another call can inherit it.
+            let word = self.ask("i64", "tcir_left", &[&pc]);
+            (self.load_regs(), Back::Runtime(word))
         };
         self.come_back(&regs, &back, next, carried);
         // The flags of a return a caller reads: the callee stored them.
@@ -510,6 +621,24 @@ impl Lx<'_> {
         match c.cont {
             Some(to) => {
                 self.carry_back(carried, &format!("{tag}vi"), to);
+                // A return-only leaf cannot take a redirect that supplied no
+                // f64. Keep the slots authoritative for every other path.
+                if let Back::Body(call) = &back
+                    && let Some(t) = target
+                    && self.facts.is_some_and(|f| f.fp.contains(&t))
+                    && self
+                        .by_pc
+                        .and_then(|m| m.get(&t))
+                        .is_some_and(|r| leaf::inline_return(r))
+                    && let Some(depths) = self.depths
+                    && let d @ 1.. = depths[&self.r.blocks[to as usize].pc]
+                {
+                    let _ = writeln!(
+                        self.body,
+                        "  store double %{call}fp, ptr %f{}, align 8",
+                        d - 1
+                    );
+                }
                 self.edge(to, regs.into_iter().chain([flags]).collect());
             }
             None => {
@@ -723,6 +852,27 @@ pub(super) fn emit_bodies(
     links: Links<'_>,
 ) {
     let Some(row) = links.row else { return };
+    if let Some(f) = links.facts.filter(|f| f.owner(r.pc)) {
+        f.frame(out, r.pc);
+    }
+    if !row.mid_apart && !leaves.iter().any(|l| l.pc == r.pc) {
+        let links = Links {
+            mid_start: true,
+            ..links
+        };
+        emit_with(
+            out,
+            r,
+            Some(resolve),
+            decls,
+            EntryMode::OtherEntry,
+            native_sse,
+            leaves,
+            links,
+        );
+        *out += &wrapper(row, r.pc, false, true);
+        return;
+    }
     let plan = (vec_mask(r) & TC_X87 == 0)
         .then(|| primary_entry(r, leaves))
         .flatten();
@@ -755,6 +905,16 @@ pub(super) fn declarations(row: &Row, text: &mut String, decls: &mut Vec<String>
         .filter(|l| l.starts_with("define "))
         .filter_map(name)
         .collect();
+    // The wrapper also reports unknown entries when there is no middle body.
+    for d in [
+        "declare i64 @tcir_leave(ptr, i32, i32)",
+        "declare i64 @tcir_jump(ptr, i32)",
+        "declare i64 @tcir_left(ptr, i32)",
+    ] {
+        if name(d).is_some_and(|n| text.contains(&format!("@{n}("))) {
+            decls.push(d.into());
+        }
+    }
     let cold = decls.iter().any(|d| name(d).as_deref() == Some(COLD));
     decls.retain(|d| name(d).is_none_or(|n| n != COLD && !have.contains(&n)));
     if cold {

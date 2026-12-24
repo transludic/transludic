@@ -94,6 +94,7 @@ pub const ROWS: &[Row] = &[
     pure("tcir_f2xm1"),
     // It dispatches a jump out of the function, or interprets on.
     guest("tcir_finish"),
+    pure("tcir_fist"),
     pure("tcir_fprem"),
     pure("tcir_fprem_cc"),
     // fnsave, fxsave and their loads: MMX is the x87 registers' other name.

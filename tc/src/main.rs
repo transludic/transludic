@@ -134,7 +134,7 @@ struct Args {
     /// any size) or wasm. Without it the output does for both
     #[argh(option)]
     target: Option<tc::Target>,
-    /// calls between functions lowered to IR pass the registers in host registers (x86-64)
+    /// calls between functions lowered to IR pass the registers in host registers (x86-64) or wasm locals
     #[argh(switch)]
     register_calls: bool,
     /// with --layout and --builtins: write the program crate's builtin table to this file

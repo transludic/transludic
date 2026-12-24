@@ -378,6 +378,7 @@ fn ir_x87_plain() {
         0x1100,
         &entries,
         |_| true,
+        |_| false,
         None,
     );
     let ret = ret_depths(&part, &state.blocks);

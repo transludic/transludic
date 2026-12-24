@@ -28,6 +28,24 @@ struct Linked {
 /// Function k of `funs` at `at(k)`, all lowered and linked; `rust` more are callees that weren't
 /// lowered, which the interpreter runs. None without LLVM's tools.
 fn link(name: &str, funs: Vec<Asm>, rust: Vec<Asm>) -> Option<Linked> {
+    link_with(
+        name,
+        funs,
+        rust,
+        &HashMap::new(),
+        llvm::BodyFacts::default(),
+        None,
+    )
+}
+
+fn link_with(
+    name: &str,
+    funs: Vec<Asm>,
+    rust: Vec<Asm>,
+    depths: &HashMap<u32, HashMap<u32, usize>>,
+    facts: llvm::BodyFacts,
+    returns_flags: Option<&[u32]>,
+) -> Option<Linked> {
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let n = funs.len() as u32;
     let regions: Vec<Region> = (0..)
@@ -42,6 +60,12 @@ fn link(name: &str, funs: Vec<Asm>, rust: Vec<Asm>) -> Option<Linked> {
     let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
     plan.registers = Some(&X86_64);
+    plan.depths = Some(depths);
+    plan.bodies = facts;
+    if let Some(marks) = returns_flags {
+        plan.return_flags(marks.iter().copied().collect());
+        plan.reads_flags = Some(BTreeSet::new());
+    }
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let text: Vec<String> = regions
         .iter()
@@ -121,6 +145,13 @@ fn registers_cross_calls() {
 #[test]
 fn recursion_and_the_depth_bound() {
     let _serial = crate::tests_exec::serial();
+    // The caller overwrites all arithmetic flags. No recursive call
+    // needs to return them, but the oracle still checks the final word.
+    let outer = b(|a| {
+        a.call(at(1) as u64)?;
+        a.test(eax, eax)?;
+        a.ret()
+    });
     let fib = b(|a| {
         let mut small = a.create_label();
         a.and(ecx, 7)?;
@@ -128,11 +159,11 @@ fn recursion_and_the_depth_bound() {
         a.jb(small)?;
         a.push(ecx)?;
         a.dec(ecx)?;
-        a.call(CODE as u64)?;
+        a.call(at(1) as u64)?;
         a.mov(ecx, dword_ptr(esp))?;
         a.mov(dword_ptr(esp), eax)?;
         a.sub(ecx, 2)?;
-        a.call(CODE as u64)?;
+        a.call(at(1) as u64)?;
         a.pop(edx)?;
         a.add(eax, edx)?;
         a.ret()?;
@@ -140,7 +171,14 @@ fn recursion_and_the_depth_bound() {
         a.mov(eax, ecx)?;
         a.ret()
     });
-    let Some(mut l) = link("body_recursion", vec![fib], vec![]) else {
+    let Some(mut l) = link_with(
+        "body_recursion",
+        vec![outer, fib],
+        vec![],
+        &HashMap::new(),
+        Default::default(),
+        Some(&[CODE]),
+    ) else {
         return;
     };
     l.run(DONE, none);
@@ -311,7 +349,9 @@ fn tail_jumps_take_no_stack() {
     let Some(mut l) = link("body_tail", vec![step(at(1)), step(at(0))], vec![]) else {
         return;
     };
-    l.run(DONE, |ctx| ctx.cpu.regs.ecx = 5000);
+    check_linked_call(&mut l.ctx, &l.m, CODE, DONE, |ctx| {
+        ctx.cpu.regs.ecx = 100_000
+    });
 }
 
 /// XMM and x87 values a caller holds across calls that use the same registers.
@@ -330,7 +370,7 @@ fn vectors_and_x87_cross_calls() {
             a.ret()
         }),
         b(|a| {
-            a.fadd(st0, st0)?;
+            a.fadd_2(st0, st0)?;
             a.addps(xmm0, xmm0)?;
             a.xorps(xmm3, xmm0)?;
             a.call(at(2) as u64)?;
@@ -385,9 +425,196 @@ fn entries_in_the_middle() {
             ctx.cpu.regs.eax = v;
             ctx.cpu.regs.ebx = WVALS[(i + 3) % 16];
             // What the call left: the pushed EBX above the return address.
-            let sp = ctx.cpu.regs.esp;
-            ctx.memory.write::<u32>(sp.wrapping_sub(4), v ^ 0x77);
-            ctx.cpu.regs.esp = sp.wrapping_sub(4);
+            let stack = ctx.cpu.regs.esp;
+            ctx.memory.write::<u32>(stack.wrapping_sub(4), v ^ 0x77);
+            ctx.cpu.regs.esp = stack.wrapping_sub(4);
         });
+    }
+}
+
+/// Neither a pointer nor a partial write may discard the incoming argument registers.
+#[test]
+fn pointer_register_arguments() {
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        a.mov(ebx, at(1))?;
+        a.call(ebx)?;
+        a.mov(al, 1)?;
+        a.add(eax, edx)?;
+        a.ret()
+    });
+    let callee = b(|a| {
+        a.add(edx, eax)?;
+        a.xor(ah, dl)?;
+        a.ret()
+    });
+    if let Some(mut l) = link("body_pointer", vec![caller], vec![callee]) {
+        l.run(DONE, none);
+    }
+}
+
+/// A call in a loop, including the callee's own call and a live loop counter.
+#[test]
+fn loop_caller() {
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        let mut again = a.create_label();
+        a.mov(ebx, 5)?;
+        a.set_label(&mut again)?;
+        a.call(at(1) as u64)?;
+        a.sub(ebx, 1)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let middle = b(|a| {
+        a.call(at(2) as u64)?;
+        a.add(eax, edx)?;
+        a.ret()
+    });
+    let leaf = b(|a| {
+        a.add(edx, ecx)?;
+        a.ret()
+    });
+    if let Some(mut l) = link_with(
+        "body_loop",
+        vec![caller, middle, leaf],
+        vec![],
+        &HashMap::new(),
+        Default::default(),
+        Some(&[CODE]),
+    ) {
+        assert!(!l.text[2].contains("ptr %st, i64 52\n"), "unused flags");
+        l.run(DONE, none);
+    }
+}
+
+/// Model a second return to setjmp from a different call. The continuation
+/// still has its argument on the stack. Check both ways of identifying the activation.
+#[test]
+fn resume_owner() {
+    let _serial = crate::tests_exec::serial();
+    let next = CODE + 8;
+    for by_bp in [true, false] {
+        let caller = b(|a| {
+            let mut done = a.create_label();
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.call(at(1) as u64)?;
+            a.test(eax, eax)?;
+            a.jnz(done)?;
+            a.call(at(2) as u64)?;
+            a.set_label(&mut done)?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        let save = b(|a| {
+            a.xor(eax, eax)?;
+            a.ret()
+        });
+        let restore = b(move |a| {
+            a.mov(eax, 1)?;
+            a.add(esp, 4)?;
+            a.jmp(next as u64)
+        });
+        let mut facts = llvm::BodyFacts::default();
+        let offset = -4;
+        facts.owners.insert(CODE, [(next, (by_bp, offset))].into());
+        if let Some(mut l) = link_with(
+            "body_owner",
+            vec![caller, save, restore],
+            vec![],
+            &HashMap::new(),
+            facts,
+            None,
+        ) {
+            l.run(DONE, none);
+        }
+    }
+}
+
+/// The CPU slots still have the result if the caller has no static x87 plan.
+#[test]
+fn x87_double_result() {
+    let _serial = crate::tests_exec::serial();
+    for mapped in [false, true] {
+        let caller = b(|a| {
+            a.call(at(1) as u64)?;
+            a.fstp(qword_ptr(esi + 16))?;
+            a.ret()
+        });
+        let leaf = b(|a| {
+            a.fld(qword_ptr(esi))?;
+            a.fadd_2(st0, st0)?;
+            a.ret()
+        });
+        let mut facts = llvm::BodyFacts::default();
+        facts.fp.insert(at(1));
+        let mut depths = HashMap::from([(at(1), [(at(1), 0)].into())]);
+        if mapped {
+            depths.insert(CODE, [(CODE, 0), (CODE + 5, 1)].into());
+        }
+        if let Some(mut l) = link_with(
+            "body_double",
+            vec![caller, leaf],
+            vec![],
+            &depths,
+            facts,
+            None,
+        ) {
+            assert!(l.text[1].contains("fp, 11"));
+            l.run(DONE, |ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<f64>(ctx.cpu.regs.esi, -3.25);
+            });
+        }
+    }
+}
+
+#[test]
+fn wasm_chunk_tail_call() {
+    use crate::{
+        calls::WASM32,
+        front,
+        tests_tcexec_fns::{assemble, blocks_of, lower_leaf},
+    };
+    let code = b(|a| a.jmp(at(1) as u64));
+    let bytes = assemble(&code, CODE, "chunk");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(pc, b)| (*pc, b.as_slice())).collect();
+    let form = front::tcfn::form(CODE, &refs)
+        .unwrap()
+        .with_siblings([at(1)].into());
+    let first = front::tcfn::lower(&form).0;
+    let mut other = lower_leaf(
+        at(1),
+        b(|a| {
+            a.add(eax, edx)?;
+            a.ret()
+        }),
+    );
+    other.split = true;
+    let by_pc = [(CODE, &first), (at(1), &other)].into();
+    let resolve = |pc: u32| Some(format!("tcc_{pc:x}"));
+    let ll = llvm::module_tc_body(&first, &by_pc, &resolve, &Default::default(), &WASM32);
+    let other = llvm::module_tc_body(&other, &by_pc, &resolve, &Default::default(), &WASM32);
+    let caller = lower_leaf(
+        at(2),
+        b(|a| {
+            a.call(CODE as u64)?;
+            a.inc(eax)?;
+            a.ret()
+        }),
+    );
+    let call = llvm::module_tc_body(&caller, &by_pc, &resolve, &Default::default(), &WASM32);
+    assert!(call.contains("call { i32") && call.contains("@tr_1000("));
+    crate::tests_tcgeneric::check_loaded("body_chunk", &[&ll, &other, &call]);
+    assert!(!ll.contains("@tm_"));
+    assert!(ll.contains("musttail call") && ll.contains(&format!("@tr_{:x}", at(1))));
+    if let Some(code) = crate::tests_calls::asm(&WASM32, &ll) {
+        assert!(
+            code.iter()
+                .any(|line| line.starts_with(&format!("return_call tr_{:x}", at(1)))),
+            "{code:?}"
+        );
     }
 }

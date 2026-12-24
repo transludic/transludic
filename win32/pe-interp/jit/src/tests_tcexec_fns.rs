@@ -8162,7 +8162,7 @@ pub(crate) fn check_linked_call(
         prep(ctx);
     };
     reset(ctx);
-    let pc = interp_until(ctx, entry, 10_000, Some(target)).unwrap();
+    let pc = interp_until(ctx, entry, 500_000, Some(target)).unwrap();
     assert_eq!(pc, target);
     let expected = out(ctx, pc);
     reset(ctx);

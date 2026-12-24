@@ -196,7 +196,7 @@ impl std::str::FromStr for Target {
     }
 }
 
-/// tc --register-calls: on x86-64 a direct call between lowered functions passes the guest's
+/// tc --register-calls: on x86-64 and wasm a direct call between lowered functions passes the guest's
 /// registers in host registers (jit llvm_body.rs). Else every call has them in the CPU state.
 pub static REGISTER_CALLS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
