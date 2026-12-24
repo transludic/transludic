@@ -896,7 +896,7 @@ impl CodeGen<'_> {
         // module; a read-only self-loop's every time round, then func::spin_heads'.
         let dos = self.module.is_flat_dos();
         let mut spins: HashMap<u32, bool> = if func::spin_checks() && !dos {
-            func::spin_heads(f, part, blocks)
+            func::spin_heads(self.module, f, part, blocks)
         } else {
             HashMap::new()
         };

@@ -5874,7 +5874,8 @@ impl Fe<'_> {
             // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
             // x87's, so emms has nothing to do, nor has 3DNow!'s femms, which is emms but for
             // leaving the registers' contents undefined); mfence a fence where Rust mode emits
-            // one.
+            // one. Our cpuid reports no 3DNow!, so only code that doesn't ask reaches a femms
+            // (tc codegen/mmx.rs).
             Sfence | Lfence | Emms | Femms => {}
             Mfence => {
                 if self.f.atomics {

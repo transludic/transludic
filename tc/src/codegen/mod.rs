@@ -957,7 +957,7 @@ pub struct CodeGen<'a> {
     loop_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
     /// The function whose spin-check loop heads `spin_heads` holds (func::spin_heads), and those
     /// blocks: true where the loop has `pause`.
-    spin_heads: std::cell::RefCell<(u32, std::collections::HashMap<u32, bool>)>,
+    spin_heads: std::cell::RefCell<Option<(u32, std::collections::HashMap<u32, bool>)>>,
     /// Function mode, TC_KEEP_FUNCS: the cold functions (func::cold_functions), whether the
     /// function being generated is one, and the direct references from hot code to cold code
     /// turned into dispatches (none if the closure is complete).
@@ -979,7 +979,7 @@ pub struct CodeGen<'a> {
     smc_cur16: std::cell::Cell<Option<(u32, u32)>>,
     /// TC_LOOP_BARRIER: the function whose loop heads that need `runtime::loop_barrier` this
     /// holds, and those blocks (func::barrier_heads).
-    barrier_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
+    barrier_heads: std::cell::RefCell<Option<(u32, std::collections::HashSet<u32>)>>,
     /// Function mode: the functions TC_IR and TC_IR_SKIP pick for the IR (tcir.rs).
     ir_select: Option<&'a tcir::Selection>,
 }
