@@ -178,8 +178,10 @@ pub struct Context {
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// All of an alignment step but `depth`'s four bytes.
+    /// All of an alignment step but the eight bytes of `left` and `depth`.
     _depth_pad: [u8; DEPTH_PAD],
+    /// Compiled code's own (`exit_kind::LEFT_OFF`).
+    pub left: u32,
     /// Translated calls currently nested as host calls. A translated function (or a builtin
     /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
     /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state
@@ -209,11 +211,13 @@ pub struct Context {
     pub cpu64: Cpu64,
 }
 
-const DEPTH_PAD: usize = std::mem::align_of::<CPU>() - std::mem::size_of::<u32>();
+const DEPTH_PAD: usize = std::mem::align_of::<CPU>() - 2 * std::mem::size_of::<u32>();
 
 const _: () = assert!(
     std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64
         == crate::exit_kind::DEPTH_OFF
+        && std::mem::offset_of!(Context, left) as i64 - std::mem::offset_of!(Context, cpu) as i64
+            == crate::exit_kind::LEFT_OFF
 );
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
@@ -450,8 +454,8 @@ impl Context {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
             return self.run_builtin(b);
         }
-        // Not cached under the copy's address: the copy is checked against the original once,
-        // and could be replaced later.
+        // Code the program copied from a translated function (code_copy.rs). Not cached under
+        // the copy's address: the copy is compared with the original at every dispatch.
         if let Some(src) = self.copied_code(pc) {
             if let Some((f, entry)) = self.lookup_func(src) {
                 return f(self, entry);
@@ -554,6 +558,7 @@ impl Context {
             unwinding: false,
             _cpu_align: [],
             _depth_pad: [0; DEPTH_PAD],
+            left: 0,
             depth: 0,
             #[cfg(feature = "x64")]
             cpu64: Default::default(),

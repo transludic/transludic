@@ -130,6 +130,7 @@ fn kept_with(state: &State, limit: Option<usize>, returns: bool) -> (func::Parti
         A,
         &state.entries,
         |_| false,
+        |_| false,
         limit,
     );
     let kept = Kept::new(

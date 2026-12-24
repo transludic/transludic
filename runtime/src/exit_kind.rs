@@ -15,13 +15,17 @@
 
 /// The number of the convention between tc's compiled code and this runtime. 1 (never written
 /// down) was EXIT_NEXT = 0 and EXIT_RET = 4; 2 loaded the call depth's offset from a global
-/// (`tcir_depth_off`).
-pub const ABI: u32 = 3;
+/// (`tcir_depth_off`); 3 had nothing of compiled code's below the call depth (`LEFT_OFF`).
+pub const ABI: u32 = 4;
 
 /// Where the call depth (`Context::depth`, a u32) is from the state pointer compiled code is
 /// given (`Context::cpu`'s address): just below it on every target, so a call's depth check is
 /// a load at a constant offset. machine.rs lays `Context` out so and asserts it.
 pub const DEPTH_OFF: i64 = -4;
+
+/// Where compiled code leaves the kind of a call's odd return for the body every such edge
+/// jumps to (theseus-jit llvm_body.rs `shared`; `Context::left`, a u32), from the state pointer.
+pub const LEFT_OFF: i64 = -8;
 
 /// The `ret` at `at` returned to `pc` (already popped).
 pub const EXIT_RET: u32 = 0;
@@ -93,18 +97,16 @@ pub const ALL: [(u32, &str); 16] = [
     (EXIT_KEPT, "EXIT_KEPT"),
 ];
 
-/// Where a word holds either a kind or the address of an ordinary return (theseus-jit calls.rs,
-/// ARM64), a smaller number is a kind. No code lies below it, and every kind that a call can
-/// come back with is smaller.
-pub const RET_FROM: u32 = 64;
+/// Every kind that travels in a word is below this (theseus-jit calls.rs, ARM64's packed word).
+pub const KINDS: u32 = 64;
 
 // An ordinary return is the bare address, no two kinds share a number, and each is below
-// RET_FROM.
+// KINDS.
 const _: () = {
     assert!(EXIT_RET == 0);
     let mut i = 0;
     while i < ALL.len() {
-        assert!(ALL[i].0 < RET_FROM || ALL[i].0 == EXIT_KEPT);
+        assert!(ALL[i].0 < KINDS || ALL[i].0 == EXIT_KEPT);
         let mut j = i + 1;
         while j < ALL.len() {
             assert!(ALL[i].0 != ALL[j].0);

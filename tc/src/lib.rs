@@ -9,6 +9,9 @@ pub mod exe;
 // The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
 // than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
 // replaces these once the JIT lanes settle; the JIT lanes own the files.
+#[path = "../../win32/pe-interp/jit/src/calls.rs"]
+#[allow(dead_code, clippy::all)]
+mod calls;
 #[path = "../../win32/pe-interp/jit/src/front.rs"]
 #[allow(dead_code, clippy::all)]
 mod front;
@@ -23,15 +26,17 @@ mod llvm;
 mod memory;
 pub mod stubreport;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
-/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant) under
+/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant; `wasm_loads`:
+/// the text for wasm differs only in its shared words' loads) under
 /// `cfg(test)`. That check runs in the JIT's tests; tc's own tests compile the same line and
 /// need the name.
 #[cfg(test)]
 mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
+    pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
 pub use codegen::func::x87_test_plan;
-pub use codegen::{RUSTFMT, SSE32, TARGET, Target};
+pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =

@@ -1446,7 +1446,7 @@ pub fn x87_test_plan(
             )
         })
         .collect();
-    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, None);
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, |_| false, None);
     let f = part.funcs.iter().find(|f| f.entry == entry)?;
     ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
 }
@@ -1469,7 +1469,7 @@ fn analyze_fpu_why(
     ret_depths: &HashMap<u32, usize>,
     extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
-    analyze_fpu_given(f, part, blocks, ret_depths, None)
+    analyze_fpu_given(f, part, blocks, ret_depths, None, extra)
 }
 
 /// analyze_fpu_why; `proven` is the facts census's (`fpu_census`), None in every build.
@@ -1479,6 +1479,7 @@ fn analyze_fpu_given(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
     proven: Option<&HashMap<u32, usize>>,
+    extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth {
@@ -1710,7 +1711,7 @@ fn fpu_ret_depths_given(
                 None => None,
             };
             let f = whole.as_ref().unwrap_or(f);
-            let plan = analyze_fpu_given(f, part, blocks, &ret_depths, proven).ok();
+            let plan = analyze_fpu_given(f, part, blocks, &ret_depths, proven, None).ok();
             if let Some(r) = plan.and_then(|p| p.ret) {
                 if ret_depths.insert(f.entry, r) != Some(r) {
                     changed = true;
@@ -3618,8 +3619,8 @@ pub(super) fn fpu_census(
             refused_given: Some("chunk of a split function"),
         };
         if let Some(pf) = plan_of {
-            c.refused = analyze_fpu_given(pf, part, blocks, &now, None).err();
-            c.refused_given = analyze_fpu_given(pf, part, blocks, &given, Some(proven)).err();
+            c.refused = analyze_fpu_given(pf, part, blocks, &now, None, None).err();
+            c.refused_given = analyze_fpu_given(pf, part, blocks, &given, Some(proven), None).err();
         }
         out.push(c);
     }

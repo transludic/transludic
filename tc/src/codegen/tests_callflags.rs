@@ -65,7 +65,7 @@ fn marks_of(code: Code, split: &[(u32, u32)], rust: &[u32]) -> Result<BTreeSet<u
     }
     let image: Vec<u8> = code.iter().flat_map(|f| f.0.to_le_bytes()).collect();
     let exports: Vec<u32> = code.iter().map(|f| f.0).collect();
-    callflags::marks(&ir, &part, &blocks, &image, &exports)
+    callflags::marks(&ir, &part, &blocks, &image, &exports).map(|m| m.returned)
 }
 
 const ADD: u32 = 0x1000;

@@ -595,7 +595,9 @@ fn crash_context() -> (u32, u32) {
 /// the guest's (or traps past the wasm memory), so a native run catches what a web run would
 /// corrupt silently. The fault is reported as a failure of kind "guest-range" with the guest
 /// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page can't be
-/// guarded the same way: the allocation doesn't start on a page boundary.)
+/// guarded the same way: the allocation doesn't start on a page boundary.) The reserve before
+/// guest address 0 (runtime NATIVE_GUARD) is where compiled code's `[r - c]` lands when the sum
+/// wraps to the top of the address space: guarded and reported as that top is.
 #[cfg(target_os = "linux")]
 pub fn guard_guest(mem: &Memory) {
     if host::env_var("THESEUS_GUARD").as_deref() == Some("0") {
@@ -612,7 +614,21 @@ pub fn guard_guest(mem: &Memory) {
         log::warn!("guest memory guard: mprotect failed");
         return;
     }
-    *GUARD.lock().unwrap() = Some((base, vec![(from - base, to - base)]));
+    // The reserve's whole pages: the same distance from `base` as the guest's top 64 KiB, less
+    // 4 GiB, so the same few bytes before a page boundary stay readable in both.
+    let front = (base - runtime::NATIVE_GUARD).next_multiple_of(page);
+    let null = base & !(page - 1);
+    // Safety: as above.
+    let r = unsafe { libc::mprotect(front as *mut libc::c_void, null - front, libc::PROT_NONE) };
+    if r != 0 {
+        log::warn!("guest memory guard: mprotect of the reserve before address 0 failed");
+    }
+    // Distances from `base`, those below it modulo 2^64; on_segv reports them modulo 2^32.
+    let below = |a: usize| a.wrapping_sub(base);
+    *GUARD.lock().unwrap() = Some((
+        base,
+        vec![(from - base, to - base), (below(front), below(null))],
+    ));
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_segv as *const () as usize;
@@ -633,11 +649,11 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
     let at = unsafe { (*info).si_addr() } as usize;
     let hit = GUARD.try_lock().ok().and_then(|g| {
         let (base, ranges) = g.as_ref()?;
-        let off = at.checked_sub(*base)?;
+        let off = at.wrapping_sub(*base);
         ranges
             .iter()
             .any(|&(f, t)| (f..t).contains(&off))
-            .then_some(off)
+            .then_some(off as u32)
     });
     if let Some(off) = hit {
         ENDED.store(true, Ordering::Relaxed);
@@ -675,6 +691,10 @@ mod chain_tests;
 #[cfg(test)]
 #[path = "crash_null_tests.rs"]
 mod null_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "crash_guard_tests.rs"]
+mod guard_tests;
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,7 @@
 //! - wasm32: values in locals. Multiple results need the experimental-mv ABI, which only the
 //!   modules tc writes are compiled with: nothing Rust calls may have a body's type.
 
-use runtime::exit_kind::{EXIT_KEPT, EXIT_RET, RET_FROM};
+use runtime::exit_kind::{EXIT_KEPT, EXIT_RET, KINDS};
 
 use crate::ir;
 
@@ -28,6 +28,9 @@ const ESP: usize = ir::P_ESP as usize;
 /// Which of `REGS` is each argument and result, in turn: x86's own numbering. It decides the
 /// host registers, so ESP gets one that addresses memory without an extra byte on x86-64.
 const ORDER: [usize; 8] = [0, 1, 2, 3, ESP, 7, 4, EDI];
+/// Packed, a kind other than RET is this and its number: no small number a wild return went to
+/// reads as a kind.
+const PACKED: u32 = 0x8000_0000;
 
 /// How a body is called and returns on one target.
 #[derive(Debug, PartialEq)]
@@ -45,6 +48,10 @@ pub struct Row {
     returns_state: bool,
     /// The kind and pc travel in the upper halves of ESP and EDI, not in a word of their own.
     packed: bool,
+    /// Entries other than the function's start have a body of their own (`X.mid`); else its one
+    /// body takes any. And the section that one goes in, away from the code that runs first.
+    pub mid_apart: bool,
+    pub mid_section: &'static str,
     /// What opt and llc need beside the generated crate's own arguments: features, and an ABI.
     pub features: &'static str,
     pub abi: Option<&'static str>,
@@ -61,6 +68,8 @@ pub const X86_64: Row = Row {
     leading: None,
     returns_state: true,
     packed: false,
+    mid_apart: true,
+    mid_section: " section \".text.unlikely.mid\"",
     features: "",
     abi: None,
     resumes_at_returns: true,
@@ -73,6 +82,8 @@ pub const ARM64: Row = Row {
     leading: Some(6),
     returns_state: false,
     packed: true,
+    mid_apart: true,
+    mid_section: "",
     features: "",
     abi: None,
     resumes_at_returns: true,
@@ -85,6 +96,8 @@ pub const WASM32: Row = Row {
     leading: None,
     returns_state: false,
     packed: false,
+    mid_apart: false,
+    mid_section: "",
     features: "+multivalue,+tail-call",
     abi: Some("experimental-mv"),
     resumes_at_returns: true,
@@ -144,6 +157,11 @@ impl Row {
         ROWS.into_iter().find(|r| r.arch == arch)
     }
 
+    /// Whether a callee hands back the state pointer and the memory base.
+    pub fn returns_state(&self) -> bool {
+        self.returns_state
+    }
+
     /// Whether guest register `r` comes back with something in its upper half. Only these are
     /// i64: a value a function never touched would need its upper half cleared to be one.
     fn wide(&self, r: usize) -> bool {
@@ -192,7 +210,7 @@ impl Row {
     /// `declare` of the body `name`.
     pub fn declare(&self, name: &str) -> String {
         format!(
-            "declare {}{} @{name}({}){}\n",
+            "declare dso_local {}{} @{name}({}){}\n",
             space(self.convention),
             self.result(),
             self.list([""; 8], ["ptr".into(), "ptr".into(), "i32".into()], ""),
@@ -204,9 +222,15 @@ impl Row {
     /// External linkage always: with a local one LLVM drops arguments and moves the rest to
     /// other registers.
     pub fn define(&self, name: &str) -> String {
+        self.define_as(name, "", "")
+    }
+
+    /// `define` with a linkage (a trailing space included) and further attributes (a leading
+    /// one).
+    pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
         let regs = REGS.map(|r| format!(" %{r}"));
         format!(
-            "define {}{} @{name}({}){} {{\n",
+            "define {linkage}{}{} @{name}({}){}{more} {{\n",
             space(self.convention),
             self.result(),
             self.list(
@@ -283,7 +307,7 @@ impl Row {
     /// After `results`: `%{tag}here` is whether the callee returned to `next`. One compare
     /// with a constant.
     pub fn returned(&self, tag: &str, next: u32) -> String {
-        // RET is 0 in the word's upper half; packed, no other kind reaches RET_FROM.
+        // RET is 0 in the word's upper half; packed, every other kind has PACKED's bit.
         format!("  %{tag}here = icmp eq i64 %{tag}word, {next}\n")
     }
 
@@ -296,66 +320,116 @@ impl Row {
         }
         format!(
             "  %{tag}w = trunc i64 %{tag}word to i32
-  %{tag}ret = icmp uge i32 %{tag}w, {RET_FROM}
-  %{tag}kind = select i1 %{tag}ret, i32 {EXIT_RET}, i32 %{tag}w
+  %{tag}n = xor i32 %{tag}w, {}
+  %{tag}not = icmp ult i32 %{tag}n, {KINDS}
+  %{tag}kind = select i1 %{tag}not, i32 %{tag}n, i32 {EXIT_RET}
   %{tag}o64 = lshr i64 %{tag}x_edi, 32
   %{tag}o = trunc i64 %{tag}o64 to i32
-  %{tag}pc = select i1 %{tag}ret, i32 %{tag}w, i32 %{tag}o\n"
+  %{tag}pc = select i1 %{tag}not, i32 %{tag}o, i32 %{tag}w\n",
+            PACKED as i32
         )
+    }
+
+    /// After `results`: `kind << 32 | pc`, what a wrapper returns to Rust: i64 `%{tag}w64`.
+    pub fn word(&self, tag: &str) -> String {
+        if !self.packed {
+            return format!("  %{tag}w64 = add i64 %{tag}word, 0\n");
+        }
+        self.left(tag)
+            + &format!(
+                "  %{tag}k64 = zext i32 %{tag}kind to i64\n  %{tag}kh = shl i64 %{tag}k64, 32\n  %{tag}pc64 = zext i32 %{tag}pc to i64\n  %{tag}w64 = or i64 %{tag}kh, %{tag}pc64\n"
+            )
     }
 
     /// Leave a body: the eight, the state pointer and memory base it holds, an f64 operand.
     pub fn ret(&self, tag: &str, a: &Args, to: &Leave, fp: &str) -> String {
         assert_ne!(to.kind, EXIT_KEPT, "a body has no such exit");
-        let ty = self.result();
+        let mut s = format!("  %{tag}zpc = zext i32 {} to i64\n", to.pc);
+        if self.packed {
+            s += &format!("  %{tag}hpc = shl i64 %{tag}zpc, 32\n");
+            let pc = format!("%{tag}hpc");
+            return if to.kind == EXIT_RET {
+                s + &self.pack(tag, a, &pc, None, fp)
+            } else {
+                let kind = u64::from(PACKED | to.kind) << 32;
+                s + &self.pack(tag, a, &(kind as i64).to_string(), Some(&pc), fp)
+            };
+        }
+        let word = if to.kind == EXIT_RET {
+            format!("%{tag}zpc")
+        } else {
+            let kind = u64::from(to.kind) << 32;
+            s += &format!("  %{tag}word = or i64 %{tag}zpc, {kind}\n");
+            format!("%{tag}word")
+        };
+        let regs = a.regs.map(str::to_string);
+        s + &self.build(tag, a, &regs, Some(&word), fp)
+    }
+
+    /// Leave a body with a word that is known when it runs, `kind << 32 | pc`, an i64 operand.
+    pub fn ret_word(&self, tag: &str, a: &Args, word: &str, fp: &str) -> String {
+        if !self.packed {
+            let regs = a.regs.map(str::to_string);
+            return self.build(tag, a, &regs, Some(word), fp);
+        }
+        let kinds = (u64::from(PACKED) << 32) as i64;
+        let s = format!(
+            "  %{tag}hpc = shl i64 {word}, 32
+  %{tag}hk = and i64 {word}, -4294967296
+  %{tag}ret = icmp eq i64 %{tag}hk, 0
+  %{tag}pk = or i64 %{tag}hk, {kinds}
+  %{tag}up = select i1 %{tag}ret, i64 %{tag}hpc, i64 %{tag}pk\n"
+        );
+        // The pc in EDI's half too: nobody looks at it after a RET.
+        let (up, pc) = (format!("%{tag}up"), format!("%{tag}hpc"));
+        s + &self.pack(tag, a, &up, Some(&pc), fp)
+    }
+
+    /// The return of a packed word: `esp` and `edi` are the upper halves of those registers,
+    /// each an i64 with nothing in its lower half.
+    fn pack(&self, tag: &str, a: &Args, esp: &str, edi: Option<&str>, fp: &str) -> String {
         let mut s = String::new();
         let mut regs = a.regs.map(str::to_string);
-        if self.packed {
-            for r in [ESP, EDI] {
-                let name = REGS[r];
-                s += &format!("  %{tag}z{name} = zext i32 {} to i64\n", regs[r]);
-                regs[r] = format!("%{tag}z{name}");
-            }
-            s += &format!("  %{tag}zpc = zext i32 {} to i64\n", to.pc);
-            s += &format!("  %{tag}hpc = shl i64 %{tag}zpc, 32\n");
-            let mut put = |r: usize, hi: &str| {
-                let name = REGS[r];
-                s += &format!("  %{tag}h{name} = or i64 {}, {hi}\n", regs[r]);
+        for (r, high) in [(ESP, Some(esp)), (EDI, edi)] {
+            let name = REGS[r];
+            s += &format!("  %{tag}z{name} = zext i32 {} to i64\n", regs[r]);
+            regs[r] = format!("%{tag}z{name}");
+            if let Some(high) = high {
+                s += &format!("  %{tag}h{name} = or i64 {}, {high}\n", regs[r]);
                 regs[r] = format!("%{tag}h{name}");
-            };
-            if to.kind == EXIT_RET {
-                put(ESP, &format!("%{tag}hpc"));
-            } else {
-                put(ESP, &(u64::from(to.kind) << 32).to_string());
-                put(EDI, &format!("%{tag}hpc"));
             }
         }
+        s + &self.build(tag, a, &regs, None, fp)
+    }
+
+    fn build(
+        &self,
+        tag: &str,
+        a: &Args,
+        regs: &[String; 8],
+        word: Option<&str>,
+        fp: &str,
+    ) -> String {
+        let ty = self.result();
+        let mut s = String::new();
         let mut last = "poison".to_string();
         let mut n = 0;
-        let mut put = |s: &mut String, t: &str, v: &str| {
-            *s += &format!("  %{tag}r{n} = insertvalue {ty} {last}, {t} {v}, {n}\n");
+        let mut put = |t: &str, v: &str| {
+            s += &format!("  %{tag}r{n} = insertvalue {ty} {last}, {t} {v}, {n}\n");
             last = format!("%{tag}r{n}");
             n += 1;
         };
         for r in ORDER {
-            put(&mut s, self.gpr(r), &regs[r]);
+            put(self.gpr(r), &regs[r]);
         }
         if self.returns_state {
-            put(&mut s, "ptr", a.st);
-            put(&mut s, "ptr", a.mem);
+            put("ptr", a.st);
+            put("ptr", a.mem);
         }
-        if !self.packed {
-            s += &format!("  %{tag}zpc = zext i32 {} to i64\n", to.pc);
-            let word = if to.kind == EXIT_RET {
-                format!("%{tag}zpc")
-            } else {
-                let kind = u64::from(to.kind) << 32;
-                s += &format!("  %{tag}word = or i64 %{tag}zpc, {kind}\n");
-                format!("%{tag}word")
-            };
-            put(&mut s, "i64", &word);
+        if let Some(word) = word {
+            put("i64", word);
         }
-        put(&mut s, "double", fp);
+        put("double", fp);
         s + &format!("  ret {ty} {last}\n")
     }
 }

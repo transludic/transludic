@@ -121,6 +121,16 @@ pub fn reduction_pass(ir: &str) -> Option<&'static str> {
 }
 
 impl Config {
+    /// Only tc-generated objects use the multivalue ABI. All calls into Rust
+    /// still have scalar parameters and at most one scalar result.
+    pub fn wasm_bodies(&mut self) {
+        let features = "-mattr=+atomics,+bulk-memory,+simd128,+multivalue,+tail-call";
+        self.opt_args.push(features.into());
+        self.llc_args.retain(|a| !a.starts_with("-mattr="));
+        self.llc_args
+            .extend([features.into(), "-target-abi=experimental-mv".into()]);
+    }
+
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
         let triple = if wasm {
@@ -552,11 +562,18 @@ fn version(tool: &Path) -> String {
 pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
     let mut lls = Vec::new();
     let mut native = HashSet::new();
+    let variant = if target.starts_with("wasm32-") {
+        "ll-wasm32"
+    } else if target.starts_with("x86_64-") {
+        "ll-x86_64"
+    } else {
+        ""
+    };
     for entry in std::fs::read_dir(dir).expect("ir/") {
         let path = entry.expect("ir/ entry").path();
         match path.extension().and_then(|s| s.to_str()) {
             Some("ll") => lls.push(path),
-            Some("ll-x86_64") if target.starts_with("x86_64-") => {
+            Some(ext) if ext == variant => {
                 native.insert(path.with_extension("ll"));
             }
             _ => {}
@@ -565,7 +582,7 @@ pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
     lls.sort();
     for path in &mut lls {
         if native.contains(path) {
-            path.set_extension("ll-x86_64");
+            path.set_extension(variant);
         }
     }
     lls
@@ -621,6 +638,12 @@ fn main() {
         cfg.enable_thinlto();
     } else {
         cfg.version += &version(&bin.join("llc"));
+    }
+    if lls
+        .iter()
+        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"))
+    {
+        cfg.wasm_bodies();
     }
     let ckey = cfg.key();
     let sse = cfg.native_sse();

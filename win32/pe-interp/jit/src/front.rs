@@ -74,6 +74,16 @@ pub struct X87Cfg {
 const TRACKED: u32 =
     RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::CF | RflagsBits::PF;
 
+/// tc: the longest `rep movs` or `rep stos`, in elements, that runs in line as loads and stores
+/// (`End::RepLoop`); a longer one is the runtime's (Op::RepStr). One number for every element
+/// size and for copies and fills, from what each way costs in host instructions: the loop about
+/// 6 an element (load, store, two steps, the count, the branch) after 7 for the two tests of
+/// ecx and the direction, the call what it takes to put nine registers in the state, enter
+/// `tcir_rep_movs`, test the ranges, copy and read three registers back (PROVISIONAL: measured
+/// at the tip, see the commit). A count the block itself set is a constant in both tests, and
+/// LLVM unrolls the loop.
+pub(crate) const REP_INLINE: u32 = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
     /// Stopped before `pc` (an instruction no block holds, a translated block, the size limit).
@@ -87,6 +97,15 @@ enum End {
     /// tc: a rep-prefixed string instruction, alone in its block, which loops on itself: ecx
     /// == 0 (or repe/repne's ZF) goes on to the next instruction.
     Rep,
+    /// tc: the block's last instruction is a rep movs or rep stos (tcfn::is_rep_bulk). ecx == 0
+    /// goes on to the next instruction; a count up to `REP_INLINE` runs in block `.0` (an
+    /// `End::RepLoop`), a longer one in the runtime (Op::RepStr), and then on.
+    RepBulk(usize),
+    /// tc: the element loop of an `End::RepBulk`'s instruction, which is its only one: one
+    /// iteration and ecx - 1, back to itself until ecx is 0. Entered with ecx in 1..=REP_INLINE
+    /// and only from its head, so it is in no index and is no entry of the function; it has
+    /// the instruction's pc and comes after every block an address names.
+    RepLoop,
     /// tc: a block stopped before the trap at `pc` (its own start, or after its instructions):
     /// leaves with EXIT_TRAP there.
     Gap(u32),
@@ -114,6 +133,11 @@ pub struct Formed {
     /// call with a block at its return address returns there (`Call::cont`), and back edges
     /// don't poll.
     tc: bool,
+    /// tc: the blocks (by pc) that only go on from a rep movs or rep stos in the middle of one
+    /// of tc's own blocks (`End::RepBulk`). No address in the runtime's function table names
+    /// them, so they are no entries of the function, and what the block before them knew
+    /// reaches them.
+    inner: HashSet<u32>,
     /// tc: the known targets of a jump-table `jmp` (by its address); its block branches to
     /// those that are blocks of the function, and any other address leaves with `EXIT_JUMP`.
     jumps: HashMap<u32, Vec<u32>>,
@@ -395,6 +419,7 @@ pub fn form(
         frames: vec![Vec::new()],
         ranges: Vec::new(),
         tc: false,
+        inner: HashSet::new(),
         jumps: HashMap::new(),
         spins: HashMap::new(),
         barriers: HashSet::new(),
@@ -637,6 +662,14 @@ impl Formed {
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
             (End::Rep, Some(l)) => {
                 add(self.block_of(l.ip32(), b.frame), true);
+                add(self.block_of(l.next_ip32(), b.frame), false);
+            }
+            (End::RepBulk(lp), Some(l)) => {
+                add(Some(lp), false);
+                add(self.block_of(l.next_ip32(), b.frame), false);
+            }
+            (End::RepLoop, Some(l)) => {
+                add(Some(bi), true);
                 add(self.block_of(l.next_ip32(), b.frame), false);
             }
             (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
@@ -1140,6 +1173,18 @@ impl Fe<'_> {
         false
     }
 
+    /// The edge to block `to` of the region, for one that no pc names (`End::RepLoop`); it
+    /// doesn't poll (tc's don't).
+    fn edge(&mut self, to: usize, count: u32) -> Target {
+        let live = self.live.get(to).copied().unwrap_or(TRACKED);
+        Target::Block(Edge {
+            to: to as B,
+            args: self.state(live),
+            count,
+            poll: None,
+        })
+    }
+
     /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`). A jump
     /// (`kind` EXIT_JUMP) back to `at` or before polls (see EXIT_POLL).
     fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
@@ -1312,8 +1357,9 @@ impl Fe<'_> {
         self.xmm = [None; 64];
     }
 
-    /// irops: rep movs or rep stos, whole (tcfn::is_rep_bulk; Op::RepStr): on from it with the
-    /// esi, edi and ecx it leaves, what was known of memory forgotten, the flags as they were.
+    /// irops: rep movs or rep stos, whole, in the runtime (Op::RepStr; `End::RepBulk`'s long
+    /// counts): on from it with the esi, edi and ecx it leaves, what was known of memory
+    /// forgotten, the flags as they were.
     fn rep_bulk(&mut self, i: &Instruction) {
         let movs = matches!(
             i.mnemonic(),
@@ -1675,6 +1721,36 @@ impl Fe<'_> {
                     let again = self.target(pc, frame, EXIT_JUMP, pc, n);
                     self.emit(Op::Br(again));
                 }
+            }
+            End::RepBulk(lp) => {
+                // What the one instruction does, in its three ranges of ecx. 0: nothing, and
+                // nothing is written to the state. Up to REP_INLINE: the element loop, plain
+                // loads and stores with the registers where they are. Above: the runtime's
+                // copy or fill, which needs the registers in the state and hands three back.
+                let (pc, next) = (i.ip32(), i.next_ip32());
+                let ecx = self.reg32(Register::ECX);
+                let z = self.emit(Op::Eqz(ecx));
+                let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                self.emit(Op::BrIf(z, done));
+                let short = self.binc(Bin::LeU, ecx, REP_INLINE);
+                let elements = self.edge(lp, n);
+                self.emit(Op::BrIf(short, elements));
+                self.rep_bulk(i);
+                let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                self.emit(Op::Br(done));
+            }
+            End::RepLoop => {
+                // Entered with ecx > 0: the test is after the element.
+                let (pc, next) = (i.ip32(), i.next_ip32());
+                self.string_step(i);
+                let ecx = self.reg32(Register::ECX);
+                let c = self.binc(Bin::Sub, ecx, 1);
+                self.set_reg32(Register::ECX, c);
+                let z = self.emit(Op::Eqz(c));
+                let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                self.emit(Op::BrIf(z, done));
+                let again = self.edge(self.bi, n);
+                self.emit(Op::Br(again));
             }
             End::Stop(_) | End::Gap(_) => {}
         }
@@ -4682,7 +4758,6 @@ impl Fe<'_> {
             });
         match m {
             // Before is_sse: the string movsd and cmpsd share the SSE mnemonics.
-            _ if tcfn::is_rep_bulk(i) => self.rep_bulk(i),
             _ if is_string(i) => self.string_step(i),
             _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
@@ -6061,7 +6136,9 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             fe.emit(Op::Barrier);
         }
         // A spin check heads the loop's head block, before its code (Rust mode's place).
-        if let Some(&every) = f.spins.get(&b.pc) {
+        if b.end != End::RepLoop
+            && let Some(&every) = f.spins.get(&b.pc)
+        {
             fe.emit(Op::Spin(every));
         }
         let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
@@ -6093,7 +6170,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
             let ok = if f.tc {
-                (supported(i) || tcfn::is_rep_bulk(i))
+                supported(i)
                     && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
                     // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (the
                     // interpreter runs no other: the model has no tags).
@@ -6137,8 +6214,11 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             }
         }
         if !matches!(b.end, End::Stop(_) | End::Gap(_)) {
-            st.instrs += 1;
-            st.lowered += 1;
+            // (An element loop's instruction is its head's, counted there.)
+            if b.end != End::RepLoop {
+                st.instrs += 1;
+                st.lowered += 1;
+            }
             // Its successors in the region start under the region's mode (a block starts clean);
             // leaving the region, the next entry checks it.
             if fe.dirty
@@ -7343,8 +7423,9 @@ pub mod tcfn {
     }
 
     /// irops: of `is_rep_string`, rep movs and rep stos (repe and repne act as rep: Intel SDM
-    /// vol. 2B REP, and the runtime's): one instruction of its block (Op::RepStr), as Rust
-    /// mode's call. lods, cmps and scas loop in blocks of their own (End::Rep).
+    /// vol. 2B REP, and the runtime's): the last instruction of its block (End::RepBulk), in
+    /// line for a short count and the runtime's call (Op::RepStr, as Rust mode's) for a long
+    /// one. lods, cmps and scas loop in blocks of their own (End::Rep).
     pub fn is_rep_bulk(i: &Instruction) -> bool {
         use Mnemonic::*;
         is_rep_string(i) && matches!(i.mnemonic(), Movsb | Movsw | Movsd | Stosb | Stosw | Stosd)
@@ -7447,6 +7528,7 @@ pub mod tcfn {
             // and functions that need them stay in Rust mode).
             ranges: Vec::new(),
             tc: true,
+            inner: HashSet::new(),
             jumps: HashMap::new(),
             spins: HashMap::new(),
             barriers: HashSet::new(),
@@ -7462,9 +7544,14 @@ pub mod tcfn {
             mnemonic: i.mnemonic(),
             why,
         };
+        // The blocks that end in a rep movs or rep stos (End::RepBulk).
+        let mut loops = Vec::new();
         let mut order: Vec<(u32, &[Instruction])> = blocks.to_vec();
         // The entry's block is block 0 (the region's pc).
         order.sort_by_key(|&(pc, _)| (pc != entry, pc));
+        // Where tc's blocks start, and the pieces after a call, a trap or a loop: entries, also
+        // where another block that overlaps goes on after a rep movs (`inner`).
+        let mut named: HashSet<u32> = order.iter().map(|&(pc, _)| pc).collect();
         for (pc, ins) in order {
             if ins.is_empty() {
                 continue;
@@ -7483,10 +7570,26 @@ pub mod tcfn {
                     piece(&mut f, at, from, End::Gap(i.ip32())).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
+                    named.insert(at);
                     continue;
                 }
                 if is_rep_bulk(i) {
+                    // It ends the block it is in (End::RepBulk), so a count the block set is
+                    // known where it is tested; the code after it starts another, which is
+                    // no entry unless tc's block ends here too (`inner`). Its element loop's
+                    // block comes after all of these (`loops`).
                     f.instrs.push(*i);
+                    let head = f.blocks.len();
+                    piece(&mut f, at, from, End::RepBulk(usize::MAX))
+                        .map_err(|()| reject(i, TWICE))?;
+                    if f.blocks.len() > head {
+                        loops.push(head);
+                    }
+                    at = i.next_ip32();
+                    from = f.instrs.len();
+                    if k + 1 < ins.len() {
+                        f.inner.insert(at);
+                    }
                     continue;
                 }
                 if is_rep_string(i) {
@@ -7501,6 +7604,7 @@ pub mod tcfn {
                     piece(&mut f, i.ip32(), rep, End::Rep).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
+                    named.insert(at);
                     continue;
                 }
                 let end = match end_of(i) {
@@ -7518,6 +7622,7 @@ pub mod tcfn {
                 piece(&mut f, at, from, end).map_err(|()| reject(i, TWICE))?;
                 at = i.next_ip32();
                 from = f.instrs.len();
+                named.insert(at);
                 if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) {
                     return Err(reject(i, "code after a branch"));
                 }
@@ -7527,6 +7632,19 @@ pub mod tcfn {
                 let next = f.instrs.last().map_or(at, |l| l.next_ip32());
                 piece(&mut f, at, from, End::Stop(next)).map_err(|()| reject(&ins[0], TWICE))?;
             }
+        }
+        f.inner.retain(|pc| !named.contains(pc));
+        // The element loops, after the blocks an address names, which keep their numbers.
+        for head in loops {
+            let at = f.blocks[head].to - 1;
+            f.blocks[head].end = End::RepBulk(f.blocks.len());
+            f.blocks.push(SBlock {
+                pc: f.instrs[at].ip32(),
+                frame: 0,
+                from: at,
+                to: at + 1,
+                end: End::RepLoop,
+            });
         }
         if f.blocks.first().is_none_or(|b| b.pc != entry) {
             return Err(Reject {
@@ -7541,14 +7659,17 @@ pub mod tcfn {
         Ok(f)
     }
 
-    /// Lower a function formed by `form`: every block is an entry. The `Stats` say what state
-    /// beyond the GPRs and flags it uses (`xmm`) and whether anything fell back.
+    /// Lower a function formed by `form`: every block is an entry but the two kinds that a
+    /// rep movs or rep stos makes (`Formed::inner` after it, its `End::RepLoop`), which only
+    /// the function's own edges reach. The `Stats` say what state beyond the GPRs and flags it
+    /// uses (`xmm`) and whether anything fell back.
     pub fn lower(f: &Formed) -> (Region, Stats) {
         let (mut r, st) = super::lower(f);
         r.entries = f
             .blocks
             .iter()
             .enumerate()
+            .filter(|(_, b)| b.end != End::RepLoop && !f.inner.contains(&b.pc))
             .map(|(k, b)| (b.pc, k as B))
             .collect();
         (r, st)
