@@ -1,0 +1,179 @@
+//! Invalid opcodes in the interpreter (#UD; deusex-web issue 2821): bytes that are no
+//! instruction and ud2 go to the handler the platform's hook names
+//! (Context::illegal_instruction), with the instruction's own address and nothing changed, as
+//! the processor delivers a fault (Intel SDM vol. 3A 6.15, "Interrupt 6—Invalid Opcode
+//! Exception (#UD)": "the saved contents of CS and EIP registers point to the instruction that
+//! generated the exception", "the program state is unchanged"). Without a hook they stop with
+//! the report they always had.
+//!
+//! The hooks are one per process: the tests' ones (here, for #UD and for divide errors) do
+//! what no hook does unless the running test named a handler on its own thread.
+
+use std::cell::{Cell, RefCell};
+
+use super::tests::{context, serial};
+use crate::Context;
+
+const CODE: u32 = 0x1_0000;
+const DONE: u32 = 0xdead_0000;
+/// tests.rs FUNCS: the translation of `mov edx, 9; ret`.
+const HANDLER: u32 = 0x2_0100;
+
+thread_local! {
+    static UD_TO: Cell<Option<u32>> = const { Cell::new(None) };
+    static DE_TO: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The faults delivered on this thread: the address, and eax and esp at delivery.
+    static SEEN: RefCell<Vec<(u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn seen(ctx: &Context, ip: u32) {
+    SEEN.with(|s| {
+        s.borrow_mut()
+            .push((ip, ctx.cpu.regs.eax, ctx.cpu.regs.esp))
+    });
+}
+
+fn ud_hook(ctx: &mut Context, ip: u32) -> Option<u32> {
+    let to = UD_TO.get()?;
+    seen(ctx, ip);
+    Some(to)
+}
+
+fn de_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
+    let Some(to) = DE_TO.get() else {
+        return crate::default_divide_error(ctx, ip, next, zero);
+    };
+    seen(ctx, ip);
+    Some(to)
+}
+
+/// A handler for faults raised on this thread until dropped: #UD's, or a divide error's.
+pub(super) struct Handler(bool);
+
+impl Handler {
+    pub(super) fn invalid_opcode(to: u32) -> Handler {
+        crate::set_illegal_instruction_hook(ud_hook);
+        SEEN.with(|s| s.borrow_mut().clear());
+        UD_TO.set(Some(to));
+        Handler(true)
+    }
+
+    // Only tests_step.rs raises one, which the DOS feature sets don't build.
+    #[allow(dead_code)]
+    pub(super) fn divide_error(to: u32) -> Handler {
+        crate::set_divide_error_hook(de_hook);
+        SEEN.with(|s| s.borrow_mut().clear());
+        DE_TO.set(Some(to));
+        Handler(false)
+    }
+
+    /// The faults delivered so far: (address, eax, esp).
+    pub(super) fn seen(&self) -> Vec<(u32, u32, u32)> {
+        SEEN.with(|s| s.borrow().clone())
+    }
+}
+
+impl Drop for Handler {
+    fn drop(&mut self) {
+        if self.0 {
+            UD_TO.set(None);
+        } else {
+            DE_TO.set(None);
+        }
+    }
+}
+
+/// A panic's message, and the failure it reported.
+pub(super) fn stopped(f: impl FnOnce()) -> (String, Option<(&'static str, u32)>) {
+    crate::take_failure();
+    let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("no panic");
+    let msg = p
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    (msg, crate::take_failure())
+}
+
+/// Bytes no processor runs: FF /7 (Intel SDM vol. 2D, opcode map, group 5: /7 is not
+/// defined); an EVEX-encoded vaddps (here `bound` with a register operand, which is invalid;
+/// the decoder is built without EVEX); a 3DNow! pfadd (0F 0F, built without it).
+const INVALID: [&[u8]; 3] = [
+    &[0xff, 0xff],
+    &[0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1],
+    &[0x0f, 0x0f, 0xc1, 0x9e],
+];
+
+#[test]
+fn invalid_bytes_and_ud2_go_to_the_handler() {
+    let _serial = serial();
+    for bytes in INVALID.iter().chain([&[0x0f, 0x0b][..]].iter()) {
+        // inc eax; <the bytes>
+        let code = [&[0x40][..], *bytes].concat();
+        let mut ctx = context(&code);
+        ctx.cpu.regs.eax = 6;
+        ctx.push32(DONE);
+        let esp = ctx.cpu.regs.esp;
+        let h = Handler::invalid_opcode(HANDLER);
+        let r = super::run(&mut ctx, CODE);
+        // The instruction before it ran, the fault named the instruction itself with the
+        // state it was reached in, and the handler (translated code) ran next.
+        assert_eq!(h.seen(), [(CODE + 1, 7, esp)], "{bytes:02x?}");
+        assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9), "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn invalid_bytes_without_a_handler_stop_as_before() {
+    let _serial = serial();
+    for bytes in INVALID {
+        let mut ctx = context(bytes);
+        ctx.push32(DONE);
+        let (msg, failure) = stopped(|| {
+            super::run(&mut ctx, CODE);
+        });
+        assert!(
+            msg.contains("interp: invalid instruction at 0x10000"),
+            "{bytes:02x?}: {msg}"
+        );
+        assert_eq!(failure, Some(("interp-invalid", CODE)), "{bytes:02x?}");
+    }
+    let mut ctx = context(&[0x0f, 0x0b]);
+    ctx.push32(DONE);
+    let (msg, failure) = stopped(|| {
+        super::run(&mut ctx, CODE);
+    });
+    assert!(
+        msg.contains("Ud2 at 0x10000") && msg.contains("not implemented"),
+        "{msg}"
+    );
+    assert_eq!(failure, Some(("interp-unimplemented", CODE)));
+}
+
+/// A build without XMM registers shows a processor without SSE (cpuid: ops/misc.rs), and on
+/// one an SSE instruction is an invalid opcode (Intel SDM vol. 2B ADDPS, "Other Exceptions":
+/// #UD "If CPUID.01H:EDX.SSE[bit 25] = 0").
+#[cfg(not(feature = "x64"))]
+#[test]
+fn sse_without_xmm_registers_is_an_invalid_opcode() {
+    let _serial = serial();
+    // addps xmm0, xmm1; stmxcsr [0x30000]
+    for bytes in [&[0x0f, 0x58, 0xc1][..], &[0x0f, 0xae, 0x1d, 0, 0, 3, 0]] {
+        let mut ctx = context(bytes);
+        ctx.cpu.regs.eax = 6;
+        ctx.push32(DONE);
+        let esp = ctx.cpu.regs.esp;
+        let h = Handler::invalid_opcode(HANDLER);
+        let r = super::run(&mut ctx, CODE);
+        assert_eq!(h.seen(), [(CODE, 6, esp)], "{bytes:02x?}");
+        assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9), "{bytes:02x?}");
+        drop(h);
+        let mut ctx = context(bytes);
+        ctx.push32(DONE);
+        let (msg, failure) = stopped(|| {
+            super::run(&mut ctx, CODE);
+        });
+        assert!(msg.contains("SSE needs the runtime's x64 feature"), "{msg}");
+        assert_eq!(failure, Some(("interp-unimplemented", CODE)));
+    }
+}

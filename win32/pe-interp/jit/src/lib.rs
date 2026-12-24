@@ -196,6 +196,8 @@ mod tests_tcexec_site;
 #[cfg(test)]
 mod tests_tcexec_spintrips;
 #[cfg(test)]
+mod tests_tcexec_stepkinds;
+#[cfg(test)]
 mod tests_tcexec_storefault;
 #[cfg(test)]
 mod tests_tcexec_tablebase;
