@@ -803,9 +803,13 @@ impl CodeGen<'_> {
                 spins.insert(b, true);
             }
         }
-        if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
-            return Err(("loop barrier", None));
-        }
+        // The loop barriers, where Rust mode has them (gen_block: none in a flat DOS module,
+        // then func::barrier_heads').
+        let barriers = if func::loop_barriers() && !dos {
+            func::barrier_heads(self.module, f, part, blocks)
+        } else {
+            HashSet::new()
+        };
         // Rust mode reads a patchable instruction's displacement and immediate from the code
         // bytes at run time (smc_offsets: a writable section's, detect_smc's patched ones); so
         // does the IR (front::Formed::with_patched).
@@ -828,6 +832,7 @@ impl CodeGen<'_> {
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
+            .with_barriers(barriers.clone())
             .with_atomics(self.atomics_on())
             .with_patched(patched)
             .with_checks(checks.clone())
@@ -860,6 +865,17 @@ impl CodeGen<'_> {
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
+        // Every barrier head got its barrier (a head that isn't the start of one of the IR's
+        // blocks would have none): else the function stays Rust.
+        let barred: HashSet<u32> = r
+            .blocks
+            .iter()
+            .filter(|b| b.ops.contains(&ir::Op::Barrier))
+            .map(|b| b.pc)
+            .collect();
+        if barred != barriers {
+            return Err(("loop barrier head", None));
+        }
         // Every site guarded: a block's last instruction (a jump, call, ret or rep string
         // instruction) has no guard in the IR, and the function stays Rust.
         let guarded = guard_addrs(&r);
