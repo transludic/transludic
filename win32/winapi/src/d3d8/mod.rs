@@ -44,6 +44,8 @@ mod edge_tests_gdi_window;
 mod edge_tests_multisample;
 mod ifaces;
 #[cfg(test)]
+mod tests_device_refcount;
+#[cfg(test)]
 mod tests_legacy_lighting_cleared;
 pub mod translate;
 
@@ -450,11 +452,17 @@ fn create_device(
         return hr;
     }
     d3d8_defaults();
-    // The device holds its IDirect3D8 (Wine: device_init's IDirect3D8_AddRef).
-    d3d9::lock().d3d = this;
+    // The device holds its IDirect3D8 (Wine: dlls/d3d8/device.c device_init IDirect3D8_AddRef).
+    let device = ctx.memory.read::<u32>(out);
+    {
+        let mut st = d3d9::lock();
+        st.d3d = this;
+        if let Some(o) = st.objects.get_mut(&device) {
+            o.owner = this;
+        }
+    }
     d3d9::addref(this);
     // A new device: the old one's handles are gone with it, and their d3d9 objects.
-    let device = ctx.memory.read::<u32>(out);
     let old = with_handles(|h| {
         std::mem::replace(
             h,
@@ -467,6 +475,19 @@ fn create_device(
     });
     drop_handles(ctx, old.entries);
     S_OK
+}
+
+/// Called from d3d9::free when a device reaches 0 references and is destroyed: frees d3d8's
+/// handle table (Wine: dlls/d3d8/device.c d3d8_device_Release).
+pub(crate) fn on_device_freed(ctx: &mut Context, this: u32) {
+    let entries = with_handles(|h| {
+        if h.device == this {
+            std::mem::take(h).entries
+        } else {
+            Vec::new()
+        }
+    });
+    drop_handles(ctx, entries);
 }
 
 /// Release the d3d9 objects behind handle table entries.
@@ -488,29 +509,11 @@ fn drop_handles(ctx: &mut Context, entries: Vec<Entry>) {
     }
 }
 
-/// IDirect3DDevice8::Release: the last reference frees the device and drops its reference on
-/// the IDirect3D8 (Wine: dlls/d3d8/device.c d3d8_device_Release, IDirect3D8_Release(parent)).
-/// Wine frees the handle table there too; here it stays until the next CreateDevice: d3d9's
-/// resources hold no device reference (Wine's do), so a program that releases the device before
-/// its resources reaches 0 early and may still delete its shaders and state blocks.
+/// IDirect3DDevice8::Release: the last reference frees the device, drops its reference on
+/// IDirect3D8 (`o.owner`), and frees the handle table (`on_device_freed` via `d3d9::free`).
+// Wine: dlls/d3d8/device.c d3d8_device_Release
 fn release_device(ctx: &mut Context, this: u32) -> u32 {
-    let n = d3d9::release(ctx, this);
-    if n != 0 || d3d9::lock().objects.contains_key(&this) {
-        return n;
-    }
-    // The device is gone: so is its handle table (Wine: dlls/d3d8/device.c d3d8_device_Release
-    // frees device->handle_table with the device; a new device starts with an empty one).
-    let parent = with_handles(|h| {
-        if h.device == this {
-            std::mem::take(h).parent
-        } else {
-            0
-        }
-    });
-    if parent != 0 {
-        d3d9::release(ctx, parent);
-    }
-    0
+    d3d9::release(ctx, this)
 }
 
 /// Run a d3d9 call with d3d9's present parameters converted from the d3d8 ones at `pp`, and

@@ -1179,17 +1179,19 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
     obj.refs = 1;
     obj.kind = Some(kind);
     let mut st = lock();
-    // A d3d9 device's objects hold a reference on it (Wine: d3d9/texture.c d3d9_texture_init,
-    // buffer.c vertexbuffer_init, surface.c, shader.c, vertexdeclaration.c, query.c,
-    // stateblock.c stateblock_init, swapchain.c swapchain_init: IDirect3DDevice9Ex_AddRef).
-    // d3d8's objects don't here: d3d8/mod.rs keeps its device's count (release_device). A
-    // texture's levels hold none: their AddRef/Release are the texture's (Wine: d3d9/surface.c
-    // d3d9_surface_AddRef forwards to its container; texture.c takes one device reference per
-    // texture), so tests/device.c test_refcount counts a mipmapped texture once.
+    // A d3d9/d3d8 device's COM resources hold a reference on it (Wine: d3d9/d3d8 texture.c,
+    // buffer.c, surface.c, swapchain.c, volume.c: AddRef on parent device). In d3d8, shaders
+    // and state blocks are DWORD handles rather than COM objects, so they hold no device ref.
+    // A texture's levels hold none: their AddRef/Release forward to their container.
     let device = st.device;
-    if !matches!(kind, Kind::D3D | Kind::Device)
+    let holds_device = !matches!(kind, Kind::D3D | Kind::Device)
+        && (!st.d3d8
+            || !matches!(
+                kind,
+                Kind::VertexDeclaration | Kind::VertexShader | Kind::PixelShader | Kind::StateBlock
+            ));
+    if holds_device
         && obj.parent == 0
-        && !st.d3d8
         && st
             .objects
             .get(&device)
@@ -1400,12 +1402,12 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     // The device gone, its window's GDI pixels show again (a program back to GDI after its
     // device) unless another live device presents there.
     if o.kind == Some(Kind::Device) {
-        // The device lets go of its IDirect3D9 (Wine: d3d9/device.c d3d9_device_Release:
-        // IDirect3D9Ex_Release(&device->d3d_parent->IDirect3D9Ex_iface)); d3d8's does in
-        // d3d8/mod.rs release_device.
+        // The device lets go of its IDirect3D8/IDirect3D9 (Wine: d3d8_device_Release,
+        // d3d9_device_Release).
         if o.owner != 0 {
             release(ctx, o.owner);
         }
+        crate::d3d8::on_device_freed(ctx, this);
         crate::user32::set_device_window(this, None);
         let mut st = lock();
         if st.device == this {
@@ -4121,14 +4123,11 @@ pub mod IDirect3D9 {
         state.render_targets = [backbuffer, 0, 0, 0];
         state.swapchain = swapchain;
         // Its own back buffer, depth stencil and swap chain count on it once the program holds
-        // them (`addref`; Wine: d3d9/device.c d3d9_device_create_surface's parent_device,
-        // swapchain.c d3d9_swapchain_create). Made before `device` was set, `create` gave them
-        // the previous device, whose reference `create_implicit` gave back.
-        if !state.d3d8 {
-            for o in [backbuffer, depth, swapchain] {
-                if let Some(o) = state.objects.get_mut(&o) {
-                    o.owner = device;
-                }
+        // them (`addref`; Wine: d3d8/d3d9 surface.c, swapchain.c). Made before `device` was set,
+        // `create` gave them the previous device, whose reference `create_implicit` gave back.
+        for o in [backbuffer, depth, swapchain] {
+            if let Some(o) = state.objects.get_mut(&o) {
+                o.owner = device;
             }
         }
         state.cursor_visible = false;
