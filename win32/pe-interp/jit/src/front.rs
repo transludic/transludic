@@ -4994,9 +4994,10 @@ impl Fe<'_> {
                     n,
                 });
             }
-            Rcr if self.f.imm_patched(i) => {
-                // The immediate form below with its count n read from the code: n & 31 modulo
-                // the width + 1 (9: x * 57 >> 9 is x / 9 for x < 32), all kept when that is 0.
+            Rcl | Rcr if i.op1_kind() == OpKind::Register || self.f.imm_patched(i) => {
+                // By cl, or by an immediate read from the code: the immediate forms below with
+                // n = count & 31 modulo the width + 1 (9: x * 57 >> 9 is x / 9 for x < 32), all
+                // kept when that is 0 (Intel SDM vol. 2B RCL/RCR/ROL/ROR).
                 let bits = size as u32 * 8;
                 let cnt = self.read(i, 1, 1, addr);
                 let n = self.binc(Bin::And, cnt, 31);
@@ -5023,24 +5024,36 @@ impl Fe<'_> {
                 let nz = self.bin(Bin::Ne, n, zero);
                 // Counts stay below 32 at n = 0 too, whose results are dropped.
                 let w = self.c(bits);
-                let up = self.bin(Bin::Sub, w, n);
-                let up = self.binc(Bin::And, up, 31);
-                let down = self.binc(Bin::Sub, n, 1);
-                let down = self.binc(Bin::And, down, 31);
-                let lo = self.bin(Bin::ShrU, a, n);
-                let top = self.bin(Bin::Shl, c, up);
-                // The bits rotated past CF: a << (width + 1 - n), in two steps (32 at n = 1).
-                let wrap = self.bin(Bin::Shl, a, up);
-                let wrap = self.binc(Bin::Shl, wrap, 1);
-                let r = self.bin(Bin::Or, lo, top);
+                // width - n and n - 1: where CF goes in and the last bit comes out for rcr, the
+                // other way round for rcl.
+                let inv = self.bin(Bin::Sub, w, n);
+                let inv = self.binc(Bin::And, inv, 31);
+                let less = self.binc(Bin::Sub, n, 1);
+                let less = self.binc(Bin::And, less, 31);
+                // The bits rotated past CF go width + 1 - n places, in two steps (32 at n = 1).
+                let (shift, wrap, cf_in, cf_out) = if m == Rcl {
+                    let shift = self.bin(Bin::Shl, a, n);
+                    let wrap = self.bin(Bin::ShrU, a, inv);
+                    (shift, self.binc(Bin::ShrU, wrap, 1), less, inv)
+                } else {
+                    let shift = self.bin(Bin::ShrU, a, n);
+                    let wrap = self.bin(Bin::Shl, a, inv);
+                    (shift, self.binc(Bin::Shl, wrap, 1), inv, less)
+                };
+                let carry = self.bin(Bin::Shl, c, cf_in);
+                let r = self.bin(Bin::Or, shift, carry);
                 let r = self.bin(Bin::Or, r, wrap);
                 let r = self.mask(r, size);
                 let r = self.emit(Op::Select(nz, r, a));
                 self.write(i, 0, size, addr, r);
-                let out = self.bin(Bin::ShrU, a, down);
+                let out = self.bin(Bin::ShrU, a, cf_out);
                 let cf = self.binc(Bin::And, out, 1);
                 let r1 = self.binc(Bin::ShrU, r, bits - 1);
-                let r2 = self.binc(Bin::ShrU, r, bits - 2);
+                let r2 = if m == Rcl {
+                    cf
+                } else {
+                    self.binc(Bin::ShrU, r, bits - 2)
+                };
                 let x = self.bin(Bin::Xor, r1, r2);
                 let of = self.binc(Bin::And, x, 1);
                 let of = self.binc(Bin::Shl, of, 11);
@@ -5052,12 +5065,13 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
-            Rcr => {
-                // An immediate count, masked to 5 bits, then taken modulo width + 1 (runtime
-                // ops/shift.rs rcr): 0 changes nothing, flags included. Else n, 1 <= n <= the
-                // width: the operand and CF rotated right as one width+1-bit value. Only CF and
-                // OF change, OF as the interpreter sets it for every count (the result's top two
-                // bits differ).
+            Rcl | Rcr => {
+                // An immediate count, masked to 5 bits, then taken modulo width + 1 (Intel SDM
+                // vol. 2B RCL/RCR/ROL/ROR; runtime ops/shift.rs): 0 changes nothing, flags
+                // included. Else n, 1 <= n <= the width: the operand and CF rotated as one
+                // width+1-bit value. Only CF and OF change, OF by the rule of a count of 1 for
+                // every count, as the interpreter sets it (rcl: CF and the result's top bit
+                // differ; rcr: the result's top two bits differ).
                 let bits = size as u32 * 8;
                 let n = (i.immediate8() & 31) as u32 % (bits + 1);
                 let a = self.read(i, 0, size, addr);
@@ -5067,20 +5081,31 @@ impl Fe<'_> {
                 }
                 let f = self.cur_flags();
                 let c = self.binc(Bin::And, f, CF);
-                let lo = self.binc(Bin::ShrU, a, n);
-                let top = self.binc(Bin::Shl, c, bits - n);
-                let mut r = self.bin(Bin::Or, lo, top);
+                // Where the operand goes, where CF goes in, where the last bit comes out.
+                let (shift, wrap, cf_in, cf_out) = if m == Rcl {
+                    // A count of the width leaves CF on top and the operand's low bit in CF.
+                    (Bin::Shl, Bin::ShrU, n - 1, bits - n)
+                } else {
+                    (Bin::ShrU, Bin::Shl, bits - n, n - 1)
+                };
+                let mut r = self.binc(Bin::Shl, c, cf_in);
+                let moved = self.binc(shift, a, n);
+                r = self.bin(Bin::Or, moved, r);
                 if n >= 2 {
                     // The bits rotated past CF (n = 1 rotates none: only CF wraps in).
-                    let wrap = self.binc(Bin::Shl, a, bits + 1 - n);
+                    let wrap = self.binc(wrap, a, bits + 1 - n);
                     r = self.bin(Bin::Or, r, wrap);
                 }
                 let r = self.mask(r, size);
                 self.write(i, 0, size, addr, r);
-                let out = self.binc(Bin::ShrU, a, n - 1);
+                let out = self.binc(Bin::ShrU, a, cf_out);
                 let cf = self.binc(Bin::And, out, 1);
                 let r1 = self.binc(Bin::ShrU, r, bits - 1);
-                let r2 = self.binc(Bin::ShrU, r, bits - 2);
+                let r2 = if m == Rcl {
+                    cf
+                } else {
+                    self.binc(Bin::ShrU, r, bits - 2)
+                };
                 let x = self.bin(Bin::Xor, r1, r2);
                 let of = self.binc(Bin::And, x, 1);
                 let o = self.binc(Bin::Shl, of, 11);
@@ -6272,15 +6297,17 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
-        // irops: tc only (Op::Locked; rol/ror by cl, which no JIT test runs yet).
+        // irops: tc only (Op::Locked; rcl, and the rotates by cl, which no JIT test runs yet).
         && !i.has_lock_prefix()
         // xchg with memory: locked without the prefix (SDM XCHG). The JIT's lowering is a
         // plain read and write, not atomic beside parallel guest threads, so the interpreter's
         // locked step runs it (interp_isa.rs lockish; issue 2880).
         && !(i.mnemonic() == Mnemonic::Xchg
             && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory))
-        && !(matches!(i.mnemonic(), Mnemonic::Rol | Mnemonic::Ror)
-            && i.op1_kind() == OpKind::Register)
+        && !(matches!(
+            i.mnemonic(),
+            Mnemonic::Rol | Mnemonic::Ror | Mnemonic::Rcr
+        ) && i.op1_kind() == OpKind::Register)
         && !matches!(
             i.mnemonic(),
             Mnemonic::Div
@@ -6308,6 +6335,7 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Cmpxchg
                 | Mnemonic::Cmpxchg8b
                 | Mnemonic::Xlatb
+                | Mnemonic::Rcl
                 | Mnemonic::Enter
                 | Mnemonic::Aam
                 | Mnemonic::In
@@ -6538,6 +6566,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Sal
             | Shr
             | Sar
+            | Rcl
             | Rcr
             | Rol
             | Ror
@@ -6645,14 +6674,13 @@ pub fn supported(i: &Instruction) -> bool {
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         // rol/ror by an immediate; a masked count of 0 changes nothing (no flags either).
-        // irops: or by cl, any size (a masked count of 0 changes nothing).
-        Rol | Ror => {
+        // irops: or by cl, any size (a masked count of 0 changes nothing). rcl and rcr too,
+        // where a count of the width + 1 changes nothing either.
+        Rol | Ror | Rcl | Rcr => {
             i.op_count() == 2
                 && (i.op1_kind() == OpKind::Immediate8
                     || i.op1_kind() == OpKind::Register && i.op1_register() == Register::CL)
         }
-        // rcr by an immediate (a masked count of 0, or of the width + 1, changes nothing).
-        Rcr => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
         Imul if i.op_count() == 1 => matches!(op_size(i, 0), 1 | 2 | 4),
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
         Mul | Div | Idiv => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),

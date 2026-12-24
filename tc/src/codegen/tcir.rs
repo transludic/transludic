@@ -506,6 +506,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Pxor
             | Rcpps
             | Rcpss
+            | Rcl
             | Rcr
             | Rdtsc
             | Ret
