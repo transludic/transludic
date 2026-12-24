@@ -373,8 +373,11 @@ fn tc_sign_mask_is_one_instruction() {
                 };
                 let left: Vec<_> = code.iter().filter(by_lane).collect();
                 assert!(left.is_empty(), "{name}: {left:?}\n{code:?}\n{ll}");
-                // wasm has the operation too, for each width.
+                // wasm has the operation too, for each width. The eight bytes of an MMX
+                // register may be widened to eight words first (i16x8.extend_low_i8x16_s): a
+                // word's sign is then its byte's, and the mask's eight bits are the same.
                 let code = wasm(name, ll);
+                let mmx = name.starts_with("pmovmskb mm") || name.starts_with("the mm compares");
                 for (what, n) in *counts {
                     let what = match *what {
                         "movmskps" => "i32x4.bitmask",
@@ -382,7 +385,8 @@ fn tc_sign_mask_is_one_instruction() {
                         "pmovmskb" => "i8x16.bitmask",
                         _ => continue,
                     };
-                    let got = code.iter().filter(|m| *m == what).count();
+                    let words = |m: &str| mmx && what == "i8x16.bitmask" && m == "i16x8.bitmask";
+                    let got = code.iter().filter(|m| *m == what || words(m)).count();
                     assert_eq!(got, *n, "{name}: {what}\n{code:?}\n{ll}");
                 }
             },
