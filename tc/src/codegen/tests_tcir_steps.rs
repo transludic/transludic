@@ -2,7 +2,7 @@
 //! lowered with them, where they leave the compiled code, and what tc reports.
 
 use super::CodeGen;
-use super::kept::{LOOP, OUTSIDE, RETURN, START, STEP};
+use super::kept::{LOOP, OUTSIDE, RETURN, START, STEP, TAKEN};
 use super::tcir_steps::{Kind, Reach, Site, Steps, list, mark_reach, stops_warning};
 use crate::gather::{EntryPoint, Gather, IP};
 use crate::{Module, State, WindowsModule, ir};
@@ -179,23 +179,24 @@ fn ir_steps_keep_the_way_back() {
             list.map(|&a| (a, k.why(a))).collect::<Vec<_>>()
         })
     };
+    let entry = START | TAKEN;
     let called = START | OUTSIDE;
     let want = [
         vec![
-            (0x1000, START),
+            (0x1000, entry),
             (0x1002, LOOP),
             (0x1005, STEP),
             (0x100e, STEP),
             (0x1013, RETURN),
         ],
         vec![(0x1020, called)],
-        vec![(0x1030, START)],
+        vec![(0x1030, entry)],
     ];
     assert_eq!(kept(on(&[])), want);
     let plain = [
-        vec![(0x1000, START), (0x1013, RETURN)],
+        vec![(0x1000, entry), (0x1013, RETURN)],
         vec![(0x1020, called)],
-        vec![(0x1030, START)],
+        vec![(0x1030, entry)],
     ];
     assert_eq!(kept(None), plain);
 }
