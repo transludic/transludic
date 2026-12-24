@@ -84,7 +84,7 @@ pub(super) fn on() -> bool {
 /// read every flag, not as the tail call to a callee reached through a pointer that the rule
 /// takes it for; with nothing said of the registers a Windows function, or a callee outside
 /// the image that is reached through a pointer, returns with (`-thru`: what the caller had in
-/// eax, ecx and edx may come back); with no flags handed through a pointer (`-none`).
+/// eax, ecx and edx may come back); with flags handed through a pointer (`-flags`).
 const VARIANTS: [(&str, Options, Pointers); 14] = {
     const fn opt(mode: Mode, div_side: bool, table_side: bool, callee_keeps: bool) -> Options {
         Options {
@@ -93,7 +93,7 @@ const VARIANTS: [(&str, Options, Pointers); 14] = {
             table_side,
             callee_keeps,
             pointer: facts::POINTER_UNKNOWN,
-            pointer_flags: true,
+            pointer_flags: false,
             fault_flags: true,
             pointer_tails: false,
             pointer_regs: facts::POINTER_REGS_UNKNOWN,
@@ -137,9 +137,9 @@ const VARIANTS: [(&str, Options, Pointers); 14] = {
             Closed,
         ),
         (
-            "strict+ptr-none",
+            "strict+ptr-flags",
             Options {
-                pointer_flags: false,
+                pointer_flags: true,
                 ..RULE.1
             },
             Closed,
@@ -173,7 +173,7 @@ pub(super) const RULE: (&str, Options, Pointers) = (
         table_side: true,
         callee_keeps: false,
         pointer: facts::POINTER_UNKNOWN,
-        pointer_flags: true,
+        pointer_flags: false,
         fault_flags: true,
         pointer_tails: true,
         pointer_regs: facts::POINTER_REGS_UNKNOWN,
@@ -488,9 +488,9 @@ impl<'b> Told<'b> {
 /// C3), by the rules settled in ticket 2972:
 /// - strict frame (nothing read from guest memory is trusted);
 /// - a callee reached through a pointer is a function whose address is in the image's bytes
-///   or exported, with its own facts; any other (a Windows function, a function that wasn't
-///   lowered, another image's, code found at run time) reads the direction flag only and
-///   returns no arithmetic flag;
+///   or exported, with its own facts, or any other (a Windows function, a function that wasn't
+///   lowered, another image's, code found at run time); no arithmetic flags go to one or come
+///   back from it (`dump` logs the functions that would miss one: `facts::Facts::flags_unfed`);
 /// - a jump through a pointer where esp is shown to be the entry esp is a tail call to such a
 ///   callee (a virtual thunk's `jmp [eax+0x30]`); any other jump through a pointer reads
 ///   everything (`longjmp`'s);
@@ -699,6 +699,12 @@ pub(super) fn dump(
             ),
         };
         if name == RULE.0 {
+            for (pc, bits) in facts.flags_unfed(&ours, &|pc| told.open(pc)) {
+                log::warn!(
+                    "{pc:x} reads flags it is entered with ({bits:x}) and is only reached \
+                     through a pointer, which hands it none"
+                );
+            }
             let ff = FlagFacts::of(&told, &facts);
             for &pc in ff.funcs.keys() {
                 let _ = writeln!(

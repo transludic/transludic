@@ -101,9 +101,11 @@
 //! register or memory may read every flag it gets. `analyze_closed` gives the rule for PE
 //! images: such a callee is a function of the image whose address is somewhere (in the image's
 //! bytes, or exported), with its own facts, or a Windows function. Any other target (a function
-//! of another image, code found only at run time, code the interpreter runs) is taken to read
-//! the direction flag only and to return none of the arithmetic flags, as a Windows function
-//! is. A jump through a pointer where esp is shown to be the entry esp is a tail call to such a
+//! of another image, code found only at run time, code the interpreter runs) is taken to do what
+//! a Windows function does. No flags go through a pointer (`Options::pointer_flags` off):
+//! every such callee, whatever its own facts, reads the direction flag only and returns none of
+//! the arithmetic flags. `Facts::flags_unfed` names the functions this leaves without a flag
+//! they read. A jump through a pointer where esp is shown to be the entry esp is a tail call to such a
 //! callee (`Options::pointer_tails`, part of the rule); any other jump through a pointer still
 //! reads everything: its target needn't be a function (`longjmp`'s). DOS programs are outside
 //! the rule (their services return errors in the carry flag).
@@ -1098,6 +1100,20 @@ impl Facts {
         self.funcs
             .get(&pc)
             .map_or(FLAGS_IN, |f| f.sum.flags_read | f.sum.flags_pass & after)
+    }
+
+    /// The functions `open` names (their address is somewhere) that no direct call or jump in
+    /// the regions goes to, and that need arithmetic flags they are entered with (`flags_in`):
+    /// their entries and those flags. With no flags handed through a pointer these get none.
+    pub fn flags_unfed(&self, need: &ReturnFlags, open: &dyn Fn(u32) -> bool) -> Vec<(u32, u32)> {
+        let direct: BTreeSet<u32> = (self.funcs.values().flat_map(|f| &f.sites))
+            .filter_map(|s| self.func_of(s.target?))
+            .collect();
+        (self.funcs.keys())
+            .filter(|&&pc| open(pc) && !direct.contains(&pc))
+            .map(|&pc| (pc, self.flags_in(need, pc) & ARITH))
+            .filter(|&(_, bits)| bits != 0)
+            .collect()
     }
 
     /// The reason at the end of a chain of callees: the callee's own reason while the reason is
