@@ -160,6 +160,8 @@ mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_dialog_show;
 #[cfg(test)]
+mod tests_display_fixes;
+#[cfg(test)]
 mod tests_enum_display_settings;
 #[cfg(test)]
 mod tests_foreground_lock;
