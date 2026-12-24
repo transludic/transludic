@@ -954,10 +954,7 @@ pub struct CodeGen<'a> {
     /// IR in a Windows image: the functions a direct call hands flags (func::flag_modes'
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
-    ir_call_flags: Option<(
-        std::collections::HashSet<u32>,
-        std::collections::HashSet<u32>,
-    )>,
+    ir_call_flags: Option<callflags::CallReads>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -2023,18 +2020,16 @@ regs.esp = {stack_pointer:#x};
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
                 let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
-                let mut marks =
-                    callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports, &slots)
-                        .map_err(anyhow::Error::msg)?;
-                if let Some((entry, ret)) = &self.ir_call_flags {
-                    callflags::with_steps(&mut marks, &ir, entry, ret, &part, blocks);
-                }
-                // A function that returns flags its callers read had them handed at its calls
-                // (front::Formed::need): both analyses must say so.
-                if let Some((entry, ret)) = &self.ir_call_flags {
-                    callflags::check_returners(&marks, entry, ret, &part, blocks)
-                        .map_err(anyhow::Error::msg)?;
-                }
+                let marks = callflags::marks(
+                    &ir,
+                    &part,
+                    blocks,
+                    &self.mem.bytes,
+                    exports,
+                    &slots,
+                    self.ir_call_flags.as_ref(),
+                )
+                .map_err(anyhow::Error::msg)?;
                 log::info!(
                     "tc IR: {} of {} functions return flags, {} read them at entry ({} ms)",
                     marks.returned.len(),

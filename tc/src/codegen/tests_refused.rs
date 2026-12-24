@@ -568,8 +568,9 @@ fn load(out: &Path) -> &'static Loaded {
         .lines()
         .filter_map(|l| l.trim_start().strip_prefix("(0x"))
         .map(|l| {
-            let f = l.split_once("f_").unwrap().1;
-            (hex(l), code.get(&hex(f)).copied())
+            // A block tc dropped (runtime::interp_api::dropped) has no function.
+            let f = l.split_once("f_").map(|(_, f)| f);
+            (hex(l), f.and_then(|f| code.get(&hex(f)).copied()))
         })
         .collect();
     let xmm_off = symbol("tcir_xmm_off");
