@@ -130,6 +130,10 @@ struct IPQueue {
     /// Addresses we've visited already and decided don't contain code.
     /// (Addresses that did contain code are inserted in Traverse.blocks.)
     invalid: HashSet<u32>,
+
+    /// Candidates refused for good: their bytes don't look like code, or a jump table starts
+    /// there. Not `invalid`: a direct branch to one is still followed.
+    refused: HashSet<u32>,
 }
 
 impl IPQueue {
@@ -540,6 +544,7 @@ impl<'a> Traverse<'a> {
                 break;
             };
             if self.stop_at(addr) {
+                self.queue.refused.insert(addr);
                 continue;
             }
             // Never split an existing block based on a mere scan hit; direct
@@ -552,6 +557,7 @@ impl<'a> Traverse<'a> {
                 }
             }
             if !self.looks_like_code(addr) || self.reads_as_data(addr) {
+                self.queue.refused.insert(addr);
                 continue;
             }
             self.queue.enqueue(self.module.local_addr(addr));
@@ -801,7 +807,8 @@ impl<'a> Traverse<'a> {
     }
 
     /// Search uncovered code ranges for `push ebp; mov ebp, esp` function
-    /// prologues, adding them as candidates.
+    /// prologues, adding them as candidates. Not those already decided on: they stay
+    /// uncovered, and discover() scans until there is nothing to add.
     fn scan_gaps_for_prologues(&mut self) {
         for gap in self.gaps() {
             let data = self.mem.slice(gap.start, gap.end - gap.start);
@@ -811,6 +818,12 @@ impl<'a> Traverse<'a> {
             for i in 0..data.len() - 2 {
                 if data[i] == 0x55 && data[i + 1] == 0x8b && data[i + 2] == 0xec {
                     let addr = gap.start + i as u32;
+                    if self.blocks.contains_key(&addr)
+                        || self.queue.invalid.contains(&addr)
+                        || self.queue.refused.contains(&addr)
+                    {
+                        continue;
+                    }
                     // A guess that something calls it: nothing in the code branches there.
                     self.taken.name(addr);
                     self.queue.add_candidate(addr);
