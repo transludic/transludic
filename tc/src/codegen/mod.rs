@@ -1768,8 +1768,8 @@ regs.esp = {stack_pointer:#x};
                 fold_low: self.fold_low,
             })
         });
-        // The same for a 64-bit module (tcir_long.rs; TC_IR_LONG=1).
-        let mut long_sel = tcir_long::selection(self);
+        // A 64-bit module in IR mode (tcir_long.rs).
+        let mut long_sel = tcir_long::selection(self)?;
         let part = self.partition(
             ir_sel,
             target(),
@@ -1896,7 +1896,7 @@ regs.esp = {stack_pointer:#x};
             );
         }
         // Listed functions the list isn't what keeps in Rust mode: they aren't counted as excluded.
-        // (Not with TC_IR_LONG: there the list does keep a 64-bit function in Rust mode.)
+        // (A 64-bit one is tc's error in IR mode: tcir_long.rs.)
         if let Some(sel) = self.ir_select.filter(|_| long_sel.is_none()) {
             for f in part.funcs.iter().filter(|f| sel.skip.contains(&f.entry)) {
                 let e = f.entry;
@@ -1917,10 +1917,9 @@ regs.esp = {stack_pointer:#x};
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
             if let Some(long) = &mut long_sel {
-                if self.try_ir_long(long, f, &part, blocks) {
-                    boundaries.push(self.buf.len());
-                    continue;
-                }
+                self.try_ir_long(long, f, &part, blocks);
+                boundaries.push(self.buf.len());
+                continue;
             }
             let lowered = match ir_sel {
                 Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
@@ -1989,7 +1988,8 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
-        if let Some(line) = self.ir_select.and_then(|s| s.report(&part, &ir)) {
+        let sel = self.ir_select.filter(|_| long_sel.is_none());
+        if let Some(line) = sel.and_then(|s| s.report(&part, &ir)) {
             log::info!("{line}");
         }
         if ir_sel.is_some() {
