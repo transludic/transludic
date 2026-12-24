@@ -305,7 +305,8 @@ pub extern "C" fn tcx_extern() -> usize {
 
 /// The runtime's layout values the stubs define for a module (tests_tcexec_fns.rs `stubs`
 /// bakes the build host's): 0 `tcir_xmm_off`, 1 `tcir_fpu_cw_off`, 2 `tcir_mmx_off`,
-/// 3 `tcir_mmx_stride`, 4 `tcir_depth_off`.
+/// 3 `tcir_mmx_stride`. (The call depth has no entry: it is at a fixed place below the state
+/// pointer on every target, runtime exit_kind.rs DEPTH_OFF.)
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_layout(which: u32) -> i64 {
     use runtime::tcir as t;
@@ -314,8 +315,31 @@ pub extern "C" fn tcx_layout(which: u32) -> i64 {
         1 => t::tcir_fpu_cw_off as i64,
         2 => t::tcir_mmx_off as i64,
         3 => t::tcir_mmx_stride as i64,
-        4 => t::tcir_depth_off,
         _ => panic!("tcx_layout {which}"),
+    }
+}
+
+/// A compiled function's result `x` as this runtime reads it (exit_kind.rs `unpack`): the kind
+/// in the high half, the pc in the low one. The driver decodes every result here and holds no
+/// form of its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_exit(x: u64) -> u64 {
+    let (kind, pc) = runtime::exit_kind::unpack(x);
+    u64::from(kind) << 32 | u64::from(pc)
+}
+
+/// The number of an exit kind the driver tells apart, by the driver's own index: 0 EXIT_RET,
+/// 1 EXIT_NEXT, 2 EXIT_JUMP, 3 EXIT_GAP, 4 EXIT_GUARD.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_exit_kind(which: u32) -> u32 {
+    use runtime::exit_kind as k;
+    match which {
+        0 => k::EXIT_RET,
+        1 => k::EXIT_NEXT,
+        2 => k::EXIT_JUMP,
+        3 => k::EXIT_GAP,
+        4 => k::EXIT_GUARD,
+        _ => panic!("tcx_exit_kind {which}"),
     }
 }
 

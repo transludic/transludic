@@ -377,7 +377,7 @@ pub(crate) fn begin(
 }
 
 impl Case {
-    /// The compiled run returned `x` (kind << 32 | pc); `c`: its end, after the interpreter
+    /// The compiled run returned `x` (runtime exit_kind.rs `pack`'s form); `c`: its end, after the interpreter
     /// carried on where the test has it do so, the interpreter having stepped `called`
     /// instructions for it (its callees); `i`: the interpreter's end from the same start, which
     /// a wasm run must reach too, in the flags of `mask`; `steps`: the instructions the
@@ -386,10 +386,9 @@ impl Case {
         let Some((dir, head, mem)) = self.0 else {
             return;
         };
+        let (kind, pc) = runtime::exit_kind::unpack(x);
         let line = format!(
-            "{head}, \"x\": [{}, {}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"steps\": {steps}, \"beyond\": {}}}\n",
-            x >> 32,
-            x as u32,
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
             beyond(mem),

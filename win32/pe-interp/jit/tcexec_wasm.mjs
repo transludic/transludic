@@ -216,7 +216,7 @@ function instantiate(load) {
     new DataView(r.memory.buffer).setUint32(at(name), f, true);
   }
   // The runtime's own layout, where the stubs have the build host's.
-  const layout = ['tcir_xmm_off', 'tcir_fpu_cw_off', 'tcir_mmx_off', 'tcir_mmx_stride', 'tcir_depth_off'];
+  const layout = ['tcir_xmm_off', 'tcir_fpu_cw_off', 'tcir_mmx_off', 'tcir_mmx_stride'];
   layout.forEach((name, k) => {
     new DataView(r.memory.buffer).setBigInt64(at(name), r.X.tcx_layout(k), true);
   });
@@ -265,7 +265,14 @@ function page(name) {
   return p;
 }
 
-const EXIT = { NEXT: 0, JUMP: 1, RET: 4, GAP: 9, GUARD: 11 };
+// The exit kinds and a result's decode are the runner's runtime's (runtime exit_kind.rs, by
+// tcx_exit_kind and tcx_exit): no number or form of them is written here.
+const EXIT = Object.fromEntries(['RET', 'NEXT', 'JUMP', 'GAP', 'GUARD'].map((name, k) => [name, probe.X.tcx_exit_kind(k) >>> 0]));
+/// A compiled function's result `x` (a BigInt of 64 bits): [its kind, its pc].
+function exitOf(X, x) {
+  const d = BigInt.asUintN(64, X.tcx_exit(x));
+  return [Number(d >> 32n), Number(d & 0xffffffffn)];
+}
 // The deusex-web issues of PLATFORM's entries.
 const ISSUE_FSCALE_NAN = 2989;
 const ISSUE_LIBM = 2711;
@@ -458,11 +465,13 @@ function runCase(m, c) {
   if (typeof t !== 'function') return { fail: [`the modules have no ${c.sym}`] };
 
   let x;
+  let kind;
   let pc;
+  let exitPc;
   try {
     x = BigInt.asUintN(64, t(m.st, m.mem, c.e));
-    const kind = Number(x >> 32n);
-    pc = Number(x & 0xffffffffn);
+    [kind, pc] = exitOf(X, x);
+    exitPc = pc;
     if (kind === EXIT.RET) {
       // Returned.
     } else if ((kind === EXIT.NEXT || kind === EXIT.JUMP) && c.leaves) {
@@ -496,7 +505,6 @@ function runCase(m, c) {
     if (spins !== c.spin) fail.push(`${spins} tcir_spin calls, want ${c.spin}`);
   }
   const called = X.tcx_steps(0);
-  const kind = Number(x >> 32n);
   if (c.count !== null && (kind === EXIT.RET || kind === EXIT.GUARD)) {
     const [inline, helper] = [dv.getBigUint64(m.state.tcir_count, true), dv.getBigUint64(m.state.tcir_count + 8, true)];
     if (inline + helper + called !== BigInt(c.steps) || helper !== BigInt(c.count)) {
@@ -516,7 +524,7 @@ function runCase(m, c) {
     state.push(`(this build's interpreter ${same ? 'ends the same way' : 'ends another way'}; of PLATFORM's instructions it stepped ${stepped(ops).join(', ') || 'none'}: not a difference PLATFORM lists)`);
   }
   fail.push(...state);
-  if (Number(x >> 32n) !== c.x[0] || Number(x & 0xffffffffn) !== c.x[1]) apart.push(`exit ${x.toString(16)}, the build host's (${c.x[0]}, ${c.x[1].toString(16)})`);
+  if (kind !== c.x[0] || exitPc !== c.x[1]) apart.push(`exit ${x.toString(16)}, the build host's (${c.x[0]}, ${c.x[1].toString(16)})`);
   if (BigInt(c.called) !== called) apart.push(`${called} interpreter steps in callees, the build host's ${c.called}`);
   return { fail, apart };
 }
