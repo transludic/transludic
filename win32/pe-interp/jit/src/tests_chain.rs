@@ -399,7 +399,7 @@ fn chain_call_ret_jump() {
         (r.flow, r.at, r.last, r.frame),
         ((RET, DONE), at(2) + 5, at(2), 0)
     );
-    assert_eq!(r.open, []);
+    assert!(r.open.is_empty());
     assert_eq!([at(1), K, at(2)].map(|h| r.runs(h)), [1, 1, 1]);
     // call; add, ret; jmp, add, jmp; add, ret.
     assert_eq!(r.instrs, 8);
@@ -1585,6 +1585,7 @@ fn chain_retire_and_flush() {
     let mut ctx = context(&p);
     install(&ctx, &p);
     let mut go = |j: &mut Jit| {
+        assert!(j.links.is_some(), "chaining is off");
         for _ in 0..1000 {
             enter(&mut ctx, 3);
             let g = runtime::code_epoch::get();

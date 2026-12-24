@@ -681,6 +681,69 @@ thread_local! {
     static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Who holds the turn, for assertions (`owns_turn`): kept in debug and test builds only, and
+/// nothing at all in a release build.
+///
+/// OWN can't answer it. It follows `acquire` and `release`, which is the whole story in
+/// parallel mode, but in turn mode the first thread holds the turn from the start without
+/// taking it, and deterministic turns go round by ticket (`pass_turn`, `thread_body`) without
+/// either. And a `blocking` closure that hands nothing over (no other thread; deterministic
+/// turns, where it runs before the turn goes round) still runs where the turn may be gone.
+mod owner {
+    #[cfg(any(debug_assertions, test))]
+    thread_local! {
+        /// This thread holds the turn (the lock) now, in either mode.
+        static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The `blocking` closures this thread is inside.
+        static CLOSURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The turn (the lock) was taken, or was let go.
+    #[inline(always)]
+    pub(super) fn set(_held: bool) {
+        #[cfg(any(debug_assertions, test))]
+        HELD.set(_held);
+    }
+
+    /// `f`, a closure `blocking` runs.
+    #[inline(always)]
+    pub(super) fn closure<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(any(debug_assertions, test))]
+        {
+            // Counted down on a panic's way out too (tests catch them).
+            struct Inside;
+            impl Drop for Inside {
+                fn drop(&mut self) {
+                    CLOSURES.set(CLOSURES.get().saturating_sub(1));
+                }
+            }
+            CLOSURES.set(CLOSURES.get().saturating_add(1));
+            let _inside = Inside;
+            f()
+        }
+        #[cfg(not(any(debug_assertions, test)))]
+        f()
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(super) fn held() -> bool {
+        HELD.get() && CLOSURES.get() == 0
+    }
+}
+
+/// Whether this is a guest thread that holds the turn now (in parallel mode: the winapi
+/// lock), so that it may touch what the turn guards. False on a host thread of winapi's own
+/// (the dsound mixer, a d3d9 command thread: they never hold it), on a guest thread while it
+/// has handed the turn over or, in parallel mode, runs the program's code, and anywhere inside
+/// a `blocking` closure, whether or not that call handed the turn over.
+///
+/// For assertions: it exists in debug and test builds only (`cfg(any(debug_assertions,
+/// test))`, as its marks do), so a caller is under the same cfg or in a test.
+#[cfg(any(debug_assertions, test))]
+pub fn owns_turn() -> bool {
+    GUEST.get() && owner::held()
+}
+
 /// Parallel mode: winapi state reached by a guest thread without the lock (an entry into
 /// winapi that bypasses the builtins' wrappers). Logged the first few times per `what`, with
 /// where from, then counted (THESEUS_THREAD_STATS).
@@ -727,6 +790,10 @@ fn check_held_report(what: &'static str) {
 /// Install the parallel mode's guest hooks (at load, before any guest code runs).
 pub fn install() {
     GUEST.set(true);
+    if !parallel() {
+        // The first thread holds the turn from the start, with no `acquire`.
+        owner::set(true);
+    }
     if parallel() && DEPTH.get() == 0 {
         // The first thread is in winapi (loading, then starting the program) until its entry
         // point runs: it holds the lock until then.
@@ -741,10 +808,10 @@ pub fn install() {
     }
 }
 
-/// A loop head of guest code while some thread is suspended (runtime::loop_barrier): a thread
-/// running guest code without the lock takes it and lets it go, and `acquire` holds it there
-/// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
-/// the turn already, where the same check stops them.)
+/// A loop head of guest code while some thread is suspended by another (runtime::loop_barrier):
+/// a thread running guest code without the lock takes it and lets it go, and `acquire` holds it
+/// there while it is suspended, as at a winapi call. (In turn mode the other threads are waiting
+/// for the turn already, where the same check stops them.)
 fn safepoint() {
     // Only a suspended thread stops: the others check their own count, with no lock, and run
     // on (issue 2199: every loop head of every thread took the lock while CRI's ADX thread in
@@ -889,10 +956,12 @@ fn wait_ticket(t: u64) {
         parked::wait(&parked::TURN_SEQ, seen);
         turn = TURN.lock().unwrap();
     }
+    owner::set(true);
 }
 
 /// Deterministic turns: queue behind the others, then hand the turn to the next in line.
 fn pass_turn() {
+    owner::set(false);
     let t = {
         let mut turn = TURN.lock().unwrap();
         let t = turn.take();
@@ -934,6 +1003,7 @@ fn acquire() {
         ACQUIRING.set(false);
         if !suspended {
             OWN.set(true);
+            owner::set(true);
             // Running again (trace::LastCall::state): acquire_turn notes it in turn mode, the
             // lock doesn't in parallel mode, and a stall report then showed every thread
             // "blocked" since its first wait.
@@ -991,6 +1061,7 @@ pub fn hold_suspended() {
 
 fn release() {
     OWN.set(false);
+    owner::set(false);
     runtime::note_yield(); // the others may run (and write guest memory) until acquire
     if parallel() {
         lock_stats::let_go();
@@ -1061,6 +1132,8 @@ pub fn threaded() -> bool {
 /// deterministic turns `f` doesn't block: the virtual clock's sleeps return at once. It runs,
 /// then the turn goes round.)
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    // `f` is marked on every path (`owns_turn` is false inside it), in release builds nothing.
+    let f = || owner::closure(f);
     if !threaded() || !holding() {
         return f();
     }
@@ -1896,3 +1969,7 @@ mod gil_thread_waits_tests;
 #[cfg(test)]
 #[path = "gil_waitacct_tests.rs"]
 mod gil_waitacct_tests;
+
+#[cfg(test)]
+#[path = "gil_owns_turn_tests.rs"]
+mod gil_owns_turn_tests;

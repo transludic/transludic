@@ -283,7 +283,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 let addr = instr.ip_rel_memory_address();
                 self.state.consts.insert(full(dest), addr);
                 // An address of code taken RIP-relative: a callback, a thread procedure.
-                if self.traverse.module.code_memory().contains(&(addr as u32)) {
+                if self.traverse.module.is_code(addr as u32) {
+                    self.traverse.taken.name(addr as u32);
                     self.traverse.queue.add_candidate(addr as u32);
                 }
             }
@@ -363,7 +364,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         for i in 0..instr.op_count() {
             if instr.op_kind(i) == iced_x86::OpKind::Immediate32 {
                 let imm = instr.immediate32();
-                if self.traverse.module.code_memory().contains(&imm) {
+                if self.traverse.module.is_code(imm) {
                     log::info!("{ip} {instr}  ; {imm:x} looks like a code pointer");
                     assert!(!self.traverse.module.segment_addressed());
                     self.traverse.queue.add_candidate(imm);
@@ -412,6 +413,23 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.pass_state(ip.to_addr());
                 break;
             }
+            if self.traverse.stop_at(ip.to_addr()) {
+                // A jump table starts here (tables.rs): the block ends before it, and
+                // padding alone is no block.
+                if instrs
+                    .iter()
+                    .all(|i: &Instr| super::tables::is_padding(&i.iced))
+                {
+                    anyhow::bail!("a jump table starts at {:08x}", ip.to_addr());
+                }
+                let last = instrs.last().map(|i| i.iced.to_string());
+                log::info!(
+                    "block {block_ip} ends at jump table {:08x} after {}",
+                    ip.to_addr(),
+                    last.unwrap_or_default()
+                );
+                break;
+            }
             Self::check_empty(&data[decoder.position()..])?;
 
             let instr = decoder.decode();
@@ -425,7 +443,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             if self.is64() {
                 self.track64(&instr);
             }
-            if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory()) {
+            if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory())
+                .filter(|&end| self.traverse.module.is_code(end))
+            {
                 self.code_leas.push(end);
             }
             if instr.mnemonic() == iced_x86::Mnemonic::Jmp
@@ -570,7 +590,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     anyhow::bail!("jmp to invalid address");
                 }
                 let target = self.traverse.mem.read::<u32>(addr);
-                if self.traverse.module.code_memory().contains(&target) {
+                if self.traverse.module.is_code(target) {
+                    self.traverse.taken.store(addr, target);
                     self.traverse.queue.add_candidate(target);
                 }
                 log::warn!("{ip} {instr}  ; indirect via memory");

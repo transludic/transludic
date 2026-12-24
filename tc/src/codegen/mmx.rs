@@ -256,7 +256,10 @@ impl<'a> CodeGen<'a> {
                 self.line(self.set_op(instr, 0, format!("{func}({args}) as u{size}")));
             }
 
-            Emms => {
+            // femms (0f 0e, AMD 3DNow!): emms, but for leaving the registers' contents undefined.
+            // Our cpuid reports no 3DNow! (runtime ops/misc.rs cpuid), so only code that doesn't
+            // ask reaches a femms; a CPU without 3DNow! raises #UD there (deusex-web issue 3026).
+            Emms | Femms => {
                 self.line("// no-op");
             }
 

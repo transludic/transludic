@@ -64,6 +64,9 @@ pub const GLOBALS: [&str; 5] = [
     "tcir_fpu_cw_off",
 ];
 
+/// The runtime's call of a builtin by its address.
+const BUILTIN_AT: &str = "tcir_long_builtin_at";
+
 impl<'a> Emit<'a> {
     fn new(f: &'a Func, m: &'a mut Shared, native: bool) -> Self {
         Emit {
@@ -840,11 +843,8 @@ define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold 
                     Callee::BuiltinAt(addr) => {
                         self.m
                             .decls
-                            .insert("declare i32 @tcir_long_builtin_at(ptr, i32, i32)".to_string());
-                        (
-                            format!("@tcir_long_builtin_at(ptr %st, i32 {next}, i32 {addr})"),
-                            0,
-                        )
+                            .insert(format!("declare i32 @{BUILTIN_AT}(ptr, i32, i32)"));
+                        (format!("@{BUILTIN_AT}(ptr %st, i32 {next}, i32 {addr})"), 0)
                     }
                     Callee::Builtin(sym) => {
                         self.m.decls.insert(format!("declare i32 @{sym}(ptr, i32)"));

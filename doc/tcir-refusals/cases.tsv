@@ -1,0 +1,69 @@
+# The cases of tests_tcexec_refused_cases.rs, and which analysis refuses (or guesses about) which of their
+# functions: case, function (0 is the one entered), analysis, reason. tc's test
+# refused_functions_run_as_on_the_cpu checks it; TC_REFUSED_BLESS=1 rewrites it. The lines of the calling
+# convention analysis come from refusals.py --bless-facts.
+esp_from_memory	0	calling convention	saved register or ESP read back from memory that may have changed
+esp_from_memory	1	calling convention	saved register or ESP read back from memory that may have changed
+esp_from_memory	1	return flags	returned
+esp_moved_by_a_helper	1	calling convention	ESP moved by a value (alloca)
+esp_pointer_call_to_either	0	calling convention	call through a pointer
+esp_pointer_call_to_either	1	return flags	returned
+esp_pointer_call_to_either	2	return flags	returned
+esp_return_address_popped	0	calling convention	computed jump
+esp_return_address_popped	0	return flags	callee-flags
+esp_return_address_popped	1	calling convention	computed jump
+esp_return_address_popped	1	return flags	computed jump
+regs_callee_calls	2	return flags	returned
+regs_callee_uses_mmx	1	return flags	returned
+regs_paths_clear_different_arguments	0	calling convention	returns pop different amounts
+regs_paths_clear_different_arguments	1	calling convention	returns pop different amounts
+ret_address_read	0	return flags	returned
+ret_address_read	1	return flags	returned
+ret_past_the_caller	0	calling convention	paths disagree
+ret_past_the_caller	1	calling convention	paths disagree
+ret_past_the_caller	2	calling convention	paths disagree
+ret_to_a_pushed_address	0	calling convention	returns to another address
+ret_to_a_pushed_address	0	return flags	callee-flags
+ret_to_a_pushed_address	1	calling convention	returns to another address
+ret_to_a_pushed_address	1	return flags	returns to another address
+round_after_a_jump_through_a_register	0	return flags	returned
+round_after_a_jump_through_a_register	1	return flags	callee-flags
+round_after_a_jump_through_a_register	2	return flags	returned
+round_set_by_a_callee	0	return flags	returned
+round_set_by_a_callee	1	return flags	returned
+round_set_through_a_pointer	0	return flags	returned
+round_set_through_a_pointer	1	return flags	returned
+x87_argument_in_st0	0	return flags	returned
+x87_argument_in_st0	1	return flags	returned
+x87_callee_examines_st0	1	return flags	returned
+x87_callee_pops	0	return flags	returned
+x87_callee_pops	1	return flags	returned
+x87_compare_through_a_call	1	return flags	returned
+x87_kept_over_a_call	0	return flags	returned
+x87_kept_over_a_call	1	return flags	returned
+x87_kept_over_a_computed_jump	0	calling convention	computed jump
+x87_kept_over_a_computed_jump	1	return flags	returned
+x87_kept_over_a_computed_jump	2	return flags	returned
+x87_own_value_after_a_pointer_call	0	return flags	returned
+x87_own_value_after_a_pointer_call	1	return flags	returned
+x87_pointer_call_with_a_result	0	return flags	returned
+x87_pointer_call_with_a_result	1	return flags	returned
+x87_pointer_call_without_a_result	0	return flags	returned
+x87_pointer_call_without_a_result	1	return flags	returned
+x87_push_in_range_only	0	return flags	returned
+x87_pushes_in_a_loop	0	return flags	returned
+x87_reads_the_callers_value	0	return flags	returned
+x87_reads_the_callers_value	1	return flags	returned
+x87_recursion	0	return flags	returned
+x87_recursion	1	return flags	returned
+x87_result_used_later	0	return flags	returned
+x87_result_used_later	1	return flags	returned
+x87_tail_jump_with_a_value	0	return flags	returned
+x87_tail_jump_with_a_value	1	return flags	returned
+x87_two_pointer_results	0	return flags	returned
+x87_two_pointer_results	1	return flags	returned
+x87_two_pointer_results	2	return flags	returned
+x87_two_results	0	return flags	returned
+x87_two_results	1	return flags	returned
+x87_two_results_through_a_pointer	0	return flags	returned
+x87_two_results_through_a_pointer	1	return flags	returned

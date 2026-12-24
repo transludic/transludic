@@ -5,13 +5,35 @@
 //! compares the depth with `max_depth()` on entry (see Context::depth and tc's gen_wrapper);
 //! `request` sets the bound to 0 from outside the program's thread (natively a host thread, on
 //! the web the page through shared memory), so the program's next call unwinds to the
-//! trampoline, which restores the bound and runs the handler before continuing. Code that makes
-//! no calls isn't interrupted.
+//! trampoline, which restores the bound and runs the handler before continuing. A builtin called
+//! through a pointer (Context::run_builtin) runs the handler itself and unwinds nothing. Code
+//! that makes no calls isn't interrupted.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::Context;
+
+/// The value of a word another thread may write, for code that reads it all the time (a call, a
+/// loop head, an x87 operation): a relaxed load.
+///
+/// On wasm a plain load, which reads an aligned word whole there too: wasm has no relaxed atomic,
+/// and Safari compiles its atomic load as an atomic add of 0. Nothing else is synchronized by any
+/// of these words. Volatile, so that LLVM keeps the load where it is written; but Safari may still
+/// move a plain load out of a loop that neither stores nor calls, so each use says why that does
+/// no harm or can't happen. tc's IR reads them the same way (jit llvm.rs shared_load).
+macro_rules! polled {
+    ($word:expr) => {{
+        #[cfg(target_family = "wasm")]
+        // SAFETY: the word is a static atomic's, so valid and aligned; a race with a store gives
+        // the old or the new value.
+        let value = unsafe { $word.as_ptr().read_volatile() };
+        #[cfg(not(target_family = "wasm"))]
+        let value = $word.load(std::sync::atomic::Ordering::Relaxed);
+        value
+    }};
+}
+pub(crate) use polled;
 
 /// The current bound on nested translated calls: the configured one (`LIMIT`), or 0 while an
 /// interrupt is requested.
@@ -23,17 +45,47 @@ static HANDLER: OnceLock<fn(&mut Context)> = OnceLock::new();
 /// The bound translated calls compare their depth with (read at every call).
 #[inline(always)]
 pub fn max_depth() -> u32 {
-    // On the web the page writes it: a plain load of shared memory (an atomic load is a
-    // stronger, costlier instruction on some engines, and nothing else is synchronized by it).
-    #[cfg(target_family = "wasm")]
-    return unsafe { MAX_DEPTH.as_ptr().read_volatile() };
-    #[cfg(not(target_family = "wasm"))]
-    MAX_DEPTH.load(Ordering::Relaxed)
+    // Read before a call. Read once for a loop whose calls were all inlined, it would only make
+    // an interrupt wait for the loop's end.
+    polled!(MAX_DEPTH)
 }
 
 pub fn set_max_depth(limit: u32) {
     LIMIT.store(limit, Ordering::Relaxed);
     MAX_DEPTH.store(limit, Ordering::Relaxed);
+}
+
+/// The largest frame of the program's translated functions, in what the target's calls nest
+/// on: on the web, a function's locals and parameters. Each module's build measures its own
+/// (tc's build.rs: tcir_build.rs `frame`) and its init notes it here; 0 while no module did
+/// (Rust mode, and native builds, which measure none yet). winapi's program::max_call_depth
+/// turns the largest into the bound on nested calls (issue 3001: the web's fixed bound let a
+/// function with 441 locals overflow a Safari worker's stack 50 levels deep).
+static FRAME: AtomicU32 = AtomicU32::new(0);
+
+/// What a module's build measured: its `TCIR_FRAME`, a decimal number (0 for a module whose
+/// build measured none). Anything else there is a broken build: a panic, at compile time where
+/// the generated code evaluates it.
+pub const fn frame_of(measured: Option<&str>) -> u32 {
+    let Some(s) = measured else { return 0 };
+    let (s, mut n, mut i) = (s.as_bytes(), 0u32, 0);
+    assert!(!s.is_empty(), "TCIR_FRAME is empty");
+    while i < s.len() {
+        assert!(s[i].is_ascii_digit(), "TCIR_FRAME isn't a number");
+        n = n.saturating_mul(10).saturating_add((s[i] - b'0') as u32);
+        i += 1;
+    }
+    n
+}
+
+/// Generated init of a module: its largest frame (see FRAME).
+pub fn note_frame(frame: u32) {
+    FRAME.fetch_max(frame, Ordering::Relaxed);
+}
+
+/// The largest frame the modules loaded so far noted (see FRAME).
+pub fn frame() -> u32 {
+    FRAME.load(Ordering::Relaxed)
 }
 
 /// What runs on an interrupt (winapi: due timer callbacks).
@@ -61,9 +113,14 @@ pub(crate) fn take_after_return() -> bool {
     AFTER_RETURN.load(Ordering::Relaxed) && AFTER_RETURN.swap(false, Ordering::Relaxed)
 }
 
-static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A deferred request is waiting for the trampoline (`request_after_return`). tc's compiled
+/// code reads it by name where a chunk of a split function is about to jump into a sibling
+/// chunk (theseus-jit llvm_chunk.rs): while it is set the chunk returns to the trampoline, as
+/// it does while an interrupt is requested.
+#[unsafe(export_name = "tcir_after_return")]
+pub static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// At the trampoline: serve a pending interrupt.
+/// At the trampoline, or before a builtin (Context::run_builtin): serve a pending interrupt.
 #[inline]
 pub fn serve(ctx: &mut Context) {
     if max_depth() != 0 {
@@ -221,7 +278,8 @@ pub fn set_atomic_locked(on: bool) {
 
 #[inline(always)]
 pub fn atomic_locked() -> bool {
-    ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+    // Fixed while guest code runs: a loop may as well read it once.
+    polled!(ATOMIC_LOCKED)
 }
 
 /// Translated modules whose lock-prefixed instructions (and xchg with memory) are atomic: tc
@@ -276,8 +334,11 @@ pub fn plain_lock_modules() -> Vec<&'static str> {
 }
 
 /// Requests for threads running guest code to stop at their next safepoint (a loop head of
-/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
-/// threads here. 0, the common case, costs each loop head one load.
+/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts here the
+/// threads another one suspended, which may be running (not one asleep in its own SuspendThread:
+/// Thread::suspend_more). 0, the common case, costs each loop head one load. tc's IR loads it
+/// directly (`tcir_safepoint_requests`, jit ir::Op::Barrier), as it does `tcir_max_depth`.
+#[unsafe(export_name = "tcir_safepoint_requests")]
 pub static SAFEPOINT_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 static SAFEPOINT_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -296,14 +357,16 @@ pub fn set_safepoint_hook(f: fn()) {
 #[inline(always)]
 pub fn loop_barrier() {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    if SAFEPOINT_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+    // The loop must read this each time round. The call below is in the loop and may write
+    // anything, so the load stays there (checked in the built module, web/wasm_requests.py).
+    if polled!(SAFEPOINT_REQUESTS) != 0 {
         safepoint();
     }
 }
 
 #[cold]
 #[inline(never)]
-fn safepoint() {
+pub(crate) fn safepoint() {
     if let Some(f) = SAFEPOINT_HOOK.get() {
         f();
         crate::code_epoch::bump(crate::code_epoch::Site::Turn);
@@ -334,6 +397,41 @@ pub fn input_matched() {
 /// The frame of the first pixel match, if any.
 pub fn input_match_frame() -> Option<u64> {
     Some(INPUT_MATCH.load(Ordering::Relaxed)).filter(|&f| f != 0)
+}
+
+#[cfg(test)]
+mod frame_note_tests {
+    use super::*;
+
+    /// A module's build writes its largest frame as a decimal number; a module without one
+    /// (Rust mode) measured none.
+    #[test]
+    fn frame_of_reads_the_builds_number() {
+        assert_eq!(frame_of(Some("441")), 441);
+        assert_eq!(frame_of(Some("0")), 0);
+        assert_eq!(frame_of(None), 0);
+        assert_eq!(frame_of(Some("99999999999999999999")), u32::MAX);
+    }
+
+    /// Anything but a number there is a broken build, never "none measured".
+    #[test]
+    fn frame_of_refuses_what_isnt_a_number() {
+        for bad in ["", "12x", " 12", "-1"] {
+            let r = std::panic::catch_unwind(|| frame_of(Some(bad)));
+            assert!(r.is_err(), "{bad:?}");
+        }
+    }
+
+    /// The program's frame is the largest any of its modules noted, whatever their order.
+    /// (Process-wide: nothing else in these tests notes a frame.)
+    #[test]
+    fn the_largest_module_frame_stands() {
+        note_frame(153);
+        note_frame(441);
+        note_frame(0);
+        note_frame(80);
+        assert_eq!(frame(), 441);
+    }
 }
 
 #[cfg(test)]

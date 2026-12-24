@@ -470,6 +470,10 @@ def tc_binary():
 # ---------------------------------------------------------------------------------------------
 # translate
 
+# What a recipe is translated for: the wasm stage, build-wasm.sh, is the only thing built from it.
+TARGET = ["--target", "wasm"]
+
+
 def workspace_manifest(out_rel, members, packages):
     """A workspace of the program's own at out/<id>/Cargo.toml: the root manifest's
     [workspace.dependencies] with paths made relative to it, and its profiles."""
@@ -537,10 +541,11 @@ def stage_translate(r, work):
             entries = ["--entry-points-file", ef]
         crate = f"{prefix}_exe"
         log = os.path.join(work, "tc.log")
-        print(f"$ tc --exe {t['exe']} --out {out_rel}/exe {' '.join(t.get('flags', []))} (log: {log})", flush=True)
+        flags = TARGET + t.get("flags", [])
+        print(f"$ tc --exe {t['exe']} --out {out_rel}/exe {' '.join(flags)} (log: {log})", flush=True)
         with open(log, "w") as f:
             rc = subprocess.run([tc, "--exe", exe, "--out", os.path.join(out_rel, "exe"), "--no-rustfmt"]
-                                + t.get("flags", []) + entries, cwd=REPO, env=tc_env, stdout=f, stderr=subprocess.STDOUT).returncode
+                                + flags + entries, cwd=REPO, env=tc_env, stdout=f, stderr=subprocess.STDOUT).returncode
         if rc != 0:
             die(f"tc failed (exit {rc}): see {log}")
         for line in open(log):
@@ -570,7 +575,7 @@ def stage_translate(r, work):
     else:
         layout = layout_for(r, work)
         env = dict(tc_env, OWN_WORKSPACE="1", TC=tc, TC_LOGS=work, HAVE=os.path.join(work, "winapi_have.txt"))
-        run(["bash", os.path.join(CONVERT, "translate_program.sh"), layout, r["id"], prefix] + t.get("flags", []), env=env)
+        run(["bash", os.path.join(CONVERT, "translate_program.sh"), layout, r["id"], prefix] + TARGET + t.get("flags", []), env=env)
     # The gate verdict this translation was made under (wasm checks it).
     write(os.path.join(out, GATE_STAMP), gate_inputs(r, work) + "\n")
     print(f"program crate: {out_rel}/prog ({prog})")

@@ -61,7 +61,6 @@ fn changed_arguments(name: &str, stdcall: bool, calls: usize) {
         &root,
         &[(WRAP, &wrapper), (INNER, &child)].into(),
         &|pc| Some(format!("tcc_{pc:x}")),
-        false,
         &Default::default(),
     )
     .0;
@@ -71,14 +70,17 @@ fn changed_arguments(name: &str, stdcall: bool, calls: usize) {
     }
     // The callee runs in the interpreter, as in tc_inline_stack_arguments.
     let stubs = stubs(&[INNER].into())
-        + r#"
-define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
+        + &format!(
+            r#"
+define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {{
   %ret = call i32 @tcc_1400(ptr %st, i32 %pc)
   %wide = zext i32 %ret to i64
-  %r = or i64 %wide, 17179869184
+  %r = or i64 %wide, {}
   ret i64 %r
-}
-"#;
+}}
+"#,
+            (crate::ir::EXIT_RET as u64) << 32
+        );
     let Some(m) = load(&ll, &stubs, name, &[CODE]) else {
         return;
     };

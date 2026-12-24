@@ -184,6 +184,7 @@ fn load_pe(
     mem.reserve("exe header".into(), image_base, 0x1000);
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
+    let mut data_sections = Vec::new();
     let mut writable = Vec::new();
     for (sec, file_range) in f.sections.iter().zip(file_ranges) {
         let addr = image_base + sec.VirtualAddress;
@@ -211,6 +212,8 @@ fn load_pe(
                     range.end = range.end.max(addr + sec.SizeOfRawData);
                 }
             }
+        } else {
+            data_sections.push(addr..addr + size);
         }
     }
 
@@ -263,6 +266,11 @@ fn load_pe(
     func_starts.sort();
     func_starts.dedup();
     let code = code_range.clone().unwrap();
+    // The code range spans every section with the CODE or EXECUTE flag, and with them the
+    // data sections between two of them: a pointer into one of those is no code pointer, and
+    // one stored there is stored in data (Module::is_code, issue 2997).
+    data_sections.retain(|r| code.contains(&r.start));
+    let is_code = |a: u32| code.contains(&a) && !data_sections.iter().any(|r| r.contains(&a));
 
     // Exported functions are entry points (a DLL is mostly reached through them).
     let mut exports = Vec::new();
@@ -290,6 +298,15 @@ fn load_pe(
             }
         }
     }
+    // The relocation directory itself holds page addresses and 16-bit offsets, no pointers:
+    // --scan-memory passes over it (a padding entry and the next block's page address read as
+    // an address in the image one byte in).
+    let reloc_dir = f
+        .get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::BASERELOC)
+        .map_or(0..0, |dir| {
+            let addr = image_base.wrapping_add(dir.VirtualAddress);
+            addr..addr.wrapping_add(dir.Size)
+        });
     // Every absolute pointer the image contains is listed in its relocations; the ones that
     // land in code are likely function pointers (vtables, callbacks, function tables).
     let mut relocated = Vec::new();
@@ -309,15 +326,28 @@ fn load_pe(
         }
     }
     relocated.sort();
+    relocated.dedup();
+    // Three or more relocated dwords in a row in the code are a table of pointers, an MSVC
+    // switch's for one: a pointer into the table is no code pointer (WindowsModule::
+    // pointer_tables). The table's own entries are classified as before, as stored in code.
+    // A 64-bit image's relocated pointers are 8 bytes each: left alone.
+    let pointer_tables = if f.bits == 32 {
+        crate::pointer_runs(&relocated, &is_code)
+    } else {
+        Vec::new()
+    };
+    let points_to_code = |v: u32| is_code(v) && !crate::in_ranges(&pointer_tables, v);
     let is_relocated = |at: u32| relocated.binary_search(&at).is_ok();
     let mut reloc_pointers = Vec::new();
     let mut reloc_entries = Vec::new();
+    let mut reloc_code = Vec::new();
     for &at in &relocated {
         let v = mem.read::<u32>(at);
-        if !code.contains(&v) {
+        if !points_to_code(v) {
             continue;
         }
-        if !code.contains(&at) {
+        reloc_code.push((at, v));
+        if !is_code(at) {
             // Stored in data (vtables, initializer and callback tables): an exact code address.
             reloc_entries.push(v);
             continue;
@@ -341,7 +371,7 @@ fn load_pe(
             || (branch(byte(3), byte(2)) && byte(2) & 7 == 4);
         if table {
             let mut entry = v;
-            while is_relocated(entry) && code.contains(&mem.read::<u32>(entry)) {
+            while is_relocated(entry) && points_to_code(mem.read::<u32>(entry)) {
                 reloc_entries.push(mem.read::<u32>(entry));
                 entry = entry.wrapping_add(4);
             }
@@ -353,18 +383,26 @@ fn load_pe(
     reloc_pointers.dedup();
     reloc_entries.sort();
     reloc_entries.dedup();
+    reloc_code.sort();
+    reloc_code.dedup();
 
     Ok(WindowsModule {
         imports,
         image_base,
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
         code_memory: code_range.unwrap(),
+        data_in_code: data_sections,
+        pointer_tables,
+        reloc_dir,
+        // The loader maps one page for them ("exe header" above).
+        headers: image_base..image_base + f.opt_header.SizeOfHeaders.min(0x1000),
         resources,
         vtables: Default::default(),
         dynamic_exports: Default::default(),
         exports,
         reloc_pointers,
         reloc_entries,
+        reloc_code,
         export_names,
         export_ordinals,
         image_size: f.opt_header.SizeOfImage,
@@ -530,10 +568,12 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     // same exclusions as for PE relocations, see load_pe).
     let mut reloc_pointers = Vec::new();
     let mut reloc_entries = Vec::new();
+    let mut reloc_code = Vec::new();
     for (at, v, _) in le.pointer_fixups(&bases) {
         if !in_code(v) {
             continue;
         }
+        reloc_code.push((at, v));
         if !in_code(at) {
             reloc_entries.push(v);
             continue;
@@ -556,6 +596,8 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     reloc_pointers.dedup();
     reloc_entries.sort();
     reloc_entries.dedup();
+    reloc_code.sort();
+    reloc_code.dedup();
 
     let image_base = bases.iter().copied().min().unwrap_or(0);
     let image_end = (0..le.objects.len())
@@ -576,6 +618,7 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
         code_memory: code,
         reloc_pointers,
         reloc_entries,
+        reloc_code,
         image_size: image_end - image_base,
         flat_dos: true,
         initial_esp: stack_base.wrapping_add(le.stack.1),
@@ -585,8 +628,16 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
 }
 
 #[cfg(test)]
+#[path = "exe_tests_code_sections.rs"]
+mod tests_code_sections;
+
+#[cfg(test)]
 #[path = "exe_tests_le.rs"]
 mod tests_le;
+
+#[cfg(test)]
+#[path = "exe_tests_pointer_tables.rs"]
+mod tests_pointer_tables;
 
 #[cfg(test)]
 #[path = "exe_tests_load.rs"]
@@ -595,3 +646,7 @@ mod tests_load;
 #[cfg(test)]
 #[path = "exe_tests_pe.rs"]
 mod tests_pe;
+
+#[cfg(test)]
+#[path = "exe_tests_scan_headers.rs"]
+mod tests_scan_headers;

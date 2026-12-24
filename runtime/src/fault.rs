@@ -1,6 +1,7 @@
 //! Divide errors (#DE) raised by translated code (tc math.rs) and the interpreter: the platform
 //! layer delivers them to the program (a flat DOS program's DPMI 0203h exception handler, issue
-//! 1528), through a hook set at startup.
+//! 1528), through a hook set at startup. Invalid opcodes (#UD) have a hook of their own, further
+//! down.
 //!
 //! #DE is a fault (Intel SDM vol. 3A 6.15, "Interrupt 0—Divide Error Exception (#DE)": the
 //! saved CS:EIP point to the instruction that generated the exception, and no register has
@@ -61,6 +62,39 @@ impl Context {
     pub fn divide_error(&mut self, ip: u32, next: u32, zero: bool) -> Option<u32> {
         let hook = HOOK.get().copied().unwrap_or(default_divide_error);
         hook(self, ip, next, zero)
+    }
+}
+
+// ---- Invalid opcodes (#UD; deusex-web issues 2821, 2958).
+
+/// `(ctx, ip)` -> where execution resumes after an invalid opcode at `ip`: the first handler the
+/// platform's delivery calls, with ctx's registers and stack as that delivery left them. None
+/// when nothing delivers it: the caller then reports the instruction and stops, as before the
+/// hook existed.
+///
+/// #UD is a fault (Intel SDM vol. 3A 6.15, "Interrupt 6—Invalid Opcode Exception (#UD)": the
+/// saved CS:EIP point to the instruction that generated the exception, and the program state
+/// is unchanged), so the hook gets the instruction's own address. It is raised for bytes that
+/// are no instruction, for ud2, and for an SSE instruction on the processor a build without
+/// XMM registers shows (cpuid reports no SSE there: ops/misc.rs `cpuid`).
+pub type IllegalInstructionHook = fn(&mut Context, u32) -> Option<u32>;
+
+static UD_HOOK: OnceLock<IllegalInstructionHook> = OnceLock::new();
+
+/// Install the platform's delivery of invalid opcodes (once per process; later calls are
+/// ignored).
+pub fn set_illegal_instruction_hook(hook: IllegalInstructionHook) {
+    let _ = UD_HOOK.set(hook);
+}
+
+impl Context {
+    /// An invalid opcode at `ip` (see `IllegalInstructionHook`). Out of line: only faulting
+    /// instructions get here.
+    #[cold]
+    #[inline(never)]
+    pub fn illegal_instruction(&mut self, ip: u32) -> Option<u32> {
+        let hook = UD_HOOK.get().copied()?;
+        hook(self, ip)
     }
 }
 

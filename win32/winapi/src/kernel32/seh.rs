@@ -432,6 +432,25 @@ pub fn seh_divide_error(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Op
     Some(raise(ctx, EXCEPTION_INT_DIVIDE_BY_ZERO, 0, &[], ip, esp))
 }
 
+const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
+
+/// runtime's invalid-opcode hook (Context::illegal_instruction, deusex-web issue 2821): bytes
+/// that are no instruction (or ud2) raise EXCEPTION_ILLEGAL_INSTRUCTION through the handler
+/// chain, the record's ExceptionAddress and the CONTEXT's Eip the instruction itself (a fault),
+/// no parameters; the first handler runs next. A program probing for an instruction set inside
+/// a __try gets its handler, and one that jumped into data dies in its own unhandled-exception
+/// filter with this code, as on Windows.
+// provenance: wine-informed dlls/ntdll/unix/signal_i386.c segv_handler
+// Wine: TRAP_x86_PRIVINFLT -> EXCEPTION_ILLEGAL_INSTRUCTION, ExceptionAddress = EIP.
+pub fn seh_illegal_instruction(ctx: &mut Context, ip: u32) -> Option<u32> {
+    log::warn!(
+        "invalid opcode at {ip:#x} ({:02x?}): EXCEPTION_ILLEGAL_INSTRUCTION raised",
+        ctx.memory.read::<[u8; 8]>(ip)
+    );
+    let esp = ctx.cpu.regs.esp;
+    Some(raise(ctx, EXCEPTION_ILLEGAL_INSTRUCTION, 0, &[], ip, esp))
+}
+
 /// RaiseException (a raw builtin: it changes control flow through ctx.redirect). Called like
 /// any builtin, with a marker return address at [esp] and the real one in eip_context.
 pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
@@ -576,6 +595,14 @@ pub fn RtlUnwind(
 #[cfg(test)]
 #[path = "seh_divide_tests.rs"]
 mod tests_divide;
+
+#[cfg(test)]
+#[path = "seh_illegal_tests.rs"]
+mod tests_illegal;
+
+#[cfg(test)]
+#[path = "seh_refused_tests.rs"]
+mod tests_refused;
 
 #[cfg(test)]
 mod tests {

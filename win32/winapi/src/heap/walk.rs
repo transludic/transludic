@@ -14,7 +14,7 @@
 use runtime::Memory;
 
 use super::lfh::GROUP_SLOTS;
-use super::{BINNED, Heap, SLACK};
+use super::{BINNED, Core, SLACK};
 
 /// PROCESS_HEAP_REGION, PROCESS_HEAP_UNCOMMITTED_RANGE, PROCESS_HEAP_ENTRY_BUSY.
 pub const REGION: u16 = 0x1;
@@ -64,7 +64,7 @@ struct Seg {
     commit: u32,
 }
 
-impl Heap {
+impl Core {
     fn walk_seg(&self, k: usize) -> Option<Seg> {
         let r = self.segments.borrow().get(k)?.clone();
         let f = self.freelist.borrow();
@@ -75,10 +75,10 @@ impl Heap {
         };
         let blocks_end = first.wrapping_add(r.end.saturating_sub(first) & !SLACK);
         // The free node that ends the segment's blocks, if one does.
-        let i = f.nodes.partition_point(|n| n.addr < blocks_end);
-        let tail = i
-            .checked_sub(1)
-            .and_then(|j| f.nodes.get(j))
+        let tail = f
+            .nodes
+            .prev(f.nodes.lower_bound(blocks_end))
+            .and_then(|pos| f.nodes.get(pos))
             .filter(|n| n.addr >= first && n.addr.saturating_add(n.size) == blocks_end);
         let commit = match tail {
             Some(n) => {
@@ -103,8 +103,7 @@ impl Heap {
     /// None for a block in use.
     fn walk_free_step(&self, mem: &Memory, h: u32) -> Option<u32> {
         let f = self.freelist.borrow();
-        let i = f.nodes.partition_point(|n| n.addr < h);
-        if let Some(n) = f.nodes.get(i).filter(|n| n.addr == h) {
+        if let Some((_, n)) = f.nodes.starting_at(h) {
             return Some(n.size);
         }
         let header = mem.read::<u32>(h);

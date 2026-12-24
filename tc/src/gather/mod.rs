@@ -2,10 +2,28 @@
 
 mod block;
 mod constflow;
+mod continuations;
 mod coverage;
 mod ip;
 mod jump_table;
 mod report;
+mod steps;
+mod tables;
+mod taken;
+#[cfg(test)]
+mod tests_code_sections;
+#[cfg(test)]
+mod tests_continuations;
+#[cfg(test)]
+mod tests_jump_table;
+#[cfg(test)]
+mod tests_pointer_tables;
+#[cfg(test)]
+mod tests_scan_headers;
+#[cfg(test)]
+mod tests_steps;
+#[cfg(test)]
+mod tests_tables;
 mod unrolled;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -34,8 +52,8 @@ pub struct Gather {
 
 impl Gather {
     /// Returns the blocks, the report, the jump tables' targets, the addresses that must be
-    /// function entries (see Traverse::promote_immediates), and the indirect calls/jumps
-    /// constflow resolved.
+    /// function entries (see Traverse::promote_immediates), the indirect calls/jumps
+    /// constflow resolved, and the blocks whose address is taken (taken.rs).
     pub fn run(
         self,
         state: &mut State,
@@ -45,9 +63,35 @@ impl Gather {
         HashMap<u32, Vec<u32>>,
         Vec<u32>,
         HashMap<u32, u32>,
+        Vec<u32>,
     ) {
         let mut traverse = Traverse::new(state, &self);
-        traverse.run();
+        traverse.discover();
+        // Code that runs into a jump table ends there (tables.rs): when a block was decoded
+        // through a table's start, discovery runs again knowing where the tables start.
+        let mut pass = 1;
+        while let Some(stops) = traverse.tables_to_stop_at() {
+            pass += 1;
+            traverse = Traverse::new(state, &self);
+            if pass > tables::PASSES {
+                log::warn!(
+                    "jump tables: not settled after {} passes, code is not ended at them",
+                    tables::PASSES
+                );
+                traverse.discover();
+                break;
+            }
+            log::info!(
+                "jump tables: pass {pass}, code ends at {} table starts",
+                stops.len()
+            );
+            traverse.stops = stops;
+            traverse.discover();
+        }
+        traverse.warn_code_in_data_sections();
+        traverse.warn_code_in_pointer_tables();
+        traverse.report_coverage();
+        let taken = traverse.taken();
         let entries = std::mem::take(&mut traverse.imm_entries);
         let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
@@ -65,7 +109,7 @@ impl Gather {
             }
         }
         let blocks = traverse.blocks.into_iter().collect();
-        (blocks, report, jump_targets, entries, resolved)
+        (blocks, report, jump_targets, entries, resolved, taken)
     }
 }
 
@@ -132,6 +176,8 @@ struct Traverse<'a> {
     module: &'a Module,
     mem: &'a Memory,
     addr_info: &'a HashMap<u32, AddrInfo>,
+    /// tc IR mode: the instructions left to an interpreter step (State::ir_steps; steps.rs).
+    steps: Option<&'a crate::codegen::Steps>,
 
     /// Address of IAT entry => function it refers to.
     iat_refs: HashMap<u32, &'a Import>,
@@ -160,15 +206,23 @@ struct Traverse<'a> {
     table_refs: Vec<(u32, bool)>,
     /// Indirect call/jump address -> the code address constflow found it reaches.
     resolved_indirect: HashMap<u32, u32>,
+    /// Addresses found written down as values, not reached by a direct branch (taken.rs).
+    taken: taken::Taken,
+    /// Where this pass found a jump table to start, where it may not decode (the starts an
+    /// earlier pass found), and which of those ended a block or refused a start (tables.rs).
+    table_starts: HashSet<u32>,
+    stops: HashSet<u32>,
+    stops_used: HashSet<u32>,
 }
 
 impl<'a> Traverse<'a> {
-    fn new(state: &'a mut State, gather: &'a Gather) -> Traverse<'a> {
+    fn new(state: &'a State, gather: &'a Gather) -> Traverse<'a> {
         Traverse {
             gather,
             module: &state.module,
             mem: &state.mem,
             addr_info: &state.addr_info,
+            steps: state.ir_steps.as_ref(),
 
             iat_refs: Default::default(),
             queue: IPQueue::default(),
@@ -183,10 +237,15 @@ impl<'a> Traverse<'a> {
             imm_entries: Vec::new(),
             table_refs: Vec::new(),
             resolved_indirect: HashMap::new(),
+            taken: Default::default(),
+            table_starts: HashSet::new(),
+            stops: HashSet::new(),
+            stops_used: HashSet::new(),
         }
     }
 
-    fn run(&mut self) {
+    /// Find the blocks: one pass of discovery.
+    fn discover(&mut self) {
         if let Module::Windows(module) = self.module {
             for import in &module.imports {
                 if import.module {
@@ -271,10 +330,8 @@ impl<'a> Traverse<'a> {
         if self.gather.scan_immediates && !self.module.segment_addressed() {
             self.promote_immediates();
         }
-
-        self.report_coverage();
-
-        self.generate_report();
+        self.split_at_continuations();
+        self.split_after_steps();
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`
@@ -300,18 +357,22 @@ impl<'a> Traverse<'a> {
             .filter(|&a| self.promote(a, false))
             .collect();
         let tables = self.recover_tables();
+        // A word of a table of code pointers is reached through the table whether or not it
+        // starts a function of its own.
+        tables.iter().for_each(|&a| self.taken.name(a));
         promoted.extend(tables.into_iter().filter(|&a| self.promote(a, true)));
         self.drain();
         // Code addresses that flow through registers and memory to a call, an argument or a
         // store (constflow.rs).
-        let code = self.module.code_memory();
-        let is_code = |a: u32| code.contains(&a);
+        let module = self.module;
+        let is_code = |a: u32| module.is_code(a);
         let is_iat = |a: u32| self.iat_refs.contains_key(&a);
         let entries: HashSet<u32> = self.table_targets.values().flatten().copied().collect();
         let mut flow = constflow::flows(&self.blocks, &entries, &is_code, &is_iat);
         flow.evidence.sort_unstable();
         flow.evidence.dedup();
         let n = flow.evidence.len();
+        flow.evidence.iter().for_each(|&a| self.taken.name(a));
         let before = promoted.len();
         promoted.extend(flow.evidence.into_iter().filter(|&a| self.promote(a, true)));
         log::info!(
@@ -381,7 +442,6 @@ impl<'a> Traverse<'a> {
         let mut refs = std::mem::take(&mut self.table_refs);
         refs.sort_unstable();
         refs.dedup();
-        let code = self.module.code_memory();
         let mut out = Vec::new();
         let mut tables = 0;
         for (x, stored) in refs {
@@ -393,7 +453,7 @@ impl<'a> Traverse<'a> {
             let mut a = x;
             while words.len() < 4096 && self.in_data(a) && self.in_data(a + 3) {
                 let w = self.mem.read::<u32>(a);
-                if !code.contains(&w) || looks_constant(w) || !self.looks_like_code(w) {
+                if !self.module.is_code(w) || looks_constant(w) || !self.looks_like_code(w) {
                     break;
                 }
                 words.push(w);
@@ -413,10 +473,13 @@ impl<'a> Traverse<'a> {
         out
     }
 
-    /// Whether `addr` is in a mapping of the module other than its code (and the null page).
+    /// Whether `addr` is in a mapping of the module other than its code (and the null page):
+    /// a data section between two code sections is one (Module::is_code). A table of
+    /// relocated pointers in a code section is not (Module::in_pointer_table): a switch's
+    /// targets are no functions, which the entries of a table in data become
+    /// (recover_tables).
     pub(super) fn in_data(&self, addr: u32) -> bool {
-        let code = self.module.code_memory();
-        !code.contains(&addr)
+        (!self.module.code_memory().contains(&addr) || self.module.in_data_section(addr))
             && self
                 .mem
                 .mappings
@@ -471,6 +534,9 @@ impl<'a> Traverse<'a> {
             let Some(addr) = self.queue.pop_candidate(&self.blocks) else {
                 break;
             };
+            if self.stop_at(addr) {
+                continue;
+            }
             // Never split an existing block based on a mere scan hit; direct
             // control flow that reaches the address will do that instead. The exception is
             // a hit right after alignment padding: a function placed after one that ends in
@@ -489,6 +555,11 @@ impl<'a> Traverse<'a> {
 
     fn process(&mut self, ip: IP) {
         let addr = ip.to_addr();
+        if self.stop_at(addr) {
+            // A jump table starts here (tables.rs).
+            self.queue.invalid.insert(addr);
+            return;
+        }
 
         // If this ip is contained within an existing block, it means it is a
         // jmp within some other code.
@@ -570,11 +641,17 @@ impl<'a> Traverse<'a> {
     /// Cheap validation for scanned code address candidates: the bytes must
     /// decode as plausible instructions.
     fn looks_like_code(&self, addr: u32) -> bool {
-        if !self.module.code_memory().contains(&addr) {
+        // A leading zero byte is padding, or zeroed data.
+        self.mem.bytes.get(addr as usize) != Some(&0) && self.decodes_like_code(addr)
+    }
+
+    /// looks_like_code's other tests: not text, and decodes as instructions.
+    fn decodes_like_code(&self, addr: u32) -> bool {
+        if !self.module.is_code(addr) {
             return false;
         }
         let data = self.mem.slice_all(addr);
-        if data.len() < 2 || data[0] == 0 {
+        if data.len() < 2 {
             return false;
         }
         let len = data.len().min(64);
@@ -625,6 +702,11 @@ impl<'a> Traverse<'a> {
             return;
         }
         let code = self.module.code_memory();
+        // The image's headers and its relocation directory hold no pointers.
+        let not_pointers = match self.module {
+            Module::Windows(m) => [m.headers.clone(), m.reloc_dir.clone()],
+            Module::DOS(_) => [0..0, 0..0],
+        };
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
             if mapping.addr == 0 || mapping.addr == code.start {
@@ -633,16 +715,82 @@ impl<'a> Traverse<'a> {
             log::info!("scanning mapping {:?}", mapping);
             let data = self.mem.slice(mapping.addr, mapping.size);
             for ofs in 0..data.len().saturating_sub(4) {
+                // A dword with a byte of one of them is no stored pointer.
+                let at = mapping.addr + ofs as u32;
+                if not_pointers
+                    .iter()
+                    .any(|r| at < r.end && at.saturating_add(4) > r.start)
+                {
+                    continue;
+                }
                 let value =
                     u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
-                if code.contains(&value) {
-                    found.push(value);
+                if self.module.is_code(value) {
+                    found.push((mapping.addr + ofs as u32, value));
                 }
             }
         }
-        for value in found {
+        for (at, value) in found {
+            self.taken.store(at, value);
             self.queue.add_candidate(value);
         }
+    }
+
+    /// The blocks decoded in a data section inside the code range (Module::in_data_section).
+    /// No scan's hit is taken for code there, so a call, a jump, an export or an entry point
+    /// led to each, or the code before it ran on into it.
+    fn code_in_data_sections(&self) -> Vec<u32> {
+        self.blocks
+            .iter()
+            .filter(|(at, block)| {
+                matches!(block.ty, BlockType::Instrs(_)) && self.module.in_data_section(**at)
+            })
+            .map(|(&at, _)| at)
+            .collect()
+    }
+
+    /// Say so when code was decoded in a data section: unusual enough to be a mistake of the
+    /// program's headers or of discovery (issue 2997).
+    fn warn_code_in_data_sections(&self) {
+        let at = self.code_in_data_sections();
+        if at.is_empty() {
+            return;
+        }
+        let some: Vec<String> = at.iter().take(8).map(|a| format!("{a:08x}")).collect();
+        log::warn!(
+            "{} blocks of code are in a section without the CODE or EXECUTE flag, kept since a \
+             call, a jump, an export or an entry point leads there ({})",
+            at.len(),
+            some.join(", ")
+        );
+    }
+
+    /// The blocks decoded inside a table of relocated pointers in the code
+    /// (Module::in_pointer_table): no scan's hit is taken for code there either.
+    fn code_in_pointer_tables(&self) -> Vec<u32> {
+        self.blocks
+            .iter()
+            .filter(|(at, block)| {
+                matches!(block.ty, BlockType::Instrs(_)) && self.module.in_pointer_table(**at)
+            })
+            .map(|(&at, _)| at)
+            .collect()
+    }
+
+    /// Say so when a block starts inside a table of relocated pointers: its bytes are
+    /// addresses, whatever led there.
+    fn warn_code_in_pointer_tables(&self) {
+        let at = self.code_in_pointer_tables();
+        if at.is_empty() {
+            return;
+        }
+        let some: Vec<String> = at.iter().take(8).map(|a| format!("{a:08x}")).collect();
+        log::warn!(
+            "{} blocks of code start inside a table of relocated pointers in the code, kept \
+             since a call, a jump, an export or an entry point leads there ({})",
+            at.len(),
+            some.join(", ")
+        );
     }
 
     /// Search uncovered code ranges for `push ebp; mov ebp, esp` function
@@ -656,6 +804,8 @@ impl<'a> Traverse<'a> {
             for i in 0..data.len() - 2 {
                 if data[i] == 0x55 && data[i + 1] == 0x8b && data[i + 2] == 0xec {
                     let addr = gap.start + i as u32;
+                    // A guess that something calls it: nothing in the code branches there.
+                    self.taken.name(addr);
                     self.queue.add_candidate(addr);
                 }
             }

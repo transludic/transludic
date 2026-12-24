@@ -50,7 +50,9 @@ pub fn add(class: usize, n: u64) {
 }
 
 /// One interpreter step (the loop's `step_hinted`, the JIT's `step_instr`, real mode's), counted
-/// while THESEUS_IRCOUNT is set: `HEAP` for a `pc` in run-time code, else `STEP`. tcir_trap's instruction counts as a helper's instead.
+/// while THESEUS_IRCOUNT is set: `HEAP` for a `pc` in run-time code, else `STEP`. So does an
+/// instruction tc IR leaves to a step (interp/step.rs); the trap forms it ran before steps count
+/// as a helper's instead.
 #[cfg_attr(not(feature = "interp"), allow(dead_code))]
 #[inline]
 pub(crate) fn step(pc: Option<u32>) {

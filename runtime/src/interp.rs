@@ -16,8 +16,9 @@
 //!   builtin's redirect, a call refused at the depth bound) is handed upward unchanged, as
 //!   translated code does, and the trampoline resumes it;
 //! - a jump or fall-through onto a block the translation knows is a tail call: `dispatch`
-//!   enters the translated function containing that block, mid-function if need be (every
-//!   block is in `Context::funcs`), and its eventual `ret` is ours. Only where the flags are dead
+//!   enters the translated function containing that block, mid-function if need be (wherever
+//!   tc kept an entry: `dropped` has the others), and its eventual `ret` is ours. Only where the
+//!   flags are dead
 //!   (`exit_ok`): a translated mid-function entry may start from zeroed flags;
 //! - the depth bound and interrupt requests are honoured like a translated function's.
 //!
@@ -36,7 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, RflagsBits,
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind,
+    RflagsBits,
 };
 
 use crate::{Context, FuncFn};
@@ -44,8 +46,15 @@ use crate::{Context, FuncFn};
 #[path = "interp_isa.rs"]
 mod isa;
 mod real;
+mod steppable;
 pub use isa::Flow;
 pub use real::{RealHost, run_real};
+pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
+// tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under these).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+mod step;
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub(crate) use step::step_at;
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
 
@@ -270,15 +279,59 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
         .any(|&p| crate::code_copy::page_has_code(ctx, p << 12))
 }
 
-/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code.
+/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code. Never in a program
+/// running in real mode: `run` decodes 32-bit code at a linear address, and the 16-bit code there
+/// would run as other instructions (deusex-web issue 3073). Real-mode code under a flat DOS
+/// program has its own interpreter (interp/real.rs `run_real`), which doesn't ask here.
 pub fn accepts(ctx: &Context, pc: u32) -> bool {
-    interp_enabled() && !ctx.cpu.long_mode() && plausible(ctx, pc)
+    interp_enabled() && !ctx.cpu.long_mode() && !ctx.cpu.real_mode && plausible(ctx, pc)
 }
 
 /// The interpreter as a dispatch target for `pc` (dispatch caches it like a translated function),
 /// or None if it won't take it.
 pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
     accepts(ctx, pc).then_some(run as FuncFn)
+}
+
+// ---- Blocks tc kept no entry for (tc codegen/kept.rs).
+
+/// The code map's row for a translated block that isn't an entry of its function: tc proved
+/// that ordinary control flow never dispatches its address. One that arrives anyway (a frame
+/// unwound to it, an address the proof missed) runs here, from the x86 bytes, until it reaches
+/// an entry the translation kept or returns. `accepts` isn't asked: the block is code, tc
+/// translated it, and there is nothing else to run it.
+///
+/// Generated code names this function, so a runtime without the interpreter doesn't compile
+/// with a translation that needs it. There is one of it, and `is_dropped` knows it by address.
+#[cold]
+#[inline(never)]
+pub fn dropped(ctx: &mut Context, pc: u32) -> u32 {
+    // Not only a call of `run`: a function with a body of its own keeps an address of its own.
+    DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    run(ctx, pc)
+}
+
+/// How often a block without an entry was dispatched (`dropped`), in this process.
+static DROPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+pub fn dropped_entries() -> u64 {
+    DROPPED_ENTRIES.load(Ordering::Relaxed)
+}
+
+/// Whether `pc` is a translated block without an entry.
+fn is_dropped(ctx: &Context, pc: u32) -> bool {
+    ctx.find_func_raw(pc).is_some_and(is_dropped_row)
+}
+
+/// The same of a code map row's function.
+pub(crate) fn is_dropped_row(f: FuncFn) -> bool {
+    f as usize == dropped as FuncFn as usize
+}
+
+/// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a
+/// builtin, copied code, junk that should fail as unknown-addr.
+fn stays(ctx: &Context, t: u32) -> bool {
+    ctx.find_block(t).is_none() && (accepts(ctx, t) || is_dropped(ctx, t))
 }
 
 // ---- Functions dropped from the code map (THESEUS_INTERP_FORCE), to run real code here.
@@ -365,7 +418,7 @@ pub(crate) fn forced(funcs: &[(u32, FuncFn)], addr: u32, f: FuncFn) -> bool {
 
 /// Called once per address the interpreter is entered at: the address and its region
 /// ("image": a module's code tc missed; "heap": code made at run time; "forced": dropped by
-/// THESEUS_INTERP_FORCE). winapi reports it (THESEUS_INTERP lines, the page's telemetry).
+/// THESEUS_INTERP_FORCE; "dropped": a translated block without an entry). winapi reports it (THESEUS_INTERP lines, the page's telemetry).
 pub type ReportFn = fn(u32, &'static str);
 static REPORT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -430,7 +483,9 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if let Some(f) = ctx.find_func_raw(pc) {
+    let region = if is_dropped(ctx, pc) {
+        "dropped"
+    } else if let Some(f) = ctx.find_func_raw(pc) {
         if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
             "cold"
         } else {
@@ -492,10 +547,12 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
         return run(ctx, pc);
     }
     crate::note_failure("translation-gap", pc);
-    panic!(
-        "translation gap at {pc:#x}: {what} (tc couldn't translate it, and the interpreter \
-         fallback can't run it here)"
-    );
+    let why = if ctx.cpu.real_mode {
+        "the interpreter fallback runs 32-bit code only, and this is real-mode (16-bit) code"
+    } else {
+        "the interpreter fallback can't run it here"
+    };
+    panic!("translation gap at {pc:#x}: {what} (tc couldn't translate it, and {why})");
 }
 
 // ---- Decoding: predecoded basic blocks (deusex-web issue 2134).
@@ -679,34 +736,6 @@ fn cache_budget_stats(budget: usize) -> (usize, u64) {
     (CACHE_BYTES.get(), FLUSHES.get())
 }
 
-/// tc IR's trap helper (tcir.rs `tcir_trap`): the interpreter's step at `pc`. An instruction
-/// it has no arm for here (int3, int1, ud2, hlt; int n outside a DOS program) gets the same
-/// report (THESEUS_FAIL kind `interp-unimplemented`) and the same panic, from the same function
-/// (interp_isa.rs `unimplemented`); one it runs (retf to another code segment) is run, and
-/// where to go on returned. int n in a DOS program is left for a translation gap to run.
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
-pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
-    use crate::tcir::TrapGo;
-    use iced_x86::Mnemonic;
-    let (i, _) = decode_at(ctx, pc);
-    match i.mnemonic() {
-        Mnemonic::Int if crate::dos::installed() => TrapGo::Gap,
-        Mnemonic::Int | Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt => {
-            isa::unimplemented(ctx, &i, "")
-        }
-        // Counted as a helper's instruction (ircount), not a step: tcir_trap runs it at Rust
-        // mode's parity.
-        _ => match {
-            crate::ircount::add(crate::ircount::HELPER, 1);
-            isa::step(ctx, &i)
-        } {
-            Flow::Next => TrapGo::Jump(i.next_ip32()),
-            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
-            Flow::Ret(t) => TrapGo::Ret(t),
-        },
-    }
-}
-
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
     let bytes = ctx.memory.read::<[u8; 15]>(pc);
     let mut d = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE);
@@ -719,12 +748,20 @@ const FLAGS: u32 =
 
 /// Whether the translated code at `pc` can be entered without flags: a mid-function entry into
 /// a function in dispatcher form starts from zeroed flags (tc gen_prologue), so the interpreter
-/// only hands over where nothing reads a flag before writing it. Scans straight-line code; a
-/// call or ret ends it (flags are dead across both by the ABI), a jump with flags unwritten
-/// counts as reading them.
+/// only hands over where nothing reads a flag before writing it. A call or ret ends a path
+/// (flags are dead across both by the ABI), a direct jump goes on at its targets, any other
+/// counts as reading them, and so does code past the end of memory. Following jumps matters at
+/// the head of a short loop, whose `dec`/`inc` leaves CF to be seen at the branch, and which
+/// may be the loop's one entry.
 fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
+    // Jump targets to go on at, with the flags written on the way, and those done.
+    let (mut paths, mut done): (Vec<(u32, u32)>, Vec<(u32, u32)>) = Default::default();
     let mut written = 0;
-    for _ in 0..32 {
+    for _ in 0..64 {
+        // A jump goes anywhere, and on wasm a read past the end traps.
+        if crate::fold(pc) as u64 + 16 > ctx.memory.bytes.len() as u64 {
+            return false;
+        }
         let (i, _) = decode_at(ctx, pc);
         if i.is_invalid() || i.rflags_read() & FLAGS & !written != 0 {
             return false;
@@ -732,13 +769,37 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
         if !count_may_be_zero(&i) {
             written |= i.rflags_modified();
         }
-        if written & FLAGS == FLAGS {
-            return true;
+        if written & FLAGS != FLAGS {
+            match i.flow_control() {
+                FlowControl::Next => {
+                    pc = i.next_ip32();
+                    continue;
+                }
+                FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => {}
+                FlowControl::ConditionalBranch if i.op0_kind() == OpKind::NearBranch32 => {
+                    paths.push((i.near_branch32(), written));
+                    paths.push((i.next_ip32(), written));
+                }
+                FlowControl::UnconditionalBranch if i.op0_kind() == OpKind::NearBranch32 => {
+                    paths.push((i.near_branch32(), written));
+                }
+                _ => return false,
+            }
         }
-        match i.flow_control() {
-            FlowControl::Next => pc = i.next_ip32(),
-            FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => return true,
-            _ => return false,
+        // A target is done with if it was seen with no more flags written than now.
+        let more = |done: &[(u32, u32)], (pc, w): (u32, u32)| {
+            !done.iter().any(|&(p, had)| p == pc && had & !w == 0)
+        };
+        loop {
+            match paths.pop() {
+                None => return true,
+                Some(t) if more(&done, t) => {
+                    done.push(t);
+                    (pc, written) = t;
+                    break;
+                }
+                Some(_) => {}
+            }
         }
     }
     false
@@ -750,7 +811,7 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
 /// (issue 1744). (rcl/rcr by a nonzero count under 9 or 17 bits rotate through CF; their
 /// iced rflags_modified stands.)
 fn count_may_be_zero(i: &Instruction) -> bool {
-    use iced_x86::{Mnemonic, OpKind, Register};
+    use iced_x86::{Mnemonic, Register};
     // A rep cmps/scas with ECX = 0 compares nothing and leaves the flags (Intel SDM vol. 2B
     // REP/REPE/REPNE; issue 1790).
     if (i.has_repe_prefix() || i.has_repne_prefix())
@@ -794,8 +855,7 @@ fn count_may_be_zero(i: &Instruction) -> bool {
 /// What the translation has at `pc` (`EXIT_*`).
 fn exit_at(ctx: &Context, pc: u32) -> u8 {
     // Not lookup_func: its cache also holds the interpreter's own entries (dispatch_slow).
-    let known = ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some();
-    if !known {
+    if !translated_at(ctx, pc) {
         EXIT_NONE
     } else if exit_ok(ctx, pc) {
         EXIT_OK
@@ -825,9 +885,22 @@ fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 fn decode_block(ctx: &Context, pc: u32) -> Block {
     let (first, bytes) = decode_at(ctx, pc);
     if first.is_invalid() {
-        ctx.dump();
-        crate::note_failure("interp-invalid", pc);
-        panic!("interp: invalid instruction at {pc:#x} ({bytes:02x?})");
+        // Bytes that are no instruction: a block of its own, which fails only when it is run
+        // (#UD, isa::illegal: the program's handler, or the report and panic). All fifteen
+        // bytes are kept, since any of them may be what makes it invalid.
+        return Block {
+            pc,
+            exit: exit_at(ctx, pc),
+            bytes: Box::new(bytes),
+            ins: Box::new([Ins {
+                instr: first,
+                pre: isa::Pre::new(&first),
+                writes: false,
+                stay: std::cell::Cell::new(None),
+                class: std::cell::Cell::new(isa::class::UNKNOWN),
+            }]),
+            succ: Default::default(),
+        };
     }
     let mut info = InstructionInfoFactory::new();
     let mut code = Vec::with_capacity(32);
@@ -989,8 +1062,9 @@ impl Predecoded {
 }
 
 /// Whether a translated block or function starts at `pc` (the interpreter hands over there).
+/// A block without an entry has a row in the code map, but no translation to enter.
 pub fn translated_at(ctx: &Context, pc: u32) -> bool {
-    ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some()
+    ctx.find_func(pc).is_some_and(|f| !is_dropped_row(f)) || ctx.find_block(pc).is_some()
 }
 
 // ---- Running.
@@ -1105,9 +1179,12 @@ thread_local! {
     static BACK_EDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// A backward jump: every SPIN_EVERY-th one, a spin wait.
+/// A backward jump: every SPIN_EVERY-th one, a spin wait. And each one a safepoint, as a
+/// translated loop's head is (interrupt::loop_barrier): a thread that stops the others while
+/// they run in parallel waits for each of them to pass one.
 #[inline]
 fn back_edge() {
+    crate::interrupt::loop_barrier();
     BACK_EDGES.with(|c| {
         let n = c.get().wrapping_add(1);
         c.set(n);
@@ -1131,6 +1208,7 @@ pub fn resume(ctx: &mut Context, x: BlockExit) -> u32 {
 /// `n` backward jumps a JIT region took without coming back to `body` (it polls every so
 /// often): counted as `back_edge` counts them, with a spin wait for each SPIN_EVERY crossed.
 pub fn back_edges(n: u32) {
+    crate::interrupt::loop_barrier();
     BACK_EDGES.with(|c| {
         let old = c.get();
         let new = old.wrapping_add(n);
@@ -1166,7 +1244,7 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) => {
-            if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+            if !stays(ctx, t) {
                 return Err(ctx.dispatch(t));
             }
             if t <= x.at {
@@ -1269,7 +1347,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
                     if d.stay.get() != Some(t) {
-                        if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                        if !stays(ctx, t) {
                             return ctx.dispatch(t);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
@@ -1315,7 +1393,14 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_addr16;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
@@ -1326,6 +1411,8 @@ mod tests_divide;
 mod tests_divide_sizes;
 #[cfg(test)]
 mod tests_dos_vif;
+#[cfg(test)]
+mod tests_dropped;
 #[cfg(test)]
 mod tests_epoch;
 #[cfg(test)]
@@ -1347,6 +1434,8 @@ mod tests_real;
 #[cfg(test)]
 mod tests_real_hlt;
 #[cfg(test)]
+mod tests_real_refuse;
+#[cfg(test)]
 mod tests_regs;
 #[cfg(test)]
 mod tests_retfw;
@@ -1356,6 +1445,19 @@ mod tests_retfw_tc;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_step;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod tests_step_native32;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_step_rows;
+#[cfg(test)]
+mod tests_ud;
 #[cfg(test)]
 mod tests_x87pc;
 #[cfg(test)]

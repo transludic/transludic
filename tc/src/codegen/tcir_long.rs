@@ -112,10 +112,13 @@ impl Refused {
     }
 }
 
+/// Whether TC_IR picks the function (or chunk) at an address of a partition.
+type Wants = Box<dyn Fn(u32, &Partition) -> bool>;
+
 /// A run of the long pipeline over a module's functions.
 pub(super) struct Long {
     /// The functions `TC_IR` and `TC_IR_SKIP` pick. One they don't is as an unlowered one.
-    wants: Box<dyn Fn(u32) -> bool>,
+    wants: Wants,
     funcs: Vec<ir_long::Func>,
     /// entry, blocks, instructions
     lowered: Vec<(u32, usize, usize)>,
@@ -128,7 +131,7 @@ pub(super) struct Long {
 }
 
 impl Long {
-    fn new(wants: Box<dyn Fn(u32) -> bool>) -> Long {
+    fn new(wants: Wants) -> Long {
         Long {
             wants,
             funcs: Vec::new(),
@@ -155,7 +158,7 @@ pub(super) fn selection(cg: &CodeGen) -> Result<Option<Long>> {
     if let Some((what, _)) = rust_only.iter().find(|(_, on)| *on) {
         anyhow::bail!("TC_IR with {what}: 64-bit code compiled through the IR doesn't have it");
     }
-    Ok(Some(Long::new(Box::new(|pc| sel.wants(pc)))))
+    Ok(Some(Long::new(Box::new(|pc, part| sel.wants(pc, part)))))
 }
 
 impl CodeGen<'_> {
@@ -308,7 +311,7 @@ impl CodeGen<'_> {
         // and what TC_IR doesn't pick.
         let left = if self.cur_cold.get() {
             Some("cold function")
-        } else if !(long.wants)(f.entry) {
+        } else if !(long.wants)(f.entry, part) {
             Some("not selected (TC_IR)")
         } else {
             None
