@@ -499,6 +499,113 @@ fn vector_parts_at_the_depth_bound() {
     }
 }
 
+/// `link`, with the facts of which vector words go over each call. `direct`: called by code
+/// outside, which reads every word it gets back.
+fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
+    use crate::facts::{self, Callers};
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let regions: Vec<Region> = (0..)
+        .zip(funs)
+        .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
+        .collect();
+    let refs: Vec<&Region> = regions.iter().collect();
+    let facts = facts::analyze(&refs, crate::tests_facts::STRICT, &|_| None);
+    let callers = Callers {
+        open: &|_| true,
+        direct: &direct.iter().copied().collect(),
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let lanes = facts::lanes::analyze(&refs, &facts, &|_| None, &callers);
+    let words = lanes.into_iter().map(|(pc, f)| (pc, f.words)).collect();
+    let set = |plan: &mut llvm::Indirect<'_>| plan.words = Some(words);
+    link_regions(name, ctx, &regions, &BTreeSet::new(), |pc| pc, set)
+}
+
+/// The same with the facts: only the words somebody reads go over a call. The interpreter
+/// finishes what a refused call leaves, so every word that is read later was there.
+#[test]
+fn vector_words_cross_calls() {
+    use crate::tests_tcexec_fns::check_linked_rest;
+    use crate::tests_tcexec_simd::{vec_flow_case, vec_next, vec_ops};
+    let _serial = crate::tests_exec::serial();
+    let prep = |ctx: &mut Context| {
+        for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
+            *x = 0x7654_3210_fedc_ba98_8796_a5b4_c3d2_e1f0 >> (k % 8) ^ (k as u128) << 64;
+        }
+    };
+    let flows = (0..48).map(|i| vec_flow_case(i, at(1)).into());
+    // A chain, each second with a tail jump in it.
+    let chains = (0..24u64).map(|i| {
+        let one = |k: u32| {
+            b(move |a| {
+                let mut s = 0x6c62_272e_07bb_0142 ^ (i << 32 | k as u64);
+                let n = vec_next(&mut s) % 4;
+                vec_ops(a, &mut s, n + 1)?;
+                match k {
+                    3 => {}
+                    2 if i % 2 == 0 => return a.jmp(at(3) as u64),
+                    _ => {
+                        a.call(at(k + 1) as u64)?;
+                        let n = vec_next(&mut s) % 4;
+                        vec_ops(a, &mut s, n)?;
+                    }
+                }
+                a.ret()
+            })
+        };
+        (0..4).map(one).collect()
+    });
+    for funs in flows.chain(chains) {
+        let Some(mut l) = link_words("body_vector_words", funs, &[CODE]) else {
+            return;
+        };
+        for limit in [2, 3, 4, 9] {
+            unsafe { *l.m.limit = limit };
+            for (i, v) in WVALS.into_iter().enumerate() {
+                let left = check_linked_rest(&mut l.ctx, &l.m, CODE, |ctx| {
+                    let r = &mut ctx.cpu.regs;
+                    (r.eax, r.edx, r.ebx) = (v, WVALS[(i + 11) % 16], v.rotate_left(9));
+                    prep(ctx);
+                });
+                assert!(limit < 9 || left == DONE);
+            }
+        }
+    }
+}
+
+/// Functions that use the same registers, each for itself, copy none of them anywhere.
+#[test]
+fn vector_words_nobody_reads() {
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        let mut again = a.create_label();
+        a.xorps(xmm1, xmm1)?;
+        a.mov(ecx, 3)?;
+        a.set_label(&mut again)?;
+        a.movups(xmm0, xmmword_ptr(esi))?;
+        a.addps(xmm0, xmm0)?;
+        a.movups(xmmword_ptr(edi), xmm0)?;
+        a.call(at(1) as u64)?;
+        a.movups(xmm0, xmmword_ptr(esi + 16))?;
+        a.movups(xmmword_ptr(edi + 32), xmm0)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let callee = b(|a| {
+        a.movups(xmm0, xmmword_ptr(esi))?;
+        a.movups(xmmword_ptr(edi + 16), xmm0)?;
+        a.ret()
+    });
+    let Some(l) = link_words("body_vector_nobody", vec![caller, callee], &[]) else {
+        return;
+    };
+    for text in &l.text {
+        assert!(!text.contains("_vec") && !text.contains("%vin"), "{text}");
+    }
+}
+
 /// Entered at the return address of a call the trampoline made, with registers the function
 /// changed before it in the state, and read and changed in parts after it.
 #[test]

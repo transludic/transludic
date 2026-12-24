@@ -51,7 +51,7 @@ pub const MM: Lanes = 0x3333_3333 << 32;
 pub const EVERY: Lanes = XMM | MM;
 
 /// The word at a state struct offset.
-fn lane(off: u32) -> Lanes {
+pub(crate) fn lane(off: u32) -> Lanes {
     match off {
         S_XMM..S_MM => 1 << ((off - S_XMM) / 4),
         o if (S_MM..S_MM + 64).contains(&o) => 1 << (32 + (o - S_MM) / 8 * 4 + (o - S_MM) % 8 / 4),
@@ -60,7 +60,7 @@ fn lane(off: u32) -> Lanes {
 }
 
 /// An xmm register's low or high double.
-fn double(r: u32, high: bool) -> Lanes {
+pub(crate) fn double(r: u32, high: bool) -> Lanes {
     3 << (4 * r + 2 * high as u32)
 }
 

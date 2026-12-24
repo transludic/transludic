@@ -106,14 +106,12 @@ fn call_args<'a>(regs: &'a Regs, pc: &'a str) -> Args<'a> {
     }
 }
 
-/// Whether a call finds the caller's x87 values in the state, where it may change them, and
-/// whether it finds the MMX and XMM registers there (`vec_state::Flow::kept` says which calls
-/// don't). What it doesn't find is stored where the function is left instead: refused, or on
-/// the cold edge.
+/// Whether a call finds the caller's x87 values in the state, where it may change them. If it
+/// doesn't they are stored where the function is left instead: refused, or on the cold edge.
+/// (The MMX and XMM registers have rules of their own: llvm_vec.rs.)
 #[derive(Clone, Copy)]
 struct Carried {
     x87: bool,
-    vectors: bool,
 }
 
 /// How a call came back.
@@ -147,17 +145,14 @@ impl Lx<'_> {
     /// The x87 values and vector registers this function holds go to the state.
     fn park(&mut self, tag: &str) {
         self.spill_fpu(tag);
-        self.vec_out();
+        self.vec_leave();
     }
 
-    /// The one place that decides what is carried over a call in the state. A return-only integer
-    /// leaf can't touch any of it, so all stays local. For any other callee, until the facts know
-    /// which words are read at its entry, after the call and by the callers of this function
-    /// after its return (issue 3097): all of them, both ways.
+    /// The one place that decides which x87 values are carried over a call in the state. A
+    /// return-only integer leaf can't touch any of them, so all stay local.
     fn carried(&self, leaf: Option<&Region>) -> Carried {
         Carried {
             x87: self.depth.is_some() || leaf.is_none_or(|l| vec_mask(l) != 0),
-            vectors: !self.vec.is_some_and(|f| f.kept(self.bi)),
         }
     }
 
@@ -166,9 +161,7 @@ impl Lx<'_> {
         if c.x87 {
             self.spill_fpu(tag);
         }
-        if c.vectors {
-            self.vec_out();
-        }
+        self.vec_out();
     }
 
     /// Where the function is left at a call: what `carry_out` left out.
@@ -176,9 +169,7 @@ impl Lx<'_> {
         if !c.x87 {
             self.spill_fpu(tag);
         }
-        if !c.vectors {
-            self.vec_out();
-        }
+        self.vec_leave();
     }
 
     /// Back from the state, in the block that goes on after a call. The registers come with the

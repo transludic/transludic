@@ -301,6 +301,8 @@ struct Links<'a> {
     row: Option<&'static crate::calls::Row>,
     /// The functions that read the flags they are entered with; None: every one may.
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// `Indirect::words`.
+    words: Option<&'a std::collections::BTreeMap<u32, crate::facts::words::Words>>,
     /// The module's function has an instruction that writes the direction flag.
     writes_direction: bool,
     /// The body for the middle takes the function's start too.
@@ -1474,7 +1476,7 @@ impl Lx<'_> {
             let pc = self.val(x.pc);
             let tag = self.fresh("vo");
             self.spill_fpu(&tag);
-            self.vec_out();
+            self.vec_leave();
             if x.kind == EXIT_TRAP {
                 // The interpreter's step in place (runtime tcir_trap): its report and panic,
                 // or the exit to take after the instruction it ran.
@@ -2486,7 +2488,7 @@ impl Lx<'_> {
                     // A notice an fldcw before it owes goes first, as before a call.
                     let tag = &me[1..];
                     self.spill_fpu(&format!("{tag}do"));
-                    self.vec_out();
+                    self.vec_leave();
                     // Mark only the exceptional call site cold. This keeps
                     // the common declaration and its cache keys unchanged.
                     let (at, next) = (*at as i32, *next as i32);
@@ -2863,9 +2865,7 @@ impl Lx<'_> {
             self.store_state(param_off(6), &format!("{me}sp"));
         }
         self.spill_fpu(&me[1..]);
-        if !kept {
-            self.vec_out();
-        }
+        self.vec_out();
         let t = self.val(c.exit.pc);
         let mut direct_values = None;
         if let Some(sig) = fast {
@@ -2977,9 +2977,7 @@ impl Lx<'_> {
         if let Some(args) = &forwarded {
             self.flush_call(c, fast, inline, args);
         }
-        if kept {
-            self.vec_out();
-        }
+        self.vec_leave();
         if let Some(plan) = self.self_loop {
             plan.leaf_redirect(self, me);
         }
@@ -3803,6 +3801,7 @@ pub fn module_tc_body(
         by_pc: Some(by_pc),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        words: plan.words.as_ref(),
         writes_direction: plan.direction.contains(&r.pc),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
@@ -5142,7 +5141,8 @@ fn emit_with<'a>(
                     }
                 }
         };
-        vec_state::Flow::new(r, r.blocks.iter().enumerate().map(kept).collect())
+        let words = links.words.and_then(|w| w.get(&r.pc));
+        vec_state::Flow::new(r, r.blocks.iter().enumerate().map(kept).collect(), words)
     });
     if let Some(flow) = &flow {
         for (i, &(at, to)) in entered.iter().enumerate().rev() {

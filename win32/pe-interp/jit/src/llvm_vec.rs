@@ -1,32 +1,20 @@
 //! The xmm and mm registers of a tc function: which dwords of them go between the runtime CPU
 //! and the function's own copies (%vx, %vs), and where.
 //!
-//! The runtime CPU has the registers at entry, at every call and at every way out. In between
-//! a dword is *pending* until its first read on a path: the CPU still has the value and the
-//! copy doesn't. It is *dirty* once written: the copy has the value and the CPU doesn't. So a
-//! call or a way out stores the dirty dwords, a read of a pending one loads it, and code that
-//! touches no register copies none. Where paths meet, a dword is pending only if it is on all
-//! of them; the others' edges load it if anything after them reads it.
+//! A dword is *pending* from the function's entry until its first read on a path: the CPU still
+//! has the value and the copy doesn't. It is *dirty* once written: the copy has the value and
+//! the CPU doesn't. A read of a pending one loads it, and code that touches no register copies
+//! none. Where paths meet, a dword is pending only if it is on all of them; the others' edges
+//! load it if anything after them reads it.
 //!
-//! What a callee or a caller can see of the registers is decided here alone: all of them, for
-//! now.
+//! A call or a way out stores those of the dirty dwords that somebody reads there, and a call
+//! leaves those pending that the callee may have changed; the others stay as they are across
+//! it. The facts say which (facts_words.rs); without them it is every one, both ways.
 
 use super::*;
-
-/// Dwords: bit 4r + l is dword l of xmm r, bit 32 + 2r + l dword l of mm r.
-pub(super) type Lanes = u64;
-const ALL: Lanes = !0;
-const MM: Lanes = 0xffff << 32;
-
-fn lane(off: u32) -> Lanes {
-    if (S_XMM..S_MM).contains(&off) {
-        1 << ((off - S_XMM) / 4)
-    } else if (S_MM..S_MM + 64).contains(&off) {
-        1 << (32 + (off - S_MM) / 4)
-    } else {
-        0
-    }
-}
+pub(super) use crate::facts::lanes::Lanes;
+use crate::facts::lanes::{EVERY, MM, double, lane};
+use crate::facts::words::{self, Hand, Words};
 
 /// An operation that reads or writes registers, or that can leave its block.
 #[derive(Clone, Copy, Default)]
@@ -35,11 +23,12 @@ struct Event {
     read: Lanes,
     /// Written, after the read.
     write: Lanes,
-    /// Handed to the runtime CPU, which can change them: the dirty ones stored before, all of
-    /// them pending after.
-    sync: Lanes,
-    /// Can leave the function, the dirty dwords stored first.
-    out: bool,
+    /// The CPU has these before it: the dirty ones are stored.
+    before: Lanes,
+    /// And these where the function is left at it, on a path of its own.
+    leave: Lanes,
+    /// The CPU can have new values of these after it.
+    changed: Lanes,
     /// Another block it can continue in.
     to: Option<usize>,
     /// Nothing of the block follows it.
@@ -78,18 +67,19 @@ pub(super) struct Flow {
     kept: Vec<bool>,
 }
 
-fn xmm(r: u32, first: u32) -> Lanes {
-    3 << (4 * r + first)
-}
-
-fn events(ops: &[Op], kept: bool) -> Vec<Event> {
+fn events(ops: &[Op], kept: bool, words: Option<&Words>) -> Vec<Event> {
     let mut used = vec![false; ops.len()];
     for op in ops {
         inputs(op, |v| used[v as usize] = true);
     }
+    let constant = |v: V| match ops.get(v as usize) {
+        Some(Op::Const(k)) => Some(*k),
+        _ => None,
+    };
+    let left = |at, to| words.map_or(EVERY, |w| w.out(at, to));
     let to = |t: &Target| match t {
-        Target::Block(e) => (Some(e.to as usize), false),
-        Target::Out(_) => (None, true),
+        Target::Block(e) => (Some(e.to as usize), 0),
+        Target::Out(x) => (None, left(x.at, constant(x.pc))),
     };
     let mut list = Vec::new();
     for (at, op) in ops.iter().enumerate() {
@@ -101,47 +91,59 @@ fn events(ops: &[Op], kept: bool) -> Vec<Event> {
             Op::LoadState(off) if used[at] => e.read = lane(*off),
             Op::StoreState(off, _) => e.write = lane(*off),
             Op::Sd(x) => {
-                let first = if matches!(x, Sd::ArithHi(..)) { 2 } else { 0 };
+                let high = matches!(x, Sd::ArithHi(..));
                 let src = match *x {
                     Sd::Arith(op, d, s) | Sd::ArithHi(op, d, s) => {
-                        e.write = xmm(d, first);
+                        e.write = double(d, high);
                         if !matches!(op, SdOp::Mov | SdOp::Sqrt) {
-                            e.read = xmm(d, first);
+                            e.read = double(d, high);
                         }
                         s
                     }
                     Sd::Cmp(d, s) => {
-                        e.read = xmm(d, 0);
+                        e.read = double(d, false);
                         s
                     }
                     Sd::ToI32(s, _) | Sd::ToF32(s) => s,
                 };
                 if let SdSrc::Xmm(k) = src {
-                    e.read |= xmm(k, first);
+                    e.read |= double(k, high);
                 }
             }
             // fxsave and fxrstor's image has the mm and xmm registers. fnsave reads the mm
             // registers (an empty slot's register is the aliasing mm, runtime fpu.rs
             // image_reg) and frstor writes all eight (load_stack) (issue 2881).
-            Op::FpuImage(FpuImage::FxSave | FpuImage::FxRstor, _) => e.sync = ALL,
-            Op::FpuImage(FpuImage::Save(_) | FpuImage::Rstor(_), _) => e.sync = MM,
+            Op::FpuImage(FpuImage::FxSave | FpuImage::FxRstor, _) => {
+                (e.before, e.changed) = (EVERY, EVERY)
+            }
+            Op::FpuImage(FpuImage::Save(_) | FpuImage::Rstor(_), _) => {
+                (e.before, e.changed) = (MM, MM)
+            }
             // A handler may read and change the whole CPU.
-            Op::Dos { state: Some(_), .. } => e.sync = ALL,
-            Op::DivError { .. } => (e.out, e.back) = (true, true),
-            Op::BrIf(_, t) => (e.to, e.out) = to(t),
+            Op::Dos { state: Some(_), .. } => (e.before, e.changed) = (EVERY, EVERY),
+            Op::DivError { at, .. } => (e.leave, e.back) = (left(*at, None), true),
+            Op::BrIf(_, t) => (e.to, e.leave) = to(t),
             Op::Br(t) => {
-                (e.to, e.out) = to(t);
+                (e.to, e.leave) = to(t);
                 e.last = true;
             }
             Op::Call(c) => {
-                e.out = true;
-                e.sync = if kept { 0 } else { ALL };
+                let hand = words.map_or(words::ALL, |w| w.call(c.exit.at));
+                let Hand {
+                    before,
+                    rest,
+                    changed,
+                } = hand;
+                (e.before, e.leave, e.changed) = match kept {
+                    true => (0, before | rest, 0),
+                    false => (before, rest, changed),
+                };
                 e.to = c.cont.map(|b| b as usize);
                 e.last = true;
             }
             _ => {}
         }
-        if e.read | e.write | e.sync != 0 || e.out || e.to.is_some() {
+        if e.read | e.write | e.before | e.leave | e.changed != 0 || e.back || e.to.is_some() {
             list.push(e);
         }
     }
@@ -167,40 +169,34 @@ impl State {
     /// the registers it reads that is needed at all, together.
     fn load(&self, read: Lanes, live: Lanes) -> Lanes {
         let mut lanes = read & self.pending;
-        for (at, all) in (0..8)
-            .map(|r| (4 * r, 0xf))
-            .chain((0..8).map(|r| (32 + 2 * r, 3)))
-        {
-            if lanes & all << at != 0 {
-                lanes |= live & self.pending & all << at;
+        for all in (0..16).map(|r| 0xf << (4 * r)) {
+            if lanes & all != 0 {
+                lanes |= live & self.pending & all;
             }
         }
         widen(lanes, self.pending)
     }
 
     fn after(mut self, e: &Event) -> State {
-        self.dirty = (self.dirty | e.write) & !e.sync;
-        self.pending = self.pending & !e.write | e.sync;
+        self.dirty = (self.dirty | e.write) & !e.before & !e.changed;
+        self.pending = self.pending & !e.write | e.changed;
         self
     }
 }
 
-/// The dirty dwords `e` stores.
-fn stored(e: &Event, dirty: Lanes) -> Lanes {
-    dirty & if e.out { ALL } else { e.sync }
-}
-
 impl Flow {
-    /// `kept[b]`: the call that ends block b
-    /// runs code that neither reads nor changes the runtime CPU's registers, so that they
-    /// stay as they are across it.
-    pub(super) fn new(r: &Region, kept: Vec<bool>) -> Flow {
+    /// `kept[b]`: the call that ends block b runs code that neither reads nor changes the
+    /// runtime CPU's registers, so that they stay as they are across it. `words`: what the
+    /// function's calls and ways out hand over; None: everything.
+    pub(super) fn new(r: &Region, kept: Vec<bool>, words: Option<&Words>) -> Flow {
         let n = r.blocks.len();
         let blocks = r.blocks.iter().enumerate();
-        let events: Vec<_> = blocks.map(|(i, b)| events(&b.ops, kept[i])).collect();
+        let events: Vec<_> = blocks
+            .map(|(i, b)| events(&b.ops, kept[i], words))
+            .collect();
         let mut starts: Vec<_> = (0..n)
             .map(|_| Bounds {
-                pending: ALL,
+                pending: EVERY,
                 ..Bounds::default()
             })
             .collect();
@@ -252,7 +248,7 @@ impl Flow {
                 if let Some(each) = &mut each {
                     each.push(live);
                 }
-                live = live & !(e.sync | e.write) | e.read | stored(e, dirty);
+                live = live & !(e.changed | e.write) | e.read | dirty & (e.before | e.leave);
             }
             live
         };
@@ -277,7 +273,7 @@ impl Flow {
             };
             records[b].clear();
             for (e, &live) in events[b].iter().zip(after.iter().rev()) {
-                let load = s.load(e.read, live & !e.write & !e.sync | e.read);
+                let load = s.load(e.read, live & !e.write & !e.changed | e.read);
                 s.pending &= !load;
                 records[b].push(Record {
                     event: *e,
@@ -314,7 +310,7 @@ impl Flow {
 
     /// What an entry at block `to` loads.
     pub(super) fn entry(&self, to: usize) -> Lanes {
-        self.onto(ALL, to)
+        self.onto(EVERY, to)
     }
 
     pub(super) fn kept(&self, b: usize) -> bool {
@@ -350,7 +346,7 @@ pub(super) fn copy(out: &mut String, lanes: Lanes, into: bool, tag: &str) {
         let mut piece = |l: u32, ty| {
             parts.push((format!("%mmb{r}"), 4 * l, "%vs", S_MM + 8 * r + 4 * l, ty));
         };
-        match lanes >> (32 + 2 * r) & 3 {
+        match lanes >> (32 + 4 * r) & 3 {
             3 => piece(0, "<2 x i32>"),
             1 => piece(0, "i32"),
             2 => piece(1, "i32"),
@@ -391,9 +387,14 @@ impl Lx<'_> {
 
     /// Before the runtime CPU is handed over at `self.at`: the dirty dwords it must have.
     pub(super) fn vec_out(&mut self) {
-        let lanes = self
-            .vec_record()
-            .map_or(0, |(_, r)| stored(&r.event, r.state.dirty));
+        let lanes = (self.vec_record()).map_or(0, |(_, r)| r.state.dirty & r.event.before);
+        self.vec_copy(lanes, false);
+    }
+
+    /// Where the function is left at `self.at`: the dirty dwords the runtime CPU must have
+    /// then, besides those of `vec_out`.
+    pub(super) fn vec_leave(&mut self) {
+        let lanes = (self.vec_record()).map_or(0, |(_, r)| r.state.dirty & r.event.leave);
         self.vec_copy(lanes, false);
     }
 

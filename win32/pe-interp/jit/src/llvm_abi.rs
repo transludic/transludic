@@ -546,7 +546,7 @@ impl Lx<'_> {
         self.label(blocked);
         self.commit_masked(&c.exit.state, !(1 << 6));
         self.store_state(param_off(6), &format!("{me}sp"));
-        self.vec_out();
+        self.vec_leave();
         self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
         self.label(run);
         self.declare(sig.head(false));

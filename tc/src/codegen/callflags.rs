@@ -44,6 +44,8 @@ pub(super) struct Marks {
     /// They have an instruction that writes the direction flag.
     pub direction: BTreeSet<u32>,
     pub bodies: crate::llvm::BodyFacts,
+    /// What each hands over of the vector registers at its calls and ways out.
+    pub words: BTreeMap<u32, facts::words::Words>,
 }
 
 /// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
@@ -153,6 +155,9 @@ pub(super) fn marks(
         read,
         direction,
         bodies,
+        words: (told.lanes(ir, &facts).into_iter())
+            .map(|(pc, f)| (pc, f.words))
+            .collect(),
     })
 }
 
