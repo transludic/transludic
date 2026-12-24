@@ -66,6 +66,8 @@ mod tests_realmode;
 #[cfg(test)]
 mod tests_refused;
 #[cfg(test)]
+mod tests_release_checks;
+#[cfg(test)]
 mod tests_retfw;
 #[cfg(test)]
 mod tests_smc;

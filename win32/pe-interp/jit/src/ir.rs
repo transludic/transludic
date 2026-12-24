@@ -1085,8 +1085,8 @@ pub fn param_off(k: u32) -> u32 {
     if k == P_FLAGS { S_FLAGS } else { k * 4 }
 }
 
-/// Checks the region's invariants (debug builds and tests): every block ends in exactly one
-/// terminator, values are defined before use, edges name existing blocks.
+/// Checks the region's invariants: every block ends in exactly one terminator, values are defined
+/// before use, edges name existing blocks.
 pub fn verify(r: &Region) -> Result<(), String> {
     let nb = r.blocks.len() as u32;
     if let Some((pc, b)) = r.entries.iter().find(|&&(_, b)| b >= nb) {
@@ -1283,4 +1283,13 @@ pub fn verify(r: &Region) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `r`, which tc is about to write: a lowered function, or a copy that the back end rewrote. An
+/// invariant that doesn't hold is a fault in tc and stops it, in every build.
+pub fn verified(r: Region) -> Region {
+    if let Err(why) = verify(&r) {
+        panic!("tc IR: the function at {:#x} is wrong: {why}", r.pc);
+    }
+    r
 }

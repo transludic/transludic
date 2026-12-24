@@ -388,7 +388,7 @@ pub(super) fn return_copy(r: &Region) -> Option<(usize, Region)> {
         }
         copy.blocks.push(b);
     }
-    Some((source, copy))
+    Some((source, crate::ir::verified(copy)))
 }
 
 impl Lx<'_> {
@@ -640,7 +640,7 @@ pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     add(Op::BrIf(fast, Target::Block(Edge { to, ..edge.clone() })));
     ops.extend([back, exit]);
     copy.blocks.push(body);
-    Some((i, copy))
+    Some((i, crate::ir::verified(copy)))
 }
 
 pub(super) const ARITHMETIC_FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF

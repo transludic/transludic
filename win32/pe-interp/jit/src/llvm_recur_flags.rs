@@ -259,8 +259,7 @@ fn preserved(r: &Region, entry: B, cont: B) -> Option<Region> {
         ops.push(Op::Bin(Bin::And, flags as V, i as V));
         ops.extend(suffix);
     }
-    debug_assert!(crate::ir::verify(&copy).is_ok());
-    Some(copy)
+    Some(crate::ir::verified(copy))
 }
 
 impl SelfLoop {
@@ -325,11 +324,6 @@ impl SelfLoop {
                 }
             }
         }
-        debug_assert!(
-            changed
-                .as_ref()
-                .is_none_or(|copy| crate::ir::verify(copy).is_ok())
-        );
-        changed
+        changed.map(crate::ir::verified)
     }
 }

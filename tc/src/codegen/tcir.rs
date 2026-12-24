@@ -1132,7 +1132,7 @@ impl CodeGen<'_> {
             return Err(("fallback", at.map(|i| (i.ip32(), i.mnemonic()))));
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
-        ir::verify(&r).map_err(|_| ("verify", None))?;
+        let r = ir::verified(r);
         // Every barrier head got its barrier (a head that isn't the start of one of the IR's
         // blocks would have none): else the function stays Rust.
         let barred: HashSet<u32> = r

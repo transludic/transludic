@@ -5,26 +5,23 @@
 //! defined twice (issues 2949, 2946) and a function that a module has twice (issue 2965), which
 //! opt reports without saying what is missing.
 //!
-//! `module` runs it on every tc module the back end writes, in a build with debug assertions:
-//! the tests of this crate and of tc. A game's tc is a release build and doesn't. The call
-//! strings that write `ptr %st, ptr %mem` out by hand beside emit_with's `params` (deusex-web
-//! issue 2964, the audit's R1) are compared this way with what their callee takes.
+//! `module` runs it on every module that tc's back ends write, in every build: a game is
+//! translated by a release build. The call strings that write `ptr %st, ptr %mem` out by hand
+//! beside emit_with's `params` (deusex-web issue 2964, the audit's R1) are compared this way with
+//! what their callee takes.
 
 use std::collections::{BTreeSet, HashMap};
 
-/// `ll`, a finished tc module. Panics in a build with debug assertions if `mismatches` finds
-/// something in it.
-pub(super) fn module(ll: String) -> String {
-    if cfg!(debug_assertions) {
-        let (bad, _) = mismatches(&[&ll]);
-        let name = ll.lines().find(|line| line.starts_with("define "));
-        assert!(
-            bad.is_empty(),
-            "a tc module that the back end wrote is wrong: {} (its first function: {})",
-            bad.join("; "),
-            name.unwrap_or("none")
-        );
-    }
+/// `ll`, a finished tc module. Panics if `mismatches` finds something in it.
+pub(crate) fn module(ll: String) -> String {
+    let (bad, _) = mismatches(&[&ll]);
+    let name = ll.lines().find(|line| line.starts_with("define "));
+    assert!(
+        bad.is_empty(),
+        "a tc module that the back end wrote is wrong: {} (its first function: {})",
+        bad.join("; "),
+        name.unwrap_or("none")
+    );
     ll
 }
 
@@ -177,9 +174,9 @@ pub(crate) fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     (bad, calls)
 }
 
-/// `module` itself, in a build that has it: a module passes through unchanged, and one whose
+/// `module` itself, in a release build too: a module passes through unchanged, and one whose
 /// call leaves an argument out is refused with the call named.
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod tests {
     const GOOD: &str = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
   %r = tail call i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in)
