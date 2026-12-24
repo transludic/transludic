@@ -2694,7 +2694,13 @@ impl Lx<'_> {
             && self.tail.is_none();
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let kept = self.vec.is_some_and(|f| f.kept(self.bi));
-        assert!(self.vec.is_none() || kept == (integer || fast.is_some()));
+        // A call `Flow` thinks leaves the registers alone has to be one of these: the copies
+        // stay as they are across it.
+        assert!(
+            !kept || integer || fast.is_some(),
+            "{:x}: kept call",
+            self.r.pc
+        );
         // By the whole function, as `forwardable` and `dirty_params` go: a block without vector
         // state has `vmask` 0 in any function.
         let conditional = vec_mask(self.r) == 0
@@ -4920,7 +4926,7 @@ fn emit_with<'a>(
             c.cont.is_some()
                 && !guarded
                 && match leaves.iter().find(|l| l.pc == pc) {
-                    Some(l) => vec_mask(l) == 0 && leaf::inline_return(l),
+                    Some(l) => tail.is_none() && vec_mask(l) == 0 && leaf::inline_return(l),
                     None if bodies_form => false,
                     None => {
                         let site = calls.get(bi).copied().flatten();
