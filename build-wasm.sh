@@ -154,6 +154,7 @@ packages="winapi-exe mine basicdd bench benchfn benchfnt pathsf threadsf dxp_pro
 if [[ "$desired" != "" && " $(sed -e 's/-exe//g' -e 's/-/_/g' <<< "$packages sbaitso-sbtalker") " != *" $desired "* ]]; then
     packages=$desired
 fi
+unread=()  # reports of loops nobody has read yet (WASM_CHECK below)
 for package in $packages; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
@@ -266,6 +267,17 @@ for package in $packages; do
         # program's crates measured before the link. The module that will run must still fit
         # that (web/wasm_frames.py; issue 3001), or the build fails here.
         python3 -I web/wasm_frames.py $out_dir/${file}/${file}_bg.wasm
+        # WASM_CHECK=<script>: `<script> --wasm <module>` before the module is split, and its status
+        # is the build's (deusex-web tools/verify_ir.py: a loop that nothing can end and that isn't
+        # in the program's list of accepted ones, issue 3037). For a program whose loops nobody has
+        # read yet it leaves <module>.loops.txt; the first line of that ends the build's output.
+        rm -f "${path%.wasm}.loops.txt"
+        if [[ -n "${WASM_CHECK:-}" ]]; then
+            python3 -I "$WASM_CHECK" --wasm "$path"
+            if [[ -f "${path%.wasm}.loops.txt" ]]; then unread+=("${path%.wasm}.loops.txt"); fi
+        else
+            echo "$file: no WASM_CHECK: its loops were not checked"
+        fi
     fi
     # A loop that polls for stop requests must go on polling in a browser, which may move a plain
     # load out of a loop that nothing can change memory in: such a loop in the module that will
@@ -313,4 +325,8 @@ for package in sbaitso-sbtalker; do
         path=web/exe/${file}/${file}_bg.wasm
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
+done
+
+for report in "${unread[@]}"; do
+    echo "$(head -n 1 "$report") ($report)"
 done
