@@ -216,6 +216,11 @@ mod tests_tcexec_site;
 mod tests_tcexec_spintrips;
 #[cfg(test)]
 mod tests_tcexec_stepkinds;
+// The runtime's own test harness (its tests_step_rows.rs runs with it too).
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "../../../../runtime/src/interp/tests_step_native32.rs"]
+mod tests_native32;
 #[cfg(test)]
 mod tests_tcexec_steps;
 #[cfg(test)]
