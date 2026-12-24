@@ -7,6 +7,7 @@ mod coverage;
 mod ip;
 mod jump_table;
 mod report;
+mod steps;
 mod tables;
 mod taken;
 #[cfg(test)]
@@ -19,6 +20,8 @@ mod tests_jump_table;
 mod tests_pointer_tables;
 #[cfg(test)]
 mod tests_scan_headers;
+#[cfg(test)]
+mod tests_steps;
 #[cfg(test)]
 mod tests_tables;
 mod unrolled;
@@ -173,6 +176,8 @@ struct Traverse<'a> {
     module: &'a Module,
     mem: &'a Memory,
     addr_info: &'a HashMap<u32, AddrInfo>,
+    /// tc IR mode: the instructions left to an interpreter step (State::ir_steps; steps.rs).
+    steps: Option<&'a crate::codegen::Steps>,
 
     /// Address of IAT entry => function it refers to.
     iat_refs: HashMap<u32, &'a Import>,
@@ -217,6 +222,7 @@ impl<'a> Traverse<'a> {
             module: &state.module,
             mem: &state.mem,
             addr_info: &state.addr_info,
+            steps: state.ir_steps.as_ref(),
 
             iat_refs: Default::default(),
             queue: IPQueue::default(),
@@ -325,6 +331,7 @@ impl<'a> Traverse<'a> {
             self.promote_immediates();
         }
         self.split_at_continuations();
+        self.split_after_steps();
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`
