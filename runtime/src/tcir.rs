@@ -273,6 +273,11 @@ fn translated_exit_kinds() {
     use crate::exit_kind::{self, pack};
     use crate::machine::{Target, func_slot};
 
+    // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
+    // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
+    // called then is refused and its wrapper returns the entry. Take turns with those tests.
+    #[cfg(feature = "interp")]
+    let _serial = crate::interp::tests::serial();
     const PC: u32 = 0xfedc_ba98;
     unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
         let ctx = unsafe { ctx_of(st) };
