@@ -8529,6 +8529,36 @@ pub(crate) fn check_linked_call(
     STEPS.get() != 0
 }
 
+/// The linked code at `entry`, and the interpreter from where it leaves (a call refused at the
+/// depth bound), against the interpreter alone, to `DONE`. Gives where it left.
+pub(crate) fn check_linked_rest(
+    ctx: &mut Context,
+    m: &Loaded,
+    entry: u32,
+    prep: impl Fn(&mut Context),
+) -> u32 {
+    let reset = |ctx: &mut Context| {
+        init(ctx, 2);
+        ctx.depth = 2;
+        ctx.unwinding = false;
+        prep(ctx);
+    };
+    reset(ctx);
+    let pc = interp_until(ctx, entry, 500_000, Some(DONE)).unwrap();
+    let expected = out(ctx, pc);
+    reset(ctx);
+    let left = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
+    assert_eq!((ctx.depth, ctx.unwinding), (2, left != DONE));
+    ctx.unwinding = false;
+    let pc = match left {
+        DONE => DONE,
+        pc => interp_until(ctx, pc, 500_000, Some(DONE)).unwrap(),
+    };
+    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
+    assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
+    left
+}
+
 #[test]
 fn tc_inline_repeated_child() {
     let _serial = crate::tests_exec::serial();

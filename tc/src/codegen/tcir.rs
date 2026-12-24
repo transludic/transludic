@@ -1274,6 +1274,7 @@ impl CodeGen<'_> {
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.reads_flags = Some(marks.read);
+            plan.words = Some(marks.words);
             plan.direction = marks.direction;
             plan.bodies = marks.bodies;
             if let Some(kept) = kept {
