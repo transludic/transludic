@@ -1059,10 +1059,21 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (HDC dc; struct IDirectDrawSurface4 **surface)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_GetSurfaceFromDC
     #[win32_derive::dllexport]
-    pub fn GetSurfaceFromDC(_ctx: &mut Context, _this: u32, _dc: u32, _surface: u32) -> u32 {
+    pub fn GetSurfaceFromDC(ctx: &mut Context, _this: u32, dc: u32, surface: u32) -> u32 {
         note("IDirectDraw4::GetSurfaceFromDC");
-        DDERR_NOTFOUND
+        if surface == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        if let Some(s) = surface_with_dc(dc) {
+            surface_addref(s);
+            out_ptr(ctx, surface, s);
+            DD_OK
+        } else {
+            out_ptr(ctx, surface, 0);
+            DDERR_NOTFOUND
+        }
     }
 
     /// HRESULT ()

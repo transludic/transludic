@@ -67,6 +67,8 @@ mod tests_flip_rotate;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
+mod tests_get_surface_from_dc;
+#[cfg(test)]
 mod tests_legacy_lighting;
 #[cfg(test)]
 mod tests_mip_sublevel_caps;
@@ -1578,6 +1580,17 @@ fn surface_dcs() -> std::sync::MutexGuard<'static, Vec<(u32, u32, bool)>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The surface that currently holds `dc` (from GetDC until ReleaseDC), if any.
+pub(crate) fn surface_with_dc(dc: u32) -> Option<u32> {
+    if dc == 0 {
+        return None;
+    }
+    surface_dcs()
+        .iter()
+        .find(|&&(_, d, _)| d == dc)
+        .map(|&(s, _, _)| s)
+}
+
 /// IDirectDrawSurface4::GetDC (and IDirectDrawSurface's). Wine: dlls/ddraw/surface.c
 /// ddraw_surface7_GetDC over wined3d_texture_get_dc (ddraw's textures are GET_DC_LENIENT: a
 /// locked surface still gets a DC):
@@ -2244,4 +2257,26 @@ pub fn DirectDrawEnumerateExW(
 ) -> u32 {
     note("DirectDrawEnumerateExW");
     DDERR_UNSUPPORTED
+}
+
+/// Top-level ddraw!GetSurfaceFromDC: look up the surface owning `dc`, falling back to `ddraw`
+/// for surfaces created via DirectDrawCreateEx.
+// Wine: dlls/ddraw/main.c GetSurfaceFromDC
+#[win32_derive::dllexport]
+pub fn GetSurfaceFromDC(ctx: &mut Context, dc: u32, surface: u32, device_dc: u32) -> u32 {
+    note("GetSurfaceFromDC");
+    if surface == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    if device_dc == 0 {
+        out_ptr(ctx, surface, 0);
+        return DDERR_INVALIDPARAMS;
+    }
+    if let Some(s) = surface_with_dc(dc) {
+        surface_addref(s);
+        out_ptr(ctx, surface, s);
+        out_ptr(ctx, device_dc, 0);
+        return DD_OK;
+    }
+    crate::ddraw::GetSurfaceFromDC(ctx, dc, surface, device_dc) as u32
 }
