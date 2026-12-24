@@ -214,6 +214,26 @@ fn names(op: &Op) -> Lanes {
     }
 }
 
+/// The exit goes to a word that it takes off the stack, as a `ret` does and a jump through a
+/// pointer doesn't.
+fn pops(x: &Exit, ops: &[Op]) -> bool {
+    // A value without the constants added to it, and their sum.
+    let base = |mut v: V| {
+        let mut sum = 0u32;
+        while let Some(Op::Bin(Bin::Add, a, b)) = ops.get(v as usize)
+            && let Some(Op::Const(k)) = ops.get(*b as usize)
+        {
+            (v, sum) = (*a, sum.wrapping_add(*k));
+        }
+        (v, sum)
+    };
+    let Some(Op::Load { size: 4, addr, .. }) = ops.get(x.pc as usize) else {
+        return false;
+    };
+    let ((from, k), (esp, n)) = (base(*addr), base(x.state[P_ESP as usize]));
+    from == esp && (4..=4 + 0xffff).contains(&n.wrapping_sub(k))
+}
+
 /// An op that does nothing but make its value.
 fn pure(op: &Op) -> bool {
     matches!(
@@ -247,9 +267,11 @@ fn pure(op: &Op) -> bool {
 /// from nothing.
 fn sources(ops: &[Op], op: &Op, mut f: impl FnMut(V)) {
     let same = |x: V, y: V| {
+        let (from, to) = (x.min(y) as usize, x.max(y) as usize);
         x == y
-            || matches!((ops.get(x as usize), ops.get(y as usize)),
-                (Some(Op::LoadState(p)), Some(Op::LoadState(q))) if p == q)
+            || matches!((ops.get(from), ops.get(to)),
+                (Some(Op::LoadState(p)), Some(Op::LoadState(q)))
+                    if p == q && ops[from..to].iter().all(|o| writes(o) & lane(*p) == 0))
     };
     let nothing = match op {
         Op::Packed { op, wide, a, b } => {
@@ -588,6 +610,9 @@ pub fn analyze(
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
                 // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
                 (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
+                // A jump through a pointer leaves a chunk like that too: to a sibling chunk (a
+                // table's arm in it), if not out of the function.
+                (EXIT_RET, _) if r.split && !pops(x, &b.ops) => Way::Anything,
                 (EXIT_RET, _) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => match code(t) {
                     Way::Anything if outside(x.at).is_some() => Way::Nothing,

@@ -314,6 +314,57 @@ fn chunks_of_a_split_function() {
     }
 }
 
+/// A jump through a pointer out of a chunk may go to a sibling chunk (a table's arm in it), a
+/// `ret` can't.
+#[test]
+fn a_jump_through_a_pointer_out_of_a_chunk() {
+    let bodies: [(Body, Kind, Lanes); 2] = [
+        (
+            |a| {
+                a.movss(xmm0, dword_ptr(DATA))?;
+                a.jmp(ecx)
+            },
+            Kind::Jump,
+            x(0, 15),
+        ),
+        (
+            |a| {
+                a.movss(xmm0, dword_ptr(DATA))?;
+                a.add(esp, 16)?;
+                a.ret_1(8)
+            },
+            Kind::Return,
+            0,
+        ),
+    ];
+    for (body, kind, store) in bodies {
+        let regions = [
+            chunk(F, F + 0x100, false, body),
+            chunk(F + 0x100, F, false, |a| {
+                a.movss(dword_ptr(DATA), xmm0)?;
+                a.ret()
+            }),
+        ];
+        let all = with(&regions, &[], &|_| Some(F));
+        let s = all[&F].sites[0];
+        assert_eq!((s.kind, s.store), (kind, store));
+    }
+}
+
+/// The same word read before and after something wrote it is two values.
+#[test]
+fn a_word_read_again_after_a_write() {
+    let f = &of(&[(F, |a| {
+        a.movd(eax, xmm0)?;
+        a.fxrstor(ptr(DATA))?;
+        a.movd(edx, xmm0)?;
+        a.xor(eax, edx)?;
+        a.mov(dword_ptr(DATA), eax)?;
+        a.ret()
+    })])[&F];
+    assert_eq!(f.reads, x(0, 1));
+}
+
 /// The mm registers, two words each.
 #[test]
 fn mmx_words() {
