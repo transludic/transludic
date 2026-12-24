@@ -47,6 +47,30 @@ fn chain_ends_at_the_stack_base() {
     }
 }
 
+/// Registers a broken program left pointing nowhere don't end the report: an fs_base outside the
+/// guest memory is no TEB (not even one whose fs:4 wraps to a dword that looks like a stack base),
+/// and an esp outside it is no stack.
+#[test]
+fn chain_ignores_an_fs_base_or_esp_outside_the_memory() {
+    let mut ctx = chain_context();
+    let limit = ctx.memory.bytes.len() as u32;
+    // fs:4 of an fs_base of -4: a stack base that would end the scan before 0x1005.
+    ctx.memory.write::<u32>(0, 0x8004);
+    let mut chain_of = |fs_base: u32, esp: u32| {
+        ctx.cpu.regs.fs_base = fs_base;
+        ctx.cpu.regs.esp = esp;
+        let mut chain = String::new();
+        write_chain(&ctx, &mut chain).unwrap();
+        chain
+    };
+    for fs_base in [limit - 4, limit, 0x8000_0000, 0xffff_fffc, 0xffff_ffff] {
+        assert_eq!(chain_of(fs_base, 0x8000), "[\"0x1005\"]", "fs {fs_base:#x}");
+    }
+    for esp in [limit - 4, limit, 0xffff_fffc, 0xffff_ffff] {
+        assert_eq!(chain_of(0, esp), "[]", "esp {esp:#x}");
+    }
+}
+
 /// Counts the allocations a thread makes while it asks to (`allocations`). `host-heap-stats` has a
 /// global allocator of its own (memstat.rs).
 #[cfg(not(feature = "host-heap-stats"))]

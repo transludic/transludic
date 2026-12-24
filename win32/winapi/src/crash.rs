@@ -136,7 +136,8 @@ fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
     let (mut at, mut n) = (r.esp & !3, 0u32);
     let mut end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
     if r.fs_base != 0 && r.fs_base < limit.saturating_sub(8) {
-        let base = ctx.memory.read::<u32>(r.fs_base + 4);
+        // (fs_base + 4 is inside the guest memory: tested just above.)
+        let base = ctx.memory.read::<u32>(r.fs_base.wrapping_add(4));
         if base > at {
             end = end.min(base);
         }
@@ -626,11 +627,15 @@ pub fn guard_guest(mem: &Memory) {
         return;
     }
     // The reserve's whole pages: the same distance from `base` as the guest's top 64 KiB, less
-    // 4 GiB, so the same few bytes before a page boundary stay readable in both.
-    let front = (base - runtime::NATIVE_GUARD).next_multiple_of(page);
+    // 4 GiB, so the same few bytes before a page boundary stay readable in both. (`base` is
+    // NATIVE_GUARD, 16 pages, past the allocation's start: neither difference wraps.)
+    let front = base
+        .wrapping_sub(runtime::NATIVE_GUARD)
+        .next_multiple_of(page);
     let null = base & !(page - 1);
     // Safety: as above.
-    let r = unsafe { libc::mprotect(front as *mut libc::c_void, null - front, libc::PROT_NONE) };
+    let len = null.wrapping_sub(front);
+    let r = unsafe { libc::mprotect(front as *mut libc::c_void, len, libc::PROT_NONE) };
     if r != 0 {
         log::warn!("guest memory guard: mprotect of the reserve before address 0 failed");
     }
