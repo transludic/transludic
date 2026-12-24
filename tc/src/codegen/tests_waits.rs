@@ -824,3 +824,14 @@ fn a_moving_access_ends_at_any_bound() {
         ]],
     );
 }
+
+/// A number of 32 bits doubled 40 times is 0 at the end of every round, and then it is
+/// for another thread to write the 0 it is compared with. Each `add eax,eax` has two ways back to
+/// the same value: tc must not go all 2^40 of them (it would not come back from here).
+#[test]
+fn a_value_added_to_itself_is_followed_within_bounds() {
+    // h: add eax,eax (40 times); cmp eax,[edi]; jne h
+    let mut code = [0x03, 0xc0].repeat(40);
+    code.extend([0x3b, 0x07, 0x75, 0xac]);
+    is_a_wait("doubled 40 times", &[&code]);
+}

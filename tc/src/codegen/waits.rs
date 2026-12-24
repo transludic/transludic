@@ -1768,6 +1768,10 @@ impl<'a> Proof<'a> {
 
     /// The places before the head that `v` is counted on from.
     fn roots(&self, v: &[Cell], seen: &mut BTreeSet<Place>, found: &mut Vec<Place>) {
+        // Both halves of a sum may be the same value: `add eax,eax` n times has 2^n ways back.
+        if !self.on() {
+            return;
+        }
         if let Some(at) = self.place(v) {
             if at.0 == self.head {
                 found.push(at);
