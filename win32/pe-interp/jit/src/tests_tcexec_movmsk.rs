@@ -132,6 +132,15 @@ const CASES: &[(&str, Body)] = &[
         a.mov(dword_ptr(edi + 4), eax)?;
         a.emms()
     }),
+    ("the three masks of one register", |a| {
+        a.movups(xmm0, xmmword_ptr(esi))?;
+        a.movmskps(eax, xmm0)?;
+        a.movmskpd(ecx, xmm0)?;
+        a.pmovmskb(edx, xmm0)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.mov(dword_ptr(edi + 4), ecx)?;
+        a.mov(dword_ptr(edi + 8), edx)
+    }),
     ("the three masks of one register, joined", |a| {
         a.movups(xmm0, xmmword_ptr(esi))?;
         a.movmskps(eax, xmm0)?;
@@ -334,8 +343,10 @@ fn tc_sign_mask_is_one_instruction() {
         ("movmskpd", &[("movmskpd", 1)]),
         ("pmovmskb xmm", &[("pmovmskb", 1)]),
         ("pmovmskb mm", &[("pmovmskb", 2)]),
+        // Without the joined case's own `shl` and `or` (whose shifts and ZF bit pack as `shll`),
+        // so the strict no-shift check below still catches any lane-by-lane mask lowering.
         (
-            "the three masks of one register, joined",
+            "the three masks of one register",
             &[("movmskps", 1), ("movmskpd", 1), ("pmovmskb", 1)],
         ),
         (

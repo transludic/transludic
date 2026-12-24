@@ -8973,8 +8973,12 @@ pub(crate) fn check_linked_rest(
     assert_eq!((ctx.depth, ctx.unwinding), (2, left != DONE));
     ctx.unwinding = false;
     let mut pc = left;
+    let mut budget = 500_000usize;
     while pc != DONE {
-        pc = interp_until(ctx, pc, 500_000, Some(DONE)).unwrap();
+        assert!(budget > 0, "left at {left:#x}: interpreter: no return to DONE");
+        let before = STEPS.get();
+        pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
+        budget = budget.saturating_sub((STEPS.get() - before) as usize);
     }
     let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
