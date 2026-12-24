@@ -631,6 +631,13 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvtpi2pd
             | Cvtpd2pi
             | Cvttpd2pi
+            // jit tests_tcfn_bswap.
+            | Bswap
+            // jit tests_tcfn_pushfw.
+            | Pushf
+            | Popf
+            // jit tests_tcfn_smsw.
+            | Smsw
     )
 }
 
@@ -647,7 +654,9 @@ pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Pushfd
+        Pushf
+            | Popf
+            | Pushfd
             | Popfd
             | Cli
             | Sti
@@ -729,18 +738,21 @@ pub(super) fn interp_exit(
     None
 }
 
-/// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, which
-/// Rust mode's goto returns to the trampoline instead of entering (func.rs goto); the IR leaves
-/// there with EXIT_RET (front::Formed::with_siblings). None: `entry` isn't a chunk.
-pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<HashSet<u32>> {
+/// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, each
+/// with the entry of the chunk it is in, and the whole function's entry. Rust mode's goto
+/// returns such a block's address to the trampoline instead of entering the chunk (func.rs
+/// goto); the IR leaves there with EXIT_CHUNK (front::Formed::with_chunks), which is the same
+/// return in the module for every target and a tail call of the sibling in the x86-64 one
+/// (theseus-jit llvm_chunk.rs). None: `entry` isn't a chunk.
+pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<(HashMap<u32, u32>, u32)> {
     let &whole = part.split.get(&entry)?;
-    Some(
-        part.owner
-            .iter()
-            .filter(|&(_, o)| *o != entry && part.split.get(o) == Some(&whole))
-            .map(|(&b, _)| b)
-            .collect(),
-    )
+    let blocks = part
+        .owner
+        .iter()
+        .filter(|&(_, o)| *o != entry && part.split.get(o) == Some(&whole))
+        .map(|(&b, &o)| (b, o))
+        .collect();
+    Some((blocks, whole))
 }
 
 /// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
@@ -820,9 +832,9 @@ impl CodeGen<'_> {
                 };
                 return Err((why, Some((i.ip.to_addr(), m))));
             }
-            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
-            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
-            // front end's are the Windows ones.
+            // A flat DOS program's pushfd/popfd and pushfw/popfw carry runtime::dos's IF, and its
+            // port I/O and cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs,
+            // string.rs); the front end's are the Windows ones.
             // And a far jump through memory, which the front end takes as Rust mode does in a
             // Windows module; a DOS module's stays in Rust mode (2968).
             let rust_only = |i: &crate::Instr| {
@@ -891,7 +903,7 @@ impl CodeGen<'_> {
             None => formed,
         };
         let formed = match siblings {
-            Some(s) => formed.with_siblings(s),
+            Some((blocks, whole)) => formed.with_chunks(blocks, whole),
             None => formed,
         };
         // Rust mode's cpuid (misc.rs); 64-bit code's stays a fallback (cpuid64).

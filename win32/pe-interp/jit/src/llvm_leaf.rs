@@ -1015,10 +1015,17 @@ impl Lx<'_> {
                 "  {me}ret = call i32 @tcir_dispatch(ptr %st, i32 {target})"
             );
         } else {
-            // For a `leaf` call this low half is the return address as it stands: nothing below
-            // tests the kind, since a return-only body gives EXIT_RET and nothing else. So such
-            // a body must never return EXIT_KEPT (runtime exit_kind.rs), whose low half is the
-            // address inverted; or this path has to decode it first.
+            // For a `leaf` call this low half is the address as it stands: nothing below tests
+            // the kind. Two kinds reach here, both with the address in the low half. A
+            // return-only body gives EXIT_RET and nothing else. A guarded helper
+            // (`leaf::guarded`, also called with `leaf` set) is not return-only: when its one
+            // nested call returns elsewhere or is refused at the depth bound it leaves with
+            // EXIT_UNWIND, the caller's compare of this address with its continuation then
+            // unwinds as well, and runtime `tcir_call_nested` has marked the Context for an
+            // address that happens to equal that continuation. So neither kind of body may
+            // return EXIT_KEPT (runtime exit_kind.rs), whose low half is the address inverted,
+            // and a guarded body's own `ret` is a place where KEPT would be written: either
+            // those bodies never produce it, or this path decodes it first.
             let _ = writeln!(
                 self.body,
                 "  {me}res = call i64 {call}

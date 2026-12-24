@@ -125,13 +125,22 @@ fn guest_state(out: &mut impl Write) -> std::fmt::Result {
     Ok(())
 }
 
-/// Up to 16 return addresses on the guest stack, innermost first, as a JSON array.
+/// Up to 16 return addresses on the guest stack, innermost first, as a JSON array. The scan
+/// ends at the thread's stack base (its TEB's StackBase) when esp is below it: nothing above
+/// is this thread's stack. A normal exit's report has a short stack, and scanning the 64 KiB
+/// above it cost each run some 16,000 lookups (gap EXITRPT).
 fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
     let r = &ctx.cpu.regs;
     out.write_str("[")?;
     let limit = ctx.memory.bytes.len() as u32;
     let (mut at, mut n) = (r.esp & !3, 0u32);
-    let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
+    let mut end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
+    if r.fs_base != 0 && r.fs_base < limit.saturating_sub(8) {
+        let base = ctx.memory.read::<u32>(r.fs_base + 4);
+        if base > at {
+            end = end.min(base);
+        }
+    }
     while at < end && n < 16 {
         let v = ctx.memory.read::<u32>(at);
         // Search the static code map directly. A long stack scan through find_func

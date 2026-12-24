@@ -359,6 +359,9 @@ pub(crate) struct Loaded {
     pub(crate) spins: *mut u32,
     /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
     pub(crate) limit: *mut u32,
+    /// The stubs' `tcir_after_return` (runtime interrupt.rs AFTER_RETURN): a test may set it, as
+    /// a request deferred to the trampoline does.
+    pub(crate) owed: *mut u8,
     /// The simulated scheduler mode, local to these stubs.
     pub(crate) parallel: *mut u8,
     /// The stubs' `tcir_safepoint_requests` (runtime interrupt.rs SAFEPOINT_REQUESTS), 0 at
@@ -501,6 +504,8 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     assert!(!limit.is_null(), "{name}: no tcx_limit");
     let parallel = unsafe { dlsym(h, c"tcx_parallel".as_ptr()) } as *mut u8;
     assert!(!parallel.is_null(), "{name}: no tcx_parallel");
+    let owed = unsafe { dlsym(h, c"tcx_owed".as_ptr()) } as *mut u8;
+    assert!(!owed.is_null(), "{name}: no tcx_owed");
     let requests = unsafe { dlsym(h, c"tcx_requests".as_ptr()) } as *mut u32;
     assert!(!requests.is_null(), "{name}: no tcx_requests");
     let safepoint = unsafe { dlsym(h, c"tcx_safepoint".as_ptr()) } as *mut usize;
@@ -518,6 +523,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         calls,
         ptrs,
         limit,
+        owed,
     })
 }
 
@@ -638,6 +644,7 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
         "@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n@tcir_count = global [5 x i64] zeroinitializer\n",
     );
     s += "@tcir_parallel = alias i8, ptr @tcx_parallel\n@tcx_parallel = global i8 0\n";
+    s += "@tcir_after_return = alias i8, ptr @tcx_owed\n@tcx_owed = global i8 0\n";
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     // ir::Op::Barrier's request word and safepoint entry (`Loaded::requests`, `safepoint`).
     s += "@tcir_safepoint_requests = alias i32, ptr @tcx_requests\n@tcx_requests = global i32 0\n@tcx_safepoint = global ptr null\ndefine void @tcir_safepoint() {\n  %p = load ptr, ptr @tcx_safepoint\n  call void %p()\n  ret void\n}\n";
@@ -1019,6 +1026,15 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
 pub(crate) fn check_hooked_ran(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hooks) -> bool {
     let form = llvm::Addresses::Wrapping;
     check_addressed(name, cases, runs, hooks, false, form, |_| {})
+}
+
+/// `check_hooked` on both modules tc makes of a function: the portable one, which wasm and the
+/// other targets get, and the one that uses x86-64's own instructions (llvm::module_tc_target).
+pub(crate) fn check_both(name: &str, cases: &[Fun], runs: usize, hooks: &Hooks) {
+    for native_sse in [false, true] {
+        let name = format!("{name}{}", if native_sse { "_host" } else { "" });
+        check_target(&name, cases, runs, hooks, native_sse, |_| {});
+    }
 }
 
 /// Inspect the same LLVM module that runs against the oracle.
