@@ -574,9 +574,10 @@ fn child(name: &str, mode: &str) -> (bool, String) {
     (ok, text + &String::from_utf8_lossy(&out.stderr))
 }
 
-/// The translated function, and code that is none.
+/// The translated function, and code that is none, on another page: the last function of a
+/// table reaches to the end of its page (runtime code_copy.rs `Runs`).
 const SRC: u32 = 0xD_0000;
-const OTHER: u32 = 0xD_0100;
+const OTHER: u32 = 0xD_2000;
 /// The routines' size in dwords.
 const DWORDS: u32 = 6;
 /// Where their immediate byte is: past the 16 bytes a changed copy is known by (code_copy.rs).
@@ -887,9 +888,8 @@ fn fault_in(name: &str, mode: String) {
         let r = &mut ctx.cpu.regs;
         r.ecx = count;
         r.esi = DATA + 0x80;
-        if short {
-            r.edx = count;
-        }
+        r.eax = 0;
+        r.edx = if short { count } else { 0 };
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008

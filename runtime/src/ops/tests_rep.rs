@@ -24,12 +24,13 @@ fn model(m: &mut [u8], size: u32, count: u32, si: u32, di: u32, down: bool, from
             si.wrapping_add(k.wrapping_mul(step)) as usize,
             di.wrapping_add(k.wrapping_mul(step)) as usize,
         );
-        for b in 0..size as usize {
-            m[d + b] = match from {
-                Some(v) => v.to_le_bytes()[b],
-                None => m[s + b],
-            };
-        }
+        // Each element is read whole before it is written.
+        let size = size as usize;
+        let v = match from {
+            Some(v) => v.to_le_bytes()[..size].to_vec(),
+            None => m[s..s + size].to_vec(),
+        };
+        m[d..d + size].copy_from_slice(&v);
     }
 }
 
