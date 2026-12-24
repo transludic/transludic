@@ -27,7 +27,7 @@ use crate::tests_exec::Asm;
 use crate::tests_ir::tool;
 use crate::tests_tcexec_fns::{
     BARRIERS_DROPPED, CODE, DATA, DONE, Fun, Hooks, Loaded, POKED, SPAN, assemble, b, blocks_of,
-    check_target, fun, init, load, stubs,
+    check_target, fun, init, load, load_modules, stubs,
 };
 use crate::tests_tcexec_opt::build::Config;
 use crate::{front, ir, llvm};
@@ -649,22 +649,78 @@ impl LeafWait {
         }
     }
 
-    /// The caller's module, with the leaves tc lets it take in.
-    fn module(&self, (caller, leaf): (Head, Head)) -> String {
+    /// The caller's module, with the leaves tc lets it take in, and the leaf's own.
+    fn modules(&self, (caller, leaf): (Head, Head), form: Form) -> Vec<String> {
         let leaf = lowered_with(&self.leaf, LEAF, leaf);
         let mut caller = lowered_with(&self.caller, CODE, caller);
         if self.heads.0 == Head::Barrier {
             // Entered in the loop, the stack could be anywhere (`polls_apart`).
             caller.entries.retain(|e| e.0 == CODE);
         }
-        llvm::module_tc_linked(
-            &caller,
-            &HashMap::from([(LEAF, &leaf)]),
-            &|pc| Some(format!("tcc_{pc:x}")),
-            &Default::default(),
-        )
-        .0
+        linked(&[&caller, &leaf], form)
     }
+}
+
+/// How a module of tc's keeps the guest's registers between functions: in the state, for a target
+/// without a register form, or in host registers, as x86-64 has them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Portable,
+    Registers,
+}
+
+const FORMS: [Form; 2] = [Form::Portable, Form::Registers];
+
+impl Form {
+    /// The symbol of a function's code.
+    fn body(self, pc: u32) -> String {
+        match self {
+            Form::Portable => format!("t_{pc:x}"),
+            Form::Registers => format!("tr_{pc:x}"),
+        }
+    }
+}
+
+/// `regions` as tc writes them: a module for each, whether another has a copy of it or not
+/// (tcir.rs `modules`). A call that stays enters the callee's own module without its C entry.
+fn linked(regions: &[&ir::Region], form: Form) -> Vec<String> {
+    let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, *r)).collect();
+    let mut plan = llvm::Indirect::default();
+    if form == Form::Registers {
+        plan.registers = Some(&crate::calls::X86_64);
+    }
+    let callee = |pc: u32| Some(format!("tcc_{pc:x}"));
+    let texts = regions.iter().map(|r| {
+        let (portable, native) = llvm::module_tc_linked(r, &by_pc, &callee, &plan);
+        match form {
+            Form::Portable => portable,
+            Form::Registers => native.expect("the form is on"),
+        }
+    });
+    texts.collect()
+}
+
+/// The modules of `linked` loaded together, with the runtime's stubs.
+fn load_linked(texts: &[String], stubs: &str, name: &str) -> Option<Loaded> {
+    let mut modules: Vec<&str> = texts.iter().map(String::as_str).collect();
+    modules.push(stubs);
+    load_modules(&modules, name, &[CODE])
+}
+
+/// The lines of `ll` that define a function of the leaf at LEAF, whatever its form's name for it.
+fn leaf_copies(ll: &str) -> Vec<&str> {
+    let name = format!("_{LEAF:x}(");
+    let defines = |l: &&str| l.starts_with("define ") && l.contains(&name);
+    ll.lines().filter(defines).collect()
+}
+
+/// The calls of the leaf at LEAF among `lines`: by its C entry, by its code or by the code of a
+/// private copy. (`tm_`, where a plan of a copy's own doesn't hold, isn't one: the copy is in.)
+fn leaf_calls<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let names = ["tcc", "t", "tr", "tl"].map(|n| format!("@{n}_{LEAF:x}("));
+    lines
+        .filter(|l| l.contains("call ") && names.iter().any(|n| l.contains(n)))
+        .collect()
 }
 
 /// `waits` after six forks: more blocks than a leaf with an entry of its own may have
@@ -838,9 +894,10 @@ fn ends(m: &Loaded, enter: Enter, turns: bool, limit: std::time::Duration) -> bo
 /// Each runs on a thread that another thread's write ends, the leaf that waits also by the
 /// short way in (`runtime::tcir::call_leaf`).
 ///
-/// The controls: the same without what the waiting loop has at its head, each in a child of
-/// this binary that watches its thread for two seconds (they only bound how long it is
-/// watched: it can't end) and exits around it.
+/// The controls: the same without what the waiting loop has at its head. Where threads take turns
+/// each is in a child of this binary that watches its thread for two seconds (they only bound how
+/// long it is watched: it can't end) and exits around it. In parallel such a loop ends or not as
+/// LLVM has moved its load, so there the control is of the text (`no_fence_in_loops`).
 #[test]
 fn a_wait_with_an_inlined_leaf_ends() {
     const CONTROL: &str = "TCX_LEAF_WAIT_CONTROL";
@@ -851,30 +908,46 @@ fn a_wait_with_an_inlined_leaf_ends() {
     let turns = |w: &LeafWait| w.heads.0 != Head::Barrier;
     let all = leaf_waits();
     if let Some(n) = control {
-        let w = &all[n];
-        watched(CONTROL, &w.module(w.without()), &stubs, turns(w));
+        let w = &all[n / 2];
+        let texts = w.modules(w.without(), FORMS[n % 2]);
+        watched(CONTROL, &texts, &stubs);
     }
-    for w in &all {
-        let ll = w.module(w.heads);
-        let Some(text) = optimised(&ll, "x86_64", name) else {
+    for (w, form) in all.iter().flat_map(|w| FORMS.map(|f| (w, f))) {
+        let texts = w.modules(w.heads, form);
+        let what = format!("{}, {form:?}", w.what);
+        // The copy is private and always inlined: LLVM takes the leaf in after tc has judged.
+        let copies = leaf_copies(&texts[0]);
+        assert!(!copies.is_empty(), "{what}: no copy:\n{}", texts[0]);
+        for l in copies {
+            assert!(l.contains("internal ") && l.contains("alwaysinline"), "{l}");
+        }
+        let Some(text) = optimised(&texts[0], "x86_64", name) else {
             return;
         };
-        let what = w.what;
-        let looped = in_loops(&text, &format!("t_{CODE:x}"));
+        let looped = in_loops(&text, &form.body(CODE));
         let has = |s: &str| looped.iter().any(|l| l.contains(s));
         assert!(!looped.is_empty(), "{what}: no loop in the caller:\n{text}");
+        let calls = leaf_calls(looped.iter().map(String::as_str));
         assert!(
-            !has("@tcc_"),
-            "{what}: the leaf isn't in its caller:\n{text}"
+            calls.is_empty(),
+            "{what}: the leaf isn't in its caller: {calls:?}\n{text}"
         );
-        assert!(has(" = load "), "{what}: nothing read in the loop:\n{text}");
+        // The barrier's own load of the request word is none of the program's.
+        let reads = |l: &String| l.contains(" = load ") && !l.contains("@tcir_safepoint_requests");
+        assert!(
+            looped.iter().any(reads),
+            "{what}: nothing read in the loop:\n{text}"
+        );
         let head = ["call void @tcir_spin()", FENCE.trim()][!turns(w) as usize];
         assert!(has(head), "{what}: no {head} in the loop:\n{text}");
-        let Some(m) = load(&ll, &stubs, name, &[CODE]) else {
+        let Some(m) = load_linked(&texts, &stubs, name) else {
             return;
         };
         let ended = ends(&m, runtime::tcir::enter, turns(w), LIMIT);
         assert!(ended, "{what}: never ended:\n{text}");
+        if !turns(w) {
+            no_fence_in_loops(&w.modules(w.without(), form)[0], &form.body(CODE), &what);
+        }
     }
     let alone = lowered_with(&waits(), CODE, Head::Counted);
     assert!(llvm::tc_return_leaf(&alone));
@@ -887,8 +960,11 @@ fn a_wait_with_an_inlined_leaf_ends() {
         return;
     };
     assert!(ends(&m, runtime::tcir::call_leaf, true, LIMIT), "call_leaf");
-    for (n, w) in all.iter().enumerate() {
-        goes_on(name, CONTROL, n, w.what);
+    for (n, w) in all.iter().enumerate().filter(|(_, w)| turns(w)) {
+        for (k, form) in FORMS.iter().enumerate() {
+            let what = format!("{}, {form:?}", w.what);
+            goes_on(name, CONTROL, 2 * n + k, &what);
+        }
     }
 }
 
@@ -904,12 +980,27 @@ fn control_of(control: &str) -> Option<usize> {
     Some(n.parse().unwrap())
 }
 
-/// A control's child (`control_of`): whether the wait in `ll` ends in the two seconds it is
-/// watched for.
-fn watched(control: &str, ll: &str, stubs: &str, turns: bool) -> ! {
-    let m = load(ll, stubs, control, &[CODE]).unwrap();
+/// The parallel mode's control: without the barrier nothing in the optimised loops of `func`
+/// makes LLVM read a word again, whether it does or not.
+fn no_fence_in_loops(ll: &str, func: &str, what: &str) {
+    let Some(text) = optimised(ll, "x86_64", what) else {
+        return;
+    };
+    let looped = in_loops(&text, func);
+    assert!(
+        !looped.is_empty(),
+        "{what}: the control has no loop:\n{text}"
+    );
+    let fence = looped.iter().any(|l| l.contains(FENCE.trim()));
+    assert!(!fence, "{what}: a fence without a barrier:\n{text}");
+}
+
+/// A control's child (`control_of`): whether the wait in `texts`, of threads that take turns, ends
+/// in the two seconds it is watched for.
+fn watched(control: &str, texts: &[String], stubs: &str) -> ! {
+    let m = load_linked(texts, stubs, control).unwrap();
     let watched = std::time::Duration::from_secs(2);
-    let ended = ends(&m, runtime::tcir::enter, turns, watched);
+    let ended = ends(&m, runtime::tcir::enter, true, watched);
     println!("{control} {}", if ended { "ended" } else { "waiting" });
     std::process::exit(0);
 }
@@ -965,7 +1056,7 @@ fn a_wait_behind_a_call_in_a_block_ends() {
         (ret.ip32(), &code[4..]),
     ];
     let leaf = lowered_with(&b(|a| a.ret()), LEAF, Head::Bare);
-    let module = |head: Head| {
+    let modules = |head: Head, form: Form| {
         let f = front::tcfn::form(CODE, &blocks).unwrap();
         let f = match head {
             Head::Bare => f,
@@ -975,9 +1066,7 @@ fn a_wait_behind_a_call_in_a_block_ends() {
         let mut r = front::tcfn::lower(&f).0;
         // Entered in the loop, the stack could be anywhere (`polls_apart`).
         r.entries.retain(|e| e.0 == CODE);
-        let leaves = HashMap::from([(LEAF, &leaf)]);
-        let callee = |pc: u32| Some(format!("tcc_{pc:x}"));
-        llvm::module_tc_linked(&r, &leaves, &callee, &Default::default()).0
+        linked(&[&r, &leaf], form)
     };
     let stubs = stubs(&BTreeSet::from([LEAF]));
     let modes = [
@@ -985,21 +1074,36 @@ fn a_wait_behind_a_call_in_a_block_ends() {
         ("parallel", Head::Barrier, false),
     ];
     if let Some(n) = control {
-        watched(CONTROL, &module(Head::Bare), &stubs, modes[n].2);
+        watched(CONTROL, &modules(Head::Bare, FORMS[n]), &stubs);
     }
-    for (n, &(what, head, turns)) in modes.iter().enumerate() {
-        let Some(m) = load(&module(head), &stubs, name, &[CODE]) else {
-            return;
-        };
-        let ended = ends(&m, runtime::tcir::enter, turns, LIMIT);
-        assert!(ended, "{what}: never ended");
-        goes_on(name, CONTROL, n, what);
+    for (what, head, turns) in modes {
+        for (k, form) in FORMS.into_iter().enumerate() {
+            let what = format!("{what}, {form:?}");
+            let texts = modules(head, form);
+            let Some(text) = optimised(&texts[0], "x86_64", name) else {
+                return;
+            };
+            let sign = ["call void @tcir_spin()", FENCE.trim()][!turns as usize];
+            let looped = in_loops(&text, &form.body(CODE));
+            let has = looped.iter().any(|l| l.contains(sign));
+            assert!(has, "{what}: no {sign} in the loop:\n{text}");
+            let Some(m) = load_linked(&texts, &stubs, name) else {
+                return;
+            };
+            let ended = ends(&m, runtime::tcir::enter, turns, LIMIT);
+            assert!(ended, "{what}: never ended");
+            match turns {
+                true => goes_on(name, CONTROL, k, &what),
+                false => no_fence_in_loops(&modules(Head::Bare, form)[0], &form.body(CODE), &what),
+            }
+        }
     }
 }
 
 /// A leaf whose loop hands over every round (`pause`), or has the parallel mode's barrier, stays
 /// a call, a small one and one that only the rule for integer leaves would take. (A call in the
-/// loop of a caller keeps nothing in registers over it.)
+/// loop of a caller keeps nothing in registers over it.) What tells the two apart is who has the
+/// leaf's code: a call to a private copy, which LLVM always takes in, is in tc's text as well.
 #[test]
 fn a_leaf_with_a_pause_or_a_barrier_stays_a_call() {
     let leaves: [(&'static str, fn() -> Asm); 2] =
@@ -1020,16 +1124,21 @@ fn a_leaf_with_a_pause_or_a_barrier_stays_a_call() {
                 callers: false,
                 heads: (Head::Bare, head),
             };
-            let ll = w.module(w.heads);
-            let calls = [
-                format!("call i32 @tcc_{LEAF:x}("),
-                format!("call i64 @t_{LEAF:x}("),
-            ];
-            assert_eq!(
-                !calls.iter().any(|c| ll.contains(c)),
-                taken,
-                "{what}:\n{ll}"
-            );
+            for form in FORMS {
+                let texts = w.modules(w.heads, form);
+                let ll = &texts[0];
+                let copies = leaf_copies(ll);
+                assert_eq!(!copies.is_empty(), taken, "{what}, {form:?}:\n{ll}");
+                let private = |l: &&str| l.contains("internal ") && l.contains("alwaysinline");
+                assert!(copies.iter().all(private), "{what}, {form:?}: {copies:?}");
+                // Called either way, the copy or the leaf's own module, which has it public.
+                assert!(
+                    !leaf_calls(ll.lines()).is_empty(),
+                    "{what}, {form:?}:\n{ll}"
+                );
+                let own = leaf_copies(&texts[1]);
+                assert!(!own.is_empty() && !own.iter().any(private), "{own:?}");
+            }
         }
     }
 }
