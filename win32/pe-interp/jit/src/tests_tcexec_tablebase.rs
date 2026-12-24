@@ -148,7 +148,6 @@ fn a_table_arm_that_moves_the_frame() {
                 )]
             },
         },
-        false,
         |ll| {
             // The loop is the planned one, with its two streams checked apart.
             let hot = ll.split("define internal").next().unwrap();

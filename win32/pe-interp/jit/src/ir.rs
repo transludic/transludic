@@ -542,15 +542,8 @@ pub enum X87 {
     St0I64Lo,
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
-    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
-    /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
-    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
-    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
-    /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
-    /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
-    /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
-    /// 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table 4-7, x87 column).
+    /// fdivr). Leaves condition codes untouched. tc uses FP64 and the browser
+    /// JIT uses the region's X87Mode.
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)

@@ -96,7 +96,7 @@ fn truncated_dot_products_that_end_in_zeros_and_nans() {
         if native && !cfg!(target_arch = "x86_64") {
             continue;
         }
-        let ll = llvm::module_tc_target(&[&r], &resolve, true, native);
+        let ll = llvm::module_tc_target(&[&r], &resolve, native);
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "chop_zeros", &[CODE]) else {
             return;
         };

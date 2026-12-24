@@ -74,10 +74,16 @@ pub(super) fn passes_bit(ops: &[Op], cmp: usize, value: V) -> bool {
         })
 }
 
-/// Known RC bits at each instruction that may see a non-default control
-/// word. Calls return in nearest mode. A merge keeps only agreed bits.
+pub(super) fn conversion(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::X87(X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi | X87::Un(FUn::Round))
+    )
+}
+
+/// Arithmetic assumes nearest at ABI boundaries. Conversions must honor
+/// the actual incoming RC, including when a saved word is restored.
 pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
-    const RC: u32 = 0xc00;
     let mut modes = HashMap::new();
     if !r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
         matches!(
@@ -91,10 +97,24 @@ pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
     }) {
         return modes;
     }
+    propagate(r, false, &mut modes);
+    if r.blocks.iter().flat_map(|b| &b.ops).any(conversion) {
+        propagate(r, true, &mut modes);
+    }
+    modes
+}
+
+fn propagate(r: &Region, conversions: bool, modes: &mut HashMap<(usize, usize), Option<u32>>) {
+    const RC: u32 = 0xc00;
     let nearest = Bits(0, RC);
+    let entry = if conversions {
+        Bits::default()
+    } else {
+        nearest
+    };
     let mut incoming = vec![None; r.blocks.len()];
     let mut work = vec![0];
-    incoming[0] = Some(nearest);
+    incoming[0] = Some(entry);
     while let Some(i) = work.pop() {
         let mut cw = incoming[i].unwrap();
         let ops = &r.blocks[i].ops;
@@ -108,7 +128,7 @@ pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
         };
         for (v, op) in ops.iter().enumerate() {
             let rc = ((cw.0 | cw.1) & RC == RC).then_some(cw.0 & RC);
-            if rc != Some(0) {
+            if conversion(op) == conversions && (conversions || rc != Some(0)) {
                 modes.insert((i, v), rc);
             }
             let mut result = Bits::default();
@@ -162,7 +182,7 @@ pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
             values.push(result);
             let (to, next) = match op {
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => (e.to, cw),
-                Op::Call(c) if c.cont.is_some() => (c.cont.unwrap(), nearest),
+                Op::Call(c) if c.cont.is_some() => (c.cont.unwrap(), entry),
                 _ => continue,
             };
             let old = &mut incoming[to as usize];
@@ -173,5 +193,4 @@ pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
             }
         }
     }
-    modes
 }

@@ -41,7 +41,6 @@ fn signed_vector_copy_prefix() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| assert_eq!(ll.contains("copy16"), step == 16 && !extra),
         );
     }
@@ -75,7 +74,6 @@ fn carried_word_bit_test() {
                 },
                 ..Hooks::none()
             },
-            false,
             native,
             |ll| assert_eq!(ll.contains("btsl "), native && bits == 31),
         );
@@ -125,7 +123,6 @@ fn linked_field_prediction() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(ll.contains("_link = alloca i32"), same);
                 if same {
@@ -182,7 +179,6 @@ fn carried_link_prediction() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert!(!ll.contains("_link = alloca i32"));
                 assert_eq!(ll.contains("hit = icmp eq i32"), matching);
@@ -226,7 +222,6 @@ fn indexed_dword_loop_entries() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(
                     ll.matches("!llvm.loop !16").count(),
@@ -280,7 +275,6 @@ fn counted_loop_displacements() {
             },
             ..Hooks::none()
         },
-        false,
         |_| {},
     );
 }
@@ -322,7 +316,6 @@ fn counted_x87_streams() {
             },
             ..Hooks::none()
         },
-        false,
         |_| {},
     );
 }
@@ -356,7 +349,6 @@ fn counted_loop_unsigned_division() {
         vec![fun(&name, code, vec![callee])],
         16,
         &Hooks::none(),
-        false,
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
             assert!(hot.contains("urem i64"));
@@ -381,7 +373,6 @@ fn unsigned_division_quotient_boundary() {
         vec![fun(&name, code, vec![])],
         16,
         &Hooks::none(),
-        false,
         |ll| {
             assert_eq!(ll.matches("call i32 @tcir_divide_error").count(), 1);
         },
@@ -421,7 +412,6 @@ fn x87_status_parity_branch() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -464,7 +454,6 @@ fn counted_word_fill() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(ll.contains("store volatile <4 x i32>"), step == 4);
                 if step == 4 {
@@ -494,7 +483,6 @@ fn word_fill_guards() {
                 },
                 ..Hooks::none()
             },
-            false,
             false,
             |ll| {
                 let branch = ll
@@ -567,7 +555,6 @@ fn counted_conditional_exchange() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(ll.contains("!llvm.loop !6"), second);
                 assert_eq!(ll.contains("!tc.exchange "), second);
@@ -626,7 +613,6 @@ fn indexed_exchange_requires_the_previous_word_on_both_paths() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(
                     ll.contains("!tc.exchange "),
@@ -697,7 +683,6 @@ fn counted_private_products() {
             &root,
             &[(target, &body)].into(),
             &|pc| Some(format!("tcc_{pc:x}")),
-            false,
             &Default::default(),
         );
         let fast = step == 0 && hint == 5;
@@ -735,7 +720,6 @@ fn counted_private_products() {
                 },
                 ..Hooks::none()
             },
-            false,
             false,
             |ll| *ll = linked,
         );
@@ -781,7 +765,6 @@ fn counted_indirect_dot_product() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| assert_eq!(ll.contains("!llvm.loop !6"), !store),
         );
     }
@@ -819,14 +802,13 @@ fn counted_reduction_preserves_final_state() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| assert_eq!(ll.contains("_reduce"), step == 8),
         );
     }
 }
 
 fn check_case(name: &str, case: Fun, runs: usize, hooks: &Hooks, inspect: impl FnOnce(&str)) {
-    check_target(name, [case], runs, hooks, false, false, |ll| {
+    check_target(name, [case], runs, hooks, false, |ll| {
         inspect(ll);
     });
 }
@@ -915,7 +897,6 @@ fn recursive_x87_paths() {
             },
             ..Hooks::none()
         },
-        false,
         |_| {},
     );
 }
@@ -944,7 +925,6 @@ fn primary_loop_with_multiple_calls() {
         vec![fun(&name, code, vec![callee])],
         8,
         &Hooks::none(),
-        false,
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
             assert!(!hot.contains("switch i32 %pc_in"));
@@ -1050,7 +1030,6 @@ fn paired_word_scan() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let vector = !modified && !counted;
                 assert_eq!(
@@ -1098,7 +1077,6 @@ fn zero_byte_scan() {
             },
             ..Hooks::none()
         },
-        false,
         |ll| {
             assert!(ll.contains("call i32 @llvm.cttz.i32"), "{ll}");
             assert!(ll.contains("load <16 x i8>"));
@@ -1130,7 +1108,6 @@ fn scan_with_counter() {
             },
             ..Hooks::none()
         },
-        false,
         |ll| assert!(!ll.contains("@llvm.cttz.i32")),
     );
 }
@@ -1177,7 +1154,6 @@ fn zero_byte_copy() {
             },
             ..Hooks::none()
         },
-        false,
         |ll| {
             assert!(ll.contains("store <16 x i8>"));
             let sites = crate::tests_tcexec_parallel::sites(ll);
@@ -1223,7 +1199,6 @@ fn counted_loop_single_base() {
             },
             ..Hooks::none()
         },
-        false,
         |_| {},
     );
 }
@@ -1261,7 +1236,6 @@ fn counted_byte_loop() {
             },
             ..Hooks::none()
         },
-        false,
         |ll| assert!(ll.contains("!llvm.loop !10")),
     );
 }
@@ -1333,7 +1307,6 @@ fn counted_byte_product() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -1369,7 +1342,6 @@ fn primary_wrapper_stack_offsets() {
         vec![fun(&name, code, vec![callee])],
         8,
         &Hooks::none(),
-        false,
         |ll| {
             let hot = ll.split("define internal").next().unwrap();
             assert!(hot.contains("_base6fits"));
@@ -1708,7 +1680,6 @@ fn fixed_stack_frame() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -2001,7 +1972,6 @@ fn counted_x87_dot_product() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -2104,7 +2074,6 @@ fn append_growth_hint() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(
                     ll.matches(", !prof !18").count(),
@@ -2180,7 +2149,6 @@ fn counted_x87_scalar_add_store() {
                 },
                 ..Hooks::none()
             },
-            false,
             native,
             |_| {},
         );
@@ -2190,7 +2158,7 @@ fn counted_x87_scalar_add_store() {
 #[test]
 fn spilled_matrix_rows() {
     use crate::tests_tcexec_fns::STACK;
-    for (shift, missing, overwrite, exact) in [
+    for (shift, missing, overwrite, two_nan) in [
         (-8i32, false, false, false),
         (-8, false, false, true),
         (0x10_0000, false, false, false),
@@ -2258,8 +2226,6 @@ fn spilled_matrix_rows() {
                     ctx.cpu.regs.edx = input(DATA + 282);
                     ctx.cpu.regs.ecx = 1 + (k / 2 % 3) as u32;
                     ctx.cpu.regs.edi = [0, 4, 16][k / 6 % 3];
-                    // Use one signaling NaN in default mode. In exact mode
-                    // also test which payload wins a two-NaN operation.
                     for row in [DATA, DATA + 65, DATA + 132, DATA + 209, DATA + 282] {
                         for j in 0..12u32 {
                             let x = (row - DATA + j + k as u32) as f32 / -32.;
@@ -2268,7 +2234,7 @@ fn spilled_matrix_rows() {
                     }
                     if k / 2 % 2 == 0 {
                         ctx.memory.write::<u32>(DATA + 65, 0x7f80_0005);
-                        if exact {
+                        if two_nan {
                             ctx.memory.write::<u32>(DATA, 0xffc0_0007);
                         }
                     }
@@ -2276,7 +2242,6 @@ fn spilled_matrix_rows() {
                 },
                 ..Hooks::none()
             },
-            exact,
             false,
             |_| {},
         );
@@ -2394,7 +2359,8 @@ fn counted_dot_inherited_base() {
                     let shifted = call || change && k % 2 == 1;
                     ctx.cpu.fpu.st_top = if enter == 0 { 8 } else { 4 };
                     ctx.cpu.fpu.st[4..].fill(1.0);
-                    ctx.cpu.fpu.control = if k < 36 { 0x027f } else { 0x0e7f };
+                    // Arithmetic inherits nearest on entry.
+                    ctx.cpu.fpu.control = if k < 36 { 0x027f } else { 0x037f };
                     ctx.cpu.regs.eax = (k % 2) as u32;
                     ctx.cpu.regs.esi = DATA;
                     ctx.cpu.regs.edx = DATA + 160;
@@ -2413,7 +2379,6 @@ fn counted_dot_inherited_base() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -2521,7 +2486,8 @@ fn counted_dot_with_spilled_trip_count() {
                 prep: &|k, ctx| {
                     let count = [1, 2, 4][k / 2 % 3];
                     ctx.cpu.fpu.st_top = 8;
-                    ctx.cpu.fpu.control = if k >= 36 { 0x0e7f } else { 0x027f };
+                    // Arithmetic inherits nearest on entry.
+                    ctx.cpu.fpu.control = if k >= 36 { 0x037f } else { 0x027f };
                     ctx.cpu.regs.eax = (k / 2 % 2) as u32;
                     ctx.cpu.regs.esi = DATA;
                     // At -33 the saved difference overlaps the counter's
@@ -2567,7 +2533,6 @@ fn counted_dot_with_spilled_trip_count() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -2666,7 +2631,6 @@ fn counted_dot_remainder_dispatch() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -2741,7 +2705,6 @@ fn counted_nested_x87_dot_product() {
                 },
                 ..Hooks::none()
             },
-            false,
             cfg!(target_arch = "x86_64"),
             |_| {},
         );
@@ -2800,7 +2763,6 @@ fn counted_unrolled_dot_tail() {
                 },
                 ..Hooks::none()
             },
-            false,
             native,
             |_| {},
         );
@@ -2866,7 +2828,6 @@ fn x87_reversed_comparison_status() {
                 },
                 ..Hooks::none()
             },
-            true,
             |_| {},
         );
     }
@@ -2922,7 +2883,8 @@ fn divide_x87_streams() {
                     ][i % 9];
                     let (dst, src) = (DATA + dst, DATA + src);
                     ctx.cpu.fpu.st_top = if i == 2 { 5 } else { 8 };
-                    ctx.cpu.fpu.control = if i == 1 { 0x0e7f } else { 0x027f };
+                    // Arithmetic inherits nearest on entry.
+                    ctx.cpu.fpu.control = if i == 1 { 0x037f } else { 0x027f };
                     ctx.cpu.regs.eax = dst + 8;
                     ctx.cpu.regs.ebx = src + 24;
                     ctx.cpu.regs.esi =
@@ -2947,7 +2909,6 @@ fn divide_x87_streams() {
                 },
                 ..Hooks::none()
             },
-            false,
             true,
             |_| {},
         );
@@ -3007,7 +2968,8 @@ fn scaled_x87_updates() {
                     prep: &|k, ctx| {
                         let i = k / 2;
                         ctx.cpu.fpu.st_top = if i == 1 { 5 } else { 8 };
-                        ctx.cpu.fpu.control = if i == 2 { 0x0e7f } else { 0x027f };
+                        // Arithmetic inherits nearest on entry.
+                        ctx.cpu.fpu.control = if i == 2 { 0x037f } else { 0x027f };
                         // Include overlap in a later pair, one byte of
                         // overlap, exact adjacency, and either array first.
                         let (src, dst) = if packed {
@@ -3052,7 +3014,6 @@ fn scaled_x87_updates() {
                     },
                     ..Hooks::none()
                 },
-                false,
                 native,
                 |_| {},
             );
@@ -3159,7 +3120,6 @@ fn bounded_copy_prefix() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(ll.contains("_bounded"), !extra && !counted, "{ll}");
                 if !extra && !counted {
@@ -3228,7 +3188,6 @@ fn word_scan_prefix() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let active = !counted && !carried && !store;
                 assert_eq!(ll.contains("wordscan"), active, "{ll}");
@@ -3292,7 +3251,6 @@ fn descending_store_groups() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 assert_eq!(ll.contains("_desc"), change == 0);
                 if change == 0 {
@@ -3329,7 +3287,6 @@ fn descending_store_recovery() {
                 },
                 ..Hooks::none()
             },
-            false,
             false,
             |ll| {
                 let line = ll
@@ -3404,7 +3361,6 @@ fn carried_signed_remainder() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| assert_eq!(ll.contains("pos = urem i32"), specialize),
         );
     }
@@ -3445,7 +3401,6 @@ fn interleaved_word_add() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| assert_eq!(ll.contains("llvm.loop.interleave.count"), add),
         );
     }
@@ -3551,7 +3506,6 @@ fn paired_byte_compare() {
                 ..Hooks::none()
             },
             false,
-            false,
             |ll| {
                 if change == 7 {
                     // Reverse the layout after entry, retaining all guest edges.
@@ -3638,7 +3592,6 @@ fn paired_float_reloads() {
                 },
                 ..Hooks::none()
             },
-            false,
             |_| {},
         );
     }
@@ -3702,7 +3655,6 @@ fn descending_byte_lookup_bases() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let (hot, ordinary) = ll.split_once("define internal i64").unwrap();
                 assert_eq!(hot.contains("%lookup_wrap"), !moving);
@@ -3758,7 +3710,6 @@ fn unrolled_byte_lookup_displacements() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let (hot, ordinary) = ll.split_once("define internal i64").unwrap();
                 assert!(hot.contains("_base4fits"));

@@ -472,11 +472,6 @@ pub extern "C" fn tcir_fist(width: u32, cw: u32, a: f64) -> i64 {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn tcir_fcw_note(cw: u32) {
-    crate::note_x87_rc(cw as u16);
-}
-
 /// ldmxcsr of `v` (jit ir::Op::Ldmxcsr; irsimd): MXCSR isn't modelled, a mode it asks for is
 /// reported (fpu.rs ldmxcsr, which Rust mode's codegen/sse.rs calls).
 #[unsafe(no_mangle)]

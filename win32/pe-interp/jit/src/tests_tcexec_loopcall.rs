@@ -117,7 +117,7 @@ fn check(
         ]);
     }
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
     let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
     // Or the caller isn't the one this test is about: the copy is refused for the helper's
     // body, not for the loop around its call, when the same loop gets one of another helper

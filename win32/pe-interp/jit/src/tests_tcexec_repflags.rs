@@ -463,7 +463,6 @@ fn tc_rep_compare_has_no_loop_plan() {
         cases,
         2,
         &hooks,
-        false,
         plain_loops,
     );
 }
@@ -501,7 +500,7 @@ fn linked(leaf: Asm) -> (Context, usize, String, String) {
     let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
     let (calling, called) = (emit(&regions[0]), emit(&regions[1]));
     (ctx, regions[1].blocks.len(), calling, called)
 }

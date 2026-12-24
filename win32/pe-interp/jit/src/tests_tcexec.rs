@@ -233,10 +233,6 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         tcir::tcir_x87 as *const () as usize
     );
     s += &format!(
-        "define void @tcir_fcw_note(i32 %c) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(i32 %c)\n  ret void\n}}\n",
-        tcir::tcir_fcw_note as *const () as usize
-    );
-    s += &format!(
         "define i32 @tcir_divide_error(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i32 %f(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o)\n  ret i32 %r\n}}\n",
         tcir::tcir_divide_error as *const () as usize
     );

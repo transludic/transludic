@@ -503,7 +503,6 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
                     prep: &prep,
                     oracle: &oracle,
                 },
-                false,
                 native_sse,
                 |_| {},
             );
@@ -894,15 +893,7 @@ fn whole(
         oracle: &oracle,
     };
     for (n, group) in cases.chunks(24).enumerate() {
-        check_target(
-            &format!("{name}_{n}"),
-            group,
-            runs,
-            &hooks,
-            false,
-            false,
-            |_| {},
-        );
+        check_target(&format!("{name}_{n}"), group, runs, &hooks, false, |_| {});
     }
 }
 

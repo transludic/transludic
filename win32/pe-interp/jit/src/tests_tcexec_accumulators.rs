@@ -158,7 +158,7 @@ fn module(regions: &[ir::Region; 3]) -> String {
     let [caller, ..] = regions;
     let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let (ll, _) = llvm::module_tc_linked(caller, &by_pc, &resolve, false, &Default::default());
+    let (ll, _) = llvm::module_tc_linked(caller, &by_pc, &resolve, &Default::default());
     ll
 }
 

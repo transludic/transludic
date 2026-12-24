@@ -60,7 +60,6 @@ fn fscale_in_a_loop_stores_the_cpu_result() {
                 bad
             },
         },
-        false,
         |_| {},
     );
 }

@@ -45,7 +45,7 @@ fn check(name: &str, caller: Asm, leaf: Asm, private: usize, runs: &[Run]) {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan).0;
     if llvm::vec_mask(&regions[1]) == 0 {
         assert!(
             ll.contains(&format!("define internal i64 @t_{LEAF:x}")),
@@ -322,7 +322,7 @@ fn a_private_divide_helper_whose_stack_wraps() {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let plan = Default::default();
-    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan).0;
     // The cold copy takes the frame, and the check of ESP calls that copy.
     for shape in [
         format!("@t_{LEAF:x}_resume(ptr %st, ptr %leaf_regs, ptr %mem, i32 %pc_in)"),

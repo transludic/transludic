@@ -352,7 +352,6 @@ mod page {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| assert!(super::sites(ll).iter().any(|s| s.kind == "strcmp")),
         );
     }

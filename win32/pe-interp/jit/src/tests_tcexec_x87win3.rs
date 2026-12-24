@@ -40,7 +40,6 @@ fn tc_x87_window_addresses() {
         vec![fun(&name, body, vec![])],
         2,
         &hooks,
-        false,
         |_| {},
     );
 }

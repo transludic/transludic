@@ -22,6 +22,7 @@ fn shape(op: &'static str) -> Option<(String, crate::tests_exec::Asm)> {
         _ => return None,
     };
     Some(case(format!("x87pcvec {op}"), move |a| {
+        a.fldcw(word_ptr(esi + 12))?;
         match op {
             "fadd" => a.fadd_2(st0, st1)?,
             "fsub" => a.fsub_2(st0, st1)?,
@@ -63,19 +64,19 @@ pub(crate) fn tc_x87_fp64_matches_the_hardware() {
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{name}: falls back");
         ir::verify(&r).unwrap_or_else(|e| panic!("{name}: {e}"));
-        for dynamic_rc in [false, true] {
-            let ll = llvm::module_tc_x87(&[&r], &|_| None, dynamic_rc);
+        {
+            let ll = llvm::module_tc(&[&r], &|_| None);
             let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_pcvec", &[CODE]) else {
                 return;
             };
             for &(vop, cw, a, b, want) in VECTORS {
-                if vop != op || cw & 0x300 != 0x200 || (!dynamic_rc && cw & 0xc00 != 0) {
+                if vop != op || cw & 0x300 != 0x200 {
                     continue;
                 }
-                let what = format!("{op} dynamic_rc {dynamic_rc} cw={cw:#05x} {a:016x} {b:016x}");
+                let what = format!("{op} cw={cw:#05x} {a:016x} {b:016x}");
                 ctx.cpu = CPU::default();
                 ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = cw;
+                ctx.memory.write::<u16>(DATA + 12, cw);
                 if !op.ends_with("_m32") && op != "fsqrt" {
                     ctx.cpu.fpu.push(f64::from_bits(b));
                 }

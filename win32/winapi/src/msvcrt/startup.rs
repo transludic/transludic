@@ -199,11 +199,8 @@ pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
         (asked & (MCW_EM | MCW_IC | MCW_RC)) | pc
     };
     st.control_word = Some(kept);
-    if !long_mode {
-        if mask & MCW_RC != 0 {
-            ctx.cpu.fpu.control = (ctx.cpu.fpu.control & !0xc00) | ((kept & MCW_RC) << 2) as u16;
-        }
-        runtime::note_x87_rc(ctx.cpu.fpu.control);
+    if !long_mode && mask & MCW_RC != 0 {
+        ctx.cpu.fpu.control = (ctx.cpu.fpu.control & !0xc00) | ((kept & MCW_RC) << 2) as u16;
     }
     asked
 }
