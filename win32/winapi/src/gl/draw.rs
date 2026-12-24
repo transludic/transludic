@@ -270,7 +270,7 @@ impl Front {
     /// its view and sampler.
     fn unit_texture(&mut self, u: usize, slot: usize) -> Option<(H, H, H)> {
         let name = self.st.units[u].bound[slot];
-        let t = self.textures.get(&name)?;
+        let t = self.texture(slot, name)?;
         let (tex, view) = t.gpu?;
         let levels = t.complete_levels();
         if levels == 0 {
@@ -347,7 +347,9 @@ impl Front {
             let Some((tex, view, samp)) = self.unit_texture(u, slot) else {
                 continue;
             };
-            let base = self.textures[&self.st.units[u].bound[slot]].base;
+            let base = self
+                .texture(slot, self.st.units[u].bound[slot])
+                .map_or(Base::Rgba, |t| t.base);
             let env = self.st.units[u].env;
             let mode = match env.mode {
                 0x1E01 => ffp::ENV_REPLACE,

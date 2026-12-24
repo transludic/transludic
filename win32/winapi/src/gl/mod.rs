@@ -192,6 +192,12 @@ impl Texture {
         }
     }
 
+    fn new_target(target: u32) -> Texture {
+        let mut t = Texture::new();
+        t.target = target;
+        t
+    }
+
     /// Levels sampled: the defined ones from 0 (all faces for a cube map).
     fn complete_levels(&self) -> u32 {
         let faces = if self.target == e::TEXTURE_CUBE_MAP {
@@ -277,6 +283,8 @@ pub struct Front {
     depth: (H, H),
     present: (H, H),
     textures: HashMap<u32, Texture>,
+    /// Default texture object 0 per target slot (0: 2D, 1: cube map, 2: 3D; GL 1.1 spec 3.8.12).
+    default_textures: [Texture; 3],
     buffers: HashMap<u32, Buffer>,
     programs: HashMap<u32, Prog>,
     next_name: u32,
@@ -469,6 +477,7 @@ impl Front {
             depth,
             present,
             textures: HashMap::new(),
+            default_textures: Self::make_default_textures(),
             buffers: HashMap::new(),
             programs: HashMap::new(),
             next_name: 1,
@@ -538,10 +547,18 @@ impl Front {
         }
     }
 
+    fn make_default_textures() -> [Texture; 3] {
+        [
+            Texture::new_target(e::TEXTURE_2D),
+            Texture::new_target(e::TEXTURE_CUBE_MAP),
+            Texture::new_target(e::TEXTURE_3D),
+        ]
+    }
+
     // ---- Textures.
 
-    /// The texture bound to the active unit for `target` (a cube face counts as the cube map).
-    fn bound_name(&self, target: u32) -> (u32, usize) {
+    /// The target slot, bound texture name, and cube face on the active unit.
+    fn bound_target(&self, target: u32) -> (usize, u32, usize) {
         let (slot, face) = match target {
             e::TEXTURE_CUBE_MAP => (1, 0),
             t if (e::CUBE_POSITIVE_X..e::CUBE_POSITIVE_X + 6).contains(&t) => {
@@ -550,7 +567,30 @@ impl Front {
             e::TEXTURE_3D => (2, 0),
             _ => (0, 0),
         };
-        (self.st.units[self.st.active].bound[slot], face)
+        let name = self
+            .st
+            .units
+            .get(self.st.active)
+            .and_then(|u| u.bound.get(slot))
+            .copied()
+            .unwrap_or(0);
+        (slot, name, face)
+    }
+
+    pub(crate) fn texture(&self, slot: usize, name: u32) -> Option<&Texture> {
+        if name == 0 {
+            self.default_textures.get(slot)
+        } else {
+            self.textures.get(&name)
+        }
+    }
+
+    pub(crate) fn texture_mut(&mut self, slot: usize, name: u32) -> Option<&mut Texture> {
+        if name == 0 {
+            self.default_textures.get_mut(slot)
+        } else {
+            self.textures.get_mut(&name)
+        }
     }
 
     pub fn bind_texture(&mut self, target: u32, name: u32) {
@@ -574,6 +614,10 @@ impl Front {
     }
 
     pub fn delete_texture(&mut self, name: u32) {
+        // GL 1.1 spec 3.8.12: glDeleteTextures silently ignores 0.
+        if name == 0 {
+            return;
+        }
         if let Some(t) = self.textures.remove(&name)
             && let Some((tex, view)) = t.gpu
         {
@@ -600,23 +644,28 @@ impl Front {
         }
     }
 
-    /// Make (or remake) the GPU texture for `name` at its current size, format and levels.
-    fn realize(&mut self, name: u32) {
-        let Some(t) = self.textures.get(&name) else {
+    /// Make (or remake) the GPU texture for `(slot, name)` at its current size, format and levels.
+    fn realize(&mut self, slot: usize, name: u32) {
+        let Some(old_gpu) = self.texture(slot, name).map(|t| t.gpu) else {
             return;
         };
-        if let Some((tex, view)) = t.gpu {
+        if let Some((tex, view)) = old_gpu {
             self.forget_view(view);
             self.core.emit(Op::Destroy, &[view]);
             self.core.emit(Op::Destroy, &[tex]);
         }
-        let t = self.textures.get_mut(&name).unwrap();
-        let cube = t.target == e::TEXTURE_CUBE_MAP;
-        let is3d = t.target == e::TEXTURE_3D;
+        let Some((target, w, h, d, levels, storage_name)) = self
+            .texture(slot, name)
+            .map(|t| (t.target, t.w, t.h, t.d, t.levels, t.storage.name()))
+        else {
+            return;
+        };
+        let cube = target == e::TEXTURE_CUBE_MAP;
+        let is3d = target == e::TEXTURE_3D;
         let (layers, dim, vdim) = if cube {
             (6, "2d", "cube")
         } else if is3d {
-            (t.d, "3d", "3d")
+            (d, "3d", "3d")
         } else {
             (1, "2d", "2d")
         };
@@ -624,23 +673,20 @@ impl Front {
         let tex = self.core.rec.create(
             K::Texture,
             &format!(
-                r#"{{"w":{},"h":{},"d":{layers},"levels":{},"format":"{}","dim":"{dim}","usage":{usage},"label":"gl tex {name}"}}"#,
-                t.w,
-                t.h,
-                t.levels,
-                t.storage.name()
+                r#"{{"w":{w},"h":{h},"d":{layers},"levels":{levels},"format":"{storage_name}","dim":"{dim}","usage":{usage},"label":"gl tex {name}"}}"#
             ),
         );
         let view = self.core.rec.create(
             K::View,
             &format!(
-                r#"{{"tex":{tex},"dim":"{vdim}","mip":0,"mips":{},"layer":0,"layers":{}}}"#,
-                t.levels,
+                r#"{{"tex":{tex},"dim":"{vdim}","mip":0,"mips":{levels},"layer":0,"layers":{}}}"#,
                 if is3d { 1 } else { layers }
             ),
         );
-        t.gpu = Some((tex, view));
-        t.defined = [0; 6];
+        if let Some(t) = self.texture_mut(slot, name) {
+            t.gpu = Some((tex, view));
+            t.defined = [0; 6];
+        }
     }
 
     /// glTexImage2D/3D and glCompressedTexImage2D: define level `level` (of a cube face) with
@@ -657,11 +703,15 @@ impl Front {
         d: u32,
         data: Option<&[u8]>,
     ) {
-        let (name, face) = self.bound_name(target);
-        if name == 0 {
-            return;
-        }
-        let t = self.textures.entry(name).or_insert_with(Texture::new);
+        let (slot, name, face) = self.bound_target(target);
+        let t = if name == 0 {
+            let Some(t) = self.default_textures.get_mut(slot) else {
+                return;
+            };
+            t
+        } else {
+            self.textures.entry(name).or_insert_with(Texture::new)
+        };
         if t.target == 0 {
             t.target = match target {
                 e::TEXTURE_3D => e::TEXTURE_3D,
@@ -699,18 +749,29 @@ impl Front {
             } else {
                 full
             };
-            self.realize(name);
+            self.realize(slot, name);
         }
-        let t = self.textures.get_mut(&name).unwrap();
+        let Some(t) = self.texture_mut(slot, name) else {
+            return;
+        };
         t.base = base;
         if level >= t.levels {
             return;
         }
-        t.defined[face] |= 1 << level;
+        if let Some(def) = t.defined.get_mut(face) {
+            *def |= 1 << level;
+        }
         let Some(data) = data else {
             return;
         };
-        let (tex, _) = t.gpu.unwrap();
+        let Some((tex, _)) = t.gpu else {
+            return;
+        };
+        let layer = if t.target == e::TEXTURE_CUBE_MAP {
+            face as u32
+        } else {
+            0
+        };
         let (bpr, rows) = match storage {
             Storage::Rgba8 => (w * 4, h),
             Storage::Bc(k) => (w.div_ceil(4) * if k == 1 { 8 } else { 16 }, h.div_ceil(4)),
@@ -718,11 +779,6 @@ impl Front {
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
-        let layer = if t.target == e::TEXTURE_CUBE_MAP {
-            face as u32
-        } else {
-            0
-        };
         self.core.emit_bytes(
             Op::WriteTexture,
             &[tex, level, layer, 0, 0, w, h, d, bpr, rows],
@@ -865,8 +921,8 @@ impl Front {
         if self.bad_level(target, level) {
             return;
         }
-        let (name, face) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return;
         };
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
@@ -929,8 +985,8 @@ impl Front {
         if self.bad_level(target, level) {
             return;
         }
-        let (name, face) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return;
         };
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
@@ -1075,13 +1131,15 @@ impl Front {
         if let Some(internal) = internal {
             self.define_level(target, level, internal, Storage::Rgba8, w, h, 1, None);
             // The whole level is copied.
-            let (name, face) = self.bound_name(target);
-            if let Some(t) = self.textures.get_mut(&name) {
-                t.defined[face] |= 1 << level;
+            let (slot, name, face) = self.bound_target(target);
+            if let Some(t) = self.texture_mut(slot, name)
+                && let Some(def) = t.defined.get_mut(face)
+            {
+                *def |= 1 << level;
             }
         }
-        let (name, face) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return;
         };
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
@@ -1116,8 +1174,8 @@ impl Front {
     }
 
     pub fn tex_parameter(&mut self, target: u32, pname: u32, v: f32) {
-        let (name, _) = self.bound_name(target);
-        let Some(t) = self.textures.get_mut(&name) else {
+        let (slot, name, _) = self.bound_target(target);
+        let Some(t) = self.texture_mut(slot, name) else {
             return;
         };
         match pname {
@@ -1610,7 +1668,7 @@ impl Front {
     fn reset(&mut self, w: u32, h: u32) {
         self.core.flush_run();
         let mut gone: Vec<H> = Vec::new();
-        for t in self.textures.values() {
+        for t in self.textures.values().chain(self.default_textures.iter()) {
             if let Some((tex, view)) = t.gpu {
                 gone.extend([view, tex]);
             }
@@ -1626,6 +1684,7 @@ impl Front {
             self.core.emit(Op::Destroy, &[h]);
         }
         self.textures.clear();
+        self.default_textures = Self::make_default_textures();
         self.buffers.clear();
         self.programs.clear();
         self.core.cur = Default::default();
@@ -1645,10 +1704,13 @@ impl Front {
 
     /// glGetTexLevelParameteriv.
     pub fn level_parameter(&self, target: u32, level: u32, pname: u32) -> i32 {
-        let (name, _) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, _) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return 0;
         };
+        if t.w == 0 || t.h == 0 || t.gpu.is_none() {
+            return 0;
+        }
         let (w, h) = ((t.w >> level).max(1), (t.h >> level).max(1));
         match pname {
             0x1000 => w as i32,
@@ -1686,3 +1748,5 @@ impl GlState {
 }
 
 mod draw;
+#[cfg(test)]
+mod tests_default_texture;
