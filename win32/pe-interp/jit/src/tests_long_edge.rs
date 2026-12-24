@@ -1051,6 +1051,26 @@ fn cpuid_is_the_runtimes() {
 
 // ---- The mutation sample.
 
+/// Instructions computed in vectors of 256 bits with a constant in every lane: a build without
+/// overflow checks made such constants zeros (issue 3126).
+#[test]
+fn constants_in_vectors_over_128_bits() {
+    let cases = vec![
+        case("rounded averages", |a, _| {
+            a.pavgb(xmm0, xmm1)?;
+            a.pavgw(xmm2, xmm3)?;
+            a.ret()
+        }),
+        case("saturating packs", |a, _| {
+            a.packsswb(xmm4, xmm5)?;
+            a.packssdw(xmm6, xmm7)?;
+            a.packuswb(xmm8, xmm9)?;
+            a.ret()
+        }),
+    ];
+    check(cases, "edge-wide-constants");
+}
+
 /// Cases the mutants below each change the result of.
 fn sample() -> Vec<Case> {
     vec![
@@ -1123,6 +1143,7 @@ fn sample() -> Vec<Case> {
             a.pcmpeqd(xmm4, xmm5)?;
             a.pand(xmm6, xmm7)?;
             a.pxor(xmm8, xmm9)?;
+            a.pavgb(xmm10, xmm11)?;
             a.ret()
         }),
         case("packed integers on mm registers", |a, _| {
@@ -1246,6 +1267,13 @@ fn mutants() -> Vec<(&'static str, fn(&mut Op) -> bool)> {
     m("sign extension as zero extension", |op| match op {
         Op::Cast(c @ Cast::Sext, ..) => {
             *c = Cast::Zext;
+            true
+        }
+        _ => false,
+    });
+    m("a vector constant as zeros", |op| match op {
+        Op::Const(ir_long::Ty::V(..), v) if *v != 0 => {
+            *v = 0;
             true
         }
         _ => false,
