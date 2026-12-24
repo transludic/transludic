@@ -113,6 +113,8 @@ pub const ROWS: &[Row] = &[
     uses("tcir_rep_movs", COPY | FLAGS, COPY),
     uses("tcir_rep_stos", EAX | ECX | EDI | FLAGS, ECX | EDI),
     pure("tcir_rsqrtss"),
+    // A suspended thread waits in it (kernel32's hook); it reads no guest CPU state.
+    pure("tcir_safepoint"),
     // Another thread may take the turn; its registers are its own.
     pure("tcir_spin"),
     guest("tcir_trap"),

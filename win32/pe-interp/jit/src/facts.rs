@@ -833,6 +833,7 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         | Op::Fence
         | Op::Count(_)
         | Op::Spin(_)
+        | Op::Barrier
         | Op::Rdtsc
         | Op::LoadSlot(_) => {}
         Op::StoreState(_, x)
@@ -1425,6 +1426,7 @@ impl Walk<'_> {
                 | Op::X87(_)
                 | Op::Sd(_)
                 | Op::Spin(_)
+                | Op::Barrier
                 | Op::Rdtsc
                 | Op::RdtscHi(_)
                 | Op::Bcd { .. }

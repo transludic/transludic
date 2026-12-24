@@ -479,6 +479,8 @@ impl Context {
     /// back to the trampoline would unwind the caller's compiled frames for it. A pending
     /// interrupt is served right here, so a program polling through a function pointer, e.g. a
     /// COM method, is still interrupted: this is a guest call, its state is in the Context.
+    /// So the trampoline never gets a builtin's address to call, only ones that code returns to
+    /// (winapi's SEH_AFTER_HANDLER), which pop nothing: `indirect32` (tests_refused.rs).
     #[inline(never)]
     fn run_builtin(&mut self, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {

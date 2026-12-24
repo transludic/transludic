@@ -94,6 +94,8 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_barrier;
+#[cfg(test)]
 mod tests_tcexec_bytepair;
 #[cfg(test)]
 mod tests_tcexec_callargs;
@@ -147,6 +149,8 @@ mod tests_tcexec_ops2;
 mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
+#[cfg(test)]
+mod tests_tcexec_outline;
 #[cfg(test)]
 mod tests_tcexec_parallel;
 #[cfg(test)]

@@ -228,6 +228,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_call_nested", e!(ucu t::tcir_call_nested, _, _, _, _)),
         ("tcir_finish", e!(ucu t::tcir_finish, _, _, _)),
         ("tcir_spin", e!(c t::tcir_spin,)),
+        ("tcir_safepoint", e!(c t::tcir_safepoint,)),
         ("tcir_rdtsc", e!(c t::tcir_rdtsc,)),
         ("tcir_rcpss", e!(c t::tcir_rcpss, _)),
         ("tcir_rsqrtss", e!(c t::tcir_rsqrtss, _)),

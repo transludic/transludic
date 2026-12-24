@@ -489,9 +489,15 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
 
 #[cfg(test)]
 mod litmus_tests;
+// Calls `tcir::tcir_safepoint`: built where `tcir` is (the DOS gate's tests turn null_page_check on).
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_safepoint;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]
 pub(crate) fn test_context() -> Context {
     Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
 }
+
+#[cfg(test)]
+mod tests_refused;
