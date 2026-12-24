@@ -6120,26 +6120,44 @@ impl Fe<'_> {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
             }
+            // push, 4 bytes or with the operand-size prefix 2 (Intel SDM vol. 2B PUSH, a
+            // 32-bit stack): the operand is read first, so `push sp` stores sp as it was and
+            // an operand at [esp + n] is addressed with esp as it was; one store of the
+            // operand's size below esp, and esp less that size.
             Push => {
-                let v = self.read(i, 0, 4, addr);
+                let n = if i.stack_pointer_increment() == -2 {
+                    2
+                } else {
+                    4
+                };
+                let v = self.read(i, 0, n, addr);
                 let esp = self.reg32(Register::ESP);
-                let sp = self.binc(Bin::Sub, esp, 4);
-                self.store(4, sp, v);
+                let sp = self.binc(Bin::Sub, esp, n as u32);
+                self.store(n, sp, v);
                 self.set_reg32(Register::ESP, sp);
             }
+            // pop, 4 bytes or 2 (SDM vol. 2B POP): one load at esp, esp more by its size, then
+            // the destination: a 16-bit register keeps its upper half, and `pop sp` puts the
+            // word into the incremented esp's lower half.
             Pop => {
+                let n = if i.stack_pointer_increment() == 2 {
+                    2
+                } else {
+                    4
+                };
                 let esp = self.reg32(Register::ESP);
-                let v = self.load(4, false, esp);
-                let sp = self.binc(Bin::Add, esp, 4);
+                let v = self.load(n, false, esp);
+                let sp = self.binc(Bin::Add, esp, n as u32);
                 self.set_reg32(Register::ESP, sp);
                 if i.op0_kind() == OpKind::Memory {
-                    // pop m32 addresses with esp already incremented (Intel SDM vol. 2 POP;
-                    // runtime interp_isa.rs pop): `addr` was taken with the old esp, 4 lower.
+                    // pop to memory addresses with esp already incremented (Intel SDM vol. 2
+                    // POP; runtime interp_isa.rs pop): `addr` was taken with the old esp, the
+                    // operand's size lower.
                     let mut a = addr.expect("memory operand");
                     if i.memory_base() == Register::ESP {
-                        a = self.binc(Bin::Add, a, 4);
+                        a = self.binc(Bin::Add, a, n as u32);
                     }
-                    self.store(4, a, v);
+                    self.store(n, a, v);
                 } else {
                     self.set_reg(i.op0_register(), v);
                 }
@@ -6563,6 +6581,9 @@ pub fn jit_supported(i: &Instruction) -> bool {
             && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory))
         && !(matches!(i.mnemonic(), Mnemonic::Rol | Mnemonic::Ror)
             && i.op1_kind() == OpKind::Register)
+        // The 16-bit pushes and pops: lowered for tc only (tests_tcfn_push16).
+        && !(matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop)
+            && i.stack_pointer_increment().abs() == 2)
         && !matches!(
             i.mnemonic(),
             Mnemonic::Div
@@ -6902,16 +6923,21 @@ pub fn supported(i: &Instruction) -> bool {
         }
     }
     match m {
-        // 32-bit pushes/pops of registers, immediates and memory.
-        Push => {
-            i.stack_pointer_increment() == -4
-                && !(i.op0_kind() == OpKind::Register && !i.op0_register().is_gpr32())
-        }
-        Pop => {
-            i.stack_pointer_increment() == 4
-                && (i.op0_kind() == OpKind::Memory
-                    || i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32())
-        }
+        // Pushes and pops of registers, immediates and memory: 32-bit, and 16-bit under the
+        // operand-size prefix (66 50+rw, 66 ff /6, 66 68 iw, 66 6a ib; 66 58+rw, 66 8f /0),
+        // which move esp by 2.
+        Push => match (i.stack_pointer_increment(), i.op0_kind()) {
+            (-4, OpKind::Register) => i.op0_register().is_gpr32(),
+            (-2, OpKind::Register) => i.op0_register().is_gpr16(),
+            (-4 | -2, _) => true,
+            _ => false,
+        },
+        Pop => match (i.stack_pointer_increment(), i.op0_kind()) {
+            (4, OpKind::Register) => i.op0_register().is_gpr32(),
+            (2, OpKind::Register) => i.op0_register().is_gpr16(),
+            (4 | 2, OpKind::Memory) => true,
+            _ => false,
+        },
         Lea => i.op0_register().is_gpr32(),
         // r/m32, r32, imm8 or cl (the interpreter has no 16-bit form).
         Shld | Shrd => {

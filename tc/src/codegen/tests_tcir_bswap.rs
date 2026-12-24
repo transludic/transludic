@@ -10,7 +10,9 @@ use std::collections::HashMap;
 
 /// `<op>; ret` at 0x1000, discovered as tc does: the function's Rust text, and its IR or the
 /// reason it has none.
-fn translated(op: &[u8]) -> (String, Result<(), (&'static str, Option<(u32, Mnemonic)>)>) {
+pub(super) fn translated(
+    op: &[u8],
+) -> (String, Result<(), (&'static str, Option<(u32, Mnemonic)>)>) {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,

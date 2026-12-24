@@ -5,10 +5,17 @@
 //! the processor's, not the interpreter's.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
+
+use crate::tests_tcexec_fns::{
+    DATA, DATA_LEN, DONE, Hooks, Out, STACK, STACK_LO, b, check_both, fun, out,
+};
 
 unsafe extern "C" {
     fn mmap(
@@ -111,6 +118,153 @@ pub(crate) fn run(body: &[u8], start: Regs) -> Regs {
         munmap(at, len);
     }
     regs
+}
+
+/// The guest's data window and stack (tests_tcexec_fns: DATA.., ..STACK + 4) at their own
+/// addresses in this process, so that a form run here reads and writes the bytes the guest's
+/// run does, with the guest's stack pointer. One holder at a time; zeroed for each.
+pub(crate) struct Window {
+    _held: MutexGuard<'static, ()>,
+}
+
+const WINDOW: std::ops::Range<usize> = 0xc_0000..0x10_0000;
+
+impl Window {
+    pub(crate) fn zeroed() -> Window {
+        static LOCK: Mutex<()> = Mutex::new(());
+        static MAPPED: OnceLock<()> = OnceLock::new();
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MAPPED.get_or_init(|| {
+            // PROT_READ|WRITE; MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE: at this address
+            // or not at all.
+            let at = unsafe {
+                mmap(
+                    WINDOW.start as *mut c_void,
+                    WINDOW.len(),
+                    3,
+                    0x22 | 0x10_0000,
+                    -1,
+                    0,
+                )
+            };
+            assert_eq!(
+                at as usize,
+                WINDOW.start,
+                "the guest's addresses {WINDOW:x?} aren't free in this process: {}",
+                std::io::Error::last_os_error()
+            );
+        });
+        // SAFETY: mapped above, and the lock makes this the only user.
+        unsafe { std::ptr::write_bytes(WINDOW.start as *mut u8, 0, WINDOW.len()) };
+        Window { _held: guard }
+    }
+
+    pub(crate) fn bytes(&mut self, at: u32, len: usize) -> &mut [u8] {
+        let at = at as usize;
+        assert!(WINDOW.start <= at && at + len <= WINDOW.end);
+        // SAFETY: inside the mapping, which this holder alone uses.
+        unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) }
+    }
+}
+
+/// Where the guest function around a body stores the stack pointer the body left.
+pub(crate) const ESP_AT: u32 = 0x1f0;
+
+/// The guest function around `body`: the body, then esp stored at DATA + ESP_AT and set back
+/// to the return address.
+fn guest(body: &'static [u8]) -> crate::tests_exec::Asm {
+    b(move |a| {
+        a.db(body)?;
+        a.mov(dword_ptr(DATA + ESP_AT), esp)?;
+        a.mov(esp, STACK)?;
+        a.ret()
+    })
+}
+
+/// What `guest(body)` must end with, from `body` run on this processor: the registers (in
+/// `Out`'s order: eax, ecx, edx, ebx, esi, edi, esp, ebp) and memory (`Out::mem`) the run
+/// started with go in, the flags start clear (as a tc function's do), and the registers,
+/// RFLAGS and memory after the body come out, with the guest epilogue's stored esp.
+pub(crate) fn expected(body: &[u8], start: &([u32; 8], Vec<u8>)) -> ([u32; 8], u32, Vec<u8>) {
+    let (s, mem0) = start;
+    let n = DATA_LEN as usize;
+    let mut w = Window::zeroed();
+    w.bytes(DATA, n).copy_from_slice(&mem0[..n]);
+    w.bytes(STACK_LO, mem0.len() - n)
+        .copy_from_slice(&mem0[n..]);
+    let r = [s[0], s[1], s[2], s[3], s[6], s[7], s[4], s[5]].map(u64::from);
+    let end = run(body, Regs { r, flags: 0 });
+    assert!(
+        end.r.iter().all(|&x| x >> 32 == 0) && (STACK_LO..=STACK).contains(&(end.r[4] as u32)),
+        "{body:x?} leaves {:x?}",
+        end.r
+    );
+    let e = end.r.map(|x| x as u32);
+    w.bytes(DATA + ESP_AT, 4)
+        .copy_from_slice(&e[4].to_le_bytes());
+    let mut mem = w.bytes(DATA, n).to_vec();
+    mem.extend_from_slice(w.bytes(STACK_LO, mem0.len() - n));
+    let regs = [e[0], e[1], e[2], e[3], e[6], e[7], STACK + 4, e[5]];
+    (regs, end.flags as u32, mem)
+}
+
+/// Each body as a tc function (`guest`), compiled as both of tc's modules (check_both) and in
+/// the interpreter, from `runs` starting states, against the same bytes run on this processor
+/// from the same registers and memory: the registers, the flags of `flags_mask`, the data
+/// window and the stack must be the processor's. The bodies must mean the same in 64-bit code
+/// and touch no memory but the stack.
+pub(crate) fn check_bodies(
+    name: &str,
+    bodies: &[(&str, &'static [u8])],
+    runs: usize,
+    flags_mask: u32,
+) {
+    let cases: Vec<_> = bodies
+        .iter()
+        .map(|&(case, body)| fun(case, guest(body), Vec::new()))
+        .collect();
+    let pre: RefCell<HashMap<usize, ([u32; 8], Vec<u8>)>> = RefCell::new(HashMap::new());
+    let prep = |k: usize, ctx: &mut runtime::Context| {
+        let start = out(ctx, 0);
+        pre.borrow_mut().insert(k, (start.regs, start.mem));
+    };
+    let oracle = |case: &str, k: usize, c: &Out, i: &Out| {
+        let body = bodies.iter().find(|(n, _)| *n == case).expect("a case").1;
+        let (regs, flags, mem) = expected(body, &pre.borrow()[&k]);
+        let mut bad = Vec::new();
+        for (who, o) in [("compiled", c), ("interp", i)] {
+            if o.regs != regs {
+                bad.push(format!("{who}: regs {:x?}, here {regs:x?}", o.regs));
+            }
+            if o.ret != DONE {
+                bad.push(format!("{who}: returned to {:#x}", o.ret));
+            }
+            if (o.flags ^ flags) & flags_mask != 0 {
+                bad.push(format!("{who}: flags {:#x}, here {flags:#x}", o.flags));
+            }
+            if let Some(at) = (0..mem.len()).find(|&at| o.mem[at] != mem[at]) {
+                let a = if at < DATA_LEN as usize {
+                    DATA + at as u32
+                } else {
+                    STACK_LO + (at as u32 - DATA_LEN)
+                };
+                bad.push(format!(
+                    "{who}: byte {a:#x} is {:#x}, here {:#x}",
+                    o.mem[at], mem[at]
+                ));
+            }
+        }
+        bad
+    };
+    check_both(
+        name,
+        &cases,
+        runs,
+        &Hooks {
+            prep: &prep,
+            oracle: &oracle,
+        },
+    );
 }
 
 /// The thunk hands the registers and flags through an empty body and a nop unchanged, runs an

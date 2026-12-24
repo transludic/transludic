@@ -1028,6 +1028,15 @@ pub(crate) fn check_hooked_ran(name: &str, cases: Vec<Fun>, runs: usize, hooks: 
     check_addressed(name, cases, runs, hooks, false, form, |_| {})
 }
 
+/// `check_hooked` on both modules tc makes of a function: the portable one, which wasm and the
+/// other targets get, and the one that uses x86-64's own instructions (llvm::module_tc_target).
+pub(crate) fn check_both(name: &str, cases: &[Fun], runs: usize, hooks: &Hooks) {
+    for native_sse in [false, true] {
+        let name = format!("{name}{}", if native_sse { "_host" } else { "" });
+        check_target(&name, cases, runs, hooks, native_sse, |_| {});
+    }
+}
+
 /// Inspect the same LLVM module that runs against the oracle.
 pub(crate) fn check_ir(
     name: &str,
