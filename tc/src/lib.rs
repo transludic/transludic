@@ -22,6 +22,14 @@ pub mod layout;
 mod llvm;
 mod memory;
 pub mod stubreport;
+/// llvm.rs is the JIT's file and calls its test crate's check of each written module
+/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant) under
+/// `cfg(test)`. That check runs in the JIT's tests; tc's own tests compile the same line and
+/// need the name.
+#[cfg(test)]
+mod tests_tcgeneric {
+    pub(crate) fn written(_native: bool, _ll: &str) {}
+}
 pub use codegen::{RUSTFMT, SSE32};
 
 /// tc --report-indirect (State::report_indirect).
