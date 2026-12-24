@@ -519,6 +519,7 @@ pub(super) fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::LoadState(_)
         | Op::LoadSlot(_)
         | Op::Spin(_)
+        | Op::Barrier
         | Op::Fence
         | Op::DosDue
         | Op::Count(_)

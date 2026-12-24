@@ -53,6 +53,95 @@ thread_local! {
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// A `Fun::barrier` run's safepoints, on this thread: the guest's compared windows (`out`'s)
+/// each time the compiled code's loop barrier calls the stubs' `tcir_safepoint`
+/// (`at_safepoint`), and each time `interp_until` is about to run an instruction that heads a
+/// loop (`heads`), there with the interpreter's esp. The two runs' lists must agree
+/// (`watch_apart`).
+///
+/// Then, in both runs alike, the safepoint writes guest memory, as another thread may at any
+/// time: it adds 1 to the word at `POKED`; a sweep's TCX_BARRIER_SWEEP=2 (`flips` 2) also
+/// flips the low bit of every byte of the data window, =3 that of every byte of the stack
+/// window but the function's return address (the word at `kept`: the esp it starts with). A
+/// load carried across a barrier misses it.
+struct Watch {
+    ctx: *mut Context,
+    heads: BTreeSet<u32>,
+    seen: Vec<(Vec<u8>, u32)>,
+    flips: u8,
+    kept: u32,
+}
+
+/// The data window's last word: what a `Fun::barrier` run's safepoints count in.
+pub(crate) const POKED: u32 = DATA + DATA_LEN - 4;
+
+thread_local! {
+    static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    /// The control of the `Fun::barrier` runs (tests_tcexec_barrier.rs): this thread's
+    /// `check_target` lowers its cases without their barriers and checks them as if they had
+    /// them, which must fail.
+    pub(crate) static BARRIERS_DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn watch_note(ctx: &mut Context, pc: Option<u32>) {
+    WATCH.with_borrow_mut(|w| {
+        if let Some(w) = w
+            && pc.is_none_or(|pc| w.heads.contains(&pc))
+        {
+            w.seen.push((out(ctx, 0).mem, ctx.cpu.regs.esp));
+            let flipped = match w.flips {
+                2 => DATA..DATA + DATA_LEN,
+                3 => STACK_LO..STACK + 4,
+                _ => 0..0,
+            };
+            for a in flipped {
+                if w.flips == 2 || !(w.kept..w.kept.wrapping_add(4)).contains(&a) {
+                    let x = ctx.memory.read::<u8>(a);
+                    ctx.memory.write::<u8>(a, x ^ 1);
+                }
+            }
+            let n = ctx.memory.read::<u32>(POKED);
+            ctx.memory.write::<u32>(POKED, n.wrapping_add(1));
+        }
+    });
+}
+
+/// Where the compiled run's safepoints (`got`) and the interpreter's loop-head visits (`want`)
+/// differ: their counts, or the first safepoint whose memory does, and the first such byte's
+/// address. Every byte of the data window counts, and the stack's from the interpreter's esp
+/// up: what is below esp no correct program can read (deusex-web CLAUDE.md, leftover values).
+fn watch_apart(got: &[(Vec<u8>, u32)], want: &[(Vec<u8>, u32)]) -> Option<String> {
+    if got.len() != want.len() {
+        return Some(format!(
+            "{} safepoints, the interpreter ran loop heads {} times",
+            got.len(),
+            want.len()
+        ));
+    }
+    for (n, ((g, _), (w, top))) in got.iter().zip(want).enumerate() {
+        let addrs = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4);
+        for (o, a) in addrs.enumerate() {
+            if g[o] != w[o] && !(STACK_LO..*top).contains(&a) {
+                return Some(format!(
+                    "safepoint {n} of {}: byte {a:#x} is {:#x}, the interpreter's {:#x} (esp \
+                     {top:#x})",
+                    got.len(),
+                    g[o],
+                    w[o]
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// What the stubs' `tcir_safepoint` calls (`Loaded::safepoint`).
+extern "C" fn at_safepoint() {
+    let ctx = WATCH.with_borrow(|w| w.as_ref().map(|w| w.ctx));
+    let ctx = ctx.expect("a loop barrier's safepoint outside a Fun::barrier run");
+    watch_note(unsafe { &mut *ctx }, None);
+}
+
 /// Run the interpreter from `pc` until a `ret` at depth 0 (returns its target) or `limit` steps.
 fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
     interp_until(ctx, pc, limit, None)
@@ -79,6 +168,7 @@ fn interp_served(
 ) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
+        watch_note(ctx, Some(pc));
         if Some(pc) == stop {
             return Ok(pc);
         }
@@ -180,6 +270,18 @@ pub(crate) struct Fun {
     /// Spin checks (front::Formed::with_spins) at the loop heads (blocks a branch jumps back
     /// to), every time round or not; every run must call `tcir_spin` this many times.
     pub spin: Option<(bool, u32)>,
+    /// Loop barriers (front::Formed::with_barriers, tc's TC_LOOP_BARRIER) at the loop heads
+    /// (as `spin`'s): the request word is 1 in every run, so each barrier calls
+    /// `tcir_safepoint`, and at each call the guest's compared memory must be what the
+    /// interpreter has when it reaches a loop head for the same time (`Watch`): as many
+    /// barriers as the x86 code runs loop heads, each with every earlier store in memory.
+    /// Each safepoint then writes guest memory (`POKED`), in both runs: every later load must
+    /// see it.
+    /// TCX_BARRIER_SWEEP=1 sets it for every case (and only reports the callers' text checks):
+    /// which plans still fire at a barrier head. =2: its safepoints also flip a bit of every
+    /// byte of the data window, =3: of the stack window (`Watch`); runs the x86 code doesn't
+    /// finish that way are skipped, and the tests' own by-hand expectations aren't checked.
+    pub barrier: bool,
     /// TC_ATOMICS (front::Formed::with_atomics): xchg with memory as the atomic swap.
     pub atomics: bool,
     /// The x87 notices (runtime note_control, "x87: ...") the compiled function's run gives
@@ -203,6 +305,15 @@ pub(crate) struct Fun {
     /// function's own address, the compiled function and the interpreter alike: tc's dispatch
     /// enters a function at any block (front::tcfn::lower's entries).
     pub enter: usize,
+    /// Overlapping blocks (deusex-web issue 2968): for each of these offsets into the body, one
+    /// more of tc's blocks, decoded from that byte (the middle of an instruction: a false
+    /// entry) to the end of the block the decode runs into.
+    pub overlap: Vec<u32>,
+    /// Code tc has no block for (deusex-web issue 2968): at each of these offsets into the
+    /// body the block before ends, where a jump table starts (tc gather/tables.rs), and no
+    /// block starts before the next branch target. A run that gets there leaves for the
+    /// interpreter (`leaves`).
+    pub cut: Vec<u32>,
     /// A flat DOS module's function (front::tcfn::form_dos; tests_tcexec_dos.rs).
     pub dos: Option<Dos>,
 }
@@ -228,6 +339,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         table: None,
         leaves: false,
         spin: None,
+        barrier: false,
         atomics: false,
         notice: None,
         count: None,
@@ -235,6 +347,8 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         site: None,
         enter: 0,
         dos: None,
+        overlap: Vec::new(),
+        cut: Vec::new(),
     }
 }
 
@@ -287,6 +401,10 @@ pub(crate) struct Loaded {
     pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
     pub(crate) parallel: *mut u8,
+    /// The stubs' `tcir_safepoint_requests` (runtime interrupt.rs SAFEPOINT_REQUESTS), 0 at
+    /// load, and the function their `tcir_safepoint` calls (`at_safepoint` at load).
+    pub(crate) requests: *mut u32,
+    pub(crate) safepoint: *mut usize,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
     /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
@@ -430,9 +548,16 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     assert!(!limit.is_null(), "{name}: no tcx_limit");
     let parallel = unsafe { dlsym(h, c"tcx_parallel".as_ptr()) } as *mut u8;
     assert!(!parallel.is_null(), "{name}: no tcx_parallel");
+    let requests = unsafe { dlsym(h, c"tcx_requests".as_ptr()) } as *mut u32;
+    assert!(!requests.is_null(), "{name}: no tcx_requests");
+    let safepoint = unsafe { dlsym(h, c"tcx_safepoint".as_ptr()) } as *mut usize;
+    assert!(!safepoint.is_null(), "{name}: no tcx_safepoint");
+    unsafe { *safepoint = at_safepoint as *const () as usize };
     Some(Loaded {
         handle: h,
         parallel,
+        requests,
+        safepoint,
         fns,
         spins,
         count,
@@ -562,6 +687,8 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
     );
     s += "@tcir_parallel = alias i8, ptr @tcx_parallel\n@tcx_parallel = global i8 0\n";
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
+    // ir::Op::Barrier's request word and safepoint entry (`Loaded::requests`, `safepoint`).
+    s += "@tcir_safepoint_requests = alias i32, ptr @tcx_requests\n@tcx_requests = global i32 0\n@tcx_safepoint = global ptr null\ndefine void @tcir_safepoint() {\n  %p = load ptr, ptr @tcx_safepoint\n  call void %p()\n  ret void\n}\n";
     s += &format!(
         "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
         runtime::tcir::tcir_xmm_off,
@@ -880,7 +1007,17 @@ pub(crate) fn check_target(
     // exit to the interpreter (EXIT_NEXT) would come straight back into the function.
     let mut starts = Vec::new();
     // A flat DOS case's loop heads.
-    let mut heads: Vec<BTreeSet<u32>> = Vec::new();
+    let mut dues: Vec<BTreeSet<u32>> = Vec::new();
+    // TCX_BARRIER_SWEEP=1, 2 or 3: every case as with Fun::barrier, the caller's text checks
+    // only reported; 2 and 3: the safepoints' flips (`Watch`).
+    let flips: u8 = std::env::var("TCX_BARRIER_SWEEP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| (1..=3).contains(v))
+        .unwrap_or(0);
+    let (sweep, sweep_all) = (flips > 0, flips > 1);
+    // Each case's loop heads with a barrier (Fun::barrier).
+    let mut heads = Vec::new();
     for f in cases {
         let at = CODE + slot * SPAN;
         slot += 1;
@@ -899,7 +1036,25 @@ pub(crate) fn check_target(
         for (o, x) in b.iter().enumerate() {
             ctx.memory.write::<u8>(at + o as u32, *x);
         }
-        let blocks = blocks_of(&b, at, &targets);
+        let cut: Vec<u32> = f.cut.iter().map(|o| at + o).collect();
+        let mut blocks = blocks_of(&b, at, &[&targets[..], &cut[..]].concat());
+        assert!(
+            cut.iter().all(|c| blocks.iter().any(|(p, _)| p == c)),
+            "{}: a cut isn't at an instruction",
+            f.name
+        );
+        blocks.retain(|(p, _)| !cut.contains(p));
+        for &o in &f.overlap {
+            let mut late = blocks_of(&b[o as usize..], at + o, &[]);
+            late.truncate(1);
+            let end = late[0].1.last().unwrap().next_ip32();
+            assert!(
+                blocks.iter().all(|(p, _)| *p != at + o) && blocks.iter().any(|(p, _)| *p == end),
+                "{}: a block from byte {o} isn't an overlapping one",
+                f.name
+            );
+            blocks.extend(late);
+        }
         starts.push(blocks.iter().map(|(p, _)| *p).collect::<BTreeSet<u32>>());
         let mut jumps = std::collections::HashMap::new();
         if let Some((t, _)) = &f.table {
@@ -932,6 +1087,24 @@ pub(crate) fn check_target(
             }
             assert!(!spins.is_empty(), "{}: no loop head", f.name);
         }
+        // The loop heads, as for `spin`: Fun::barrier's barriers, or every case's in a sweep.
+        let mut barriers = std::collections::HashSet::new();
+        if f.barrier || sweep {
+            for i in blocks.iter().flat_map(|(_, v)| v) {
+                let fc = i.flow_control();
+                if matches!(
+                    fc,
+                    iced_x86::FlowControl::ConditionalBranch
+                        | iced_x86::FlowControl::UnconditionalBranch
+                ) && i.op0_kind() == OpKind::NearBranch32
+                    && i.near_branch32() <= i.ip32()
+                {
+                    barriers.insert(i.near_branch32());
+                }
+            }
+            assert!(sweep || !barriers.is_empty(), "{}: no loop head", f.name);
+        }
+        heads.push(barriers.iter().copied().collect::<BTreeSet<u32>>());
         let mut patched = std::collections::HashMap::new();
         if f.writable {
             for i in blocks.iter().flat_map(|(_, v)| v) {
@@ -956,7 +1129,7 @@ pub(crate) fn check_target(
             })
             .map(|i| i.near_branch32())
             .collect();
-        heads.push(due.clone());
+        dues.push(due.clone());
         let formed = if f.dos.is_some() {
             let ds_moves = refs.iter().flat_map(|(_, v)| *v).any(front::loads_ds);
             front::tcfn::form_dos(at, &refs, ds_moves)
@@ -968,6 +1141,11 @@ pub(crate) fn check_target(
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
             .with_jumps(jumps)
             .with_spins(spins)
+            .with_barriers(if BARRIERS_DROPPED.get() {
+                Default::default()
+            } else {
+                barriers
+            })
             // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
             .with_cpuid(true)
             .with_atomics(f.atomics)
@@ -997,8 +1175,25 @@ pub(crate) fn check_target(
     // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
     crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
     // Every test of the scheduler's mode sends parallel guests to the copy that keeps each access.
-    crate::tests_tcexec_parallel::sites(&ll);
-    inspect(&mut ll);
+    let forks = crate::tests_tcexec_parallel::sites(&ll);
+    if sweep {
+        let mut kinds: Vec<&str> = forks.iter().map(|s| s.kind).collect();
+        kinds.sort_unstable();
+        let (heads, barriers) = (
+            heads.iter().map(BTreeSet::len).sum::<usize>(),
+            ll.matches("fence syncscope").count(),
+        );
+        // Whether the module still is what the test expects of it without barriers. (A module
+        // the test puts in its place has no barriers: not taken.)
+        let mut checked = ll.clone();
+        let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inspect(&mut checked)));
+        eprintln!(
+            "BARRIER_SWEEP {name}: heads {heads} barriers {barriers} forks {kinds:?} text {}",
+            if same.is_ok() { "same" } else { "CHANGED" }
+        );
+    } else {
+        inspect(&mut ll);
+    }
     if cases.iter().any(|f| f.dos.is_some()) {
         // The runtime's own variables, which its int and interrupt services change.
         for (var, at) in [
@@ -1024,12 +1219,8 @@ pub(crate) fn check_target(
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for (((f, starts), heads), (&at, t)) in cases
-        .iter()
-        .zip(&starts)
-        .zip(&heads)
-        .zip(entries.iter().zip(&m.fns))
-    {
+    let watched = cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns));
+    for ((((f, starts), (&at, t)), heads), due) in watched.zip(heads).zip(&dues) {
         let e = *starts
             .iter()
             .nth(f.enter)
@@ -1047,6 +1238,29 @@ pub(crate) fn check_target(
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
             let mut gap = None;
             let first = start(&mut ctx, (&f.name, k), &image, hooks, None);
+            let watch = |ctx: &mut Context| {
+                (!heads.is_empty()).then(|| Watch {
+                    kept: ctx.cpu.regs.esp,
+                    ctx,
+                    heads: heads.clone(),
+                    seen: Vec::new(),
+                    flips,
+                })
+            };
+            if sweep_all && !heads.is_empty() {
+                // With every byte changing under it the x86 code may never return: then the
+                // compiled code isn't run either.
+                WATCH.set(watch(&mut ctx));
+                let ends = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    interp(&mut ctx, e, 100_000).is_ok()
+                }));
+                WATCH.set(None);
+                if !matches!(ends, Ok(true)) {
+                    eprintln!("BARRIER_SWEEP_SKIP {name}: {}, run {k}", f.name);
+                    continue;
+                }
+                start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
+            }
             // Exercise both sides of any turn-taking guards.
             unsafe { *m.parallel = (k & 1) as u8 };
             unsafe { *m.spins = 0 };
@@ -1059,6 +1273,9 @@ pub(crate) fn check_target(
             }
             runtime::take_failure();
             unsafe { *m.count = [0; 4] };
+            // Fun::barrier: every barrier calls the safepoint, which notes the guest's memory.
+            unsafe { *m.requests = !heads.is_empty() as u32 };
+            WATCH.set(watch(&mut ctx));
             // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
             unsafe { *m.pc_force = runtime::x87_pc_force() };
             STEPS.set(0);
@@ -1068,6 +1285,7 @@ pub(crate) fn check_target(
             let x = match run {
                 Ok(x) => x,
                 Err(p) => {
+                    WATCH.set(None);
                     // A trap (EXIT_TRAP, tcir_trap): the interpreter's step there, run from
                     // the same start, must report and panic alike, in the same state.
                     let got = (panic_text(&*p), runtime::take_failure());
@@ -1155,10 +1373,22 @@ pub(crate) fn check_target(
             }
             // The callees ran in the interpreter (`callee`): the runtime counts those as steps.
             let (counted, called) = (unsafe { *m.count }, STEPS.get());
+            let safepoints =
+                WATCH.with_borrow_mut(|w| w.as_mut().map(|w| std::mem::take(&mut w.seen)));
             start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
             STEPS.set(0);
-            let ret = interp_served(&mut ctx, e, 100_000, gap, heads)
+            let ret = interp_served(&mut ctx, e, 100_000, gap, due)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
+            if let Some(got) = safepoints {
+                let want = WATCH.take().map_or(Vec::new(), |w| w.seen);
+                if let Some(apart) = watch_apart(&got, &want) {
+                    // A sweep lists every case (its serial and its parallel run).
+                    assert!(sweep, "{}, run {k}: loop barriers: {apart}", f.name);
+                    if k < 2 {
+                        eprintln!("BARRIER_SWEEP_FAIL {name}: {}, run {k}: {apart}", f.name);
+                    }
+                }
+            }
             if let Some(h) = f.count
                 && matches!(kind, ir::EXIT_RET | ir::EXIT_GUARD)
             {
@@ -1174,7 +1404,12 @@ pub(crate) fn check_target(
             let i = out(&ctx, ret);
             let bad = diff(&c, &i, ARITH);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
-            let bad = (hooks.oracle)(&f.name, k, &c, &i);
+            // The by-hand expectations know nothing of a sweep's safepoint writes.
+            let bad = if sweep {
+                Vec::new()
+            } else {
+                (hooks.oracle)(&f.name, k, &c, &i)
+            };
             assert!(
                 bad.is_empty(),
                 "{}, run {k}: native: {}",
@@ -3498,19 +3733,8 @@ fn tc_jump_table() {
         Ok(())
     });
     let cases = vec![Fun {
-        name: "switch".into(),
-        body,
-        callees: Vec::new(),
         table: Some((TABLE, labels)),
-        leaves: false,
-        spin: None,
-        atomics: false,
-        notice: None,
-        count: None,
-        writable: false,
-        site: None,
-        enter: 0,
-        dos: None,
+        ..fun("switch", body, Vec::new())
     }];
     check("tc_jump_table", cases, 32);
 }

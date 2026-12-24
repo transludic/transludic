@@ -17,7 +17,7 @@ pub(crate) fn tool(name: &str) -> Option<std::path::PathBuf> {
     p.exists().then_some(p)
 }
 
-fn llc(ll: &str, name: &str) {
+pub(crate) fn llc(ll: &str, name: &str) {
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; LLVM check skipped");
         return;

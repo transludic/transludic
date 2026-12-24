@@ -293,6 +293,16 @@ pub enum Op {
     /// 4096th time, by a count from 0 at the function's entry that its loops share. tc only
     /// (`tcir_spin`).
     Spin(bool),
+    /// A loop barrier at the head of a loop another thread may wait on or watch (tc's
+    /// func::barrier_heads, as Rust mode's `runtime::loop_barrier()`), the head block's first
+    /// op, before any spin check: a compiler barrier, so no guest memory access is forwarded,
+    /// hoisted or sunk across it (the loop's reads and writes happen in memory each time
+    /// round), then a safepoint: one load of the runtime's request word
+    /// (`tcir_safepoint_requests`) and, when it isn't 0, a call that returns
+    /// (`tcir_safepoint`: a suspended thread waits there). It reads and writes no guest CPU
+    /// state. A pass that replaces a loop's body, or carries guest memory across its head,
+    /// declines at a block that starts with one. No value. tc only.
+    Barrier,
     /// The value: rdtsc's low 32 bits from one reading of the counter (runtime::rdtsc, as Rust
     /// mode's `rdtsc()`); `RdtscHi` takes the same reading's high 32 bits. tc only
     /// (`tcir_rdtsc`).
@@ -1057,7 +1067,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Rdtsc | Op::Fence | Op::Count(_) | Op::DosDue => true,
+                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) | Op::DosDue => {
+                    true
+                }
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }
