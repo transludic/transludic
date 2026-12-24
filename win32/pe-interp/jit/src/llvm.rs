@@ -3695,7 +3695,8 @@ fn emit_linked(
     #[cfg(test)]
     {
         crate::tests_tcgeneric::written(native, &ll);
-        if !native && !links.wasm {
+        // A text with chunk jumps is for x86-64 alone (PLAIN_VARIANT): no wasm copy to match.
+        if !native && !links.wasm && !links.chunk_tail {
             let narrow = enter.as_ref().map(|enter| entries::Narrow {
                 pc: r.pc,
                 enter,
