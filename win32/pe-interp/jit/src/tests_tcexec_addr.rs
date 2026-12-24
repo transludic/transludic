@@ -319,7 +319,11 @@ fn a_local_is_one_address_in_every_block() {
                 let Some(text) = optimized(ll) else { return };
                 // Coming from the first block, [ebp - 4] is ebx, not a load.
                 // (Entered at the second block, the function does load it.)
-                if form != Addresses::Checked {
+                // Not in the wrapping form: LLVM needs the address on the way
+                // from the entry too, and puts the 32-bit sum there only
+                // after its one look at the loads. 32-bit Windows programs
+                // take the flat form (tc tcir.rs flat_addresses).
+                if form == Addresses::Flat {
                     assert!(text.contains("[ %e3, %b0 ]"), "{form:?}: {text}");
                 }
             },
