@@ -11752,6 +11752,94 @@ fn check_x87_conversion_loop(setup: bool) {
     }
 }
 
+/// The only call of an integer loop, into an x87 computation that copies
+/// its result to a buffer of the caller's.
+#[test]
+fn tc_inline_loop_result_copy() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let helper = |dwords: u32| {
+        b(move |a| {
+            let mut done = a.create_label();
+            a.push(esi)?;
+            a.push(edi)?;
+            a.fld(qword_ptr(eax))?;
+            a.fmul(qword_ptr(DATA))?;
+            a.fst(qword_ptr(DATA + 32))?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fstp(qword_ptr(DATA + 40))?;
+            a.mov(esi, DATA + 32)?;
+            a.mov(edi, edx)?;
+            a.mov(ecx, dwords)?;
+            a.rep().movsd()?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.test(ebp, ebp)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        })
+    };
+    let calling = |x87: bool| {
+        b(move |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            if x87 {
+                a.fld1()?;
+                a.fstp(qword_ptr(DATA + 48))?;
+            }
+            a.add(eax, 8)?;
+            a.add(edx, 16)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.ret()
+        })
+    };
+    let emit = |caller: &ir::Region, leaf: &ir::Region| {
+        llvm::module_tc_linked(
+            caller,
+            &[(HELPER, leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &Default::default(),
+        )
+        .0
+    };
+    let inlined = |ll: &str| ll.contains("define internal i64 @t_1200(");
+    let caller = install_leaf(&mut ctx, CODE, calling(false));
+    let leaf = install_leaf(&mut ctx, HELPER, helper(4));
+    // Too long a copy is a call into the runtime, which can see the CPU.
+    assert!(!inlined(&emit(&caller, &lower_leaf(HELPER, helper(17)))));
+    assert!(!inlined(&emit(&lower_leaf(CODE, calling(true)), &leaf)));
+    let ll = emit(&caller, &leaf);
+    assert!(inlined(&ll));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_loop_result_copy",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // The buffer runs into the next source in the second case.
+    for (limit, redirect, stop) in [(3, 0, DONE), (2, 0, HELPER), (3, DATA + 96, DATA + 96)] {
+        unsafe { *m.limit = limit };
+        for to in [DATA + 128, DATA + 16] {
+            assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                ctx.cpu.regs.eax = DATA + 8;
+                ctx.cpu.regs.edx = to;
+                ctx.cpu.regs.ebx = 3;
+                ctx.cpu.regs.ebp = redirect;
+                for (i, v) in [1.5, 0.375, -3.0, 0.1].into_iter().enumerate() {
+                    ctx.memory.write::<f64>(DATA + i as u32 * 8, v);
+                }
+            }));
+        }
+    }
+}
+
 #[test]
 fn tc_inline_returned_x87_value() {
     check_returned_x87(false);

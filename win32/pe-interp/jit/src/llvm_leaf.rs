@@ -459,7 +459,8 @@ fn direct_child(r: &Region, minimum: usize) -> Option<(u32, usize)> {
 /// Inline repeated direct targets and small integer leaves. Include a
 /// guarded helper when a backward edge spans its call, as in a character
 /// output loop. Bound the cloned IR, and break ties by guest PC
-/// for stable cache keys. Single-site x87 bodies can be large after lowering.
+/// for stable cache keys. An x87 body of any size but a tiny one needs two
+/// sites, or to be the only call of a small integer loop.
 pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
@@ -613,6 +614,25 @@ pub(super) fn select<'a>(
             && division::inline_pair(r)
         {
             budget = budget.max(n * cost);
+            candidates.push((n, cost, false, r));
+            continue;
+        }
+        // The only call of a small integer loop, into a short x87
+        // computation (e.g. one that copies its result to a buffer of
+        // the caller's). One copy, and LLVM sees both sides of the
+        // arguments and of the result. In an x87 caller the call stays:
+        // it has the caller's own stack to keep around the body.
+        if !caller.split
+            && n == 1
+            && looped
+            && calls == 1
+            && caller.blocks.len() <= 8
+            && vec_mask(caller) == 0
+            && cost <= 768
+            && matches!(caller.blocks[blocks[0]].ops.last(), Some(Op::Call(c)) if c.cont.is_some())
+            && vec_mask(r) == TC_X87
+            && eligible(r)
+        {
             candidates.push((n, cost, false, r));
             continue;
         }
