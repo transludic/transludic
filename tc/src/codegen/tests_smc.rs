@@ -705,3 +705,66 @@ fn a_store_into_a_baked_operand_is_a_site() {
         vec![c(0x1800, 4, 0xffff_ffff, 0x1047_8b67)]
     );
 }
+
+/// Rust mode at a site made by a store into the displacement of a 16-bit address form (issue
+/// 2983; it is the only mode that translates these forms). The text is worked out from the
+/// instruction's bytes: the guard compares all of them, read little-endian, and the address
+/// inside it is the 16-bit form's (Intel SDM vol. 2 table 2-1: ModRM 47h is [BX]+disp8, 84h is
+/// [SI]+disp16; vol. 1 3.7.5: the sum wraps at 64 KB) with the displacement the image has. On
+/// other bytes the block leaves for the interpreter at the instruction.
+#[test]
+fn a_16_bit_form_site_in_rust_mode() {
+    // mov [1803h], al over `mov eax, [bx+10h]` under a 67h prefix, then `add eax, ecx; ret`.
+    let s = state(
+        &[0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x67, 0x8b, 0x47, 0x10, 0x01, 0xc8, 0xc3])],
+    );
+    let text = block_text(&s, 0x1800);
+    // 67 8b 47 10 as a dword: 10478b67h.
+    assert!(
+        text.contains("if ctx.memory.read::<u32>(0x1800) == 0x10478b67 {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("((ctx.cpu.regs.get_bx() as u32).wrapping_add(0x10u32) & 0xffff)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
+        "{text}"
+    );
+    // The displacement is not read from the code: it is among the bytes compared.
+    assert!(!text.contains("read::<u8>(0x1803)"), "{text}");
+    // mov [1803h], al over `mov eax, [si+1234h]` under a 67h prefix: five bytes, compared in
+    // one read of eight under a mask of five. 67 8b 84 34 12 is 1234848b67h.
+    let s = state(
+        &[0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x67, 0x8b, 0x84, 0x34, 0x12, 0x01, 0xc8, 0xc3])],
+    );
+    let text = block_text(&s, 0x1800);
+    assert!(
+        text.contains("if ctx.memory.read::<u64>(0x1800) & 0xffffffffff == 0x1234848b67 {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("((ctx.cpu.regs.get_si() as u32).wrapping_add(0x1234u32) & 0xffff)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
+        "{text}"
+    );
+    assert!(!text.contains("read::<u16>(0x1803)"), "{text}");
+    // The control: no store, no site, and the same address text without a guard.
+    let s = state(
+        &[0xc3],
+        &[(0x1800, &[0x67, 0x8b, 0x47, 0x10, 0x01, 0xc8, 0xc3])],
+    );
+    let text = block_text(&s, 0x1800);
+    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
+    assert!(!text.contains("if ctx.memory.read"), "{text}");
+    assert!(
+        text.contains("((ctx.cpu.regs.get_bx() as u32).wrapping_add(0x10u32) & 0xffff)"),
+        "{text}"
+    );
+}
