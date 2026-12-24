@@ -133,7 +133,9 @@ def main(args):
     else:
         extra = sorted(features - ALLOWED)
         if extra:
-            bad.append(f"features outside the page's set (web/wasm_check.py ALLOWED): {' '.join(extra)}")
+            bad.append("features outside the allowed list (to allow one, add it to ALLOWED in "
+                       "web/wasm_check.py, once every browser the page supports has it): "
+                       + " ".join(extra))
         if other is not None and want is None:
             bad.append(f"{other} has no target_features section")
         elif want is not None and features != want:
