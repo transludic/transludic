@@ -6524,6 +6524,108 @@ fn tc_inline_leaf_pending_stores() {
 }
 
 #[test]
+fn tc_inline_nested_integer_loop() {
+    let _serial = crate::tests_exec::serial();
+    for sites in 1..=3 {
+        check_nested_integer_loop(sites);
+    }
+}
+
+fn check_nested_integer_loop(sites: usize) {
+    const SCAN: u32 = CODE + SPAN;
+    const NEXT: u32 = SCAN + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(move |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            for _ in 0..sites {
+                a.mov(ecx, 3)?;
+                a.stc()?;
+                a.call(SCAN as u64)?;
+            }
+            for _ in 0..sites {
+                a.call(NEXT as u64)?;
+            }
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let body = |checks: i32| {
+        b(move |a| {
+            let mut again = a.create_label();
+            let mut skip = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut again)?;
+            for i in 0..checks {
+                a.cmp(eax, i)?;
+                a.je(skip)?;
+            }
+            a.add(eax, ecx)?;
+            a.set_label(&mut skip)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        })
+    };
+    let scan = install_leaf(&mut ctx, SCAN, body(7));
+    let next = install_leaf(
+        &mut ctx,
+        NEXT,
+        b(move |a| {
+            // At two sites this cheaper multi-block leaf is selected
+            // first. Both copies of the scan must still fit beside it.
+            if sites == 2 {
+                let mut skip = a.create_label();
+                for i in 0..3 {
+                    a.cmp(eax, i)?;
+                    a.je(skip)?;
+                }
+                a.add(eax, 1)?;
+                a.set_label(&mut skip)?;
+            }
+            a.add(eax, 2)?;
+            a.ret()
+        }),
+    );
+    assert_eq!(scan.blocks.len(), 12);
+    let ll = llvm::module_tc_linked(
+        &caller,
+        &[(SCAN, &scan), (NEXT, &next)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &Default::default(),
+    )
+    .0;
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1400("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_nested_integer_loop",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, other, target) in [(3, 0, DONE), (3, DONE - 4, DONE - 4), (2, 0, SCAN)] {
+        unsafe { *m.limit = limit };
+        for start in 0..9 {
+            assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+                ctx.cpu.regs.eax = start;
+                ctx.cpu.regs.edx = 2;
+                ctx.cpu.regs.ebx = other;
+            }));
+        }
+    }
+}
+
+#[test]
 fn tc_inline_mixed_control() {
     let _serial = crate::tests_exec::serial();
     check_mixed_control(true);
