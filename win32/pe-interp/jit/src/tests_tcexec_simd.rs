@@ -1016,7 +1016,7 @@ fn tc_simd_cvt_native() {
                 // there.
                 assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvtss2si("), native);
                 assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvttss2si("), native);
-                assert_eq!(ll.contains("@llvm.roundeven.f64(double %"), !native);
+                assert_eq!(ll.contains("@llvm.roundeven.f32(float %"), !native);
                 // The packed forms: the instructions on x86-64, four lanes of the same
                 // steps elsewhere.
                 assert_eq!(ll.contains("@llvm.x86.sse2.cvtps2dq(<4 x float> %"), native);
@@ -1024,7 +1024,12 @@ fn tc_simd_cvt_native() {
                     ll.contains("@llvm.x86.sse2.cvttps2dq(<4 x float> %"),
                     native
                 );
-                assert_eq!(ll.contains("@llvm.roundeven.v4f64(<4 x double> %"), !native);
+                assert_eq!(ll.contains("@llvm.roundeven.v4f32(<4 x float> %"), !native);
+                // No detour through doubles for a single, and one compare for the range.
+                assert!(
+                    !ll.contains("@llvm.roundeven.f64(double %") && !ll.contains("<4 x double>")
+                );
+                assert_eq!(ll.contains("fcmp olt <4 x float> %"), !native);
             },
         );
     }
@@ -1450,7 +1455,10 @@ fn load64_cases() -> Vec<(String, Asm)> {
     vec![
         case("load64 halves", |a| {
             for k in 0..8u32 {
-                a.mov(dword_ptr(edi + 0x40 + 4 * k), 0x3f80_0000u32 + 0x0101_0101 * k)?;
+                a.mov(
+                    dword_ptr(edi + 0x40 + 4 * k),
+                    0x3f80_0000u32 + 0x0101_0101 * k,
+                )?;
             }
             // A 16-byte store ends the dword stores' forwarding.
             a.movups(xmmword_ptr(edi + 0xb0), xmm7)?;

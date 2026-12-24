@@ -637,6 +637,27 @@ fn tc_native_min_max() {
     native("tc_native_min_max", forms, 400);
 }
 
+/// The conversions to integers: truncated or rounded to nearest even, and 0x80000000 for a NaN
+/// and for a value whose rounding is out of range (`F64S`, `F32S`: 2^31, 2^31 - 0.5 either way,
+/// -2^31 - 0.5, -2^31 - 1, infinities, NaNs of both kinds).
+#[test]
+fn tc_native_to_integers() {
+    native(
+        "tc_native_to_integers",
+        &[
+            (Cvttss2si_r32_xmmm32, &[]),
+            (Cvtss2si_r32_xmmm32, &[]),
+            (Cvttsd2si_r32_xmmm64, &[]),
+            (Cvtsd2si_r32_xmmm64, &[]),
+            (Cvttps2dq_xmm_xmmm128, &[]),
+            (Cvtps2dq_xmm_xmmm128, &[]),
+            (Cvttpd2dq_xmm_xmmm128, &[]),
+            (Cvtpd2dq_xmm_xmmm128, &[]),
+        ],
+        800,
+    );
+}
+
 /// The shift counts: 0, 63, 64 and more, a low dword in range below a non-zero high one
 /// (`COUNTS`), from a register, memory and the shifted register itself.
 #[test]

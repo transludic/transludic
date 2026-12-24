@@ -741,15 +741,40 @@ impl Lx<'_> {
                     "  {me}yd = bitcast i64 {me}y to double\n  {me}un = fcmp uno double {me}xf, {me}yd\n  {me}lt = fcmp olt double {me}xf, {me}yd\n  {me}eq = fcmp oeq double {me}xf, {me}yd\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                 );
             }
+            // cvttsd2si, cvtsd2si and a lane of cvt(t)pd2dq. On x86-64 the instruction itself:
+            // the host's MXCSR is never changed, so the second rounds to nearest even, and
+            // both give the integer indefinite for a NaN or a value out of range. Elsewhere a
+            // saturating conversion, with the indefinite for what x86 calls invalid and
+            // saturation doesn't already turn into it: a NaN (0 saturated) and a rounded
+            // value of 2^31 or more (0x7fffffff saturated). Below -2^31 both give 0x80000000.
             Sd::ToI32(src, round) => {
                 self.sd_src(src, me, 0);
-                let f = if round { "roundeven" } else { "trunc" };
-                let (lo, hi) = ((-2147483648.0f64).to_bits(), 2147483648.0f64.to_bits());
-                let _ = writeln!(
-                    self.body,
-                    "  {me}yd = bitcast i64 {me}y to double\n  {me}r = call double @llvm.{f}.f64(double {me}yd)\n  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt\n  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {}",
-                    i32::MIN
-                );
+                let _ = writeln!(self.body, "  {me}yd = bitcast i64 {me}y to double");
+                if self.native_sse {
+                    let t = if round { "" } else { "t" };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}w = insertelement <2 x double> zeroinitializer, double {me}yd, i32 0\n  {me} = call i32 @llvm.x86.sse2.cvt{t}sd2si(<2 x double> {me}w)"
+                    );
+                } else {
+                    // Truncation doesn't move a value across 2^31, so the unrounded one is
+                    // compared; the saturating conversion truncates by itself.
+                    let r = if round {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}r = call double @llvm.roundeven.f64(double {me}yd)"
+                        );
+                        format!("{me}r")
+                    } else {
+                        format!("{me}yd")
+                    };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}lt = fcmp olt double {r}, 0x{:016X}\n  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {r})\n  {me} = select i1 {me}lt, i32 {me}k, i32 {}",
+                        2147483648.0f64.to_bits(),
+                        i32::MIN
+                    );
+                }
             }
             // irsimd: cvtsd2ss, cvtpd2ps.
             Sd::ToF32(src) => {
@@ -1866,35 +1891,52 @@ impl Lx<'_> {
                     );
                 }
                 Op::F32ToI32(x) | Op::F32ToI32Near(x) => {
-                    if self.native_sse
-                        && let Some(i) = indefinite_use(&b.ops, v, *x)
-                    {
+                    let near = matches!(op, Op::F32ToI32Near(_));
+                    let whole = indefinite_use(&b.ops, v, *x);
+                    let x = self.val(*x);
+                    let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                    if let Some(i) = whole {
+                        // With the front end's range select (Fe::cvt), which then is a copy.
                         converted = Some(i);
+                    }
+                    if whole.is_some() && self.native_sse {
                         // cvttss2si, cvtss2si themselves: the host's MXCSR is never changed, so
                         // the second rounds to nearest even, and both give the integer indefinite
                         // for a NaN or a value out of range. The same bits as the portable forms
                         // below for every input the front end's range select lets through.
-                        let t = if matches!(op, Op::F32ToI32(_)) {
-                            "t"
-                        } else {
-                            ""
-                        };
-                        let x = self.val(*x);
+                        let t = if near { "" } else { "t" };
                         let _ = writeln!(
                             self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
+                            "  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
                         );
-                    } else if matches!(op, Op::F32ToI32(_)) {
-                        let x = self.val(*x);
+                    } else if whole.is_some() {
+                        // As Sd::ToI32's portable form: saturation, and the indefinite for a NaN
+                        // and for 2^31 or more. A single that large is an integer already, so
+                        // the unrounded value is compared.
+                        let r = if near {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}r = call float @llvm.roundeven.f32(float {me}f)"
+                            );
+                            format!("{me}r")
+                        } else {
+                            format!("{me}f")
+                        };
                         let _ = writeln!(
                             self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
+                            "  {me}lt = fcmp olt float {me}f, 0x{:016X}\n  {me}k = call i32 @llvm.fptosi.sat.i32.f32(float {r})\n  {me} = select i1 {me}lt, i32 {me}k, i32 {}",
+                            2147483648.0f64.to_bits(),
+                            i32::MIN
+                        );
+                    } else if !near {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
                         );
                     } else {
-                        let x = self.val(*x);
                         let _ = writeln!(
                             self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
+                            "  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
                         );
                     }
                 }
@@ -3113,29 +3155,25 @@ fn packed(
         }
         // The instruction itself on x86-64 (the host's MXCSR is never changed, so cvtps2dq
         // rounds to nearest even; both give the integer indefinite out of range, as the scalar
-        // forms above). Elsewhere the scalar forms' own steps on four lanes.
+        // forms above). Elsewhere the scalar forms' own steps on four lanes: saturation, and the
+        // indefinite for a NaN and for 2^31 or more.
         CvtPs2Dq(near) if native_sse => {
             let f = if near { "cvtps2dq" } else { "cvttps2dq" };
             let _ = writeln!(s, "  {me}r = call {dv} @llvm.x86.sse2.{f}({t} {q})");
             rt = dv.clone();
         }
         CvtPs2Dq(near) => {
-            if near {
-                let _ = writeln!(
-                    s,
-                    "  {me}d = fpext {t} {q} to <4 x double>\n  {me}e = call <4 x double> @llvm.roundeven.v4f64(<4 x double> {me}d)\n  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f64(<4 x double> {me}e)"
-                );
+            let r = if near {
+                let _ = writeln!(s, "  {me}e = call {t} @llvm.roundeven.v4f32({t} {q})");
+                format!("{me}e")
             } else {
-                let _ = writeln!(
-                    s,
-                    "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {q})"
-                );
-            }
+                q.clone()
+            };
+            let two31 = format!("float 0x{:016X}", 2147483648.0f64.to_bits());
             let _ = writeln!(
                 s,
-                "  {me}m = and {dv} {me}b3, {}\n  {me}o = icmp ult {dv} {me}m, {}\n  {me}r = select <4 x i1> {me}o, {dv} {me}k, {dv} {}",
-                splat(4, "i32", 0x7fff_ffff),
-                splat(4, "i32", 0x4f00_0000),
+                "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {r})\n  {me}o = fcmp olt {t} {q}, <{}>\n  {me}r = select <4 x i1> {me}o, {dv} {me}k, {dv} {}",
+                [two31.as_str(); 4].join(", "),
                 splat(4, "i32", i32::MIN)
             );
             rt = dv.clone();
@@ -3662,7 +3700,8 @@ pub fn module_tc_linked(
                 use X87::*;
                 matches!(op, Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
             });
-    // cvt(t)ss2si, cvt(t)ps2dq and cvt(t)ps2pi: the instructions themselves on x86-64.
+    // cvt(t)ss2si, cvt(t)sd2si, cvt(t)ps2dq, cvt(t)pd2dq and cvt(t)ps2pi: the instructions
+    // themselves on x86-64.
     let cvt = regions
         .iter()
         .flat_map(|r| &r.blocks)
@@ -3672,6 +3711,7 @@ pub fn module_tc_linked(
                 op,
                 Op::F32ToI32(_)
                     | Op::F32ToI32Near(_)
+                    | Op::Sd(Sd::ToI32(..))
                     | Op::Packed {
                         op: Packed::CvtPs2Dq(_),
                         ..
@@ -3966,12 +4006,8 @@ fn module_tc_inner(
             "<4 x i32> @llvm.x86.sse2.cvttps2dq(<4 x float>)",
         ),
         (
-            "llvm.roundeven.v4f64",
-            "<4 x double> @llvm.roundeven.v4f64(<4 x double>)",
-        ),
-        (
-            "llvm.fptosi.sat.v4i32.v4f64",
-            "<4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)",
+            "llvm.roundeven.v4f32",
+            "<4 x float> @llvm.roundeven.v4f32(<4 x float>)",
         ),
         (
             "llvm.fptosi.sat.v4i32.v4f32",
@@ -4003,6 +4039,9 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
+    }
+    if s.contains("@llvm.roundeven.f32(") {
+        s += "declare float @llvm.roundeven.f32(float)\n";
     }
     if s.contains("@llvm.x86.sse2.cvttsd2si(") {
         s += "declare i32 @llvm.x86.sse2.cvttsd2si(<2 x double>)\n";

@@ -23,9 +23,9 @@ struct Shape {
     arm: (&'static [(&'static str, usize)], &'static [&'static str]),
 }
 
-/// What a test of the operands is on x86-64 when it isn't the instruction: a compare, then a
-/// conditional move, set or branch.
-const X86_TEST: &[&str] = &["ucomis", "comis", "cmov", "set", "j"];
+/// What a test of the operands is on x86-64 when it isn't the instruction: a compare and a
+/// conditional move.
+const X86_TEST: &[&str] = &["ucomis", "comis", "cmov"];
 
 fn check(shapes: &[Shape]) {
     let mut bad = Vec::new();
@@ -158,6 +158,154 @@ fn tc_min_max_is_the_instruction() {
             host: (&[("minps", 1), ("maxps", 1)], X86_TEST),
             wasm: (&[("f32x4.pmin", 1), ("f32x4.pmax", 1)], WASM_INT),
             arm: (&[("fcmgt", 2)], ARM_INT),
+        },
+    ]);
+}
+
+/// The conversions to integers: the instruction on x86-64, in a module of its own, reading its
+/// operand from memory where the original does; a saturating conversion, one compare and a
+/// select on the others (after the rounding, for the forms that round to nearest), and no
+/// detour of a single through a double.
+#[test]
+fn tc_to_integers_is_the_instruction() {
+    if !tools("tc_to_integers_is_the_instruction") {
+        return;
+    }
+    // Saturation by hand, a rounding call, a load before the conversion.
+    const X86_LONG: &[&str] = &[
+        "ucomis", "comis", "cmov", "max", "min", "call", "movss", "movsd",
+    ];
+    // The range test by hand: a packed compare and the mask's and, or.
+    const X86_MASK: &[&str] = &[
+        "pcmp", "cmpeq", "cmplt", "cmple", "cmpn", "cmpunord", "cmpord", "pand", "andp", "por",
+        "orp",
+    ];
+    check(&[
+        Shape {
+            name: "cvttsd2si",
+            body: || {
+                b(|a| {
+                    a.cvttsd2si(eax, qword_ptr(esi))?;
+                    a.ret()
+                })
+            },
+            variant: true,
+            host: (&[("cvttsd2si", 1)], X86_LONG),
+            wasm: (
+                &[("i32.trunc_sat_f64_s", 1), ("f64.lt", 1), ("i32.select", 1)],
+                &["f64.trunc", "f64.ge", "f64.nearest"],
+            ),
+            arm: (
+                &[("fcvtzs", 1), ("fcmp", 1), ("csel", 1)],
+                &["frint", "fccmp"],
+            ),
+        },
+        Shape {
+            name: "cvtsd2si",
+            body: || {
+                b(|a| {
+                    a.cvtsd2si(ecx, qword_ptr(esi + 8))?;
+                    a.ret()
+                })
+            },
+            variant: true,
+            host: (&[("cvtsd2si", 1)], X86_LONG),
+            wasm: (
+                &[
+                    ("f64.nearest", 1),
+                    ("i32.trunc_sat_f64_s", 1),
+                    ("f64.lt", 1),
+                    ("i32.select", 1),
+                ],
+                &["f64.ge"],
+            ),
+            arm: (
+                &[("frintn", 1), ("fcvtzs", 1), ("fcmp", 1), ("csel", 1)],
+                &["fccmp"],
+            ),
+        },
+        Shape {
+            name: "cvttss2si",
+            body: || {
+                b(|a| {
+                    a.cvttss2si(eax, dword_ptr(esi))?;
+                    a.ret()
+                })
+            },
+            variant: true,
+            host: (&[("cvttss2si", 1)], X86_LONG),
+            wasm: (
+                &[("i32.trunc_sat_f32_s", 1), ("f32.lt", 1), ("i32.select", 1)],
+                &["i32.and", "i32.lt_u", "f64."],
+            ),
+            arm: (&[("fcvtzs", 1), ("fcmp", 1), ("csel", 1)], &["frint"]),
+        },
+        Shape {
+            name: "cvtss2si",
+            body: || {
+                b(|a| {
+                    a.cvtss2si(ecx, dword_ptr(esi + 4))?;
+                    a.ret()
+                })
+            },
+            variant: true,
+            host: (&[("cvtss2si", 1)], X86_LONG),
+            wasm: (
+                &[
+                    ("f32.nearest", 1),
+                    ("i32.trunc_sat_f32_s", 1),
+                    ("f32.lt", 1),
+                    ("i32.select", 1),
+                ],
+                &["i32.and", "i32.lt_u", "f64."],
+            ),
+            arm: (
+                &[("frintn", 1), ("fcvtzs", 1), ("fcmp", 1), ("csel", 1)],
+                &[],
+            ),
+        },
+        Shape {
+            name: "cvttps2dq",
+            body: || {
+                b(|a| {
+                    a.cvttps2dq(xmm0, xmmword_ptr(esi))?;
+                    a.movups(xmmword_ptr(edi), xmm0)?;
+                    a.ret()
+                })
+            },
+            variant: true,
+            host: (&[("cvttps2dq", 1)], X86_MASK),
+            wasm: (
+                &[
+                    ("i32x4.trunc_sat_f32x4_s", 1),
+                    ("f32x4.lt", 1),
+                    ("v128.bitselect", 1),
+                ],
+                &["f64x2", "v128.and"],
+            ),
+            arm: (&[("fcvtzs", 1), ("fcmgt", 1)], &["frint", "fcvtl"]),
+        },
+        Shape {
+            name: "cvtps2dq",
+            body: || {
+                b(|a| {
+                    a.cvtps2dq(xmm0, xmmword_ptr(esi))?;
+                    a.movups(xmmword_ptr(edi), xmm0)?;
+                    a.ret()
+                })
+            },
+            variant: true,
+            host: (&[("cvtps2dq", 1)], X86_MASK),
+            wasm: (
+                &[
+                    ("f32x4.nearest", 1),
+                    ("i32x4.trunc_sat_f32x4_s", 1),
+                    ("f32x4.lt", 1),
+                    ("v128.bitselect", 1),
+                ],
+                &["f64x2", "v128.and"],
+            ),
+            arm: (&[("frintn", 1), ("fcvtzs", 1), ("fcmgt", 1)], &["fcvtl"]),
         },
     ]);
 }
