@@ -1812,30 +1812,7 @@ regs.esp = {stack_pointer:#x};
         if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
             log::warn!("funcs.map: {e}");
         }
-        // Which blocks stay enterable by address (kept.rs): the entry switches and code map rows
-        // of the functions IR mode lowers. Rust mode's functions stay enterable at each block.
-        // Every block stays one where the interpreter can't take a dropped pc: segmented code,
-        // and 64-bit code, which it doesn't run.
-        let kept = if self.module.segment_addressed() || self.module.bitness() == 64 {
-            kept::Kept::every(&part)
-        } else {
-            // Return addresses on native targets too: a call that came back through the
-            // trampoline has unwound every frame above, and each is entered at one.
-            let returns = true;
-            let stops = |ins: &[crate::Instr], k: usize| {
-                ins.get(k)
-                    .is_some_and(|i| crate::front::tcfn::is_trap(&i.iced))
-                    || !matches!(self.smc_emit(ins, k), smc::SiteEmit::None)
-            };
-            kept::Kept::new(
-                &part,
-                blocks,
-                self.taken,
-                self.resolved_indirect,
-                returns,
-                &stops,
-            )
-        };
+        let kept = self.kept_entries(&part, blocks);
         kept.log();
         if let Err(e) = kept.write(outdir, &part) {
             log::warn!("kept.map: {e}");
@@ -2173,6 +2150,40 @@ regs.esp = {stack_pointer:#x};
             addrs.len()
         );
         Ok(())
+    }
+
+    /// Which blocks stay enterable by address (kept.rs): the entry switches and code map rows
+    /// of the functions IR mode lowers. Rust mode's functions stay enterable at each block.
+    /// Every block stays one where the interpreter can't take a dropped pc: segmented code,
+    /// and 64-bit code, which it doesn't run.
+    fn kept_entries(&self, part: &func::Partition, blocks: &HashMap<u32, Block>) -> kept::Kept {
+        if self.module.segment_addressed() || self.module.bitness() == 64 {
+            return kept::Kept::every(part);
+        }
+        // Return addresses on native targets too: a call that came back through the
+        // trampoline has unwound every frame above, and each is entered at one.
+        let returns = true;
+        let steps = self.ir_steps.filter(|_| Steps::apply_to(self.module));
+        let leaves = |ins: &[crate::Instr], k: usize| {
+            let prev = k.checked_sub(1).map(|p| &ins[p].iced);
+            if steps.is_some_and(|s| s.comes_back(&ins[k].iced, prev)) {
+                kept::Leaves::Step
+            } else if crate::front::tcfn::is_trap(&ins[k].iced)
+                || !matches!(self.smc_emit(ins, k), smc::SiteEmit::None)
+            {
+                kept::Leaves::Interpreter
+            } else {
+                kept::Leaves::No
+            }
+        };
+        kept::Kept::new(
+            part,
+            blocks,
+            self.taken,
+            self.resolved_indirect,
+            returns,
+            &leaves,
+        )
     }
 
     /// Whether the function dispatch has for block `pc` can be entered there.

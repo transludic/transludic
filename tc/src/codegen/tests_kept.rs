@@ -139,7 +139,10 @@ fn kept_with(state: &State, limit: Option<usize>, returns: bool) -> (func::Parti
         &state.taken,
         &state.resolved_indirect,
         returns,
-        &|ins, k| ins[k].iced.mnemonic() == iced_x86::Mnemonic::Int3,
+        &|ins, k| match ins[k].iced.mnemonic() {
+            iced_x86::Mnemonic::Int3 => kept::Leaves::Interpreter,
+            _ => kept::Leaves::No,
+        },
     );
     (part, kept)
 }
