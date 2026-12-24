@@ -174,11 +174,6 @@ pub struct Formed {
     /// address: the code bytes to compare before each runs. Others than these leave with
     /// `EXIT_GUARD` there.
     checks: HashMap<u32, Vec<ByteCheck>>,
-    /// tc: the instructions left to an interpreter step (`tcfn::form_steps`), by address. Each
-    /// block that reaches one leaves there with `EXIT_TRAP`, which comes back: whatever reads
-    /// the region must take such an exit as reading and writing all the state (the registers,
-    /// the flags word, x87, memory), and the instruction after it as entered by address.
-    pub stepped: HashSet<u32>,
     /// tc, a Windows image: the functions whose entry reads arithmetic flags a direct call
     /// hands them (tc func::flag_modes: they read them before writing them, or pass them back
     /// to a caller that reads them after the call). A way out through a call to any other
@@ -190,6 +185,11 @@ pub struct Formed {
     /// func::flag_modes' `ret`), so its returns hand them back. Else a return reads none:
     /// llvm.rs stores no flags at one (callflags.rs' marks, which tc checks are among these).
     returns_flags: bool,
+    /// tc: the instructions left to an interpreter step (`tcfn::form_steps`), by address. Each
+    /// block that reaches one leaves there with `EXIT_TRAP`, which comes back: whatever reads
+    /// the region must take such an exit as reading and writing all the state (the registers,
+    /// the flags word, x87, memory), and the instruction after it as entered by address.
+    pub stepped: HashSet<u32>,
 }
 
 /// Code bytes that must be as they were when the code was compiled: the `size` (1, 2 or 4) at
@@ -516,9 +516,9 @@ pub fn form(
         count: false,
         patched: HashMap::new(),
         checks: HashMap::new(),
-        stepped: HashSet::new(),
         call_reads: None,
         returns_flags: true,
+        stepped: HashSet::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -5880,7 +5880,8 @@ impl Fe<'_> {
             // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
             // x87's, so emms has nothing to do, nor has 3DNow!'s femms, which is emms but for
             // leaving the registers' contents undefined); mfence a fence where Rust mode emits
-            // one.
+            // one. Our cpuid reports no 3DNow!, so only code that doesn't ask reaches a femms
+            // (tc codegen/mmx.rs).
             Sfence | Lfence | Emms | Femms => {}
             Mfence => {
                 if self.f.atomics {
@@ -7787,9 +7788,9 @@ pub mod tcfn {
             count: false,
             patched: HashMap::new(),
             checks: HashMap::new(),
-            stepped,
             call_reads: None,
             returns_flags: true,
+            stepped,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),

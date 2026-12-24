@@ -215,6 +215,13 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The program ends without closing its files: the page gets what it wrote to them (issue
+/// 3072). The native hosts' files have it already.
+pub fn store_open_files() {
+    #[cfg(target_family = "wasm")]
+    imp::store_open("/");
+}
+
 pub fn set_current_dir(path: &Path) -> Result<()> {
     let r = imp::set_current_dir(path);
     changed();
@@ -1000,14 +1007,22 @@ mod mem {
     /// A file's bytes while a handle that can change it is open: the one copy that such a
     /// handle and every handle opened after it read and write, as handles to one file do on
     /// Windows (issue 3002: a program that opens by name the file it is still writing).
-    /// Wine: dlls/kernel32/tests/file.c test_file_sharing, test_CopyFileA.
-    /// The page gets them when a handle closes or flushes (File::store).
+    /// Wine: recorded in deusex-web tools/wineprobe/kernel32_open_file_shared.wine.txt.
+    /// The page gets them when a handle that changed them closes or flushes (File::store).
+    ///
+    /// A difference from Windows and the native hosts: a handle that was open to read before
+    /// the first writer opened the file keeps the bytes it opened (its own copy, or the page's
+    /// version: see File::remote), as it always did here; it doesn't see what the writer writes
+    /// (Wine's record: "reader opened first").
     ///
     /// The open file goes with its name as a file does on the native hosts: renamed, its
     /// handles write the new name's file; deleted, they keep reading and writing bytes that are
-    /// stored nowhere, and the name's next file is a new one. (kernel32 lets both through for
-    /// handles that don't share FILE_SHARE_DELETE, logged: share.rs.)
-    /// Wine: dlls/ntdll/tests/file.c test_file_rename_information, test_file_disposition_information.
+    /// stored nowhere, and the name's next file is a new one (so also for a file open under a
+    /// name another file is renamed to). Windows keeps a deleted file's name taken until the last
+    /// handle closes, and refuses to replace an open file or to delete or rename one whose
+    /// handles don't share FILE_SHARE_DELETE (Wine: dlls/ntdll/tests/file.c
+    /// test_file_disposition_information, test_file_rename_information): kernel32 logs each
+    /// (share.rs, wide.rs delete_file, move_guest).
     ///
     /// Locks: CHANGING, then the fs lock or a Live, never one inside the other. A handle
     /// that only reads a file nobody has open for writing holds its own copy and takes no lock.
@@ -1267,6 +1282,11 @@ mod mem {
         data: Bytes,
         pos: u64,
         writable: bool,
+        /// This handle changed the file (wrote, set its length, truncated or created it) since
+        /// it last stored it. Only such a handle gives the page the file: programs open by name
+        /// to look (a file's attributes, its length) while they write a save, and closing such
+        /// a look must not replace the page's old save with half of the new one (issue 3070).
+        changed: bool,
         /// A remote file larger than a block, opened for reading: its length and id. Reads go
         /// through the block cache (or, if long, straight into the caller's buffer) instead of
         /// the file being held whole. Smaller files are read whole when opened: one trip to the
@@ -1288,6 +1308,7 @@ mod mem {
             let mut live = lock(live);
             mem_set_len(&mut live.data, len)?;
             live.dirty = true;
+            self.changed = true;
             Ok(())
         }
 
@@ -1300,31 +1321,60 @@ mod mem {
             }
         }
 
-        /// Give the page the file as it is now, if it was written since the page last got it
-        /// (by this handle or another one sharing it). A handle with its own copy has nothing
-        /// to store: it can't write, and a remote reader holds none of the file.
+        /// Give the page the file as it is now, if this handle changed it and the page hasn't
+        /// got it since (another handle that changed it may have stored it: `dirty`). Whatever
+        /// is dirty was made so by a handle that is still open and stores it at its close at
+        /// the latest. A handle with its own copy has nothing to store: it can't write, and a
+        /// remote reader holds none of the file.
         fn store(&mut self) {
+            if !std::mem::take(&mut self.changed) {
+                return;
+            }
             let Bytes::Live(live) = &self.data else {
                 return;
             };
-            if !lock(live).dirty {
+            store(live);
+        }
+    }
+
+    /// Give the page an open file as it is now, if it was written since the page last got it.
+    fn store(live: &Mutex<Live>) {
+        if !lock(live).dirty {
+            return;
+        }
+        let _changing = changing();
+        // (A deleted file's bytes go nowhere.)
+        let Some(path) = lock(live).path.clone() else {
+            return;
+        };
+        retire(&path);
+        let content = {
+            let mut live = lock(live);
+            if !live.dirty {
                 return;
             }
-            let _changing = changing();
-            // (A deleted file's bytes go nowhere.)
-            let Some(path) = lock(live).path.clone() else {
-                return;
-            };
-            retire(&path);
-            let content = {
-                let mut live = lock(live);
-                if !live.dirty {
-                    return;
-                }
-                live.dirty = false;
-                persist(&path, &live.data)
-            };
-            fs().as_mut().unwrap().files.insert(path, content);
+            live.dirty = false;
+            persist(&path, &live.data)
+        };
+        fs().as_mut().unwrap().files.insert(path, content);
+    }
+
+    /// The program ends: store every file a handle changed and nobody closed, as Windows closes
+    /// a process's handles (Microsoft: ExitProcess, "All of the object handles opened by the
+    /// process are closed"). `std::process::exit` drops no File (issue 3072). `under`: the
+    /// directory whose files are stored, "/" for all (the unit tests share one file system).
+    pub fn store_open(under: &str) {
+        let prefix = dir_prefix(under);
+        let open: Vec<_> = fs()
+            .as_ref()
+            .unwrap()
+            .live
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix))
+            .filter_map(|(_, live)| live.upgrade())
+            .collect();
+        for live in &open {
+            store(live);
         }
     }
 
@@ -1414,6 +1464,7 @@ mod mem {
             let n = {
                 let mut live = lock(live);
                 live.dirty = true;
+                self.changed = true;
                 mem_write_at(&mut live.data, self.pos, buf)?
             };
             self.pos += n as u64;
@@ -1479,6 +1530,7 @@ mod mem {
                 data: Bytes::Live(live),
                 pos: 0,
                 writable: options.write,
+                changed: options.truncate,
                 remote: None,
             });
         }
@@ -1505,16 +1557,17 @@ mod mem {
             false if options.create || options.create_new => Vec::new(),
             false => return Err(not_found()),
         };
+        // A newly created file is stored even if nothing is written to it, and a truncated one
+        // is empty; an existing file opened as it is changes only when written.
+        let changed = options.truncate || !exists;
         // A handle that can change the file (it writes, truncates or creates it) holds the
-        // open file, which later opens of the path find; one that only reads holds its own copy.
+        // open file, which later opens of the path find; one that only reads holds its own copy
+        // (and keeps it when a writer opens the file later: see Live).
         let data = if options.write || options.truncate || !exists {
             let live = Arc::new(Mutex::new(Live {
                 path: Some(path.clone()),
                 data,
-                // A newly created file is stored even if nothing is written to it, and a
-                // truncated one is empty; an existing file opened as it is changes only when
-                // written.
-                dirty: options.truncate || !exists,
+                dirty: changed,
             }));
             let mut fs = fs();
             let fs = fs.as_mut().unwrap();
@@ -1534,6 +1587,7 @@ mod mem {
             data,
             pos: 0,
             writable: options.write,
+            changed,
             remote,
         })
     }

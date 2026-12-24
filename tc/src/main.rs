@@ -377,6 +377,17 @@ fn run() -> anyhow::Result<()> {
             m.reloc_entries.len(),
             candidates.len()
         );
+        if !m.pointer_tables.is_empty() {
+            log::info!(
+                "{} tables of relocated pointers in the code, {} pointers: no scan hit inside \
+                 one is code",
+                m.pointer_tables.len(),
+                m.pointer_tables
+                    .iter()
+                    .map(|r| (r.end - r.start) / 4)
+                    .sum::<u32>()
+            );
+        }
     }
 
     // Before discovery, which splits blocks after the instructions IR mode steps: without --sse

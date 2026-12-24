@@ -257,6 +257,8 @@ fn quit_replaces(held: Option<bool>, main_loop: bool) -> bool {
 /// The program exits (ExitProcess): not a crash, but the end of the run.
 pub fn report_exit(code: u32) {
     ENDED.store(true, Ordering::Relaxed);
+    // (Before the report: the page ends the program's workers when it gets it.)
+    host::fs::store_open_files();
     // What led to the exit: the window messages handled last and the quit posted, if any.
     let quit = QUIT_POSTED
         .lock()
