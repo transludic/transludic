@@ -94,7 +94,8 @@ fn the_convention_text() {
         "{b}"
     );
     let m = mode_check();
-    assert!(m.contains("runtime::ir_mode_check!();"), "{m}");
+    let check = format!("runtime::ir_mode_check!({});", runtime::exit_kind::ABI);
+    assert!(m.contains(&check), "{m}");
     assert!(
         m.contains("const _: () = assert!(runtime::tcir_long::ABI == 1);"),
         "{m}"
