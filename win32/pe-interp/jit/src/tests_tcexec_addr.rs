@@ -24,6 +24,15 @@ fn flat(ll: &str, d: i32) -> usize {
     ll.matches(&format!("flat, i64 {d}\n")).count()
 }
 
+/// `ll`'s flat addresses are exactly these constants, each this often.
+fn flat_are(ll: &str, counts: &[(i32, usize)], what: &str) {
+    for &(d, n) in counts {
+        assert_eq!(flat(ll, d), n, "{what} {d}: {ll}");
+    }
+    let all: usize = counts.iter().map(|&(_, n)| n).sum();
+    assert_eq!(ll.matches("flat, i64 ").count(), all, "{what}: {ll}");
+}
+
 /// No step of a guest address (a gep on %mem or on a pointer made from
 /// it) may say it can't wrap. With `inbounds` or `nuw` llc for wasm32
 /// folds a constant step into the access's offset operand, which wasm
@@ -256,9 +265,11 @@ fn stack_slots_and_locals() {
         Addresses::Flat,
         |ll| {
             let main = ll.split("\n}\n").next().unwrap();
-            // The push and the pop at ESP - 4, and EBP - 4.
-            assert_eq!(flat(main, -4), 3, "{main}");
-            // The same at -8.
+            // EBP - 4. The push and the pop at ESP - 4 keep the wrapping
+            // form: EBX and ESI come back from neighbouring words
+            // (neighbours_apart).
+            assert_eq!(flat(main, -4), 1, "{main}");
+            // The push and the pop at ESP - 8, and EBP - 8.
             assert_eq!(flat(main, -8), 3, "{main}");
             assert_eq!(flat(main, -12), 1, "{main}");
             // ESP + 12 after the pushes.
@@ -764,4 +775,386 @@ fn optimized(ll: &str) -> Option<String> {
     let mut args = vec!["-mtriple=x86_64-unknown-linux-gnu"];
     args.extend(crate::tests_tcexec_opt::opt_args(ll));
     Some(run_opt(&opt, &args, ll))
+}
+
+/// Registers pushed before a call and popped after it: the pops are two
+/// (or three) 4-byte loads of neighbouring words into registers that are
+/// neighbours in the state struct. LLVM must not make one 8-byte load of
+/// them (ranges neighbours_apart): one address of each pair keeps the
+/// wrapping form, and the optimized module has no vector load.
+#[test]
+fn popped_neighbours_are_not_one_load() {
+    type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (pushes and pops, the caller's flat constants and how many)
+    let cases: [(&str, Body, Body, &[(i32, usize)]); 3] = [
+        (
+            "pop edi, pop esi",
+            |a| {
+                a.push(esi)?;
+                a.push(edi)
+            },
+            |a| {
+                a.pop(edi)?;
+                a.pop(esi)
+            },
+            // The second push, the return slot of the call and our own.
+            // The push at -4 and the pop at +4 are kept apart.
+            &[(-8, 1), (-12, 1), (8, 1)],
+        ),
+        (
+            "pop esi, pop edi",
+            |a| {
+                a.push(edi)?;
+                a.push(esi)
+            },
+            |a| {
+                a.pop(esi)?;
+                a.pop(edi)
+            },
+            &[(-8, 1), (-12, 1), (8, 1)],
+        ),
+        (
+            "pop edi, pop esi, pop ebx",
+            |a| {
+                a.push(ebx)?;
+                a.push(esi)?;
+                a.push(edi)
+            },
+            |a| {
+                a.pop(edi)?;
+                a.pop(esi)?;
+                a.pop(ebx)
+            },
+            // Only the middle push (-8) and the middle pop (+4) are kept
+            // apart.
+            &[(-4, 1), (-12, 1), (-16, 1), (8, 1), (12, 1)],
+        ),
+    ];
+    for (what, pushes, pops, counts) in cases {
+        for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+            let (name, code) = case(format!("{what}, after a call"), move |a| {
+                pushes(a)?;
+                a.lea(esi, dword_ptr(ebx + ecx))?;
+                a.lea(edi, dword_ptr(ebx + ecx * 2))?;
+                a.mov(ebx, 9)?;
+                a.call((CODE + SPAN) as u64)?;
+                pops(a)?;
+                a.ret()
+            });
+            let callee = case("use and change the three", |a| {
+                a.lea(eax, dword_ptr(esi + edi))?;
+                a.add(eax, ebx)?;
+                a.ret()
+            })
+            .1;
+            check_addressed(
+                "popped_neighbours_are_not_one_load",
+                [fun(&name, code, vec![callee])],
+                4,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.ebx = 0x1000 + k as u32;
+                        ctx.cpu.regs.ecx = 0x0203_0405 * (k as u32 + 1);
+                        ctx.cpu.regs.esi = 0x5151_0000 + k as u32;
+                        ctx.cpu.regs.edi = 0xd1d1_0000 + k as u32;
+                    },
+                    ..Hooks::none()
+                },
+                BOTH,
+                form,
+                |ll| {
+                    let on = (form != Addresses::Wrapping) as usize;
+                    let main = ll.split("\n}\n").next().unwrap();
+                    flat_are(main, if on == 1 { counts } else { &[] }, what);
+                    if let Some(text) = optimized(ll) {
+                        assert!(!text.contains(" = load <"), "{what} {form:?}: {text}");
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// The same for two words read into EAX and ECX before a call, whose
+/// state the call writes to the struct. Near misses keep the flat form:
+/// registers that aren't neighbours, words that aren't, a value changed
+/// after the load, a narrower load, words from two bases.
+#[test]
+fn reloaded_neighbours_before_a_call() {
+    type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (the loads, the caller's flat constants and how many, a pair); the
+    // call's return slot is at -4
+    let cases: [(&str, Body, &[(i32, usize)], bool); 6] = [
+        (
+            "eax and ecx",
+            |a| {
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.mov(ecx, dword_ptr(esi + 8))
+            },
+            &[(4, 1), (-4, 1)],
+            true,
+        ),
+        (
+            "eax and edx",
+            |a| {
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.mov(edx, dword_ptr(esi + 8))
+            },
+            &[(4, 1), (8, 1), (-4, 1)],
+            false,
+        ),
+        (
+            "words apart",
+            |a| {
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.mov(ecx, dword_ptr(esi + 12))
+            },
+            &[(4, 1), (12, 1), (-4, 1)],
+            false,
+        ),
+        (
+            "changed after the load",
+            |a| {
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.mov(ecx, dword_ptr(esi + 8))?;
+                a.add(ecx, 3)
+            },
+            &[(4, 1), (8, 1), (-4, 1)],
+            false,
+        ),
+        (
+            "a 16-bit load",
+            |a| {
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.movzx(ecx, word_ptr(esi + 8))
+            },
+            &[(4, 1), (8, 1), (-4, 1)],
+            false,
+        ),
+        (
+            // Neighbouring constants from two bases are no neighbours:
+            // the third load, at the first base's higher constant,
+            // stays flat as well.
+            "words from two bases",
+            |a| {
+                a.mov(eax, dword_ptr(esi + 4))?;
+                a.mov(ecx, dword_ptr(edi + 8))?;
+                a.mov(edx, dword_ptr(esi + 8))
+            },
+            &[(4, 1), (8, 2), (-4, 1)],
+            false,
+        ),
+    ];
+    for (what, loads, counts, pair) in cases {
+        for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+            let (name, code) = case(format!("{what}, before a call"), move |a| {
+                loads(a)?;
+                a.call((CODE + SPAN) as u64)?;
+                a.ret()
+            });
+            let callee = case("sum the three", |a| {
+                a.add(eax, ecx)?;
+                a.add(eax, edx)?;
+                a.ret()
+            })
+            .1;
+            check_addressed(
+                "reloaded_neighbours_before_a_call",
+                [fun(&name, code, vec![callee])],
+                4,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.esi = DATA + 32;
+                        ctx.cpu.regs.edi = DATA + 32;
+                        ctx.cpu.regs.edx = 0x0b0b_0000 + k as u32;
+                        ctx.cpu.regs.ecx = 0x0c0c_0000 + k as u32;
+                        for i in 0..4 {
+                            let word = 0x1111_1111 * (i + 1) + k as u32;
+                            ctx.memory.write::<u32>(DATA + 32 + 4 * i, word);
+                        }
+                    },
+                    ..Hooks::none()
+                },
+                BOTH,
+                form,
+                |ll| {
+                    let on = (form != Addresses::Wrapping) as usize;
+                    let main = ll.split("\n}\n").next().unwrap();
+                    flat_are(main, if on == 1 { counts } else { &[] }, what);
+                    if pair && let Some(text) = optimized(ll) {
+                        assert!(!text.contains(" = load <"), "{what} {form:?}: {text}");
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// The prologue's pushes of neighbouring registers are two 4-byte loads
+/// from the state struct feeding two 4-byte stores to neighbouring guest
+/// words: the same pair in the other direction, and the struct's fields
+/// were written one by one by the caller just before. One address of the
+/// pair keeps the wrapping form (ranges neighbours_apart), so LLVM can't
+/// make them one 8-byte load and store. The pops are left out here (the
+/// frame is dropped), so only the pushes decide.
+#[test]
+fn pushed_neighbours_are_not_one_store() {
+    type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // (the pushes, their bytes, flat constants and how many, a pair)
+    let cases: [(&str, Body, i32, &[(i32, usize)], bool); 7] = [
+        (
+            "ebx and esi",
+            |a| {
+                a.push(ebx)?;
+                a.push(esi)
+            },
+            8,
+            // -4 is the one kept apart.
+            &[(-8, 1)],
+            true,
+        ),
+        (
+            "esi and edi",
+            |a| {
+                a.push(esi)?;
+                a.push(edi)
+            },
+            8,
+            &[(-8, 1)],
+            true,
+        ),
+        (
+            "edi before esi",
+            |a| {
+                a.push(edi)?;
+                a.push(esi)
+            },
+            8,
+            &[(-8, 1)],
+            true,
+        ),
+        (
+            "ebx, esi and edi",
+            |a| {
+                a.push(ebx)?;
+                a.push(esi)?;
+                a.push(edi)
+            },
+            12,
+            // Only the middle word is kept apart.
+            &[(-4, 1), (-12, 1)],
+            true,
+        ),
+        (
+            "ebx and edi, no neighbours",
+            |a| {
+                a.push(ebx)?;
+                a.push(edi)
+            },
+            8,
+            &[(-4, 1), (-8, 1)],
+            false,
+        ),
+        (
+            "esi changed before its push",
+            |a| {
+                a.add(esi, 1)?;
+                a.push(ebx)?;
+                a.push(esi)
+            },
+            8,
+            &[(-4, 1), (-8, 1)],
+            false,
+        ),
+        (
+            "ebx and esi with a word between",
+            |a| {
+                a.push(ebx)?;
+                a.push(eax)?;
+                a.push(esi)
+            },
+            12,
+            &[(-4, 1), (-8, 1), (-12, 1)],
+            false,
+        ),
+    ];
+    for (what, pushes, bytes, counts, pair) in cases {
+        for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+            let (name, code) = case(format!("push {what}"), move |a| {
+                let mut skip = a.create_label();
+                pushes(a)?;
+                a.test(ecx, ecx)?;
+                a.jz(skip)?;
+                a.lea(eax, dword_ptr(ecx + ebx))?;
+                a.set_label(&mut skip)?;
+                a.add(esp, bytes)?;
+                a.ret()
+            });
+            check_addressed(
+                "pushed_neighbours_are_not_one_store",
+                [fun(&name, code, vec![])],
+                4,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.eax = 0xa0a0_0000 + k as u32;
+                        ctx.cpu.regs.ecx = k as u32 & 1;
+                        ctx.cpu.regs.ebx = 0xb3b3_0000 + k as u32;
+                        ctx.cpu.regs.esi = 0x5151_0000 + k as u32;
+                        ctx.cpu.regs.edi = 0xd1d1_0000 + k as u32;
+                    },
+                    ..Hooks::none()
+                },
+                BOTH,
+                form,
+                |ll| {
+                    let on = (form != Addresses::Wrapping) as usize;
+                    let main = ll.split("\n}\n").next().unwrap();
+                    // ESP + bytes is the return address.
+                    let all = [counts, &[(bytes, 1)]].concat();
+                    flat_are(main, if on == 1 { &all } else { &[] }, what);
+                    if pair && let Some(text) = optimized(ll) {
+                        assert!(!text.contains(" = load <"), "{what} {form:?}: {text}");
+                        assert!(!text.contains("  store <"), "{what} {form:?}: {text}");
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// The checks above can fail: with both addresses in the flat form LLVM
+/// does make one 8-byte load and store of the pair, and with one in the
+/// wrapping form it does not.
+#[test]
+fn flat_neighbours_are_merged() {
+    let text = |second: &str| {
+        format!(
+            "define void @f(ptr %st, ptr %mem, i32 %r) {{
+  %z = zext i32 %r to i64
+  %flat = getelementptr i8, ptr %mem, i64 %z
+{second}
+  %s0 = getelementptr inbounds i8, ptr %st, i64 24
+  %s1 = getelementptr inbounds i8, ptr %st, i64 28
+  %v0 = load i32, ptr %flat, align 1
+  %v1 = load i32, ptr %p1, align 1
+  store i32 %v0, ptr %s0, align 4
+  store i32 %v1, ptr %s1, align 4
+  ret void
+}}
+"
+        )
+    };
+    let flat = text("  %p1 = getelementptr i8, ptr %flat, i64 4");
+    let wrapping = text(
+        "  %r1 = add i32 %r, 4
+  %z1 = zext i32 %r1 to i64
+  %p1 = getelementptr i8, ptr %mem, i64 %z1",
+    );
+    let Some(flat) = optimized(&flat) else {
+        eprintln!("no llvm-tools in the toolchain; skipped");
+        return;
+    };
+    assert!(flat.contains(" = load <2 x i32>"), "{flat}");
+    let wrapping = optimized(&wrapping).unwrap();
+    assert!(!wrapping.contains(" = load <"), "{wrapping}");
 }

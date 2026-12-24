@@ -1,7 +1,7 @@
 //! Guest addresses are computed modulo 2^32. Share the host pointer only
 //! where the guest additions are proved not to cross zero.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[path = "llvm_rows.rs"]
 mod rows;
@@ -91,6 +91,106 @@ pub(super) struct Kept {
     /// The x87 windows windowed_block emits as functions of their own: a
     /// value defined in one exists outside it only as one of its outputs.
     pub(super) windows: Vec<std::ops::Range<usize>>,
+    /// Addresses that keep the wrapping form so that LLVM can't prove them
+    /// next to their neighbour (neighbours_apart).
+    apart: HashSet<(Root, i32)>,
+}
+
+/// The register values an op hands on: to the state struct (an exit, a
+/// call, a fallback) or to another block's parameters.
+fn states(op: &Op) -> Vec<&[V; NP]> {
+    fn target(t: &Target) -> Vec<&[V; NP]> {
+        match t {
+            Target::Block(e) => {
+                let mut v = vec![&e.args];
+                v.extend(e.poll.as_deref().map(|x| &x.state));
+                v
+            }
+            Target::Out(x) => vec![&x.state],
+        }
+    }
+    match op {
+        Op::Fallback { state, .. } | Op::Ext { state, .. } => vec![state],
+        Op::BrIf(_, t) | Op::Br(t) => target(t),
+        Op::Call(c) => vec![&c.exit.state],
+        _ => Vec::new(),
+    }
+}
+
+/// The register struct and the guest stack hold the same pairs of words:
+/// `push esi; push edi` stores two neighbouring registers to neighbouring
+/// guest words, `pop edi; pop esi` (or arguments read back before a call)
+/// loads them again. Each is two 4-byte loads feeding two 4-byte stores,
+/// one side in the struct and one in guest memory. Where LLVM can prove
+/// both sides adjacent, its SLP vectorizer makes them one 8-byte load and
+/// one 8-byte store. The words it loads were written as two 4-byte stores
+/// a moment before (the pushes of the prologue or of the caller; the
+/// caller's stores to the struct before the call), so the wide load can't
+/// be forwarded from the store buffer and waits for both to retire: about
+/// a dozen cycles at every call or return. The struct's fields are always
+/// adjacent; the flat form is what lets LLVM see the guest words as
+/// adjacent too. So one address of each such pair keeps the wrapping form
+/// (for every access of the block to it: a store and a load of one word
+/// stay one expression):
+///  - two registers that are neighbours in the struct, handed on by the
+///    block as unchanged 4-byte loads of neighbouring words;
+///  - the incoming values of two such registers stored to neighbouring
+///    words.
+/// Only a choice of form; either is right for any address.
+fn neighbours_apart(b: &Block) -> HashSet<(Root, i32)> {
+    type At = (Root, i32);
+    let pair = |(r0, c0): At, (r1, c1): At| {
+        (r0 == r1 && c0.wrapping_sub(c1).unsigned_abs() == 4).then(|| (r0, c0.min(c1), c0.max(c1)))
+    };
+    let mut pairs = Vec::new();
+    let word = |v: V| match b.ops[v as usize] {
+        Op::Load { size: 4, addr, .. } => Some(root_offset(&b.ops, addr)),
+        _ => None,
+    };
+    for state in b.ops.iter().flat_map(states) {
+        // The eight registers; the flags word after them is no reload.
+        for w in state[..8].windows(2) {
+            if let (Some(at0), Some(at1)) = (word(w[0]), word(w[1])) {
+                pairs.extend(pair(at0, at1));
+            }
+        }
+    }
+    let pushed: Vec<(u32, At)> = b
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::Store { size: 4, addr, val } => match b.ops[val as usize] {
+                Op::Param(k) if k < 8 => Some((k, root_offset(&b.ops, addr))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for (i, &(k0, at0)) in pushed.iter().enumerate() {
+        for &(k1, at1) in &pushed[i + 1..] {
+            if k0.abs_diff(k1) == 1 {
+                pairs.extend(pair(at0, at1));
+            }
+        }
+    }
+    // A run of neighbours (three pops) needs only every second one.
+    pairs.sort_unstable_by_key(|&(_, lo, _)| lo);
+    let mut apart = HashSet::new();
+    for (root, lo, hi) in pairs {
+        if !apart.contains(&(root, lo)) {
+            apart.insert((root, hi));
+        }
+    }
+    apart
+}
+
+impl Kept {
+    pub(super) fn of(b: &Block) -> Self {
+        Kept {
+            windows: Vec::new(),
+            apart: neighbours_apart(b),
+        }
+    }
 }
 
 /// A loop follows a link and retains the successor in a field or
@@ -2810,7 +2910,7 @@ impl Lx<'_> {
     /// The guest address `addr + below` as a root and the constant that
     /// Addresses::Flat adds outside the 32-bit sum, if it takes that form.
     /// (`kept` is of the block being emitted. A callback's latch emitted in
-    /// its caller's block names every op.)
+    /// its caller's block names every op, and `apart` only picks a form.)
     fn flat(&self, addr: V, below: i32) -> Option<(Root, i32)> {
         if self.addresses == Addresses::Wrapping {
             return None;
@@ -2830,7 +2930,8 @@ impl Lx<'_> {
             && named(root.0)
             && root.1.is_none_or(|(x, _)| named(x))
             && c != 0
-            && (-FLAT_MAX..=FLAT_MAX).contains(&c);
+            && (-FLAT_MAX..=FLAT_MAX).contains(&c)
+            && !self.kept.apart.contains(&(root, c));
         flat.then_some((root, c))
     }
 
@@ -2944,7 +3045,9 @@ impl Lx<'_> {
     /// (tests_tcexec_addr.rs guest_steps_may_wrap and
     /// wasm32_adds_the_constant_before_the_access).
     ///
-    /// The JIT keeps Addresses::Wrapping.
+    /// The JIT keeps Addresses::Wrapping, and so does one of two
+    /// neighbouring words that hold neighbouring registers
+    /// (neighbours_apart).
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
         if let Some(plan) = self.byte_bases

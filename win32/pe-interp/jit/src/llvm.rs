@@ -5852,7 +5852,11 @@ windows:"#,
             ordered_leaf,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
             addresses: links.addresses,
-            kept: ranges::Kept::default(),
+            kept: if links.addresses == Addresses::Wrapping {
+                ranges::Kept::default()
+            } else {
+                ranges::Kept::of(&r.blocks[bi])
+            },
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             fraction: matches!(mode, EntryMode::Fraction(..)),
