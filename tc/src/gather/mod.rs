@@ -20,6 +20,7 @@ mod tests_jump_table;
 mod tests_pointer_tables;
 #[cfg(test)]
 mod tests_scan_headers;
+#[cfg(test)]
 mod tests_steps;
 #[cfg(test)]
 mod tests_tables;

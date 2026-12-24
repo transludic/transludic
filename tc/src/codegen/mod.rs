@@ -98,6 +98,7 @@ mod tests_tcir_push16;
 mod tests_tcir_pushfw;
 #[cfg(test)]
 mod tests_tcir_smsw;
+#[cfg(test)]
 mod tests_tcir_steps;
 #[cfg(test)]
 mod tests_tcir_tables;
