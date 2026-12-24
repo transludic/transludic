@@ -124,6 +124,22 @@ split_images() {
     esac
 }
 
+# Whether a program is a tc IR-mode build (TC_IR): one of its crates has ir/lowered.txt, which tc
+# writes in IR mode and removes in Rust mode (tc/src/codegen/tcir.rs). $1: the program's package,
+# $2: its file name, then the crate directories to look in; its crates are the package itself and
+# <prefix>_<stem> (as the cold lists' below). For a Rust-mode program this runs no command: only
+# the file tests.
+ir_build() {
+    local package=$1 file=$2 d
+    shift 2
+    for d in "$@"; do
+        if [[ -f $d/ir/lowered.txt ]] && grep -qsE "^name = \"($package|${file%_prog}_[^\"]*)\"" "$d/Cargo.toml"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 desired="$1"
 # CARGO_TARGET_DIR=<dir>: build elsewhere than target/, e.g. so a long wasm build doesn't hold
 # the lock native builds in target/ wait for.
@@ -138,6 +154,7 @@ packages="winapi-exe mine basicdd bench benchfn benchfnt pathsf threadsf dxp_pro
 if [[ "$desired" != "" && " $(sed -e 's/-exe//g' -e 's/-/_/g' <<< "$packages sbaitso-sbtalker") " != *" $desired "* ]]; then
     packages=$desired
 fi
+unread=()  # reports of loops nobody has read yet (WASM_CHECK below)
 for package in $packages; do
     file=$(sed -e 's/-exe//' -e 's/-/_/' <<< "$package")
     if [[ "$desired" != "" && "$desired" != "$file" ]]; then
@@ -228,6 +245,13 @@ for package in $packages; do
     # duplicate-function-elimination; issue 0763). Only builds with a cold list change.
     RUSTFLAGS="$RUSTFLAGS $remap ${cold_list:+-Zmerge-functions=disabled}" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
     cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) ${WASM_FEATURES:-} --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
+    # A tc IR-mode build links llc's objects beside rustc's: a call whose signature differs from
+    # the function's definition is only a warning to wasm-ld (the call then traps), and llc has
+    # target features of its own. Both fail the build here, on the linked module
+    # (web/wasm_check.py). A Rust-mode build has no such step.
+    if ir_build "$package" "$file" $cold_dirs; then
+        python3 -I web/wasm_check.py $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
+    fi
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
@@ -243,7 +267,22 @@ for package in $packages; do
         # program's crates measured before the link. The module that will run must still fit
         # that (web/wasm_frames.py; issue 3001), or the build fails here.
         python3 -I web/wasm_frames.py $out_dir/${file}/${file}_bg.wasm
+        # WASM_CHECK=<script>: `<script> --wasm <module>` before the module is split, and its status
+        # is the build's (deusex-web tools/verify_ir.py: a loop that nothing can end and that isn't
+        # in the program's list of accepted ones, issue 3037). For a program whose loops nobody has
+        # read yet it leaves <module>.loops.txt; the first line of that ends the build's output.
+        rm -f "${path%.wasm}.loops.txt"
+        if [[ -n "${WASM_CHECK:-}" ]]; then
+            python3 -I "$WASM_CHECK" --wasm "$path"
+            if [[ -f "${path%.wasm}.loops.txt" ]]; then unread+=("${path%.wasm}.loops.txt"); fi
+        else
+            echo "$file: no WASM_CHECK: its loops were not checked"
+        fi
     fi
+    # A loop that polls for stop requests must go on polling in a browser, which may move a plain
+    # load out of a loop that nothing can change memory in: such a loop in the module that will
+    # run fails the build here (web/wasm_requests.py).
+    python3 -I web/wasm_requests.py $out_dir/${file}/${file}_bg.wasm
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
@@ -286,4 +325,8 @@ for package in sbaitso-sbtalker; do
         path=web/exe/${file}/${file}_bg.wasm
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
     fi
+done
+
+for report in "${unread[@]}"; do
+    echo "$(head -n 1 "$report") ($report)"
 done

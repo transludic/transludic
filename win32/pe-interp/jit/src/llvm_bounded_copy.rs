@@ -196,12 +196,6 @@ pub(super) fn prefix(lx: &mut Lx<'_>, to: B, args: &[String]) {
     let Some(p) = recognize(lx.r, lx.bi as B, to) else {
         return;
     };
-    if [lx.bi, to as usize, p.head as usize]
-        .iter()
-        .any(|&k| lx.loops.get(k).is_some_and(Option::is_some))
-    {
-        return;
-    }
     let tag = lx.fresh("bounded");
     let t = format!("%{tag}");
     let base = &args[p.base as usize];
@@ -225,9 +219,10 @@ pub(super) fn prefix(lx: &mut Lx<'_>, to: B, args: &[String]) {
     // dependence shorter than a group must observe individual stores.
     // Index already includes one byte. An underflowing subtraction is
     // rejected, and a full 2^32 bytes of input wraps to zero (scalar).
+    let load = lx.shared_load(Shared::Parallel);
     let _ = writeln!(
         lx.body,
-        r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+        r#"  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}room = icmp ult i32 {count}, {}
   {t}ok0 = and i1 {t}serial, {t}room

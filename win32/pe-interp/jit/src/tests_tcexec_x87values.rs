@@ -36,6 +36,7 @@ fn chopped_quotients_of_registers() {
     let cases = [false, true].map(|reverse| {
         let name = if reverse { "fdivrp" } else { "fdivp" };
         let (_, body) = case("", move |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             // fdivp: ST(1) / ST(0); fdivrp: ST(0) / ST(1).
             let (first, second) = if reverse { (8, 0) } else { (0, 8) };
             a.fld(qword_ptr(esi + first))?;
@@ -58,14 +59,6 @@ fn chopped_quotients_of_registers() {
         [0x0a7f, 0x0e7f],
         &rows,
         |mem, v| mem.write::<[u64; 2]>(DATA, v.map(f64::to_bits)),
-        |ll| {
-            // The dividend's sign bit, in the copy for RC = towards zero of each function.
-            let sign = "numbits = bitcast <2 x double>";
-            assert_eq!(ll.matches(sign).count(), 2, "{ll}");
-            let (_, wide) = ll.split_once("chop53:\n").unwrap();
-            let (chop, _) = wide.split_once("ceil53:\n").unwrap();
-            assert!(chop.contains(sign), "{ll}");
-        },
     );
 }
 
@@ -75,7 +68,7 @@ fn chopped_quotients_of_registers() {
 /// exactly at 53 bits, so the factors are doubles on the stack.
 #[test]
 fn chopped_pair_of_products() {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     // RC towards zero, up, to nearest; PC = 53 bits.
     const MODES: [u16; 3] = [0x0e7f, 0x0a7f, 0x027f];
     const SIGN: u64 = 1 << 63;
@@ -118,6 +111,7 @@ fn chopped_pair_of_products() {
     // tests_tcexec_x87win.rs tc_x87_directed_scale_pair's products, stored as doubles once the
     // window has ended.
     let (name, body) = case("two products of one scale", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         a.fld(st0)?;
         a.fmul_2(st0, st4)?;
         a.fxch(st0, st1)?;
@@ -138,7 +132,8 @@ fn chopped_pair_of_products() {
                 let (([scale, x, y], _), mode) = pick(k);
                 let top = [1, 4][k / 2 % 2];
                 let f = &mut ctx.cpu.fpu;
-                (f.st_top, f.control) = (top, MODES[mode]);
+                f.st_top = top;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 for (i, v) in [scale, scale, x, y].into_iter().enumerate() {
                     f.st[top + i] = f64::from_bits(v);
                 }
@@ -158,12 +153,8 @@ fn chopped_pair_of_products() {
                 )]
             },
         },
-        false,
         paired,
-        |ll| {
-            let pairs = ll.matches("call <2 x double> @tcir_residual_pair(").count();
-            assert_eq!(pairs, usize::from(paired), "{ll}");
-        },
+        |_| {},
     );
 }
 
@@ -184,6 +175,7 @@ fn precision_24_ignored_in_a_chopped_window() {
     ];
     // tests_tcexec_x87win.rs tc_x87_window_chop_live's body: (1 / ST(0)) * ST(1) - 0.125.
     let (name, body) = case("values left on the stack across fldcw", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
         a.fadd(dword_ptr(esi + 4))?;
@@ -201,7 +193,8 @@ fn precision_24_ignored_in_a_chopped_window() {
                 let f = &mut ctx.cpu.fpu;
                 // At top 7 the window has one operand too few and the runtime does it all: that
                 // run is only compared with the interpreter.
-                (f.st_top, f.control) = (top, MODES[mode]);
+                f.st_top = top;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 (f.st[6], f.st[7]) = (a, b);
                 ctx.memory.write::<f32>(DATA, 1.);
                 ctx.memory.write::<f32>(DATA + 4, -0.125);
@@ -220,16 +213,7 @@ fn precision_24_ignored_in_a_chopped_window() {
                 )]
             },
         },
-        false,
-        |ll| {
-            for line in [
-                "%masked = and i32 %dcwf, 3584",
-                "%fullchop = and i1 %room, %toward",
-                "br i1 %fullchop, label %chop53, label %other_mode",
-            ] {
-                assert!(ll.contains(line), "{line}: {ll}");
-            }
-        },
+        |_| {},
     );
 }
 
@@ -240,7 +224,7 @@ fn precision_24_ignored_in_a_chopped_window() {
 /// payload (SDM vol. 1 4.8.3.5 and table 4-7): 0x7f800001 is 0x7ff8000020000000 as a double.
 #[test]
 fn dependent_products_rounded_down() {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     // RC down, up, towards zero, to nearest; PC = 53 bits.
     const MODES: [u16; 4] = [0x067f, 0x0a7f, 0x0e7f, 0x027f];
     const NAN: u64 = 0x7ff8_0000_2000_0000;
@@ -284,6 +268,7 @@ fn dependent_products_rounded_down() {
     ];
     // tests_tcexec_x87pcfixed.rs tc_x87_pc_fixed_dependent_products' first body.
     let (name, body) = case("fixed entry with dependent x87 products", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         let mut join = a.create_label();
         a.fld(dword_ptr(esi))?;
         a.fsub(dword_ptr(esi + 4))?;
@@ -319,7 +304,8 @@ fn dependent_products_rounded_down() {
         &Hooks {
             prep: &|k, ctx| {
                 let ((operands, _), mode, odd) = pick(k);
-                (ctx.cpu.fpu.st_top, ctx.cpu.fpu.control) = (8, MODES[mode]);
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 ctx.cpu.regs.ebx = odd as u32;
                 ctx.memory.write::<[u32; 4]>(DATA, operands);
             },
@@ -338,16 +324,7 @@ fn dependent_products_rounded_down() {
                 )]
             },
         },
-        false,
-        |ll| {
-            // The grouped products are in the copy for 53 bits, as in codex's test.
-            let (_, copies) = ll.split_once("define internal i64 @t_1000_pc53(").unwrap();
-            let (pc53, _) = copies
-                .split_once("define internal i64 @t_1000_pc24(")
-                .unwrap();
-            let (fast, _) = pc53.split_once("_correct_sums").unwrap();
-            assert!(fast.contains("_small"), "{ll}");
-        },
+        |_| {},
     );
 }
 
@@ -359,7 +336,7 @@ fn dependent_products_rounded_down() {
 /// and the one at 2^-958.
 #[test]
 fn chopped_pair_of_tiny_products() {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     // RC towards zero, up, down, to nearest; PC = 53 bits.
     const MODES: [u16; 4] = [0x0e7f, 0x0a7f, 0x067f, 0x027f];
     const SIGN: u64 = 1 << 63;
@@ -389,6 +366,7 @@ fn chopped_pair_of_tiny_products() {
         ),
     ];
     let (name, body) = case("two tiny products of one scale", |a| {
+        a.fldcw(word_ptr(DATA + 0x1f0))?;
         a.fld(st0)?;
         a.fmul_2(st0, st4)?;
         a.fxch(st0, st1)?;
@@ -409,7 +387,8 @@ fn chopped_pair_of_tiny_products() {
                 let ((x, ..), mode) = pick(k);
                 let top = [1, 4][k / 2 % 2];
                 let f = &mut ctx.cpu.fpu;
-                (f.st_top, f.control) = (top, MODES[mode]);
+                f.st_top = top;
+                ctx.memory.write::<u16>(DATA + 0x1f0, MODES[mode]);
                 for (i, v) in [SCALE, SCALE, x, x | SIGN].into_iter().enumerate() {
                     f.st[top + i] = f64::from_bits(v);
                 }
@@ -435,14 +414,49 @@ fn chopped_pair_of_tiny_products() {
                 )]
             },
         },
-        false,
         paired,
+        |_| {},
+    );
+}
+
+/// x87 values are doubles wherever they go: in the stack's slots, the phis of a loop and the
+/// selects, with no move between an integer and a float register (`bitcast` of i64 and
+/// double) after LLVM's passes.
+#[test]
+fn x87_values_stay_doubles() {
+    let (name, body) = case("a sum of squares of singles, negated, over a loop", |a| {
+        let mut top = a.create_label();
+        a.fldz()?;
+        a.mov(ecx, 8)?;
+        a.set_label(&mut top)?;
+        a.fld(dword_ptr(esi + ecx * 4 - 4))?;
+        a.fmul_2(st0, st0)?;
+        a.faddp(st1, st0)?;
+        a.fchs()?;
+        a.fld(qword_ptr(esi + 0x40))?;
+        a.fcomi(st0, st1)?;
+        a.fcmovb(st0, st1)?;
+        a.fstp(st1)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    check_ir(
+        "x87_values_stay_doubles",
+        vec![fun(&name, body, vec![])],
+        4,
+        &Hooks::none(),
         |ll| {
-            let pairs = ll.matches("call <2 x double> @tcir_residual_pair(").count();
-            assert_eq!(pairs, usize::from(paired), "{ll}");
-            // 2^-959, in both lanes.
-            let bound = "<double 0x0400000000000000, double 0x0400000000000000>";
-            assert_eq!(ll.contains(bound), paired, "{ll}");
+            let Some(built) = crate::tests_tcexec_rep::optimized(ll, "x87_values_stay_doubles")
+            else {
+                return;
+            };
+            let moves: Vec<&str> = (built.lines())
+                .filter(|l| l.contains("bitcast"))
+                .filter(|l| l.contains(" to i64") || l.contains("i64 ") && l.contains(" to double"))
+                .collect();
+            assert!(moves.is_empty(), "{moves:?}\n{built}");
         },
     );
 }

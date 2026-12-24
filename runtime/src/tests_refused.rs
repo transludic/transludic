@@ -1,6 +1,7 @@
-//! What the trampoline does with the address dispatch hands back (`Context::resume`): a builtin
-//! whose call was refused (at the depth bound, or for an interrupt) is called; an address code
-//! returned to is only gone to, although both are in the same table.
+//! Builtins at the depth bound (or with an interrupt pending), where a translated function would
+//! be refused: one that is called runs as from any other call, with its caller's address, its
+//! arguments popped and its `redirect` followed; one that code returned to is only gone to,
+//! although both are in the same table (issue 3048).
 
 use crate::{Cont, Context, FuncFn, RETURN_FROM_X86_ADDR32};
 
@@ -105,13 +106,13 @@ fn run(f: u32, edx: u32, at_bound: bool) -> Context {
     let f = ctx.indirect32(f);
     ctx.call32_x86(f, vec![]);
     assert_eq!(ctx.cpu.regs.esp, STACK);
-    assert_eq!((ctx.redirect, ctx.refused), (0, 0), "nothing left over");
+    assert_eq!(ctx.redirect, 0, "nothing left over");
     assert_eq!(ctx.depth, depth);
     ctx
 }
 
 #[test]
-fn a_refused_builtin_is_called_with_its_caller() {
+fn a_builtin_at_the_bound_is_called_with_its_caller() {
     for at_bound in [false, true] {
         let ctx = run(FUNC, BUILTIN, at_bound);
         assert_eq!(ctx.cpu.regs.eax, AFTER + 5, "at the bound: {at_bound}");
@@ -119,17 +120,16 @@ fn a_refused_builtin_is_called_with_its_caller() {
 }
 
 #[test]
-fn a_refused_builtin_redirects() {
+fn a_builtin_at_the_bound_redirects() {
     for at_bound in [false, true] {
         let ctx = run(FUNC, REDIRECTS, at_bound);
         assert_eq!(ctx.cpu.regs.ebx, 1, "at the bound: {at_bound}");
     }
 }
 
-/// The call refused inside the callback is made by the callback's trampoline, and the outer one
-/// goes on with its own.
+/// The same inside a callback: the outer call goes on with its own caller.
 #[test]
-fn a_refusal_in_a_callback_stays_there() {
+fn a_callback_at_the_bound_calls_too() {
     for at_bound in [false, true] {
         let ctx = run(FUNC, CALLS_BACK, at_bound);
         assert_eq!(ctx.cpu.regs.eax, AFTER + 5, "at the bound: {at_bound}");
@@ -146,25 +146,16 @@ fn a_continuation_is_not_called() {
     }
 }
 
-/// The note is for the address handed back only, and for one trampoline step only.
+/// Called in its place at the bound: dispatch hands back where it returned to, never the
+/// builtin's own address, which the trampoline would take for a place code returned to.
 #[test]
-fn a_refusal_is_noted_for_one_step() {
+fn a_builtin_at_the_bound_is_not_handed_back() {
     let mut ctx = crate::test_context();
-    ctx.blocks = &[(BUILTIN, builtin), (CONTINUATION, continuation)];
-    let raw = |c: Cont| c.1 == 0;
+    ctx.blocks = &[(BUILTIN, builtin), (RETURN_FROM_X86_ADDR32, marker)];
     ctx.cpu.regs.esp = STACK;
-    // Refused, but control came back elsewhere (an unwind): the note is gone afterwards.
     ctx.depth = u32::MAX;
-    assert_eq!(ctx.dispatch(BUILTIN), BUILTIN);
-    assert!(raw(ctx.resume(CONTINUATION)));
-    assert!(raw(ctx.resume(BUILTIN)));
-    // Refused and handed back: called, once.
-    assert_eq!(ctx.dispatch(BUILTIN), BUILTIN);
-    let c = ctx.resume(BUILTIN);
-    assert!(std::ptr::fn_addr_eq(
-        c.0,
-        Context::enter_func as crate::ContFn
-    ));
-    assert_eq!(c.1, BUILTIN);
-    assert!(raw(ctx.resume(BUILTIN)));
+    ctx.push32(5);
+    ctx.push32(AFTER);
+    assert_eq!(ctx.dispatch(BUILTIN), AFTER);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (AFTER + 5, STACK));
 }

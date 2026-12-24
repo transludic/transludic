@@ -284,6 +284,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.state.consts.insert(full(dest), addr);
                 // An address of code taken RIP-relative: a callback, a thread procedure.
                 if self.traverse.module.code_memory().contains(&(addr as u32)) {
+                    self.traverse.taken.name(addr as u32);
+                }
+                if self.traverse.module.is_code(addr as u32) {
                     self.traverse.queue.add_candidate(addr as u32);
                 }
             }
@@ -363,7 +366,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         for i in 0..instr.op_count() {
             if instr.op_kind(i) == iced_x86::OpKind::Immediate32 {
                 let imm = instr.immediate32();
-                if self.traverse.module.code_memory().contains(&imm) {
+                if self.traverse.module.is_code(imm) {
                     log::info!("{ip} {instr}  ; {imm:x} looks like a code pointer");
                     assert!(!self.traverse.module.segment_addressed());
                     self.traverse.queue.add_candidate(imm);
@@ -442,7 +445,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             if self.is64() {
                 self.track64(&instr);
             }
-            if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory()) {
+            if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory())
+                .filter(|&end| self.traverse.module.is_code(end))
+            {
                 self.code_leas.push(end);
             }
             if instr.mnemonic() == iced_x86::Mnemonic::Jmp
@@ -485,7 +490,10 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                         // (unless the builtin can return again later, like setjmp)
                         continue;
                     }
-                    if instr.mnemonic() != Jmp {
+                    // A callee that takes its return address never comes back (flat_dos.rs).
+                    let gone = instr.code() == iced_x86::Code::Call_rel32_32
+                        && self.traverse.takes_return_address(instr.near_branch32());
+                    if instr.mnemonic() != Jmp && !gone {
                         // enqueue next instruction as a new block
                         let ip = self.block_ip.with_local(instr.next_ip32());
                         self.pass_state(ip.to_addr());
@@ -588,6 +596,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
                 let target = self.traverse.mem.read::<u32>(addr);
                 if self.traverse.module.code_memory().contains(&target) {
+                    self.traverse.taken.store(addr, target);
+                }
+                if self.traverse.module.is_code(target) {
                     self.traverse.queue.add_candidate(target);
                 }
                 log::warn!("{ip} {instr}  ; indirect via memory");

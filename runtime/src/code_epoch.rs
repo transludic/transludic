@@ -50,7 +50,15 @@
 //!
 //! What this would not cover is a writer running beside the first reader with no hand-over
 //! between them (its check of "has anyone read" could pass its own buffered write): a host
-//! thread writing code, which nothing above covers either.
+//! thread writing code, which nothing above covers either. So with turns, a bump must come
+//! from the thread that holds the guest turn: a bump made beside the very first `get` by any
+//! other thread (a builtin, `cpu_loop` or a turn hook called without the turn) would be
+//! missed for good. Before the bumps waited for a reader that was safe; no test can show it.
+//!
+//! The JIT reads the epoch only where it skips work by it: at an entry check with `elide`
+//! on, and for a store with chain helpers (theseus-jit `exec_chain`, `stop_chain`, `prepare`).
+//! A JIT beside translated functions, under the difftest or with THESEUS_JIT_CODE_EPOCH=0
+//! reads nothing, and the bumps stay off.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -161,7 +169,7 @@ pub fn count(on: bool) {
 }
 
 /// The bumps that moved the epoch, by site (`SITES`), while counted: none before the first
-/// `get`, which the JIT makes at its first entry check.
+/// `get`, which a JIT that skips code checks by the epoch makes at its first entry check.
 pub fn counts() -> [u64; 7] {
     std::array::from_fn(|i| BY[i].load(Relaxed))
 }

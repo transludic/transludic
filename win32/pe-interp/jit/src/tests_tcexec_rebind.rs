@@ -66,7 +66,7 @@ fn rebind(leaf: Asm, shape: &str) {
     assert_eq!(plan.targets(), BTreeSet::from([LEAF]));
     let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
+    let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan);
     assert!(ll.contains("%checked = alloca i32"), "{ll}");
     let define = format!("define internal i64 @t_{LEAF:x}(");
     let copy = ll.lines().find(|l| l.starts_with(&define));

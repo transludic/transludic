@@ -504,12 +504,25 @@ impl Analysis for Live<'_, '_> {
 /// assumed to miss the saved registers' slots (tc TC_REGMASK=check verifies this at run
 /// time). Chunked functions change everything. None if the summaries didn't converge.
 pub fn clobbers(part: &Partition, blocks: &HashMap<u32, Block>) -> Option<HashMap<u32, u8>> {
+    let sums = summaries(part, blocks, true)?;
+    Some(sums.into_iter().map(|(e, s)| (e, s.1)).collect())
+}
+
+/// `clobbers`' summaries whole, for the facts census (tcir_facts.rs; nothing else reads them):
+/// per function its stack cleanup (`ret N`'s N, None: unknown) and the registers it may change.
+/// `guess`: take an unknown callee's cleanup to be the arguments pushed for it, as `clobbers`
+/// does; without it only a callee whose caller pops right after the call gets one.
+pub fn summaries(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    guess: bool,
+) -> Option<HashMap<u32, (Option<u16>, u8)>> {
     let mut m = Module {
         blocks,
         jump_targets: &part.jump_targets,
         sums: HashMap::new(),
         abi: false,
-        guess: true,
+        guess,
     };
     let init = St {
         esp: Some(0),
@@ -545,7 +558,8 @@ pub fn clobbers(part: &Partition, blocks: &HashMap<u32, Block>) -> Option<HashMa
             (s.cleanup, s.clobbers) = (cleanup, clobbers);
         }
         if !changed {
-            return Some(m.sums.into_iter().map(|(e, s)| (e, s.clobbers)).collect());
+            let sums = m.sums.into_iter();
+            return Some(sums.map(|(e, s)| (e, (s.cleanup, s.clobbers))).collect());
         }
     }
     None

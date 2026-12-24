@@ -254,7 +254,6 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ),
         ("tcir_finish", t::tcir_finish as *const () as usize),
         ("tcir_x87", t::tcir_x87 as *const () as usize),
-        ("tcir_fcw_note", t::tcir_fcw_note as *const () as usize),
         ("tcir_xchg", t::tcir_xchg as *const () as usize),
         ("tcir_locked", t::tcir_locked as *const () as usize),
         ("tcir_rep_stos", t::tcir_rep_stos as *const () as usize),
@@ -265,6 +264,27 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ),
         ("tcir_trap", t::tcir_trap as *const () as usize),
         ("tcir_spin", t::tcir_spin as *const () as usize),
+        ("tcir_safepoint", t::tcir_safepoint as *const () as usize),
+        ("tcir_rdtsc", t::tcir_rdtsc as *const () as usize),
+        ("tcir_rcpss", t::tcir_rcpss as *const () as usize),
+        ("tcir_rsqrtss", t::tcir_rsqrtss as *const () as usize),
+        ("tcir_f2xm1", t::tcir_f2xm1 as *const () as usize),
+        ("tcir_fscale", t::tcir_fscale as *const () as usize),
+        ("tcir_fyl2x", t::tcir_fyl2x as *const () as usize),
+        ("tcir_fyl2xp1", t::tcir_fyl2xp1 as *const () as usize),
+        ("tcir_fpu_image", t::tcir_fpu_image as *const () as usize),
+        ("tcir_fist", t::tcir_fist as *const () as usize),
+        ("tcir_port_in", t::tcir_port_in as *const () as usize),
+        ("tcir_cmpxchg", t::tcir_cmpxchg as *const () as usize),
+        ("tcir_cmpxchg8b", t::tcir_cmpxchg8b as *const () as usize),
+        ("tcir_fprem", t::tcir_fprem as *const () as usize),
+        ("tcir_fprem_cc", t::tcir_fprem_cc as *const () as usize),
+        ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
+        ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
+        ("tcir_left", t::tcir_left as *const () as usize),
+        ("tcir_jump", t::tcir_jump as *const () as usize),
+        ("tcir_leave", t::tcir_leave as *const () as usize),
+        ("tcir_bcd", runtime::tcir_bcd as *const () as usize),
     ]
 }
 
@@ -369,7 +389,7 @@ fn compile(out: &Path, opt: &Path, llc: &Path) -> Vec<PathBuf> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let one = |ll: &PathBuf| {
         let text = std::fs::read(ll).unwrap();
-        let cfg = cfg.for_module(&text, false).unwrap_or(cfg.clone());
+        let cfg = cfg.for_module(&text).unwrap_or(cfg.clone());
         let (bc, obj) = (ll.with_extension("bc"), ll.with_extension("o"));
         command(
             Command::new(opt)
@@ -449,10 +469,9 @@ fn stubs(out: &Path) -> String {
             "tcir_fpu_cw_off" => Some(runtime::tcir::tcir_fpu_cw_off),
             "tcir_mmx_off" => Some(runtime::tcir::tcir_mmx_off),
             "tcir_mmx_stride" => Some(runtime::tcir::tcir_mmx_stride),
-            "tcir_depth_off" => Some(runtime::tcir::tcir_depth_off as u64),
             "tcir_x87_pc_force" => Some(runtime::x87_pc_force() as u64),
             "tcir_max_depth" => Some(runtime::max_depth() as u64),
-            "tcir_parallel" => Some(0),
+            "tcir_parallel" | "tcir_after_return" | "tcir_safepoint_requests" => Some(0),
             _ => None,
         };
         if let Some(v) = value {

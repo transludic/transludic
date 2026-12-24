@@ -170,5 +170,5 @@ fn tc_overlap_runs() {
             }
         })
         .collect();
-    check_ir("tc_overlap_runs", cases, 16, &Hooks::none(), false, |_| {});
+    check_ir("tc_overlap_runs", cases, 16, &Hooks::none(), |_| {});
 }

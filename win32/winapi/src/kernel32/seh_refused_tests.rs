@@ -3,7 +3,7 @@
 //! tcir_dispatch), which refuses a builtin like a translated function (machine.rs run_builtin)
 //! and leaves it to the trampoline. The program must see what it sees from any other call.
 //!
-//! Expected: Wine dlls/ntdll/signal_i386.c call_stack_handlers. The frame's handler is called
+//! Expected: Wine dlls/ntdll/signal_i386.c call_seh_handlers. The frame's handler is called
 //! once, and ExceptionContinueExecution resumes the CONTEXT, so RaiseException returns to its
 //! caller with its four arguments popped (stdcall). The address the handler sees is only compared
 //! with an unrefused call's: winapi gives the caller's return address, while in Wine

@@ -37,7 +37,7 @@ fn spins_of(state: &crate::State) -> (HashMap<u32, bool>, String) {
         "the callee isn't a function"
     );
     let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
-    let heads = super::func::spin_heads(f, &part, &state.blocks);
+    let heads = super::func::spin_heads(&state.module, f, &part, &state.blocks);
     let mut cg = CodeGen::new(state, false, true, false);
     cg.gen_function(f, &part, &state.blocks, &HashMap::new());
     (heads, cg.buf.clone())

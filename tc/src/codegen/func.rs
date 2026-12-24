@@ -70,11 +70,16 @@ pub struct Partition {
 }
 
 /// Larger functions are split into consecutive chunks, each compiled as its own function,
-/// except for compact IR switches below. LLVM's time grows faster than linearly with function size
-/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own). A chunk can't be
-/// structured, and every call into a split function returns through the trampoline, so its
-/// caller resumes mid-function. Render's OccludeBsp has 485 blocks.
-const MAX_FUNC_BLOCKS: usize = 500;
+/// except for compact IR switches below and, with --target native, every function lowered to
+/// IR. rustc's time grows faster than linearly with function size (SoftDrv's 2127-block
+/// DrawComplexSurface took 20+ minutes on its own; opt and llc take its IR whole in under a
+/// minute), and in a browser a large body with many entries has more locals than its first
+/// compiler tier's frames bear. A split function costs run time: a chunk can't be structured,
+/// a jump into another chunk goes through the trampoline, and the first one after a call
+/// unwinds every caller, which resumes mid-function. (The trampoline also serves interrupts: a
+/// loop without calls in one function isn't interrupted, whatever its size.) Render's OccludeBsp
+/// has 485 blocks.
+pub(super) const MAX_FUNC_BLOCKS: usize = 500;
 
 thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
@@ -234,16 +239,19 @@ pub fn partition(
         module_entry,
         extra_entries,
         |_| false,
+        |_| false,
         None,
     )
 }
 
+/// `whole`: the functions that stay whole at any size, unless `limit` sets one.
 pub(super) fn partition_selected(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
     extra_entries: &[u32],
     wants_ir: impl Fn(u32) -> bool,
+    whole: impl Fn(&Func) -> bool,
     limit: Option<usize>,
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -333,8 +341,9 @@ pub(super) fn partition_selected(
     funcs.retain(|f| {
         if f.blocks.len() <= max
             || (limit.is_none()
-                && f.blocks.iter().copied().all(&wants_ir)
-                && compact_switch(f, blocks, &succs))
+                && (whole(f)
+                    || (f.blocks.iter().copied().all(&wants_ir)
+                        && compact_switch(f, blocks, &succs))))
         {
             return true;
         }
@@ -463,10 +472,9 @@ impl CodeGen<'_> {
         addr: u32,
     ) -> bool {
         let mut heads = self.barrier_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, barrier_heads(self.module, f, part, blocks));
-        }
-        heads.1.contains(&addr)
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, barrier_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.contains(&addr)
     }
 
     /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
@@ -482,10 +490,9 @@ impl CodeGen<'_> {
             return None;
         }
         let mut heads = self.spin_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, spin_heads(f, part, blocks));
-        }
-        heads.1.get(&addr).copied()
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, spin_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.get(&addr).copied()
     }
 
     /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
@@ -668,6 +675,7 @@ const SPIN_MAX: usize = 8;
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
 pub(super) fn spin_heads(
+    module: &crate::Module,
     f: &Func,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
@@ -684,7 +692,7 @@ pub(super) fn spin_heads(
         }
     }
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
         let body: Vec<&iced_x86::Instruction> = f
@@ -907,6 +915,29 @@ pub(super) fn barrier_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
+    loops(module, f, part, blocks)
+        .into_iter()
+        .filter(|(_, l)| l.barrier)
+        .map(|(head, _)| head)
+        .collect()
+}
+
+/// One loop of a function, as CodeGen::needs_barrier judges it.
+pub(super) struct Loop {
+    /// The furthest block that jumps back to the head.
+    pub last: u32,
+    pub barrier: bool,
+    /// What gives it a barrier, or what kind of loop goes without (needs_barrier's list).
+    pub why: &'static str,
+}
+
+/// Every loop of `f` that needs_barrier judges, by its head: the heads are `loop_heads`.
+pub(super) fn loops(
+    module: &crate::Module,
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> BTreeMap<u32, Loop> {
     // Each loop head and the furthest block that jumps back to it.
     let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
     for &b in &f.blocks {
@@ -919,9 +950,9 @@ pub(super) fn barrier_heads(
             }
         }
     }
-    let mut set = std::collections::HashSet::new();
+    let mut set = BTreeMap::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     for (&head, &last) in &ends {
         let body: Vec<&[Instr]> = f
             .blocks
@@ -934,7 +965,7 @@ pub(super) fn barrier_heads(
             .map_or(last, |i| i.next_ip().to_addr());
         let inside = |t: u32| t >= head && t < end;
         let mut exits = false;
-        let mut needs = false;
+        let mut needs: Option<&'static str> = None;
         for is in &body {
             let lastf = is.last().map(|i| i.iced.flow_control());
             if matches!(
@@ -952,10 +983,12 @@ pub(super) fn barrier_heads(
                 if matches!(
                     fc,
                     FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
-                ) || shared_access(module, &i.iced)
-                    || i.iced.mnemonic() == Mnemonic::Pause
-                {
-                    needs = true;
+                ) {
+                    needs = needs.or(Some("call"));
+                } else if shared_access(module, &i.iced) {
+                    needs = needs.or(Some("global"));
+                } else if i.iced.mnemonic() == Mnemonic::Pause {
+                    needs = needs.or(Some("pause"));
                 }
             }
         }
@@ -967,11 +1000,22 @@ pub(super) fn barrier_heads(
             .map(|i| &i.iced)
             .collect();
         if spin_shape(&mut info, &flat) {
-            needs = true;
+            needs = needs.or(Some("spin"));
         }
-        if needs || !exits || waits.waits(head) {
-            set.insert(head);
+        if needs.is_none() && exits && waits.waits(head) {
+            needs = Some("wait");
         }
+        let why = needs.unwrap_or(if !exits {
+            "noexit"
+        } else if flat.iter().any(|i| stores_memory(&mut info, i)) {
+            "stores"
+        } else if flat.len() > SPIN_MAX {
+            "long"
+        } else {
+            "scan"
+        });
+        let barrier = needs.is_some() || !exits;
+        set.insert(head, Loop { last, barrier, why });
     }
     set
 }
@@ -1317,7 +1361,13 @@ fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
         // fnsave, which reinitializes the FPU once saved, replaces the stack: the call's result
         // doesn't matter. fnstenv and fxsave only store the state, leaving the stack as it is:
         // look on past them.
-        if replaces_fpu_stack(instr.iced.mnemonic()) {
+        // FXAM can ask whether an empty stack is empty.
+        if replaces_fpu_stack(instr.iced.mnemonic())
+            || matches!(
+                instr.iced.mnemonic(),
+                Mnemonic::Fxam | Mnemonic::Fninit | Mnemonic::Finit
+            )
+        {
             return 0;
         }
         if is_fpu_state_image(instr.iced.mnemonic()) {
@@ -1366,6 +1416,79 @@ fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
     })
 }
 
+fn function_fpu(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
+) -> Result<Option<FpuPlan>, &'static str> {
+    // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
+    // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
+    // the plan has for the block it enters at.
+    let whole = whole_function(f, part);
+    let plan_of = match &whole {
+        Some(w) => Some(w),
+        None if part.split.contains_key(&f.entry) => None,
+        None => Some(f),
+    };
+    plan_of
+        .filter(|_| function_has_fpu(f, blocks))
+        .map(|pf| analyze_fpu_why(pf, part, blocks, ret_depths, extra))
+        .transpose()
+}
+
+/// Project Rust mode's plan onto the IR block entries, including splits within a block.
+pub(super) fn ir_depths(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let mut depths = pcs.map(|pc| (pc, 0)).collect();
+    let plan = function_fpu(f, part, blocks, ret_depths, Some(&mut depths)).ok()??;
+    for (pc, d) in &mut depths {
+        if let Some(&entry) = plan.depth_in.get(pc) {
+            *d = entry;
+        }
+    }
+    Some(depths)
+}
+
+/// Feed the JIT execution tests' decoded blocks through tc's production planner.
+#[doc(hidden)]
+pub fn x87_test_plan(
+    entry: u32,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+    jumps: &HashMap<u32, Vec<u32>>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let blocks = code
+        .iter()
+        .map(|(pc, body)| {
+            (
+                *pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(
+                        body.iter()
+                            .map(|&iced| Instr {
+                                ip: crate::IP::Flat(iced.ip32()),
+                                iced,
+                                hint: None,
+                            })
+                            .collect(),
+                    ),
+                },
+            )
+        })
+        .collect();
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, |_| false, None);
+    let f = part.funcs.iter().find(|f| f.entry == entry)?;
+    ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
+}
+
 /// Compute the static x87 plan for `f`, or None if its stack depth isn't consistent.
 fn analyze_fpu(
     f: &Func,
@@ -1373,7 +1496,7 @@ fn analyze_fpu(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Option<FpuPlan> {
-    analyze_fpu_why(f, part, blocks, ret_depths).ok()
+    analyze_fpu_why(f, part, blocks, ret_depths, None).ok()
 }
 
 /// analyze_fpu, with the reason a plan was rejected.
@@ -1382,9 +1505,11 @@ fn analyze_fpu_why(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth {
+        extra,
         part,
         ret_depths,
         after_call: HashMap::new(),
@@ -1413,6 +1538,7 @@ fn reject(cfg: &Cfg, instr: &Instr, d: i32, why: &'static str) -> &'static str {
 
 /// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
 struct FpuDepth<'p> {
+    extra: Option<&'p mut HashMap<u32, usize>>,
     part: &'p Partition,
     ret_depths: &'p HashMap<u32, usize>,
     after_call: HashMap<u32, usize>,
@@ -1429,7 +1555,23 @@ impl Analysis for FpuDepth<'_> {
         let block = cfg.code(b);
         let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
+            // tcfn also splits at builtin calls, REP and traps.
+            if k != 0
+                && let Some(slot) = self
+                    .extra
+                    .as_deref_mut()
+                    .and_then(|m| m.get_mut(&instr.ip.to_addr()))
+            {
+                *slot = d as usize;
+            }
             let m = instr.iced.mnemonic();
+            if matches!(m, Mnemonic::Fninit | Mnemonic::Finit) {
+                d = 0;
+                continue;
+            }
+            if m == Mnemonic::Fxam && d == 0 {
+                return Err(reject(cfg, instr, d, "fxam examines the incoming stack"));
+            }
             if is_fpu_state_image(m) {
                 // fnsave empties the stack; the restores are assumed to bring back the depth
                 // they are at (fpu.rs checks it).
@@ -2249,7 +2391,8 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
-        if self.cold_target(o) {
+        // A profile can name a block that isn't an entry (kept.rs): dispatch's then.
+        if self.cold_target(o) || !self.is_entry(c) {
             return None;
         }
         let w = if part.split.contains_key(&o) || c != o {
@@ -2949,28 +3092,15 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
-        // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
-        // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
-        // the plan has for the block it enters at.
-        let whole = whole_function(f, part);
-        let plan_of = match &whole {
-            Some(w) => Some(w),
-            None if part.split.contains_key(&f.entry) => None,
-            None => Some(f),
-        };
-        let fpu = if let Some(pf) = plan_of.filter(|_| function_has_fpu(f, blocks)) {
-            match analyze_fpu_why(pf, part, blocks, ret_depths) {
-                Ok(p) => Some(p),
-                Err(why) => {
-                    if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                        eprintln!("fpu {:x}: dynamic ({why})", f.entry);
-                    }
-                    *self.fpu_fallbacks.entry(why).or_default() += 1;
-                    None
+        let fpu = match function_fpu(f, part, blocks, ret_depths, None) {
+            Ok(p) => p,
+            Err(why) => {
+                if std::env::var_os("TC_FPU_DEBUG").is_some() {
+                    eprintln!("fpu {:x}: dynamic ({why})", f.entry);
                 }
+                *self.fpu_fallbacks.entry(why).or_default() += 1;
+                None
             }
-        } else {
-            None
         };
         let mmx = function_has_mmx(f, blocks);
         let x87p = function_has_fpu(f, blocks);

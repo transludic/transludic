@@ -20,7 +20,7 @@ use crate::tests_exec::{DATA, STACK, serial, test_ctx};
 use crate::{front, ir, llvm};
 
 /// The return address the runs start with (no code: the interpreter stops there).
-const DONE: u32 = 0xE_E000;
+pub(crate) const DONE: u32 = 0xE_E000;
 
 // The functions (lowered to IR) and their callees (interpreted).
 /// x87, SSE and the control word across a direct and an indirect call.
@@ -42,7 +42,7 @@ const C_TAIL: u32 = 0x1540;
 /// C_UNWIND's return address (never run).
 const RESUME: u32 = 0x1580;
 
-type Code = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
+pub(crate) type Code = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
 
 fn code() -> Vec<(u32, Code)> {
     let d = |o: i32| dword_ptr(esi + o);
@@ -148,13 +148,13 @@ fn code() -> Vec<(u32, Code)> {
     ]
 }
 
-fn assemble(at: u32, f: &Code) -> Vec<u8> {
+pub(crate) fn assemble(at: u32, f: &Code) -> Vec<u8> {
     let mut a = CodeAssembler::new(32).unwrap();
     f(&mut a).unwrap();
     a.assemble(at as u64).unwrap()
 }
 
-fn decode(at: u32, bytes: &[u8]) -> Vec<Instruction> {
+pub(crate) fn decode(at: u32, bytes: &[u8]) -> Vec<Instruction> {
     let mut d = Decoder::with_ip(32, bytes, at as u64, DecoderOptions::NONE);
     let mut v = Vec::new();
     while d.can_decode() {
@@ -199,7 +199,7 @@ unsafe extern "C" {
 
 /// What compiled code's direct calls (`tcc_X`) run: the callee in the interpreter, as tc's
 /// generated `tcc_X` runs its f_X.
-extern "C-unwind" fn tcc(st: *mut u8, entry: u32) -> u32 {
+pub(crate) extern "C-unwind" fn tcc(st: *mut u8, entry: u32) -> u32 {
     unsafe { tcir::shim(st, entry, |ctx, e| ctx.dispatch(e)) }
 }
 
@@ -223,20 +223,14 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         tcir::tcir_mmx_off,
         tcir::tcir_mmx_stride
     );
-    // The runtime's precision control force (fpu_pc.rs PC_FORCE), which llvm.rs x87_pc reads.
-    s += &format!(
-        "@tcir_x87_pc_force = global i16 {}\n",
-        runtime::x87_pc_force()
-    );
     s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
-    // The x87 helpers a function's arithmetic and fldcw call (llvm.rs x87_pc, fcw_note).
+    s += &format!(
+        "define i64 @tcir_fist(i32 %w, i32 %c, double %a) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i64 %f(i32 %w, i32 %c, double %a)\n  ret i64 %r\n}}\n",
+        tcir::tcir_fist as *const () as usize
+    );
     s += &format!(
         "define double @tcir_x87(i32 %o, i32 %c, double %a, double %b) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call double %f(i32 %o, i32 %c, double %a, double %b)\n  ret double %r\n}}\n",
         tcir::tcir_x87 as *const () as usize
-    );
-    s += &format!(
-        "define void @tcir_fcw_note(i32 %c) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(i32 %c)\n  ret void\n}}\n",
-        tcir::tcir_fcw_note as *const () as usize
     );
     s += &format!(
         "define i32 @tcir_divide_error(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i32 %f(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o)\n  ret i32 %r\n}}\n",
@@ -253,8 +247,9 @@ fn stubs(decls: &[String], tcc: usize) -> String {
 }
 
 /// The module's .ll compiled with the stubs into a shared object, loaded.
-fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
+pub(crate) fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
     crate::tests_tcexec_callargs::check(name, &[ll]);
+    crate::tests_tcgeneric::check_loaded(name, &[ll]);
     // A directory per load: dlopen of a path already open hands back that library.
     static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -311,7 +306,7 @@ fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
     h
 }
 
-fn sym(h: *mut c_void, pc: u32) -> TFn {
+pub(crate) fn sym(h: *mut c_void, pc: u32) -> TFn {
     let name = CString::new(format!("t_{pc:x}")).unwrap();
     let p = unsafe { dlsym(h, name.as_ptr()) };
     assert!(!p.is_null(), "no t_{pc:x}");
@@ -320,7 +315,7 @@ fn sym(h: *mut c_void, pc: u32) -> TFn {
 
 /// The state compared after a run.
 #[derive(PartialEq, Debug)]
-struct Snap {
+pub(crate) struct Snap {
     pc: u32,
     regs: [u32; 8],
     top: usize,
@@ -331,7 +326,7 @@ struct Snap {
     stack: Vec<u32>,
 }
 
-fn snap(ctx: &Context, pc: u32) -> Snap {
+pub(crate) fn snap(ctx: &Context, pc: u32) -> Snap {
     let r = &ctx.cpu.regs;
     let f = &ctx.cpu.fpu;
     Snap {
@@ -352,7 +347,7 @@ fn snap(ctx: &Context, pc: u32) -> Snap {
 
 /// The starting state: non-default x87 (two values on the stack, a control word of its own),
 /// xmm0-7 and the data.
-fn reset(ctx: &mut Context) {
+pub(crate) fn reset(ctx: &mut Context) {
     let r = &mut ctx.cpu.regs;
     (r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi) =
         (0x10, 0x20, 0x30, 0x4000, 0x5000, DATA, DATA + 0x100);
@@ -388,8 +383,8 @@ fn reset(ctx: &mut Context) {
 }
 
 /// The interpreter from `pc` until it reaches DONE or RESUME.
-fn interp(ctx: &mut Context, mut pc: u32) -> u32 {
-    for _ in 0..1000 {
+pub(crate) fn interp(ctx: &mut Context, mut pc: u32) -> u32 {
+    for _ in 0..100_000 {
         if pc == DONE || pc == RESUME {
             return pc;
         }
@@ -662,6 +657,12 @@ pub(crate) fn with_div_mode(mode: DivMode, f: impl FnOnce()) -> u32 {
     DIV_CALLS.get()
 }
 
+/// This thread's mode, for the wasm recorder (tests_tcwasm.rs), whose runner has the same
+/// handler.
+pub(crate) fn div_mode() -> DivMode {
+    DIV_MODE.get()
+}
+
 /// `f` with `funcs` as the ones `DivMode::Rebind` puts in place on this thread.
 pub(crate) fn with_rebind<T>(funcs: Funcs, f: impl FnOnce() -> T) -> T {
     REBIND.set(funcs);
@@ -775,7 +776,7 @@ const SPLIT2_AT: u32 = 0x1880;
 
 /// Blocks as tc's: a leader at the entry, each branch target in the code and after each
 /// control-flow instruction.
-fn split_blocks(at: u32, ins: &[Instruction]) -> Vec<(u32, Vec<Instruction>)> {
+pub(crate) fn split_blocks(at: u32, ins: &[Instruction]) -> Vec<(u32, Vec<Instruction>)> {
     use iced_x86::FlowControl;
     let end = ins.last().map_or(at, |i| i.next_ip32());
     let mut leaders = std::collections::BTreeSet::from([at]);

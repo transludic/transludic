@@ -108,7 +108,7 @@ fn check(name: &str, depth: usize) {
         prep: &prep,
         oracle: &oracle,
     };
-    check_target(name, funs, RUNS, &hooks, false, false, |_| {});
+    check_target(name, funs, RUNS, &hooks, false, |_| {});
 }
 
 #[test]

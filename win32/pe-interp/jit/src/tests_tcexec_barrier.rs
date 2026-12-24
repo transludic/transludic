@@ -99,6 +99,15 @@ fn locked() -> Asm {
 /// The function `body` at CODE, lowered with a barrier at each loop head (the targets of its
 /// backward branches) or with none, as tc ships it: (the generic text, the x86-64 text).
 fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
+    emit_planned(body, name, barriers, &Default::default())
+}
+
+fn emit_planned(
+    body: &Asm,
+    name: &str,
+    barriers: bool,
+    plan: &llvm::Indirect<'_>,
+) -> (String, String) {
     let blocks = blocks_of(&assemble(body, CODE, name), CODE, &[]);
     let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
     let mut heads = HashSet::new();
@@ -116,8 +125,7 @@ fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
     ir::verify(&r).unwrap_or_else(|e| panic!("{name}: {e}"));
     llvm::tc_check(&r).unwrap_or_else(|e| panic!("{name}: tc_check: {e}"));
     let by_pc = HashMap::from([(r.pc, &r)]);
-    let (generic, native) =
-        llvm::module_tc_linked(&r, &by_pc, &|_| None, false, &Default::default());
+    let (generic, native) = llvm::module_tc_linked(&r, &by_pc, &|_| None, plan);
     let native = native.unwrap_or_else(|| generic.clone());
     (generic, native)
 }
@@ -126,7 +134,13 @@ fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
 fn flags(target: &str, ll: &str) -> (Vec<String>, Vec<String>) {
     if target == "x86_64" {
         // The host's, as every executed test's module (tests_tcexec_opt.rs).
-        return crate::tests_tcexec_fma::tool_args(ll);
+        let llc = crate::tests_tcexec_opt::llc_args(ll);
+        let llc = llc.chain(["-filetype=obj", "-relocation-model=pic"]);
+        let opt = crate::tests_tcexec_opt::opt_args(ll);
+        return (
+            opt.map(str::to_owned).collect(),
+            llc.map(str::to_owned).collect(),
+        );
     }
     let cfg = Config::for_target(target, "", String::new());
     (cfg.opt_args, cfg.llc_args)
@@ -267,6 +281,114 @@ fn loops() -> [(&'static str, Asm, (usize, usize)); 4] {
 /// with the x86-64 passes, the generic text for wasm32 (with build-wasm.sh's features) and for
 /// arm64.
 const TARGETS: [&str; 3] = ["x86_64", "wasm32-unknown-unknown", "aarch64-apple-darwin"];
+
+/// `ll` through llc for wasm32, as text; None without the tools.
+fn wasm_text(ll: &str, what: &str) -> Option<String> {
+    let llc = tool("llc")?;
+    let dir = std::env::temp_dir().join(format!("theseus-wasm-{what}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, out) = (dir.join("m.ll"), dir.join("m.s"));
+    std::fs::write(&src, ll).unwrap();
+    let args = flags(WASM, ll).1;
+    let o = std::process::Command::new(&llc)
+        .args(args.iter().filter(|a| !a.starts_with("-filetype=")))
+        .arg("-filetype=asm")
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        o.status.success(),
+        "{what}: {}\n{ll}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    Some(text)
+}
+
+const WASM: &str = "wasm32-unknown-unknown";
+
+/// For wasm alone (tc --target wasm) the shared words are read with plain loads: an atomic load
+/// is an atomic add to Safari's compiler. Each stays in the loop it is written in through opt and
+/// llc, and in the barrier's loops the safepoint's call stays beside it, which is what keeps the
+/// browser from moving the load out (web/wasm_requests.py checks a built module for that).
+#[test]
+fn wasm_reads_the_shared_words_plainly_in_the_loop() {
+    // Which of a wasm text's lines are between a loop and its end.
+    let looped = |text: &str| {
+        let mut depth = 0;
+        let mut lines = Vec::new();
+        for l in text.lines().map(str::trim) {
+            depth += i32::from(l.starts_with("loop"));
+            if depth > 0 {
+                lines.push(l.to_owned());
+            }
+            depth -= i32::from(l.starts_with("end_loop"));
+        }
+        lines
+    };
+    // Whether a load, by the words of its line, reads the symbol.
+    let reads = |l: &str, op: &str, word: &str| {
+        let mut w = l.split_ascii_whitespace();
+        w.next() == Some(op) && w.next().is_some_and(|a| a.starts_with(word))
+    };
+    let mut plan = llvm::Indirect::default();
+    plan.wasm = true;
+    for (name, body, _) in loops() {
+        let ll = emit_planned(&body, name, true, &plan).0;
+        assert!(!ll.contains("load atomic"), "{name}: {ll}");
+        let Some(opt) = optimised(&ll, WASM, name) else {
+            return;
+        };
+        let text = wasm_text(&opt, name).unwrap();
+        assert!(!text.contains("atomic.load"), "{name}: {text}");
+        let lines = looped(&text);
+        assert!(
+            lines
+                .iter()
+                .any(|l| reads(l, "i32.load", "tcir_safepoint_requests"))
+                && lines
+                    .iter()
+                    .any(|l| l.starts_with("call") && l.contains("tcir_safepoint")),
+            "{name}: {text}"
+        );
+    }
+    for (word, op, symbol) in [
+        (llvm::Shared::MaxDepth, "i32.load", "tcir_max_depth"),
+        (
+            llvm::Shared::Requests,
+            "i32.load",
+            "tcir_safepoint_requests",
+        ),
+        (llvm::Shared::Parallel, "i32.load8_u", "tcir_parallel"),
+    ] {
+        let load = llvm::shared_load(word, true);
+        let ty = if op == "i32.load" { "i32" } else { "i8" };
+        let ll = format!(
+            "@{symbol} = external global {ty}
+define i32 @f(i32 %n) {{
+  br label %l
+l:
+  %i = phi i32 [ 0, %0 ], [ %j, %l ]
+  %v = {load}
+  %z = icmp eq {ty} %v, 0
+  %j = add i32 %i, 1
+  %e = icmp ult i32 %j, %n
+  %c = and i1 %e, %z
+  br i1 %c, label %l, label %d
+d:
+  ret i32 %i
+}}
+"
+        );
+        let text = wasm_text(&optimised(&ll, WASM, symbol).unwrap(), symbol).unwrap();
+        assert!(!text.contains("atomic.load"), "{text}");
+        let found = looped(&text);
+        assert!(found.iter().any(|l| reads(l, op, symbol)), "{text}");
+    }
+}
 
 /// Static, both outputs: the head block starts with the fence, then the request word's plain
 /// (relaxed) load, a branch weighted against the call, and the call in a block of its own; the
@@ -421,10 +543,14 @@ fn at_the_loop(mem: usize, thread: &std::thread::JoinHandle<(u32, u32)>) {
     }
 }
 
+/// How long a loop gets to see the write that ends it: only a loop that never does takes this
+/// long, however busy the host is.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Executed: a loop that only another thread's write ends. The thread is in the loop (its
 /// `mov [DATA+4], 1` has run) before the write, and no request is pending, so nothing but the
-/// loop's own load can see the write. No step waits on a clock: each waits for an event that
-/// has to come. Control: `the_barrier_keeps_each_access_in_its_loop`, "waits without a
+/// loop's own load can see the write. No step but LIMIT goes by a clock: each waits for an event
+/// that has to come. Control: `the_barrier_keeps_each_access_in_its_loop`, "waits without a
 /// barrier" (the load is made once, before the loop: this thread would never end).
 #[test]
 fn a_wait_ends_on_another_threads_write() {
@@ -439,6 +565,11 @@ fn a_wait_ends_on_another_threads_write() {
         let (mem, thread) = start_thread(m.fns[0]);
         at_the_loop(mem, &thread);
         word(mem, DATA).store(write, Ordering::SeqCst);
+        let written = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(written.elapsed() < LIMIT, "{name}: the loop never ended");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let (to, _) = thread.join().unwrap();
         assert_eq!(to, DONE, "{name}");
     }
@@ -467,7 +598,7 @@ if (!isMainThread) {
   const poll = () => {
     if (Atomics.load(words, (mem + data + 4) >> 2) !== 1) return setTimeout(poll, 1);
     Atomics.store(words, (mem + data) >> 2, write);
-    if (wait) setTimeout(() => done('waiting'), wait);
+    setTimeout(() => done('waiting'), wait);
   };
   poll();
 }
@@ -558,7 +689,11 @@ fn a_wait_ends_on_another_threads_write_in_wasm() {
                 CODE,
                 DATA,
                 write,
-                if barriers { 0 } else { 2000 },
+                if barriers {
+                    LIMIT.as_millis() as u32
+                } else {
+                    2000
+                },
             ];
             let got = run(std::process::Command::new("node")
                 .arg(&js)
@@ -829,7 +964,6 @@ fn each_round_reaches_the_barrier_with_its_stores_made() {
                 prep: &|k, ctx| ctx.cpu.regs.ebx = [0, 7, 3][k % 3],
                 ..Hooks::none()
             },
-            false,
             native_sse,
             |ll| {
                 // One barrier per head.
@@ -858,7 +992,6 @@ fn the_barrier_checks_fail_without_the_barriers() {
                 1,
                 &Hooks::none(),
                 false,
-                false,
                 |_| {},
             )
         }));
@@ -876,155 +1009,125 @@ fn the_barrier_checks_fail_without_the_barriers() {
     }
 }
 
-/// Which mode tests of kind `kind` (tests_tcexec_parallel.rs `sites`) the module of `case`
-/// has: lowered without its barriers (the plan fires, and the run then reaches no safepoint),
-/// and with them.
-fn plan_sites(test: &str, kind: &str, runs: usize, hooks: &Hooks, case: &dyn Fn() -> Fun) {
-    use crate::tests_tcexec_parallel::sites;
-    for dropped in [true, false] {
-        let seen = std::cell::Cell::new(None);
-        BARRIERS_DROPPED.set(dropped);
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_target(test, [case()], runs, hooks, false, false, |ll| {
-                seen.set(Some(sites(ll).iter().filter(|s| s.kind == kind).count()));
-            })
-        }));
-        BARRIERS_DROPPED.set(false);
-        match run {
-            Err(p) if !dropped => std::panic::resume_unwind(p),
-            Ok(()) if dropped => panic!("{test}: passed without its barrier"),
-            _ => {}
+/// The loop shapes the lowering has a plan for (deusex-web issue 3022), each by its own test in
+/// the corpus: the plan's name in llvm*.rs, then the tests whose cases have that shape.
+const IDIOMS: &[(&str, &[&str])] = &[
+    (
+        "lookup_loop",
+        &[
+            "tc_byte_lookup_loop_entry",
+            "descending_byte_lookup_bases",
+            "indexed_dword_loop_entries",
+            "unrolled_byte_lookup_displacements",
+        ],
+    ),
+    ("bounded_copy", &["bounded_copy_prefix"]),
+    (
+        "scan",
+        &[
+            "zero_byte_scan",
+            "zero_byte_copy",
+            "word_scan_prefix",
+            "paired_word_scan",
+            "signed_vector_copy_prefix",
+        ],
+    ),
+    // llvm_body.rs: the x87 stack in local doubles over the whole loop.
+    (
+        "the static x87 plan",
+        &[
+            "tc_x87_repeated_countdown",
+            "a_repeated_nested_countdown",
+            "spilled_matrix_rows",
+            "counted_dot_remainder_dispatch",
+            "tc_balanced_x87_integer_fill",
+            "tc_x87_independent_sums",
+        ],
+    ),
+];
+
+/// The `IDIOMS` tests run in a child of this test binary as a sweep (tests_tcexec_fns.rs
+/// check_target, TCX_BARRIER_SWEEP=`sweep`): every case with a barrier at each of its loop
+/// heads and a request pending. Per test: its modules' loop heads, and the cases whose
+/// safepoints weren't the interpreter's loop heads with the interpreter's memory at each.
+fn idiom_sweep(sweep: &str, dropped: bool) -> HashMap<&'static str, (usize, Vec<String>)> {
+    let names: Vec<&'static str> = IDIOMS.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(&names)
+        .args(["--nocapture", "--test-threads", "4"])
+        .env("TCX_BARRIER_SWEEP", sweep)
+        .env_remove("TCX_BARRIER_SWEEP_DROP");
+    if dropped {
+        child.env("TCX_BARRIER_SWEEP_DROP", "1");
+    }
+    let out = child.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "sweep {sweep}, dropped {dropped}: the tests' own results:\n{text}"
+    );
+    let mut seen: HashMap<&'static str, (usize, Vec<String>)> = HashMap::new();
+    for line in text.lines() {
+        let (fail, rest) = match line.strip_prefix("BARRIER_SWEEP_FAIL ") {
+            Some(rest) => (true, rest),
+            None => match line.strip_prefix("BARRIER_SWEEP ") {
+                Some(rest) => (false, rest),
+                None => continue,
+            },
+        };
+        let Some((name, rest)) = rest.split_once(": ") else {
+            continue;
+        };
+        let Some(&name) = names.iter().find(|n| **n == name) else {
+            continue;
+        };
+        let e = seen.entry(name).or_default();
+        if fail {
+            e.1.push(rest.to_string());
+        } else {
+            // "heads <n> barriers <m> forks [..] text .."
+            let heads = rest.split_whitespace().nth(1).and_then(|n| n.parse().ok());
+            e.0 += heads.unwrap_or_else(|| panic!("{line}"));
         }
-        assert_eq!(
-            seen.get(),
-            Some(usize::from(dropped)),
-            "{test}: \"{kind}\" mode tests, barriers dropped: {dropped}"
-        );
     }
+    seen
 }
 
-/// llvm_ranges.rs `loops` plans no versioned copy of a block a barrier heads: a counted loop
-/// over the stack and fixed addresses (tests_tcexec_ranges.rs
-/// counted_loop_stack_and_absolute's) has its "range" copy without the barrier and none
-/// with it; with it every round's accesses are the x86 code's.
+/// A thread that stops at a loop head of any of the `IDIOMS` shapes has run the x86 code's
+/// rounds so far and no more: every time the interpreter reaches the head the compiled code
+/// reaches its safepoint, with the guest memory the interpreter has there (sweep 1), also
+/// when every byte of the cases' data changes at each safepoint, as another thread's writes
+/// would change it (sweep 2: a load carried over the barrier would show). The registers
+/// aren't compared: they are not in the CPU struct at a loop head, in Rust mode either (tc
+/// func.rs: locals, spilled around calls and exits), and nothing reads another thread's.
+///
+/// The control: the same sweep with the cases lowered without their barriers: every one of
+/// the tests then has a case that reaches no safepoint.
 #[test]
-fn no_range_copy_of_a_loop_with_a_barrier() {
+fn a_stop_at_a_loop_idioms_head_is_at_the_x86_codes_round() {
     if tool("opt").is_none() || tool("llc").is_none() {
         eprintln!("no llvm-tools in the toolchain; skipped");
         return;
     }
-    let offsets = [0, 16, 32, 40, 47, 48, 57, 80];
-    plan_sites(
-        "no_range_copy_of_a_loop_with_a_barrier",
-        "range",
-        2 * offsets.len(),
-        &Hooks {
-            prep: &|k, ctx| {
-                ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = 0x027f;
-                ctx.cpu.regs.eax = DATA + offsets[k / 2];
-                for i in 0..16 {
-                    ctx.memory.write::<f64>(DATA + 8 * i, 0.5 + i as f64);
-                }
-            },
-            ..Hooks::none()
-        },
-        &|| {
-            barrier(
-                "global and stack accumulators",
-                b(|a| {
-                    let mut again = a.create_label();
-                    a.mov(ebp, esp)?;
-                    a.mov(esp, eax)?;
-                    a.mov(ecx, 16)?;
-                    a.set_label(&mut again)?;
-                    a.fld(qword_ptr(esp))?;
-                    a.fadd(qword_ptr(esp))?;
-                    a.fadd(qword_ptr(DATA + 32))?;
-                    a.fst(qword_ptr(DATA + 40))?;
-                    a.fadd(qword_ptr(esp + 8))?;
-                    a.fst(qword_ptr(esp + 16))?;
-                    a.fadd(qword_ptr(esp))?;
-                    a.fstp(qword_ptr(esp + 8))?;
-                    a.mov(edx, dword_ptr(DATA + 40))?;
-                    a.mov(dword_ptr(esp + 24), edx)?;
-                    a.dec(ecx)?;
-                    a.jnz(again)?;
-                    a.mov(esp, ebp)?;
-                    a.ret()
-                }),
-            )
-        },
-    );
-}
-
-/// llvm_predicate.rs `uninterrupted` (the plans that test for other running guests once, at
-/// the function's entry) is false of a function with a barrier: a chain of five x87 maximum
-/// steps in a loop (tests_tcexec_x87win.rs tc_x87_window_extrema's) has its "extrema" copy
-/// without the barrier and none with it.
-#[test]
-fn no_entry_test_for_a_loop_with_a_barrier() {
-    if tool("opt").is_none() || tool("llc").is_none() {
-        eprintln!("no llvm-tools in the toolchain; skipped");
+    // A sweep of the whole suite runs these tests itself.
+    if std::env::var_os("TCX_BARRIER_SWEEP").is_some() {
         return;
     }
-    let values = [
-        0x7ff0_0000_0000_0123u64,
-        0xfff8_1111_2222_3333,
-        (-0.0f64).to_bits(),
-        1,
-        (-1.0f64).to_bits(),
-        f64::INFINITY.to_bits(),
-    ];
-    plan_sites(
-        "no_entry_test_for_a_loop_with_a_barrier",
-        "extrema",
-        2 * values.len().pow(2),
-        &Hooks {
-            prep: &|k, ctx| {
-                let pair = k / 2;
-                ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
-                ctx.cpu.regs.edi = if pair % 3 == 0 { DATA + 16 } else { DATA + 192 };
-                ctx.cpu.regs.ecx = if pair % 2 == 0 { 2 } else { 1 };
-                ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = 0x027f;
-                let x = values[pair / values.len()];
-                let y = values[pair % values.len()];
-                let nan = values[0];
-                for (i, v) in [x, nan, y, x, nan, y, nan, nan, y, x, nan]
-                    .into_iter()
-                    .enumerate()
-                {
-                    ctx.memory.write::<u64>(DATA + i as u32 * 8, v);
-                }
-            },
-            ..Hooks::none()
-        },
-        &|| {
-            barrier(
-                "x87 maximum of five, each round",
-                b(|a| {
-                    let mut again = a.create_label();
-                    a.fld(qword_ptr(esi + 0x100000))?;
-                    a.set_label(&mut again)?;
-                    for i in 1..=5 {
-                        let mut skip = a.create_label();
-                        let addr = esi + 0x100000 + i * 8;
-                        a.fcom(qword_ptr(addr))?;
-                        a.fnstsw(ax)?;
-                        a.test(ah, 5)?;
-                        a.jp(skip)?;
-                        a.fstp(st0)?;
-                        a.fld(qword_ptr(addr))?;
-                        a.set_label(&mut skip)?;
-                    }
-                    a.add(esi, 40)?;
-                    a.dec(ecx)?;
-                    a.jnz(again)?;
-                    a.fstp(qword_ptr(edi))?;
-                    a.ret()
-                }),
-            )
-        },
-    );
+    for (sweep, dropped) in [("1", false), ("2", false), ("1", true)] {
+        let seen = idiom_sweep(sweep, dropped);
+        for (plan, tests) in IDIOMS {
+            for test in *tests {
+                let (heads, apart) = seen
+                    .get(test)
+                    .unwrap_or_else(|| panic!("{plan}: {test} didn't run (sweep {sweep})"));
+                assert!(*heads > 0, "{plan}: {test} has no loop head");
+                assert_eq!(
+                    apart.is_empty(),
+                    !dropped,
+                    "{plan}: {test}, sweep {sweep}, barriers dropped: {dropped}: {apart:?}"
+                );
+            }
+        }
+    }
 }

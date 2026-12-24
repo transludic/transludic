@@ -22,6 +22,7 @@ fn flat_dos_interrupt_flag() {
         int: super::tests_real::hook_int,
         port_in: super::tests_real::hook_in,
         port_out: super::tests_real::hook_out,
+        descriptor: |_| None,
     });
     crate::dos::set_if(true);
     let mut ctx = context(DOS_IF);

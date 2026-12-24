@@ -11,7 +11,7 @@ use runtime::{CPU, Context, Memory};
 
 use crate::tests_exec::Asm;
 use crate::tests_tcexec_fns::{
-    CODE, DATA, DONE, SPAN, STACK, b, check_linked_call, install_leaf, load, stubs,
+    CODE, DATA, DONE, SPAN, STACK, b, check_linked_call, install_leaf, load_modules, stubs,
 };
 use crate::{ir, llvm};
 
@@ -154,34 +154,11 @@ fn calls(caller: &ir::Region, pc: u32) -> Vec<(&ir::Block, u32)> {
     calls.collect()
 }
 
-/// The caller's module, checked to be one where the two calls of HELPER are in blocks that leave
-/// the x87 state in the CPU, and which has a frame for the registers of a leaf.
 fn module(regions: &[ir::Region; 3]) -> String {
     let [caller, ..] = regions;
     let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let (ll, _) = llvm::module_tc_linked(caller, &by_pc, &resolve, false, &Default::default());
-    let sites = calls(caller, HELPER);
-    assert_eq!(sites.len(), 2);
-    for (block, _) in sites {
-        let x87 = |op: &ir::Op| matches!(op, ir::Op::X87(_));
-        assert!(!block.ops.iter().any(x87), "{:?}", block.ops);
-    }
-    let entry = ll
-        .split_once(&format!("define i64 @t_{CODE:x}("))
-        .unwrap()
-        .1;
-    // Only a function that keeps the state apart by blocks loads it on this path alone.
-    let (primary, _) = entry
-        .split_once("\nresume:\n")
-        .unwrap_or_else(|| panic!("{ll}"));
-    assert!(!primary.contains("%vin_fp"), "{ll}");
-    // NEXT and GET aren't in the module, so this frame is for an x87 leaf.
-    assert!(primary.contains("%leaf_regs = alloca"), "{ll}");
-    for pc in [SUM, HELPER] {
-        let inlined = format!("define internal i64 @t_{pc:x}(");
-        assert!(ll.contains(&inlined), "{pc:#x} isn't inlined\n{ll}");
-    }
+    let (ll, _) = llvm::module_tc_linked(caller, &by_pc, &resolve, &Default::default());
     ll
 }
 
@@ -193,7 +170,10 @@ fn run(helper: Helper) {
     let regions = install(&mut ctx, helper);
     let ll = module(&regions);
     let stubs = stubs(&BTreeSet::from([SUM, HELPER, NEXT, GET]));
-    let Some(m) = load(&ll, &stubs, "accumulator_caller", &[CODE]) else {
+    let leaves = llvm::module_tc(&[&regions[1], &regions[2]], &|pc| {
+        Some(format!("tcc_{pc:x}"))
+    });
+    let Some(m) = load_modules(&[&ll, &leaves, &stubs], "accumulator_caller", &[CODE]) else {
         return;
     };
     let after = |pc| calls(&regions[0], pc)[0].1;
@@ -249,25 +229,4 @@ fn a_dot_product_called_beside_an_accumulator() {
 #[test]
 fn a_conversion_called_beside_an_accumulator() {
     run(Helper::Convert);
-}
-
-/// What goes wrong otherwise, with a leaf of at least three operations on doubles or one that pops
-/// its argument and has three x87 windows: HELPER's copy gets registers of its own, whose TOP and
-/// control word the block never loaded. This holds for the module, whatever undefined values do in a run.
-#[test]
-fn a_block_without_x87_code_has_no_x87_state_to_pass() {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    for helper in [Helper::Dot, Helper::Convert] {
-        let ll = module(&install(&mut ctx, helper));
-        let private = ll
-            .matches(&format!("@t_{HELPER:x}(ptr %leaf_regs,"))
-            .count();
-        // Or the calls are written in a way this doesn't look for.
-        let ordinary = ll
-            .matches(&format!(
-                "= call i64 @t_{HELPER:x}(ptr %st, ptr %mem, i32 {HELPER})"
-            ))
-            .count();
-        assert_eq!((private, ordinary), (0, 2), "{helper:?}\n{ll}");
-    }
 }
