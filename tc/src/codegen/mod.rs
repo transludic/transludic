@@ -68,6 +68,8 @@ mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_overlap;
 #[cfg(test)]
+mod tests_tcir_tables;
+#[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87cw;

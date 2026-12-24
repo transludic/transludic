@@ -17,6 +17,7 @@ impl<'a> Traverse<'a> {
         if !self.seen_tables.insert(table) {
             return 0;
         }
+        self.note_table_start(table);
         // Entries usually run forward from the displacement, but MSVC also
         // emits tables indexed by a negative register — `sub ecx, 4; jb ...;
         // jmp [ecx*4 + table]` reaches table[-4..-1] — so look both ways.
