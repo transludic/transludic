@@ -1,0 +1,1163 @@
+//! The long-mode pipeline where the host processor can't be the witness (tests_long_hw.rs
+//! runs the rest on it), each with where its expected value comes from:
+//!
+//! - divide errors: the Intel SDM's conditions for #DE (DIV, IDIV: a zero divisor, or a
+//!   quotient that doesn't fit). The translation raises the runtime's divide error naming the
+//!   instruction; the nearest quotients that do fit run on the processor.
+//! - trap instructions (int3, ud2, hlt, int n): a translation gap at their address, as in
+//!   Rust mode, which has no translation for them either.
+//! - addresses over 4 GiB and the gs segment: the guest's address space is 4 GiB and gs is
+//!   the TEB (runtime `Regs64::gs_base`), so by construction: the low 32 bits of the address
+//!   count, as Rust mode's `as u32`.
+//! - builtin calls, redirects out of them, split functions: by construction from the
+//!   runtime's contract (`call_builtin64`, `Context::redirect`), with the unsplit function's
+//!   result on the processor as the split one's expected value.
+//! - what the front end refuses, by reason.
+//! - a mutation sample: deliberately wrong lowerings each have to differ from the processor.
+
+#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+
+use crate::front_long::{Env, Target};
+use crate::ir;
+use crate::ir_long::{self, Bin, Callee, Cast, Cc, Flag, Func, Op, Term};
+use crate::llvm_long;
+use crate::tests_long_hw::{
+    Built, Case, Lib, Mem, State, Xl, assemble, case, check, compile, differences, host_runs,
+    inputs, lay, leaves, lower, lower_env, translate,
+};
+use iced_x86::code_asm::*;
+use iced_x86::{Instruction, Mnemonic};
+use runtime::tcir::TFn;
+use runtime::{Cont, Context, tcir_long};
+use std::cell::Cell;
+use std::collections::HashSet;
+
+/// The message of the panic `f` ends in, if it does.
+fn panic_of<T>(f: impl FnOnce() -> T) -> Option<String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(_) => None,
+        Err(e) => Some(
+            e.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// The address of the case's first instruction with this mnemonic.
+fn at(b: &Built, m: Mnemonic) -> u32 {
+    b.instrs
+        .iter()
+        .find(|i| i.mnemonic() == m)
+        .unwrap_or_else(|| panic!("{}: no {m:?}", b.name))
+        .ip32()
+}
+
+/// The functions compiled and loaded: `funcs[k]` is `built[k]`'s.
+fn load(built: &[&Built], funcs: &[Func], name: &str, extra: &[(&str, usize)]) -> (Xl, Lib) {
+    let (ll, _) = llvm_long::module(funcs);
+    let lib = compile(&ll, name, extra);
+    let with: Vec<(&Built, TFn)> = built.iter().map(|b| (*b, lib.sym(b.start))).collect();
+    (Xl::new(&lay(), &with), lib)
+}
+
+// ---- Divide errors.
+
+/// Cases that raise #DE on a processor (Intel SDM vol. 2, DIV and IDIV: "#DE: If the source
+/// operand (divisor) is 0. If the quotient is too large for the designated register."; for
+/// IDIV the quotient's range is the signed one of the register).
+fn faulting() -> Vec<(Case, Mnemonic)> {
+    use Mnemonic::{Div, Idiv};
+    let c = |name: &str, m, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        (
+            case(name, move |a, _| {
+                f(a)?;
+                a.ret()
+            }),
+            m,
+        )
+    };
+    vec![
+        c("div r64 by zero", Div, |a| {
+            a.xor(ecx, ecx)?;
+            a.div(rcx)
+        }),
+        c("div r32 by zero", Div, |a| {
+            a.xor(ecx, ecx)?;
+            a.div(ecx)
+        }),
+        c("div r16 by zero", Div, |a| {
+            a.xor(ecx, ecx)?;
+            a.div(cx)
+        }),
+        c("div r8 by zero", Div, |a| {
+            a.xor(ecx, ecx)?;
+            a.div(cl)
+        }),
+        // Only the operand's own width is the divisor.
+        c("div r32 by a register whose low half is zero", Div, |a| {
+            a.mov(rcx, 0x1_0000_0000u64)?;
+            a.div(ecx)
+        }),
+        c("idiv r64 by zero", Idiv, |a| {
+            a.xor(ecx, ecx)?;
+            a.idiv(rcx)
+        }),
+        c("idiv r8 by zero", Idiv, |a| {
+            a.xor(ecx, ecx)?;
+            a.idiv(cl)
+        }),
+        // 2^64 / 1.
+        c("div r64, quotient 2^64", Div, |a| {
+            a.mov(edx, 1)?;
+            a.xor(eax, eax)?;
+            a.mov(ecx, 1)?;
+            a.div(rcx)
+        }),
+        // The upper half equal to the divisor: the smallest quotient that doesn't fit.
+        c("div r64, upper half equal to the divisor", Div, |a| {
+            a.mov(edx, 7)?;
+            a.xor(eax, eax)?;
+            a.mov(ecx, 7)?;
+            a.div(rcx)
+        }),
+        c("div r32, quotient 2^32", Div, |a| {
+            a.mov(edx, 1)?;
+            a.xor(eax, eax)?;
+            a.mov(ecx, 1)?;
+            a.div(ecx)
+        }),
+        c("div r16, quotient 2^16", Div, |a| {
+            a.mov(edx, 1)?;
+            a.xor(eax, eax)?;
+            a.mov(ecx, 1)?;
+            a.div(cx)
+        }),
+        c("div r8, quotient 256", Div, |a| {
+            a.mov(eax, 0x100)?;
+            a.mov(ecx, 1)?;
+            a.div(cl)
+        }),
+        // -2^63 / -1 = 2^63.
+        c("idiv r64, -2^63 / -1", Idiv, |a| {
+            a.mov(rax, 0x8000_0000_0000_0000u64)?;
+            a.cqo()?;
+            a.mov(rcx, -1i64)?;
+            a.idiv(rcx)
+        }),
+        c("idiv r32, -2^31 / -1", Idiv, |a| {
+            a.mov(eax, 0x8000_0000u32)?;
+            a.cdq()?;
+            a.mov(ecx, -1)?;
+            a.idiv(ecx)
+        }),
+        c("idiv r16, 32768 / 1", Idiv, |a| {
+            a.mov(eax, 0x8000)?;
+            a.xor(edx, edx)?;
+            a.mov(ecx, 1)?;
+            a.idiv(cx)
+        }),
+        c("idiv r8, 128 / 1", Idiv, |a| {
+            a.mov(eax, 128)?;
+            a.mov(ecx, 1)?;
+            a.idiv(cl)
+        }),
+        c("idiv r8, -129 / 1", Idiv, |a| {
+            a.mov(eax, 0xff7f)?;
+            a.mov(ecx, 1)?;
+            a.idiv(cl)
+        }),
+        // 2^63 / 1 as a 128-bit dividend: positive, one past the largest quotient.
+        c("idiv r64, 2^63 / 1", Idiv, |a| {
+            a.mov(rax, 0x8000_0000_0000_0000u64)?;
+            a.xor(edx, edx)?;
+            a.mov(ecx, 1)?;
+            a.idiv(rcx)
+        }),
+    ]
+}
+
+#[test]
+fn a_divide_error_is_raised_at_the_instruction() {
+    let l = lay();
+    let (cases, ms): (Vec<Case>, Vec<Mnemonic>) = faulting().into_iter().unzip();
+    let built = assemble(&cases, &l);
+    let (mut xl, _lib) = translate(&built, "edge-de", &|_| {});
+    let (state, mem) = inputs(&l).swap_remove(0);
+    let mut wrong = Vec::new();
+    for (b, m) in built.iter().zip(ms) {
+        let ip = at(b, m);
+        let msg = panic_of(|| xl.run(b.start, &state, &mem));
+        let want = format!("divide error (#DE) at {ip:#x}");
+        match msg {
+            Some(s) if s.contains(&want) => {}
+            other => wrong.push(format!("{}: wanted \"{want}\", got {other:?}", b.name)),
+        }
+        // The error is the runtime's "divide-error" failure at that instruction.
+        let noted = runtime::take_failure();
+        if noted != Some(("divide-error", ip)) {
+            wrong.push(format!("{}: failure noted as {noted:?}", b.name));
+        }
+        // The registers are in the Context as the instructions before left them (rcx is
+        // 0x14 in this input).
+        if b.name.ends_with("by zero") && xl.ctx.cpu64.regs.rcx != 0 {
+            wrong.push(format!("{}: rcx {:#x}", b.name, xl.ctx.cpu64.regs.rcx));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The nearest quotients that fit, on the processor: none may be taken for an error.
+#[test]
+fn the_largest_quotients_that_fit_divide() {
+    let c = |name: &str, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        case(name, move |a, _| {
+            f(a)?;
+            a.ret()
+        })
+    };
+    check(
+        vec![
+            // (5 * 2^64 - 1) / 5 = 2^64 - 1, remainder 4.
+            c("div r64, quotient 2^64 - 1", |a| {
+                a.mov(edx, 4)?;
+                a.mov(rax, -1i64)?;
+                a.mov(ecx, 5)?;
+                a.div(rcx)
+            }),
+            c("div r32, quotient 2^32 - 1", |a| {
+                a.mov(edx, 4)?;
+                a.mov(eax, -1)?;
+                a.mov(ecx, 5)?;
+                a.div(ecx)
+            }),
+            c("div r16, quotient 2^16 - 1", |a| {
+                a.mov(edx, 4)?;
+                a.mov(eax, 0xffff)?;
+                a.mov(ecx, 5)?;
+                a.div(cx)
+            }),
+            c("div r8, quotient 255", |a| {
+                a.mov(eax, 255)?;
+                a.mov(ecx, 1)?;
+                a.div(cl)
+            }),
+            c("idiv r64, -2^63 / 1", |a| {
+                a.mov(rax, 0x8000_0000_0000_0000u64)?;
+                a.cqo()?;
+                a.mov(ecx, 1)?;
+                a.idiv(rcx)
+            }),
+            c("idiv r64, (2^63 - 1) / 1", |a| {
+                a.mov(rax, 0x7fff_ffff_ffff_ffffu64)?;
+                a.cqo()?;
+                a.mov(ecx, 1)?;
+                a.idiv(rcx)
+            }),
+            c("idiv r64, (2^63 - 1) / -1", |a| {
+                a.mov(rax, 0x7fff_ffff_ffff_ffffu64)?;
+                a.cqo()?;
+                a.mov(rcx, -1i64)?;
+                a.idiv(rcx)
+            }),
+            c("idiv r32, -2^31 / 1", |a| {
+                a.mov(eax, 0x8000_0000u32)?;
+                a.cdq()?;
+                a.mov(ecx, 1)?;
+                a.idiv(ecx)
+            }),
+            c("idiv r16, -32768 / 1", |a| {
+                a.mov(eax, 0x8000)?;
+                a.cwd()?;
+                a.mov(ecx, 1)?;
+                a.idiv(cx)
+            }),
+            c("idiv r8, -128 / 1", |a| {
+                a.mov(eax, 0xff80)?;
+                a.mov(ecx, 1)?;
+                a.idiv(cl)
+            }),
+            c("idiv r8, 128 / -1", |a| {
+                a.mov(eax, 128)?;
+                a.mov(ecx, -1)?;
+                a.idiv(cl)
+            }),
+            c("idiv r8, 127 / 1", |a| {
+                a.mov(eax, 127)?;
+                a.mov(ecx, 1)?;
+                a.idiv(cl)
+            }),
+            // The remainder has the dividend's sign.
+            c("idiv r64, -7 / 2", |a| {
+                a.mov(rax, -7i64)?;
+                a.cqo()?;
+                a.mov(ecx, 2)?;
+                a.idiv(rcx)
+            }),
+            c("idiv r32, 7 / -2", |a| {
+                a.mov(eax, 7)?;
+                a.cdq()?;
+                a.mov(ecx, -2)?;
+                a.idiv(ecx)
+            }),
+        ],
+        "edge-quotients",
+    );
+}
+
+// ---- Trap instructions.
+
+#[test]
+fn a_trap_instruction_is_a_translation_gap() {
+    let l = lay();
+    let cases = vec![
+        case("int3 first", |a, _| a.int3()),
+        case("int3 after instructions", |a, _| {
+            a.mov(eax, 5)?;
+            a.add(rcx, 2)?;
+            a.int3()?;
+            // Never reached, and not lowered.
+            a.mov(eax, 6)?;
+            a.ret()
+        }),
+        case("ud2", |a, _| {
+            a.mov(eax, 7)?;
+            a.ud2()
+        }),
+        case("hlt", |a, _| {
+            a.mov(eax, 8)?;
+            a.hlt()
+        }),
+        case("int 0x2e", |a, _| {
+            a.mov(eax, 9)?;
+            a.int(0x2e)
+        }),
+    ];
+    let built = assemble(&cases, &l);
+    let traps = [
+        Mnemonic::Int3,
+        Mnemonic::Int3,
+        Mnemonic::Ud2,
+        Mnemonic::Hlt,
+        Mnemonic::Int,
+    ];
+    let mut wrong = Vec::new();
+    for (b, m) in built.iter().zip(traps) {
+        let f = lower(b).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name));
+        if f.gaps != [at(b, m)] {
+            wrong.push(format!("{}: gaps {:x?}", b.name, f.gaps));
+        }
+        if !leaves(&f).contains(&ir::EXIT_GAP) {
+            wrong.push(format!("{}: doesn't leave with EXIT_GAP", b.name));
+        }
+    }
+    let (mut xl, _lib) = translate(&built, "edge-gap", &|_| {});
+    let (state, mem) = inputs(&l).swap_remove(0);
+    for (b, m) in built.iter().zip(traps) {
+        let ip = at(b, m);
+        let msg = panic_of(|| xl.run(b.start, &state, &mem));
+        let want = format!("translation gap at {ip:#x}");
+        match msg {
+            Some(s) if s.contains(&want) => {}
+            other => wrong.push(format!("{}: wanted \"{want}\", got {other:?}", b.name)),
+        }
+        let noted = runtime::take_failure();
+        if noted != Some(("translation-gap", ip)) {
+            wrong.push(format!("{}: failure noted as {noted:?}", b.name));
+        }
+    }
+    // What ran before the trap is in the Context: eax 9 from the last case, and rcx from
+    // the second (run again).
+    if xl.ctx.cpu64.regs.rax != 9 {
+        wrong.push(format!("rax before int 0x2e: {:#x}", xl.ctx.cpu64.regs.rax));
+    }
+    let _ = panic_of(|| xl.run(built[1].start, &state, &mem));
+    let _ = runtime::take_failure();
+    let r = &xl.ctx.cpu64.regs;
+    if (r.rax, r.rcx) != (5, state.gpr[1] + 2) {
+        wrong.push(format!("before int3: rax {:#x}, rcx {:#x}", r.rax, r.rcx));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- Addresses.
+
+fn u64_at(m: &Mem, off: usize) -> u64 {
+    u64::from_le_bytes(m.data[off..off + 8].try_into().unwrap())
+}
+
+/// The guest's address space is 4 GiB: only an address's low 32 bits count, whatever the
+/// registers hold (Rust mode's `as u32` on every address).
+#[test]
+fn only_the_low_half_of_an_address_counts() {
+    let l = lay();
+    let cases = vec![case("addresses over 4 GiB", |a, l| {
+        a.mov(rsi, 0x1_0000_0000u64 + l.data + 0x100)?;
+        a.mov(rax, qword_ptr(rsi))?;
+        a.mov(qword_ptr(rsi + 0x40), rcx)?;
+        a.mov(rdx, 0x7_0000_0000u64)?;
+        a.mov(r8, qword_ptr(rsi + rdx + 8))?;
+        // lea is arithmetic: all 64 bits.
+        a.lea(r9, qword_ptr(rsi + rdx + 8))?;
+        // A sum that carries out of the low half.
+        a.mov(rbx, 0xffff_fff0u64)?;
+        a.lea(rdi, qword_ptr(l.data + 0x210))?;
+        a.movzx(r10d, word_ptr(rdi + rbx))?;
+        a.ret()
+    })];
+    let built = assemble(&cases, &l);
+    let (mut xl, _lib) = translate(&built, "edge-ea", &|_| {});
+    for (state, mem) in inputs(&l) {
+        let (out, after) = xl.run(built[0].start, &state, &mem);
+        assert_eq!(out.gpr[0], u64_at(&mem, 0x100), "the load");
+        assert_eq!(u64_at(&after, 0x140), state.gpr[1], "the store");
+        assert_eq!(out.gpr[8], u64_at(&mem, 0x108), "base + index");
+        assert_eq!(out.gpr[9], 0x8_0000_0000 + l.data + 0x108, "lea");
+        let w = u16::from_le_bytes(mem.data[0x200..0x202].try_into().unwrap());
+        assert_eq!(out.gpr[10], w as u64, "a carry out of the low half");
+        // Nothing else was written.
+        let mut expect = mem.clone();
+        expect.data[0x140..0x148].copy_from_slice(&state.gpr[1].to_le_bytes());
+        assert_eq!(after.data, expect.data);
+    }
+}
+
+/// gs: is the TEB: `Regs64::gs_base` is added (the harness puts it at data + 0x800).
+#[test]
+fn gs_addresses_the_teb() {
+    let l = lay();
+    let cases = vec![case("gs", |a, _| {
+        a.mov(rax, qword_ptr(0x30).gs())?;
+        a.mov(qword_ptr(0x48).gs(), rcx)?;
+        a.mov(edx, 0x10)?;
+        a.mov(r8d, dword_ptr(rdx + 4).gs())?;
+        a.add(byte_ptr(rdx + rdx * 2).gs(), 1)?;
+        a.ret()
+    })];
+    let built = assemble(&cases, &l);
+    let (mut xl, _lib) = translate(&built, "edge-gs", &|_| {});
+    for (state, mem) in inputs(&l) {
+        let (out, after) = xl.run(built[0].start, &state, &mem);
+        assert_eq!(out.gpr[0], u64_at(&mem, 0x830));
+        assert_eq!(u64_at(&after, 0x848), state.gpr[1]);
+        assert_eq!(out.gpr[8], u64_at(&mem, 0x814) as u32 as u64);
+        assert_eq!(after.data[0x830], mem.data[0x830].wrapping_add(1));
+    }
+}
+
+// ---- Refusals.
+
+#[test]
+fn what_the_front_end_refuses() {
+    let l = lay();
+    type F = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let mut list: Vec<(&str, Mnemonic, F)> = Vec::new();
+    let mut r = |why, m, f: F| list.push((why, m, f));
+    r("lock prefix", Mnemonic::Add, |a| {
+        a.lock().add(qword_ptr(rsi), rax)
+    });
+    r("lock prefix", Mnemonic::Inc, |a| {
+        a.lock().inc(dword_ptr(rsi))
+    });
+    r("xchg with memory", Mnemonic::Xchg, |a| {
+        a.xchg(qword_ptr(rsi), rax)
+    });
+    r("fs segment", Mnemonic::Mov, |a| {
+        a.mov(rax, qword_ptr(0x30).fs())
+    });
+    r("x87", Mnemonic::Fld, |a| a.fld(dword_ptr(rsi)));
+    r("x87", Mnemonic::Fstp, |a| a.fstp(qword_ptr(rsi)));
+    r("mmx register", Mnemonic::Paddb, |a| a.paddb(mm0, mm1));
+    r("mmx register", Mnemonic::Movq, |a| {
+        a.movq(mm2, qword_ptr(rsi))
+    });
+    r("no test", Mnemonic::Bswap, |a| a.bswap(rax));
+    r("no test", Mnemonic::Cmpxchg, |a| {
+        a.cmpxchg(qword_ptr(rsi), rcx)
+    });
+    r("no test", Mnemonic::Rdtsc, |a| a.rdtsc());
+    // 16-bit pushes and pops move the stack by 2: no compiler here emits them.
+    r("operand size", Mnemonic::Push, |a| a.push(ax));
+    r("operand size", Mnemonic::Pop, |a| a.pop(cx));
+    let cases: Vec<Case> = list
+        .iter()
+        .map(|&(why, m, f)| {
+            case(format!("{why}: {m:?}"), move |a, _| {
+                a.nop()?;
+                f(a)?;
+                a.ret()
+            })
+        })
+        .collect();
+    let built = assemble(&cases, &l);
+    let mut wrong = Vec::new();
+    for (b, (why, m, _)) in built.iter().zip(&list) {
+        match lower(b) {
+            Ok(_) => wrong.push(format!("{}: lowered", b.name)),
+            Err(r) => {
+                if (r.why, r.mnemonic, r.at) != (*why, *m, at(b, *m)) {
+                    wrong.push(format!("{}: refused as {r:x?}", b.name));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- Builtin calls.
+
+thread_local! {
+    /// Where the test builtin redirects to (0: nowhere), and the stack pointer it leaves.
+    static REDIRECT: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+    /// How often it ran, and the return address it was called from.
+    static CALLS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// A builtin, as winapi's are: called with the runtime's return marker pushed, which it
+/// pops; arguments in rcx and rdx, the result in rax.
+fn builtin(ctx: &mut Context) -> Cont {
+    assert_eq!(ctx.pop64(), runtime::RETURN_FROM_X86_ADDR32 as u64);
+    let r = &mut ctx.cpu64.regs;
+    r.rax = r.rcx.wrapping_mul(3).wrapping_add(r.rdx);
+    CALLS.set((CALLS.get().0 + 1, ctx.cpu.regs.eip_context));
+    let (to, stack) = REDIRECT.get();
+    if to != 0 {
+        // What an exception's handler or a longjmp does.
+        ctx.redirect = to;
+        ctx.cpu64.regs.rsp = stack;
+    }
+    Cont(Context::return_from_x86, 0)
+}
+
+/// The C entry tc writes for a builtin of a module without a layout.
+extern "C-unwind" fn tcb_edge(st: *mut u8, next: u32) -> u32 {
+    unsafe { tcir_long::builtin_shim(st, next, builtin) }
+}
+
+const BUILTIN_AT: u32 = 0x7ff0_1000;
+
+/// Lowered with every `call` through memory hinted as the builtin at `BUILTIN_AT`, direct
+/// calls of the case's `int3` (an import thunk's stand-in) as the builtin by symbol, and
+/// other direct calls as calls of the case's own function.
+fn lower_with_builtins(b: &Built) -> Func {
+    let own: HashSet<u32> = b.blocks.iter().map(|(pc, _)| *pc).collect();
+    let thunk = b
+        .instrs
+        .iter()
+        .find(|i| i.mnemonic() == Mnemonic::Int3)
+        .map(|i| i.ip32());
+    let hinted: HashSet<u32> = b
+        .instrs
+        .iter()
+        .filter(|i| i.mnemonic() == Mnemonic::Call && i.op0_kind() == iced_x86::OpKind::Memory)
+        .map(|i| i.ip32())
+        .collect();
+    let direct = |t: u32| {
+        if Some(t) == thunk {
+            Target::Builtin(Callee::Builtin("tcb_edge".into()))
+        } else if own.contains(&t) {
+            Target::Func {
+                owner: b.start,
+                pc: t,
+            }
+        } else {
+            Target::Dispatch
+        }
+    };
+    let env = Env {
+        direct: &direct,
+        hinted: &|ip| {
+            hinted
+                .contains(&ip)
+                .then_some(Callee::BuiltinAt(BUILTIN_AT))
+        },
+        siblings: &HashSet::new(),
+    };
+    lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
+}
+
+fn builtin_cases() -> Vec<Case> {
+    vec![
+        // A builtin called in the middle of a block, twice: the block goes on after each.
+        case("hinted builtin calls", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.mov(ecx, 5)?;
+            a.mov(edx, 7)?;
+            a.call(qword_ptr(rsi))?;
+            a.mov(rbx, rax)?;
+            a.mov(ecx, 100)?;
+            a.call(qword_ptr(rsi + 8))?;
+            a.add(rax, rbx)?;
+            a.ret()
+        }),
+        // The builtin by symbol, behind a direct call.
+        case("a builtin by symbol", |a, _| {
+            let mut thunk = a.create_label();
+            a.mov(ecx, 11)?;
+            a.mov(edx, 1)?;
+            a.call(thunk)?;
+            a.add(rax, 1000)?;
+            a.ret()?;
+            a.set_label(&mut thunk)?;
+            a.int3()
+        }),
+        // A builtin two calls down that may redirect to the last block here.
+        case("a redirect from a builtin", |a, l| {
+            let (mut g, mut h) = (a.create_label(), a.create_label());
+            a.mov(rsi, l.data + 0x100)?;
+            a.mov(ecx, 2)?;
+            a.mov(edx, 1)?;
+            a.call(g)?;
+            a.add(rax, 1)?;
+            a.ret()?;
+            a.set_label(&mut g)?;
+            a.call(h)?;
+            a.add(rax, 0x10)?;
+            a.ret()?;
+            a.set_label(&mut h)?;
+            a.call(qword_ptr(rsi))?;
+            a.add(rax, 0x100)?;
+            a.ret()?;
+            // The handler.
+            a.mov(ebx, 77)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn builtin_calls_and_redirects() {
+    let l = lay();
+    let built = assemble(&builtin_cases(), &l);
+    let mut built = built;
+    // The first case as one block, as when tc doesn't end a block at a builtin's call: the
+    // block goes on after the call, in a further part of itself.
+    built[0] = Built {
+        name: built[0].name.clone(),
+        start: built[0].start,
+        whole: built[0].whole,
+        bytes: built[0].bytes.clone(),
+        instrs: built[0].instrs.clone(),
+        blocks: vec![(built[0].start, built[0].instrs.clone())],
+        undef: built[0].undef,
+    };
+    let funcs: Vec<Func> = built.iter().map(lower_with_builtins).collect();
+    // A builtin call is a call that may leave the function (EXIT_UNWIND) with what the
+    // builtin redirected to.
+    assert!(leaves(&funcs[0]).contains(&ir::EXIT_UNWIND));
+    assert_eq!(
+        funcs[0]
+            .blocks
+            .iter()
+            .map(|b| (b.label.pc, b.label.part))
+            .collect::<Vec<_>>(),
+        [
+            (built[0].start, 0),
+            (built[0].start, 1),
+            (built[0].start, 2)
+        ]
+    );
+    let refs: Vec<&Built> = built.iter().collect();
+    let (mut xl, _lib) = load(
+        &refs,
+        &funcs,
+        "edge-builtin",
+        &[("tcb_edge", tcb_edge as *const () as usize)],
+    );
+    xl.ctx.blocks = Vec::leak(vec![(BUILTIN_AT, builtin as runtime::ContFn)]);
+    let (state, mem) = inputs(&l).swap_remove(0);
+    let top = l.top;
+
+    // Twice in one block: 3*5+7 = 22, then 3*100+7 = 307; the stack is level after each.
+    REDIRECT.set((0, 0));
+    CALLS.set((0, 0));
+    let (out, after) = xl.run(built[0].start, &state, &mem);
+    assert_eq!((out.gpr[0], out.gpr[3]), (22 + 307, 22));
+    assert_eq!(out.gpr[4], top + 8);
+    let second = built[0]
+        .instrs
+        .iter()
+        .filter(|i| i.mnemonic() == Mnemonic::Call)
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        CALLS.get(),
+        (2, second.next_ip32()),
+        "calls, and the last one's return address"
+    );
+    // The return marker was written below the stack pointer and nothing else.
+    assert_eq!(after.data, mem.data);
+
+    // By symbol: 3*11+1 = 34.
+    CALLS.set((0, 0));
+    let (out, _) = xl.run(built[1].start, &state, &mem);
+    assert_eq!(out.gpr[0], 34 + 1000);
+    assert_eq!(out.gpr[4], top + 8);
+    assert_eq!(CALLS.get().0, 1);
+
+    // Without a redirect the calls return in turn: 3*2+1 = 7.
+    let (out, _) = xl.run(built[2].start, &state, &mem);
+    assert_eq!(out.gpr[0], 7 + 0x100 + 0x10 + 1);
+    assert_eq!((out.gpr[3], out.gpr[4]), (state.gpr[3], top + 8));
+
+    // With one, every caller is left at once and the handler runs with the stack the
+    // builtin set.
+    let handler = built[2].blocks.last().unwrap().0;
+    REDIRECT.set((handler, top));
+    let (out, _) = xl.run(built[2].start, &state, &mem);
+    REDIRECT.set((0, 0));
+    assert_eq!(out.gpr[0], 7, "nothing after the calls ran");
+    assert_eq!((out.gpr[3], out.gpr[4]), (77, top + 8));
+    assert_eq!(xl.ctx.depth, 0);
+    assert_eq!(xl.ctx.redirect, 0);
+
+    // The same from the symbol's entry: the redirect is where the run goes on.
+    let handler = built[2].blocks.last().unwrap().0;
+    REDIRECT.set((handler, top));
+    let (out, _) = xl.run(built[1].start, &state, &mem);
+    REDIRECT.set((0, 0));
+    assert_eq!((out.gpr[0], out.gpr[3]), (34, 77));
+}
+
+/// A call of this function's own blocks goes through its C entry; the module names it.
+#[test]
+fn a_module_lists_the_c_entries_it_calls() {
+    let l = lay();
+    let built = assemble(&builtin_cases()[2..], &l);
+    let f = lower_with_builtins(&built[0]);
+    let (ll, owners) = llvm_long::module(&[f]);
+    assert_eq!(owners.into_iter().collect::<Vec<_>>(), [built[0].start]);
+    let entry = format!("declare i32 @tcc_{:x}(ptr, i32)", built[0].start);
+    assert!(ll.contains(&entry), "{ll}");
+    assert!(ll.contains("declare i32 @tcir_long_builtin_at(ptr, i32, i32)"));
+    assert!(ll.contains("@tcir_xmm_off = external global i64"));
+    assert!(ll.contains("@tcir_long_regs_off = external global i64"));
+    assert!(ll.contains(&format!(
+        "define i64 @t_{:x}(ptr %st, ptr %mem, i32 %entry)",
+        built[0].start
+    )));
+}
+
+// ---- Split functions.
+
+/// `b` as two chunks: its blocks before block `n`, and from it.
+fn split(b: &Built, n: usize) -> (Built, Built) {
+    let cut = b.blocks[n].0;
+    let part = |name: &str, start: u32, blocks: &[(u32, Vec<Instruction>)]| Built {
+        name: format!("{} ({name})", b.name),
+        start,
+        whole: b.start,
+        bytes: b.bytes[(start - b.start) as usize..].to_vec(),
+        instrs: blocks.iter().flat_map(|(_, is)| is.clone()).collect(),
+        blocks: blocks.to_vec(),
+        undef: b.undef,
+    };
+    (
+        part("first chunk", b.start, &b.blocks[..n]),
+        part("second chunk", cut, &b.blocks[n..]),
+    )
+}
+
+/// A function tc split in two (TC_MAX_FUNC_BLOCKS): jumps between the chunks leave with the
+/// address as a return does, calls go through the other chunk's C entry. The result is the
+/// unsplit function's on the processor.
+#[test]
+fn a_split_function_runs_as_the_whole_one() {
+    let l = lay();
+    let cases = vec![case("split", |a, _| {
+        let (mut b1, mut m, mut f) = (a.create_label(), a.create_label(), a.create_label());
+        a.add(rax, 1)?;
+        a.lea(rdx, qword_ptr(m))?;
+        // An indirect jump into the other chunk.
+        a.jmp(rdx)?;
+        a.set_label(&mut b1)?;
+        a.add(rax, 0x10)?;
+        // A call into the other chunk.
+        a.call(f)?;
+        a.add(rax, 0x100)?;
+        a.ret()?;
+        // The second chunk.
+        a.set_label(&mut m)?;
+        a.add(rax, 2)?;
+        // A direct jump back into the first.
+        a.jmp(b1)?;
+        a.set_label(&mut f)?;
+        a.add(rax, 0x1000)?;
+        a.ret()
+    })];
+    let built = assemble(&cases, &l);
+    let whole = &built[0];
+    assert_eq!(whole.blocks.len(), 5, "{:x?}", whole.blocks);
+    let (one, two) = split(whole, 3);
+    let pcs = |b: &Built| b.blocks.iter().map(|(pc, _)| *pc).collect::<HashSet<u32>>();
+    let lower_chunk = |me: &Built, other: &Built| {
+        let (mine, theirs) = (pcs(me), pcs(other));
+        let direct = |t: u32| {
+            if mine.contains(&t) {
+                Target::Func {
+                    owner: me.start,
+                    pc: t,
+                }
+            } else if theirs.contains(&t) {
+                Target::Func {
+                    owner: other.start,
+                    pc: t,
+                }
+            } else {
+                Target::Dispatch
+            }
+        };
+        let env = Env {
+            direct: &direct,
+            hinted: &|_| None,
+            siblings: &theirs,
+        };
+        lower_env(me, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", me.name))
+    };
+    let funcs = [lower_chunk(&one, &two), lower_chunk(&two, &one)];
+    assert_eq!(funcs[0].siblings.len(), 2);
+    // The second chunk's jump to the first's block leaves as a return to it does.
+    let jump = &funcs[1].blocks[0].term;
+    assert_eq!(
+        *jump,
+        Term::Jump(ir_long::To::Out(ir::EXIT_RET, one.blocks[1].0)),
+    );
+    let (ll, owners) = llvm_long::module(&funcs);
+    assert_eq!(owners.into_iter().collect::<Vec<_>>(), [two.start]);
+    let lib = compile(&ll, "edge-split", &[]);
+    let with = [(&one, lib.sym(one.start)), (&two, lib.sym(two.start))];
+    let mut xl = Xl::new(&l, &with);
+    let ins = inputs(&l);
+    let host = host_runs(&built, &ins);
+    for ((state, mem), want) in ins.iter().zip(&host[0]) {
+        let got = xl.run(whole.start, state, mem);
+        assert_eq!(got.0.gpr, want.0.gpr);
+        assert_eq!(got.0.flags & !whole.undef, want.0.flags & !whole.undef);
+        assert_eq!(got.1, want.1);
+        assert_eq!(got.0.gpr[0], state.gpr[0].wrapping_add(0x1113));
+    }
+}
+
+// ---- cpuid.
+
+/// cpuid is the runtime's (`Context::cpuid64`, which Rust mode calls): the same registers.
+#[test]
+fn cpuid_is_the_runtimes() {
+    let l = lay();
+    let cases: Vec<Case> = [0u32, 1, 7, 0x8000_0000, 0x8000_0001]
+        .into_iter()
+        .map(|leaf| {
+            case(format!("cpuid {leaf:#x}"), move |a, _| {
+                a.mov(eax, leaf)?;
+                a.xor(ecx, ecx)?;
+                a.cpuid()?;
+                a.ret()
+            })
+        })
+        .collect();
+    let built = assemble(&cases, &l);
+    let (mut xl, _lib) = translate(&built, "edge-cpuid", &|_| {});
+    let (state, mem) = inputs(&l).swap_remove(0);
+    for (b, leaf) in built.iter().zip([0u32, 1, 7, 0x8000_0000, 0x8000_0001]) {
+        let (out, _) = xl.run(b.start, &state, &mem);
+        let r = &mut xl.ctx.cpu64.regs;
+        (r.rax, r.rcx) = (leaf as u64, 0);
+        xl.ctx.cpuid64();
+        let r = &xl.ctx.cpu64.regs;
+        assert_eq!(
+            [out.gpr[0], out.gpr[3], out.gpr[1], out.gpr[2]],
+            [r.rax, r.rbx, r.rcx, r.rdx],
+            "{}",
+            b.name
+        );
+    }
+    // Leaf 0 is "GenuineIntel", as the runtime says it.
+    let (out, _) = xl.run(built[0].start, &state, &mem);
+    assert_eq!(
+        [out.gpr[3], out.gpr[2], out.gpr[1]],
+        [0x756e_6547, 0x4965_6e69, 0x6c65_746e]
+    );
+}
+
+// ---- The mutation sample.
+
+/// Cases the mutants below each change the result of.
+fn sample() -> Vec<Case> {
+    vec![
+        case("integer arithmetic", |a, _| {
+            a.add(rax, rcx)?;
+            a.sub(rdx, r8)?;
+            a.and(r9, r10)?;
+            a.xor(r11, rbx)?;
+            a.or(rsi, rdi)?;
+            a.ret()
+        }),
+        case("flags of an add", |a, _| {
+            a.add(r14, r15)?;
+            a.ret()
+        }),
+        case("flags of a subtraction", |a, _| {
+            a.sub(r14d, r15d)?;
+            a.ret()
+        }),
+        case("a carry chain", |a, _| {
+            a.add(rax, rcx)?;
+            a.adc(rdx, r8)?;
+            a.sbb(r9, r10)?;
+            a.ret()
+        }),
+        case("shifts", |a, _| {
+            a.shl(rax, 3)?;
+            a.shr(rcx, 5)?;
+            a.sar(rdx, 7)?;
+            a.rol(r8, 9)?;
+            a.ret()
+        }),
+        case("compare, set and move", |a, _| {
+            a.cmp(r14, r15)?;
+            a.setb(al)?;
+            a.setl(cl)?;
+            a.sete(dl)?;
+            a.cmovg(r8, r9)?;
+            a.cmovbe(r10, r11)?;
+            a.ret()
+        }),
+        case("extensions", |a, _| {
+            a.movsx(rax, cl)?;
+            a.movsxd(rdx, r8d)?;
+            a.movzx(r9d, r10w)?;
+            a.cdqe()?;
+            a.ret()
+        }),
+        case("stores and loads", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.mov(qword_ptr(rsi + 0x10), rax)?;
+            a.add(dword_ptr(rsi + 0x18), ecx)?;
+            a.mov(rdx, qword_ptr(rsi + 0x20))?;
+            a.mov(byte_ptr(rsi + 0x29), bl)?;
+            a.ret()
+        }),
+        case("a branch", |a, _| {
+            let mut l = a.create_label();
+            a.cmp(r14, r15)?;
+            a.jb(l)?;
+            a.mov(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut l)?;
+            a.mov(eax, 2)?;
+            a.ret()
+        }),
+        case("packed integers", |a, _| {
+            a.paddb(xmm0, xmm1)?;
+            a.psubw(xmm2, xmm3)?;
+            a.pcmpeqd(xmm4, xmm5)?;
+            a.pand(xmm6, xmm7)?;
+            a.pxor(xmm8, xmm9)?;
+            a.ret()
+        }),
+        // xmm0 with xmm7 and xmm3 with xmm4 are two different NaNs in some inputs.
+        case("floats", |a, _| {
+            a.addss(xmm0, xmm7)?;
+            a.mulsd(xmm3, xmm4)?;
+            a.minps(xmm5, xmm6)?;
+            a.sqrtsd(xmm8, xmm9)?;
+            a.ucomiss(xmm10, xmm11)?;
+            a.cvttss2si(eax, xmm12)?;
+            a.ret()
+        }),
+    ]
+}
+
+/// Deliberately wrong lowerings: each changes ops of one kind.
+fn mutants() -> Vec<(&'static str, fn(&mut Op) -> bool)> {
+    let mut list: Vec<(&'static str, fn(&mut Op) -> bool)> = Vec::new();
+    let mut m = |name, f: fn(&mut Op) -> bool| list.push((name, f));
+    fn bin(op: &mut Op, from: Bin, to: Bin) -> bool {
+        match op {
+            Op::Bin(b, ..) if *b == from => {
+                *b = to;
+                true
+            }
+            _ => false,
+        }
+    }
+    fn sym(op: &mut Op, from: &str, to: &str) -> bool {
+        match op {
+            Op::Call { sym, .. } if sym == from => {
+                *sym = to.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+    fn drop_flag(op: &mut Op, f: Flag) -> bool {
+        match op {
+            Op::SetFlag(g, _) if *g == f => {
+                *op = Op::Const(ir_long::Ty::I1, 0);
+                true
+            }
+            _ => false,
+        }
+    }
+    m("add as sub", |op| bin(op, Bin::Add, Bin::Sub));
+    m("sub as add", |op| bin(op, Bin::Sub, Bin::Add));
+    m("and as or", |op| bin(op, Bin::And, Bin::Or));
+    m("xor as or", |op| bin(op, Bin::Xor, Bin::Or));
+    m("shl as lshr", |op| bin(op, Bin::Shl, Bin::Lshr));
+    // (sar shifts its operand sign-extended to 128 bits, where an arithmetic and a logical
+    // shift give the same low half: the sign extension is the mutant for it.)
+    m("fmul as fadd", |op| bin(op, Bin::FMul, Bin::FAdd));
+    m("equal as not equal", |op| match op {
+        Op::Cmp(c @ Cc::Eq, ..) => {
+            *c = Cc::Ne;
+            true
+        }
+        _ => false,
+    });
+    m("sign extension as zero extension", |op| match op {
+        Op::Cast(c @ Cast::Sext, ..) => {
+            *c = Cast::Zext;
+            true
+        }
+        _ => false,
+    });
+    m("a store dropped", |op| match op {
+        Op::Store(..) => {
+            *op = Op::Const(ir_long::Ty::I1, 0);
+            true
+        }
+        _ => false,
+    });
+    m("the overflow flag not set", |op| drop_flag(op, Flag::OF));
+    m("the carry flag not set", |op| drop_flag(op, Flag::CF));
+    m("the zero flag not set", |op| drop_flag(op, Flag::ZF));
+    m("the sign flag not set", |op| drop_flag(op, Flag::SF));
+    m("the parity flag not set", |op| drop_flag(op, Flag::PF));
+    m("parity always even", |op| match op {
+        Op::Parity(v) => {
+            *op = Op::Cmp(Cc::Eq, *v, *v);
+            true
+        }
+        _ => false,
+    });
+    m("a select's arms exchanged", |op| match op {
+        Op::Select(_, a, b) => {
+            std::mem::swap(a, b);
+            true
+        }
+        _ => false,
+    });
+    m("rcx read as rdx", |op| match op {
+        Op::Reg(n @ 1) => {
+            *n = 2;
+            true
+        }
+        _ => false,
+    });
+    m("rdx written as rbx", |op| match op {
+        Op::SetReg(n @ 2, _) => {
+            *n = 3;
+            true
+        }
+        _ => false,
+    });
+    m("xmm1 read as xmm2", |op| match op {
+        Op::Xmm(n @ 1) => {
+            *n = 2;
+            true
+        }
+        _ => false,
+    });
+    m("a NaN's operands exchanged", |op| match op {
+        Op::FixNan(a, b, _) if a != b => {
+            std::mem::swap(a, b);
+            true
+        }
+        _ => false,
+    });
+    m("paddb as psubb", |op| {
+        sym(op, "tcir_long_paddb", "tcir_long_psubb")
+    });
+    m("psubw as psubsw", |op| {
+        sym(op, "tcir_long_psubw", "tcir_long_psubsw")
+    });
+    m("pcmpeqd as pcmpgtd", |op| {
+        sym(op, "tcir_long_pcmpeqd", "tcir_long_pcmpgtd")
+    });
+    m("minps as maxps", |op| {
+        sym(op, "tcir_long_minps", "tcir_long_maxps")
+    });
+    list
+}
+
+/// The sample agrees with the processor, and no mutant does: a wrong lowering of any of
+/// these kinds fails the hardware tests.
+#[test]
+fn wrong_lowerings_are_seen() {
+    check(sample(), "edge-sample");
+    let mut unseen = Vec::new();
+    for (k, (name, change)) in mutants().into_iter().enumerate() {
+        let hits = Cell::new(0);
+        let d = differences(sample(), &format!("edge-mutant{k}"), &|f| {
+            for b in &mut f.blocks {
+                for op in &mut b.ops {
+                    if change(op) {
+                        hits.set(hits.get() + 1);
+                    }
+                }
+            }
+        });
+        if hits.get() == 0 {
+            unseen.push(format!("{name}: the sample has no such op"));
+        } else if d.is_empty() {
+            unseen.push(format!("{name}: {} ops changed, no difference", hits.get()));
+        }
+    }
+    // A branch's arms exchanged.
+    let hits = Cell::new(0);
+    let d = differences(sample(), "edge-mutant-br", &|f| {
+        for b in &mut f.blocks {
+            if let Term::Br(_, t, e) = &mut b.term {
+                std::mem::swap(t, e);
+                hits.set(hits.get() + 1);
+            }
+        }
+    });
+    if hits.get() == 0 || d.is_empty() {
+        unseen.push(format!("a branch's arms exchanged: {} changed", hits.get()));
+    }
+    assert!(unseen.is_empty(), "{}", unseen.join("\n"));
+}
+
+/// The inputs the cases run from have what the checks above rely on.
+#[test]
+fn the_inputs_cover_the_edges() {
+    let ins: Vec<(State, Mem)> = inputs(&lay());
+    let nan32 = |x: u128, lane: u32| {
+        let v = (x >> (32 * lane)) as u32;
+        v & 0x7f80_0000 == 0x7f80_0000 && v & 0x007f_ffff != 0
+    };
+    let nan64 = |x: u128, lane: u32| {
+        let v = (x >> (64 * lane)) as u64;
+        v & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && v & 0x000f_ffff_ffff_ffff != 0
+    };
+    // Two different NaNs meet in xmm0/xmm7 (single) and xmm3/xmm4 (double) in some input.
+    assert!(ins.iter().any(|(s, _)| nan32(s.xmm[0], 0)
+        && nan32(s.xmm[7], 0)
+        && s.xmm[0] as u32 != s.xmm[7] as u32));
+    assert!(ins.iter().any(|(s, _)| nan64(s.xmm[3], 0)
+        && nan64(s.xmm[4], 0)
+        && s.xmm[3] as u64 != s.xmm[4] as u64));
+    // The flag-setting compare's operands: equal, below, above, and overflowing.
+    let pair = |f: fn(u64, u64) -> bool| ins.iter().any(|(s, _)| f(s.gpr[14], s.gpr[15]));
+    assert!(pair(|a, b| a == b));
+    assert!(pair(|a, b| a < b));
+    assert!(pair(|a, b| a > b && (a as i64) < (b as i64)));
+    assert!(pair(|a, b| (a as i64).checked_sub(b as i64).is_none()));
+    // Every input starts at the stack's top with the flags clear.
+    assert!(
+        ins.iter()
+            .all(|(s, _)| s.gpr[4] == lay().top && s.flags == 0)
+    );
+}

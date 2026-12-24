@@ -33,8 +33,11 @@
 
 mod chain;
 pub mod front;
+pub mod front_long;
 pub mod ir;
+pub mod ir_long;
 pub mod llvm;
+pub mod llvm_long;
 pub mod wasm;
 
 mod diffwin;
@@ -60,6 +63,14 @@ mod tests_flags;
 mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
+#[cfg(test)]
+mod tests_long_edge;
+#[cfg(test)]
+mod tests_long_flow;
+#[cfg(test)]
+mod tests_long_gen;
+#[cfg(test)]
+mod tests_long_hw;
 #[cfg(test)]
 mod tests_lowered2;
 #[cfg(test)]
