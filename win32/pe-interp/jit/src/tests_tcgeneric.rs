@@ -263,12 +263,6 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_port_in", e!(c t::tcir_port_in, _)),
         ("tcir_bcd", e!(c runtime::tcir_bcd, _, _, _, _)),
     ]);
-    macro_rules! movsd {
-        ($($f:ident)*) => { $(m.insert(stringify!($f), e!(ucu t::$f, _));)* };
-    }
-    movsd!(tcir_movsd_1 tcir_movsd_2 tcir_movsd_3 tcir_movsd_4 tcir_movsd_5 tcir_movsd_6
-           tcir_movsd_7 tcir_movsd_8 tcir_movsd_9 tcir_movsd_10 tcir_movsd_11 tcir_movsd_12
-           tcir_movsd_13 tcir_movsd_14 tcir_movsd_15 tcir_movsd_16);
     m
 }
 

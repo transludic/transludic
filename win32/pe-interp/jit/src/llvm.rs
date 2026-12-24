@@ -1628,38 +1628,6 @@ impl Lx<'_> {
         self.label(no);
     }
 
-    /// A register can carry a recurring copy size across a call. Only
-    /// try a size observed in this same register at another MOVSD in
-    /// the function. The runtime guard checks ECX again at every site.
-    fn movsd_count(&self, value: V) -> Option<u32> {
-        let ops = &self.r.blocks[self.bi].ops;
-        let k = match ops[value as usize] {
-            Op::Const(n @ 1..=16) => return Some(n),
-            Op::Param(k @ (3..=5 | 7)) => k as usize,
-            _ => return None,
-        };
-        let mut hint = None;
-        for b in &self.r.blocks {
-            for op in &b.ops {
-                if let Op::RepStr {
-                    movs: true,
-                    size: 4,
-                    seg: 3,
-                    state,
-                } = op
-                    && let Op::Const(n @ 1..=16) = b.ops[state[1] as usize]
-                    && matches!(b.ops[state[k] as usize], Op::Const(x) if x == n)
-                {
-                    if hint.is_some_and(|old| old != n) {
-                        return None;
-                    }
-                    hint = Some(n);
-                }
-            }
-        }
-        hint
-    }
-
     fn ops(&mut self, range: std::ops::Range<usize>) {
         let b = &self.r.blocks[self.bi];
         let start = range.start;
@@ -2516,39 +2484,70 @@ impl Lx<'_> {
                     seg,
                     state,
                 } => {
-                    // Back-to-back string operations often set up a byte tail.
-                    // REP leaves all slots except ECX, ESI and EDI committed.
-                    // Reuse only identical SSA values, with no intervening
-                    // effects or control flow. Faults still see the whole CPU.
-                    let previous = b.ops[start..v].iter().rev().find(|op| {
-                        !matches!(
-                            op,
-                            Op::Param(_)
-                                | Op::Const(_)
-                                | Op::LoadState(_)
-                                | Op::Bin(..)
-                                | Op::Eqz(_)
-                                | Op::Popcnt(_)
-                        )
-                    });
-                    for (j, &x) in state.iter().enumerate() {
-                        if !matches!(j, 1 | 4 | 5)
-                            && matches!(previous, Some(Op::RepStr { state: prev, .. }) if prev[j] == x)
-                        {
-                            continue;
+                    // x86-64: the instruction itself, as the original runs it, when the
+                    // direction is up and neither range runs past the guest's 4 GiB (the
+                    // host's string instruction copies element by element as the guest's
+                    // does, overlap included). Only esi, edi and ecx change, and they are
+                    // what comes back from the state after it (Fe::rep_bulk).
+                    let join = self.native_sse && (!*movs || *seg == 3);
+                    let (host, call, done) =
+                        (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
+                    if join {
+                        let [a, c, s, d, f] =
+                            [0, 1, 4, 5, P_FLAGS as usize].map(|k| self.val(state[k]));
+                        let sfx = match size {
+                            1 => "b",
+                            2 => "w",
+                            _ => "l",
+                        };
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}df = and i32 {f}, 1024\n  {me}up = icmp eq i32 {me}df, 0\n  {me}c = zext i32 {c} to i64\n  {me}len = mul i64 {me}c, {size}\n  {me}d = zext i32 {d} to i64\n  {me}de = add i64 {me}d, {me}len\n  {me}dk = icmp ule i64 {me}de, 4294967296\n  {me}k0 = and i1 {me}up, {me}dk"
+                        );
+                        let ok = if *movs {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}s = zext i32 {s} to i64\n  {me}se = add i64 {me}s, {me}len\n  {me}sk = icmp ule i64 {me}se, 4294967296\n  {me}k1 = and i1 {me}k0, {me}sk"
+                            );
+                            format!("{me}k1")
+                        } else {
+                            format!("{me}k0")
+                        };
+                        let _ = writeln!(self.body, "  br i1 {ok}, label %{host}, label %{call}");
+                        self.label(host);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}pd = getelementptr i8, ptr %mem, i64 {me}d\n  {me}l32 = trunc i64 {me}len to i32\n  {me}nd = add i32 {d}, {me}l32"
+                        );
+                        if *movs {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}ps = getelementptr i8, ptr %mem, i64 {me}s\n  {me}r = call {{ ptr, ptr, i64 }} asm sideeffect \"rep movs{sfx}\", \"={{di}},={{si}},={{cx}},0,1,2,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, ptr {me}ps, i64 {me}c)\n  {me}ns = add i32 {s}, {me}l32"
+                            );
+                            self.store_state(param_off(4), &format!("{me}ns"));
+                        } else {
+                            let (t, v) = match size {
+                                1 => ("i8", format!("{me}a8")),
+                                2 => ("i16", format!("{me}a8")),
+                                _ => ("i32", a.clone()),
+                            };
+                            if *size != 4 {
+                                let _ = writeln!(self.body, "  {me}a8 = trunc i32 {a} to {t}");
+                            }
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}r = call {{ ptr, i64 }} asm sideeffect \"rep stos{sfx}\", \"={{di}},={{cx}},0,1,{{ax}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, i64 {me}c, {t} {v})"
+                            );
                         }
+                        self.store_state(param_off(5), &format!("{me}nd"));
+                        self.store_state(param_off(1), "0");
+                        let _ = writeln!(self.body, "  br label %{done}");
+                        self.label(call);
+                    }
+                    // The helper reads the CPU, and so does a fault in it.
+                    for (j, &x) in state.iter().enumerate() {
                         let s = self.val(x);
                         self.store_state(param_off(j as u32), &s);
-                    }
-                    if *movs
-                        && *size == 4
-                        && *seg == 3
-                        && self.tc.is_some()
-                        && let Some(count) = self.movsd_count(state[1])
-                    {
-                        self.declare(format!("declare void @tcir_movsd_{count}(ptr)"));
-                        let _ = writeln!(self.body, "  call void @tcir_movsd_{count}(ptr %st)");
-                        continue;
                     }
                     let _ = if *movs {
                         writeln!(
@@ -2558,6 +2557,10 @@ impl Lx<'_> {
                     } else {
                         writeln!(self.body, "  call void @tcir_rep_stos(ptr %st, i32 {size})")
                     };
+                    if join {
+                        let _ = writeln!(self.body, "  br label %{done}");
+                        self.label(done);
+                    }
                 }
                 Op::Spin(false) => {
                     let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
@@ -3693,9 +3696,16 @@ pub fn module_tc_linked(
         .iter()
         .flat_map(|r| &r.blocks)
         .any(|b| reduce::word_mask(&b.ops).is_some());
+    // rep movs and rep stos: the host's own (Op::RepStr's lowering).
+    let reps = regions
+        .iter()
+        .flat_map(|r| &r.blocks)
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::RepStr { .. }));
     let native = (fist
         || cvt
         || masks
+        || reps
         || regions
             .iter()
             .any(|r| division::repeated_divisor(r).is_some())
