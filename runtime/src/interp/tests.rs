@@ -142,10 +142,11 @@ pub(super) static FUNCS: &[(u32, FuncFn)] = &[
 ];
 
 /// Interrupt requests are global (interrupt::MAX_DEPTH): the tests that run the interpreter take
-/// turns, so one test's request doesn't refuse another's entry.
+/// turns, so one test's request doesn't refuse another's entry. So does any other test of this
+/// crate that reads the bound (tcir.rs: `call_leaf`).
 static SERIAL: Mutex<()> = Mutex::new(());
 
-pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 pub(super) static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
@@ -605,30 +606,6 @@ fn no_hand_over_with_df_set() {
     assert_eq!(run(&mut ctx, 0x20600), DONE);
     assert_eq!(ctx.cpu.regs.esi, DATA - 1, "copied backward");
     assert_eq!(&ctx.memory[DATA + 0x10..][..4], &[1, 2, 3, 4]);
-}
-
-/// Code the program copied out of a translated function and then patched (Galaxy's non-MMX
-/// mixer): a call into it interprets the bytes at the copy instead of running the original's
-/// translation, and doesn't fail. An unpatched copy still runs the translation.
-#[test]
-fn patched_code_copy() {
-    let _serial = serial();
-    // TAIL2 (`mov edx, 9; ret`, translated as tail2) copied twice; the second copy patched to
-    // `mov edx, 5`.
-    for (dst, patch, edx) in [(0x40000u32, None, 9), (0x40100, Some(5u32), 5)] {
-        // mov eax, dst; call eax; ret
-        let mut code = vec![0xb8];
-        code.extend_from_slice(&dst.to_le_bytes());
-        code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
-        let mut ctx = context(&code);
-        ctx.memory[dst..][..TAIL2.len()].copy_from_slice(TAIL2);
-        crate::code_copy::record(dst, TAIL2.len() as u32, 0x20100);
-        if let Some(v) = patch {
-            ctx.memory.write::<u32>(dst + 1, v);
-        }
-        run_code(&mut ctx);
-        assert_eq!(ctx.cpu.regs.edx, edx, "{dst:#x}");
-    }
 }
 
 /// tzcnt: trailing zeros; the operand's width (CF set) for a 0 source; a 16-bit destination

@@ -1,5 +1,4 @@
-//! The two values of the precision control force. tc IR mode tells LLVM that it has no other
-//! (theseus-jit llvm.rs, `!range` on the load of `tcir_x87_pc_force`).
+//! The two values of the precision control force.
 
 use std::sync::atomic::Ordering;
 

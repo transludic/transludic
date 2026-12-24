@@ -447,16 +447,54 @@ pub fn get_proc_address(base: u32, name: &str) -> Option<u32> {
 }
 
 /// How many translated calls may nest as host calls (see Context::depth): THESEUS_MAX_DEPTH,
-/// else a bound that fits a browser worker's stack, else (natively) effectively none.
+/// else on the web what a worker's stack holds of the program's largest frame (`web_depth_limit`;
+/// the modules' inits have noted their frames by now), else (natively) effectively none.
 pub fn max_call_depth() -> u32 {
     if let Some(n) = host::env_var("THESEUS_MAX_DEPTH").and_then(|v| v.parse().ok()) {
         return n;
     }
     if cfg!(target_family = "wasm") {
-        200
+        web_depth_limit(runtime::interrupt::frame())
     } else {
         u32::MAX
     }
+}
+
+/// What a Safari worker's stack holds of wasm locals, less the third kept for what runs under
+/// and on top of the program's nested calls (the worker's own frames, the trampoline, winapi
+/// and the calls it makes into the page).
+///
+/// Measured, Safari 27 on an M2 (2026-12-23, issue 3001): a function that calls itself nests
+/// 1343 deep with no locals, 275 with 64, 169 with 128, 94 with 256, 55 with 441, 24 with 1024:
+/// every declared local, whatever its type and whether it is live, has a 16-byte slot of its
+/// own in the first tier's frame, about 24,500 slots in all. It is the smallest stack measured
+/// (Safari's main thread: 12 times that; Chrome's worker: 2.6 times, live values only once
+/// optimized).
+const WEB_SLOTS: u32 = 16_000;
+/// What a level of nesting costs on the web besides the callee's own locals and parameters:
+/// the forwarder it is called through and the engine's own data per frame (about 18 slots
+/// each, from the same measurement), with room for a refused call's wrapper.
+const WEB_GLUE: u32 = 60;
+/// The frame a web program is taken to have at least: its functions left in Rust mode are
+/// measured only in the finished module (web/wasm_frames.py, which knows this number too).
+pub(crate) const WEB_FRAME_MIN: u32 = 128;
+/// The bound of a web program none of whose modules measured its frames (Rust mode): the
+/// fixed one it has always had.
+const WEB_UNMEASURED: u32 = 200;
+
+/// The web's bound on nested translated calls for a program whose largest translated function
+/// has `frame` locals and parameters (runtime::interrupt::frame; 0 when no module measured
+/// any). Every direct call compares the depth with the bound and nothing else, so the frames
+/// it allows must fit the stack; a refused call returns to the trampoline, which goes on from
+/// there on an empty stack (Context::depth). Over 19 programs a bound of 30 cost at most 0.1%
+/// more instructions, and 20 cost one of them 2.6%.
+pub(crate) fn web_depth_limit(frame: u32) -> u32 {
+    if frame == 0 {
+        return WEB_UNMEASURED;
+    }
+    // (Never under 2: 0 is the interrupt request, and at 1 no call at all would nest.)
+    let level = frame.max(WEB_FRAME_MIN).saturating_add(WEB_GLUE);
+    WEB_SLOTS.checked_div(level).unwrap_or(2).max(2)
 }
 
 /// tc emits unique block addresses in sorted order. A single module already
@@ -685,6 +723,10 @@ static X64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 pub fn set_x64() {
     X64.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+#[cfg(test)]
+#[path = "program_tests_depth.rs"]
+mod tests_depth;
 
 #[cfg(test)]
 mod tests {

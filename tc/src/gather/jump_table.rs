@@ -7,6 +7,66 @@
 use super::Traverse;
 
 impl<'a> Traverse<'a> {
+    /// Whether a table's entry `target`, an address in the code, is code. As looks_like_code,
+    /// but that takes a leading zero byte for padding, and 00 /r is an instruction too, `add
+    /// r/m8, r8`, which a switch case can start with (deusex-web issue 2979). A target whose
+    /// first byte is zero is a case when that instruction is followed by one that doesn't
+    /// start with a zero byte and the bytes pass looks_like_code's other tests. Two zero
+    /// bytes (add [eax], al, and what padding and zeroed data look like) start one only when
+    /// the table's length is known, so that the entry is known to be one.
+    fn is_case(&self, target: u32, known_len: bool) -> bool {
+        if self.looks_like_code(target) {
+            return true;
+        }
+        let data = self.mem.slice_all(target);
+        if data.first() != Some(&0) || (data.get(1) == Some(&0) && !known_len) {
+            return false;
+        }
+        let first = iced_x86::Decoder::with_ip(
+            self.module.bitness(),
+            &data[..data.len().min(16)],
+            target as u64,
+            iced_x86::DecoderOptions::NONE,
+        )
+        .decode();
+        first.code() == iced_x86::Code::Add_rm8_r8
+            && data.get(first.len()).is_some_and(|&b| b != 0)
+            && self.decodes_like_code(target)
+    }
+
+    /// A table of known length: say which of its entries were not code (`skipped`: index and
+    /// value). One that is an address in the module's code may be a case, which is then left
+    /// to the interpreter: info. The others are no case (slot 0 of a table the code indexes
+    /// from 1, as MSVC's memcpy does, or a table the program fills as it runs): debug.
+    fn log_skipped(&self, table: u32, skipped: &[(usize, u32)]) {
+        let code = self.module.code_memory();
+        let (in_code, other): (Vec<_>, Vec<_>) = skipped
+            .iter()
+            .partition(|(_, target)| code.contains(target));
+        let list = |entries: &[&(usize, u32)]| {
+            let some: Vec<String> = entries
+                .iter()
+                .take(8)
+                .map(|(n, target)| format!("{n}: {target:08x}"))
+                .collect();
+            some.join(", ")
+        };
+        if !in_code.is_empty() {
+            log::info!(
+                "jump table at {table:08x}: {} entries in the code are not code, skipped ({})",
+                in_code.len(),
+                list(&in_code)
+            );
+        }
+        if !other.is_empty() {
+            log::debug!(
+                "jump table at {table:08x}: {} entries are not code addresses, skipped ({})",
+                other.len(),
+                list(&other)
+            );
+        }
+    }
+
     /// Queue the targets of a switch jump table, returning how many it had.
     ///
     /// `known_len` comes from a bounds check before the dispatch, when there
@@ -17,6 +77,7 @@ impl<'a> Traverse<'a> {
         if !self.seen_tables.insert(table) {
             return 0;
         }
+        self.note_table_start(table);
         // Entries usually run forward from the displacement, but MSVC also
         // emits tables indexed by a negative register — `sub ecx, 4; jb ...;
         // jmp [ecx*4 + table]` reaches table[-4..-1] — so look both ways.
@@ -39,6 +100,7 @@ impl<'a> Traverse<'a> {
         let mut addr = table;
         let mut count = 0;
         let mut found = 0;
+        let mut skipped = Vec::new();
         while count < limit {
             if direction < 0 {
                 let Some(prev) = addr.checked_sub(4) else {
@@ -50,9 +112,12 @@ impl<'a> Traverse<'a> {
                 break;
             }
             let target = self.mem.read::<u32>(addr);
-            let valid = code.contains(&target) && self.looks_like_code(target);
+            let valid = code.contains(&target) && self.is_case(target, known_len.is_some());
             if !valid && known_len.is_none() {
                 break;
+            }
+            if !valid {
+                skipped.push((count, target));
             }
             if valid {
                 self.table_targets.entry(table).or_default().push(target);
@@ -70,6 +135,11 @@ impl<'a> Traverse<'a> {
                 addr += 4;
             }
             count += 1;
+        }
+        // Forward only: the look backward reads whatever precedes a table that starts at
+        // `table`, mostly code.
+        if direction > 0 {
+            self.log_skipped(table, &skipped);
         }
         if found > 0 {
             // Mark the table as data so prologue scanning doesn't look inside it.
@@ -97,15 +167,19 @@ impl<'a> Traverse<'a> {
         let code = self.module.code_memory();
         let limit = known_len.unwrap_or(2048);
         let (mut addr, mut found) = (table, 0);
-        for _ in 0..limit {
+        let mut skipped = Vec::new();
+        for n in 0..limit {
             if addr as usize + 4 > self.mem.bytes.len() {
                 break;
             }
             // Sign doesn't matter: the sum is taken modulo 2^32 either way.
             let target = base.wrapping_add(self.mem.read::<u32>(addr));
-            let valid = code.contains(&target) && self.looks_like_code(target);
+            let valid = code.contains(&target) && self.is_case(target, known_len.is_some());
             if !valid && known_len.is_none() {
                 break;
+            }
+            if !valid {
+                skipped.push((n, target));
             }
             if valid {
                 self.table_targets.entry(table).or_default().push(target);
@@ -114,6 +188,7 @@ impl<'a> Traverse<'a> {
             }
             addr += 4;
         }
+        self.log_skipped(table, &skipped);
         if found > 0 {
             self.data_ranges.push(table..addr);
         }

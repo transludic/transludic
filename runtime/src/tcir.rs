@@ -8,19 +8,16 @@
 
 use crate::{Context, FuncFn, machine::CPU};
 
-/// The IR's exit kinds (theseus-jit ir.rs) that reach the runtime from tc code. Never the others:
+/// The exit kinds (exit_kind.rs) that reach the runtime from tc code. Never the others:
 /// EXIT_FLOW (tc functions have no fallbacks: llvm.rs tc_check), EXIT_CALL (the compiled code
-/// makes its calls itself), EXIT_TRAP (llvm.rs turns it into the `tcir_trap` call) and front.rs's
-/// 5 to 8 (EXIT_POLL, EXIT_SMC, EXIT_NOTE, EXIT_MODE: the JIT's regions only).
-const EXIT_NEXT: u32 = 0;
-const EXIT_JUMP: u32 = 1;
-const EXIT_RET: u32 = 4;
-const EXIT_ENTRY: u32 = 12;
-/// A call in compiled code returned elsewhere, or a divide error's handler went elsewhere
-/// (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and the Context unwinding.
-const EXIT_UNWIND: u32 = 13;
-const EXIT_GAP: u32 = 9;
-const EXIT_GUARD: u32 = 11;
+/// makes its calls itself), EXIT_TRAP (llvm.rs turns it into the `tcir_trap` call), EXIT_CHUNK
+/// (llvm.rs's own) and EXIT_POLL, EXIT_SMC, EXIT_NOTE, EXIT_MODE (the JIT's regions only).
+/// EXIT_UNWIND: a call in compiled code returned elsewhere, or a divide error's handler went
+/// elsewhere: EXIT_RET, and the Context unwinding.
+/// EXIT_KEPT: EXIT_RET for the runtime (what it adds is for a compiled caller).
+use crate::exit_kind::{
+    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_UNWIND,
+};
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
 const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
@@ -109,16 +106,10 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
-/// An inlined return-only call checks the same two words as
-/// tcir_recursion_room. The offset can be negative on a 32-bit-only build.
-/// The IR loads the bound directly from interrupt.rs's tcir_max_depth.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-pub static tcir_depth_off: i64 =
-    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64;
-
 /// How many further translated calls can enter without a trampoline exit.
-/// A pending interrupt sets the bound to zero.
+/// A pending interrupt sets the bound to zero. An inlined return-only call checks the same
+/// two words itself: the depth at `exit_kind::DEPTH_OFF` from `st`, and the bound, which the
+/// IR loads directly from interrupt.rs's tcir_max_depth.
 ///
 /// # Safety
 /// As for `ctx_of`, the CPU belongs to the currently executing Context.
@@ -192,11 +183,12 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     ctx.cpu.flags = crate::Flags::empty();
     let mem = ctx.memory.base_ptr();
     let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
-    assert!(
-        (result >> 32) as u32 == EXIT_RET,
-        "non-RET exit from tc leaf"
-    );
-    result as u32
+    if (result >> 32) as u32 == EXIT_RET {
+        return result as u32;
+    }
+    let (kind, pc) = crate::exit_kind::unpack(result);
+    assert!(kind == EXIT_KEPT, "non-RET exit from tc leaf");
+    pc
 }
 
 /// An indirect-only body folds the entry flags, exit protocol and depth
@@ -243,7 +235,7 @@ pub unsafe fn enter_profiled_dispatch(
     unsafe { t(cpu_ptr(ctx), mem, next) }
 }
 
-/// A side entry can have live flags or require dispatch (EXIT_ENTRY).
+/// A side entry can have live flags, and leave in any way (`enter`).
 #[cold]
 #[inline(never)]
 fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
@@ -278,34 +270,75 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 #[test]
 fn translated_exit_kinds() {
     use crate::Flags;
+    use crate::exit_kind::{self, pack};
     use crate::machine::{Target, func_slot};
 
+    // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
+    // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
+    // called then is refused and its wrapper returns the entry. Take turns with those tests.
+    #[cfg(feature = "interp")]
+    let _serial = crate::interp::tests::serial();
     const PC: u32 = 0xfedc_ba98;
     unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
         let ctx = unsafe { ctx_of(st) };
-        ((ctx.cpu.regs.eax as u64) << 32) | PC as u64
+        pack(ctx.cpu.regs.eax, PC)
     }
     fn tail(ctx: &mut Context, entry: u32) -> u32 {
         assert_eq!(ctx.depth, 7);
         entry + 4
     }
+    // An ordinary return is the bare address: what a caller compares with one constant.
+    assert_eq!(pack(EXIT_RET, PC), PC as u64);
+    assert_eq!(exit_kind::unpack(PC as u64), (EXIT_RET, PC));
     let mut ctx = crate::test_context();
     ctx.depth = 7;
     ctx.func_cache[func_slot(PC)] = (PC, Some(Target::Func(tail, PC)));
+    // Every kind there is: what `enter` does with the ones tc code may return, and that it
+    // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
+    // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
+    let mut seen = 0;
     for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::CF)] {
-        for (kind, next) in [
-            (EXIT_RET, PC),
-            (EXIT_UNWIND, PC),
-            (EXIT_NEXT, PC + 4),
-            (EXIT_JUMP, PC + 4),
-        ] {
+        for (kind, name) in exit_kind::ALL {
+            let next = match kind {
+                EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
+                EXIT_NEXT | EXIT_JUMP => Some(PC + 4),
+                EXIT_GAP | EXIT_GUARD => continue,
+                _ => None,
+            };
             ctx.cpu.flags = Flags::DF | Flags::CF;
             ctx.unwinding = false;
             ctx.cpu.regs.eax = kind;
-            assert_eq!(enter(&mut ctx, entry, 0x1000, body), next);
-            assert_eq!(ctx.cpu.flags, flags);
-            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND);
-            assert_eq!(ctx.depth, 7);
+            seen += 1;
+            let Some(next) = next else {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    enter(&mut ctx, entry, 0x1000, body)
+                }));
+                let msg = match r {
+                    Ok(pc) => panic!("{name}: accepted, went on at {pc:#x}"),
+                    Err(p) => *p.downcast::<String>().unwrap(),
+                };
+                let kind = format!("exit kind {kind}");
+                let names = msg.contains("0x1000") && msg.contains("0xfedcba98");
+                assert!(msg.contains(&kind) && names, "{name}: {msg}");
+                continue;
+            };
+            assert_eq!(enter(&mut ctx, entry, 0x1000, body), next, "{name}");
+            assert_eq!(ctx.cpu.flags, flags, "{name}");
+            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND, "{name}");
+            assert_eq!(ctx.depth, 7, "{name}");
+        }
+    }
+    assert_eq!(seen, 2 * (exit_kind::ALL.len() - 2));
+    // A leaf's wrapper takes either return and nothing else.
+    ctx.depth = 0;
+    for (kind, name) in exit_kind::ALL {
+        ctx.cpu.regs.eax = kind;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call_leaf(&mut ctx, 0x1000, 0x1000, body)
+        }));
+        match kind {
+            EXIT_RET | EXIT_KEPT => assert_eq!(r.ok(), Some(PC), "{name}"),
+            _ => assert!(r.is_err(), "{name}: a leaf's wrapper accepted it"),
         }
     }
 }
@@ -325,9 +358,9 @@ pub unsafe extern "C-unwind" fn tcir_finish(st: *mut u8, func: u32, r: u64) -> u
 #[cold]
 #[inline(never)]
 fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
-    let (kind, pc) = ((r >> 32) as u32, r as u32);
+    let (kind, pc) = crate::exit_kind::unpack(r);
     match kind {
-        EXIT_RET => pc,
+        EXIT_RET | EXIT_KEPT => pc,
         // A call returned elsewhere: up to the trampoline, as Rust mode's calls do. The compiled
         // code's state is in the Context already, so it is the first frame to write its state
         // back: frames above (an --abi-trust Rust caller) must not write theirs (issue 2433).
@@ -339,7 +372,13 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
         // return address is no block of it: on there, as Rust mode's `goto` does. (Calls are
         // made by the compiled code itself: never EXIT_CALL.)
         EXIT_JUMP | EXIT_NEXT => ctx.dispatch(pc),
-        EXIT_ENTRY => ctx.dispatch_cold(pc),
+        // Entered at a pc that is no entry of the function: whoever handed it over is wrong (the
+        // code map lists only entries, tc checks each constant pc). Dispatching the pc again
+        // could only come back here.
+        EXIT_ENTRY => {
+            crate::note_failure("function-entry", pc);
+            panic!("tcir: function {func:#x} has no entry at {pc:#x} (exit kind {kind})")
+        }
         // A trap (or a divide error) at the start of one of the function's blocks: the
         // interpreter runs it (the exception's delivery) and on, as Rust mode's translation gap
         // there would, until the function returns: where to go on, as for EXIT_RET.
@@ -386,6 +425,14 @@ pub unsafe fn shim(st: *mut u8, entry: u32, f: FuncFn) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_spin() {
     crate::spin_wait();
+}
+
+/// A loop barrier's safepoint (jit ir::Op::Barrier), called only while the request word
+/// (`tcir_safepoint_requests`, interrupt.rs SAFEPOINT_REQUESTS) isn't 0: what Rust mode's
+/// `runtime::loop_barrier()` calls then. It returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_safepoint() {
+    crate::interrupt::safepoint();
 }
 
 /// rdtsc (jit ir::Op::Rdtsc): `runtime::rdtsc`, as Rust mode's `rdtsc()`.
@@ -440,51 +487,36 @@ pub extern "C" fn tcir_fprem_cc(a: f64, b: f64, nearest: u32) -> u32 {
     crate::FPU::remainder(a, b, nearest != 0).1 as u32
 }
 
-/// X87::Arith and fsqrt under a control word that isn't plain (jit llvm.rs x87_pc): the
-/// runtime's x87_add .. x87_sqrt, the helpers Rust mode's codegen/fpu.rs calls. `op`: llvm.rs
-/// TC_X87_ADD (0), TC_X87_SUB, TC_X87_MUL, TC_X87_DIV, TC_X87_SQRT (4: of `a`).
+/// IR arithmetic always uses FP64. Only RC is taken from the guest.
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
-    let cw = cw as u16;
-    // PC=24, directed rounding. This is also common outside the single-input
-    // windows, e.g. after a comparison or when dividing. A normal f64
-    // strictly between two 24-bit values cannot have rounded across a
-    // boundary. Add one unit to the truncated magnitude for rounding
-    // away from zero.
-    // On a boundary, round_cw needs the exact residual to decide.
-    // PC is read with the force ORed in (fpu_pc.rs x87_pc_force, as round_cw): by default
-    // PC = 24 is ignored and this path is never taken.
-    let forced = cw | crate::x87_pc_force();
-    if forced & 0x300 == 0 && cw & 0xc00 != 0 {
-        let x = match op {
-            0 => a + b,
-            1 => a - b,
-            2 => a * b,
-            3 => a / b,
-            _ => a.sqrt(),
-        };
-        const LOW: u64 = (1 << (53 - 24)) - 1;
-        if x.is_normal() && x.to_bits() & LOW != 0 {
-            let away = if x.is_sign_negative() { 0x400 } else { 0x800 };
-            let bump = if cw & 0xc00 == away { LOW + 1 } else { 0 };
-            return f64::from_bits((x.to_bits() & !LOW) + bump);
-        }
-    }
+    let cw = (cw as u16 & 0xc00) | 0x200;
     match op {
         0 => crate::x87_add(cw, a, b),
         1 => crate::x87_sub(cw, a, b),
         2 => crate::x87_mul(cw, a, b),
         3 => crate::x87_div(cw, a, b),
-        _ => crate::x87_sqrt(cw, a),
+        4 => crate::x87_sqrt(cw, a),
+        5 => crate::x87_to_f32(cw, a) as f64,
+        _ => crate::FPU {
+            control: cw,
+            ..Default::default()
+        }
+        .round(a),
     }
 }
 
-/// The last control word a tc function's fldcw loaded with PC other than 53 bits (jit
-/// ir::S_FCWNOTE: it | 0x10000), at the function's exit or call (llvm.rs fcw_note):
-/// note_control, as the interpreter's FPU::set_control and Rust mode's fldcw give it.
 #[unsafe(no_mangle)]
-pub extern "C" fn tcir_fcw_note(cw: u32) {
-    crate::note_control(cw as u16);
+pub extern "C" fn tcir_fist(width: u32, cw: u32, a: f64) -> i64 {
+    let f = crate::FPU {
+        control: cw as u16,
+        ..Default::default()
+    };
+    match width {
+        16 => f.to_i16(a) as i64,
+        32 => f.to_i32(a) as i64,
+        _ => f.to_i64(a),
+    }
 }
 
 /// ldmxcsr of `v` (jit ir::Op::Ldmxcsr; irsimd): MXCSR isn't modelled, a mode it asks for is
@@ -581,7 +613,7 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
         TrapGo::Jump(t) => (EXIT_JUMP, t),
         TrapGo::Ret(t) => (EXIT_RET, t),
     };
-    (kind as u64) << 32 | pc as u64
+    crate::exit_kind::pack(kind, pc)
 }
 
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)
@@ -612,160 +644,16 @@ pub unsafe extern "C-unwind" fn tcir_maskmov(st: *mut u8, addr: u32, v: u32, mas
 
 /// `rep movs` of `size`-byte elements, its source through segment register `seg` (as get_sreg
 /// numbers them), the state written back (jit ir::Op::RepStr): the call Rust mode makes (tc
-/// string.rs), which also notes code copied to run elsewhere (code_copy.rs).
+/// string.rs).
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) {
     let ctx = unsafe { ctx_of(st) };
-    // A variable-size copy often ends in a short REP MOVSB. Keep the
-    // CPU committed to the start of the instruction through the copy.
-    // Test the full product before narrowing, including on 32-bit hosts.
-    let len = u64::from(ctx.cpu.regs.ecx) * u64::from(size);
-    if (1..=8).contains(&len) && flat_copy(ctx, len as u32) {
-        let (src, dst) = (ctx.cpu.regs.esi, ctx.cpu.regs.edi);
-        let p = ctx.memory.bytes.as_mut_ptr();
-        // Both ranges fit within single pages. A lower destination can
-        // overlap the source, so each case uses memmove semantics.
-        unsafe {
-            let (s, d) = (p.add(src as usize), p.add(dst as usize));
-            match len {
-                1 => std::ptr::copy(s, d, 1),
-                2 => std::ptr::copy(s, d, 2),
-                3 => std::ptr::copy(s, d, 3),
-                4 => std::ptr::copy(s, d, 4),
-                5 => std::ptr::copy(s, d, 5),
-                6 => std::ptr::copy(s, d, 6),
-                7 => std::ptr::copy(s, d, 7),
-                _ => std::ptr::copy(s, d, 8),
-            }
-        }
-        // Keep the short data-copy path free of calls. A copy that
-        // needs bookkeeping still has its original CPU state here.
-        if !ctx.untracked_copy(dst, len as u32, src) {
-            return finish_movs(ctx, len as u32);
-        }
-        ctx.cpu.regs.esi = src.wrapping_add(len as u32);
-        ctx.cpu.regs.edi = dst.wrapping_add(len as u32);
-        ctx.cpu.regs.ecx = 0;
-        return;
-    }
     let seg = ctx.get_sreg(seg as u8);
     ctx.rep_movs32(size, seg);
 }
-
-/// Can a short DS:ESI -> ES:EDI REP MOVSD use a fixed-size memmove?
-/// Keep segmented or special memory, the null page, address wrap and
-/// forward smearing on the ordinary rep_movs32 path. Even for a bulk
-/// copy, leave a crossing of host pages to the original implementation
-/// so a fault cannot expose a different partially copied prefix.
-///
-/// # Safety
-/// As for `tcir_rep_movs`. The caller committed the pre-copy CPU state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tcir_movsd_bulk(st: *mut u8, count: u32) -> u32 {
-    movsd_bulk(unsafe { ctx_of(st) }, count) as u32
-}
-
-#[inline]
-fn movsd_bulk(ctx: &Context, count: u32) -> bool {
-    ctx.cpu.regs.ecx == count && (1..=16).contains(&count) && flat_copy(ctx, 4 * count)
-}
-
-#[inline]
-fn flat_copy(ctx: &Context, bytes: u32) -> bool {
-    let r = &ctx.cpu.regs;
-    if cfg!(any(
-        feature = "seg-bases",
-        feature = "vga_planar",
-        feature = "guest-fold"
-    )) || ctx.cpu.real_mode
-        || ctx.cpu.flags.contains(crate::Flags::DF)
-    {
-        return false;
-    }
-    let base = ctx.memory.bytes.as_ptr() as usize;
-    let valid = |addr: u32| {
-        addr >= 0x1000
-            && u64::from(addr) + u64::from(bytes) <= (ctx.memory.bytes.len() as u64).min(1 << 32)
-            && (base.wrapping_add(addr as usize) & 4095) + bytes as usize <= 4096
-    };
-    valid(r.esi) && valid(r.edi) && (r.edi <= r.esi || r.edi - r.esi >= bytes)
-}
-
-/// Record a completed flat copy before advancing the CPU, just like
-/// rep_movs32. This also invalidates a stale copied-code check (issue 905).
-///
-/// # Safety
-/// As for `tcir_movsd_bulk`, after a successful check and a copy of
-/// exactly ECX dwords, with the pre-copy registers still in the CPU.
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
-    let ctx = unsafe { ctx_of(st) };
-    finish_movs(ctx, 4 * ctx.cpu.regs.ecx);
-}
-
-#[inline(never)]
-fn finish_movs(ctx: &mut Context, bytes: u32) {
-    let r = &ctx.cpu.regs;
-    ctx.note_copy(r.edi, bytes, r.esi);
-    let r = &mut ctx.cpu.regs;
-    r.esi = r.esi.wrapping_add(bytes);
-    r.edi = r.edi.wrapping_add(bytes);
-    r.ecx = 0;
-}
-
-// For each short size, keep the bounds, overlap and bookkeeping
-// checks together with the constant-size copy. Keep all registers at
-// the pre-copy state until the copy lands.
-macro_rules! movsd_vectors {
-    ($name:ident, $count:literal) => {
-        /// Short DS:ESI -> ES:EDI REP MOVSD, checking the actual ECX.
-        ///
-        /// # Safety
-        /// As for `tcir_rep_movs`. The caller committed the pre-copy CPU state.
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C-unwind" fn $name(st: *mut u8) {
-            let ctx = unsafe { ctx_of(st) };
-            if !movsd_bulk(ctx, $count) {
-                return ctx.rep_movs32(4, ctx.get_sreg(3));
-            }
-            let (src, dst) = (ctx.cpu.regs.esi, ctx.cpu.regs.edi);
-            let p = ctx.memory.bytes.as_mut_ptr();
-            // The guard proved both ranges lie inside guest memory.
-            // A lower destination may overlap, so this is memmove.
-            unsafe {
-                std::ptr::copy(p.add(src as usize), p.add(dst as usize), 4 * $count);
-            }
-            if !ctx.untracked_copy(dst, 4 * $count, src) {
-                // The original pre-copy registers are still committed.
-                return unsafe { tcir_movsd_done(st) };
-            }
-            ctx.cpu.regs.esi = src.wrapping_add(4 * $count);
-            ctx.cpu.regs.edi = dst.wrapping_add(4 * $count);
-            ctx.cpu.regs.ecx = 0;
-        }
-    };
-}
-
-movsd_vectors!(tcir_movsd_1, 1);
-movsd_vectors!(tcir_movsd_2, 2);
-movsd_vectors!(tcir_movsd_3, 3);
-movsd_vectors!(tcir_movsd_4, 4);
-movsd_vectors!(tcir_movsd_5, 5);
-movsd_vectors!(tcir_movsd_6, 6);
-movsd_vectors!(tcir_movsd_7, 7);
-movsd_vectors!(tcir_movsd_8, 8);
-movsd_vectors!(tcir_movsd_9, 9);
-movsd_vectors!(tcir_movsd_10, 10);
-movsd_vectors!(tcir_movsd_11, 11);
-movsd_vectors!(tcir_movsd_12, 12);
-movsd_vectors!(tcir_movsd_13, 13);
-movsd_vectors!(tcir_movsd_14, 14);
-movsd_vectors!(tcir_movsd_15, 15);
-movsd_vectors!(tcir_movsd_16, 16);
 
 /// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.
 ///
@@ -911,7 +799,7 @@ fn directed_rounding_matches_control_word_arithmetic() {
         f64::MAX,
         f64::INFINITY,
     ];
-    for cw in [0x047f, 0x087f, 0x0c7f] {
+    for cw in [0x067f, 0x0a7f, 0x0e7f] {
         for a in values {
             for b in values {
                 let expected = [

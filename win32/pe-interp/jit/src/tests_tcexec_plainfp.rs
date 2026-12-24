@@ -263,7 +263,6 @@ fn tc_sse_arithmetic_is_llvms() {
         &copy,
         &[(CODE, &copy)].into(),
         &|_| None,
-        false,
         &Default::default(),
     );
     let frame = (
@@ -278,7 +277,6 @@ fn tc_sse_arithmetic_is_llvms() {
             &region,
             &[(CODE, &region)].into(),
             &|_| None,
-            false,
             &Default::default(),
         );
         assert!(variant.is_none(), "{n}: an x86-64 variant");

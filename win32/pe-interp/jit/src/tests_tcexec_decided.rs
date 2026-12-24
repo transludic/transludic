@@ -36,7 +36,6 @@ fn check(shapes: &[Shape]) {
             &region,
             &[(CODE, &region)].into(),
             &|_| None,
-            false,
             &Default::default(),
         );
         if variant.is_some() != s.variant {

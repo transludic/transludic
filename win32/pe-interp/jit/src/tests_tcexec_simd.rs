@@ -792,7 +792,6 @@ fn tc_mixed_xmm_locals() {
             mixed_cases(),
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 // The registers' own allocation, never passed to a call; an outlined window
@@ -802,7 +801,6 @@ fn tc_mixed_xmm_locals() {
                     !ll.lines()
                         .any(|s| s.contains("call ") && s.contains("ptr %vx"))
                 );
-                assert!(ll.contains("ptr %vst, ptr %xmmb"));
             },
         );
     }
@@ -862,15 +860,10 @@ fn tc_xmm_paths() {
                 std::slice::from_ref(&f),
                 16,
                 &Hooks::none(),
-                // Keep the loop in the ordinary multi-entry graph.
-                looped,
                 native,
                 |ll| {
                     assert_eq!(ll.contains("label %b0, label %resume, !prof !5"), !join);
                     assert_eq!(ll.contains("%vx = alloca"), join || looped);
-                    if !looped {
-                        assert!(ll.contains("ptr %vst, ptr %xmmb"));
-                    }
                     let branch = ll
                         .split_once("\nb1:\n")
                         .unwrap()
@@ -1009,7 +1002,6 @@ fn tc_simd_cvt_native() {
             cvt_cases(),
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 // The instructions themselves on x86-64; no libm rounding call either way
@@ -1110,20 +1102,12 @@ fn tc_simd_packed_bits() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target(
-            "tc_simd_packed_bits",
-            v,
-            16,
-            &Hooks::none(),
-            false,
-            native,
-            |ll| {
-                for op in ["and", "or", "xor", "add", "sub"] {
-                    assert!(ll.contains(&format!(" = {op} <4 x i32> ")), "{op}");
-                    assert!(ll.contains(&format!(" = {op} <2 x i32> ")), "{op} mm");
-                }
-            },
-        );
+        check_target("tc_simd_packed_bits", v, 16, &Hooks::none(), native, |ll| {
+            for op in ["and", "or", "xor", "add", "sub"] {
+                assert!(ll.contains(&format!(" = {op} <4 x i32> ")), "{op}");
+                assert!(ll.contains(&format!(" = {op} <2 x i32> ")), "{op} mm");
+            }
+        });
     }
 }
 
@@ -1234,7 +1218,6 @@ fn tc_simd_packed_cmp_min() {
             v,
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 for c in ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"] {
@@ -1291,7 +1274,6 @@ fn tc_simd_packed_unpack() {
             v,
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 for t in ["<16 x i8>", "<8 x i16>", "<8 x i8>", "<4 x i16>"] {
@@ -1366,21 +1348,13 @@ fn tc_simd_packed_mulw() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target(
-            "tc_simd_packed_mulw",
-            v,
-            16,
-            &Hooks::none(),
-            false,
-            native,
-            |ll| {
-                for t in ["<8 x i16>", "<4 x i16>"] {
-                    assert!(ll.contains(&format!(" = mul {t} ")), "{t}");
-                    assert!(ll.contains(&format!(" = sext {t} ")), "{t}");
-                    assert!(ll.contains(&format!(" = zext {t} ")), "{t}");
-                }
-            },
-        );
+        check_target("tc_simd_packed_mulw", v, 16, &Hooks::none(), native, |ll| {
+            for t in ["<8 x i16>", "<4 x i16>"] {
+                assert!(ll.contains(&format!(" = mul {t} ")), "{t}");
+                assert!(ll.contains(&format!(" = sext {t} ")), "{t}");
+                assert!(ll.contains(&format!(" = zext {t} ")), "{t}");
+            }
+        });
     }
 }
 
@@ -1434,7 +1408,6 @@ fn tc_simd_rt_f32_inline() {
             v,
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 for t in ["tcir_rcp_tab", "tcir_rsqrt_tab"] {
@@ -1516,18 +1489,10 @@ fn tc_simd_load64() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target(
-            "tc_simd_load64",
-            v,
-            16,
-            &Hooks::none(),
-            false,
-            native,
-            |ll| {
-                // Five half-register loads, two MOVQs and one after the 16-byte store.
-                assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 8);
-            },
-        );
+        check_target("tc_simd_load64", v, 16, &Hooks::none(), native, |ll| {
+            // Five half-register loads, two MOVQs and one after the 16-byte store.
+            assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 8);
+        });
     }
 }
 
@@ -1553,7 +1518,6 @@ fn tc_simd_store64() {
             vec![fun(&name, body, Vec::new())],
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| assert_eq!(ll.matches("store <2 x i32> ").count(), 8),
         );

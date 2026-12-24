@@ -103,38 +103,38 @@ pub struct Exit {
 }
 
 /// Interpret on at `pc` (`at` was an ordinary instruction).
-pub const EXIT_NEXT: u32 = 0;
+pub const EXIT_NEXT: u32 = runtime::exit_kind::EXIT_NEXT;
 /// The jump at `at` goes to `pc`.
-pub const EXIT_JUMP: u32 = 1;
+pub const EXIT_JUMP: u32 = runtime::exit_kind::EXIT_JUMP;
 /// A fallback instruction changed control flow (the host keeps its Flow).
-pub const EXIT_FLOW: u32 = 2;
+pub const EXIT_FLOW: u32 = runtime::exit_kind::EXIT_FLOW;
 /// The call at `at` calls `pc`, returning to `next` (the host pushes `next`).
-pub const EXIT_CALL: u32 = 3;
+pub const EXIT_CALL: u32 = runtime::exit_kind::EXIT_CALL;
 /// The `ret` at `at` returned to `pc` (already popped).
-pub const EXIT_RET: u32 = 4;
+pub const EXIT_RET: u32 = runtime::exit_kind::EXIT_RET;
 /// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
 /// (5 to 8 are front.rs's EXIT_POLL, EXIT_SMC, EXIT_NOTE and EXIT_MODE, which the JIT's regions
 /// use; tc's kinds are numbered apart from them.)
-pub const EXIT_ENTRY: u32 = 12;
+pub const EXIT_ENTRY: u32 = runtime::exit_kind::EXIT_ENTRY;
 /// tc's flavour only: a call returned to `pc`, not its return address, or a divide error's
 /// handler goes on at `pc` (Op::DivError); out as EXIT_RET would (`pc` is where to go on), the
 /// runtime marking the unwind (runtime tcir.rs, issue 2433).
-pub const EXIT_UNWIND: u32 = 13;
+pub const EXIT_UNWIND: u32 = runtime::exit_kind::EXIT_UNWIND;
 /// tc: the instruction at `pc` starts a block of the function and the compiled code doesn't run
 /// it (a trap): the runtime runs it in the interpreter, as Rust mode's translation gap does, and
 /// goes on where that ends. (EXIT_NEXT there would dispatch straight back into the function.)
-pub const EXIT_GAP: u32 = 9;
+pub const EXIT_GAP: u32 = runtime::exit_kind::EXIT_GAP;
 /// tc: the instruction at `pc` is a trap (int3, int1, ud2, hlt, int n; a retf to another code
 /// segment), which the compiled code leaves to the runtime as Rust mode's translation gap
 /// does: the state written back, it calls `tcir_trap(st, pc)`, which does what the
 /// interpreter's step there does (the `interp-unimplemented` report and panic, or the
 /// instruction run), and leaves with the exit it returns. llvm.rs turns it into that call: the
 /// kind never reaches the runtime.
-pub const EXIT_TRAP: u32 = 10;
+pub const EXIT_TRAP: u32 = runtime::exit_kind::EXIT_TRAP;
 /// tc: the program rewrote the instruction at `pc` (front::Formed::with_checks): its code bytes
 /// aren't the ones the compiled code was made from. The runtime runs it in the interpreter, as
 /// for EXIT_GAP, and counts it (runtime ircount::guard).
-pub const EXIT_GUARD: u32 = 11;
+pub const EXIT_GUARD: u32 = runtime::exit_kind::EXIT_GUARD;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -297,6 +297,16 @@ pub enum Op {
     /// 4096th time, by a count from 0 at the function's entry that its loops share. tc only
     /// (`tcir_spin`).
     Spin(bool),
+    /// A loop barrier at the head of a loop another thread may wait on or watch (tc's
+    /// func::barrier_heads, as Rust mode's `runtime::loop_barrier()`), the head block's first
+    /// op, before any spin check: a compiler barrier, so no guest memory access is forwarded,
+    /// hoisted or sunk across it (the loop's reads and writes happen in memory each time
+    /// round), then a safepoint: one load of the runtime's request word
+    /// (`tcir_safepoint_requests`) and, when it isn't 0, a call that returns
+    /// (`tcir_safepoint`: a suspended thread waits there). It reads and writes no guest CPU
+    /// state. A pass that replaces a loop's body, or carries guest memory across its head,
+    /// declines at a block that starts with one. No value. tc only.
+    Barrier,
     /// The value: rdtsc's low 32 bits from one reading of the counter (runtime::rdtsc, as Rust
     /// mode's `rdtsc()`); `RdtscHi` takes the same reading's high 32 bits. tc only
     /// (`tcir_rdtsc`).
@@ -576,15 +586,8 @@ pub enum X87 {
     St0I64Lo,
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
-    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
-    /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
-    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
-    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
-    /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
-    /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
-    /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
-    /// 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table 4-7, x87 column).
+    /// fdivr). Leaves condition codes untouched. tc uses FP64 and the browser
+    /// JIT uses the region's X87Mode.
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
@@ -1012,10 +1015,7 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// tc only: the last control word fldcw loaded in the function whose PC isn't 53 bits, |
-/// 0x10000 (0: none), for the notice at the exit (llvm.rs `fcw_note` -> runtime note_control,
-/// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
-/// fldcw instead (front.rs EXIT_NOTE).
+/// Reserved word below the chain's return address stack.
 pub const S_FCWNOTE: u32 = 396;
 /// The return addresses of a chain's open calls (S_SP).
 pub const S_RETS: u32 = 400;
@@ -1076,7 +1076,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
+                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }

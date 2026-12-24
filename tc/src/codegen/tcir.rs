@@ -7,8 +7,6 @@
 //! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
-//! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
-//! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
 //! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
 //! it for programs that do not pass flags across normal calls and returns.
 
@@ -23,10 +21,11 @@ use super::func::{self, Func, Partition};
 use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
 /// The functions TC_IR / TC_IR_SKIP pick.
+#[derive(Default)]
 pub struct Selection {
-    all: bool,
-    list: HashSet<u32>,
-    skip: HashSet<u32>,
+    pub(super) all: bool,
+    pub(super) list: HashSet<u32>,
+    pub(super) skip: HashSet<u32>,
 }
 
 impl Selection {
@@ -142,6 +141,7 @@ pub(super) fn pe_call_flags(r: &mut ir::Region) {
 /// One module's IR functions and the report.
 #[derive(Default)]
 pub struct Ir {
+    pub depths: HashMap<u32, HashMap<u32, usize>>,
     pub regions: Vec<ir::Region>,
     /// entry, blocks, instructions
     pub lowered: Vec<(u32, usize, usize)>,
@@ -273,6 +273,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fdivp
             | Fdivr
             | Fdivrp
+            | Femms
             | Ffree
             | Fiadd
             | Ficom
@@ -597,12 +598,27 @@ pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 
 /// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
 /// front end only as the latter: the interrupt flag, the ports, and a far return's selector
-/// (ignored in a flat DOS module).
+/// (ignored in a flat DOS module). And iretd, an interrupt handler's return there (the runtime
+/// restores the flags, runtime::dos): the same translation in both, kept in Rust mode in a DOS
+/// module until IR mode's DOS support takes it (2968).
 pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
+        Pushfd
+            | Popfd
+            | Cli
+            | Sti
+            | In
+            | Out
+            | Insb
+            | Insw
+            | Insd
+            | Outsb
+            | Outsw
+            | Outsd
+            | Retf
+            | Iretd
     )
 }
 
@@ -762,7 +778,12 @@ impl CodeGen<'_> {
             // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
             // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
             // front end's are the Windows ones.
-            if let Some(i) = is.iter().find(|i| dos && dos_only(i.iced.mnemonic())) {
+            // And a far jump through memory, which the front end takes as Rust mode does in a
+            // Windows module; a DOS module's stays in Rust mode (2968).
+            let rust_only = |i: &crate::Instr| {
+                dos_only(i.iced.mnemonic()) || i.iced.code() == iced_x86::Code::Jmp_m1632
+            };
+            if let Some(i) = is.iter().find(|i| dos && rust_only(i)) {
                 return Err((
                     "dos pushfd/popfd, port I/O, cli/sti, retf",
                     Some((i.ip.to_addr(), i.iced.mnemonic())),
@@ -782,9 +803,13 @@ impl CodeGen<'_> {
                 spins.insert(b, true);
             }
         }
-        if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
-            return Err(("loop barrier", None));
-        }
+        // The loop barriers, where Rust mode has them (gen_block: none in a flat DOS module,
+        // then func::barrier_heads').
+        let barriers = if func::loop_barriers() && !dos {
+            func::barrier_heads(self.module, f, part, blocks)
+        } else {
+            HashSet::new()
+        };
         // Rust mode reads a patchable instruction's displacement and immediate from the code
         // bytes at run time (smc_offsets: a writable section's, detect_smc's patched ones); so
         // does the IR (front::Formed::with_patched).
@@ -807,6 +832,7 @@ impl CodeGen<'_> {
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
+            .with_barriers(barriers.clone())
             .with_atomics(self.atomics_on())
             .with_patched(patched)
             .with_checks(checks.clone())
@@ -839,6 +865,17 @@ impl CodeGen<'_> {
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
+        // Every barrier head got its barrier (a head that isn't the start of one of the IR's
+        // blocks would have none): else the function stays Rust.
+        let barred: HashSet<u32> = r
+            .blocks
+            .iter()
+            .filter(|b| b.ops.contains(&ir::Op::Barrier))
+            .map(|b| b.pc)
+            .collect();
+        if barred != barriers {
+            return Err(("loop barrier head", None));
+        }
         // Every site guarded: a block's last instruction (a jump, call, ret or rep string
         // instruction) has no guard in the IR, and the function stays Rust.
         let guarded = guard_addrs(&r);
@@ -947,6 +984,7 @@ impl CodeGen<'_> {
         std::fs::create_dir_all(&dir)?;
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
+        plan.depths = Some(&ir.depths);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -978,6 +1016,30 @@ impl CodeGen<'_> {
                 self.gen_ir_wrapper(f, part, false);
             }
         }
+        let kept = self.kept.as_ref();
+        plan.kept = kept.map(|k| {
+            let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
+            part.funcs.iter().map(list).collect()
+        });
+        if let Some(marks) = self.returns_flags.take() {
+            plan.return_flags(marks);
+        }
+        // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
+        // not when a player gets there.
+        let gaps = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let need = |pc: u32| {
+            if let Some(Err(e)) = kept.map(|k| k.need(part, pc)) {
+                gaps.borrow_mut().insert(e);
+            }
+        };
+        if let Some(k) = kept {
+            for r in &ir.regions {
+                let cases = r.entries.iter().map(|e| e.0).collect();
+                if let Err(e) = k.need_all(r.pc, &cases) {
+                    gaps.borrow_mut().insert(e);
+                }
+            }
+        }
         let cold = &self.cold;
         let called = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let resolve = |t: u32| -> Option<String> {
@@ -985,6 +1047,7 @@ impl CodeGen<'_> {
             if cold.contains(&o) {
                 return None;
             }
+            need(t);
             called.borrow_mut().insert(o);
             Some(format!("tcc_{o:x}"))
         };
@@ -992,8 +1055,14 @@ impl CodeGen<'_> {
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
+            llvm::handed(&ll).into_iter().for_each(need);
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
+        }
+        let gaps = gaps.into_inner();
+        if !gaps.is_empty() {
+            let list: Vec<String> = gaps.into_iter().collect();
+            anyhow::bail!("{}", list.join("\n"));
         }
         // Stale modules: functions no longer lowered, and the per-part era's part_NNN.ll.
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -1004,8 +1073,12 @@ impl CodeGen<'_> {
                 }
             }
         }
-        // A compile error with a runtime whose features IR functions would ignore.
-        self.line("runtime::ir_mode_check!();");
+        // A compile error with a runtime whose features IR functions would ignore, or whose IR
+        // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
+        self.line(format!(
+            "runtime::ir_mode_check!({});",
+            runtime::exit_kind::ABI
+        ));
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
@@ -1142,12 +1215,9 @@ pub(crate) fn modules<'a>(
     resolve: &'a dyn Fn(u32) -> Option<String>,
     plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
-    // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
-    // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
-    let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact, &plan);
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })

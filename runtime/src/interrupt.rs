@@ -5,8 +5,9 @@
 //! compares the depth with `max_depth()` on entry (see Context::depth and tc's gen_wrapper);
 //! `request` sets the bound to 0 from outside the program's thread (natively a host thread, on
 //! the web the page through shared memory), so the program's next call unwinds to the
-//! trampoline, which restores the bound and runs the handler before continuing. Code that makes
-//! no calls isn't interrupted.
+//! trampoline, which restores the bound and runs the handler before continuing. A builtin called
+//! through a pointer (Context::run_builtin) runs the handler itself and unwinds nothing. Code
+//! that makes no calls isn't interrupted.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -36,6 +37,39 @@ pub fn set_max_depth(limit: u32) {
     MAX_DEPTH.store(limit, Ordering::Relaxed);
 }
 
+/// The largest frame of the program's translated functions, in what the target's calls nest
+/// on: on the web, a function's locals and parameters. Each module's build measures its own
+/// (tc's build.rs: tcir_build.rs `frame`) and its init notes it here; 0 while no module did
+/// (Rust mode, and native builds, which measure none yet). winapi's program::max_call_depth
+/// turns the largest into the bound on nested calls (issue 3001: the web's fixed bound let a
+/// function with 441 locals overflow a Safari worker's stack 50 levels deep).
+static FRAME: AtomicU32 = AtomicU32::new(0);
+
+/// What a module's build measured: its `TCIR_FRAME`, a decimal number (0 for a module whose
+/// build measured none). Anything else there is a broken build: a panic, at compile time where
+/// the generated code evaluates it.
+pub const fn frame_of(measured: Option<&str>) -> u32 {
+    let Some(s) = measured else { return 0 };
+    let (s, mut n, mut i) = (s.as_bytes(), 0u32, 0);
+    assert!(!s.is_empty(), "TCIR_FRAME is empty");
+    while i < s.len() {
+        assert!(s[i].is_ascii_digit(), "TCIR_FRAME isn't a number");
+        n = n.saturating_mul(10).saturating_add((s[i] - b'0') as u32);
+        i += 1;
+    }
+    n
+}
+
+/// Generated init of a module: its largest frame (see FRAME).
+pub fn note_frame(frame: u32) {
+    FRAME.fetch_max(frame, Ordering::Relaxed);
+}
+
+/// The largest frame the modules loaded so far noted (see FRAME).
+pub fn frame() -> u32 {
+    FRAME.load(Ordering::Relaxed)
+}
+
 /// What runs on an interrupt (winapi: due timer callbacks).
 pub fn set_handler(f: fn(&mut Context)) {
     let _ = HANDLER.set(f);
@@ -63,7 +97,7 @@ pub(crate) fn take_after_return() -> bool {
 
 static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// At the trampoline: serve a pending interrupt.
+/// At the trampoline, or before a builtin (Context::run_builtin): serve a pending interrupt.
 #[inline]
 pub fn serve(ctx: &mut Context) {
     if max_depth() != 0 {
@@ -277,7 +311,9 @@ pub fn plain_lock_modules() -> Vec<&'static str> {
 
 /// Requests for threads running guest code to stop at their next safepoint (a loop head of
 /// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
-/// threads here. 0, the common case, costs each loop head one load.
+/// threads here. 0, the common case, costs each loop head one load. tc's IR loads it directly
+/// (`tcir_safepoint_requests`, jit ir::Op::Barrier), as it does `tcir_max_depth`.
+#[unsafe(export_name = "tcir_safepoint_requests")]
 pub static SAFEPOINT_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 static SAFEPOINT_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -303,7 +339,7 @@ pub fn loop_barrier() {
 
 #[cold]
 #[inline(never)]
-fn safepoint() {
+pub(crate) fn safepoint() {
     if let Some(f) = SAFEPOINT_HOOK.get() {
         f();
         crate::code_epoch::bump(crate::code_epoch::Site::Turn);
@@ -334,6 +370,41 @@ pub fn input_matched() {
 /// The frame of the first pixel match, if any.
 pub fn input_match_frame() -> Option<u64> {
     Some(INPUT_MATCH.load(Ordering::Relaxed)).filter(|&f| f != 0)
+}
+
+#[cfg(test)]
+mod frame_note_tests {
+    use super::*;
+
+    /// A module's build writes its largest frame as a decimal number; a module without one
+    /// (Rust mode) measured none.
+    #[test]
+    fn frame_of_reads_the_builds_number() {
+        assert_eq!(frame_of(Some("441")), 441);
+        assert_eq!(frame_of(Some("0")), 0);
+        assert_eq!(frame_of(None), 0);
+        assert_eq!(frame_of(Some("99999999999999999999")), u32::MAX);
+    }
+
+    /// Anything but a number there is a broken build, never "none measured".
+    #[test]
+    fn frame_of_refuses_what_isnt_a_number() {
+        for bad in ["", "12x", " 12", "-1"] {
+            let r = std::panic::catch_unwind(|| frame_of(Some(bad)));
+            assert!(r.is_err(), "{bad:?}");
+        }
+    }
+
+    /// The program's frame is the largest any of its modules noted, whatever their order.
+    /// (Process-wide: nothing else in these tests notes a frame.)
+    #[test]
+    fn the_largest_module_frame_stands() {
+        note_frame(153);
+        note_frame(441);
+        note_frame(0);
+        note_frame(80);
+        assert_eq!(frame(), 441);
+    }
 }
 
 #[cfg(test)]

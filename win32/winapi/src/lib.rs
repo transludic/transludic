@@ -111,6 +111,8 @@ pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
+#[cfg(test)]
+mod refused_call_tests;
 pub mod region;
 #[cfg(target_os = "linux")]
 pub mod replay;

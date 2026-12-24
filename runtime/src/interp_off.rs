@@ -27,6 +27,12 @@ pub(crate) fn forced(_: &[(u32, FuncFn)], _: u32, _: FuncFn) -> bool {
     false
 }
 
+/// Code with blocks without an entry doesn't compile with such a runtime (interp.rs `dropped`).
+#[inline(always)]
+pub(crate) fn is_dropped_row(_: FuncFn) -> bool {
+    false
+}
+
 pub fn set_enabled(_: bool) {}
 pub fn set_log(_: bool) {}
 pub fn set_heap_code(_: bool) {}

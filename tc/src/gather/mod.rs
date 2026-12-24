@@ -2,10 +2,19 @@
 
 mod block;
 mod constflow;
+mod continuations;
 mod coverage;
 mod ip;
 mod jump_table;
 mod report;
+mod tables;
+mod taken;
+#[cfg(test)]
+mod tests_continuations;
+#[cfg(test)]
+mod tests_jump_table;
+#[cfg(test)]
+mod tests_tables;
 mod unrolled;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -34,8 +43,8 @@ pub struct Gather {
 
 impl Gather {
     /// Returns the blocks, the report, the jump tables' targets, the addresses that must be
-    /// function entries (see Traverse::promote_immediates), and the indirect calls/jumps
-    /// constflow resolved.
+    /// function entries (see Traverse::promote_immediates), the indirect calls/jumps
+    /// constflow resolved, and the blocks whose address is taken (taken.rs).
     pub fn run(
         self,
         state: &mut State,
@@ -45,9 +54,33 @@ impl Gather {
         HashMap<u32, Vec<u32>>,
         Vec<u32>,
         HashMap<u32, u32>,
+        Vec<u32>,
     ) {
         let mut traverse = Traverse::new(state, &self);
-        traverse.run();
+        traverse.discover();
+        // Code that runs into a jump table ends there (tables.rs): when a block was decoded
+        // through a table's start, discovery runs again knowing where the tables start.
+        let mut pass = 1;
+        while let Some(stops) = traverse.tables_to_stop_at() {
+            pass += 1;
+            traverse = Traverse::new(state, &self);
+            if pass > tables::PASSES {
+                log::warn!(
+                    "jump tables: not settled after {} passes, code is not ended at them",
+                    tables::PASSES
+                );
+                traverse.discover();
+                break;
+            }
+            log::info!(
+                "jump tables: pass {pass}, code ends at {} table starts",
+                stops.len()
+            );
+            traverse.stops = stops;
+            traverse.discover();
+        }
+        traverse.report_coverage();
+        let taken = traverse.taken();
         let entries = std::mem::take(&mut traverse.imm_entries);
         let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
@@ -65,7 +98,7 @@ impl Gather {
             }
         }
         let blocks = traverse.blocks.into_iter().collect();
-        (blocks, report, jump_targets, entries, resolved)
+        (blocks, report, jump_targets, entries, resolved, taken)
     }
 }
 
@@ -160,10 +193,17 @@ struct Traverse<'a> {
     table_refs: Vec<(u32, bool)>,
     /// Indirect call/jump address -> the code address constflow found it reaches.
     resolved_indirect: HashMap<u32, u32>,
+    /// Addresses found written down as values, not reached by a direct branch (taken.rs).
+    taken: taken::Taken,
+    /// Where this pass found a jump table to start, where it may not decode (the starts an
+    /// earlier pass found), and which of those ended a block or refused a start (tables.rs).
+    table_starts: HashSet<u32>,
+    stops: HashSet<u32>,
+    stops_used: HashSet<u32>,
 }
 
 impl<'a> Traverse<'a> {
-    fn new(state: &'a mut State, gather: &'a Gather) -> Traverse<'a> {
+    fn new(state: &'a State, gather: &'a Gather) -> Traverse<'a> {
         Traverse {
             gather,
             module: &state.module,
@@ -183,10 +223,15 @@ impl<'a> Traverse<'a> {
             imm_entries: Vec::new(),
             table_refs: Vec::new(),
             resolved_indirect: HashMap::new(),
+            taken: Default::default(),
+            table_starts: HashSet::new(),
+            stops: HashSet::new(),
+            stops_used: HashSet::new(),
         }
     }
 
-    fn run(&mut self) {
+    /// Find the blocks: one pass of discovery.
+    fn discover(&mut self) {
         if let Module::Windows(module) = self.module {
             for import in &module.imports {
                 if import.module {
@@ -271,10 +316,7 @@ impl<'a> Traverse<'a> {
         if self.gather.scan_immediates && !self.module.segment_addressed() {
             self.promote_immediates();
         }
-
-        self.report_coverage();
-
-        self.generate_report();
+        self.split_at_continuations();
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`
@@ -300,6 +342,9 @@ impl<'a> Traverse<'a> {
             .filter(|&a| self.promote(a, false))
             .collect();
         let tables = self.recover_tables();
+        // A word of a table of code pointers is reached through the table whether or not it
+        // starts a function of its own.
+        tables.iter().for_each(|&a| self.taken.name(a));
         promoted.extend(tables.into_iter().filter(|&a| self.promote(a, true)));
         self.drain();
         // Code addresses that flow through registers and memory to a call, an argument or a
@@ -312,6 +357,7 @@ impl<'a> Traverse<'a> {
         flow.evidence.sort_unstable();
         flow.evidence.dedup();
         let n = flow.evidence.len();
+        flow.evidence.iter().for_each(|&a| self.taken.name(a));
         let before = promoted.len();
         promoted.extend(flow.evidence.into_iter().filter(|&a| self.promote(a, true)));
         log::info!(
@@ -471,6 +517,9 @@ impl<'a> Traverse<'a> {
             let Some(addr) = self.queue.pop_candidate(&self.blocks) else {
                 break;
             };
+            if self.stop_at(addr) {
+                continue;
+            }
             // Never split an existing block based on a mere scan hit; direct
             // control flow that reaches the address will do that instead. The exception is
             // a hit right after alignment padding: a function placed after one that ends in
@@ -489,6 +538,11 @@ impl<'a> Traverse<'a> {
 
     fn process(&mut self, ip: IP) {
         let addr = ip.to_addr();
+        if self.stop_at(addr) {
+            // A jump table starts here (tables.rs).
+            self.queue.invalid.insert(addr);
+            return;
+        }
 
         // If this ip is contained within an existing block, it means it is a
         // jmp within some other code.
@@ -570,11 +624,17 @@ impl<'a> Traverse<'a> {
     /// Cheap validation for scanned code address candidates: the bytes must
     /// decode as plausible instructions.
     fn looks_like_code(&self, addr: u32) -> bool {
+        // A leading zero byte is padding, or zeroed data.
+        self.mem.bytes.get(addr as usize) != Some(&0) && self.decodes_like_code(addr)
+    }
+
+    /// looks_like_code's other tests: not text, and decodes as instructions.
+    fn decodes_like_code(&self, addr: u32) -> bool {
         if !self.module.code_memory().contains(&addr) {
             return false;
         }
         let data = self.mem.slice_all(addr);
-        if data.len() < 2 || data[0] == 0 {
+        if data.len() < 2 {
             return false;
         }
         let len = data.len().min(64);
@@ -636,11 +696,12 @@ impl<'a> Traverse<'a> {
                 let value =
                     u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
                 if code.contains(&value) {
-                    found.push(value);
+                    found.push((mapping.addr + ofs as u32, value));
                 }
             }
         }
-        for value in found {
+        for (at, value) in found {
+            self.taken.store(at, value);
             self.queue.add_candidate(value);
         }
     }
@@ -656,6 +717,8 @@ impl<'a> Traverse<'a> {
             for i in 0..data.len() - 2 {
                 if data[i] == 0x55 && data[i + 1] == 0x8b && data[i + 2] == 0xec {
                     let addr = gap.start + i as u32;
+                    // A guess that something calls it: nothing in the code branches there.
+                    self.taken.name(addr);
                     self.queue.add_candidate(addr);
                 }
             }

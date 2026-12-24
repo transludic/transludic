@@ -73,9 +73,10 @@ impl Context {
     }
 
     /// `rep movs` (element size 1, 2 or 4) in 32-bit code: one bulk copy when that is what the
-    /// element loop would do (flat addressing, forward direction, in bounds, past the null
-    /// page, and no overlap the loop would replicate: memmove semantics hold when the
-    /// destination starts at or below the source). MSVC's memcpy/memmove are built on it.
+    /// element loop would do (flat addressing, in bounds, past the null page, and no overlap
+    /// the loop would replicate: memmove semantics hold when the destination starts at or
+    /// below the source going up, at or above it going down). MSVC's memcpy/memmove are built
+    /// on it, memmove's overlapping case on the downward form.
     pub fn rep_movs32(&mut self, size: u32, segment: u16) {
         // Segment bases (nonzero only for a flat DOS program's selectors, see addr).
         let (sb, db) = (
@@ -88,31 +89,41 @@ impl Context {
         );
         // In u64: on wasm32, usize can't hold ecx * size or an end past 4 GiB.
         let n = self.cpu.regs.ecx as u64 * size as u64;
+        let down = self.cpu.flags.contains(Flags::DF);
+        // The ranges' lowest addresses: with DF set esi and edi name the last element.
+        let below = Self::below(down, n, size);
+        let (ls, ld) = (gs.wrapping_sub(below), gd.wrapping_sub(below));
         // Offsets in `bytes` (guest-fold: folded, when each range folds whole).
-        let (s, d) = (crate::fold(gs) as usize, crate::fold(gd) as usize);
+        let (s, d) = (crate::fold(ls) as usize, crate::fold(ld) as usize);
         let len = self.memory.bytes.len() as u64;
         if !self.cpu.real_mode
-            && !self.cpu.flags.contains(Flags::DF)
-            && gs >= 0x1000
-            && gd >= 0x1000
             && n <= u32::MAX as u64
-            && crate::folds_contiguous(gs, n as u32)
-            && crate::folds_contiguous(gd, n as u32)
+            && gs as u64 >= 0x1000 + below as u64
+            && gd as u64 >= 0x1000 + below as u64
+            && crate::folds_contiguous(ls, n as u32)
+            && crate::folds_contiguous(ld, n as u32)
             && s as u64 + n <= len
             && d as u64 + n <= len
-            && (d <= s || d as u64 >= s as u64 + n)
-            && !crate::vga_planar::overlaps(gs, n)
-            && !crate::vga_planar::overlaps(gd, n)
+            && if down {
+                d >= s || s as u64 >= d as u64 + n
+            } else {
+                d <= s || d as u64 >= s as u64 + n
+            }
+            && !crate::vga_planar::overlaps(ls, n)
+            && !crate::vga_planar::overlaps(ld, n)
         {
             let n = n as usize;
             self.memory.bytes.copy_within(s..s + n, d);
-            // After the bytes land: a dispatch in between would compare the old ones (issue 905).
-            self.note_copy(gd, n as u32, gs);
             if cfg!(feature = "seg-bases") {
-                crate::dos::copied(gd, n as u32);
+                crate::dos::copied(ld, n as u32);
             }
-            self.cpu.regs.esi = gs.wrapping_add(n as u32).wrapping_sub(sb);
-            self.cpu.regs.edi = gd.wrapping_add(n as u32).wrapping_sub(db);
+            let by = if down {
+                (n as u32).wrapping_neg()
+            } else {
+                n as u32
+            };
+            self.cpu.regs.esi = gs.wrapping_add(by).wrapping_sub(sb);
+            self.cpu.regs.edi = gd.wrapping_add(by).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
         }
@@ -121,9 +132,16 @@ impl Context {
             2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
             _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
         }
-        // After the bytes land, as above (issue 2939). (Real mode: no 32-bit code is copied.)
-        if !self.cpu.real_mode {
-            crate::code_copy::recheck_loop(gd, n, size, self.cpu.flags.contains(Flags::DF));
+    }
+
+    /// How far below esi or edi a `rep` of `n` bytes in `size`-byte elements reaches: with DF
+    /// set they name the last element, the highest; 0 going up (and for no elements, or more
+    /// than the bulk paths take).
+    fn below(down: bool, n: u64, size: u32) -> u32 {
+        if down && n != 0 && n <= u32::MAX as u64 {
+            n as u32 - size
+        } else {
+            0
         }
     }
 
@@ -132,14 +150,16 @@ impl Context {
         let db = crate::dos::seg_base_of(self.cpu.regs.es);
         let gd = self.cpu.regs.edi.wrapping_add(db);
         let n = self.cpu.regs.ecx as u64 * size as u64; // u64: see rep_movs32
-        let d = crate::fold(gd) as usize;
+        let down = self.cpu.flags.contains(Flags::DF);
+        let below = Self::below(down, n, size);
+        let ld = gd.wrapping_sub(below);
+        let d = crate::fold(ld) as usize;
         if !self.cpu.real_mode
-            && !self.cpu.flags.contains(Flags::DF)
-            && gd >= 0x1000
             && n <= u32::MAX as u64
-            && crate::folds_contiguous(gd, n as u32)
+            && gd as u64 >= 0x1000 + below as u64
+            && crate::folds_contiguous(ld, n as u32)
             && d as u64 + n <= self.memory.bytes.len() as u64
-            && !crate::vga_planar::overlaps(gd, n)
+            && !crate::vga_planar::overlaps(ld, n)
         {
             let n = n as usize;
             let v = self.cpu.regs.eax.to_le_bytes();
@@ -151,7 +171,12 @@ impl Context {
                     .for_each(|c| c.copy_from_slice(&v[..2])),
                 _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
             }
-            self.cpu.regs.edi = gd.wrapping_add(n as u32).wrapping_sub(db);
+            let by = if down {
+                (n as u32).wrapping_neg()
+            } else {
+                n as u32
+            };
+            self.cpu.regs.edi = gd.wrapping_add(by).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
         }
@@ -420,15 +445,12 @@ impl Context {
         {
             let (s, d, n) = (s as usize, d as usize, n as usize);
             self.memory.bytes.copy_within(s..s + n, d);
-            self.note_copy(d as u32, n as u32, s as u32);
             self.cpu64.regs.rsi += n as u64;
             self.cpu64.regs.rdi += n as u64;
             self.cpu64.regs.rcx = 0;
             return;
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.movs64(size));
-        let down = self.cpu.flags.contains(Flags::DF);
-        crate::code_copy::recheck_loop(d as u32, n, size, down);
     }
 
     /// `rep stos` counterpart of `rep_movs64` (MSVC's inlined memset is `rep stosb`).
