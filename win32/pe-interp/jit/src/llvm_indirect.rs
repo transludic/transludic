@@ -845,14 +845,13 @@ impl Lx<'_> {
 
     // A dispatch miss can observe and change the complete Context. Move
     // all private guest state to the CPU before it and reload on return.
-    pub(super) fn dispatch_state(&mut self, into: bool, tag: &str) {
+    pub(super) fn dispatch_state(&mut self, into: bool) {
         self.private_regs = !into;
         let args: Vec<_> = (0..NP as u32)
             .map(|k| self.load_state(param_off(k)))
             .collect();
         self.private_regs = into;
         self.flush_regs(&args);
-        vec_copy(&mut self.body, self.vmask, into, tag);
     }
 
     // Give LLVM a direct path from a private callback's stores to the
@@ -1045,14 +1044,14 @@ impl Lx<'_> {
         }
         let private = self.private_regs;
         if private {
-            self.dispatch_state(false, &format!("{}out", &me[1..]));
+            self.dispatch_state(false);
         }
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})"
         );
         if private {
-            self.dispatch_state(true, &format!("{}in", &me[1..]));
+            self.dispatch_state(true);
         }
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);

@@ -106,16 +106,14 @@ fn call_args<'a>(regs: &'a Regs, pc: &'a str) -> Args<'a> {
     }
 }
 
-/// What a call finds in the state of the x87, MMX and XMM values the caller holds, and what it
-/// may leave changed there: the words of `vec_mask`, and the x87 stack as a whole.
+/// Whether a call finds the caller's x87 values in the state, where it may change them, and
+/// whether it finds the MMX and XMM registers there (`vec_state::Flow::kept` says which calls
+/// don't). What it doesn't find is stored where the function is left instead: refused, or on
+/// the cold edge.
 #[derive(Clone, Copy)]
 struct Carried {
-    /// Stored before the call. A word the caller holds and that isn't here is stored where the
-    /// function is left instead, refused or on the cold edge.
-    out: u32,
-    /// Loaded after it.
-    back: u32,
     x87: bool,
+    vectors: bool,
 }
 
 /// How a call came back.
@@ -149,7 +147,7 @@ impl Lx<'_> {
     /// The x87 values and vector registers this function holds go to the state.
     fn park(&mut self, tag: &str) {
         self.spill_fpu(tag);
-        vec_copy(&mut self.body, self.vmask, false, tag);
+        self.vec_out();
     }
 
     /// The one place that decides what is carried over a call in the state. A return-only integer
@@ -157,17 +155,9 @@ impl Lx<'_> {
     /// which words are read at its entry, after the call and by the callers of this function
     /// after its return (issue 3097): all of them, both ways.
     fn carried(&self, leaf: Option<&Region>) -> Carried {
-        if self.depth.is_none() && leaf.is_some_and(|l| vec_mask(l) == 0) {
-            return Carried {
-                out: 0,
-                back: 0,
-                x87: false,
-            };
-        }
         Carried {
-            out: self.vmask,
-            back: self.vmask,
-            x87: true,
+            x87: self.depth.is_some() || leaf.is_none_or(|l| vec_mask(l) != 0),
+            vectors: !self.vec.is_some_and(|f| f.kept(self.bi)),
         }
     }
 
@@ -176,7 +166,9 @@ impl Lx<'_> {
         if c.x87 {
             self.spill_fpu(tag);
         }
-        vec_copy(&mut self.body, c.out, false, tag);
+        if c.vectors {
+            self.vec_out();
+        }
     }
 
     /// Where the function is left at a call: what `carry_out` left out.
@@ -184,12 +176,14 @@ impl Lx<'_> {
         if !c.x87 {
             self.spill_fpu(tag);
         }
-        vec_copy(&mut self.body, self.vmask & !c.out, false, tag);
+        if !c.vectors {
+            self.vec_out();
+        }
     }
 
-    /// Back from the state, in the block that goes on after a call.
+    /// Back from the state, in the block that goes on after a call. The registers come with the
+    /// edge out of it (`vec_edge`).
     fn carry_back(&mut self, c: Carried, tag: &str, to: B) {
-        vec_copy(&mut self.body, c.back, true, tag);
         if let Some(depths) = self.depths.filter(|_| c.x87) {
             let d = depths[&self.r.blocks[to as usize].pc];
             exchange(&mut self.body, d, true, tag);

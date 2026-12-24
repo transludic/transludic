@@ -397,6 +397,23 @@ fn vectors_and_x87_cross_calls() {
     l.run(DONE, finite);
 }
 
+/// Registers changed and read in parts, with the calls between bodies.
+#[test]
+fn vector_parts_cross_calls() {
+    let _serial = crate::tests_exec::serial();
+    for i in 0..48 {
+        let funs = crate::tests_tcexec_simd::vec_flow_case(i, at(1)).into();
+        let Some(mut l) = link("body_vector_parts", funs, vec![]) else {
+            return;
+        };
+        l.run(DONE, |ctx| {
+            for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
+                *x = 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978 << (k % 8) ^ k as u128;
+            }
+        });
+    }
+}
+
 /// Entered at a block in its middle: the return address of a call the trampoline made.
 #[test]
 fn entries_in_the_middle() {
