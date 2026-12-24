@@ -8,8 +8,8 @@
 //! in both. A run:
 //! - a 64-bit stub saves the callee-saved registers and the stack pointer, moves to a low
 //!   stack and far-returns to 32-bit code;
-//! - that loads DS and ES (flat), the flags (popfd) and the eight registers from the state
-//!   block and jumps to the instruction;
+//! - that loads DS and ES (flat), GS (none, or a test's descriptor: `thread_segment`), the
+//!   flags (popfd) and the eight registers from the state block and jumps to the instruction;
 //! - the instruction ends on a landing pad, written by the test wherever it can go (the next
 //!   address, a branch's target): the pad notes its own address and jumps to the tail;
 //! - the tail stores the registers and the flags, clears DF and far-returns to 64-bit code,
@@ -18,6 +18,7 @@
 //! Signals are blocked for the run: a handler would get a frame on the test's stack, in the
 //! bytes the test compares.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, Once};
 
@@ -45,6 +46,8 @@ const OUT: u32 = 64;
 const OUT_FLAGS: u32 = OUT + 32;
 const OUT_PC: u32 = OUT + 36;
 const SAVE_RSP: u8 = 120;
+/// And a segment descriptor (`thread_segment`).
+const DESC: u32 = 128;
 /// A landing pad's size.
 pub(super) const PAD: u32 = 15;
 
@@ -57,7 +60,12 @@ pub(super) struct Out {
 }
 
 /// The low memory, held by one test at a time.
-pub(super) struct Native(#[allow(dead_code)] MutexGuard<'static, ()>);
+pub(super) struct Native {
+    #[allow(dead_code)]
+    held: MutexGuard<'static, ()>,
+    /// The selector GS has while an instruction runs.
+    gs: Cell<u16>,
+}
 
 static HELD: Mutex<()> = Mutex::new(());
 static MAPPED: Once = Once::new();
@@ -87,7 +95,10 @@ pub(super) fn native() -> Native {
             "can't map {LO:#x}..{HI:#x} for 32-bit code (vm.mmap_min_addr, or the range is taken)"
         );
     });
-    let n = Native(held);
+    let n = Native {
+        held,
+        gs: Cell::new(0),
+    };
     n.stubs();
     n
 }
@@ -136,10 +147,10 @@ impl Native {
         c.extend([&le(S + OUT_FLAGS)[..], &[0xfc, 0x6a, 0x33, 0x68]].concat());
         c.extend([&le(BACK64)[..], &[0xcb]].concat());
         self.put(TAIL32, &c);
-        // mov eax, S; mov rsp, [rax+SAVE_RSP]; xor eax, eax; mov ds, eax; mov es, eax;
+        // mov eax, S; mov rsp, [rax+SAVE_RSP]; xor eax, eax; mov ds, es, gs, eax;
         // pop r15..r12, rbp, rbx; ret
         let mut c = [&[0xb8][..], &le(S), &[0x48, 0x8b, 0x60, SAVE_RSP]].concat();
-        c.extend([0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0]);
+        c.extend([0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xe8]);
         c.extend([
             0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
         ]);
@@ -159,12 +170,43 @@ impl Native {
         self.put(at, &c);
     }
 
+    /// A flat writable data segment at `base` for this thread, as Windows and Linux both give a
+    /// thread one, in GS while an instruction runs; its selector. set_thread_area (man 2) is a
+    /// 32-bit system call, which a 64-bit process makes with int 0x80.
+    pub(super) fn thread_segment(&self, base: u32) -> u16 {
+        // struct user_desc (asm/ldt.h): the GDT entry (GDT_ENTRY_TLS_MIN, the thread's own),
+        // the base, the limit in pages, and seg_32bit | limit_in_pages | useable.
+        const ENTRY: u32 = 12;
+        let desc = [ENTRY, base, 0xf_ffff, 1 | 1 << 4 | 1 << 6];
+        for (k, w) in desc.iter().enumerate() {
+            self.put(S + DESC + 4 * k as u32, &le(*w));
+        }
+        let mut eax = 243i32; // set_thread_area
+        // rbx is the compiler's: the argument goes there around the call.
+        unsafe {
+            std::arch::asm!(
+                "xchg rbx, {d}",
+                "int 0x80",
+                "xchg rbx, {d}",
+                d = inout(reg) (S + DESC) as u64 => _,
+                inout("eax") eax,
+                out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+            );
+        }
+        assert_eq!(eax, 0, "set_thread_area");
+        let sel = (ENTRY * 8 + 3) as u16;
+        self.gs.set(sel);
+        sel
+    }
+
     /// Run the instruction at `ins` from `regs` and `flags` (the arithmetic flags and DF; the
     /// rest as the process has them) until a landing pad.
     pub(super) fn run(&self, ins: u32, regs: [u32; 8], flags: u32) -> Out {
-        // mov ax, 0x2b; mov ds, eax; mov es, eax; push dword [S+IN_FLAGS]; popfd;
-        // mov eax, [S]; mov reg, [S+4k] (esp last); jmp ins
+        // mov ax, 0x2b; mov ds, eax; mov es, eax; mov ax, gs's; mov gs, eax;
+        // push dword [S+IN_FLAGS]; popfd; mov eax, [S]; mov reg, [S+4k] (esp last); jmp ins
         let mut c = vec![0x66, 0xb8, 0x2b, 0x00, 0x8e, 0xd8, 0x8e, 0xc0];
+        let gs = self.gs.get().to_le_bytes();
+        c.extend([0x66, 0xb8, gs[0], gs[1], 0x8e, 0xe8]);
         c.extend([&[0xff, 0x35][..], &le(S + IN_FLAGS), &[0x9d]].concat());
         c.extend([&[0xa1][..], &le(S)].concat());
         for (modrm, off) in [

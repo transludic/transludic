@@ -123,6 +123,43 @@ fn invalid_bytes_and_ud2_go_to_the_handler() {
     }
 }
 
+/// xgetbv is an invalid opcode while CR4.OSXSAVE is 0 (Intel SDM vol. 2D XGETBV), which cpuid
+/// shows as leaf 1's ECX bit 27 (vol. 2A CPUID, table 3-10): both here, so turning that bit on
+/// fails until xgetbv answers.
+#[test]
+fn xgetbv_is_invalid_while_cpuid_shows_no_osxsave() {
+    let _serial = serial();
+    const OSXSAVE: u32 = 1 << 27;
+    for sse in [false, true] {
+        let [_, _, ecx, _] = crate::cpuid_leaf(sse, 1);
+        assert_eq!(ecx & OSXSAVE, 0, "sse {sse}");
+    }
+    #[cfg(feature = "x64")]
+    {
+        let mut ctx = context(&[0xc3]);
+        ctx.cpu64.regs.rax = 1;
+        ctx.cpuid64();
+        assert_eq!(ctx.cpu64.regs.rcx as u32 & OSXSAVE, 0, "64-bit code");
+    }
+    // inc eax; xgetbv
+    let mut ctx = context(&[0x40, 0x0f, 0x01, 0xd0]);
+    ctx.cpu.regs.eax = 6;
+    ctx.push32(DONE);
+    let (regs, flags) = (ctx.cpu.regs.esp, ctx.cpu.flags);
+    let h = Handler::invalid_opcode(HANDLER);
+    let r = super::run(&mut ctx, CODE);
+    assert_eq!(h.seen(), [(CODE + 1, 7, regs)]);
+    assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9));
+    // And as tc IR's step: out to the handler, nothing changed.
+    (ctx.cpu.regs.eax, ctx.cpu.regs.ecx, ctx.cpu.regs.edx) = (5, 0, 7);
+    ctx.cpu.flags = flags;
+    let went = super::step::step_at(&mut ctx, CODE + 1);
+    assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+    let g = &ctx.cpu.regs;
+    assert_eq!((g.eax, g.ecx, g.edx), (5, 0, 7));
+    assert_eq!(ctx.cpu.flags, flags);
+}
+
 #[test]
 fn invalid_bytes_without_a_handler_stop_as_before() {
     let _serial = serial();
