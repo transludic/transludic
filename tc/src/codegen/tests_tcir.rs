@@ -396,7 +396,7 @@ fn ir_x87_plain() {
     cmd.current_dir(&dir)
         .args(["-O2", "-Wno-override-module", "-o", "run", "main.c"]);
     for r in &regions {
-        let ll = llvm::module_tc_linked(r, &by_pc, &|_| None, false, &plan).0;
+        let ll = llvm::module_tc_linked(r, &by_pc, &|_| None, &plan).0;
         assert_eq!(
             ll.contains("%f0 = alloca double"),
             !matches!(r.pc, 0x1300 | 0x1800 | 0x1d00),
@@ -417,7 +417,6 @@ fn ir_x87_plain() {
 typedef struct { uint32_t r[14]; double st[8]; uintptr_t top; uint16_t cc,cw; } Cpu;
 typedef uint64_t Fn(Cpu*,void*,uint32_t);
 extern Fn t_1000,t_1100,t_1200,t_1300,t_1400,t_1500,t_1600,t_1700,t_1800,t_1900,t_1a00,t_1b00,t_1c00;
-void tcir_fcw_note(uint32_t n) {}
 void tcir_spin(void) {}
 double tcir_x87(int op,int cw,double a,double b) {
     assert(op==6);

@@ -134,7 +134,6 @@ fn a_matrix_loop_that_exits_into_another_planned_loop() {
                 },
             },
             false,
-            false,
             |ll| {
                 let twice = defined_twice(ll);
                 assert!(twice.is_empty(), "defined twice: {twice:?}\n{ll}");
@@ -314,7 +313,6 @@ fn dot_then_sum(rest: Rest, between: bool) {
                     .collect()
             },
         },
-        false,
         |ll| {
             check_plans(ll);
         },
@@ -397,7 +395,6 @@ fn a_loop_of_stack_stores_that_exits_into_a_planned_loop() {
                         .collect()
                 },
             },
-            false,
             |ll| {
                 check_plans(ll);
             },
@@ -455,7 +452,6 @@ fn an_exchange_loop_whose_index_wraps() {
                     .collect()
             },
         },
-        false,
         |ll| assert!(ll.contains("!tc.exchange "), "{ll}"),
     );
 }

@@ -34,7 +34,7 @@ pub(crate) fn check<T: Copy, const N: usize>(
             prep: &|k, ctx| {
                 let ((operands, _), mode) = pick(k);
                 ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = modes[mode];
+                ctx.memory.write::<u16>(DATA + 0x1f0, modes[mode]);
                 put(&mut ctx.memory, operands);
             },
             oracle: &|_, k, c: &Out, _| {
@@ -50,7 +50,6 @@ pub(crate) fn check<T: Copy, const N: usize>(
                 )]
             },
         },
-        true,
         |_| {},
     );
 }
@@ -92,12 +91,14 @@ pub(crate) fn directed_products() {
     }
     let cases = [
         case("double by single", |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(qword_ptr(esi))?;
             a.fmul(dword_ptr(esi + 8))?;
             a.fstp(qword_ptr(edi))?;
             a.ret()
         }),
         case("windowed sum by single", |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(dword_ptr(esi + 12))?;
             a.fadd(dword_ptr(esi + 16))?;
             a.fmul(dword_ptr(esi + 8))?;
@@ -132,6 +133,7 @@ pub(crate) fn directed_quotients() {
     ];
     let cases = [false, true].map(|windowed| -> Fun {
         let body: Asm = Box::new(move |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(dword_ptr(esi))?;
             a.fdiv(dword_ptr(esi + 4))?;
             if windowed {
@@ -172,6 +174,7 @@ fn directed_sums() {
         let cases = [false, true].map(|windowed| -> Fun {
             let op = if add { "fadd" } else { "fsub" };
             let body: Asm = Box::new(move |a| {
+                a.fldcw(word_ptr(DATA + 0x1f0))?;
                 a.fld(dword_ptr(esi))?;
                 if add {
                     a.fadd(dword_ptr(esi + 4))?;
@@ -238,12 +241,14 @@ fn directed_sums_at_the_exponent_guard() {
     ];
     let cases = [
         case("a double in memory", |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(qword_ptr(esi))?;
             a.fadd(qword_ptr(esi + 8))?;
             a.fstp(qword_ptr(edi))?;
             a.ret()
         }),
         case("two registers in a window", |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(qword_ptr(esi))?;
             a.fld(qword_ptr(esi + 8))?;
             // The window starts after this store: the loads of doubles would keep it from a copy.
@@ -350,6 +355,7 @@ fn directed_products_and_quotients_near_the_bottom() {
     ];
     for (divide, rows) in [(false, &products[..]), (true, &quotients[..])] {
         let memory: Asm = Box::new(move |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(qword_ptr(esi))?;
             if divide {
                 a.fdiv(qword_ptr(esi + 8))?;
@@ -360,6 +366,7 @@ fn directed_products_and_quotients_near_the_bottom() {
             a.ret()
         });
         let window: Asm = Box::new(move |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             a.fld(qword_ptr(esi))?;
             a.fld(qword_ptr(esi + 8))?;
             // As in directed_sums_at_the_exponent_guard: the window starts after this store.

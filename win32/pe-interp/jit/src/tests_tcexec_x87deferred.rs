@@ -55,7 +55,6 @@ fn check(sign: Sign, narrow: bool, zero: bool) {
             prep: &|k, ctx| ctx.memory.write::<u64>(ctx.cpu.regs.esi, INPUT[k]),
             ..Hooks::none()
         },
-        false,
         |_| {},
     );
 }

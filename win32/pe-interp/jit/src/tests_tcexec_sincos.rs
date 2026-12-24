@@ -116,7 +116,6 @@ fn check(name: &str, body: Asm, form: Form) {
             #[cfg(not(target_arch = "x86_64"))]
             oracle: &|_, _, _, _| Vec::new(),
         },
-        true,
         |_| {},
     );
 }

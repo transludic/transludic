@@ -542,7 +542,6 @@ fn native_with(name: &str, forms: &[(Code, &[u8])], runs: usize, inp: fn(usize) 
                     prep: &prep,
                     oracle: &oracle,
                 },
-                false,
                 native_sse,
                 |_| {},
             );
@@ -876,7 +875,6 @@ fn tc_packed_words_whole() {
                 prep: &prep,
                 oracle: &|_, _, _, _| Vec::new(),
             },
-            false,
             |ll| {
                 let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
                 let code = code.join("\n");
@@ -1015,7 +1013,6 @@ fn tc_packed_words_whole_xmm() {
                 prep: &prep,
                 oracle: &|_, _, _, _| Vec::new(),
             },
-            false,
             |ll| {
                 let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
                 let code = code.join("\n");
@@ -1057,7 +1054,6 @@ fn tc_packed_low_unpack_reads_a_dword() {
             prep: &prep,
             oracle: &|_, _, _, _| Vec::new(),
         },
-        false,
         |ll| {
             let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
             let code = code.join("\n");
@@ -1133,7 +1129,6 @@ fn tc_packed_words_loop() {
             prep: &prep,
             oracle: &|_, _, _, _| Vec::new(),
         },
-        false,
         |ll| {
             for w in ["add <8 x i16>", "lshr <2 x i64>", "@llvm.sadd.sat.v4i16("] {
                 assert!(ll.contains(w), "no {w} in:\n{ll}");
@@ -1365,15 +1360,7 @@ fn whole(
         oracle: &oracle,
     };
     for (n, group) in cases.chunks(24).enumerate() {
-        check_target(
-            &format!("{name}_{n}"),
-            group,
-            runs,
-            &hooks,
-            false,
-            false,
-            |_| {},
-        );
+        check_target(&format!("{name}_{n}"), group, runs, &hooks, false, |_| {});
     }
 }
 
