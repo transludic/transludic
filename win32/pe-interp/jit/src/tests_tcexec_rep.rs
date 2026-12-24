@@ -16,13 +16,14 @@ use runtime::{Context, Flags, FuncFn};
 
 use crate::tests_exec::{Asm, case};
 use crate::tests_ir::tc_blocks;
-use crate::tests_tcexec_fns::{DATA, DATA_LEN, Hooks, STACK, check_hooked, fun};
+use crate::tests_tcexec_fns::{DATA, DATA_LEN, Fun, Hooks, STACK, check_hooked, fun};
 use crate::{front, ir};
 
 /// `Out::regs`' order.
 const EAX: usize = 0;
 const ECX: usize = 1;
 const EDX: usize = 2;
+const EBX: usize = 3;
 const ESI: usize = 4;
 const EDI: usize = 5;
 const EBP: usize = 7;
@@ -764,10 +765,22 @@ fn compare_forms() -> [Form; 12] {
     ]
 }
 
-/// A compare case: the pointers set, flags from a compare of edx, the instruction, then every
-/// kind of condition read from its flags (also what the function leaves for its caller).
-fn compare_case(form: Form, down: bool) -> (String, Asm) {
+/// What follows a repeated compare before the conditions are read: nothing (they read its
+/// flags), a compare that replaces every flag (its own are dead on the way out), or an inc,
+/// which keeps its CF and replaces the rest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Read,
+    Dead,
+    Carry,
+}
+
+/// A compare case: the pointers set, flags from a compare of edx, the instruction, `after`,
+/// then every kind of condition read from the flags (also what the function leaves for its
+/// caller).
+fn compare_case(form: Form, down: bool, after: After) -> (String, Asm) {
     let (what, size, repe, scas, rep) = form;
+    let tail = ["", ", flags dead", ", carry kept"][after as usize];
     let first = if down { 7 * size } else { 0 };
     let other = match (scas, repe) {
         (false, true) => ARRAYS[1],
@@ -775,7 +788,7 @@ fn compare_case(form: Form, down: bool) -> (String, Asm) {
         (true, true) => ARRAYS[3],
         (true, false) => ARRAYS[4],
     };
-    case(format!("{what}, df {down}"), move |a| {
+    case(format!("{what}, df {down}{tail}"), move |a| {
         a.mov(esi, (DATA + ARRAYS[0] + first) as i32)?;
         a.mov(edi, (DATA + other + first) as i32)?;
         a.cmp(edx, 0x4000_0000)?;
@@ -783,6 +796,11 @@ fn compare_case(form: Form, down: bool) -> (String, Asm) {
             a.std()?;
         }
         rep(a)?;
+        match after {
+            After::Read => {}
+            After::Dead => a.cmp(ebx, ebx)?,
+            After::Carry => a.inc(ebx)?,
+        }
         a.setb(byte_ptr(DATA + CONDS))?;
         a.setz(byte_ptr(DATA + CONDS + 1))?;
         a.sets(byte_ptr(DATA + CONDS + 2))?;
@@ -805,116 +823,173 @@ fn compare_case(form: Form, down: bool) -> (String, Asm) {
 /// model, for the compiled code and the interpreter alike. Each form must end all three ways.
 #[test]
 fn tc_rep_compare() {
-    const EDX_IN: [u32; 4] = [0x4000_0000, 0x3fff_ffff, 0xc000_0000, 0];
-    const ACC: [u32; 4] = [0, 0x80ff_7f01, 0x1234_5678, 0xffff_ffff];
     for form in compare_forms() {
-        let (what, size, repe, scas, _) = form;
-        let bits = size * 8;
-        let mask = if bits == 32 { !0 } else { (1u32 << bits) - 1 };
         for down in [false, true] {
-            let (name, body) = compare_case(form, down);
-            // Each run's memory and esi, edi (as the case sets them), ecx, eax and edx.
-            let pre: Mutex<BTreeMap<usize, (Vec<u8>, [u32; 3])>> = Mutex::new(BTreeMap::new());
-            let ends = Mutex::new([0u32; 3]);
-            let prep = |k: usize, ctx: &mut Context| {
-                let (count, at, v) = (k as u32 % 9, k as u32 / 9 % 9, k / 81);
-                let acc = ACC[v];
-                // Never 0 on `size` bytes: 1, the sign bit, -1, the largest positive value.
-                let delta = |j: u32| {
-                    [1, 1 << (bits - 1), mask, (1 << (bits - 1)) - 1][(v + j as usize) % 4]
-                };
-                let mut m: Vec<u8> = (0..DATA_LEN)
-                    .map(|n| (k as u32 * 29 + n * 13) as u8)
-                    .collect();
-                for j in 0..8 {
-                    let a = get(&m, DATA + ARRAYS[0] + j * size, size);
-                    let (near, far) = (a.wrapping_add(delta(j)), acc.wrapping_add(delta(j)));
-                    let hit = j == at;
-                    for (n, x) in [
-                        (1, if hit { near } else { a }),
-                        (2, if hit { a } else { near }),
-                        (3, if hit { far } else { acc }),
-                        (4, if hit { acc } else { far }),
-                    ] {
-                        put(&mut m, DATA + ARRAYS[n] + j * size, size, x);
-                    }
-                }
-                for (n, &x) in m.iter().enumerate() {
-                    ctx.memory.write::<u8>(DATA + n as u32, x);
-                }
-                let r = &mut ctx.cpu.regs;
-                (r.ecx, r.eax, r.edx) = (count, acc, EDX_IN[k % 4]);
-                pre.lock().unwrap().insert(k, (m, [r.ecx, r.eax, r.edx]));
-            };
-            let oracle = |_: &str, k: usize, c: &_, i: &_| {
-                let (m, [count0, acc0, edx0]) = pre.lock().unwrap()[&k].clone();
-                let first = if down { 7 * size } else { 0 };
-                let other = match (scas, repe) {
-                    (false, true) => ARRAYS[1],
-                    (false, false) => ARRAYS[2],
-                    (true, true) => ARRAYS[3],
-                    (true, false) => ARRAYS[4],
-                };
-                let (src0, dst0) = (DATA + ARRAYS[0] + first, DATA + other + first);
-                let before = sub_flags(edx0, 0x4000_0000, 4);
-                let (src, dst, count, flags, how) = compare_model(
-                    &m,
-                    (src0, dst0, count0),
-                    acc0,
-                    before,
-                    size,
-                    down,
-                    repe,
-                    scas,
-                );
-                ends.lock().unwrap()[how] += 1;
-                let mut bad = Vec::new();
-                for (who, o) in [("compiled", c), ("interp", i)] {
-                    let o: &crate::tests_tcexec_fns::Out = o;
-                    for (r, v) in [
-                        (ESI, src),
-                        (EDI, dst),
-                        (ECX, count),
-                        (EAX, acc0),
-                        (EDX, edx0),
-                    ] {
-                        if o.regs[r] != v {
-                            bad.push(format!("{who}: reg {r} {:#x}, want {v:#x}", o.regs[r]));
-                        }
-                    }
-                    if o.flags & ARITH != flags {
-                        bad.push(format!(
-                            "{who}: flags {:#x}, want {flags:#x}",
-                            o.flags & ARITH
-                        ));
-                    }
-                    let conds = &o.mem[CONDS as usize..CONDS as usize + 8];
-                    if conds != conditions(flags) {
-                        bad.push(format!("{who}: conditions {conds:?}, flags {flags:#x}"));
-                    }
-                    if o.mem[..CONDS as usize] != m[..CONDS as usize] {
-                        bad.push(format!("{who}: memory"));
-                    }
-                }
-                bad
-            };
-            let hooks = Hooks {
-                prep: &prep,
-                oracle: &oracle,
-            };
-            check_hooked(
-                "tc_rep_compare",
-                vec![fun(&name, body, vec![])],
-                9 * 9 * 4,
-                &hooks,
-            );
-            let ends = *ends.lock().unwrap();
-            assert!(
-                ends.iter().all(|&n| n >= 16),
-                "{what}, df {down}: ends {ends:?}"
-            );
+            compare_grid(form, down, After::Read, false);
         }
     }
+}
+
+/// The same grid with the instruction's flags not read after it, or only its CF: the edges out
+/// of the block then carry a part of the flags word, or none of it (a memcmp whose result is
+/// only its pointers, or an sbb after it).
+#[test]
+fn tc_rep_compare_flags_unread() {
+    for form in compare_forms() {
+        for (down, after) in [(false, After::Dead), (true, After::Carry)] {
+            compare_grid(form, down, after, false);
+        }
+    }
+    let forms = compare_forms();
+    for form in [forms[0], forms[10]] {
+        for (down, after) in [(true, After::Dead), (false, After::Carry)] {
+            compare_grid(form, down, after, false);
+        }
+    }
+}
+
+/// The counted build (TC_IR_COUNT) keeps the loop through the head's test of ecx: the same
+/// grid, and the instructions counted are the interpreter's steps.
+#[test]
+fn tc_rep_compare_counted() {
+    let forms = compare_forms();
+    for (form, down) in [
+        (forms[0], false),
+        (forms[4], true),
+        (forms[8], false),
+        (forms[9], true),
+    ] {
+        compare_grid(form, down, After::Read, true);
+    }
+}
+
+/// One form and direction of `tc_rep_compare`'s grid, in the counted build or not.
+fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
+    // Flags of every kind before the instruction: equal; borrow; negative; overflow alone.
+    const EDX_IN: [u32; 4] = [0x4000_0000, 0x3fff_ffff, 0xc000_0000, 0x8000_0001];
+    const EBX_IN: [u32; 4] = [0x7fff_ffff, 0xffff_ffff, 0, 0x1234_56fe];
+    const ACC: [u32; 4] = [0, 0x80ff_7f01, 0x1234_5678, 0xffff_ffff];
+    let (what, size, repe, scas, _) = form;
+    let bits = size * 8;
+    let mask = if bits == 32 { !0 } else { (1u32 << bits) - 1 };
+    let (name, body) = compare_case(form, down, after);
+    // Each run's memory and esi, edi (as the case sets them), ecx, eax and edx.
+    let pre: Mutex<BTreeMap<usize, (Vec<u8>, [u32; 4])>> = Mutex::new(BTreeMap::new());
+    let ends = Mutex::new([0u32; 3]);
+    let prep = |k: usize, ctx: &mut Context| {
+        let (count, at, v) = (k as u32 % 9, k as u32 / 9 % 9, k / 81);
+        let acc = ACC[v];
+        // Never 0 on `size` bytes: 1, the sign bit, -1, the largest positive value.
+        let delta =
+            |j: u32| [1, 1 << (bits - 1), mask, (1 << (bits - 1)) - 1][(v + j as usize) % 4];
+        let mut m: Vec<u8> = (0..DATA_LEN)
+            .map(|n| (k as u32 * 29 + n * 13) as u8)
+            .collect();
+        for j in 0..8 {
+            let a = get(&m, DATA + ARRAYS[0] + j * size, size);
+            let (near, far) = (a.wrapping_add(delta(j)), acc.wrapping_add(delta(j)));
+            let hit = j == at;
+            for (n, x) in [
+                (1, if hit { near } else { a }),
+                (2, if hit { a } else { near }),
+                (3, if hit { far } else { acc }),
+                (4, if hit { acc } else { far }),
+            ] {
+                put(&mut m, DATA + ARRAYS[n] + j * size, size, x);
+            }
+        }
+        for (n, &x) in m.iter().enumerate() {
+            ctx.memory.write::<u8>(DATA + n as u32, x);
+        }
+        let r = &mut ctx.cpu.regs;
+        (r.ecx, r.eax, r.edx) = (count, acc, EDX_IN[k % 4]);
+        r.ebx = EBX_IN[k / 4 % 4];
+        pre.lock()
+            .unwrap()
+            .insert(k, (m, [r.ecx, r.eax, r.edx, r.ebx]));
+    };
+    let oracle = |_: &str, k: usize, c: &_, i: &_| {
+        let (m, [count0, acc0, edx0, ebx0]) = pre.lock().unwrap()[&k].clone();
+        let first = if down { 7 * size } else { 0 };
+        let other = match (scas, repe) {
+            (false, true) => ARRAYS[1],
+            (false, false) => ARRAYS[2],
+            (true, true) => ARRAYS[3],
+            (true, false) => ARRAYS[4],
+        };
+        let (src0, dst0) = (DATA + ARRAYS[0] + first, DATA + other + first);
+        let before = sub_flags(edx0, 0x4000_0000, 4);
+        let (src, dst, count, flags, how) = compare_model(
+            &m,
+            (src0, dst0, count0),
+            acc0,
+            before,
+            size,
+            down,
+            repe,
+            scas,
+        );
+        ends.lock().unwrap()[how] += 1;
+        let (flags, ebx) = match after {
+            After::Read => (flags, ebx0),
+            After::Dead => (sub_flags(ebx0, ebx0, 4), ebx0),
+            After::Carry => {
+                // inc: the sum's ZF, SF and PF, OF from the largest positive value,
+                // and CF as the compare left it.
+                let sum = ebx0.wrapping_add(1);
+                let of = if sum == 0x8000_0000 { 0x800 } else { 0 };
+                (sub_flags(sum, 0, 4) & 0xc4 | of | flags & 1, sum)
+            }
+        };
+        let mut bad = Vec::new();
+        for (who, o) in [("compiled", c), ("interp", i)] {
+            let o: &crate::tests_tcexec_fns::Out = o;
+            for (r, v) in [
+                (ESI, src),
+                (EDI, dst),
+                (ECX, count),
+                (EAX, acc0),
+                (EDX, edx0),
+                (EBX, ebx),
+            ] {
+                if o.regs[r] != v {
+                    bad.push(format!("{who}: reg {r} {:#x}, want {v:#x}", o.regs[r]));
+                }
+            }
+            if o.flags & ARITH != flags {
+                bad.push(format!(
+                    "{who}: flags {:#x}, want {flags:#x}",
+                    o.flags & ARITH
+                ));
+            }
+            let conds = &o.mem[CONDS as usize..CONDS as usize + 8];
+            if conds != conditions(flags) {
+                bad.push(format!("{who}: conditions {conds:?}, flags {flags:#x}"));
+            }
+            if o.mem[..CONDS as usize] != m[..CONDS as usize] {
+                bad.push(format!("{who}: memory"));
+            }
+        }
+        bad
+    };
+    let hooks = Hooks {
+        prep: &prep,
+        oracle: &oracle,
+    };
+    check_hooked(
+        "tc_rep_compare",
+        vec![Fun {
+            count: counted.then_some(0),
+            ..fun(&name, body, vec![])
+        }],
+        9 * 9 * 4,
+        &hooks,
+    );
+    let ends = *ends.lock().unwrap();
+    assert!(
+        ends.iter().all(|&n| n >= 16),
+        "{what}, df {down}: ends {ends:?}"
+    );
 }
 
 /// Values worked out by hand, not by the model: memcmp and strlen as VC 7.1 inlines them, a
@@ -931,6 +1006,7 @@ fn tc_rep_compare_known() {
         (String, Asm),
         fn(&mut Context, &dyn Fn(&mut Context, u32, &[u8])),
         [u32; 4],
+        Option<u32>,
     );
     let v: Vec<Known> = vec![
         (
@@ -948,6 +1024,7 @@ fn tc_rep_compare_known() {
                 text(ctx, 0x60, b"abcdYfgh");
             },
             [DATA + 0x45, DATA + 0x65, 3, 0x85],
+            None,
         ),
         (
             // Equal throughout: the count runs out on an equal pair (0: zero, even parity).
@@ -963,6 +1040,7 @@ fn tc_rep_compare_known() {
                 text(ctx, 0x60, b"abcdXfgh");
             },
             [DATA + 0x48, DATA + 0x68, 0, 0x44],
+            None,
         ),
         (
             // strlen("hello"): six bytes scanned from a count of -1, the last one equal to al.
@@ -975,6 +1053,7 @@ fn tc_rep_compare_known() {
             }),
             |ctx, text| text(ctx, 0x40, b"hello\0xy"),
             [DATA, DATA + 0x46, 0xffff_fff9, 0x44],
+            Some(0),
         ),
         (
             // Down from the third dword, none equal to eax: the count runs out on
@@ -990,6 +1069,7 @@ fn tc_rep_compare_known() {
             }),
             |ctx, text| text(ctx, 0x40, &[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]),
             [DATA, DATA + 0x3c, 0, 0x804],
+            Some(0x8000_0000),
         ),
         (
             // A count of 0: nothing compared, the flags of 1 - 2 (borrow, negative, 0xff) stay.
@@ -1003,9 +1083,70 @@ fn tc_rep_compare_known() {
             }),
             |_, _| {},
             [DATA, DATA + 0x40, 0, 0x85],
+            Some(1),
+        ),
+        (
+            // memcmp's result as VC 7.1 makes it: the fifth pair's borrow (0x58 - 0x59) into
+            // sbb, which reads only CF: -1, with its own flags (borrow, negative, 0xff). The
+            // flags before the instruction have no borrow (8 - 1).
+            case("memcmp below, sbb", |a| {
+                a.mov(esi, (DATA + 0x40) as i32)?;
+                a.mov(edi, (DATA + 0x60) as i32)?;
+                a.mov(ecx, 8)?;
+                a.cmp(ecx, 1)?;
+                a.repe().cmpsb()?;
+                a.sbb(eax, eax)?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdXfgh");
+                text(ctx, 0x60, b"abcdYfgh");
+            },
+            [DATA + 0x45, DATA + 0x65, 3, 0x85],
+            Some(0xffff_ffff),
+        ),
+        (
+            // The other way round, 0x59 - 0x58: no borrow, sbb gives 0 (zero, even parity),
+            // though the flags before the instruction had one (8 - 9).
+            case("memcmp above, sbb", |a| {
+                a.mov(esi, (DATA + 0x40) as i32)?;
+                a.mov(edi, (DATA + 0x60) as i32)?;
+                a.mov(ecx, 8)?;
+                a.cmp(ecx, 9)?;
+                a.repe().cmpsb()?;
+                a.sbb(eax, eax)?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdYfgh");
+                text(ctx, 0x60, b"abcdXfgh");
+            },
+            [DATA + 0x45, DATA + 0x65, 3, 0x44],
+            Some(0),
+        ),
+        (
+            // DF is still set after a compare down: three equal bytes from the last one, then
+            // lodsb reads the 'X' at +0x44 and steps esi down once more.
+            case("compare down, then lodsb", |a| {
+                a.xor(eax, eax)?;
+                a.mov(esi, (DATA + 0x47) as i32)?;
+                a.mov(edi, (DATA + 0x67) as i32)?;
+                a.mov(ecx, 3)?;
+                a.std()?;
+                a.repe().cmpsb()?;
+                a.lodsb()?;
+                a.cld()?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdXfgh");
+                text(ctx, 0x60, b"abcdXfgh");
+            },
+            [DATA + 0x43, DATA + 0x64, 0, 0x44],
+            Some(0x58),
         ),
     ];
-    for ((name, body), set, [src, dst, count, flags]) in v {
+    for ((name, body), set, [src, dst, count, flags], acc) in v {
         let prep = |_: usize, ctx: &mut Context| {
             ctx.cpu.regs.esi = DATA;
             set(ctx, &text);
@@ -1018,6 +1159,9 @@ fn tc_rep_compare_known() {
                     (src, dst, count, flags),
                     "{name}"
                 );
+                if let Some(acc) = acc {
+                    assert_eq!(o.regs[EAX], acc, "{name}: eax");
+                }
             }
             Vec::new()
         };
@@ -1039,7 +1183,7 @@ fn tc_rep_compare_known() {
 /// The counted build keeps the edge through the head's test of ecx.
 #[test]
 fn tc_rep_compare_shape() {
-    let (name, body) = compare_case(compare_forms()[0], false);
+    let (name, body) = compare_case(compare_forms()[0], false, After::Read);
     crate::tests_tcexec_fns::check_ir(
         "tc_rep_compare_shape",
         vec![fun(&name, body, vec![])],
