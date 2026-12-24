@@ -372,6 +372,7 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn read_low<T: MemRead>(&self, addr: u32) -> T {
         self.check_access(addr);
+        let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
             return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
@@ -390,6 +391,7 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn write_low<T: MemWrite>(&mut self, addr: u32, val: T) {
         self.check_access(addr);
+        let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
             val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])

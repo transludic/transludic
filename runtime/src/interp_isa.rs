@@ -326,6 +326,50 @@ thread_local! {
     static LOCKED: std::cell::Cell<Option<(u32, Option<u32>)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Read `size` bytes (1, 2, or 4) from real-mode `seg:off`, wrapping at 64 KB (E8.4).
+pub(super) fn read_real_seg(ctx: &Context, seg: u16, off: u16, size: u32) -> u32 {
+    if off <= 0xffffu16.saturating_sub(size as u16 - 1) {
+        let a = crate::segofs::segofs(seg, off);
+        match size {
+            1 => ctx.memory.read::<u8>(a) as u32,
+            2 => ctx.memory.read::<u16>(a) as u32,
+            _ => ctx.memory.read::<u32>(a),
+        }
+    } else {
+        let mut buf = [0u8; 4];
+        for k in 0..size {
+            buf[k as usize] = ctx
+                .memory
+                .read::<u8>(crate::segofs::segofs(seg, off.wrapping_add(k as u16)));
+        }
+        match size {
+            1 => buf[0] as u32,
+            2 => u16::from_le_bytes([buf[0], buf[1]]) as u32,
+            _ => u32::from_le_bytes(buf),
+        }
+    }
+}
+
+/// Write `size` bytes (1, 2, or 4) to real-mode `seg:off`, wrapping at 64 KB (E8.4).
+pub(super) fn write_real_seg(ctx: &mut Context, seg: u16, off: u16, size: u32, v: u32) {
+    if off <= 0xffffu16.saturating_sub(size as u16 - 1) {
+        let a = crate::segofs::segofs(seg, off);
+        match size {
+            1 => ctx.memory.write::<u8>(a, v as u8),
+            2 => ctx.memory.write::<u16>(a, v as u16),
+            _ => ctx.memory.write::<u32>(a, v),
+        }
+    } else {
+        let buf = v.to_le_bytes();
+        for k in 0..size {
+            ctx.memory.write::<u8>(
+                crate::segofs::segofs(seg, off.wrapping_add(k as u16)),
+                buf[k as usize],
+            );
+        }
+    }
+}
+
 /// Operand `n` as an integer of up to 32 bits (zero-extended).
 pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
     match i.op_kind(n) {
@@ -334,12 +378,20 @@ pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
             if let Some((old, _)) = LOCKED.get() {
                 return old;
             }
+            let size = size_of_any(i, n);
+            if !matches!(size, 1 | 2 | 4) {
+                unimplemented(ctx, i, "operand size");
+            }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i) as u16;
+                return read_real_seg(ctx, seg, off, size);
+            }
             let a = ea_any(ctx, i);
-            match size_of_any(i, n) {
+            match size {
                 1 => ctx.memory.read::<u8>(a) as u32,
                 2 => ctx.memory.read::<u16>(a) as u32,
-                4 => ctx.memory.read::<u32>(a),
-                _ => unimplemented(ctx, i, "operand size"),
+                _ => ctx.memory.read::<u32>(a),
             }
         }
         OpKind::Immediate8 => i.immediate8() as u32,
@@ -359,12 +411,21 @@ pub fn set_any(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
                 LOCKED.set(Some((old, Some(v))));
                 return;
             }
+            let size = size_of_any(i, n);
+            if !matches!(size, 1 | 2 | 4) {
+                unimplemented(ctx, i, "operand size");
+            }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i) as u16;
+                write_real_seg(ctx, seg, off, size, v);
+                return;
+            }
             let a = ea_any(ctx, i);
-            match size_of_any(i, n) {
+            match size {
                 1 => ctx.memory.write::<u8>(a, v as u8),
                 2 => ctx.memory.write::<u16>(a, v as u16),
-                4 => ctx.memory.write::<u32>(a, v),
-                _ => unimplemented(ctx, i, "operand size"),
+                _ => ctx.memory.write::<u32>(a, v),
             }
         }
         _ => unimplemented(ctx, i, "destination kind"),
@@ -655,6 +716,11 @@ pub fn get(ctx: &Context, i: &Dec, n: u32) -> u32 {
             {
                 return old;
             }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i.instr) as u16;
+                return read_real_seg(ctx, seg, off, size as u32);
+            }
             let a = ea(ctx, i);
             match size {
                 1 => ctx.memory.read::<u8>(a) as u32,
@@ -676,6 +742,12 @@ pub fn set(ctx: &mut Context, i: &Dec, n: u32, v: u32) {
                 && let Some((old, _)) = LOCKED.get()
             {
                 LOCKED.set(Some((old, Some(v))));
+                return;
+            }
+            if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i.instr) as u16;
+                write_real_seg(ctx, seg, off, size as u32, v);
                 return;
             }
             let a = ea(ctx, i);
@@ -1436,6 +1508,7 @@ fn bit_offset(ctx: &Context, i: &Dec) -> i32 {
 /// The word of the bit string bt* addresses with a register index, and the bit in it: a word of
 /// the operand's size, the signed offset / the operand's bits away (Intel SDM vol. 2A BT: 2
 /// bytes at the effective address + 2 * (BitOffset DIV 16), or 4 at + 4 * (BitOffset DIV 32)).
+/// Under 16-bit addressing, the offset wraps at 64 KB before adding the segment base (E3.2/E8.4).
 fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     let off = bit_offset(ctx, i);
     let (words, bit) = if size_of(i, 0) == 2 {
@@ -1443,7 +1516,15 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     } else {
         ((off >> 5) * 4, off & 31)
     };
-    (ea(ctx, i).wrapping_add(words as u32), bit as u32)
+    let offset = ea_offset(ctx, i).wrapping_add(words as u32);
+    let offset = if addr16(i) { offset & 0xffff } else { offset };
+    let at = if ctx.cpu.real_mode {
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        crate::segofs::segofs(seg, 0).wrapping_add(offset)
+    } else {
+        offset.wrapping_add(segment_base(ctx, i.memory_segment()))
+    };
+    (at, bit as u32)
 }
 
 /// A locked instruction (or xchg with memory, locked by definition) on its memory operand, done
@@ -1642,16 +1723,44 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // les/lds/lfs/lgs/lss r, m16:32 (m16:16 under 66): the offset, then the selector (Intel
         // SDM vol. 2 LDS/LES/LFS/LGS/LSS). AIL/32's A32SBDG.DLL takes far pointers with les.
         Les | Lds | Lfs | Lgs | Lss => {
-            let a = ea(ctx, i);
             let wide = size_of(i, 0) == 4;
-            let off = if wide {
-                ctx.memory.read::<u32>(a)
+            let sz = if wide { 4u32 } else { 2u32 };
+            let (off, sel) = if ctx.cpu.real_mode {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let base_off = ea_offset_any(ctx, i.instr) as u16;
+                (
+                    read_real_seg(ctx, seg, base_off, sz),
+                    read_real_seg(ctx, seg, base_off.wrapping_add(sz as u16), 2) as u16,
+                )
+            } else if addr16(i) {
+                let base = segment_base(ctx, i.memory_segment());
+                let base_off = ea_offset_any(ctx, i.instr) as u16;
+                let read16 = |o: u16| -> u16 {
+                    if o == 0xffff {
+                        let lo = ctx.memory.read::<u8>(base.wrapping_add(0xffff));
+                        let hi = ctx.memory.read::<u8>(base);
+                        u16::from_le_bytes([lo, hi])
+                    } else {
+                        ctx.memory.read::<u16>(base.wrapping_add(o as u32))
+                    }
+                };
+                let off = if wide {
+                    read16(base_off) as u32 | (read16(base_off.wrapping_add(2)) as u32) << 16
+                } else {
+                    read16(base_off) as u32
+                };
+                let sel = read16(base_off.wrapping_add(sz as u16));
+                (off, sel)
             } else {
-                ctx.memory.read::<u16>(a) as u32
+                let a = ea(ctx, i);
+                let off = if wide {
+                    ctx.memory.read::<u32>(a)
+                } else {
+                    ctx.memory.read::<u16>(a) as u32
+                };
+                let sel = ctx.memory.read::<u16>(a.wrapping_add(sz));
+                (off, sel)
             };
-            let sel = ctx
-                .memory
-                .read::<u16>(a.wrapping_add(if wide { 4 } else { 2 }));
             let seg = match m {
                 Les => Register::ES,
                 Lds => Register::DS,
@@ -1973,15 +2082,14 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
     true
 }
 
-/// `ea` evaluated with `ESP` substituted by `new_esp`, without mutating `ctx.cpu.regs.esp`
-/// (used by `POP [mem]` so `POP [ESP+n]` uses post-increment ESP while remaining fault-atomic).
-pub(super) fn ea_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+/// Effective offset evaluated with `ESP` substituted by `new_esp`, without mutating `ctx`.
+pub(super) fn ea_offset_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
     if i.memory_base() != Register::ESP
         && i.memory_index() != Register::ESP
         && i.memory_base() != Register::SP
         && i.memory_index() != Register::SP
     {
-        return ea_any(ctx, i);
+        return ea_offset_any(ctx, i);
     }
     let mut regs = ctx.cpu.regs;
     regs.esp = new_esp;
@@ -1999,9 +2107,13 @@ pub(super) fn ea_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u
     if i.memory_index() != Register::None {
         a = a.wrapping_add(get_r(i.memory_index()).wrapping_mul(i.memory_index_scale()));
     }
-    if addr16(i) {
-        a &= 0xffff;
-    }
+    if addr16(i) { a & 0xffff } else { a }
+}
+
+/// `ea` evaluated with `ESP` substituted by `new_esp`, without mutating `ctx.cpu.regs.esp`
+/// (used by `POP [mem]` so `POP [ESP+n]` uses post-increment ESP while remaining fault-atomic).
+pub(super) fn ea_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+    let a = ea_offset_with_esp_any(ctx, i, new_esp);
     if ctx.cpu.real_mode {
         let seg = reg_get(ctx, i.memory_segment()) as u16;
         crate::segofs::segofs(seg, 0).wrapping_add(a)
@@ -2023,7 +2135,7 @@ fn ea_with_esp(ctx: &Context, i: &Dec, new_esp: u32) -> u32 {
 
 /// lea's address: the offset without a segment base (tc gen_addr_offset applies fs's base to
 /// lea too, but compilers never emit lea with an fs override).
-fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
+pub(super) fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_base()));
@@ -2588,6 +2700,29 @@ fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
     at.wrapping_add(segment_base(ctx, seg))
 }
 
+/// Execute `maskmovq` / `maskmovdqu`, wrapping `DI` at 16 bits (`0xFFFF -> 0x0000`) when using
+/// 16-bit addressing (`OpKind::MemorySegDI`, E8.4).
+fn do_maskmov(ctx: &mut Context, i: &Dec, v: u128, mask: u128, n: u32) {
+    if i.op0_kind() == OpKind::MemorySegDI {
+        let di = ctx.cpu.regs.edi as u16;
+        let seg = i.memory_segment();
+        let base = if ctx.cpu.real_mode {
+            crate::segofs::segofs(reg_get(ctx, seg) as u16, 0)
+        } else {
+            segment_base(ctx, seg)
+        };
+        for k in 0..n {
+            if mask >> (8 * k + 7) & 1 != 0 {
+                let off = di.wrapping_add(k as u16) as u32;
+                ctx.memory
+                    .write::<u8>(base.wrapping_add(off), (v >> (8 * k)) as u8);
+            }
+        }
+    } else {
+        let at = maskmov_at(ctx, i);
+        ctx.maskmov(at, v, mask, n);
+    }
+}
 /// The MMX forms; the XMM forms are `xmm_int`'s.
 fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
@@ -2646,8 +2781,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
         }
         Maskmovq => {
             let (v, mask) = (m64_to_u64(mget(ctx, i, 1)), m64_to_u64(mget(ctx, i, 2)));
-            let at = maskmov_at(ctx, i);
-            ctx.maskmov(at, v as u128, mask as u128, 8);
+            do_maskmov(ctx, i, v as u128, mask as u128, 8);
         }
         #[cfg(feature = "x64")]
         Maskmovdqu => {
@@ -2655,8 +2789,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 xmm_reg(ctx, i.op1_register()),
                 xmm_reg(ctx, i.op_register(2)),
             );
-            let at = maskmov_at(ctx, i);
-            ctx.maskmov(at, v, mask, 16);
+            do_maskmov(ctx, i, v, mask, 16);
         }
         #[cfg(feature = "x64")]
         Movdq2q => {

@@ -503,3 +503,94 @@ fn e82_cmpxchg_and_cmpxchg8b_mismatch_write_back() {
     assert_eq!(ctx.memory.read::<u64>(0x4010), 0x1122_3344_5566_7788);
     assert!(!ctx.cpu.flags.contains(Flags::ZF));
 }
+
+// ---- E8.3: Wrapping ESP on push32 / pop32 / ret32.
+
+#[test]
+fn e83_wrapping_esp_does_not_overflow_panic() {
+    let mut ctx = fresh_ctx();
+    // ESP = 0x0000_0000 -> push32 wraps ESP to 0xFFFF_FFFC without debug overflow panic.
+    ctx.cpu.regs.esp = 0;
+    ctx.push32(0x1234_5678);
+    assert_eq!(ctx.cpu.regs.esp, 0xffff_fffc);
+    // pop32 wraps ESP back from 0xFFFF_FFFC to 0x0000_0000 without debug overflow panic.
+    let v = ctx.pop32();
+    assert_eq!(v, 0x1234_5678);
+    assert_eq!(ctx.cpu.regs.esp, 0);
+}
+
+// ---- E8.4: 64 KB wrap in real mode and MemorySegDI (maskmovq / maskmovdqu).
+
+#[test]
+fn e84_real_mode_64kb_wrap_on_mem_stack_and_far_ptr() {
+    let mut ctx = fresh_ctx();
+    // 1. Real-mode multi-byte memory read at DS:0xFFFF wraps byte 1 to DS:0x0000 (not DS+0x1000:0).
+    // 1000:0000: 8b 07 (mov ax, [bx]); 66 8b 0f (mov ecx, [bx]); 50 (push ax); 5a (pop dx); c4 37 (les si, [bx])
+    let code = [0x8b, 0x07, 0x66, 0x8b, 0x0f, 0x50, 0x5a, 0xc4, 0x37];
+    ctx.memory[0x10000..0x10000 + code.len() as u32].copy_from_slice(&code);
+    ctx.cpu.regs.ds = 0x2000;
+    ctx.cpu.regs.ss = 0x4000;
+    ctx.cpu.regs.esp = 0x0001; // push ax writes at SS:0xFFFF and SS:0x0000!
+    ctx.cpu.regs.ebx = 0xffff;
+    // DS:0xFFFF = 0x11, DS:0x0000 = 0x22, DS:0x0001 = 0x33, DS:0x0002 = 0x44
+    ctx.memory.write::<u8>(0x20000 + 0xffff, 0x11);
+    ctx.memory.write::<u8>(0x20000 + 0x0000, 0x22);
+    ctx.memory.write::<u8>(0x20000 + 0x0001, 0x33);
+    ctx.memory.write::<u8>(0x20000 + 0x0002, 0x44);
+    // Sentinel at 0x30000 (DS+0x1000:0) and 0x50000 (SS+0x1000:0) must NOT be read or written.
+    ctx.memory.write::<u32>(0x30000, 0xdead_beef);
+    ctx.memory.write::<u32>(0x50000, 0xcafe_babe);
+
+    run_real(
+        &mut ctx,
+        0x1000,
+        0,
+        (0x1000, code.len() as u16),
+        &mut NoHost,
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.cpu.regs.get_ax(),
+        0x2211,
+        "mov ax, [0xffff] wrapped at 64K"
+    );
+    assert_eq!(
+        ctx.cpu.regs.ecx, 0x4433_2211,
+        "mov ecx, [0xffff] wrapped at 64K"
+    );
+    assert_eq!(
+        ctx.cpu.regs.get_dx(),
+        0x2211,
+        "push/pop wrapped across 0xffff/0x0000"
+    );
+    assert_eq!(ctx.memory.read::<u8>(0x40000 + 0xffff), 0x11);
+    assert_eq!(ctx.memory.read::<u8>(0x40000 + 0x0000), 0x22);
+    assert_eq!(
+        ctx.memory.read::<u32>(0x50000),
+        0xcafe_babe,
+        "stack push did not spill past SS 64K boundary"
+    );
+    // les si, [0xffff]: offset = 0x2211 (at 0xffff..0x0000), ES = 0x4433 (at 0x0001..0x0002).
+    assert_eq!(ctx.cpu.regs.get_si(), 0x2211);
+    assert_eq!(ctx.cpu.regs.es, 0x4433);
+}
+
+#[test]
+fn e84_maskmovq_addr16_wraps_di_at_64kb() {
+    let mut ctx = fresh_ctx();
+    // 67 0f f7 c1: addr16 maskmovq [di], mm0, mm1 (MemorySegDI)
+    ctx.cpu.regs.edi = 0xdead_fffc;
+    ctx.cpu.mmx.mm0 = crate::m64(0x8877_6655_4433_2211);
+    ctx.cpu.mmx.mm1 = crate::m64(0x8080_8080_8080_8080); // all 8 bytes selected
+    // Sentinel past 64 KB (0x10000..0x10004) must remain untouched.
+    ctx.memory.write::<u32>(0x10000, 0xaaaa_aaaa);
+    step(&mut ctx, &decode32(0x1000, &[0x67, 0x0f, 0xf7, 0xc1]));
+    assert_eq!(ctx.memory.read::<u32>(0xfffc), 0x4433_2211);
+    assert_eq!(ctx.memory.read::<u32>(0x0000), 0x8877_6655);
+    assert_eq!(
+        ctx.memory.read::<u32>(0x10000),
+        0xaaaa_aaaa,
+        "maskmovq [di] wrapped at 64 KB instead of writing 0x10000"
+    );
+}

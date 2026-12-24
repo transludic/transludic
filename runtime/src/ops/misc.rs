@@ -27,12 +27,38 @@ impl Context {
         x
     }
 
+    /// Read a 16-bit word from real-mode `seg:off`, wrapping offset `0xFFFF -> 0x0000` within
+    /// the segment (E8.4).
+    #[inline]
+    pub(crate) fn read_seg16(&self, seg: u16, off: u16) -> u16 {
+        if off == 0xffff {
+            let lo = self.memory.read::<u8>(segofs(seg, 0xffff));
+            let hi = self.memory.read::<u8>(segofs(seg, 0x0000));
+            u16::from_le_bytes([lo, hi])
+        } else {
+            self.memory.read::<u16>(segofs(seg, off))
+        }
+    }
+
+    /// Write a 16-bit word to real-mode `seg:off`, wrapping offset `0xFFFF -> 0x0000` within
+    /// the segment (E8.4).
+    #[inline]
+    pub(crate) fn write_seg16(&mut self, seg: u16, off: u16, x: u16) {
+        if off == 0xffff {
+            let b = x.to_le_bytes();
+            self.memory.write::<u8>(segofs(seg, 0xffff), b[0]);
+            self.memory.write::<u8>(segofs(seg, 0x0000), b[1]);
+        } else {
+            self.memory.write::<u16>(segofs(seg, off), x);
+        }
+    }
+
     #[inline]
     pub fn push16(&mut self, x: u16) {
         // A 16-bit stack: SP wraps within the segment, ESP's high half stays (Intel SDM PUSH,
         // StackAddrSize 16). Write memory before committing SP for fault atomicity (E8.1).
         let sp = self.cpu.regs.get_sp().wrapping_sub(2);
-        self.memory.write::<u16>(segofs(self.cpu.regs.ss, sp), x);
+        self.write_seg16(self.cpu.regs.ss, sp, x);
         self.cpu.regs.set_sp(sp);
     }
 
@@ -108,16 +134,15 @@ impl Context {
     #[inline]
     pub fn pop32(&mut self) -> u32 {
         let x = self.memory.read_low::<u32>(self.cpu.regs.esp);
-        self.cpu.regs.esp += 4;
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(4);
         x
     }
 
     #[inline]
     pub fn pop16(&mut self) -> u16 {
-        let x = self
-            .memory
-            .read::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()));
-        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_add(2));
+        let sp = self.cpu.regs.get_sp();
+        let x = self.read_seg16(self.cpu.regs.ss, sp);
+        self.cpu.regs.set_sp(sp.wrapping_add(2));
         x
     }
 
@@ -186,8 +211,7 @@ impl Context {
         let ss = r.ss;
         let sp = r.get_sp().wrapping_sub(16);
         for (k, w) in words.into_iter().enumerate() {
-            self.memory
-                .write::<u16>(segofs(ss, sp.wrapping_add(14 - 2 * k as u16)), w);
+            self.write_seg16(ss, sp.wrapping_add(14 - 2 * k as u16), w);
         }
         self.cpu.regs.set_sp(sp);
     }
@@ -196,7 +220,7 @@ impl Context {
     pub fn popa16(&mut self) {
         let ss = self.cpu.regs.ss;
         let sp = self.cpu.regs.get_sp();
-        let w = |k: u16| self.memory.read::<u16>(segofs(ss, sp.wrapping_add(2 * k)));
+        let w = |k: u16| self.read_seg16(ss, sp.wrapping_add(2 * k));
         let words = [w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7)];
         let r = &mut self.cpu.regs;
         r.set_di(words[0]);
@@ -285,19 +309,19 @@ impl Context {
         let level = level % 32;
         let ss = self.cpu.regs.ss;
         let mut sp = self.cpu.regs.get_sp().wrapping_sub(2);
-        self.memory
-            .write::<u16>(segofs(ss, sp), self.cpu.regs.get_bp());
+        let old_bp = self.cpu.regs.get_bp();
+        self.write_seg16(ss, sp, old_bp);
         let frame = sp;
         if level > 0 {
-            let mut bp = self.cpu.regs.get_bp();
+            let mut bp = old_bp;
             for _ in 1..level {
                 bp = bp.wrapping_sub(2);
-                let v = self.memory.read::<u16>(segofs(ss, bp));
+                let v = self.read_seg16(ss, bp);
                 sp = sp.wrapping_sub(2);
-                self.memory.write::<u16>(segofs(ss, sp), v);
+                self.write_seg16(ss, sp, v);
             }
             sp = sp.wrapping_sub(2);
-            self.memory.write::<u16>(segofs(ss, sp), frame);
+            self.write_seg16(ss, sp, frame);
         }
         self.cpu.regs.set_bp(frame);
         self.cpu.regs.set_sp(sp.wrapping_sub(size));
@@ -308,7 +332,7 @@ impl Context {
     #[inline]
     pub fn leave16(&mut self) {
         let bp = self.cpu.regs.get_bp();
-        let old_bp = self.memory.read::<u16>(segofs(self.cpu.regs.ss, bp));
+        let old_bp = self.read_seg16(self.cpu.regs.ss, bp);
         self.cpu.regs.set_sp(bp.wrapping_add(2));
         self.cpu.regs.set_bp(old_bp);
     }

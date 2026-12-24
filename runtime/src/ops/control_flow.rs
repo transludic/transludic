@@ -28,11 +28,11 @@ impl Context {
 
     pub fn callf16(&mut self, ret: u16, seg: u16, addr: Cont) -> Cont {
         let ss = self.cpu.regs.ss;
+        let cs = self.cpu.regs.cs;
         let sp1 = self.cpu.regs.get_sp().wrapping_sub(2);
         let sp2 = sp1.wrapping_sub(2);
-        self.memory
-            .write::<u16>(crate::segofs(ss, sp1), self.cpu.regs.cs);
-        self.memory.write::<u16>(crate::segofs(ss, sp2), ret);
+        self.write_seg16(ss, sp1, cs);
+        self.write_seg16(ss, sp2, ret);
         self.cpu.regs.set_sp(sp2);
         self.cpu.regs.cs = seg;
         addr
@@ -226,7 +226,7 @@ impl Context {
 
     pub fn ret16(&mut self, n: u16) -> Cont {
         let sp = self.cpu.regs.get_sp();
-        let ret = self.memory.read::<u16>(crate::segofs(self.cpu.regs.ss, sp));
+        let ret = self.read_seg16(self.cpu.regs.ss, sp);
         self.cpu.regs.set_sp(sp.wrapping_add(2).wrapping_add(n));
         self.indirect16((self.cpu.regs.cs, ret).into())
     }
@@ -234,13 +234,9 @@ impl Context {
     pub fn iret16(&mut self) -> Cont {
         let ss = self.cpu.regs.ss;
         let sp = self.cpu.regs.get_sp();
-        let ip = self.memory.read::<u16>(crate::segofs(ss, sp));
-        let cs = self
-            .memory
-            .read::<u16>(crate::segofs(ss, sp.wrapping_add(2)));
-        let flags = self
-            .memory
-            .read::<u16>(crate::segofs(ss, sp.wrapping_add(4)));
+        let ip = self.read_seg16(ss, sp);
+        let cs = self.read_seg16(ss, sp.wrapping_add(2));
+        let flags = self.read_seg16(ss, sp.wrapping_add(4));
         self.cpu.regs.set_sp(sp.wrapping_add(6));
         self.cpu.regs.set_cs(cs);
         // IRET restores IF with the rest of the flags (Intel SDM IRET); a real-mode DOS
@@ -253,10 +249,8 @@ impl Context {
     pub fn retf16(&mut self, n: u16) -> Cont {
         let ss = self.cpu.regs.ss;
         let sp = self.cpu.regs.get_sp();
-        let ip = self.memory.read::<u16>(crate::segofs(ss, sp));
-        let cs = self
-            .memory
-            .read::<u16>(crate::segofs(ss, sp.wrapping_add(2)));
+        let ip = self.read_seg16(ss, sp);
+        let cs = self.read_seg16(ss, sp.wrapping_add(2));
         self.cpu.regs.set_sp(sp.wrapping_add(4).wrapping_add(n));
         self.jmpf16(cs, ip)
     }
