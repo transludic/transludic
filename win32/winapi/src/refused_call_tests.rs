@@ -20,7 +20,6 @@ enum Met {
     AtTheBound,
     InterruptPending,
 }
-const WAYS: [Met; 3] = [Met::AtOnce, Met::AtTheBound, Met::InterruptPending];
 const BOUND: u32 = 100;
 
 const CODE: u32 = 0x3000;
@@ -203,17 +202,30 @@ fn run(
     }
 }
 
-/// A test in a process of its own (the bound, the interrupt and the interpreter's settings are
-/// global), once for each way to meet the call.
+/// Three tests, one for each way to meet the call, each in a process of its own (the bound, the
+/// interrupt and the interpreter's settings are global).
 macro_rules! refused {
     ($(#[$doc:meta])* $name:ident, $body:expr) => {
         $(#[$doc])*
-        #[test]
-        fn $name() {
-            in_own_process(concat!(module_path!(), "::", stringify!($name)), || {
+        mod $name {
+            use super::*;
+
+            fn test(name: &str, met: Met) {
                 let body: fn(Met) = $body;
-                WAYS.into_iter().for_each(body);
-            });
+                in_own_process(&format!("{}::{name}", module_path!()), || body(met));
+            }
+            #[test]
+            fn at_once() {
+                test("at_once", Met::AtOnce);
+            }
+            #[test]
+            fn at_the_bound() {
+                test("at_the_bound", Met::AtTheBound);
+            }
+            #[test]
+            fn interrupt_pending() {
+                test("interrupt_pending", Met::InterruptPending);
+            }
         }
     };
 }
@@ -354,49 +366,48 @@ refused!(
     }
 );
 
-/// `if (setjmp(buf)) return eax; ebx = 0x1234; longjmp(buf, 7);`, the request before one of them.
-/// (With the bound met, both are refused.)
-fn setjmp_longjmp(met: Met, request_before: u32) {
-    // Before a call that isn't the one asked for: the same bytes, without the request.
-    let ask = |a: Asm, f| {
-        if f == request_before {
-            a.call(REQUEST)
-        } else {
-            a.raw(&[0x90; 5])
-        }
-    };
-    let code = ask(at(CODE), F)
-        .push(DATA)
-        .call(F)
-        .raw(&[0x83, 0xc4, 0x04]) // add esp, 4
-        .raw(&[0x85, 0xc0, 0x74, 0x01]) // test eax, eax; jz +1
-        .ret()
-        .imm(0xbb, 0x1234); // mov ebx, 0x1234 (longjmp restores it)
-    let code = ask(code, G).push(7).push(DATA).call(G).ud2();
-    let r = run(
-        met,
-        Verdict::Land,
-        [
-            crate::msvcrt::_setjmp3_stdcall,
-            crate::msvcrt::longjmp_stdcall,
-        ],
-        &[code],
-        &[],
-    );
-    assert_eq!(r.eax(), 7, "{met:?}: setjmp returned longjmp's value");
-    assert_eq!(r.ctx.cpu.regs.ebx, 0x5555, "{met:?}");
-}
-
 refused!(
-    /// A refused _setjmp saves its own caller's address: the longjmp that follows shows it.
-    setjmp_then_longjmp,
-    |met| setjmp_longjmp(met, F)
+    /// _setjmp3 saves the address after its own call.
+    // Wine: dlls/msvcrt/except_i386.c _setjmp3, struct MSVCRT___JUMP_BUFFER (Eip is the sixth)
+    setjmp,
+    |met| {
+        let code = at(CODE).call(REQUEST).push(0).push(DATA).call(F);
+        let after = code.here();
+        let code = code.raw(&[0x83, 0xc4, 0x08]).ret(); // add esp, 8
+        let r = run(met, Verdict::Land, [crate::msvcrt::_setjmp3_stdcall, request], &[code], &[]);
+        assert_eq!(r.eax(), 0, "{met:?}");
+        assert_eq!(r.data(DATA + 20), [after], "{met:?}: the saved Eip");
+    }
 );
 
 refused!(
-    /// A refused longjmp jumps.
+    /// `if (setjmp(buf)) return eax; ebx = 0x1234; longjmp(buf, 7);`, the request before longjmp.
+    // Wine: dlls/msvcrt/except_i386.c longjmp
     longjmp,
-    |met| setjmp_longjmp(met, G)
+    |met| {
+        let code = at(CODE)
+            .push(0)
+            .push(DATA)
+            .call(F)
+            .raw(&[0x83, 0xc4, 0x08]) // add esp, 8
+            .raw(&[0x85, 0xc0, 0x74, 0x01]) // test eax, eax; jz +1
+            .ret()
+            .imm(0xbb, 0x1234) // mov ebx, 0x1234 (longjmp restores it)
+            .call(REQUEST)
+            .push(7)
+            .push(DATA)
+            .call(G)
+            .ud2();
+        let r = run(
+            met,
+            Verdict::Land,
+            [crate::msvcrt::_setjmp3_stdcall, crate::msvcrt::longjmp_stdcall],
+            &[code],
+            &[],
+        );
+        assert_eq!(r.eax(), 7, "{met:?}: setjmp returned longjmp's value");
+        assert_eq!(r.ctx.cpu.regs.ebx, 0x5555, "{met:?}");
+    }
 );
 
 refused!(
