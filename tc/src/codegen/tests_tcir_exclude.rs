@@ -184,7 +184,8 @@ fn translate_breaking(
         .into_iter()
         .flatten()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.contains(".ll"))
+        // One a function: one that jumps into another chunk has an .ll-x86_64 beside it.
+        .filter(|n| n.ends_with(".ll"))
         .collect();
     ll.sort();
     let excluded = read("unlowered.txt")
