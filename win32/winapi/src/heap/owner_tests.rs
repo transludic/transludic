@@ -155,6 +155,35 @@ fn a_second_lock_by_its_holder_fails_loudly() {
     );
 }
 
+/// A panic while a heap's lock is held (a half-written free list or header) stops later calls on
+/// that heap, as it stops later kernel32 calls under the state lock (review heap-2977 M3).
+#[test]
+fn a_panic_under_a_heaps_lock_stops_its_later_calls() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_panic_under_a_heaps_lock_stops_its_later_calls"
+        ),
+        || {
+            let heap = Heap::new(A, 0x1_0000);
+            let mut mem = memory();
+            assert_ne!(heap.alloc(&mut mem, 16), 0);
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = heap.lock();
+                panic!("in the middle of an update");
+            }));
+            assert!(poisoned.is_err());
+            let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                heap.alloc(&mut memory(), 16)
+            }));
+            assert!(
+                later.is_err(),
+                "a heap call went on after a panic under its lock"
+            );
+        },
+    );
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u32 {
@@ -240,11 +269,15 @@ fn threads_share_a_heap_by_its_lock() {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     let mut made = 0u32;
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // One round before the first look at `stop`: the workers may be done first.
+                    loop {
                         for at in OTHERS {
                             let other = Heap::new(at, 0x1000);
                             drop(other.registered());
                             made = made.wrapping_add(1);
+                        }
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
                         }
                     }
                     made

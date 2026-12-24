@@ -1411,6 +1411,7 @@ heap.rs::pool_stats::unwrap::POOL.lock().unwrap() 1
 heap.rs::pool_take::arith::r.end-r.start 2
 heap.rs::pool_take::index::pool[i] 3
 heap.rs::pool_take::unwrap::POOL.lock().unwrap() 1
+heap/owner.rs::Shell::lock::unwrap::self.slot.lock().expect("aheapwhoselockapanicpoisoned") 1 # fail-stop: a panic under a Heap* call may leave the heap half written; kernel32's state lock stops the same way (review heap-2977 M3)
 hookbench.rs::bench::arith::((k+1)*CHUNK) 1
 hookbench.rs::bench::arith::(v.len()-1)*q/100 1
 hookbench.rs::bench::arith::chunks.len()*CHUNK/1024 1
