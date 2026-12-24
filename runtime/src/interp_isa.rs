@@ -1571,7 +1571,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             host_fence(std::sync::atomic::Ordering::SeqCst)
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
-        | Prefetchw | Endbr32 | Nop | Wait => {}
+        | Prefetch | Prefetchw | Endbr32 | Nop | Wait => {}
         Cmp => {
             binop_flags(ctx, i, true);
         }

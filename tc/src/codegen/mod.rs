@@ -92,6 +92,8 @@ mod tests_tcir_extra_llc;
 #[cfg(test)]
 mod tests_tcir_femms;
 #[cfg(test)]
+mod tests_tcir_forms2;
+#[cfg(test)]
 mod tests_tcir_frame;
 #[cfg(test)]
 mod tests_tcir_overlap;
@@ -1993,6 +1995,7 @@ regs.esp = {stack_pointer:#x};
             log::info!("{line}");
         }
         if ir_sel.is_some() {
+            tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
             let exports: &[u32] = match self.module {
                 crate::Module::Windows(m) => &m.exports,
                 crate::Module::DOS(_) => &[],

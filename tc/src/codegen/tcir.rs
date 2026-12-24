@@ -498,6 +498,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Jb
             | Jbe
             | Je
+            | Jcxz
             | Jecxz
             | Jmp
             | Jne
@@ -608,13 +609,16 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Pmullw
             | Pmuludq
             | Pop
+            | Popa
             | Popad
             | Popfd
             | Por
+            | Prefetch
             | Prefetchnta
             | Prefetcht0
             | Prefetcht1
             | Prefetcht2
+            | Prefetchw
             | Psadbw
             | Pshufd
             | Pshufhw
@@ -647,11 +651,13 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Punpcklqdq
             | Punpcklwd
             | Push
+            | Pusha
             | Pushad
             | Pushfd
             | Pxor
             | Rcpps
             | Rcpss
+            | Rcl
             | Rcr
             | Rdtsc
             | Ret
@@ -1385,6 +1391,9 @@ impl CodeGen<'_> {
                 count(|s| s.kind == super::tcir_steps::Kind::NoSse),
                 count(|s| s.kind == super::tcir_steps::Kind::Stops)
             );
+            if let Some(w) = super::tcir_steps::stops_warning(&ir.steps) {
+                log::warn!("{w}");
+            }
         }
         let mut top: Vec<(usize, String)> = mn.into_iter().map(|(k, v)| (v, k)).collect();
         top.sort_unstable_by(|a, b| b.cmp(a));

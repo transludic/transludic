@@ -12,7 +12,10 @@
 //! instruction, if it ever runs: they are mostly data that discovery took for code. SSE without
 //! tc --sse gets it too: the processor the program is shown has none, and the runtime delivers
 //! the invalid opcode.
-//! `<crate>/ir/steps.txt` lists every site.
+//! `<crate>/ir/steps.txt` lists every site, with how the translator came to its code (`Reach`):
+//! the build log names the first ones that stop the program in code the entry point or an export
+//! reaches by calls and jumps, so that a missing form shows when the program is built and not
+//! when it is run.
 //!
 //! Only 32-bit Windows modules: DOS and 64-bit code get no interpreter for a missing form.
 
@@ -21,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use iced_x86::{FlowControl, Instruction};
 
 use super::CodeGen;
-use super::func::{self, Func, Partition};
+use super::func::{self, CallTarget, Func, Partition};
 use crate::steppable::can_step;
 use crate::{Block, Instr, Module, front};
 
@@ -98,6 +101,20 @@ pub enum Kind {
     Stops,
 }
 
+/// How the translator came to a piece of code.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Reach {
+    /// By direct calls, jumps and switch tables from the entry point or an export. (Data can be
+    /// among it, behind a call that doesn't return.)
+    Direct,
+    /// By those from an address the relocation table names (a vtable's function, a callback).
+    Pointer,
+    /// Neither: a scan of the image found it, or nothing says how. Data taken for code is here,
+    /// and in an image without relocations a function only a pointer reaches.
+    #[default]
+    Found,
+}
+
 /// A stepped instruction, for `ir/steps.txt`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Site {
@@ -108,6 +125,7 @@ pub struct Site {
     pub kind: Kind,
     /// It is in a loop of its function.
     pub in_loop: bool,
+    pub reach: Reach,
 }
 
 fn kind(i: &Instruction, prev: Option<&Instruction>) -> Kind {
@@ -180,6 +198,7 @@ impl CodeGen<'_> {
                     bytes: self.mem.slice(at, i.iced.len() as u32).to_vec(),
                     kind: kind(&i.iced, prev),
                     in_loop: in_loop(b, f, part, blocks),
+                    reach: Reach::default(),
                 });
             }
         }
@@ -188,13 +207,96 @@ impl CodeGen<'_> {
     }
 }
 
+/// The instructions of the blocks that `roots` reach by direct calls, jumps, switch tables and
+/// falling through.
+fn reached(
+    roots: impl IntoIterator<Item = u32>,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> HashSet<u32> {
+    let (mut seen, mut at) = (HashSet::new(), HashSet::new());
+    let mut work: Vec<u32> = roots.into_iter().collect();
+    while let Some(b) = work.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        let Some(is) = blocks.get(&b).and_then(func::instrs) else {
+            continue;
+        };
+        if is.is_empty() {
+            continue;
+        }
+        at.extend(is.iter().map(|i| i.iced.ip32()));
+        let (next, calls) = func::edges(is, &part.jump_targets);
+        work.extend(next);
+        for t in calls {
+            if let CallTarget::Code(t) = func::resolve_call(blocks, t) {
+                work.push(t);
+            }
+        }
+    }
+    at
+}
+
+/// Fill in each site's `reach`.
+pub(super) fn mark_reach(
+    sites: &mut [Site],
+    module: &Module,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) {
+    let Module::Windows(m) = module else { return };
+    if sites.is_empty() {
+        return;
+    }
+    let roots = m.exports.iter().copied().chain([m.entry_point]);
+    let direct = reached(roots, part, blocks);
+    let named = m.reloc_entries.iter().chain(&m.reloc_pointers).copied();
+    let pointer = reached(named, part, blocks);
+    for s in sites {
+        s.reach = if direct.contains(&s.at) {
+            Reach::Direct
+        } else if pointer.contains(&s.at) {
+            Reach::Pointer
+        } else {
+            Reach::Found
+        };
+    }
+}
+
+/// What the build log says of the sites that stop the program in code `Reach::Direct`: how many,
+/// the first few, and how many others there are. None without such a site.
+pub(super) fn stops_warning(sites: &[Site]) -> Option<String> {
+    const NAMED: usize = 8;
+    let stops = || sites.iter().filter(|s| s.kind == Kind::Stops);
+    let direct = || stops().filter(|s| s.reach == Reach::Direct);
+    let n = direct().count();
+    if n == 0 {
+        return None;
+    }
+    let named: Vec<String> = direct()
+        .take(NAMED)
+        .map(|s| format!("{:x} {}", s.at, s.text))
+        .collect();
+    let more = if n > NAMED { ", ..." } else { "" };
+    Some(format!(
+        "tc IR: THE PROGRAM STOPS at {n} instructions it reaches by calls and jumps, if they run \
+         (neither the IR nor the interpreter step has them): {}{more} ({} more in code only \
+         pointers or a scan led to)",
+        named.join(", "),
+        stops().count() - n
+    ))
+}
+
 /// `ir/steps.txt`.
 pub(super) fn list(sites: &[Site]) -> String {
     use std::fmt::Write as _;
     let mut t = String::from(
-        "# function address bytes what loop instruction (instructions left to an interpreter \
-         step; `no-sse`: an invalid opcode in a build without tc --sse; `stops`: the runtime \
-         doesn't run the form, and the program stops there)\n",
+        "# function address bytes what loop reach instruction (instructions left to an \
+         interpreter step; `no-sse`: an invalid opcode in a build without tc --sse; `stops`: the \
+         runtime doesn't run the form, and the program stops there; `direct`: calls and jumps \
+         lead there from the entry point or an export, `pointer`: from a relocated address, \
+         `found`: neither)\n",
     );
     for s in sites {
         let bytes: String = s.bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -205,9 +307,14 @@ pub(super) fn list(sites: &[Site]) -> String {
             Kind::Stops => "stops",
         };
         let place = if s.in_loop { "loop" } else { "-" };
+        let reach = match s.reach {
+            Reach::Direct => "direct",
+            Reach::Pointer => "pointer",
+            Reach::Found => "found",
+        };
         let _ = writeln!(
             t,
-            "{:x} {:x} {bytes} {what} {place} {}",
+            "{:x} {:x} {bytes} {what} {place} {reach} {}",
             s.func, s.at, s.text
         );
     }

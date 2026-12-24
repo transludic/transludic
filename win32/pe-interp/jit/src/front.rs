@@ -1582,15 +1582,19 @@ impl Fe<'_> {
         match end {
             End::Jcc => {
                 // jecxz: on ecx == 0, no flags.
-                let c = if i.mnemonic() == Mnemonic::Jecxz {
-                    let ecx = self.reg32(Register::ECX);
+                let c = if matches!(i.mnemonic(), Mnemonic::Jecxz | Mnemonic::Jcxz) {
+                    // tc: or jcxz (a 0x67 prefix), on cx == 0.
+                    let ecx = self.get_reg(counter(i));
                     self.emit(Op::Eqz(ecx))
                 } else if tc_loop(i) {
-                    // tc: loop, loope, loopne (ecx, 32-bit addressing): ecx -= 1, no flags;
-                    // taken while ecx != 0 (and ZF set, or clear), as runtime interp_isa.rs.
-                    let ecx = self.reg32(Register::ECX);
+                    // tc: loop, loope, loopne: ecx -= 1, no flags; taken while ecx != 0 (and ZF
+                    // set, or clear), as runtime interp_isa.rs. With a 0x67 prefix the count is
+                    // cx, and ecx keeps its upper half (Intel SDM vol. 2A LOOP).
+                    let count = counter(i);
+                    let ecx = self.get_reg(count);
                     let ecx = self.binc(Bin::Sub, ecx, 1);
-                    self.set_reg32(Register::ECX, ecx);
+                    let ecx = self.mask(ecx, count.size() as u8);
+                    self.set_reg(count, ecx);
                     let zero = self.c(0);
                     let go = self.bin(Bin::Ne, ecx, zero);
                     match i.mnemonic() {
@@ -5157,7 +5161,9 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
-            Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register || self.f.imm_patched(i) => {
+            Shl | Sal | Shr | Sar
+                if i.op1_kind() == OpKind::Register || self.f.imm_patched(i) || past_width(i) =>
+            {
                 // A 32-bit operand by cl (supported()), so the count n = cl & 31 is below the
                 // width. Flags as runtime ops/shift.rs sets them (CF the last bit out; OF shl's
                 // top two operand bits, shr's top bit, sar's 0; SF, ZF, PF from the result; AF
@@ -5168,7 +5174,8 @@ impl Fe<'_> {
                 // An 8 or 16-bit operand is shifted in 32 bits (zero-extended; sar's
                 // sign-extended), where every count up to 31 gives the interpreter's result and
                 // CF: shl's CF is the wide result's bit `bits` (0 past the width), shr's and sar's
-                // bit n-1 of the extended operand (shr: 0 past the width, sar: the sign).
+                // bit n-1 of the extended operand (shr: 0 past the width, sar: the sign). So is one
+                // by an immediate of at least the width (`past_width`; c0 e0 08: shl al, 8).
                 let bits = size as u32 * 8;
                 let a = self.read(i, 0, size, addr);
                 let cl = self.read(i, 1, 1, addr);
@@ -5273,9 +5280,10 @@ impl Fe<'_> {
                     n,
                 });
             }
-            Rcr if self.f.imm_patched(i) => {
-                // The immediate form below with its count n read from the code: n & 31 modulo
-                // the width + 1 (9: x * 57 >> 9 is x / 9 for x < 32), all kept when that is 0.
+            // By cl, or an immediate read from the code; rcl by any count.
+            Rcl | Rcr if m == Rcl || i.op1_kind() == OpKind::Register || self.f.imm_patched(i) => {
+                // The immediate form below with its count n worked out here: n & 31 modulo the
+                // width + 1 (9: x * 57 >> 9 is x / 9 for x < 32), all kept when that is 0.
                 let bits = size as u32 * 8;
                 let cnt = self.read(i, 1, 1, addr);
                 let n = self.binc(Bin::And, cnt, 31);
@@ -5306,20 +5314,35 @@ impl Fe<'_> {
                 let up = self.binc(Bin::And, up, 31);
                 let down = self.binc(Bin::Sub, n, 1);
                 let down = self.binc(Bin::And, down, 31);
-                let lo = self.bin(Bin::ShrU, a, n);
-                let top = self.bin(Bin::Shl, c, up);
-                // The bits rotated past CF: a << (width + 1 - n), in two steps (32 at n = 1).
-                let wrap = self.bin(Bin::Shl, a, up);
-                let wrap = self.binc(Bin::Shl, wrap, 1);
-                let r = self.bin(Bin::Or, lo, top);
-                let r = self.bin(Bin::Or, r, wrap);
+                // The operand and CF rotated as one width+1-bit value, and the last bit out.
+                // The bits rotated past CF move by width + 1 - n, in two steps (32 at n = 1).
+                let (r, out) = if m == Rcr {
+                    let lo = self.bin(Bin::ShrU, a, n);
+                    let top = self.bin(Bin::Shl, c, up);
+                    let wrap = self.bin(Bin::Shl, a, up);
+                    let wrap = self.binc(Bin::Shl, wrap, 1);
+                    let r = self.bin(Bin::Or, lo, top);
+                    (self.bin(Bin::Or, r, wrap), self.bin(Bin::ShrU, a, down))
+                } else {
+                    let hi = self.bin(Bin::Shl, a, n);
+                    let mid = self.bin(Bin::Shl, c, down);
+                    let out = self.bin(Bin::ShrU, a, up);
+                    let wrap = self.binc(Bin::ShrU, out, 1);
+                    let r = self.bin(Bin::Or, hi, mid);
+                    (self.bin(Bin::Or, r, wrap), out)
+                };
                 let r = self.mask(r, size);
                 let r = self.emit(Op::Select(nz, r, a));
                 self.write(i, 0, size, addr, r);
-                let out = self.bin(Bin::ShrU, a, down);
                 let cf = self.binc(Bin::And, out, 1);
+                // OF: rcr's top two bits differ; rcl's top bit and CF do (Intel SDM vol. 2B
+                // RCL/RCR, defined for a count of 1; the interpreter's for every one).
                 let r1 = self.binc(Bin::ShrU, r, bits - 1);
-                let r2 = self.binc(Bin::ShrU, r, bits - 2);
+                let r2 = if m == Rcr {
+                    self.binc(Bin::ShrU, r, bits - 2)
+                } else {
+                    cf
+                };
                 let x = self.bin(Bin::Xor, r1, r2);
                 let of = self.binc(Bin::And, x, 1);
                 let of = self.binc(Bin::Shl, of, 11);
@@ -5873,7 +5896,8 @@ impl Fe<'_> {
             }
             // The interpreter's wait does nothing (no pending x87 exceptions); pause is a hint
             // (the spin check, ir::Op::Spin, is the loop head's).
-            Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta | Prefetch
+            | Prefetchw => {}
             // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
             // x87's, so emms has nothing to do, nor has 3DNow!'s femms, which is emms but for
             // leaving the registers' contents undefined); mfence a fence where Rust mode emits
@@ -6190,8 +6214,9 @@ impl Fe<'_> {
                 }
             }
             // eax, ecx, edx, ebx, the esp it started with, ebp, esi, edi, downwards (runtime
-            // ops/misc.rs pushad; SDM vol. 2B PUSHA/PUSHAD).
-            Pushad => {
+            // ops/misc.rs pushad; SDM vol. 2B PUSHA/PUSHAD), or their low words (pushaw).
+            Pushad | Pusha => {
+                let n = if m == Pushad { 4u32 } else { 2 };
                 let esp = self.reg32(Register::ESP);
                 for (k, r) in PUSHAD.into_iter().enumerate() {
                     let v = if r == Register::ESP {
@@ -6199,27 +6224,37 @@ impl Fe<'_> {
                     } else {
                         self.reg32(r)
                     };
-                    let a = self.binc(Bin::Sub, esp, 4 * (k as u32 + 1));
-                    self.store(4, a, v);
+                    let v = self.mask(v, n as u8);
+                    let a = self.binc(Bin::Sub, esp, n * (k as u32 + 1));
+                    self.store(n as u8, a, v);
                 }
-                let sp = self.binc(Bin::Sub, esp, 32);
-                // One code check for the 32 bytes.
-                let n = self.stores.len();
-                self.stores.truncate(n.saturating_sub(PUSHAD.len()));
-                self.stores.push((sp, 32));
+                let sp = self.binc(Bin::Sub, esp, 8 * n);
+                // One code check for all the bytes.
+                let k = self.stores.len();
+                self.stores.truncate(k.saturating_sub(PUSHAD.len()));
+                self.stores.push((sp, 8 * n as u8));
                 self.set_reg32(Register::ESP, sp);
             }
-            // The reverse; the stacked esp is skipped (SDM: "ignored").
-            Popad => {
+            // The reverse; the stacked esp is skipped (SDM: "ignored"). popaw keeps the
+            // registers' upper halves.
+            Popad | Popa => {
+                let n = if m == Popad { 4u32 } else { 2 };
                 let esp = self.reg32(Register::ESP);
                 for (k, r) in PUSHAD.into_iter().enumerate() {
                     if r != Register::ESP {
-                        let a = self.binc(Bin::Add, esp, 28 - 4 * k as u32);
-                        let v = self.load(4, false, a);
-                        self.set_reg32(r, v);
+                        let a = self.binc(Bin::Add, esp, n * (7 - k as u32));
+                        let v = self.load(n as u8, false, a);
+                        if n == 4 {
+                            self.set_reg32(r, v);
+                        } else {
+                            let hi = self.reg32(r);
+                            let hi = self.binc(Bin::And, hi, 0xffff_0000);
+                            let v = self.bin(Bin::Or, hi, v);
+                            self.set_reg32(r, v);
+                        }
                     }
                 }
-                let sp = self.binc(Bin::Add, esp, 32);
+                let sp = self.binc(Bin::Add, esp, 8 * n);
                 self.set_reg32(Register::ESP, sp);
             }
             _ => unreachable!("supported() admits only these"),
@@ -6478,13 +6513,30 @@ fn mask_of(size: u8) -> u32 {
 
 /// The string instructions `string_step` lowers: 32-bit addressing, no segment override (es is
 /// ds's base in Win32 code), not the SSE movsd/cmpsd (which share the mnemonics).
-/// tc: loop, loope and loopne counting in ecx (32-bit addressing; a 0x67 prefix counts in cx),
-/// to a 32-bit target. The JIT's `decode` stops at them.
+/// tc: loop, loope and loopne counting in ecx, or in cx (a 0x67 prefix), and jcxz, to a 32-bit
+/// target. The JIT's `decode` stops at them.
 fn tc_loop(i: &Instruction) -> bool {
     matches!(
         i.code(),
-        Code::Loop_rel8_32_ECX | Code::Loope_rel8_32_ECX | Code::Loopne_rel8_32_ECX
+        Code::Loop_rel8_32_ECX
+            | Code::Loope_rel8_32_ECX
+            | Code::Loopne_rel8_32_ECX
+            | Code::Loop_rel8_32_CX
+            | Code::Loope_rel8_32_CX
+            | Code::Loopne_rel8_32_CX
+            | Code::Jcxz_rel8_32
     ) && i.op0_kind() == OpKind::NearBranch32
+}
+
+/// The register a loop or jecxz counts in: cx under a 0x67 prefix, else ecx.
+fn counter(i: &Instruction) -> Register {
+    match i.code() {
+        Code::Loop_rel8_32_CX
+        | Code::Loope_rel8_32_CX
+        | Code::Loopne_rel8_32_CX
+        | Code::Jcxz_rel8_32 => Register::CX,
+        _ => Register::ECX,
+    }
 }
 
 /// The segment register moves the front end lowers (tc only: `Fe::sreg`): 32-bit push
@@ -6589,6 +6641,16 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
     }
 }
 
+/// An 8 or 16-bit shift by an immediate whose masked count is at least the operand's width.
+fn past_width(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar
+    ) && i.op_count() == 2
+        && i.op1_kind() == OpKind::Immediate8
+        && i.immediate8() as u32 & 31 >= op_size(i, 0) as u32 * 8
+}
+
 /// Whether the front end lowers `i` (else it is a fallback).
 /// What the JIT lowers: `supported` but for the tc-only forms. div and idiv: a divide error
 /// leaves at the instruction, which in a JIT region may be its first. fsin, fcos: the wasm
@@ -6610,6 +6672,10 @@ pub fn jit_supported(i: &Instruction) -> bool {
             && (i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory))
         && !(matches!(i.mnemonic(), Mnemonic::Rol | Mnemonic::Ror)
             && i.op1_kind() == OpKind::Register)
+        // tc only: rcr by cl, and the 8 and 16-bit shifts by an immediate of at least the width
+        // (tests_tcfn_forms2).
+        && !(i.mnemonic() == Mnemonic::Rcr && i.op1_kind() == OpKind::Register)
+        && !past_width(i)
         // The 16-bit pushes and pops: lowered for tc only (tests_tcfn_push16).
         && !(matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop)
             && i.stack_pointer_increment().abs() == 2)
@@ -6774,6 +6840,11 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Pushf
                 | Mnemonic::Popf
                 | Mnemonic::Smsw
+                | Mnemonic::Rcl
+                | Mnemonic::Pusha
+                | Mnemonic::Popa
+                | Mnemonic::Prefetch
+                | Mnemonic::Prefetchw
         )
         && i.code() != Code::Fstp_sti_DFD0
         && i.code() != Code::Fstp_sti_DFD8
@@ -6828,7 +6899,12 @@ pub fn supported(i: &Instruction) -> bool {
     }
     let m = i.mnemonic();
     // Hints, no fault and no architectural effect (runtime interp_isa.rs: no-ops).
-    if matches!(m, Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta) {
+    // 3DNow!'s prefetch and prefetchw (0f 0d /0, /1) too, tc only: on a processor without
+    // 3DNow! they are prefetchw or a no-op (Intel SDM vol. 2B PREFETCHW), never a fault.
+    if matches!(
+        m,
+        Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta | Prefetch | Prefetchw
+    ) {
         return mem_ok(i);
     }
     let sse = is_sse(m) || vec_code(i.code()) || sd_code(i.code());
@@ -6867,6 +6943,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Pop
             | Pushad
             | Popad
+            | Pusha
+            | Popa
             | Not
             | Neg
             | Adc
@@ -6875,6 +6953,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Sal
             | Shr
             | Sar
+            | Rcl
             | Rcr
             | Rol
             | Ror
@@ -6984,21 +7063,15 @@ pub fn supported(i: &Instruction) -> bool {
             // By cl, at any size (8 and 16-bit counts can pass the width).
             i.op_count() == 2 && i.op1_register() == Register::CL
         }
-        Shl | Sal | Shr | Sar => {
-            let n = i.immediate8() as u32 & 31;
-            i.op_count() == 2
-                && i.op1_kind() == OpKind::Immediate8
-                && (n as usize) < op_size(i, 0) as usize * 8
-        }
+        Shl | Sal | Shr | Sar => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
         // rol/ror by an immediate; a masked count of 0 changes nothing (no flags either).
-        // irops: or by cl, any size (a masked count of 0 changes nothing).
-        Rol | Ror => {
+        // irops: or by cl, any size (a masked count of 0 changes nothing). rcl/rcr likewise,
+        // where a count of the width + 1 changes nothing either.
+        Rol | Ror | Rcl | Rcr => {
             i.op_count() == 2
                 && (i.op1_kind() == OpKind::Immediate8
                     || i.op1_kind() == OpKind::Register && i.op1_register() == Register::CL)
         }
-        // rcr by an immediate (a masked count of 0, or of the width + 1, changes nothing).
-        Rcr => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
         Imul if i.op_count() == 1 => matches!(op_size(i, 0), 1 | 2 | 4),
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
         Mul | Div | Idiv => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
