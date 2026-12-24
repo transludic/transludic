@@ -22,7 +22,13 @@ pub(crate) fn llc(ll: &str, name: &str) {
         eprintln!("{name}: no llvm-tools in the toolchain; LLVM check skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("theseus-jit-ir-{}-{name}", std::process::id()));
+    // A folder per call: tests that run at the same time may pass the same name.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "theseus-jit-ir-{}-{call}-{name}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("r.ll");
     std::fs::write(&src, ll).unwrap();
