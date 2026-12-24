@@ -343,10 +343,14 @@ fn load_pe(
     let mut reloc_code = Vec::new();
     for &at in &relocated {
         let v = mem.read::<u32>(at);
+        // What the image names, in a data section too: gather's taken set keeps of these the
+        // ones where code was decoded, whatever led there.
+        if code.contains(&v) {
+            reloc_code.push((at, v));
+        }
         if !points_to_code(v) {
             continue;
         }
-        reloc_code.push((at, v));
         if !is_code(at) {
             // Stored in data (vtables, initializer and callback tables): an exact code address.
             reloc_entries.push(v);

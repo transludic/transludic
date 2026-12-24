@@ -91,8 +91,9 @@ pub struct WindowsModule {
     pub reloc_pointers: Vec<u32>,
     /// The same, stored outside code (vtables, initializer tables): entry points.
     pub reloc_entries: Vec<u32>,
-    /// Every relocated word whose value is a code address: (address of the word, value),
-    /// sorted. `reloc_pointers` and `reloc_entries` are the values alone; the word's own
+    /// Every relocated word whose value is in `code_memory`, in a data section or a pointer
+    /// table there too: (address of the word, value), sorted. `reloc_pointers` and
+    /// `reloc_entries` are the values alone, of those that may be code; the word's own
     /// address tells a switch table's entry (a label inside one function, reached by that
     /// function's own jump) from a pointer that names code from outside it (gather's `taken`).
     pub reloc_code: Vec<(u32, u32)>,
