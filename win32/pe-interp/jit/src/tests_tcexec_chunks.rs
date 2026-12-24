@@ -433,9 +433,9 @@ static ASK: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
 /// A builtin the loop calls each time round (to the program: a function that returns).
 fn probe(ctx: &mut Context, _entry: u32) -> u32 {
     let here = 0u8;
-    let sp = std::hint::black_box(&here) as *const u8 as usize;
-    LOW.fetch_min(sp, Relaxed);
-    HIGH.fetch_max(sp, Relaxed);
+    let at = std::hint::black_box(&here) as *const u8 as usize;
+    LOW.fetch_min(at, Relaxed);
+    HIGH.fetch_max(at, Relaxed);
     if CALLS.fetch_add(1, Relaxed) + 1 == ASK.0.load(Relaxed) {
         // SAFETY: `build` stored the loaded stubs' variables.
         match ASK.1.load(Relaxed) {
@@ -479,14 +479,14 @@ fn looping() -> Asm {
 }
 
 /// eax after `looping` ran `n` times round from `eax`.
-fn looped(mut eax: u32, n: u32) -> u32 {
-    for ecx in (1..=n).rev() {
-        eax = eax
-            .wrapping_add(ecx)
-            .wrapping_add(u32::from(ecx < 3))
+fn looped(mut acc: u32, n: u32) -> u32 {
+    for count in (1..=n).rev() {
+        acc = acc
+            .wrapping_add(count)
+            .wrapping_add(u32::from(count < 3))
             .rotate_left(1);
     }
-    eax
+    acc
 }
 
 fn build_loop(ctx: &mut Context, name: &str, tail: bool) -> Option<Prog> {
@@ -673,8 +673,12 @@ fn jump() -> Asm {
 /// the registers set, and the address to go on at returned in place of the return address.
 fn raise(ctx: &mut Context, _entry: u32) -> u32 {
     let to = ctx.memory.read::<u32>(BUF);
+    let at = ctx.memory.read::<u32>(BUF + 4);
+    // `jump` stores the address where it then returns through: the same bytes, so the two
+    // runs' stacks compare equal.
+    ctx.memory.write::<u32>(at, to);
     let r = &mut ctx.cpu.regs;
-    r.esp = ctx.memory.read::<u32>(BUF + 4) + 4;
+    r.esp = at + 4;
     r.ebx = ctx.memory.read::<u32>(BUF + 8);
     (r.eax, r.ecx) = (7, to);
     to

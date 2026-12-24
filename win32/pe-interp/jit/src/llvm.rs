@@ -4987,11 +4987,13 @@ fn emit_with<'a>(
     let guarded_regs = links.loop_primary == Some(r.pc)
         || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
     // A chunk jump is a `musttail` call: only from the function `t_<pc>` itself, whose
-    // prototype its siblings share (the last tc arm of `head` below).
+    // prototype its siblings share (the last tc arm of `head` below). With a primary entry
+    // that function is the primary form; the body for the other entries (`_windows`) keeps
+    // the return.
     let chunk_tail = links.chunk_tail
         && tc.is_some()
         && values.is_none()
-        && matches!(mode, EntryMode::Exact | EntryMode::Windows)
+        && matches!(mode, EntryMode::Exact | EntryMode::Windows | EntryMode::Primary(_))
         && links.loop_primary != Some(r.pc)
         && links.shared.is_none()
         && !guarded_return
