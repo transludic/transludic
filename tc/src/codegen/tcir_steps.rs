@@ -10,8 +10,8 @@
 //! The runtime steps only the forms a test has compared with a processor (steppable.rs, whose
 //! list tc reads here). Any other gets the same exit, and the program stops there, naming the
 //! instruction, if it ever runs: they are mostly data that discovery took for code. SSE without
-//! tc --sse gets it too: the processor the program is shown has none, and the runtime delivers
-//! the invalid opcode.
+//! tc --sse gets it too, and SSSE3, SSE4 and AVX always: the processor the program is shown has
+//! none, and the runtime delivers the invalid opcode.
 //! `<crate>/ir/steps.txt` lists every site, with how the translator came to its code (`Reach`):
 //! the build log names the first ones that stop the program in code the entry point or an export
 //! reaches by calls and jumps, so that a missing form shows when the program is built and not
@@ -25,7 +25,7 @@ use iced_x86::{FlowControl, Instruction};
 
 use super::CodeGen;
 use super::func::{self, CallTarget, Func, Partition};
-use crate::steppable::can_step;
+use crate::steppable::{absent, can_step};
 use crate::{Block, Instr, Module, front};
 
 /// Which instructions are stepped: those the IR can't lower, and the ones a test asks for.
@@ -97,6 +97,8 @@ pub enum Kind {
     Forced,
     /// SSE without tc --sse: an invalid opcode, delivered to the program.
     NoSse,
+    /// An instruction of an extension cpuid doesn't report (SSSE3 and up; xgetbv): the same.
+    NoCpu,
     /// The runtime doesn't run the form: the program stops there.
     Stops,
 }
@@ -131,6 +133,8 @@ pub struct Site {
 fn kind(i: &Instruction, prev: Option<&Instruction>) -> Kind {
     if super::tcir::vector_unsupported(i) {
         Kind::NoSse
+    } else if absent(i) {
+        Kind::NoCpu
     } else if !can_step(i) {
         Kind::Stops
     } else if lowered(i, prev) {
@@ -293,7 +297,8 @@ pub(super) fn list(sites: &[Site]) -> String {
     use std::fmt::Write as _;
     let mut t = String::from(
         "# function address bytes what loop reach instruction (instructions left to an \
-         interpreter step; `no-sse`: an invalid opcode in a build without tc --sse; `stops`: the \
+         interpreter step; `no-sse`: an invalid opcode in a build without tc --sse; `no-cpu`: \
+         one always, as cpuid reports no such extension; `stops`: the \
          runtime doesn't run the form, and the program stops there; `direct`: calls and jumps \
          lead there from the entry point or an export, `pointer`: from a relocated address, \
          `found`: neither)\n",
@@ -304,6 +309,7 @@ pub(super) fn list(sites: &[Site]) -> String {
             Kind::Step => "step",
             Kind::Forced => "forced",
             Kind::NoSse => "no-sse",
+            Kind::NoCpu => "no-cpu",
             Kind::Stops => "stops",
         };
         let place = if s.in_loop { "loop" } else { "-" };

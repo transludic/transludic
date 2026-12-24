@@ -108,14 +108,14 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
 }
 
 /// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
-/// xgetbv, which raises #UD while CR4.OSXSAVE is 0 (Intel SDM vol. 2D XGETBV, "Protected Mode
-/// Exceptions"); cpuid shows a program that bit as leaf 1's ECX bit 27 (vol. 2A CPUID, table
-/// 3-10), and ours has it 0 (tests_ud.rs holds the two together). What `illegal` says of it
-/// where nothing delivers the fault.
+/// the instructions of extensions cpuid doesn't report (steppable.rs `absent`: SSSE3 and up, and
+/// xgetbv). What `illegal` says of it where nothing delivers the fault.
 pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
     match i.mnemonic() {
         Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
-        Mnemonic::Xgetbv => Some("cpuid shows no OSXSAVE, so it is an invalid opcode"),
+        _ if super::absent(i) => {
+            Some("cpuid doesn't report its extension, so it is an invalid opcode")
+        }
         _ => None,
     }
 }

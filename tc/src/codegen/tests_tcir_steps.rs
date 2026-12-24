@@ -315,3 +315,32 @@ fn ir_steps_reach() {
     }
     assert_eq!(reach(&s, &mut sites)[3], (0x1030, Reach::Pointer));
 }
+
+/// An SSSE3 instruction (66 0f 38 00 c1: pshufb xmm0, xmm1), which cpuid tells programs the
+/// processor lacks, is an invalid opcode where it runs, and no gap the build log names; with and
+/// without tc --sse it leaves the compiled code.
+#[test]
+fn ir_steps_of_an_extension_cpuid_does_not_report() {
+    let mut s = state(on(&[]));
+    s.mem
+        .write_bytes(0x1800, &[0x66, 0x0f, 0x38, 0x00, 0xc1, 0xc3]);
+    s.gather(Gather {
+        entry_points: vec![EntryPoint::Single(IP::Flat(0x1800))],
+        ..Default::default()
+    });
+    let (r, mut sites) = lower(&s, 0x1800).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(traps(&r), BTreeSet::from([0x1800]));
+    let want = if crate::codegen::sse() {
+        Kind::NoCpu
+    } else {
+        Kind::NoSse
+    };
+    assert_eq!(sites.iter().map(|s| s.kind).collect::<Vec<_>>(), [want]);
+    if let Module::Windows(m) = &mut s.module {
+        m.entry_point = 0x1800;
+    }
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+    mark_reach(&mut sites, &s.module, &part, &s.blocks);
+    assert_eq!(sites[0].reach, Reach::Direct);
+    assert_eq!(stops_warning(&sites), None);
+}

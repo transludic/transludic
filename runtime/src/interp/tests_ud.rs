@@ -160,6 +160,55 @@ fn xgetbv_is_invalid_while_cpuid_shows_no_osxsave() {
     assert_eq!(ctx.cpu.flags, flags);
 }
 
+/// So are the instructions of the extensions leaf 1's ECX shows as absent (Intel SDM vol. 2A
+/// CPUID, table 3-10): a real processor without them refuses them the same way.
+#[test]
+fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
+    let _serial = serial();
+    // PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, AES, AVX, F16C.
+    const BITS: u32 = 1 << 1 | 1 << 9 | 1 << 12 | 1 << 19 | 1 << 20 | 1 << 25 | 1 << 28 | 1 << 29;
+    for sse in [false, true] {
+        assert_eq!(crate::cpuid_leaf(sse, 1)[2] & BITS, 0, "sse {sse}");
+    }
+    #[cfg(feature = "x64")]
+    {
+        let mut ctx = context(&[0xc3]);
+        ctx.cpu64.regs.rax = 1;
+        ctx.cpuid64();
+        assert_eq!(ctx.cpu64.regs.rcx as u32 & BITS, 0, "64-bit code");
+    }
+    // pshufb xmm0, xmm1 (SSSE3); palignr mm0, mm1, 8 (SSSE3); pminsd xmm0, xmm1 (SSE4.1);
+    // crc32 eax, ecx (SSE4.2); aesenc xmm0, xmm1; pclmulqdq xmm0, xmm1, 0.
+    for bytes in [
+        &[0x66, 0x0f, 0x38, 0x00, 0xc1][..],
+        &[0x0f, 0x3a, 0x0f, 0xc1, 0x08],
+        &[0x66, 0x0f, 0x38, 0x39, 0xc1],
+        &[0xf2, 0x0f, 0x38, 0xf1, 0xc1],
+        &[0x66, 0x0f, 0x38, 0xdc, 0xc1],
+        &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00],
+    ] {
+        let mut ctx = context(bytes);
+        ctx.cpu.regs.eax = 6;
+        ctx.push32(DONE);
+        let esp = ctx.cpu.regs.esp;
+        let h = Handler::invalid_opcode(HANDLER);
+        let r = super::run(&mut ctx, CODE);
+        assert_eq!(h.seen(), [(CODE, 6, esp)], "{bytes:02x?}");
+        assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9), "{bytes:02x?}");
+        // And as tc IR's step.
+        let went = super::step::step_at(&mut ctx, CODE);
+        assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+        drop(h);
+        // Without a handler it stops, and says why.
+        let mut ctx = context(bytes);
+        ctx.push32(DONE);
+        let (msg, _) = stopped(|| {
+            super::run(&mut ctx, CODE);
+        });
+        assert!(msg.contains("cpuid doesn't report"), "{msg}");
+    }
+}
+
 #[test]
 fn invalid_bytes_without_a_handler_stop_as_before() {
     let _serial = serial();

@@ -49,6 +49,7 @@ mod real;
 mod steppable;
 pub use isa::Flow;
 pub use real::{RealHost, run_real};
+use steppable::absent;
 pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
 // tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under these).
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]

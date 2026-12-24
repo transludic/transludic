@@ -1385,10 +1385,11 @@ impl CodeGen<'_> {
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
             log::info!(
                 "tc IR: {} instructions left to an interpreter step ({} in loops, {} SSE ones \
-                 without --sse, {} that stop the program if they run): {steps}",
+                 without --sse, {} of extensions cpuid doesn't report, {} that stop the program if they run): {steps}",
                 ir.steps.len(),
                 count(|s| s.in_loop),
                 count(|s| s.kind == super::tcir_steps::Kind::NoSse),
+                count(|s| s.kind == super::tcir_steps::Kind::NoCpu),
                 count(|s| s.kind == super::tcir_steps::Kind::Stops)
             );
             if let Some(w) = super::tcir_steps::stops_warning(&ir.steps) {
