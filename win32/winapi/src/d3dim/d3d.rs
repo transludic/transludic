@@ -461,7 +461,7 @@ pub mod IDirect3D3 {
         create_viewport(ctx, viewport, outer)
     }
 
-    /// Wine: d3d3_FindDevice.
+    /// Wine: dlls/ddraw/ddraw.c d3d3_FindDevice (HAL and RGB only; MMX and Ramp are v1/v2 only).
     #[win32_derive::dllexport]
     pub fn FindDevice(ctx: &mut Context, _this: u32, search: u32, result: u32) -> u32 {
         note("IDirect3D3::FindDevice");
@@ -469,12 +469,7 @@ pub mod IDirect3D3 {
             ctx,
             search,
             result,
-            &[
-                "IID_IDirect3DHALDevice",
-                "IID_IDirect3DMMXDevice",
-                "IID_IDirect3DRGBDevice",
-                "IID_IDirect3DRampDevice",
-            ],
+            &["IID_IDirect3DHALDevice", "IID_IDirect3DRGBDevice"],
             super::caps::DESC_V3,
         )
     }
