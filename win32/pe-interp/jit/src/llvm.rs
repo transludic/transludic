@@ -2843,8 +2843,8 @@ impl Lx<'_> {
             || self.copy_flags.is_some()
             || self.delayed_indirect()
         {
-            // A primary entry clears flags. Only a rejected call or
-            // dispatch fallback needs the guest flags at CALL.
+            // `call_primary` sets the flags a primary entry gets. Only a
+            // rejected call or dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS | overwritten));
         } else {
             self.commit_state(&c.exit.state);
@@ -3542,12 +3542,14 @@ pub fn module_tc_addressed(
     check::module(module_tc_inner(regions, resolve, native_sse, &[], links))
 }
 
-/// `module_tc` with the registers of calls between `regions` in host registers.
+/// `module_tc` with the registers of calls between `regions` in host registers. `reads_flags`:
+/// `Indirect::reads_flags`.
 pub fn module_tc_registers(
     regions: &[&Region],
     resolve: &dyn Fn(u32) -> Option<String>,
     row: &'static crate::calls::Row,
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+    reads_flags: Option<&std::collections::BTreeSet<u32>>,
 ) -> String {
     let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
     check::module(module_tc_inner(
@@ -3559,6 +3561,7 @@ pub fn module_tc_registers(
             depths,
             by_pc: Some(&by_pc),
             row: Some(row),
+            reads_flags,
             ..Links::default()
         },
     ))
@@ -3633,6 +3636,7 @@ pub fn module_tc_linked(
         addresses: plan.addresses,
         wasm: plan.wasm,
         returns_flags: plan.returns_flags.as_ref(),
+        reads_flags: plan.reads_flags.as_ref(),
         ..Links::default()
     };
     let emit =
@@ -4652,8 +4656,8 @@ fn emit_with<'a>(
         guarded_sites = callbacks.guarded;
         late_call_flags = callbacks.late;
     } else if !forwarded.is_empty() && vec_mask(r) == 0 {
-        // Private integer and x87 leaves clear the flags on entry.
-        // A direct call needs the incoming word only on rejection.
+        // A direct call needs the incoming word only on rejection, or for
+        // a leaf that reads it (`call_primary`).
         late_call_flags = r
             .blocks
             .iter()
@@ -4969,10 +4973,11 @@ fn emit_with<'a>(
             );
         }
     }
+    // A recursive call folded into a loop enters the function without flags: never one that
+    // reads its caller's.
+    let folds = !r.split && !bodies_form && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
     let (recurrence, tail) = match mode {
-        // Only a whole function's entry is guaranteed to clear flags
-        // on each recursive call (runtime::tcir::enter).
-        EntryMode::Primary(entry) if !r.split && !bodies_form => {
+        EntryMode::Primary(entry) if folds => {
             let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
             // Asking the resolver about a function can request a C entry for it.
             if (plans.0.is_some() || plans.1.is_some())
@@ -4987,8 +4992,7 @@ fn emit_with<'a>(
     };
     let self_loop = match mode {
         EntryMode::Primary(i)
-            if !r.split
-                && !bodies_form
+            if folds
                 && tail.is_none()
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>

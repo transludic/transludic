@@ -68,7 +68,7 @@ struct Load {
 
 thread_local! {
     static LOAD: RefCell<Option<Load>> = const { RefCell::new(None) };
-    /// The generic module of the functions this thread's next load has the x86-64 variant of.
+    /// What wasm32 compiles for the functions this thread's next load has the x86-64 variant of.
     static INSTEAD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -143,8 +143,10 @@ pub(crate) fn loaded(name: &str, modules: &[&str], entries: &[u32]) {
         std::fs::write(dir.join(format!("m{k}.ll")), ll).unwrap();
     }
     let entries: Vec<String> = entries.iter().map(|e| format!("\"t_{e:x}\"")).collect();
+    // The form that calls with the registers in host registers (llvm_body.rs).
+    let bodies = modules.iter().any(|ll| ll.contains(" @tr_"));
     let json = format!(
-        "{{\"name\": {}, \"modules\": {}, \"entries\": [{}], \"generic_of_native\": {}}}\n",
+        "{{\"name\": {}, \"modules\": {}, \"entries\": [{}], \"generic_of_native\": {}, \"bodies\": {bodies}}}\n",
         quoted(name),
         modules.len(),
         entries.join(", "),
@@ -397,7 +399,7 @@ pub(crate) fn begin(
 }
 
 impl Case {
-    /// The compiled run returned `x` (runtime exit_kind.rs `pack`'s form); `c`: its end, after the interpreter
+    /// The compiled run left with `x` (runtime exit_kind.rs `pack`'s form); `c`: its end, after the interpreter
     /// carried on where the test has it do so, the interpreter having stepped `called`
     /// instructions for it (its callees); `i`: the interpreter's end from the same start, which
     /// a wasm run must reach too, in the flags of `mask`, any NaN for a NaN where the test takes

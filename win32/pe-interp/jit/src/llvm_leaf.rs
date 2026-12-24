@@ -1045,7 +1045,8 @@ impl Lx<'_> {
     }
 
     /// The normal call path has pushed the guest return address and
-    /// committed the GPRs. The trampoline check precedes the flags reset:
+    /// committed the GPRs. The trampoline check comes before the callee's
+    /// flags, which are the caller's where it reads them and else none:
     /// a full stack or pending interrupt returns the target PC unchanged.
     /// Inline leaf bodies account for any skipped depth themselves.
     /// General direct targets execute with a real frame and process
@@ -1069,7 +1070,11 @@ impl Lx<'_> {
         self.restore_call_flags(c.exit.state[P_FLAGS as usize]);
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(run.clone());
-        self.store_state(S_FLAGS, "0");
+        if self.reads_flags.is_some_and(|m| m.contains(&pc)) {
+            self.restore_call_flags(c.exit.state[P_FLAGS as usize]);
+        } else {
+            self.store_state(S_FLAGS, "0");
+        }
         let regs = if self.private_regs {
             "%leaf_regs"
         } else {
@@ -1116,7 +1121,7 @@ impl Lx<'_> {
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
             None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
         };
-        // Keep the stub's real depth, cleared flags and full dispatch
+        // Keep the stub's real depth, its flags and full dispatch
         // semantics (including cache fills, hooks and redirection).
         let jump = if !leaf
             && !self.private_regs

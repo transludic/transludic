@@ -39,7 +39,7 @@ pub struct Indirect<'a> {
     /// codegen/callflags.rs); None: every one does.
     pub(super) returns_flags: Option<BTreeSet<u32>>,
     /// The functions that read the flags they are entered with; None: every one may.
-    pub reads_flags: Option<BTreeSet<u32>>,
+    pub(super) reads_flags: Option<BTreeSet<u32>>,
     /// The functions with an instruction that writes the direction flag (tc callflags.rs): what
     /// they do about it is llvm_body.rs `hand_flags`.
     pub direction: BTreeSet<u32>,
@@ -192,6 +192,13 @@ impl<'a> Indirect<'a> {
     /// Only `marks` store the flags they return with: nothing reads any other's.
     pub fn return_flags(&mut self, marks: BTreeSet<u32>) {
         self.returns_flags = Some(marks);
+    }
+
+    /// Only `marks` read the flags they are entered with: a direct call hands them to no other
+    /// function. An entry in values (`abi::Signature`) has no place for them.
+    pub fn read_flags(&mut self, marks: BTreeSet<u32>) {
+        self.signatures.retain(|pc, _| !marks.contains(pc));
+        self.reads_flags = Some(marks);
     }
 
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
