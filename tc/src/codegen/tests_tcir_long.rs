@@ -40,8 +40,8 @@ fn state(blocks: &[(u32, &[u8], Option<&str>)]) -> State {
 }
 
 /// Every function (`TC_IR=all`).
-fn everything() -> Long {
-    Long::new(Box::new(|_, _| true))
+fn everything() -> Long<'static> {
+    Long::new(Box::new(|_, _| None))
 }
 
 /// The module's functions run through the driver: the run, and the text written.
@@ -125,12 +125,67 @@ fn a_function_lowers_and_gets_its_wrapper() {
 #[test]
 fn a_function_not_picked_is_an_error() {
     let state = state(&[(0x1000, MOV_RET, None)]);
-    let mut long = Long::new(Box::new(|pc, _| pc != 0x1000));
+    let mut long = Long::new(Box::new(|pc, _| {
+        (pc == 0x1000).then_some("not selected (TC_IR)")
+    }));
     let (_, text, took) = run(&state, &mut long);
     assert_eq!(took, [(0x1000, false)]);
     assert!(text.is_empty() && long.lowered.is_empty());
     let why: Vec<(u32, &str)> = long.refused.iter().map(|(f, r)| (*f, r.why)).collect();
     assert_eq!(why, [(0x1000, "not selected (TC_IR)")]);
+}
+
+/// A function TC_IR_SKIP lists is an error with the list as its reason, and so is each chunk of
+/// a listed function that was split.
+#[test]
+fn a_function_in_the_skip_list_is_an_error_that_says_so() {
+    let sel = tcir::Selection {
+        all: false,
+        list: HashSet::from([0x1000, 0x1010, 0x1020]),
+        skip: HashSet::from([0x1000]),
+    };
+    let state = state(&[
+        (0x1000, MOV_RET, None),
+        (0x1010, MOV_RET, None),
+        (0x1020, MOV_RET, None),
+        (0x1030, MOV_RET, None),
+    ]);
+    let entries = [0x1010, 0x1020, 0x1030];
+    let mut part = func::partition(&state.blocks, &state.jump_targets, 0x1000, &entries);
+    part.split = HashMap::from([(0x1000, 0x1000), (0x1010, 0x1000)]);
+    let mut long = Long::picked_by(&sel);
+    let mut cg = CodeGen::new(&state, false, true, false);
+    let took: Vec<(u32, bool)> = (part.funcs.iter())
+        .map(|f| (f.entry, cg.try_ir_long(&mut long, f, &part, &state.blocks)))
+        .collect();
+    assert_eq!(
+        took,
+        [
+            (0x1000, false),
+            (0x1010, false),
+            (0x1020, true),
+            (0x1030, false)
+        ]
+    );
+    let why: Vec<(u32, &str)> = long.refused.iter().map(|(f, r)| (*f, r.why)).collect();
+    assert_eq!(
+        why,
+        [
+            (0x1000, "excluded (TC_IR_SKIP)"),
+            (0x1010, "excluded (TC_IR_SKIP)"),
+            (0x1030, "not selected (TC_IR)")
+        ]
+    );
+}
+
+/// The total tools/verify_ir.py reads (`tc IR: wrote (\d+) IR files`).
+#[test]
+fn the_log_names_the_files_written() {
+    let names = ["t_1000.ll", "t_1000.ll-x86_64", "t_1010.ll"].map(String::from);
+    assert_eq!(
+        super::wrote(&HashSet::from(names)),
+        "tc IR: wrote 3 IR files (2 .ll, 1 .ll-x86_64)"
+    );
 }
 
 /// rdtsc; ret, and nop; lock inc dword [rax]; rdtsc; ret.
@@ -211,7 +266,9 @@ fn tc_fails_with_the_whole_list_of_what_is_not_lowered() {
     let _ = std::fs::remove_dir_all(&dir);
     let two = two_refused();
     // 0x1000 is not picked (TC_IR), 0x1010 has two instructions that don't lower.
-    let mut long = Long::new(Box::new(|pc, _| pc != 0x1000));
+    let mut long = Long::new(Box::new(|pc, _| {
+        (pc == 0x1000).then_some("not selected (TC_IR)")
+    }));
     let part = func::partition(&two.blocks, &two.jump_targets, 0x1000, &[0x1010]);
     let mut cg = CodeGen::new(&two, false, true, false);
     for f in &part.funcs {

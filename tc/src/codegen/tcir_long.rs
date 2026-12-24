@@ -112,13 +112,13 @@ impl Refused {
     }
 }
 
-/// Whether TC_IR picks the function (or chunk) at an address of a partition.
-type Wants = Box<dyn Fn(u32, &Partition) -> bool>;
+/// Why the function (or chunk) at this entry of the partition isn't even tried, if it isn't.
+type LeftOut<'a> = Box<dyn Fn(u32, &Partition) -> Option<&'static str> + 'a>;
 
 /// A run of the long pipeline over a module's functions.
-pub(super) struct Long {
-    /// The functions `TC_IR` and `TC_IR_SKIP` pick. One they don't is as an unlowered one.
-    wants: Wants,
+pub(super) struct Long<'a> {
+    /// What `TC_IR` and `TC_IR_SKIP` leave out. It counts as not lowered.
+    left_out: LeftOut<'a>,
     funcs: Vec<ir_long::Func>,
     /// entry, blocks, instructions
     lowered: Vec<(u32, usize, usize)>,
@@ -130,10 +130,10 @@ pub(super) struct Long {
     builtins: RefCell<BTreeMap<String, String>>,
 }
 
-impl Long {
-    fn new(wants: Wants) -> Long {
+impl<'a> Long<'a> {
+    fn new(left_out: LeftOut<'a>) -> Self {
         Long {
-            wants,
+            left_out,
             funcs: Vec::new(),
             lowered: Vec::new(),
             refused: Vec::new(),
@@ -141,12 +141,22 @@ impl Long {
             builtins: RefCell::default(),
         }
     }
+
+    fn picked_by(sel: &'a tcir::Selection) -> Self {
+        Long::new(Box::new(move |pc, part| {
+            if sel.excludes(pc, part) {
+                Some("excluded (TC_IR_SKIP)")
+            } else {
+                (!sel.wants(pc, part)).then_some("not selected (TC_IR)")
+            }
+        }))
+    }
 }
 
 /// The run for this module: 64-bit code in IR mode. An error with the instrumentation that
 /// only Rust mode has.
-pub(super) fn selection(cg: &CodeGen) -> Result<Option<Long>> {
-    let Some(sel) = tcir::selection().filter(|_| super::long_mode()) else {
+pub(super) fn selection<'a>(cg: &CodeGen<'a>) -> Result<Option<Long<'a>>> {
+    let Some(sel) = cg.ir_select.filter(|_| super::long_mode()) else {
         return Ok(None);
     };
     let rust_only = [
@@ -158,7 +168,7 @@ pub(super) fn selection(cg: &CodeGen) -> Result<Option<Long>> {
     if let Some((what, _)) = rust_only.iter().find(|(_, on)| *on) {
         anyhow::bail!("TC_IR with {what}: 64-bit code compiled through the IR doesn't have it");
     }
-    Ok(Some(Long::new(Box::new(|pc, part| sel.wants(pc, part)))))
+    Ok(Some(Long::picked_by(sel)))
 }
 
 impl CodeGen<'_> {
@@ -307,16 +317,10 @@ impl CodeGen<'_> {
         part: &Partition,
         blocks: &HashMap<u32, Block>,
     ) -> bool {
-        // What the 32-bit pipeline leaves to Rust mode: tc's cold functions (TC_KEEP_FUNCS)
-        // and what TC_IR doesn't pick.
-        let left = if self.cur_cold.get() {
-            Some("cold function")
-        } else if !(long.wants)(f.entry, part) {
-            Some("not selected (TC_IR)")
-        } else {
-            None
-        };
-        if let Some(why) = left {
+        // What the 32-bit pipeline leaves to Rust mode: what TC_IR doesn't pick, what
+        // TC_IR_SKIP lists, and tc's cold functions (TC_KEEP_FUNCS).
+        let cold = self.cur_cold.get().then_some("cold function");
+        if let Some(why) = (long.left_out)(f.entry, part).or(cold) {
             long.refused.push((f.entry, Refused::plain(why)));
             return false;
         }
@@ -394,6 +398,8 @@ impl CodeGen<'_> {
                 }
             }
         }
+        // tools/verify_ir.py (deusex-web) compares this total with the files it checked.
+        log::info!("{}", wrote(&names));
         self.line(mode_check());
         for owner in called {
             self.line(c_entry(owner));
@@ -408,6 +414,16 @@ impl CodeGen<'_> {
         write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
         Ok(())
     }
+}
+
+/// The log's line for the files written, as tcir.rs words it.
+fn wrote(names: &HashSet<String>) -> String {
+    let native = names.iter().filter(|n| n.ends_with(".ll-x86_64")).count();
+    format!(
+        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64)",
+        names.len(),
+        names.len() - native
+    )
 }
 
 /// The generated crate's build.rs (tcir_build.rs, written verbatim, as tcir.rs does).
