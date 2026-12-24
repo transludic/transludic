@@ -200,10 +200,17 @@ pub(super) fn terminated_pending(tid: u32) -> bool {
 /// a wait (gil::wait_until), at a builtin's return (crate::ucsnap), before a new thread's
 /// entry point, and before a thread's own end (which mustn't signal it twice). A thread
 /// preempted inside its own code (a spin hand-over) stops at its next builtin's return.
+/// One load, in line, while no thread has been terminated: every builtin's wrapper ends with it.
+#[inline(always)]
 pub fn stop_if_terminated() {
-    if TERMINATIONS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
+    if TERMINATIONS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        stop_terminated();
     }
+}
+
+#[cold]
+#[inline(never)]
+fn stop_terminated() {
     let Some(tid) = crate::crash::thread_id() else {
         return;
     };
