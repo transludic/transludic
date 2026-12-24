@@ -488,6 +488,35 @@ pub enum Packed {
     MaddW,
     /// psadbw: per 8 bytes, the sum of |a - b| of the unsigned bytes, in 16 bits, the rest 0.
     SadB,
+    /// tc only, from here on (front.rs `packed`): the word, dword and qword forms that the
+    /// other back ends compute on the dword lanes.
+    /// paddw, psubw: wrapping words.
+    AddW,
+    SubW,
+    /// paddsw, psubsw: signed saturation; psubusw: unsigned.
+    AddSW,
+    SubSW,
+    SubUW,
+    /// pmaxsw, pminsw.
+    MaxSW,
+    MinSW,
+    /// psllw, psrlw, psraw and pslld, psrld, psrad by the low qword of b (an immediate count
+    /// is that qword as constants). A count past 15 or 31 zeros every lane of the logical
+    /// ones and fills every lane of the arithmetic ones with its sign.
+    ShlW,
+    ShrW,
+    SarW,
+    ShlD,
+    ShrD,
+    SarD,
+    /// packssdw: `a`'s signed dwords to words, saturated, then `b`'s.
+    PackSD,
+    /// pcmpeqd, pcmpgtd (signed): all ones or 0.
+    EqD,
+    GtD,
+    /// paddq, psubq: wrapping qwords.
+    AddQ,
+    SubQ,
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
