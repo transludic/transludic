@@ -144,12 +144,30 @@ fn note_absent(ctx: &Context, i: &Instruction, why: &str) {
     ABSENT_NOTED.with(|n| n.borrow_mut().push(what));
 }
 
-/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
-/// the instructions of extensions cpuid doesn't report (steppable.rs `absent`: SSSE3 and up, and
-/// xgetbv). What `illegal` says of it where nothing delivers the fault.
+/// Whether `i` has an illegal LOCK prefix (Intel SDM vol. 2A LOCK): LOCK is valid only on
+/// the listed read-modify-write instructions with a memory destination (operand 0, or either
+/// operand for XCHG). Any other LOCK prefix raises #UD.
+pub(super) fn invalid_lock(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    if !i.has_lock_prefix() {
+        return false;
+    }
+    match i.mnemonic() {
+        Add | Adc | And | Btc | Btr | Bts | Cmpxchg | Cmpxchg8b | Dec | Inc | Neg | Not | Or
+        | Sbb | Sub | Xadd | Xor => i.op0_kind() != OpKind::Memory,
+        Xchg => i.op0_kind() != OpKind::Memory && i.op1_kind() != OpKind::Memory,
+        _ => true,
+    }
+}
+
+/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2,
+/// an illegal LOCK prefix, and the instructions of extensions cpuid doesn't report
+/// (steppable.rs `absent`: SSSE3 and up, and xgetbv). What `illegal` says of it where nothing
+/// delivers the fault.
 pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
     match i.mnemonic() {
         Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
+        _ if invalid_lock(i) => Some("invalid LOCK prefix"),
         _ if super::absent(i) => {
             Some("cpuid doesn't report its extension, so it is an invalid opcode")
         }
@@ -809,6 +827,9 @@ pub mod class {
 /// `step`, and which handler ran the instruction (`class`; UNKNOWN for a locked step).
 fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     use class::*;
+    if invalid_lock(i) {
+        return (Flow::Jump(illegal(ctx, i, "invalid LOCK prefix")), UNKNOWN);
+    }
     if i.pre.lockish && crate::interrupt::atomic_locked() && locked_step(ctx, i) {
         return (Flow::Next, UNKNOWN);
     }
@@ -1436,6 +1457,9 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
 /// planes). The null-page check is Memory::atomic_*'s. Only in parallel mode (step).
 pub(crate) fn locked_step(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
+    if invalid_lock(i) {
+        return false;
+    }
     let Some(m) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
         return false;
     };
@@ -1704,6 +1728,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             if f.contains(Flags::ZF) {
                 set(ctx, i, 0, s);
             } else {
+                // Intel SDM vol. 2A CMPXCHG: writes DEST back even on mismatch ("DEST := DEST").
+                if i.op_kind(0) == OpKind::Memory {
+                    set(ctx, i, 0, d);
+                }
                 reg_set(ctx, acc, d);
             }
             ctx.cpu.flags = f;
@@ -1719,6 +1747,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 let n = (r.ecx as u64) << 32 | r.ebx as u64;
                 ctx.memory.write::<u64>(a, n);
             } else {
+                // Intel SDM vol. 2A CMPXCHG8B: writes the read value back even on mismatch.
+                ctx.memory.write::<u64>(a, v);
                 ctx.cpu.regs.set_edx_eax(v);
             }
             ctx.cpu.flags.set(Flags::ZF, eq);

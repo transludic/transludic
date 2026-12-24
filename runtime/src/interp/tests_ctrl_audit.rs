@@ -399,3 +399,107 @@ fn e81_pop_esp_relative_and_stack_ops() {
         (1, 2, 3, 4, 0x8000, 6, 7, 8)
     );
 }
+
+// ---- E8.2: Illegal LOCK -> #UD and unlocked CMPXCHG* mismatch write-back.
+
+#[test]
+fn e82_illegal_lock_raises_ud_and_valid_lock_succeeds() {
+    let _serial = super::tests::serial();
+    let illegal_cases: &[&[u8]] = &[
+        &[0xf0, 0x01, 0xd8],       // lock add eax, ebx (reg dest)
+        &[0xf0, 0x90],             // lock nop
+        &[0xf0, 0x89, 0x18],       // lock mov [eax], ebx (non-lockable)
+        &[0xf0, 0x03, 0x03],       // lock add eax, [ebx] (mem src, reg dest)
+        &[0xf0, 0x40],             // lock inc eax (reg dest)
+        &[0xf0, 0x0f, 0xa3, 0x00], // lock bt [eax], eax (non-lockable)
+        &[0xf0, 0x87, 0xd8],       // lock xchg eax, ebx (reg-reg)
+    ];
+    for &bytes in illegal_cases {
+        // Even with NO_INVALID_CHECK (so iced decodes the mnemonic with has_lock_prefix()),
+        // invalid_lock catches it, locked_step declines it, and step raises #UD.
+        let i = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NO_INVALID_CHECK).decode();
+        assert!(
+            super::isa::invalid_lock(&i),
+            "{bytes:02x?}: expected invalid_lock"
+        );
+        assert!(
+            super::isa::raises_ud(&i).is_some(),
+            "{bytes:02x?}: expected raises_ud"
+        );
+        let mut ctx = fresh_ctx();
+        ctx.cpu.regs.eax = 0x4000;
+        ctx.cpu.regs.ebx = 0x5000;
+        assert!(
+            !super::isa::locked_step_any(&mut ctx, &i),
+            "{bytes:02x?}: locked_step must decline illegal LOCK"
+        );
+        let h = super::tests_ud::Handler::invalid_opcode(0x2_0100);
+        match step(&mut ctx, &i) {
+            Flow::Jump(0x2_0100) => {}
+            _ => panic!("{bytes:02x?}: expected #UD handler jump"),
+        }
+        assert_eq!(h.seen(), [(0x1000, 0x4000, 0)], "{bytes:02x?}");
+    }
+
+    // Valid LOCK forms on memory destinations are accepted.
+    let valid_cases: &[&[u8]] = &[
+        &[0xf0, 0x01, 0x18],       // lock add [eax], ebx
+        &[0xf0, 0x0f, 0xc1, 0x18], // lock xadd [eax], ebx
+        &[0xf0, 0x87, 0x18],       // lock xchg [eax], ebx
+        &[0xf0, 0x0f, 0xb1, 0x18], // lock cmpxchg [eax], ebx
+        &[0xf0, 0x0f, 0xc7, 0x08], // lock cmpxchg8b [eax]
+        &[0xf0, 0x0f, 0xab, 0x18], // lock bts [eax], ebx
+    ];
+    for &bytes in valid_cases {
+        let i = decode32(0x1000, bytes);
+        assert!(
+            !super::isa::invalid_lock(&i),
+            "{bytes:02x?}: valid LOCK rejected"
+        );
+        assert!(
+            super::isa::raises_ud(&i).is_none(),
+            "{bytes:02x?}: valid LOCK raised #UD"
+        );
+    }
+}
+
+#[test]
+fn e82_cmpxchg_and_cmpxchg8b_mismatch_write_back() {
+    // Verify unlocked cmpxchg [ecx], edx performs the write-back cycle on mismatch via with_locked
+    // (which captures the value written to the memory operand).
+    let mut ctx = fresh_ctx();
+    ctx.cpu.regs.eax = 1;
+    ctx.cpu.regs.ecx = 0x4000;
+    ctx.cpu.regs.edx = 9;
+    let i = decode32(0x1000, &[0x0f, 0xb1, 0x11]); // cmpxchg [ecx], edx
+    // Force lockish path capture by using lock cmpxchg [ecx], edx in with_locked, and also test
+    // plain cmpxchg [ecx], edx directly.
+    let i_lock = decode32(0x1000, &[0xf0, 0x0f, 0xb1, 0x11]);
+    let (_, wrote) = super::isa::with_locked(0x42, || step(&mut ctx, &i_lock));
+    assert_eq!(
+        wrote,
+        Some(0x42),
+        "cmpxchg mismatch must write back read value"
+    );
+    assert_eq!(ctx.cpu.regs.eax, 0x42);
+    assert!(!ctx.cpu.flags.contains(Flags::ZF));
+
+    // Plain unlocked cmpxchg and cmpxchg8b mismatch semantics.
+    ctx.memory.write::<u32>(0x4000, 0x77);
+    ctx.cpu.regs.eax = 1;
+    step(&mut ctx, &i);
+    assert_eq!(ctx.cpu.regs.eax, 0x77);
+    assert_eq!(ctx.memory.read::<u32>(0x4000), 0x77);
+    assert!(!ctx.cpu.flags.contains(Flags::ZF));
+
+    ctx.memory.write::<u64>(0x4010, 0x1122_3344_5566_7788);
+    ctx.cpu.regs.ecx = 0x4010;
+    ctx.cpu.regs.edx = 0;
+    ctx.cpu.regs.eax = 0;
+    ctx.cpu.regs.ebx = 0xaaaa;
+    // cmpxchg8b [ecx] (0f c7 09)
+    step(&mut ctx, &decode32(0x1000, &[0x0f, 0xc7, 0x09]));
+    assert_eq!(ctx.cpu.regs.get_edx_eax(), 0x1122_3344_5566_7788);
+    assert_eq!(ctx.memory.read::<u64>(0x4010), 0x1122_3344_5566_7788);
+    assert!(!ctx.cpu.flags.contains(Flags::ZF));
+}
