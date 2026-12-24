@@ -164,16 +164,16 @@ fn other_entries_keep_the_wrapping_form() {
         assert!(ll.contains("= add i32 %b0_p4, 8"), "{ll}");
     };
     wrapped(&llvm::module_tc(&[&r], &|_| None));
-    wrapped(&llvm::module_tc_target(&[&r], &|_| None, false, true));
+    wrapped(&llvm::module_tc_target(&[&r], &|_| None, false));
     wrapped(&llvm::module(&[&r]));
     let by_pc = [(CODE, &r)].into();
     let plan = llvm::Indirect::default();
     assert_eq!(plan.addresses, Addresses::Wrapping);
-    wrapped(&llvm::module_tc_linked(&r, &by_pc, &|_| None, false, &plan).0);
+    wrapped(&llvm::module_tc_linked(&r, &by_pc, &|_| None, &plan).0);
     // tc's option reaches the function through the plan.
     let mut plan = llvm::Indirect::default();
     plan.addresses = Addresses::Flat;
-    let ll = llvm::module_tc_linked(&r, &by_pc, &|_| None, false, &plan).0;
+    let ll = llvm::module_tc_linked(&r, &by_pc, &|_| None, &plan).0;
     assert_eq!(flat(&ll, 8), 3, "{ll}");
     check_addressed(
         "other_entries_keep_the_wrapping_form",

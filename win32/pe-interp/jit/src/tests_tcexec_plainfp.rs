@@ -243,7 +243,6 @@ fn tc_sse_arithmetic_is_llvms() {
         cases,
         32,
         &Hooks::none(),
-        false,
         |ll| assert!(!ll.contains("@tcir_result") && !ll.contains(" asm \"")),
     );
     if !tools("tc_sse_arithmetic_is_llvms") {
@@ -382,7 +381,6 @@ fn tc_nan_operands_still_decide() {
         cases,
         32,
         &Hooks::none(),
-        false,
         |_| {},
     );
 }
