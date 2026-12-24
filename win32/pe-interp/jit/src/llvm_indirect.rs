@@ -10,6 +10,9 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 /// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
+    /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
+    /// (`shared_load`). Off, it does for every target.
+    pub wasm: bool,
     /// tc's Rust-mode plans, indexed by function and then block PC.
     pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,

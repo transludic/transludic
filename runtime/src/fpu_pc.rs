@@ -84,7 +84,8 @@ pub fn x87_pc_on() -> bool {
 /// What to OR into a control word before reading its PC: 0x200 while PC = 24 is ignored, else 0.
 #[inline(always)]
 pub fn x87_pc_force() -> u16 {
-    PC_FORCE.load(Ordering::Relaxed)
+    // Set once at startup: a loop may as well read it once.
+    crate::interrupt::polled!(PC_FORCE)
 }
 
 /// Whether the f64 operation's result is the x87's (RC nearest, PC 53 or 64 bits or the

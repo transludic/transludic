@@ -917,9 +917,10 @@ impl Lx<'_> {
                 depth_slot(&format!("{me}dp"))
             );
         }
+        let load = self.shared_load(Shared::MaxDepth);
         let _ = writeln!(
             self.body,
-            "  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+            "  {me}limit = {load}, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );

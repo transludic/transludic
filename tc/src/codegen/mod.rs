@@ -1939,7 +1939,7 @@ regs.esp = {stack_pointer:#x};
                 );
                 self.returns_flags = Some(marks);
             }
-            self.finish_ir(outdir, &ir, &part)?;
+            self.finish_ir(outdir, &ir, &part, target())?;
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
                 tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;

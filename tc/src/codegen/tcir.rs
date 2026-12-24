@@ -752,6 +752,9 @@ fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
     })
 }
 
+/// In a crate with IR functions translated without --target wasm: a build for a browser stops.
+const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
+
 impl CodeGen<'_> {
     /// Lower `f` whole, or say why not.
     pub(super) fn try_ir(
@@ -1025,7 +1028,13 @@ impl CodeGen<'_> {
     }
 
     /// After the functions: the C entries IR code calls, `ir/*.ll`, the reports and build.rs.
-    pub(super) fn finish_ir(&mut self, outdir: &str, ir: &Ir, part: &Partition) -> Result<()> {
+    pub(super) fn finish_ir(
+        &mut self,
+        outdir: &str,
+        ir: &Ir,
+        part: &Partition,
+        target: Option<super::Target>,
+    ) -> Result<()> {
         let dir = format!("{outdir}/ir");
         if ir.regions.is_empty() {
             clear_ir(outdir);
@@ -1042,6 +1051,7 @@ impl CodeGen<'_> {
         plan.depths = Some(&ir.depths);
         plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
             .then_some(&crate::calls::X86_64);
+        plan.wasm = target == Some(super::Target::Wasm);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -1145,6 +1155,11 @@ impl CodeGen<'_> {
             "runtime::ir_mode_check!({});",
             runtime::exit_kind::ABI
         ));
+        // Another target's text runs in a browser too, only slower, so nothing else would tell.
+        // Text for wasm in a native build is slower at most as well: that builds.
+        if target != Some(super::Target::Wasm) {
+            self.line(NOT_FOR_WASM);
+        }
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }

@@ -285,9 +285,58 @@ struct Links<'a> {
     mid_start: bool,
     facts: Option<&'a BodyFacts>,
     addresses: Addresses,
+    /// The text is for wasm alone (`Indirect::wasm`).
+    wasm: bool,
+}
+
+/// A word of the runtime that compiled code reads and another thread may write. Nothing else is
+/// synchronized by any of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shared {
+    /// `tcir_max_depth`: the bound on nested calls, 0 while an interrupt is requested. Read
+    /// before a call, which keeps the read in a loop. Where the callee was inlined, and neither
+    /// it nor the loop stores or calls, the read may happen once for the loop: the interrupt
+    /// then waits for the loop's end. It has one: a loop that waits for memory to change has a
+    /// call of its own (Op::Spin, Op::Barrier).
+    MaxDepth,
+    /// `tcir_safepoint_requests`: threads asked to stop at their next loop head (Op::Barrier).
+    /// The one word a loop must read again each time round: a loop only another thread ends
+    /// would never see the request. The barrier's call of `tcir_safepoint` is in the loop and
+    /// may write anything, so no compiler can move the read out. A built module is checked for
+    /// it (web/wasm_requests.py).
+    Requests,
+    /// `tcir_parallel`: guest threads run in parallel. Set before guest code starts and fixed
+    /// from then on (runtime interrupt.rs ATOMIC_LOCKED), and no loop waits for it to change: a
+    /// read before the loop is as good as one in it.
+    Parallel,
+}
+
+/// The load of a shared word: its instruction, up to the metadata.
+///
+/// Relaxed atomic in general. For wasm a plain load, which reads an aligned word whole there
+/// too: wasm has no relaxed atomic, and Safari compiles its (sequentially consistent) atomic
+/// load as an atomic add of 0, some 20 times the price. Volatile, so that LLVM keeps the load
+/// where it is written. That binds LLVM only: Safari's optimising compiler moves a plain load
+/// out of a loop that neither stores nor calls, so each word says above why that does no harm
+/// or can't happen.
+pub(crate) fn shared_load(word: Shared, wasm: bool) -> &'static str {
+    match (word, wasm) {
+        (Shared::MaxDepth, false) => {
+            "load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4"
+        }
+        (Shared::MaxDepth, true) => "load volatile i32, ptr @tcir_max_depth, align 4",
+        (Shared::Requests, false) => {
+            "load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4"
+        }
+        (Shared::Requests, true) => "load volatile i32, ptr @tcir_safepoint_requests, align 4",
+        (Shared::Parallel, false) => "load atomic i8, ptr @tcir_parallel monotonic, align 1",
+        (Shared::Parallel, true) => "load volatile i8, ptr @tcir_parallel, align 1",
+    }
 }
 
 struct Lx<'a> {
+    /// The text is for wasm alone (`Indirect::wasm`).
+    wasm: bool,
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
@@ -418,6 +467,11 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
 }
 
 impl Lx<'_> {
+    /// `shared_load` for this module's target.
+    fn shared_load(&self, word: Shared) -> &'static str {
+        shared_load(word, self.wasm)
+    }
+
     fn val(&self, v: V) -> String {
         self.val_at(self.bi, v)
     }
@@ -1406,7 +1460,9 @@ impl Lx<'_> {
         {
             // Seed both PHIs. Leaving the first word undefined lets the
             // previous outer iteration's value stay live across the reset.
-            self.body += "  %exchange_mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            let load = self.shared_load(Shared::Parallel);
+            let _ = writeln!(self.body, "  %exchange_mode = {load}");
+            self.body += "\
   %exchange_serial = icmp eq i8 %exchange_mode, 0
   store i32 0, ptr %exchange_slot, align 4
   store i1 false, ptr %exchange_valid, align 1\n";
@@ -2196,9 +2252,10 @@ impl Lx<'_> {
                     // load and a cold call that returns. Nothing is spilled for it: the hook
                     // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
                     let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                    let load = self.shared_load(Shared::Requests);
                     let _ = writeln!(
                         self.body,
-                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
                     );
                     self.label(sp);
                     let _ = writeln!(self.body, "  call void @tcir_safepoint()\n  br label %{go}");
@@ -3511,6 +3568,7 @@ pub fn module_tc_linked(
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         addresses: plan.addresses,
+        wasm: plan.wasm,
         returns_flags: plan.returns_flags.as_ref(),
         ..Links::default()
     };
@@ -3595,7 +3653,23 @@ fn emit_linked(
         }
     };
     #[cfg(test)]
-    crate::tests_tcgeneric::written(native, &ll);
+    {
+        crate::tests_tcgeneric::written(native, &ll);
+        if !native && !links.wasm {
+            let narrow = enter.as_ref().map(|enter| entries::Narrow {
+                pc: r.pc,
+                enter,
+                cases: Default::default(),
+            });
+            let links = Links {
+                wasm: true,
+                narrow: narrow.as_ref(),
+                ..links
+            };
+            let wasm = module_tc_inner(regions, resolve, false, &regions[1..], links);
+            crate::tests_tcgeneric::wasm_loads(&ll, &wasm);
+        }
+    }
     check::module(ll)
 }
 
@@ -3619,6 +3693,7 @@ pub fn module_tc_body(
         reads_flags: plan.reads_flags.as_ref(),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
+        wasm: plan.wasm,
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &inlined, links)
@@ -3665,6 +3740,7 @@ fn module_tc_inner(
             Links {
                 dead_returns: links.dead_returns,
                 addresses: links.addresses,
+                wasm: links.wasm,
                 returns_flags: links.returns_flags,
                 ..Links::default()
             },
@@ -4659,7 +4735,11 @@ fn emit_with<'a>(
     let mut entered: Vec<(usize, usize)> = Vec::new();
     if let Some(sig) = values {
         if sig.words[0].is_some() {
-            entry += "  %parallel_args = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %serial_args = icmp eq i8 %parallel_args, 0\n";
+            let load = shared_load(Shared::Parallel, links.wasm);
+            let _ = writeln!(
+                entry,
+                "  %parallel_args = {load}\n  %serial_args = icmp eq i8 %parallel_args, 0"
+            );
         }
         let _ = writeln!(entry, "  br label %b{}", sig.entry);
         incoming
@@ -4986,6 +5066,7 @@ fn emit_with<'a>(
                 resumed: 0,
             });
         let mut lx = Lx {
+            wasm: links.wasm,
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,

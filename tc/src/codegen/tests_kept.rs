@@ -411,7 +411,7 @@ fn a_gap_in_the_rules_stops_the_build() {
             regions: vec![r.unwrap_or_else(|e| panic!("not lowered: {e:?}"))],
             ..Default::default()
         };
-        let done = cg.finish_ir(dir.to_str().unwrap(), &ir, &part);
+        let done = cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None);
         match done {
             Ok(()) => assert!(!fails, "{to:x}"),
             Err(e) => assert!(fails && format!("{e}").contains("0x401005"), "{to:x}: {e}"),
