@@ -27,15 +27,25 @@ pub fn with(
     direct: &[u32],
     whole: &dyn Fn(u32) -> Option<u32>,
 ) -> BTreeMap<u32, Func> {
+    with_open(regions, direct, &|_| false, whole)
+}
+
+/// `with`, `open` the functions whose address is somewhere.
+fn with_open(
+    regions: &[Region],
+    direct: &[u32],
+    open: &dyn Fn(u32) -> bool,
+    whole: &dyn Fn(u32) -> Option<u32>,
+) -> BTreeMap<u32, Func> {
     let refs: Vec<&Region> = regions.iter().collect();
     let facts = analyze(&refs, STRICT, &|_| None);
     let callers = Callers {
-        open: &|_| true,
+        open,
         direct: &direct.iter().copied().collect::<BTreeSet<_>>(),
         indirect: 0,
         whole,
     };
-    lanes::analyze(&refs, &facts, &|_| None, &callers)
+    lanes::analyze(&refs, &facts, &callers)
 }
 
 /// A chunk of a split function whose other chunk is at `sibling`, with the jumps between them
@@ -141,7 +151,7 @@ fn floats_in_registers_across_a_call() {
     assert_eq!(c.after, x(0, 1) | x(2, 1) | x(3, 1));
     assert_eq!(c.store, x(1, 1) | x(3, 1));
     assert_eq!(c.load, x(0, 1) | x(3, 1));
-    assert_eq!((f.reads, f.enter, c.lost), (0, 0, 0));
+    assert_eq!((f.reads, f.enter), (0, 0));
 }
 
 /// A plain call moves nothing: G uses the registers for itself.
@@ -198,11 +208,29 @@ fn read_after_the_callers_return() {
     assert_eq!((all[&H].need, all[&G].need), (x(0, 15), x(0, 15)));
 }
 
-/// Through a pointer nothing goes in or out, and where that leaves something is named.
+/// Through a pointer everything written goes in, and what is read again comes back. A caller of
+/// a function that calls through one hands over what it wrote too: G passes it on.
 #[test]
 fn through_a_pointer() {
-    let bodies: [(u32, Body); 2] = [
+    const K: u32 = 0x4000;
+    let bodies: [(u32, Body); 4] = [
         (F, |a| {
+            a.movss(xmm0, dword_ptr(DATA))?;
+            a.movss(xmm1, dword_ptr(DATA))?;
+            a.call(dword_ptr(DATA + 16))?;
+            a.movss(dword_ptr(DATA + 4), xmm1)?;
+            a.ret()
+        }),
+        (G, |a| {
+            a.call(dword_ptr(DATA + 16))?;
+            a.ret()
+        }),
+        (H, |a| {
+            a.movss(xmm2, dword_ptr(DATA))?;
+            a.call(G as u64)?;
+            a.ret()
+        }),
+        (K, |a| {
             a.movss(xmm0, dword_ptr(DATA))?;
             a.movss(xmm1, dword_ptr(DATA))?;
             a.call(dword_ptr(DATA + 16))?;
@@ -210,21 +238,41 @@ fn through_a_pointer() {
             a.call(dword_ptr(DATA + 16))?;
             a.ret()
         }),
+    ];
+    let all = of(&bodies);
+    let single = call(&all[&F], 0);
+    assert_eq!((single.store, single.load), (x(0, 15) | x(1, 15), x(1, 1)));
+    let (one, two) = (call(&all[&K], 0), call(&all[&K], 1));
+    // A second pointer call follows, so every word is live after the first; nothing was written since.
+    assert_eq!((one.store, one.load), (x(0, 15) | x(1, 15), EVERY));
+    assert_eq!((two.store, two.load), (0, 0));
+    assert_eq!((all[&G].reads, all[&G].may), (EVERY, EVERY));
+    assert_eq!(call(&all[&H], 0).store, x(2, 15));
+}
+
+/// A function whose address is somewhere returns every word it may have changed, and so does
+/// what it calls; one that only known calls reach, what those read.
+#[test]
+fn a_function_a_pointer_can_reach() {
+    let bodies: [(u32, Body); 2] = [
+        (F, |a| {
+            a.movq(mm0, qword_ptr(DATA))?;
+            a.call(G as u64)?;
+            a.ret()
+        }),
         (G, |a| {
-            a.movss(dword_ptr(DATA), xmm0)?;
+            a.movaps(xmm0, xmmword_ptr(DATA))?;
             a.ret()
         }),
     ];
     let regions: Vec<Region> = bodies.iter().map(|&(pc, b)| region(pc, b)).collect();
-    let all = with(&regions, &[], &|_| None);
-    let f = &all[&F];
-    let (one, two) = (call(f, 0), call(f, 1));
-    assert_eq!((one.lost, one.store, one.load), (x(1, 1), 0, 0));
-    assert_eq!((two.lost, two.store, two.load), (0, 0, 0));
-    let refs: Vec<&Region> = regions.iter().collect();
-    let facts = analyze(&refs, STRICT, &|_| None);
-    assert_eq!(lanes::unfed(&all, &facts, &|_| true), [(G, x(0, 1))]);
-    assert_eq!(lanes::unfed(&all, &facts, &|pc| pc == F), []);
+    let stores = |open: &dyn Fn(u32) -> bool| {
+        let all = with_open(&regions, &[], open, &|_| None);
+        [F, G].map(|pc| all[&pc].sites.last().unwrap().store)
+    };
+    assert_eq!(stores(&|pc| pc == F), [3 << 32, x(0, 15)]);
+    assert_eq!(stores(&|pc| pc == G), [0, x(0, 15)]);
+    assert_eq!(stores(&|_| false), [0, 0]);
 }
 
 /// A direct callee that wasn't lowered reads and changes everything, a jump there too.

@@ -6,7 +6,7 @@
 //! (copies of loops, a leaf in its caller) changes nothing. Ops that share one are joined. A
 //! place that isn't here hands everything over, both ways.
 
-use super::lanes::{EVERY, Lanes, XMM};
+use super::lanes::{EVERY, Lanes};
 use std::collections::BTreeMap;
 
 /// What a call hands over.
@@ -37,19 +37,9 @@ pub(super) struct Callee {
     pub must: Lanes,
 }
 
-/// Each xmm register's first word: a float or a double in the register uses it. The others hold
-/// what some instruction left there more often than a value.
-const FIRST: Lanes = XMM & 0x1111_1111;
-
 impl Hand {
-    /// A call, `after` read after it; `here`: this region goes on after it. A callee behind a
-    /// `pointer` reads and changes nothing. But if a float is read after it, it is one that
-    /// returns it in a register (the math functions of the later C runtimes), and may take one
-    /// in a register too.
-    pub(super) fn call(c: Callee, after: Lanes, here: bool, pointer: bool) -> Hand {
-        if pointer && after & FIRST != 0 {
-            return ALL;
-        }
+    /// A call, `after` read after it; `here`: this region goes on after it.
+    pub(super) fn call(c: Callee, after: Lanes, here: bool) -> Hand {
         let kept = if here { after & !c.may } else { 0 };
         let before = c.reads | after & !c.must & !kept;
         Hand {

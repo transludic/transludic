@@ -4082,6 +4082,17 @@ impl<'a> Fe<'a> {
                 // (the destination may be the source).
                 let d = vr(i.op0_register());
                 let n = if d < 8 { 4 } else { 2 };
+                // Zeroing a vector register with itself does not read its prior value.
+                if matches!(
+                    c,
+                    Pxor_mm_mmm64 | Pxor_xmm_xmmm128 | Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128
+                ) && i.op1_kind() == OpKind::Register
+                    && i.op0_register() == i.op1_register()
+                {
+                    let z = self.c(0);
+                    put(self, &vec![z; n as usize]);
+                    return;
+                }
                 let dl: Vec<V> = (0..n).map(|l| self.xget(d, l)).collect();
                 // punpckl*'s MMX memory form reads 32 bits (runtime interp_isa.rs mget_low).
                 let sn = match c {

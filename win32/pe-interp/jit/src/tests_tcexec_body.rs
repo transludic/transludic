@@ -511,12 +511,12 @@ fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
     let refs: Vec<&Region> = regions.iter().collect();
     let facts = facts::analyze(&refs, crate::tests_facts::STRICT, &|_| None);
     let callers = Callers {
-        open: &|_| true,
+        open: &|_| false,
         direct: &direct.iter().copied().collect(),
         indirect: 0,
         whole: &|_| None,
     };
-    let lanes = facts::lanes::analyze(&refs, &facts, &|_| None, &callers);
+    let lanes = facts::lanes::analyze(&refs, &facts, &callers);
     let words = lanes.into_iter().map(|(pc, f)| (pc, f.words)).collect();
     let set = |plan: &mut llvm::Indirect<'_>| plan.words = Some(words);
     link_regions(name, ctx, &regions, &BTreeSet::new(), |pc| pc, set)
