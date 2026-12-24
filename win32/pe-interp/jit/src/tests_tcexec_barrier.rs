@@ -548,15 +548,30 @@ fn start_thread_by(
 /// Wait until the thread is at its loop (its `mov [DATA+4], 1` has run). It can't have
 /// returned: nothing has written the word that ends the loop.
 fn at_the_loop(mem: usize, thread: &std::thread::JoinHandle<(u32, u32)>) {
+    let started = std::time::Instant::now();
     while word(mem, DATA + 4).load(Ordering::SeqCst) != 1 {
         assert!(!thread.is_finished(), "the thread ended before its loop");
+        assert!(
+            started.elapsed() < LIMIT,
+            "the thread never got to its loop"
+        );
         std::thread::yield_now();
     }
 }
 
-/// How long a loop gets to see the write that ends it: only a loop that never does takes this
-/// long, however busy the host is.
+/// How long a thread gets to reach its loop, and the loop to see the write that ends it: only
+/// one that never does takes this long, however busy the host is.
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What `thread` returned, once its loop can end.
+fn returned(thread: std::thread::JoinHandle<(u32, u32)>, name: &str) -> (u32, u32) {
+    let started = std::time::Instant::now();
+    while !thread.is_finished() {
+        assert!(started.elapsed() < LIMIT, "{name}: the loop never ended");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    thread.join().unwrap()
+}
 
 /// Executed: a loop that only another thread's write ends. The thread is in the loop (its
 /// `mov [DATA+4], 1` has run) before the write, and no request is pending, so nothing but the
@@ -576,13 +591,7 @@ fn a_wait_ends_on_another_threads_write() {
         let (mem, thread) = start_thread(m.fns[0]);
         at_the_loop(mem, &thread);
         word(mem, DATA).store(write, Ordering::SeqCst);
-        let written = std::time::Instant::now();
-        while !thread.is_finished() {
-            assert!(written.elapsed() < LIMIT, "{name}: the loop never ended");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let (to, _) = thread.join().unwrap();
-        assert_eq!(to, DONE, "{name}");
+        assert_eq!(returned(thread, name).0, DONE, "{name}");
     }
 }
 
@@ -835,13 +844,14 @@ fn ends(m: &Loaded, enter: Enter, turns: bool, limit: std::time::Duration) -> bo
 #[test]
 fn a_wait_with_an_inlined_leaf_ends() {
     const CONTROL: &str = "TCX_LEAF_WAIT_CONTROL";
+    let control = control_of(CONTROL);
     let name = "a_wait_with_an_inlined_leaf_ends";
     let _serial = crate::tests_exec::serial();
     let stubs = stubs(&BTreeSet::from([LEAF]));
     let turns = |w: &LeafWait| w.heads.0 != Head::Barrier;
     let all = leaf_waits();
-    if let Some(n) = std::env::var_os(CONTROL) {
-        let w = &all[n.to_str().unwrap().parse::<usize>().unwrap()];
+    if let Some(n) = control {
+        let w = &all[n];
         watched(CONTROL, &w.module(w.without()), &stubs, turns(w));
     }
     for w in &all {
@@ -882,14 +892,21 @@ fn a_wait_with_an_inlined_leaf_ends() {
     }
 }
 
-/// A control's child, which env var `control` asks for: whether the wait in `ll` ends in the two
-/// seconds it is watched for.
-fn watched(control: &str, ll: &str, stubs: &str, turns: bool) -> ! {
-    // Whatever happens, no child stays.
+/// The control this process is a child for (`goes_on`), by env var `control`. Such a child ends
+/// itself after LIMIT, whatever it is at by then, its setup included; its test's first step.
+fn control_of(control: &str) -> Option<usize> {
+    let n = std::env::var(control).ok()?;
     std::thread::spawn(|| {
         std::thread::sleep(LIMIT);
+        eprintln!("the control's child took too long");
         std::process::exit(3);
     });
+    Some(n.parse().unwrap())
+}
+
+/// A control's child (`control_of`): whether the wait in `ll` ends in the two seconds it is
+/// watched for.
+fn watched(control: &str, ll: &str, stubs: &str, turns: bool) -> ! {
     let m = load(ll, stubs, control, &[CODE]).unwrap();
     let watched = std::time::Duration::from_secs(2);
     let ended = ends(&m, runtime::tcir::enter, turns, watched);
@@ -921,6 +938,7 @@ fn goes_on(name: &str, control: &str, n: usize, what: &str) {
 #[test]
 fn a_wait_behind_a_call_in_a_block_ends() {
     const CONTROL: &str = "TCX_HIDDEN_WAIT_CONTROL";
+    let control = control_of(CONTROL);
     let name = "a_wait_behind_a_call_in_a_block_ends";
     let _serial = crate::tests_exec::serial();
     let body = b(|a| {
@@ -966,9 +984,8 @@ fn a_wait_behind_a_call_in_a_block_ends() {
         ("turns", Head::Counted, true),
         ("parallel", Head::Barrier, false),
     ];
-    if let Some(n) = std::env::var_os(CONTROL) {
-        let turns = modes[n.to_str().unwrap().parse::<usize>().unwrap()].2;
-        watched(CONTROL, &module(Head::Bare), &stubs, turns);
+    if let Some(n) = control {
+        watched(CONTROL, &module(Head::Bare), &stubs, modes[n].2);
     }
     for (n, &(what, head, turns)) in modes.iter().enumerate() {
         let Some(m) = load(&module(head), &stubs, name, &[CODE]) else {
@@ -1182,10 +1199,12 @@ fn a_call_free_loop_stops_for_a_suspend() {
     at_the_loop(mem, &thread);
     // SuspendThread.
     requests.store(1, Ordering::SeqCst);
+    let asked = std::time::Instant::now();
     let mut state = PARKED.0.lock().unwrap_or_else(|e| e.into_inner());
     while state.0 == 0 {
         // The interval only bounds how late a thread that left its loop is noticed.
         assert!(!thread.is_finished(), "the thread left its loop");
+        assert!(asked.elapsed() < LIMIT, "the thread never stopped");
         let wait = std::time::Duration::from_millis(50);
         state = PARKED
             .1
@@ -1207,7 +1226,7 @@ fn a_call_free_loop_stops_for_a_suspend() {
     state.1 = true;
     PARKED.1.notify_all();
     drop(state);
-    let (to, counted) = thread.join().unwrap();
+    let (to, counted) = returned(thread, "a_call_free_loop_stops_for_a_suspend");
     assert_eq!(to, DONE);
     // The barrier is the head's first code: the round it stopped in ran after the resume, and
     // was the last.
