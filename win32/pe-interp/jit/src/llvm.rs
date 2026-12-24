@@ -3563,6 +3563,7 @@ pub fn module_tc_registers(
     row: &'static crate::calls::Row,
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
     reads_flags: Option<&std::collections::BTreeSet<u32>>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
 ) -> String {
     let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
     check::module(module_tc_inner(
@@ -3575,6 +3576,7 @@ pub fn module_tc_registers(
             by_pc: Some(&by_pc),
             row: Some(row),
             reads_flags,
+            predicted,
             ..Links::default()
         },
     ))

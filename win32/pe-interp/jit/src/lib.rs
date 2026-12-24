@@ -201,6 +201,8 @@ mod tests_tcexec_plainfp;
 #[cfg(test)]
 mod tests_tcexec_predicted;
 #[cfg(test)]
+mod tests_tcexec_predicted_exits;
+#[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;

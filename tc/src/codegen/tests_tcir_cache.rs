@@ -1,6 +1,9 @@
 //! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
 //! own function and inlined dependencies, and the key (tcir_build.rs, the generated build.rs) covers every input.
 
+#[path = "tests_tcir_cache_guards.rs"]
+mod guards;
+
 use std::time::{Duration, SystemTime};
 
 use super::tcir::modules;
