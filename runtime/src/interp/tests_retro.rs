@@ -91,3 +91,58 @@ fn fcomi_clears_c1_preserving_other_cc() {
         );
     }
 }
+
+#[test]
+fn trig_c2_and_range_check() {
+    // E6.2: fsin/fcos/fsincos/fptan clear C2 when in range (or +/-inf/NaN) and set C2 without
+    // modifying ST(0) or pushing when finite |ST(0)| >= 2^63.
+    let ops: [(&str, &[u8], bool); 4] = [
+        ("fsin", &[0xd9, 0xfe], false),
+        ("fcos", &[0xd9, 0xff], false),
+        ("fsincos", &[0xd9, 0xfb], true),
+        ("fptan", &[0xd9, 0xf2], true),
+    ];
+    for (name, bytes, pushes) in ops {
+        // In-range clears stale C2 (e.g. from fxam on 1.0, which sets C2=1).
+        let mut c = ctx();
+        c.cpu.fpu.push(1.0);
+        step(&mut c, &decode(&[0xd9, 0xe5])); // fxam -> C2=1
+        assert_ne!(c.cpu.fpu.cc & 0x0400, 0);
+        step(&mut c, &decode(bytes));
+        assert_eq!(c.cpu.fpu.cc & 0x0400, 0, "{name} did not clear C2");
+        assert_eq!(c.cpu.fpu.st_top, if pushes { 6 } else { 7 }, "{name}");
+
+        // Out-of-range (|x| >= 2^63) sets C2, leaves ST(0) unchanged, does NOT push.
+        for x in [
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            1e20,
+        ] {
+            let mut c = ctx();
+            c.cpu.fpu.push(x);
+            c.cpu.fpu.cc = 0;
+            step(&mut c, &decode(bytes));
+            assert_eq!(c.cpu.fpu.cc & 0x0400, 0x0400, "{name}({x}) did not set C2");
+            assert_eq!(c.cpu.fpu.st_top, 7, "{name}({x}) must not push");
+            assert_eq!(
+                c.cpu.fpu.get(0).to_bits(),
+                x.to_bits(),
+                "{name}({x}) modified ST(0)"
+            );
+        }
+
+        // +/-infinity clears C2 and produces NaN (not treated as out-of-range).
+        let mut c = ctx();
+        c.cpu.fpu.push(f64::INFINITY);
+        c.cpu.fpu.cc = 0x0400;
+        step(&mut c, &decode(bytes));
+        assert_eq!(c.cpu.fpu.cc & 0x0400, 0, "{name}(inf) must clear C2");
+        assert_eq!(c.cpu.fpu.st_top, if pushes { 6 } else { 7 }, "{name}(inf)");
+        let res = if pushes {
+            c.cpu.fpu.get(1)
+        } else {
+            c.cpu.fpu.get(0)
+        };
+        assert!(res.is_nan(), "{name}(inf) must yield NaN");
+    }
+}

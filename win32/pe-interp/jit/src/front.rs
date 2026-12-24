@@ -3105,6 +3105,21 @@ impl<'a> Fe<'a> {
         self.fcw = Some(v);
     }
 
+    /// Update FPU C2 (`0x0400`) in `S_FCC` for `FSIN`/`FCOS`/`FSINCOS`/`FPTAN`: set C2 when
+    /// `st(0)` is finite with `|st(0)| >= 2^63` (double biased exponent in `0x43e..0x7ff`), and
+    /// clear C2 otherwise (including `±∞` and `NaN`, per Intel SDM Vol. 2A).
+    fn trig_update_c2(&mut self) {
+        let hi = self.emit(Op::X87(X87::St0Hi));
+        let abs_hi = self.binc(Bin::And, hi, 0x7fff_ffff);
+        let d = self.binc(Bin::Sub, abs_hi, 0x43e0_0000);
+        let oob = self.binc(Bin::LtU, d, 0x7ff0_0000 - 0x43e0_0000);
+        let cc = self.emit(Op::LoadState(S_FCC));
+        let clr = self.binc(Bin::And, cc, !0x0400);
+        let set = self.binc(Bin::Or, cc, 0x0400);
+        let next = self.emit(Op::Select(oob, set, clr));
+        self.emit(Op::StoreState(S_FCC, next));
+    }
+
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -3308,22 +3323,26 @@ impl<'a> Fe<'a> {
                 self.emit(Op::X87(X87::Un(FUn::Round)));
             }
             Fsin | Fcos => {
+                self.trig_update_c2();
                 self.emit(Op::X87(X87::Un(if c == Fsin {
                     FUn::Sin
                 } else {
                     FUn::Cos
                 })));
             }
-            // fptan: st(0) = tan st(0), then push 1.0 (runtime interp_isa.rs).
+            // fptan: if |st(0)| < 2^63 (or non-finite), clear C2, st(0) = tan st(0), push 1.0;
+            // otherwise set C2 and leave st(0) and stack unchanged (llvm.rs guards the push).
             Fptan => {
+                self.trig_update_c2();
                 self.emit(Op::X87(X87::Un(FUn::Tan)));
                 let lo = self.c(0);
                 let hi = self.c(0x3ff0_0000);
                 self.emit(Op::X87(X87::PushF64(lo, hi)));
             }
-            // fsincos: st(0) = sin x, then push cos x: as a copy of x pushed, sin taken one
-            // below it, cos on top.
+            // fsincos: if |st(0)| < 2^63 (or non-finite), clear C2, st(0) = sin x, push cos x;
+            // otherwise set C2 and leave st(0) and stack unchanged (llvm.rs guards the push).
             Fsincos => {
+                self.trig_update_c2();
                 self.emit(Op::X87(X87::PushSt(0)));
                 self.emit(Op::X87(X87::Un(FUn::Sin)));
                 self.emit(Op::X87(X87::Xch(1)));

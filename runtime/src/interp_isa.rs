@@ -2043,16 +2043,43 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.pop();
         }
         Fptan => {
-            ctx.cpu.fpu.set(0, st0(ctx).tan());
-            ctx.cpu.fpu.push(1.0);
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.tan());
+                ctx.cpu.fpu.push(1.0);
+            }
         }
         Fchs => ctx.cpu.fpu.set(0, -st0(ctx)),
-        Fsin => ctx.cpu.fpu.set(0, st0(ctx).sin()),
-        Fcos => ctx.cpu.fpu.set(0, st0(ctx).cos()),
+        Fsin => {
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.sin());
+            }
+        }
+        Fcos => {
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.cos());
+            }
+        }
         Fsincos => {
             let x = st0(ctx);
-            ctx.cpu.fpu.set(0, x.sin());
-            ctx.cpu.fpu.push(x.cos());
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.sin());
+                ctx.cpu.fpu.push(x.cos());
+            }
         }
         // PC and RC (fpu_pc.rs, issue 2463). A NaN result is x86's, not the host's or the build's:
         // quiet(x) for a NaN, else the default NaN (fsqrt of a negative); probed with the host's

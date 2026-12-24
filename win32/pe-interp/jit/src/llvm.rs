@@ -1319,8 +1319,13 @@ impl Lx<'_> {
                         }
                     }
                     FUn::Sin | FUn::Cos | FUn::Tan => {
+                        const TRIG_LIM: u64 = 0x43e0_0000_0000_0000;
+                        const TRIG_SPAN: u64 = 0x7ff0_0000_0000_0000 - TRIG_LIM;
                         let f = trig_function(op);
-                        let _ = writeln!(self.body, "  {me}rf = call double @{f}(double {me}xf)");
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}xb = bitcast double {me}xf to i64\n  {me}xa = and i64 {me}xb, 9223372036854775807\n  {me}xd = sub i64 {me}xa, {TRIG_LIM}\n  {me}oob = icmp ult i64 {me}xd, {TRIG_SPAN}\n  {me}raw = call double @{f}(double {me}xf)\n  {me}rf = select i1 {me}oob, double {me}xf, double {me}raw"
+                        );
                     }
                 }
                 let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
@@ -1338,6 +1343,69 @@ impl Lx<'_> {
                 );
             }
         }
+    }
+
+    /// Emit fptan or fsincos with the x87 `|st(0)| < 2^63` guard: when finite and
+    /// `|st(0)| >= 2^63`, leave `st(0)` and `st_top` untouched (no push; `front.rs` has already
+    /// set C2 = 1). Returns the next op index to resume at if matched.
+    fn try_trig_push(&mut self, v: usize, end: usize) -> Option<usize> {
+        const TRIG_LIM: u64 = 0x43e0_0000_0000_0000;
+        const TRIG_SPAN: u64 = 0x7ff0_0000_0000_0000 - TRIG_LIM;
+        let ops = &self.r.blocks[self.bi].ops;
+        let (is_sincos, next) = match ops.get(v) {
+            Some(Op::X87(X87::PushSt(0)))
+                if v + 4 <= end
+                    && matches!(
+                        &ops[v + 1..v + 4],
+                        [
+                            Op::X87(X87::Un(FUn::Sin)),
+                            Op::X87(X87::Xch(1)),
+                            Op::X87(X87::Un(FUn::Cos)),
+                        ]
+                    ) =>
+            {
+                (true, v + 4)
+            }
+            Some(Op::X87(X87::Un(FUn::Tan))) => {
+                let k = (v + 1..end).find(|&k| !matches!(ops[k], Op::Const(_)))?;
+                let Op::X87(X87::PushF64(lo, hi)) = ops[k] else {
+                    return None;
+                };
+                if !matches!(
+                    (&ops[lo as usize], &ops[hi as usize]),
+                    (Op::Const(0), Op::Const(0x3ff0_0000))
+                ) {
+                    return None;
+                }
+                (false, k + 1)
+            }
+            _ => return None,
+        };
+        let tag = self.fresh("trig");
+        let (ok_lbl, done_lbl) = (format!("{tag}ok"), format!("{tag}end"));
+        let p = format!("%{tag}p");
+        self.st_ptr(0, &p);
+        let _ = writeln!(
+            self.body,
+            "  %{tag}x = load double, ptr {p}, align 8\n  %{tag}xb = bitcast double %{tag}x to i64\n  %{tag}xa = and i64 %{tag}xb, 9223372036854775807\n  %{tag}xd = sub i64 %{tag}xa, {TRIG_LIM}\n  %{tag}oob = icmp ult i64 %{tag}xd, {TRIG_SPAN}\n  br i1 %{tag}oob, label %{done_lbl}, label %{ok_lbl}"
+        );
+        self.label(ok_lbl);
+        if is_sincos {
+            let _ = writeln!(
+                self.body,
+                "  %{tag}s = call double @llvm.sin.f64(double %{tag}x)\n  %{tag}c = call double @llvm.cos.f64(double %{tag}x)\n  store double %{tag}s, ptr {p}, align 8"
+            );
+            self.x87_push(&format!("%{tag}c"), &format!("%{tag}_"));
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  %{tag}t = call double @tan(double %{tag}x)\n  store double %{tag}t, ptr {p}, align 8"
+            );
+            self.x87_push("1.0", &format!("%{tag}_"));
+        }
+        let _ = writeln!(self.body, "  br label %{done_lbl}");
+        self.label(done_lbl);
+        Some(next)
     }
 
     fn load_state(&mut self, off: u32) -> String {
@@ -1715,6 +1783,7 @@ impl Lx<'_> {
         let start = range.start;
         let end = range.end;
         let mut merged_until = 0;
+        let mut skip_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
         let mut products = None;
@@ -1728,7 +1797,19 @@ impl Lx<'_> {
                 .get(&(self.bi, v))
                 .copied()
                 .unwrap_or_else(|| (!predicate::conversion(op)).then_some(0));
+            if v < skip_until {
+                continue;
+            }
             if v < merged_until && matches!(op, Op::Select(..)) {
+                continue;
+            }
+            // Guard fptan / fsincos pushes against out-of-range |st(0)| >= 2^63 (E6.2):
+            // when finite and |st(0)| >= 2^63, leave st(0) and stack untouched (front.rs has
+            // already set C2 = 1).
+            if self.depth.is_none()
+                && let Some(next) = self.try_trig_push(v, end)
+            {
+                skip_until = next;
                 continue;
             }
             let me = self.val(v as V);

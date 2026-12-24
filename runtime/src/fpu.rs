@@ -227,6 +227,15 @@ impl FPU {
         status.bits()
     }
 
+    /// Whether `x` is out of range for x87 trig (`FSIN`, `FCOS`, `FSINCOS`, `FPTAN`):
+    /// finite with `|x| >= 2^63` (Intel SDM Vol. 2A). `±∞` and `NaN` are not out of range
+    /// (they clear C2 and produce QNaN indefinite / quiet NaN).
+    #[inline]
+    pub fn trig_out_of_range(x: f64) -> bool {
+        const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+        x.is_finite() && x.abs() >= LIMIT
+    }
+
     /// FLDCW and the environment restores preserve bits 0..5 and 8..12.
     /// FNSTCW reads bit 6 as one and the other reserved bits as zero.
     /// VC's math dispatch checks all seven low bits when selecting SSE2.
