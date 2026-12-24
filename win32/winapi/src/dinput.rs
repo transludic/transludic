@@ -367,6 +367,33 @@ pub fn DirectInputCreateA(
     DI_OK
 }
 
+// Wine: dlls/dinput/dinput.c DirectInputCreateW
+#[win32_derive::dllexport]
+pub fn DirectInputCreateW(
+    ctx: &mut Context,
+    hinst: u32,
+    dwVersion: u32,
+    ppDI: u32,
+    punkOuter: u32,
+) -> u32 {
+    if crate::dinput7::opted_in() {
+        return crate::dinput7::create_ex_named(
+            ctx,
+            hinst,
+            dwVersion,
+            Some("IID_IDirectInput7W"),
+            ppDI,
+            punkOuter,
+        );
+    }
+    if ppDI == 0 {
+        return E_POINTER;
+    }
+    let ptr = IDirectInput::new(ctx);
+    ctx.memory.write::<u32>(ppDI, ptr);
+    DI_OK
+}
+
 /// DIERR_NOTFOUND (HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)).
 const DIERR_NOTFOUND: u32 = make_dierror(0x02);
 const HRESULT_FILE_NOT_FOUND: u32 = make_dierror(0x02);
@@ -1616,3 +1643,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dinput_qi_tests.rs"]
 mod qi_tests;
+
+#[cfg(test)]
+#[path = "dinput_createw_tests.rs"]
+mod createw_tests;
