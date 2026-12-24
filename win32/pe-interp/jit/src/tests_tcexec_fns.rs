@@ -10819,6 +10819,80 @@ fn tc_loop_fixed_primary() {
 }
 
 #[test]
+fn tc_numeric_register_call() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for uses_eax in [true, false] {
+        let caller = install_leaf(
+            &mut ctx,
+            CODE,
+            b(|a| {
+                a.mov(eax, DATA)?;
+                a.mov(edi, DATA + 16)?;
+                a.add(ebx, 13)?;
+                a.call(HELPER as u64)?;
+                a.add(eax, edi)?;
+                a.add(eax, ebx)?;
+                a.ret()
+            }),
+        );
+        let helper = install_leaf(
+            &mut ctx,
+            HELPER,
+            b(move |a| {
+                // Whether EAX is an input depends on the floating load.
+                a.fld(qword_ptr(if uses_eax { eax } else { edx }))?;
+                a.fadd(qword_ptr(edx))?;
+                a.fstp(qword_ptr(edi))?;
+                a.mov(eax, ecx)?;
+                let mut done = a.create_label();
+                a.test(esi, esi)?;
+                a.jz(done)?;
+                a.mov(dword_ptr(esp), DATA)?;
+                a.set_label(&mut done)?;
+                a.ret()
+            }),
+        );
+        let regions = [caller, helper];
+        let plan = llvm::Indirect::new(&regions, &[], |_| true);
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let emit = |i: usize| {
+            llvm::module_tc_linked(
+                &regions[i],
+                &by_pc,
+                &|pc| Some(format!("tcc_{pc:x}")),
+                &plan,
+            )
+            .0
+        };
+        let (caller, helper) = (emit(0), emit(1));
+        let (_, after) = caller.split_once("res = call i64 @t_1200").unwrap();
+        assert!(!after.contains("getelementptr inbounds i8, ptr %st, i64 12\n"));
+        let Some(m) = load_modules(
+            &[&caller, &helper, &stubs(&BTreeSet::new())],
+            "tc_numeric_register_call",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for (limit, end) in [(2, HELPER), (3, DONE), (3, DATA)] {
+            unsafe { *m.limit = limit };
+            for (cw, top) in [(0x027f, 8), (0x007f, 4), (0x0e7f, 0)] {
+                assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                    ctx.cpu.fpu.control = cw;
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.regs.edx = DATA + 8;
+                    ctx.cpu.regs.esi = u32::from(end == DATA);
+                    ctx.memory.write::<f64>(DATA, 1.25);
+                    ctx.memory.write::<f64>(DATA + 8, 0.75);
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_linked_primary() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
