@@ -74,7 +74,7 @@ fn ir_split_chunks() {
     // 0x1040 a whole function. A chunk's IR leaves for its siblings' blocks (tcir.rs
     // chunk_siblings), and its wrapper enters with the whole function's entry, where alone the
     // flags start empty.
-    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     let func = |e: u32, b: &[u32]| super::func::Func {
         entry: e,
         blocks: b.iter().copied().collect::<BTreeSet<_>>(),
@@ -95,9 +95,16 @@ fn ir_split_chunks() {
         emitted_blocks: 5,
         split: HashMap::from([(0x1000, 0x1000), (0x1020, 0x1000)]),
     };
+    // Each sibling block with the chunk it is in, and the whole function's entry.
     let sib = |e| super::tcir::chunk_siblings(e, &part);
-    assert_eq!(sib(0x1000), Some(HashSet::from([0x1020, 0x1030])));
-    assert_eq!(sib(0x1020), Some(HashSet::from([0x1000, 0x1010])));
+    assert_eq!(
+        sib(0x1000),
+        Some((HashMap::from([(0x1020, 0x1020), (0x1030, 0x1020)]), 0x1000))
+    );
+    assert_eq!(
+        sib(0x1020),
+        Some((HashMap::from([(0x1000, 0x1000), (0x1010, 0x1000)]), 0x1000))
+    );
     assert_eq!(sib(0x1040), None);
     let state = State {
         module: Module::Windows(WindowsModule {

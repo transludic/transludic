@@ -259,6 +259,9 @@ pub(crate) struct Loaded {
     pub(crate) spins: *mut u32,
     /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
     pub(crate) limit: *mut u32,
+    /// The stubs' `tcir_after_return` (runtime interrupt.rs AFTER_RETURN): a test may set it, as
+    /// a request deferred to the trampoline does.
+    pub(crate) owed: *mut u8,
     /// The simulated scheduler mode, local to these stubs.
     pub(crate) parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
@@ -404,6 +407,8 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     assert!(!limit.is_null(), "{name}: no tcx_limit");
     let parallel = unsafe { dlsym(h, c"tcx_parallel".as_ptr()) } as *mut u8;
     assert!(!parallel.is_null(), "{name}: no tcx_parallel");
+    let owed = unsafe { dlsym(h, c"tcx_owed".as_ptr()) } as *mut u8;
+    assert!(!owed.is_null(), "{name}: no tcx_owed");
     Some(Loaded {
         handle: h,
         parallel,
@@ -414,6 +419,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
         calls,
         ptrs,
         limit,
+        owed,
     })
 }
 
@@ -533,6 +539,7 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
         "@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n@tcir_count = global [5 x i64] zeroinitializer\n",
     );
     s += "@tcir_parallel = alias i8, ptr @tcx_parallel\n@tcx_parallel = global i8 0\n";
+    s += "@tcir_after_return = alias i8, ptr @tcx_owed\n@tcx_owed = global i8 0\n";
     s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     s += &format!(
         "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",

@@ -109,6 +109,8 @@ mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
 #[cfg(test)]
+mod tests_tcexec_chunks;
+#[cfg(test)]
 mod tests_tcexec_fscale;
 #[cfg(test)]
 mod tests_tcexec_gate;
