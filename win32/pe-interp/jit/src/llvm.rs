@@ -712,11 +712,13 @@ impl Lx<'_> {
                             "  {me}rf = {ins} double {me}xf, {me}yd\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
+                    // A select of the doubles, not of their bits: the form that is one minsd or
+                    // maxsd where the target has x86's (the source for a NaN or two zeros).
                     SdOp::Min | SdOp::Max => {
                         let c = if op == SdOp::Min { "olt" } else { "ogt" };
                         let _ = writeln!(
                             self.body,
-                            "  {me}c = fcmp {c} double {me}xf, {me}yd\n  {me}r = select i1 {me}c, i64 {me}x, i64 {me}y"
+                            "  {me}c = fcmp {c} double {me}xf, {me}yd\n  {me}rf = select i1 {me}c, double {me}xf, double {me}yd\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
                     SdOp::Sqrt => {
@@ -2022,6 +2024,22 @@ impl Lx<'_> {
                 Op::Sd(x) => self.sd(x, &me),
                 Op::Select(_, a, _) if converted == Some(v) => {
                     let _ = writeln!(self.body, "  {me} = add i32 {}, 0", self.val(*a));
+                }
+                // minss, maxss and a lane of minps, maxps (front.rs: a select between the two
+                // operands of their own ordered less-than): a select of the singles, not of
+                // their bits. That is one min or max instruction where the target has x86's
+                // (the source for a NaN or two zeros), a compare and a select of floats
+                // elsewhere; a select of the bits is a compare and a conditional move after
+                // both operands went to general registers.
+                Op::Select(c, a, bb)
+                    if matches!(b.ops[*c as usize], Op::Bin(Bin::FLt, p, q)
+                        if (p, q) == (*a, *bb) || (p, q) == (*bb, *a)) =>
+                {
+                    let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = icmp ne i32 {c}, 0\n  {me}fa = bitcast i32 {a} to float\n  {me}fb = bitcast i32 {bb} to float\n  {me}fr = select i1 {me}c, float {me}fa, float {me}fb\n  {me} = bitcast float {me}fr to i32"
+                    );
                 }
                 Op::Select(c, a, bb) => {
                     let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));

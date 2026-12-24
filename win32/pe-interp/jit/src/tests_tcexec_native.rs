@@ -578,6 +578,65 @@ fn tc_native_ps() {
     );
 }
 
+/// Run k's inputs for min and max: each ordered pair of eight values (zeros of both signs,
+/// numbers, an infinity, NaNs of both kinds) as destination and source, in every lane; as
+/// singles in runs 0-63, as doubles in the 64 after.
+fn pair_input(k: usize) -> Input {
+    const S: [u32; 8] = [
+        0,
+        0x8000_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f80_0000,
+        0x7fc0_0001,
+        0x7f80_0005,
+        0xffc0_1234,
+    ];
+    const D: [u64; 8] = [
+        0,
+        0x8000_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0xbff0_0000_0000_0000,
+        0x7ff0_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+        0x7ff0_0000_2000_0005,
+        0xfff8_dead_beef_0001,
+    ];
+    let v = |n: usize| -> u128 {
+        if k % 128 < 64 {
+            let s = S[n] as u128;
+            s | s << 32 | s << 64 | s << 96
+        } else {
+            let d = D[n] as u128;
+            d | d << 64
+        }
+    };
+    let (d, s) = (v(k % 8), v(k / 8 % 8));
+    Input {
+        x: [d, s, d, s],
+        m: s,
+        ..input(k)
+    }
+}
+
+/// min and max give the source when either operand is a NaN (of either kind, in either place)
+/// or both are zeros (of either sign, in either order): every such pair, then the usual inputs.
+#[test]
+fn tc_native_min_max() {
+    let forms: &[(Code, &[u8])] = &[
+        (Minss_xmm_xmmm32, &[]),
+        (Maxss_xmm_xmmm32, &[]),
+        (Minps_xmm_xmmm128, &[]),
+        (Maxps_xmm_xmmm128, &[]),
+        (Minsd_xmm_xmmm64, &[]),
+        (Maxsd_xmm_xmmm64, &[]),
+        (Minpd_xmm_xmmm128, &[]),
+        (Maxpd_xmm_xmmm128, &[]),
+    ];
+    native_with("tc_native_min_max_pairs", forms, 128, pair_input);
+    native("tc_native_min_max", forms, 400);
+}
+
 /// The shift counts: 0, 63, 64 and more, a low dword in range below a non-zero high one
 /// (`COUNTS`), from a register, memory and the shifted register itself.
 #[test]

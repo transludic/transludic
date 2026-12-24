@@ -91,6 +91,8 @@ mod tests_tcexec_chop;
 #[cfg(test)]
 mod tests_tcexec_countdown;
 #[cfg(test)]
+mod tests_tcexec_decided;
+#[cfg(test)]
 mod tests_tcexec_dirty;
 #[cfg(test)]
 mod tests_tcexec_divflags;
