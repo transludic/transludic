@@ -6985,7 +6985,10 @@ fn tc_inline_x87_numeric_leaf() {
     for (limit, stop) in [(2, LOG), (3, DONE)] {
         unsafe { *m.limit = limit };
         for cw in [0x027f, 0x007f, 0x067f, 0x0a7f, 0x0e7f] {
-            for top in [8, 5, 0] {
+            // The leaf needs three free registers, so a top of 3 is the fullest stack it can
+            // run on. On a fuller one (this was 0) the FPU overflows and gives a NaN, which
+            // neither side models (deusex-web issue 3109; x87_numeric_leaf_native.c shows it).
+            for top in [8, 5, 3] {
                 for value in [
                     1.5,
                     -0.0,
