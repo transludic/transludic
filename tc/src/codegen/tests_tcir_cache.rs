@@ -151,14 +151,13 @@ fn x86_64_flag_sinking_changes_the_object_key() {
     assert_ne!(current.native_sse().key(), previous.native_sse().key());
     assert!(current.opt_args[0].contains("break-crit-edges,sink,simplifycfg"));
     assert_eq!(current.llc_args[0], "-O2");
-    for target in [
-        "i686-pc-windows-msvc",
-        "aarch64-apple-darwin",
-        "wasm32-unknown-unknown",
-    ] {
+    for target in ["i686-pc-windows-msvc", "aarch64-apple-darwin"] {
         let other = Config::for_target(target, "", String::new());
         assert_eq!(other.opt_args[0], "-O2");
     }
+    let wasm = Config::for_target("wasm32-unknown-unknown", "", String::new());
+    assert_eq!(wasm.opt_args[0], super::tcir_build::WASM_PASSES);
+    assert!(wasm.for_module(b"", false).is_none());
 }
 
 #[test]
