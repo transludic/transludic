@@ -19,6 +19,9 @@
 //!   eax, ecx and edx the bits of the entry value it may use, and those a normal return may
 //!   leave in the same bits (`facts::Summary::live_bits`, `through`). In `sites.tsv`,
 //!   `bits_after`: the bits of eax, ecx and edx the call's continuation may use or show.
+//!   `popped`: the bytes the callee takes off beyond its return address, `popped_by`: how that
+//!   is known (`facts::pops::Popped`; a guess is for a check at run time, nothing else rests on
+//!   it). `ret_pops` in `funcs.tsv`: what the function itself takes off (`facts::pops::Sum`).
 //! - `x87.tsv`: one row per lowered function (the rule's variant): why it may return with
 //!   another x87 control word than it was entered with and why its x87 stack depth at its
 //!   returns isn't known (`facts::X87_OWN` .. as hex masks, 0: kept / known; 80: no return),
@@ -60,11 +63,13 @@
 //!   unknown callee's cleanup guessed) and without the guess.
 
 use super::func::{self, CallTarget, Partition};
+use super::pops;
 use super::regflow;
 use super::regmask;
 use super::tcir::Ir;
 use super::x87cw;
 use crate::Block;
+use facts::pops::Sum;
 use facts::{Callers, Cleanup, Facts, Mode, Options, SiteKind, Why};
 use iced_x86::FlowControl;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -103,6 +108,7 @@ const VARIANTS: [(&str, Options, Pointers); 14] = {
             pointer_pass: facts::POINTER_PASS_UNKNOWN,
             abi_results: true,
             unset: false,
+            pops: true,
         }
     }
     const fn quiet(mode: Mode) -> Options {
@@ -184,6 +190,7 @@ pub(super) const RULE: (&str, Options, Pointers) = (
         pointer_pass: facts::POINTER_PASS_UNKNOWN,
         abi_results: true,
         unset: false,
+        pops: true,
     },
     Pointers::Closed,
 );
@@ -327,6 +334,8 @@ pub(super) struct Told<'b> {
     exported: HashSet<u32>,
     /// The calls and jumps that end in a Windows function.
     windows: HashMap<u32, &'b str>,
+    /// Per import table slot: what the function in it takes off the stack (pops.rs).
+    slots: &'b HashMap<u32, u32>,
     breakpoints: HashSet<u32>,
     lowered: HashSet<u32>,
     /// The code that wasn't lowered: where it calls and jumps to, and whether it calls
@@ -348,6 +357,7 @@ impl<'b> Told<'b> {
         blocks: &'b HashMap<u32, Block>,
         image: &[u8],
         exports: &[u32],
+        slots: &'b HashMap<u32, u32>,
     ) -> Self {
         let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
         let windows = windows(part, blocks);
@@ -403,6 +413,7 @@ impl<'b> Told<'b> {
             taken: in_image(image, &entries),
             exported: exports.iter().copied().collect(),
             windows,
+            slots,
             breakpoints: breakpoints(part, blocks),
             lowered,
             unseen_direct,
@@ -417,11 +428,13 @@ impl<'b> Told<'b> {
     }
 
     /// `facts::Outside`: a Windows function at the end of the call or jump at `at`, or the
-    /// breakpoint there, whose context is no reader of flags.
+    /// breakpoint there, whose context is no reader of flags; and for the cleanup the function in
+    /// the import table's slot at `at`.
     fn said_at(&self, at: u32) -> Option<u32> {
         match self.windows.get(&at) {
-            Some(n) => Some(said(n)),
-            None => self.breakpoints.contains(&at).then_some(0),
+            Some(n) => Some(said(n) | pops::builtin(n)),
+            None if self.breakpoints.contains(&at) => Some(0),
+            None => self.slots.get(&at).copied(),
         }
     }
 
@@ -531,8 +544,9 @@ impl FlagFacts {
         blocks: &HashMap<u32, Block>,
         image: &[u8],
         exports: &[u32],
+        slots: &HashMap<u32, u32>,
     ) -> Self {
-        let told = Told::new(ir, part, blocks, image, exports);
+        let told = Told::new(ir, part, blocks, image, exports, slots);
         let facts = told.analyze(ir, RULE.1, RULE.2).0;
         Self::of(&told, &facts)
     }
@@ -588,10 +602,11 @@ pub(super) fn dump(
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
+    slots: &HashMap<u32, u32>,
 ) -> std::io::Result<()> {
     let dir = format!("{outdir}/facts");
     std::fs::create_dir_all(&dir)?;
-    let told = Told::new(ir, part, blocks, image, exports);
+    let told = Told::new(ir, part, blocks, image, exports, slots);
     let (taken, exported, windows, lowered) =
         (&told.taken, &told.exported, &told.windows, &told.lowered);
     let instrs: HashMap<u32, usize> = ir.lowered.iter().map(|&(pc, _, n)| (pc, n)).collect();
@@ -606,12 +621,12 @@ pub(super) fn dump(
          ret_loads_frame\tescapes\tescape\tflags_read\tflags_side\tflags_pass\tkills_flags\t\
          flags_why\tflags_why_target\tflags_root\tflags_root_at\tflags_check\texported\t\
          ret_flags\tret_why\tret_at\tret_flags_ir\tret_why_ir\tret_at_ir\trets_own\t\
-         rets_elsewhere\treturns_placed\tret_slot_stores\n",
+         rets_elsewhere\treturns_placed\tret_slot_stores\tret_pops\n",
     );
     let mut sites = String::from(
         "variant\tcaller\tat\tkind\ttarget\treached\tesp_known\tflags_dead\tflags_carry_only\t\
          cont\tafter_read\tafter_side\tafter_pass\twindows\tcallee\tregs_used\tregs_side\t\
-         regs_same\tesp\treread\tpushed\tbits_after\n",
+         regs_same\tesp\treread\tpushed\tbits_after\tpopped\tpopped_by\n",
     );
     let mut live = String::from(
         "variant\tpc\tlive\tused\texposed\tside\tmust_write\tsurvive\targs\targs_used\t\
@@ -793,7 +808,7 @@ pub(super) fn dump(
                 "{name}\t{pc:x}\t{:x}\t{}\t{}\t{}\t{cleanup}\t{:x}\t{:x}\t{:x}\t{:x}\t{}\t{w}\t{wt}\t\
                  {root}\t{root_at}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\
                  {}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{}\t{fw}\t{fwt}\t\
-                 {froot}\t{froot_at}\t{}\t{}\t{:x}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}",
+                 {froot}\t{froot_at}\t{}\t{}\t{:x}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 whole(pc),
                 f.split as u8,
                 instrs.get(&pc).copied().unwrap_or(0),
@@ -847,6 +862,13 @@ pub(super) fn dump(
                 c.rets_elsewhere,
                 f.returns_placed() as u8,
                 c.ret_slot_stores,
+                match f.returns {
+                    Sum::Own(n) => n.to_string(),
+                    Sum::Moved(Some(n)) => format!("moved:{n}"),
+                    Sum::Moved(None) => "moved".into(),
+                    Sum::NoReturn => "no-return".into(),
+                    Sum::Unknown => "?".into(),
+                },
             );
             let l = &f.live;
             let args_why = why_cols(l.args_why);
@@ -895,7 +917,7 @@ pub(super) fn dump(
                 let _ = writeln!(
                     sites,
                     "{name}\t{pc:x}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{}\t{}\t\
-                     {:x}\t{:x}\t{:x}\t{}\t{:x}\t{:x}\t{}",
+                     {:x}\t{:x}\t{:x}\t{}\t{:x}\t{:x}\t{}\t{}\t{}",
                     x.at,
                     match x.kind {
                         SiteKind::Call => "call",
@@ -920,6 +942,8 @@ pub(super) fn dump(
                     x.reread,
                     x.pushed,
                     bits3(&x.bits_after),
+                    x.popped.known().map_or("-".to_string(), |n| n.to_string()),
+                    x.popped.name(),
                 );
             }
         }

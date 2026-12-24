@@ -113,6 +113,11 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// The calls' stack cleanups.
+#[path = "facts_pops.rs"]
+pub mod pops;
+use pops::Popped;
+
 pub const EBX: usize = 3;
 pub const ESI: usize = 4;
 pub const EDI: usize = 5;
@@ -198,6 +203,11 @@ pub struct Options {
     /// The unset-locals diagnostic (`FuncFacts::unset`; private frame only). Off, it costs
     /// nothing and the facts are the same.
     pub unset: bool,
+    /// The calls' cleanups from the functions' stack equations (`pops::solve`): `Site::popped`
+    /// says what each call takes off, esp behind a call is known where they prove it, and a
+    /// `ret` they place counts as one that pops the function's own return address. Off: the
+    /// cleanup of a callee nothing is known of is unknown.
+    pub pops: bool,
 }
 
 /// `Options::pointer_regs` when nothing is known of the callees reached through pointers.
@@ -961,6 +971,8 @@ pub struct Site {
     /// block stored as one 4-byte value each and nothing may have written into since (a
     /// `push`, a `mov [esp+n], x`).
     pub pushed: u32,
+    /// A call: the bytes the callee takes off beyond its return address (`Options::pops`).
+    pub popped: Popped,
 }
 
 impl Site {
@@ -1003,6 +1015,8 @@ pub struct FuncFacts {
     pub live: LiveFacts,
     /// The unset-locals diagnostic (`Options::unset`), by block and op.
     pub unset: Vec<UnsetLoad>,
+    /// How the function returns (`Options::pops`).
+    pub returns: pops::Sum,
 }
 
 /// A load of bytes of the function's own frame (below its entry esp) that it may use before it
@@ -1092,7 +1106,8 @@ impl FuncFacts {
     /// after the address was popped is one), no call that pushes its return address there. So
     /// each `ret` goes to the return address the function was entered with. Only a store that
     /// provably hits the word clears this: overwriting a return address is a rare trick, and
-    /// ordinary code doesn't lose the fact for what a store might do. Taken to miss the word,
+    /// ordinary code doesn't lose the fact for what a store might do. So does the function's
+    /// handing on the word's own address (`&` of the return address: `LiveFacts::escaped_at`). Taken to miss the word,
     /// with a private frame or without: a store through a pointer that is no stack address, a
     /// store at a stack address of unknown offset (an indexed store into a local array or the
     /// arguments), and a callee, also one handed an address in the frame. Where one of those
@@ -1108,6 +1123,7 @@ impl FuncFacts {
             && c.rets_elsewhere == 0
             && c.rets_own == c.rets
             && c.ret_slot_stores == 0
+            && self.live.escaped_at.range(0..4).next().is_none()
     }
 
     /// Why the cleanup is unknown.
@@ -2061,6 +2077,7 @@ struct Walk<'a> {
     opt: Options,
     callee: &'a dyn Fn(u32) -> Callee,
     outside: Outside<'a>,
+    pops: Option<&'a pops::Solved>,
 }
 
 /// The incoming flag bits a value may hold: bit `b` of the word is the value's bit
@@ -3550,7 +3567,7 @@ impl Walk<'_> {
             x.kind,
             EXIT_TRAP | EXIT_GAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY
         );
-        let (regs, via) = vals.state(&x.state);
+        let (mut regs, via) = vals.state(&x.state);
         let pc = vals.at(x.pc);
         let jump = |target| Site {
             at: x.at,
@@ -3568,6 +3585,7 @@ impl Walk<'_> {
             esp: regs[ESP].frame(),
             reread: 0,
             pushed: 0,
+            popped: Popped::Unknown,
         };
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => {
@@ -3587,6 +3605,7 @@ impl Walk<'_> {
             }
             EXIT_RET => {
                 out.counts.rets += 1;
+                let placed = self.pops.is_some_and(|p| p.own.contains(&x.at));
                 out.may_write |= written(&regs);
                 // The address popped has to be the one the function was entered with: the
                 // 4-byte load at the entry esp. With esp unknown there, the return counts as
@@ -3602,7 +3621,15 @@ impl Walk<'_> {
                 match from {
                     Some(Av::Entry(k, 0)) if k as usize == ESP => out.counts.rets_own += 1,
                     Some(Av::Unknown(_) | Av::Stack(_) | Av::Was(..))
-                        if regs[ESP].why().is_some() => {}
+                        if regs[ESP].why().is_some() =>
+                    {
+                        // The function's equations place it.
+                        if let Some(pops::Sum::Own(n)) = self.pops.filter(|_| placed).map(|p| p.sum)
+                        {
+                            out.counts.rets_own += 1;
+                            regs[ESP] = Av::Entry(ESP as u8, n.wrapping_add(4));
+                        }
+                    }
                     _ => {
                         out.counts.rets_elsewhere += 1;
                         out.lost.push((i, Why::RetElsewhere));
@@ -3689,6 +3716,10 @@ impl Walk<'_> {
             bits_after: [!0; 8],
             esp: regs[ESP].frame(),
             reread: !0,
+            popped: self
+                .pops
+                .and_then(|p| p.sites.get(&c.exit.at))
+                .map_or(Popped::Unknown, |s| s.popped),
             pushed: regs[ESP]
                 .frame()
                 .map_or(0, |d| at.stored.words(d.saturating_sub(4))),
@@ -3812,6 +3843,14 @@ impl Walk<'_> {
             (Av::Const(c), Cleanup::Known(n)) => Av::Const(c.wrapping_add(n as u32)),
             (p, Cleanup::NoReturn) => p,
         };
+        let solved = self.pops.and_then(|p| p.sites.get(&c.exit.at));
+        let placed = solved.and_then(|s| s.esp);
+        if let (Some(d), None) = (placed, after[ESP].frame()) {
+            after[ESP] = Av::Entry(ESP as u8, d);
+        }
+        if let (Some(d), true) = (solved.and_then(|s| s.ebp), after[EBP].why().is_some()) {
+            after[EBP] = Av::Entry(ESP as u8, d);
+        }
         // Private frame: the callee leaves the frame at and above the call's esp alone (its
         // own arguments too); what is below is its to use. With esp unknown the slots can't
         // be placed.
@@ -3844,6 +3883,11 @@ impl Walk<'_> {
         if matches!(s.cleanup, Cleanup::Unknown(_)) && zone[ESP] != 0 {
             zone[ESP] |= LOST;
         }
+        for k in [ESP, EBP] {
+            if let (Some(d), Some(_)) = (after[k].frame(), solved) {
+                zone[k] = if d < 0 { LOCALS } else { ARGS };
+            }
+        }
         out.edges.push((
             cont as usize,
             State {
@@ -3866,6 +3910,7 @@ fn function(
     opt: Options,
     callee: &dyn Fn(u32) -> Callee,
     outside: Outside,
+    pops: Option<&pops::Solved>,
 ) -> FuncFacts {
     let n = r.blocks.len();
     let w = Walk {
@@ -3873,6 +3918,7 @@ fn function(
         opt,
         callee,
         outside,
+        pops,
     };
     let mut states: Vec<Option<State>> = vec![None; n];
     let entry = r.blocks.iter().position(|b| b.pc == r.pc);
@@ -4345,6 +4391,7 @@ fn function(
         siblings,
         live: lv,
         unset,
+        returns: pops.map_or(pops::Sum::Unknown, |p| p.sum),
     }
 }
 
@@ -4455,26 +4502,66 @@ pub type Outside<'a> = &'a dyn Fn(u32) -> Option<u32>;
 /// The facts of a module's regions. A region is a function when no other has its `pc`; the
 /// first of two with one `pc` counts.
 pub fn analyze(regions: &[&Region], opt: Options, outside: Outside) -> Facts {
-    let mut order: Vec<&Region> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for r in regions {
-        if seen.insert(r.pc) {
-            order.push(r);
+    let m = Module::new(regions, opt, outside);
+    analyze_in(&m, opt, outside)
+}
+
+/// The regions in order, their call graph, and what no pointer option changes.
+struct Module<'a> {
+    order: Vec<&'a Region>,
+    at: HashMap<u32, usize>,
+    edges: Vec<Vec<usize>>,
+    cycles: Vec<Vec<usize>>,
+    /// `pops::solve`'s, with `Options::pops`.
+    solved: Vec<pops::Solved>,
+}
+
+impl<'a> Module<'a> {
+    fn new(regions: &[&'a Region], opt: Options, outside: Outside) -> Module<'a> {
+        let mut order: Vec<&Region> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for r in regions {
+            if seen.insert(r.pc) {
+                order.push(r);
+            }
+        }
+        order.sort_by_key(|r| r.pc);
+        let at: HashMap<u32, usize> = order.iter().enumerate().map(|(i, r)| (r.pc, i)).collect();
+        let edges: Vec<Vec<usize>> = order
+            .iter()
+            .map(|r| {
+                targets(r)
+                    .iter()
+                    .filter_map(|t| at.get(t).copied())
+                    .collect()
+            })
+            .collect();
+        let cycles = components(&edges);
+        let solved = if opt.pops {
+            pops::solve(&order, &at, &cycles, &edges, outside)
+        } else {
+            Vec::new()
+        };
+        Module {
+            order,
+            at,
+            edges,
+            cycles,
+            solved,
         }
     }
-    order.sort_by_key(|r| r.pc);
-    let at: HashMap<u32, usize> = order.iter().enumerate().map(|(i, r)| (r.pc, i)).collect();
-    let edges: Vec<Vec<usize>> = order
-        .iter()
-        .map(|r| {
-            targets(r)
-                .iter()
-                .filter_map(|t| at.get(t).copied())
-                .collect()
-        })
-        .collect();
+}
+
+fn analyze_in(m: &Module, opt: Options, outside: Outside) -> Facts {
+    let Module {
+        order,
+        at,
+        edges,
+        cycles,
+        solved,
+    } = m;
     let mut done: Vec<Option<FuncFacts>> = vec![None; order.len()];
-    for scc in components(&edges) {
+    for scc in cycles {
         let cyclic = scc.len() > 1 || scc.iter().any(|&v| edges[v].contains(&v));
         // In a cycle every member starts as "doesn't return" and only comes down from there:
         // what the callers in the cycle take of a member is what every round so far allowed
@@ -4498,8 +4585,14 @@ pub fn analyze(regions: &[&Region], opt: Options, outside: Outside) -> Facts {
         let mut first: HashMap<usize, Why> = HashMap::new();
         for _ in 0..rounds {
             let mut changed = false;
-            for &v in &scc {
-                let mut f = function(order[v], opt, &|t| callee_of(t, &at, &sums, &done), outside);
+            for &v in scc {
+                let mut f = function(
+                    order[v],
+                    opt,
+                    &|t| callee_of(t, &at, &sums, &done),
+                    outside,
+                    solved.get(v),
+                );
                 if let Cleanup::Unknown(w) = f.sum.cleanup {
                     f.sum.cleanup = Cleanup::Unknown(*first.entry(v).or_insert(w));
                 }
@@ -4516,11 +4609,17 @@ pub fn analyze(regions: &[&Region], opt: Options, outside: Outside) -> Facts {
             }
         }
         if !settled {
-            for &v in &scc {
+            for &v in scc {
                 sums.insert(v, Summary::unknown(Why::Recursion));
             }
-            for &v in &scc {
-                let mut f = function(order[v], opt, &|t| callee_of(t, &at, &sums, &done), outside);
+            for &v in scc {
+                let mut f = function(
+                    order[v],
+                    opt,
+                    &|t| callee_of(t, &at, &sums, &done),
+                    outside,
+                    solved.get(v),
+                );
                 f.sum = Summary::unknown(Why::Recursion);
                 f.reg_why = std::array::from_fn(|k| (k != ESP).then_some(Why::Recursion));
                 f.flags_why = Some(Why::Recursion);
@@ -4583,9 +4682,10 @@ pub fn analyze_closed(
     } else {
         pointer_pass_outside(opt.abi_results)
     };
+    let m = Module::new(regions, opt, outside);
     let mut rounds = 0;
     loop {
-        let facts = analyze(regions, opt, outside);
+        let facts = analyze_in(&m, opt, outside);
         rounds += 1;
         let (mut found, mut regs) = (opt.pointer, opt.pointer_regs);
         let mut pass = opt.pointer_pass;

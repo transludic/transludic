@@ -14,6 +14,7 @@ mod kept;
 mod math;
 mod misc;
 mod mmx;
+mod pops;
 mod regflow;
 mod regmask;
 mod smc;
@@ -1899,7 +1900,8 @@ regs.esp = {stack_pointer:#x};
             };
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
-                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
+                let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
+                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports, &slots)
                     .map_err(anyhow::Error::msg)?;
                 log::info!(
                     "tc IR: {} of {} functions return flags ({} ms)",
@@ -1912,7 +1914,8 @@ regs.esp = {stack_pointer:#x};
             self.finish_ir(outdir, &ir, &part)?;
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
-                tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;
+                let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
+                tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports, &slots)?;
             }
         } else {
             tcir::clear_ir(outdir);

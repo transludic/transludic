@@ -66,6 +66,8 @@ mod tests_ext;
 #[cfg(test)]
 mod tests_facts;
 #[cfg(test)]
+mod tests_facts_pops;
+#[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
 mod tests_helpers;
