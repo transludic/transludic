@@ -884,10 +884,15 @@ impl crate::Context {
         self.cpu.fpu.control |= 0x3f;
     }
 
-    /// fldenv: load the environment. The registers keep their contents; TOP and the tags
-    /// decide which are on the stack.
+    /// fldenv: load the environment (28 bytes, or 14 when `!wide`). The registers keep their
+    /// contents; TOP and the tags decide which are on the stack.
     pub fn fldenv(&mut self, addr: u32, wide: bool) {
-        let b: [u8; 28] = self.read_bytes(addr);
+        let mut b = [0u8; 28];
+        if wide {
+            b = self.read_bytes(addr);
+        } else {
+            b[..14].copy_from_slice(&self.read_bytes::<14>(addr));
+        }
         let fpu = &mut self.cpu.fpu;
         let (top, tags) = fpu.load_env(&b, wide);
         fpu.load_stack(top, |j| tags >> (2 * j) & 3 != TAG_EMPTY, None);
@@ -961,7 +966,12 @@ impl crate::Context {
     /// frstor: load the environment and the registers that fnsave stored.
     pub fn frstor(&mut self, addr: u32, wide: bool) {
         let env = if wide { 28 } else { 14 };
-        let b: [u8; 28] = self.read_bytes(addr);
+        let mut b = [0u8; 28];
+        if wide {
+            b = self.read_bytes(addr);
+        } else {
+            b[..14].copy_from_slice(&self.read_bytes::<14>(addr));
+        }
         let regs: [[u8; 10]; 8] =
             std::array::from_fn(|k| self.read_bytes(addr.wrapping_add((env + 10 * k) as u32)));
         let cpu = &mut self.cpu;
@@ -1159,6 +1169,12 @@ mod image_tests {
         );
         ctx.cpu.fpu.init();
         ctx.fldenv(0x300, false);
+        assert_eq!((ctx.cpu.fpu.st_top, ctx.cpu.fpu.get(1)), (5, -2.25));
+        // 16-bit fldenv reads exactly 14 bytes and must not touch byte 14+.
+        let tail = ctx.memory.bytes.len() as u32 - 14;
+        ctx.fnstenv(tail, false);
+        ctx.cpu.fpu.init();
+        ctx.fldenv(tail, false);
         assert_eq!((ctx.cpu.fpu.st_top, ctx.cpu.fpu.get(1)), (5, -2.25));
         // An empty stack: TOP 0, every tag empty.
         ctx.cpu.fpu.init();
