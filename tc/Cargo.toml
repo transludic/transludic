@@ -15,3 +15,7 @@ logger = { workspace = true }
 runtime = { workspace = true }
 winapi = { workspace = true }
 zerocopy = { workspace = true }
+
+[dev-dependencies]
+# The assembler: codegen/tests_refused.rs writes its cases with it.
+iced-x86 = { workspace = true, features = ["code_asm"] }
