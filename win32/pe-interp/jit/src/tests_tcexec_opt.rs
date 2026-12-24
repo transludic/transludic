@@ -1,7 +1,7 @@
 //! Use the generated crate's x86-64 passes in the execution tests too.
 
 #[path = "../../../../tc/src/codegen/tcir_build.rs"]
-mod build;
+pub(crate) mod build;
 
 pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
     let (pipeline, extra) = if cfg!(target_arch = "x86_64") {

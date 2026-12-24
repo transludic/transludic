@@ -1,9 +1,15 @@
 //! Trip counts around the unrolled register loop with a spin check every 4096th round (llvm.rs
-//! unroll_pairs): one round, an odd count, and either side of the check.
+//! unroll_pairs): one round, an odd count, either side of the check, and a count of 0.
+
+use std::collections::BTreeSet;
 
 use iced_x86::code_asm::*;
+use runtime::{CPU, Context, Flags, Memory};
 
-use crate::tests_tcexec_fns::{Fun, Hooks, b, check_ir, fun};
+use crate::tests_tcexec_fns::{
+    CODE, DONE, Fun, Hooks, assemble, b, blocks_of, check_ir, fun, init, load, stubs,
+};
+use crate::{front, llvm};
 
 #[test]
 fn unrolled_spin_trip_counts() {
@@ -157,4 +163,45 @@ fn spin_wide_shared_counter() {
             assert_eq!(ll.matches("_wideskip = select i1").count(), 1);
         },
     );
+}
+
+/// A count of 0 is 2^32 trips: `dec` makes it 2^32 - 1 on the first. Only the compiled code runs,
+/// in the 2^20 steps between its spin checks. The expected values are the sum's, 5 * 2^32 added to
+/// 11:7, and the last `dec`'s flags.
+#[test]
+fn spin_wide_sum_of_a_zero_count() {
+    let _serial = crate::tests_exec::serial();
+    const NAME: &str = "spin_wide_sum_of_a_zero_count";
+    let body = b(|a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 0)?;
+        a.set_label(&mut again)?;
+        a.add(eax, 5)?;
+        a.adc(edx, 0)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let blocks = blocks_of(&assemble(&body, CODE, NAME), CODE, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let formed = front::tcfn::form(CODE, &refs)
+        .unwrap()
+        .with_spins([(refs[1].0, false)].into());
+    let r = front::tcfn::lower(&formed).0;
+    let ll = llvm::module_tc_x87(&[&r], &|_| None, false);
+    // Without it the loop would run every trip.
+    assert_eq!(ll.matches("_wideskip = select i1").count(), 1, "{ll}");
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), NAME, &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    init(&mut ctx, 0);
+    (ctx.cpu.regs.eax, ctx.cpu.regs.edx) = (7, 11);
+    let to = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+    let regs = &ctx.cpu.regs;
+    assert_eq!((to, regs.eax, regs.edx, regs.ecx), (DONE, 7, 16, 0));
+    let mask = Flags::CF | Flags::PF | Flags::ZF | Flags::SF | Flags::OF;
+    assert_eq!(ctx.cpu.flags & mask, Flags::ZF | Flags::PF);
+    // One tcir_spin per 4096 trips.
+    assert_eq!(unsafe { *m.spins }, 1 << 20);
 }
