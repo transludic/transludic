@@ -131,6 +131,13 @@ pub const EXIT_TRAP: u32 = runtime::exit_kind::EXIT_TRAP;
 /// aren't the ones the compiled code was made from. The runtime runs it in the interpreter, as
 /// for EXIT_GAP, and counts it (runtime ircount::guard).
 pub const EXIT_GUARD: u32 = runtime::exit_kind::EXIT_GUARD;
+/// tc: a jump, a fall-through or a call's return to `pc`, a block of another chunk of the same
+/// split function (front::Formed::with_chunks, `Region::chunks`). No function returns it: the
+/// LLVM back end makes it a tail call of that chunk (llvm_chunk.rs), or a return of that
+/// address with `EXIT_RET` where it can't (the module for every target, a sibling that isn't
+/// lowered, an interrupt wanted): up to the trampoline, as Rust mode's `goto` there. The JIT's
+/// back ends never see it.
+pub const EXIT_CHUNK: u32 = runtime::exit_kind::EXIT_CHUNK;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -178,7 +185,8 @@ pub struct Call {
     /// is CF (e.g. an INC or DEC before a branch back to another call).
     pub flags_carry_only: bool,
     /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
-    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
+    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings),
+    /// `EXIT_CHUNK` with front::Formed::with_chunks.
     pub after: u32,
 }
 
@@ -786,6 +794,13 @@ pub struct Region {
     /// A chunk of a split tc function. A call to its own PC may enter
     /// with live flags from another chunk.
     pub split: bool,
+    /// tc, a chunk lowered with front::Formed::with_chunks: each block of its sibling chunks
+    /// and the entry of the chunk it is in (the name of that chunk's function), for the
+    /// `EXIT_CHUNK` exits. Empty otherwise.
+    pub chunks: std::collections::HashMap<u32, u32>,
+    /// With `chunks`: the whole function's entry. A jump there starts with no flags, as a
+    /// call of the function does (runtime tcir::enter).
+    pub whole: u32,
     pub blocks: Vec<Block>,
     /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
     pub slots: u32,

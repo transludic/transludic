@@ -37,6 +37,9 @@ mod abi;
 mod args;
 #[path = "llvm_check.rs"]
 pub(crate) mod check;
+#[path = "llvm_chunk.rs"]
+mod chunk;
+pub use chunk::PLAIN_VARIANT;
 #[path = "llvm_div.rs"]
 mod division;
 #[path = "llvm_leaf.rs"]
@@ -188,6 +191,9 @@ struct Links<'a> {
     carry_returns: &'a [u32],
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
+    /// A chunk of a split function enters its siblings by tail calls (llvm_chunk.rs): only in
+    /// the text for a target that has them.
+    chunk_tail: bool,
 }
 
 struct Lx<'a> {
@@ -242,6 +248,8 @@ struct Lx<'a> {
     fast_call: Option<abi::Site>,
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
+    /// This body may leave for a sibling chunk by a tail call (llvm_chunk.rs).
+    chunk_tail: bool,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
     guarded_return: bool,
@@ -1331,6 +1339,9 @@ impl Lx<'_> {
         );
     }
     fn ret_tc(&mut self, kind: u32, pc: &str) {
+        // A jump to a sibling chunk that isn't made as a tail call (llvm_chunk.rs) returns the
+        // address to the trampoline: no function ever returns EXIT_CHUNK.
+        let kind = if kind == EXIT_CHUNK { EXIT_RET } else { kind };
         let r = self.fresh("rk");
         let _ = writeln!(
             self.body,
@@ -1424,6 +1435,12 @@ impl Lx<'_> {
                     self.body,
                     "  %{r} = call i64 @tcir_trap(ptr %st, i32 {pc})\n  ret i64 %{r}"
                 );
+            } else if x.kind == EXIT_CHUNK
+                && x.frame == 0
+                && let Op::Const(to) = self.r.blocks[self.bi].ops[x.pc as usize]
+                && let Some(chunk) = self.chunk_target(to)
+            {
+                self.chunk_jump(chunk, to);
             } else {
                 self.ret_tc(x.kind, &pc);
             }
@@ -3037,7 +3054,10 @@ impl Lx<'_> {
                 assert!(self.loops.get(cont as usize).is_none_or(Option::is_none));
                 self.edge(cont, args);
             }
-            None => self.ret_tc(c.after, &format!("{next}")),
+            None => match self.chunk_target(c.exit.next) {
+                Some(chunk) if c.after == EXIT_CHUNK => self.chunk_jump(chunk, c.exit.next),
+                _ => self.ret_tc(c.after, &format!("{next}")),
+            },
         }
     }
 }
@@ -3728,15 +3748,23 @@ pub fn module_tc_linked(
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
+        chunk_tail: false,
     };
-    let emit = |native| {
+    let emit = |native, chunk_tail| {
+        let links = Links {
+            chunk_tail,
+            ..links
+        };
         let mut ll = module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
         if let Some((stub, _)) = &wrapper {
             ll += stub;
         }
         check::module(ll)
     };
-    let ll = emit(false);
+    let ll = emit(false, false);
+    // The module for every target returns to the trampoline at a jump between chunks; the
+    // x86-64 one makes the jump (llvm_chunk.rs).
+    let jumps = !r.chunks.is_empty() && links.by_pc.is_some();
     // An inlined body can introduce FIST even if the caller has none.
     let fist = !exact
         && regions
@@ -3794,7 +3822,14 @@ pub fn module_tc_linked(
             .any(|r| division::repeated_divisor(r).is_some())
         || ll.contains("@tcir_result32(")
         || ll.contains("@tcir_result4("))
-    .then(|| emit(true));
+    .then(|| emit(true, jumps))
+    .or_else(|| {
+        // The generic lowering once more, for its chunk jumps alone: marked, so that tc's
+        // build.rs gives it the generic lowering's configuration.
+        let ll = jumps.then(|| emit(false, true))?;
+        ll.contains(chunk::JUMP)
+            .then(|| format!("{PLAIN_VARIANT}{ll}"))
+    });
     (ll, native)
 }
 
@@ -4139,6 +4174,9 @@ fn module_tc_inner(
             s += "@tcir_max_depth = external hidden global i32\n";
         }
         s += "!8 = !{!\"depth\", !0, i64 0}\n!9 = !{!8, !8, i64 0}\n";
+    }
+    if s.contains("@tcir_after_return") {
+        s += "@tcir_after_return = external hidden global i8\n";
     }
     if s.contains("call i32 @tcir_recursion_room(") {
         s += "declare i32 @tcir_recursion_room(ptr)\n";
@@ -4948,6 +4986,17 @@ fn emit_with<'a>(
     };
     let guarded_regs = links.loop_primary == Some(r.pc)
         || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    // A chunk jump is a `musttail` call: only from the function `t_<pc>` itself, whose
+    // prototype its siblings share (the last tc arm of `head` below).
+    let chunk_tail = links.chunk_tail
+        && tc.is_some()
+        && values.is_none()
+        && matches!(mode, EntryMode::Exact | EntryMode::Windows)
+        && links.loop_primary != Some(r.pc)
+        && links.shared.is_none()
+        && !guarded_return
+        && links.dispatch != Some(r.pc)
+        && !leaves.iter().any(|l| l.pc == r.pc);
     let borrowed_check =
         links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
@@ -5655,6 +5704,7 @@ windows:"#,
             loop_primary,
             can_forward: !forwarded.is_empty(),
             by_pc: links.by_pc,
+            chunk_tail,
             summaries: links.summaries,
             values,
             fast_call: calls.get(bi).copied().flatten(),
@@ -5926,6 +5976,10 @@ windows:"#,
             r.pc
         ),
     };
+    assert!(
+        !chunk_tail || head == format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+        "a chunk that jumps to its siblings isn't the plain function: {head}"
+    );
     let _ = writeln!(out, "{head}\nentry:");
     if let Some(wrapper) = checked_entry {
         let _ = writeln!(out, "{wrapper}entry:");
