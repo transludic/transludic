@@ -84,6 +84,61 @@ pub fn unimplemented(ctx: &Context, i: &Instruction, why: &str) -> ! {
     );
 }
 
+/// An invalid opcode (#UD) at `i`: bytes that are no instruction, ud2, or an SSE instruction in
+/// a build without XMM registers, whose cpuid reports no SSE (`why` says so). It goes to the
+/// program's handler (Context::illegal_instruction; Windows: kernel32 seh.rs
+/// seh_illegal_instruction), whose address is returned: the instruction ran nothing, so the
+/// state is the one it was reached in. With no delivery (a DOS program, a test), the report and
+/// panic from before the hook: kind `interp-invalid` for bytes that are no instruction,
+/// `unimplemented`'s for the others (deusex-web issue 2821).
+#[cold]
+#[inline(never)]
+pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
+    let ip = i.ip32();
+    if let Some(to) = ctx.illegal_instruction(ip) {
+        return to;
+    }
+    if i.is_invalid() {
+        ctx.dump();
+        let bytes = ctx.memory.read::<[u8; 15]>(ip);
+        crate::note_failure("interp-invalid", ip);
+        panic!("interp: invalid instruction at {ip:#x} ({bytes:02x?})");
+    }
+    unimplemented(ctx, i, why)
+}
+
+/// Whether an operand of `i` is an XMM register.
+#[inline(always)]
+fn has_xmm(i: &Instruction) -> bool {
+    (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
+}
+
+/// MXCSR's load and store and the scalar conversions to a general register: SSE instructions
+/// whose operands needn't name an XMM register.
+#[inline(always)]
+fn sse_without_xmm(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Ldmxcsr
+            | Mnemonic::Stmxcsr
+            | Mnemonic::Cvttss2si
+            | Mnemonic::Cvtss2si
+            | Mnemonic::Cvttsd2si
+            | Mnemonic::Cvtsd2si
+    )
+}
+
+/// Whether `i` is one of the instructions `step` sends to `sse`.
+#[cfg(not(feature = "x64"))]
+pub(super) fn takes_xmm(i: &Instruction) -> bool {
+    has_xmm(i) || sse_without_xmm(i)
+}
+
+/// Why an SSE instruction is an invalid opcode without the `x64` feature.
+#[cfg(not(feature = "x64"))]
+pub(super) const NO_SSE: &str =
+    "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does";
+
 // ---- Registers.
 
 /// The 32-bit register with x86 number `n` (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI).
@@ -741,19 +796,13 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     if let Some(flow) = divide(ctx, i) {
         return (flow, DIVIDE);
     }
-    let any_xmm =
-        (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm());
-    if any_xmm
-        || matches!(
-            i.mnemonic(),
-            Mnemonic::Ldmxcsr
-                | Mnemonic::Stmxcsr
-                | Mnemonic::Cvttss2si
-                | Mnemonic::Cvtss2si
-                | Mnemonic::Cvttsd2si
-                | Mnemonic::Cvtsd2si
-        )
-    {
+    let any_xmm = has_xmm(i);
+    if any_xmm || sse_without_xmm(i) {
+        // No XMM registers: the processor this build shows has no SSE (cpuid), where these
+        // are invalid opcodes (Intel SDM vol. 2A 2.5, table 2-21: #UD if CPUID.SSE is 0).
+        #[cfg(not(feature = "x64"))]
+        return (Flow::Jump(illegal(ctx, i, NO_SSE)), UNKNOWN);
+        #[cfg(feature = "x64")]
         if sse(ctx, i) {
             return (Flow::Next, SSE);
         }
@@ -772,6 +821,9 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     }
     if mmx(ctx, i) {
         return (Flow::Next, MMX);
+    }
+    if matches!(i.mnemonic(), Mnemonic::INVALID | Mnemonic::Ud2) {
+        return (Flow::Jump(illegal(ctx, i, "")), UNKNOWN);
     }
     unimplemented(ctx, i, "")
 }
@@ -2498,11 +2550,7 @@ fn xset_scalar(ctx: &mut Context, i: &Dec, double: bool, v: f64) {
 
 #[cfg(not(feature = "x64"))]
 fn sse(ctx: &mut Context, i: &Dec) -> bool {
-    unimplemented(
-        ctx,
-        i,
-        "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does",
-    )
+    unimplemented(ctx, i, NO_SSE)
 }
 
 #[cfg(not(feature = "x64"))]

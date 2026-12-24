@@ -17,7 +17,7 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, IcedError, Instruction, MemoryOperand, Register};
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{Hooks, Out, check_hooked, check_target, fun};
+use crate::tests_tcexec_fns::{Hooks, Out, check_hooked, check_target, first_apart, fun};
 
 unsafe extern "C" {
     fn mmap(
@@ -264,7 +264,7 @@ const F64S: [u64; 24] = [
     0x3ff0_0000_1000_0000, // 1 + 2^-24: a tie
 ];
 
-const COUNTS: [u64; 14] = [
+const COUNTS: [u64; 19] = [
     0,
     1,
     7,
@@ -274,11 +274,18 @@ const COUNTS: [u64; 14] = [
     17,
     31,
     32,
+    33,
     63,
     64,
     65,
+    255,
+    // Nothing below bit 16, bit 32 or bit 63: a count cut to 16 or 32 bits, or compared as a
+    // signed number, would be in range.
+    0x1_0003,
     0x1_0000_0000,
     0x1_0000_0003,
+    0x8000_0000_0000_0000,
+    0xffff_ffff_ffff_ffff,
 ];
 
 fn mix(x: &mut u64) -> u64 {
@@ -310,7 +317,7 @@ fn quad(r: &mut u64, kind: u64) -> u128 {
             let mut q = || (0..8).fold(0, |v, _| v << 8 | B[(mix(r) % 8) as usize]);
             two(q(), q())
         }
-        6 => two(COUNTS[(mix(r) % 14) as usize], mix(r)),
+        6 => two(COUNTS[mix(r) as usize % COUNTS.len()], mix(r)),
         _ => two(mix(r), mix(r)),
     }
 }
@@ -321,6 +328,23 @@ struct Input {
     m: u128,
     mm: [u64; 4],
     g: [u32; 4],
+}
+
+impl Input {
+    /// Into the registers and the memory operand at esi + MEM.
+    fn set(&self, ctx: &mut runtime::Context) {
+        let i = self;
+        ctx.cpu64.xmm[..4].copy_from_slice(&i.x);
+        let m = &mut ctx.cpu.mmx;
+        (m.mm0, m.mm1, m.mm2, m.mm3) = (i.mm[0], i.mm[1], i.mm[2], i.mm[3]);
+        let r = &mut ctx.cpu.regs;
+        (r.eax, r.ecx, r.edx, r.ebx) = (i.g[0], i.g[1], i.g[2], i.g[3]);
+        let at = r.esi + MEM as u32;
+        for b in 0..4 {
+            ctx.memory
+                .write::<u32>(at + 4 * b, (i.m >> (32 * b)) as u32);
+        }
+    }
 }
 
 fn input(k: usize) -> Input {
@@ -334,6 +358,29 @@ fn input(k: usize) -> Input {
     let x = std::array::from_fn(|_| q(&mut r));
     let m = q(&mut r);
     let mm = std::array::from_fn(|_| q(&mut r) as u64);
+    let g = std::array::from_fn(|_| mix(&mut r) as u32);
+    Input { x, m, mm, g }
+}
+
+/// Run k's inputs for a shift by a count in a register or in memory: each count of `COUNTS`
+/// in turn as the source (xmm1, mm1, memory), and on odd runs in xmm3 and mm3, which shift
+/// themselves; words, bytes or random bits to shift everywhere else.
+fn shift_input(k: usize) -> Input {
+    let mut r = 0x51f7 ^ (k as u64) << 20;
+    let n = COUNTS.len();
+    let count = COUNTS[k % n];
+    let own = COUNTS[k / 2 % n];
+    let data = |r: &mut u64| quad(r, [4, 5, 7][k / n % 3]);
+    let wide = |r: &mut u64, c: u64| c as u128 | (mix(r) as u128) << 64;
+    let x3 = if k % 2 == 1 {
+        wide(&mut r, own)
+    } else {
+        data(&mut r)
+    };
+    let x = [data(&mut r), wide(&mut r, count), data(&mut r), x3];
+    let m = wide(&mut r, count);
+    let third = if k % 2 == 1 { own } else { data(&mut r) as u64 };
+    let mm = [data(&mut r) as u64, count, data(&mut r) as u64, third];
     let g = std::array::from_fn(|_| mix(&mut r) as u32);
     Input { x, m, mm, g }
 }
@@ -385,9 +432,8 @@ struct Want {
 }
 
 impl Want {
-    /// The three results the host gives for run k, against the compiled run's end.
-    fn check(&self, k: usize, c: &Out) -> Vec<String> {
-        let i = input(k);
+    /// The three results the host gives for a run's inputs, against the compiled run's end.
+    fn check(&self, i: &Input, c: &Out) -> Vec<String> {
         let f = &self.form;
         // A general register source: ecx, or ebx in the (3, 3) run (the compiled run's g[1],
         // g[3]).
@@ -421,7 +467,7 @@ impl Want {
                 i.mm[[1, 1, 3][n]]
             );
             match f.d {
-                Class::Xmm if c.xmm[r] != w.d => {
+                Class::Xmm if !c.same(&c.xmm[r].to_le_bytes(), &w.d.to_le_bytes()) => {
                     bad.push(format!("{what}({inp}) {:x}, host {:x}", c.xmm[r], w.d))
                 }
                 Class::Mm if c.mmx[r] != w.md => {
@@ -453,6 +499,11 @@ impl Want {
 
 /// Each form (with each of its immediates) over `runs` inputs.
 fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
+    native_with(name, forms, runs, input)
+}
+
+/// `native` with run k's inputs from `inp`.
+fn native_with(name: &str, forms: &[(Code, &[u8])], runs: usize, inp: fn(usize) -> Input) {
     let mut page = Page::new();
     let mut want: HashMap<String, Want> = HashMap::new();
     let mut cases = Vec::new();
@@ -470,21 +521,9 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
             want.insert(f.label(), Want { form: f, reg, mem });
         }
     }
-    let prep = |k: usize, ctx: &mut runtime::Context| {
-        let i = input(k);
-        ctx.cpu64.xmm[..4].copy_from_slice(&i.x);
-        let m = &mut ctx.cpu.mmx;
-        (m.mm0, m.mm1, m.mm2, m.mm3) = (i.mm[0], i.mm[1], i.mm[2], i.mm[3]);
-        let r = &mut ctx.cpu.regs;
-        (r.eax, r.ecx, r.edx, r.ebx) = (i.g[0], i.g[1], i.g[2], i.g[3]);
-        let at = r.esi + MEM as u32;
-        for b in 0..4 {
-            ctx.memory
-                .write::<u32>(at + 4 * b, (i.m >> (32 * b)) as u32);
-        }
-    };
+    let prep = |k: usize, ctx: &mut runtime::Context| inp(k).set(ctx);
     let oracle = |n: &str, k: usize, c: &Out, _: &Out| match want.get(n) {
-        Some(w) => w.check(k, c),
+        Some(w) => w.check(&inp(k), c),
         None => vec![format!("no form {n}")],
     };
     // The harness's code window holds a limited number of functions.
@@ -503,7 +542,6 @@ fn native(name: &str, forms: &[(Code, &[u8])], runs: usize) {
                     prep: &prep,
                     oracle: &oracle,
                 },
-                false,
                 native_sse,
                 |_| {},
             );
@@ -536,6 +574,86 @@ fn tc_native_ps() {
             (Hsubps_xmm_xmmm128, &[]),
         ],
         400,
+    );
+}
+
+/// Run k's inputs for min and max: each ordered pair of eight values (zeros of both signs,
+/// numbers, an infinity, NaNs of both kinds) as destination and source, in every lane; as
+/// singles in runs 0-63, as doubles in the 64 after.
+fn pair_input(k: usize) -> Input {
+    const S: [u32; 8] = [
+        0,
+        0x8000_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f80_0000,
+        0x7fc0_0001,
+        0x7f80_0005,
+        0xffc0_1234,
+    ];
+    const D: [u64; 8] = [
+        0,
+        0x8000_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0xbff0_0000_0000_0000,
+        0x7ff0_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+        0x7ff0_0000_2000_0005,
+        0xfff8_dead_beef_0001,
+    ];
+    let v = |n: usize| -> u128 {
+        if k % 128 < 64 {
+            let s = S[n] as u128;
+            s | s << 32 | s << 64 | s << 96
+        } else {
+            let d = D[n] as u128;
+            d | d << 64
+        }
+    };
+    let (d, s) = (v(k % 8), v(k / 8 % 8));
+    Input {
+        x: [d, s, d, s],
+        m: s,
+        ..input(k)
+    }
+}
+
+/// min and max give the source when either operand is a NaN (of either kind, in either place)
+/// or both are zeros (of either sign, in either order): every such pair, then the usual inputs.
+#[test]
+fn tc_native_min_max() {
+    let forms: &[(Code, &[u8])] = &[
+        (Minss_xmm_xmmm32, &[]),
+        (Maxss_xmm_xmmm32, &[]),
+        (Minps_xmm_xmmm128, &[]),
+        (Maxps_xmm_xmmm128, &[]),
+        (Minsd_xmm_xmmm64, &[]),
+        (Maxsd_xmm_xmmm64, &[]),
+        (Minpd_xmm_xmmm128, &[]),
+        (Maxpd_xmm_xmmm128, &[]),
+    ];
+    native_with("tc_native_min_max_pairs", forms, 128, pair_input);
+    native("tc_native_min_max", forms, 400);
+}
+
+/// The conversions to integers: truncated or rounded to nearest even, and 0x80000000 for a NaN
+/// and for a value whose rounding is out of range (`F64S`, `F32S`: 2^31, 2^31 - 0.5 either way,
+/// -2^31 - 0.5, -2^31 - 1, infinities, NaNs of both kinds).
+#[test]
+fn tc_native_to_integers() {
+    native(
+        "tc_native_to_integers",
+        &[
+            (Cvttss2si_r32_xmmm32, &[]),
+            (Cvtss2si_r32_xmmm32, &[]),
+            (Cvttsd2si_r32_xmmm64, &[]),
+            (Cvtsd2si_r32_xmmm64, &[]),
+            (Cvttps2dq_xmm_xmmm128, &[]),
+            (Cvtps2dq_xmm_xmmm128, &[]),
+            (Cvttpd2dq_xmm_xmmm128, &[]),
+            (Cvtpd2dq_xmm_xmmm128, &[]),
+        ],
+        800,
     );
 }
 
@@ -669,6 +787,451 @@ fn tc_native_packed() {
     v.push((Pinsrw_mm_r32m16_imm8, &[0, 1, 2, 3, 6]));
     v.push((Pinsrw_xmm_r32m16_imm8, &[0, 3, 5, 7, 14]));
     native("tc_native_packed", &v, 400);
+}
+
+/// The word, dword and qword forms that tc keeps whole (ir::Packed::AddW .. SubQ with those of
+/// `tc_native_packed`), the dword unpacks between them, and every shift by an immediate: 0, in
+/// range, the last count in range, the first past it and beyond.
+#[test]
+fn tc_native_packed_words() {
+    let mut v: Vec<(Code, &[u8])> = Vec::new();
+    for c in [
+        Paddw_mm_mmm64,
+        Paddw_xmm_xmmm128,
+        Psubw_mm_mmm64,
+        Psubw_xmm_xmmm128,
+        Paddsw_mm_mmm64,
+        Paddsw_xmm_xmmm128,
+        Psubsw_mm_mmm64,
+        Psubsw_xmm_xmmm128,
+        Psubusw_mm_mmm64,
+        Psubusw_xmm_xmmm128,
+        Packssdw_mm_mmm64,
+        Packssdw_xmm_xmmm128,
+        Punpckldq_mm_mmm32,
+        Punpckldq_xmm_xmmm128,
+        Punpckhdq_mm_mmm64,
+        Punpckhdq_xmm_xmmm128,
+        Punpcklbw_mm_mmm32,
+        Punpcklwd_mm_mmm32,
+        Punpckhbw_mm_mmm64,
+        Punpckhwd_mm_mmm64,
+        Pmullw_mm_mmm64,
+        Pmullw_xmm_xmmm128,
+        Pmulhw_mm_mmm64,
+        Pmulhuw_mm_mmm64,
+        Paddd_mm_mmm64,
+        Psubd_mm_mmm64,
+    ] {
+        v.push((c, &[]));
+    }
+    const BY: &[u8] = &[0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 255];
+    for c in [
+        Psllw_mm_imm8,
+        Psllw_xmm_imm8,
+        Psrlw_mm_imm8,
+        Psrlw_xmm_imm8,
+        Psraw_mm_imm8,
+        Psraw_xmm_imm8,
+        Pslld_mm_imm8,
+        Pslld_xmm_imm8,
+        Psrld_mm_imm8,
+        Psrld_xmm_imm8,
+        Psrad_mm_imm8,
+        Psrad_xmm_imm8,
+        Psllq_mm_imm8,
+        Psllq_xmm_imm8,
+        Psrlq_mm_imm8,
+        Psrlq_xmm_imm8,
+    ] {
+        v.push((c, BY));
+    }
+    native("tc_native_packed_words", &v, 160);
+}
+
+/// Every shift by a count in a register or in memory, each count of `COUNTS` (0, in range,
+/// the last in range, the first past it, 64 and more, a low word or dword in range below
+/// non-zero bits, the top bit) against words, bytes and random bits (`shift_input`).
+#[test]
+fn tc_native_shift_counts() {
+    let v: Vec<(Code, &[u8])> = [
+        Psllw_mm_mmm64,
+        Psllw_xmm_xmmm128,
+        Psrlw_mm_mmm64,
+        Psrlw_xmm_xmmm128,
+        Psraw_mm_mmm64,
+        Psraw_xmm_xmmm128,
+        Pslld_mm_mmm64,
+        Pslld_xmm_xmmm128,
+        Psrld_mm_mmm64,
+        Psrld_xmm_xmmm128,
+        Psrad_mm_mmm64,
+        Psrad_xmm_xmmm128,
+        Psllq_mm_mmm64,
+        Psllq_xmm_xmmm128,
+        Psrlq_mm_mmm64,
+        Psrlq_xmm_xmmm128,
+    ]
+    .into_iter()
+    .map(|c| (c, &[][..]))
+    .collect();
+    native_with("tc_native_shift_counts", &v, 456, shift_input);
+}
+
+/// A chain of the word, dword and qword forms (a pixel blend and a colour row: unpack,
+/// multiply, add, shift, pack) is one vector operation each in tc's module, and no word is
+/// cut out of a dword lane with a shift or a mask between them. Its values against the
+/// interpreter's, on `input`'s and on `shift_input`'s (mm1 a count).
+#[test]
+fn tc_packed_words_whole() {
+    let chain = || {
+        case("", |a| -> Result<(), IcedError> {
+            a.movq(mm0, qword_ptr(esi + MEM))?;
+            a.punpcklbw(mm0, mm1)?;
+            a.pmullw(mm0, mm2)?;
+            a.punpcklwd(mm0, dword_ptr(esi + MEM + 4))?;
+            a.paddw(mm0, mm3)?;
+            a.psrlw(mm0, 8)?;
+            a.psubw(mm0, mm2)?;
+            a.paddsw(mm0, mm3)?;
+            a.psubsw(mm0, mm2)?;
+            a.psubusw(mm0, mm1)?;
+            a.pmaxsw(mm0, mm2)?;
+            a.pminsw(mm0, mm3)?;
+            a.psllw(mm0, mm1)?;
+            a.psraw(mm0, 3)?;
+            a.pmaddwd(mm0, mm2)?;
+            a.psrad(mm0, 3)?;
+            a.pslld(mm0, 1)?;
+            a.psrld(mm0, mm1)?;
+            a.packssdw(mm0, mm3)?;
+            a.pcmpgtd(mm0, mm2)?;
+            a.pcmpeqd(mm0, mm3)?;
+            a.paddq(mm0, mm1)?;
+            a.psubq(mm0, mm2)?;
+            a.psllq(mm0, 5)?;
+            a.psrlq(mm0, 3)?;
+            a.packuswb(mm0, mm1)?;
+            a.movq(qword_ptr(esi + MEM + 8), mm0)?;
+            a.ret()
+        })
+        .1
+    };
+    let whole = [
+        "shufflevector <8 x i8>",
+        "shufflevector <4 x i16>",
+        "mul <4 x i16>",
+        "add <4 x i16>",
+        "lshr <4 x i16>",
+        "sub <4 x i16>",
+        "@llvm.sadd.sat.v4i16(",
+        "@llvm.ssub.sat.v4i16(",
+        "@llvm.usub.sat.v4i16(",
+        "@llvm.smax.v4i16(",
+        "@llvm.smin.v4i16(",
+        "shl <4 x i16>",
+        "ashr <4 x i16>",
+        "ashr <2 x i32>",
+        "shl <2 x i32>",
+        "lshr <2 x i32>",
+        "@llvm.smin.v4i32(",
+        "icmp sgt <2 x i32>",
+        "icmp eq <2 x i32>",
+        "add <1 x i64>",
+        "sub <1 x i64>",
+        "shl <1 x i64>",
+        "lshr <1 x i64>",
+    ];
+    for (name, inp) in [
+        ("tc_packed_words_whole", input as fn(usize) -> Input),
+        ("tc_packed_words_whole_counts", shift_input),
+    ] {
+        let prep = |k: usize, ctx: &mut runtime::Context| inp(k).set(ctx);
+        crate::tests_tcexec_fns::check_ir(
+            name,
+            vec![fun("chain", chain(), Vec::new())],
+            200,
+            &Hooks {
+                prep: &prep,
+                oracle: &|_, _, _, _| Vec::new(),
+            },
+            |ll| {
+                let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
+                let code = code.join("\n");
+                for w in whole {
+                    assert!(code.contains(w), "no {w} in:\n{code}");
+                }
+                assert_eq!(on_the_lanes(&code), None, "{code}");
+            },
+        );
+    }
+}
+
+/// The first line of `code` that takes a word out of a 32-bit lane or puts one into it (a
+/// shift by 16, a mask of the low 16 bits): what a word form that isn't kept whole is made of.
+/// Other 32-bit shifts (an address, a count) are not it.
+fn on_the_lanes(code: &str) -> Option<&str> {
+    code.lines().find(|l| {
+        [" = lshr i32 ", " = shl i32 ", " = ashr i32 "]
+            .iter()
+            .any(|o| l.contains(o))
+            && l.ends_with(", 16")
+            || l.contains(" = and i32 ") && l.ends_with(", 65535")
+    })
+}
+
+/// The browser JIT's wasm back end has no `ir::Op::Packed` (wasm.rs: tc only, it panics on
+/// one). The word, dword and qword forms tc keeps whole stay on the lanes in a JIT region, or
+/// fall back, and give the interpreter's results there.
+#[test]
+fn jit_packed_words_stay_on_the_lanes() {
+    crate::tests_exec::check(
+        vec![case("mmx words", |a| {
+            a.movq(mm0, qword_ptr(esi))?;
+            a.punpcklbw(mm0, mm1)?;
+            a.pmullw(mm0, mm2)?;
+            a.punpcklwd(mm0, dword_ptr(esi + 4))?;
+            a.paddw(mm0, mm3)?;
+            a.psrlw(mm0, 8)?;
+            a.psubw(mm0, mm2)?;
+            a.paddsw(mm0, mm3)?;
+            a.psubsw(mm0, mm2)?;
+            a.psubusw(mm0, mm1)?;
+            a.pmaxsw(mm0, mm2)?;
+            a.pminsw(mm0, mm3)?;
+            a.psllw(mm0, mm1)?;
+            a.psraw(mm0, 3)?;
+            a.pmaddwd(mm0, mm2)?;
+            a.psrad(mm0, 3)?;
+            a.pslld(mm0, 1)?;
+            a.psrld(mm0, mm1)?;
+            a.packssdw(mm0, mm3)?;
+            a.pcmpgtd(mm0, mm2)?;
+            a.pcmpeqd(mm0, mm3)?;
+            a.paddq(mm0, mm1)?;
+            a.psubq(mm0, mm2)?;
+            a.psllq(mm0, 5)?;
+            a.psrlq(mm0, 3)?;
+            a.packuswb(mm0, mm1)?;
+            a.movq(qword_ptr(edi + 8), mm0)?;
+            a.movd(eax, mm0)?;
+            a.ret()
+        })],
+        false,
+    );
+}
+
+/// The XMM forms of `tc_packed_words_whole`'s chain are one vector operation each as well, with
+/// a register as its own source where that stays whole (paddw, psllw, paddq), and their values
+/// are the interpreter's on `input`'s and `shift_input`'s (xmm1 a count).
+#[test]
+fn tc_packed_words_whole_xmm() {
+    let chain = || {
+        case("", |a| -> Result<(), IcedError> {
+            a.movdqu(xmm0, xmmword_ptr(esi + MEM))?;
+            a.paddw(xmm0, xmm2)?;
+            a.psubw(xmm0, xmm3)?;
+            a.paddsw(xmm0, xmm2)?;
+            a.psubsw(xmm0, xmm3)?;
+            a.psubusw(xmm0, xmm2)?;
+            a.pmaxsw(xmm0, xmm3)?;
+            a.pminsw(xmm0, xmm2)?;
+            a.paddw(xmm0, xmm0)?;
+            a.psllw(xmm0, xmm1)?;
+            a.psrlw(xmm0, xmm1)?;
+            a.psraw(xmm0, xmm1)?;
+            a.psraw(xmm0, 3)?;
+            a.pslld(xmm0, 1)?;
+            a.psrld(xmm0, xmm1)?;
+            a.psrad(xmm0, xmm1)?;
+            a.pslld(xmm0, xmm1)?;
+            a.packssdw(xmm0, xmm3)?;
+            a.pcmpgtd(xmm0, xmm2)?;
+            a.pcmpeqd(xmm0, xmm3)?;
+            a.paddq(xmm0, xmm2)?;
+            a.psubq(xmm0, xmm3)?;
+            a.paddq(xmm0, xmm0)?;
+            a.psllq(xmm0, 5)?;
+            a.psrlq(xmm0, 3)?;
+            a.psllq(xmm0, xmm1)?;
+            a.psrlq(xmm0, xmm1)?;
+            // A register shifted by itself: its count is its own low qword.
+            a.psllw(xmm2, xmm2)?;
+            a.psrad(xmm3, xmm3)?;
+            a.movdqu(xmmword_ptr(esi + MEM), xmm0)?;
+            a.ret()
+        })
+        .1
+    };
+    let whole = [
+        "add <8 x i16>",
+        "sub <8 x i16>",
+        "@llvm.sadd.sat.v8i16(",
+        "@llvm.ssub.sat.v8i16(",
+        "@llvm.usub.sat.v8i16(",
+        "@llvm.smax.v8i16(",
+        "@llvm.smin.v8i16(",
+        "shl <8 x i16>",
+        "lshr <8 x i16>",
+        "ashr <8 x i16>",
+        "shl <4 x i32>",
+        "lshr <4 x i32>",
+        "ashr <4 x i32>",
+        "@llvm.smin.v8i32(",
+        "@llvm.smax.v8i32(",
+        "icmp sgt <4 x i32>",
+        "icmp eq <4 x i32>",
+        "add <2 x i64>",
+        "sub <2 x i64>",
+        "shl <2 x i64>",
+        "lshr <2 x i64>",
+    ];
+    for (name, inp) in [
+        ("tc_packed_words_whole_xmm", input as fn(usize) -> Input),
+        ("tc_packed_words_whole_xmm_counts", shift_input),
+    ] {
+        let prep = |k: usize, ctx: &mut runtime::Context| inp(k).set(ctx);
+        crate::tests_tcexec_fns::check_ir(
+            name,
+            vec![fun("chain", chain(), Vec::new())],
+            228,
+            &Hooks {
+                prep: &prep,
+                oracle: &|_, _, _, _| Vec::new(),
+            },
+            |ll| {
+                let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
+                let code = code.join("\n");
+                for w in whole {
+                    assert!(code.contains(w), "no {w} in:\n{code}");
+                }
+                assert_eq!(on_the_lanes(&code), None, "{code}");
+            },
+        );
+    }
+}
+
+/// The MMX low unpacks read 32 bits of a memory source (punpcklbw, punpcklwd, punpckldq mm,
+/// m32), whole or not: no load of guest memory in the module is wider.
+#[test]
+fn tc_packed_low_unpack_reads_a_dword() {
+    let f = case("", |a| -> Result<(), IcedError> {
+        a.punpcklbw(mm0, dword_ptr(esi + MEM))?;
+        a.punpcklwd(mm1, dword_ptr(esi + MEM + 4))?;
+        a.punpckldq(mm2, dword_ptr(esi + MEM + 8))?;
+        a.paddw(mm0, mm1)?;
+        a.paddd(mm0, mm2)?;
+        a.movd(eax, mm0)?;
+        a.ret()
+    })
+    .1;
+    let prep = |k: usize, ctx: &mut runtime::Context| input(k).set(ctx);
+    crate::tests_tcexec_fns::check_ir(
+        "tc_packed_low_unpack_reads_a_dword",
+        vec![fun("unpack", f, Vec::new())],
+        64,
+        &Hooks {
+            prep: &prep,
+            oracle: &|_, _, _, _| Vec::new(),
+        },
+        |ll| {
+            let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
+            let code = code.join("\n");
+            // Guest memory is read unaligned; the state's own fields are not. The three
+            // sources at least (and whatever the return reads).
+            let guest: Vec<&str> = code
+                .lines()
+                .filter(|l| l.contains(" = load ") && l.contains(", align 1"))
+                .collect();
+            assert!(guest.len() >= 3, "{guest:#?}\n{code}");
+            for l in guest {
+                assert!(l.contains(" = load i32, "), "{l}\n{code}");
+            }
+        },
+    );
+}
+
+/// A one-block loop of the forms kept whole, over a buffer, one to six trips: with an XMM form
+/// in it such a loop gets the entry of the packed float loops (llvm.rs `primary_entry`) and,
+/// in the x86-64 module, their paired trips (`unroll_packed`), which the MMX one does not. Both
+/// against the interpreter, as the portable module and as the x86-64 one.
+#[test]
+fn tc_packed_words_loop() {
+    let wide = || {
+        case("", |a| -> Result<(), IcedError> {
+            let mut top = a.create_label();
+            a.xor(eax, eax)?;
+            a.set_label(&mut top)?;
+            a.movdqu(xmm0, xmmword_ptr(esi + ecx * 8 + MEM - 8))?;
+            a.paddw(xmm0, xmm1)?;
+            a.psubusw(xmm0, xmm2)?;
+            a.psrlq(xmm0, 3)?;
+            a.paddq(xmm1, xmm0)?;
+            a.psllw(xmm0, 2)?;
+            a.movdqu(xmmword_ptr(esi + ecx * 8 + MEM - 8), xmm0)?;
+            a.add(eax, 3)?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.movdqu(xmmword_ptr(esi + MEM + 0x40), xmm1)?;
+            a.ret()
+        })
+        .1
+    };
+    let narrow = || {
+        case("", |a| -> Result<(), IcedError> {
+            let mut top = a.create_label();
+            a.xor(eax, eax)?;
+            a.set_label(&mut top)?;
+            a.movq(mm0, qword_ptr(esi + ecx * 4 + MEM - 4))?;
+            a.punpcklbw(mm0, dword_ptr(esi + ecx * 4 + MEM))?;
+            a.paddsw(mm0, mm1)?;
+            a.psraw(mm0, 1)?;
+            a.paddq(mm1, mm0)?;
+            a.packssdw(mm0, mm2)?;
+            a.movq(qword_ptr(esi + ecx * 4 + MEM - 4), mm0)?;
+            a.add(eax, 3)?;
+            a.dec(ecx)?;
+            a.jnz(top)?;
+            a.movq(qword_ptr(esi + MEM + 0x40), mm1)?;
+            a.ret()
+        })
+        .1
+    };
+    let prep = |k: usize, ctx: &mut runtime::Context| {
+        input(k).set(ctx);
+        let at = ctx.cpu.regs.esi + MEM as u32;
+        let mut r = k as u64;
+        for b in 0..10 {
+            ctx.memory.write::<u64>(at + 8 * b, mix(&mut r));
+        }
+        ctx.cpu.regs.ecx = 1 + k as u32 % 6;
+    };
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        crate::tests_tcexec_fns::check_target(
+            "tc_packed_words_loop",
+            vec![
+                fun("xmm", wide(), Vec::new()),
+                fun("mmx", narrow(), Vec::new()),
+            ],
+            96,
+            &Hooks {
+                prep: &prep,
+                oracle: &|_, _, _, _| Vec::new(),
+            },
+            native,
+            |ll| {
+                for w in ["add <8 x i16>", "lshr <2 x i64>", "@llvm.sadd.sat.v4i16("] {
+                    assert!(ll.contains(w), "no {w} in:\n{ll}");
+                }
+                // The XMM loop's own entry in both modules, and its back edge marked for
+                // paired trips in the x86-64 one only; neither for the MMX loop.
+                let entries = ll.matches("%primary = icmp eq i32 %pc_in").count();
+                assert_eq!(entries, 1, "{ll}");
+                let paired = ll.matches(", !llvm.loop !6\n").count();
+                assert_eq!(paired, native as usize, "{ll}");
+            },
+        );
+    }
 }
 
 /// Every SSE, SSE2, SSE3, MMX and x87 form a 32-bit program can hold is lowered (ticket 2421's
@@ -846,7 +1409,7 @@ fn whole(
     cases: Vec<(String, Asm)>,
     fill: &dyn Fn(usize) -> [u8; 0x100],
     runs: usize,
-    both_x87_modes: bool,
+    x87: bool,
 ) {
     let mut page = Page::new();
     let host: HashMap<String, Whole> = cases
@@ -871,7 +1434,8 @@ fn whole(
         let w = h.run(win(k));
         let mut bad = Vec::new();
         for o in (0x100..0x200).step_by(8) {
-            if c.mem[o..o + 8] != w[o..o + 8] {
+            let widths = c.plain_fp | if x87 { 4 | 8 } else { 0 };
+            if first_apart(&c.mem[o..o + 8], &w[o..o + 8], widths).is_some() {
                 bad.push(format!(
                     "[edi+{:#x}] {:02x?}, host {:02x?} (input {:02x?})",
                     o - 0x100,
@@ -891,29 +1455,8 @@ fn whole(
         prep: &prep,
         oracle: &oracle,
     };
-    // Exercise the default f64 windows and the exact lowering against identical
-    // host inputs, including SNaNs and the stale values in popped slots.
     for (n, group) in cases.chunks(24).enumerate() {
-        check_target(
-            &format!("{name}_{n}"),
-            group,
-            runs,
-            &hooks,
-            false,
-            false,
-            |_| {},
-        );
-        if both_x87_modes {
-            check_target(
-                &format!("{name}_exact_{n}"),
-                group,
-                runs,
-                &hooks,
-                true,
-                false,
-                |_| {},
-            );
-        }
+        check_target(&format!("{name}_{n}"), group, runs, &hooks, false, |_| {});
     }
 }
 
@@ -1051,7 +1594,7 @@ fn tc_native_control_word() {
             bytes
         },
         words.len(),
-        true,
+        false,
     );
 }
 
@@ -1097,7 +1640,7 @@ fn tc_native_image_control_word() {
             })
         });
         let name = format!("tc_native_image_control_word_{honoured}");
-        whole(&name, cases.into(), &fill, words.len(), true);
+        whole(&name, cases.into(), &fill, words.len(), false);
     }
 }
 

@@ -7,8 +7,8 @@
 //! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
-//! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
-//! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
+//! TC_IR_ADDR=wrap keeps every guest address a 32-bit wrapping sum; =check emits that and
+//! the flat form and traps where they differ (flat_addresses).
 //! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
 //! it for programs that do not pass flags across normal calls and returns.
 
@@ -23,10 +23,11 @@ use super::func::{self, Func, Partition};
 use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
 /// The functions TC_IR / TC_IR_SKIP pick.
+#[derive(Default)]
 pub struct Selection {
-    all: bool,
-    list: HashSet<u32>,
-    skip: HashSet<u32>,
+    pub(super) all: bool,
+    pub(super) list: HashSet<u32>,
+    pub(super) skip: HashSet<u32>,
 }
 
 impl Selection {
@@ -139,9 +140,50 @@ pub(super) fn pe_call_flags(r: &mut ir::Region) {
     }
 }
 
+/// The form of the module's guest addresses with a small constant (theseus-jit
+/// llvm_ranges.rs guest_ptr has the rule). Flat needs a Windows image with nothing in the
+/// first or the last 64 KiB of the address space: the runtime places nothing there, so the
+/// only way in is the image itself (Windows would refuse or move one based below 64 KiB;
+/// tc loads it where it asks). `var` is TC_IR_ADDR: `wrap` asks for the wrapping form,
+/// `check` emits both and traps where they differ.
+pub(super) fn flat_addresses(
+    module: &crate::Module,
+    mappings: &[runtime::Mapping],
+    var: Option<&str>,
+) -> llvm::Addresses {
+    const EDGE: u64 = 64 << 10;
+    let form = match var {
+        None => llvm::Addresses::Flat,
+        Some("wrap") => return llvm::Addresses::Wrapping,
+        Some("check") => llvm::Addresses::Checked,
+        Some(v) => panic!("TC_IR_ADDR={v}: expected wrap or check"),
+    };
+    // A DOS program's first 64 KiB are memory it uses (the interrupt vectors, the BIOS data
+    // area at 0x400), so a sum that wraps into them has to reach them. 64-bit addresses don't
+    // wrap at 4 GiB at all.
+    if !module.is_windows() || module.is_flat_dos() || module.bitness() != 32 {
+        return llvm::Addresses::Wrapping;
+    }
+    let clear = mappings.iter().all(|m| {
+        let end = u64::from(m.addr) + u64::from(m.size);
+        // load_pe's own reservation of the null page.
+        (m.addr == 0 && end <= EDGE && !m.section)
+            || (u64::from(m.addr) >= EDGE && end <= (1 << 32) - EDGE)
+    });
+    if clear {
+        form
+    } else {
+        log::warn!(
+            "tc IR: a mapping in the first or last 64 KiB: guest addresses keep the wrapping form"
+        );
+        llvm::Addresses::Wrapping
+    }
+}
+
 /// One module's IR functions and the report.
 #[derive(Default)]
 pub struct Ir {
+    pub depths: HashMap<u32, HashMap<u32, usize>>,
     pub regions: Vec<ir::Region>,
     /// entry, blocks, instructions
     pub lowered: Vec<(u32, usize, usize)>,
@@ -591,6 +633,13 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvtpi2pd
             | Cvtpd2pi
             | Cvttpd2pi
+            // jit tests_tcfn_bswap.
+            | Bswap
+            // jit tests_tcfn_pushfw.
+            | Pushf
+            | Popf
+            // jit tests_tcfn_smsw.
+            | Smsw
     )
 }
 
@@ -607,7 +656,9 @@ pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Pushfd
+        Pushf
+            | Popf
+            | Pushfd
             | Popfd
             | Cli
             | Sti
@@ -689,18 +740,21 @@ pub(super) fn interp_exit(
     None
 }
 
-/// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, which
-/// Rust mode's goto returns to the trampoline instead of entering (func.rs goto); the IR leaves
-/// there with EXIT_RET (front::Formed::with_siblings). None: `entry` isn't a chunk.
-pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<HashSet<u32>> {
+/// For a chunk of a split function (Partition::split), the blocks of its sibling chunks, each
+/// with the entry of the chunk it is in, and the whole function's entry. Rust mode's goto
+/// returns such a block's address to the trampoline instead of entering the chunk (func.rs
+/// goto); the IR leaves there with EXIT_CHUNK (front::Formed::with_chunks), which is the same
+/// return in the module for every target and a tail call of the sibling in the x86-64 one
+/// (theseus-jit llvm_chunk.rs). None: `entry` isn't a chunk.
+pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<(HashMap<u32, u32>, u32)> {
     let &whole = part.split.get(&entry)?;
-    Some(
-        part.owner
-            .iter()
-            .filter(|&(_, o)| *o != entry && part.split.get(o) == Some(&whole))
-            .map(|(&b, _)| b)
-            .collect(),
-    )
+    let blocks = part
+        .owner
+        .iter()
+        .filter(|&(_, o)| *o != entry && part.split.get(o) == Some(&whole))
+        .map(|(&b, &o)| (b, o))
+        .collect();
+    Some((blocks, whole))
 }
 
 /// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
@@ -711,6 +765,9 @@ fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
         i.op_kind(k) == iced_x86::OpKind::Register && i.op_register(k).is_xmm() && !super::sse()
     })
 }
+
+/// In a crate with IR functions translated without --target wasm: a build for a browser stops.
+const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
 
 impl CodeGen<'_> {
     /// Lower `f` whole, or say why not.
@@ -740,7 +797,7 @@ impl CodeGen<'_> {
         // module; a read-only self-loop's every time round, then func::spin_heads'.
         let dos = self.module.is_flat_dos();
         let mut spins: HashMap<u32, bool> = if func::spin_checks() && !dos {
-            func::spin_heads(f, part, blocks)
+            func::spin_heads(self.module, f, part, blocks)
         } else {
             HashMap::new()
         };
@@ -777,9 +834,9 @@ impl CodeGen<'_> {
                 };
                 return Err((why, Some((i.ip.to_addr(), m))));
             }
-            // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
-            // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
-            // front end's are the Windows ones.
+            // A flat DOS program's pushfd/popfd and pushfw/popfw carry runtime::dos's IF, and its
+            // port I/O and cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs,
+            // string.rs); the front end's are the Windows ones.
             // And a far jump through memory, which the front end takes as Rust mode does in a
             // Windows module; a DOS module's stays in Rust mode (2968).
             let rust_only = |i: &crate::Instr| {
@@ -839,8 +896,16 @@ impl CodeGen<'_> {
             .with_patched(patched)
             .with_checks(checks.clone())
             .with_count(super::func::count_on());
+        let formed = match &self.ir_call_flags {
+            Some((entry, ret)) => {
+                let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+                let returns = ret.contains(&f.entry) || ret.contains(&owner);
+                formed.with_call_reads(entry.iter().copied().collect(), returns)
+            }
+            None => formed,
+        };
         let formed = match siblings {
-            Some(s) => formed.with_siblings(s),
+            Some((blocks, whole)) => formed.with_chunks(blocks, whole),
             None => formed,
         };
         // Rust mode's cpuid (misc.rs); 64-bit code's stays a fallback (cpuid64).
@@ -977,7 +1042,13 @@ impl CodeGen<'_> {
     }
 
     /// After the functions: the C entries IR code calls, `ir/*.ll`, the reports and build.rs.
-    pub(super) fn finish_ir(&mut self, outdir: &str, ir: &Ir, part: &Partition) -> Result<()> {
+    pub(super) fn finish_ir(
+        &mut self,
+        outdir: &str,
+        ir: &Ir,
+        part: &Partition,
+        target: Option<super::Target>,
+    ) -> Result<()> {
         let dir = format!("{outdir}/ir");
         if ir.regions.is_empty() {
             clear_ir(outdir);
@@ -986,6 +1057,15 @@ impl CodeGen<'_> {
         std::fs::create_dir_all(&dir)?;
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
+        plan.addresses = flat_addresses(
+            self.module,
+            self.mem.mappings.vec(),
+            std::env::var("TC_IR_ADDR").ok().as_deref(),
+        );
+        plan.depths = Some(&ir.depths);
+        plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
+            .then_some(&crate::calls::X86_64);
+        plan.wasm = target == Some(super::Target::Wasm);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -1017,6 +1097,37 @@ impl CodeGen<'_> {
                 self.gen_ir_wrapper(f, part, false);
             }
         }
+        let kept = self.kept.as_ref();
+        plan.kept = kept.map(|k| {
+            let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
+            part.funcs.iter().map(list).collect()
+        });
+        if let Some(marks) = self.returns_flags.take() {
+            plan.return_flags(marks.returned);
+            plan.reads_flags = Some(marks.read);
+            plan.bodies = marks.bodies;
+            if let Some(kept) = kept {
+                for entries in plan.bodies.owners.values_mut() {
+                    entries.retain(|pc, _| kept.keeps(*pc));
+                }
+            }
+        }
+        // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
+        // not when a player gets there.
+        let gaps = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let need = |pc: u32| {
+            if let Some(Err(e)) = kept.map(|k| k.need(part, pc)) {
+                gaps.borrow_mut().insert(e);
+            }
+        };
+        if let Some(k) = kept {
+            for r in &ir.regions {
+                let cases = r.entries.iter().map(|e| e.0).collect();
+                if let Err(e) = k.need_all(r.pc, &cases) {
+                    gaps.borrow_mut().insert(e);
+                }
+            }
+        }
         let cold = &self.cold;
         let called = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let resolve = |t: u32| -> Option<String> {
@@ -1024,6 +1135,7 @@ impl CodeGen<'_> {
             if cold.contains(&o) {
                 return None;
             }
+            need(t);
             called.borrow_mut().insert(o);
             Some(format!("tcc_{o:x}"))
         };
@@ -1031,20 +1143,37 @@ impl CodeGen<'_> {
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
+            llvm::handed(&ll).into_iter().for_each(need);
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
+        }
+        let gaps = gaps.into_inner();
+        if !gaps.is_empty() {
+            let list: Vec<String> = gaps.into_iter().collect();
+            anyhow::bail!("{}", list.join("\n"));
         }
         // Stale modules: functions no longer lowered, and the per-part era's part_NNN.ll.
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64")) && !names.contains(&n) {
+                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                    && !names.contains(&n)
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
-        // A compile error with a runtime whose features IR functions would ignore.
-        self.line("runtime::ir_mode_check!();");
+        // A compile error with a runtime whose features IR functions would ignore, or whose IR
+        // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
+        self.line(format!(
+            "runtime::ir_mode_check!({});",
+            runtime::exit_kind::ABI
+        ));
+        // Another target's text runs in a browser too, only slower, so nothing else would tell.
+        // Text for wasm in a native build is slower at most as well: that builds.
+        if target != Some(super::Target::Wasm) {
+            self.line(NOT_FOR_WASM);
+        }
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
@@ -1187,14 +1316,17 @@ pub(crate) fn modules<'a>(
     resolve: &'a dyn Fn(u32) -> Option<String>,
     plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
-    // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
-    // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
-    let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact, &plan);
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
-        std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
+        let wasm = plan.registers.map(|_| {
+            let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
+            (format!("t_{:x}.ll-wasm32", r.pc), body)
+        });
+        std::iter::once((format!("t_{:x}.ll", r.pc), ll))
+            .chain(native)
+            .chain(wasm)
     })
 }
 
@@ -1233,6 +1365,90 @@ mod tests {
         }
         let w = with(&[("TC_CMP", "check"), ("TC_ABI", "check")]).unwrap();
         assert!(w.contains("TC_ABI=check, TC_CMP=check: "), "{w}");
+    }
+
+    /// The flat address form is for images that leave both edges of the address space
+    /// unmapped, load_pe's null page aside. Anything else (an image based low, as a DOS
+    /// program's memory is; a mapping reaching the last 64 KiB) keeps the wrapping form,
+    /// whatever TC_IR_ADDR asks for.
+    #[test]
+    fn flat_addresses_need_clear_edges() {
+        use super::flat_addresses;
+        use crate::llvm::Addresses::{Checked, Flat, Wrapping};
+        let module = |bits, flat_dos| {
+            crate::Module::Windows(crate::WindowsModule {
+                bits,
+                flat_dos,
+                ..Default::default()
+            })
+        };
+        let windows = module(32, false);
+        let m = |addr: u32, size: u32, section: bool| runtime::Mapping {
+            desc: String::new(),
+            addr,
+            size,
+            section,
+        };
+        let image = vec![
+            m(0, 0x1000, false),
+            m(0x1_0000, 0x10_0000, false),
+            m(0x40_0000, 0x8_0000, true),
+        ];
+        assert_eq!(flat_addresses(&windows, &image, None), Flat);
+        assert_eq!(flat_addresses(&windows, &image, Some("check")), Checked);
+        assert_eq!(flat_addresses(&windows, &image, Some("wrap")), Wrapping);
+        assert_eq!(flat_addresses(&windows, &[], None), Flat);
+        // A DOS, flat DOS or 64-bit module keeps the wrapping form wherever it is mapped.
+        for var in [None, Some("check"), Some("wrap")] {
+            for other in [
+                module(32, true),
+                module(64, false),
+                crate::Module::DOS(Default::default()),
+            ] {
+                assert_eq!(flat_addresses(&other, &image, var), Wrapping);
+                assert_eq!(flat_addresses(&other, &[], var), Wrapping);
+            }
+        }
+        let with = |extra: runtime::Mapping| {
+            let mut v = image.clone();
+            v.push(extra);
+            let form = flat_addresses(&windows, &v, None);
+            // =check never asks for more than the default does.
+            let checked = flat_addresses(&windows, &v, Some("check"));
+            assert_eq!(checked == Checked, form == Flat);
+            assert_eq!(flat_addresses(&windows, &v, Some("wrap")), Wrapping);
+            form
+        };
+        // Up to the last 64 KiB, and no further.
+        assert_eq!(with(m(0xfffe_0000, 0x1_0000, false)), Flat);
+        assert_eq!(with(m(0xfffe_0000, 0x1_0001, false)), Wrapping);
+        assert_eq!(with(m(0xffff_0000, 0x1000, true)), Wrapping);
+        assert_eq!(with(m(0xffff_f000, 0x1000, false)), Wrapping);
+        // From 64 KiB, and no lower: only the null page's own reservation.
+        assert_eq!(with(m(0x1_0000, 0x1000, true)), Flat);
+        assert_eq!(with(m(0xffff, 0x1000, false)), Wrapping);
+        assert_eq!(with(m(0x1000, 0x1000, false)), Wrapping);
+        assert_eq!(with(m(0x1000, 0x9_f000, true)), Wrapping);
+        assert_eq!(
+            flat_addresses(&windows, &[m(0, 0x1_0000, false)], None),
+            Flat
+        );
+        assert_eq!(
+            flat_addresses(&windows, &[m(0, 0x1_0001, false)], None),
+            Wrapping
+        );
+        // An image's own section at zero is memory the program uses.
+        assert_eq!(
+            flat_addresses(&windows, &[m(0, 0x1000, true)], None),
+            Wrapping
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "TC_IR_ADDR=flat: expected wrap or check")]
+    fn flat_addresses_reject_other_settings() {
+        let module = crate::Module::Windows(Default::default());
+        super::flat_addresses(&module, &[], Some("flat"));
     }
 
     /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).

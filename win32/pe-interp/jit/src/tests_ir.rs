@@ -22,7 +22,13 @@ pub(crate) fn llc(ll: &str, name: &str) {
         eprintln!("{name}: no llvm-tools in the toolchain; LLVM check skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("theseus-jit-ir-{}-{name}", std::process::id()));
+    // A folder per call: tests that run at the same time may pass the same name.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "theseus-jit-ir-{}-{call}-{name}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("r.ll");
     std::fs::write(&src, ll).unwrap();
@@ -95,33 +101,13 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         entries: Vec::new(),
         x87: X87Mode::Generic,
         split: false,
+        ..Default::default()
     }
 }
 
 pub(crate) fn push(ops: &mut Vec<Op>, op: Op) -> V {
     ops.push(op);
     (ops.len() - 1) as V
-}
-
-#[test]
-fn tc_window_arguments() {
-    // Distinct SSA values for the same block parameter share one LLVM name.
-    let r = one(
-        |o| {
-            let alias = push(o, Op::Param(0));
-            push(o, Op::X87(X87::PushI32(0)));
-            push(o, Op::X87(X87::PushI32(alias)));
-            push(o, Op::Const(0x1234))
-        },
-        0,
-    );
-    verify(&r).unwrap();
-    llvm::tc_check(&r).unwrap();
-    let ll = llvm::module_tc(&[&r], &|_| None);
-    assert!(ll.contains("call void @x87_slow_"));
-    assert!(ll.contains("noinline cold"));
-    assert!(!ll.contains("coldcc"));
-    llc(&ll, "tc_window_arguments");
 }
 
 #[test]
@@ -411,6 +397,7 @@ fn op_brif_br_poll() {
         entries: Vec::new(),
         x87: X87Mode::Generic,
         split: false,
+        ..Default::default()
     };
     both(&r, "brif_br_poll");
 }
@@ -469,6 +456,7 @@ fn op_call() {
             entries: Vec::new(),
             x87: X87Mode::Generic,
             split: false,
+            ..Default::default()
         }
     };
     both(&mk(None), "call_out");
@@ -834,21 +822,9 @@ fn tc_function_vec() {
         "{ll}"
     );
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
-    // Issue 2427. The cc/control pair follows a target pointer. The
-    // control word is at 130 on 64-bit targets, 126 on wasm32.
-    assert!(!ll.contains("@tcir_fpu_cw_off"), "{ll}");
-    assert!(ll.contains("%topb = getelementptr inbounds i8, ptr %st, i64 120"));
-    assert!(ll.contains("%fccb = getelementptr inbounds ptr, ptr %topb, i32 1"));
-    assert!(ll.contains("load i32, ptr %fccb, align 4"));
-    assert!(
-        ll.lines()
-            .any(|line| line.contains("store i32 ") && line.contains(", ptr %fccb, align 4"))
-    );
-    assert!(!ll.contains("load i16, ptr %fccb"));
-    // No st[0..8] copies at entry, around the call or on exit.
-    let hot = ll.split("define internal").next().unwrap();
-    assert!(!hot.contains("load i64, ptr %"), "{ll}");
-    assert!(!hot.contains("store i64 "), "{ll}");
+    // These transfers need the dynamic stack but neither status nor control.
+    assert!(!ll.contains("%fccb") && !ll.contains("@tcir_fpu_cw_off"));
+    assert_eq!(ll.matches("fptrunc double").count(), 2);
     llc(&ll, "tc_function_x87");
 
     let sse = tc_blocks(&[(

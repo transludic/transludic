@@ -218,19 +218,19 @@ fn tc_rep_compare_branch() {
 /// `repne scasw` with ecx = 0x10000 over the words 1, 0 and ax = 0 makes two compares, the
 /// second one 0 - 0 (zero, even parity: 0x44), and leaves edi 4 on and ecx = 0xfffe. A count
 /// taken from cx would be 0: nothing compared, and the flags of 0 - 0x10000 (borrow,
-/// negative, the low byte's even parity: 0x85) kept. The prefixes in both orders.
+/// negative, the low byte's even parity: 0x85) kept. The two prefixes in both orders, as
+/// bytes (the assembler writes 66 first), and as assembled.
 #[test]
 fn tc_rep_scasw_count_above_16_bits() {
-    let body = |raw: bool| {
+    let body = |raw: Option<&'static [u8]>| {
         b(move |a| {
             a.mov(edi, N as i32)?;
             a.mov(ecx, 0x1_0000)?;
             a.xor(eax, eax)?;
             a.cmp(eax, ecx)?;
-            if raw {
-                a.db(&[0x66, 0xf2, 0xaf])?;
-            } else {
-                a.repne().scasw()?;
+            match raw {
+                Some(bytes) => a.db(bytes)?,
+                None => a.repne().scasw()?,
             }
             a.ret()
         })
@@ -245,8 +245,9 @@ fn tc_rep_scasw_count_above_16_bits() {
     check_hooked(
         "tc_rep_scasw_count_above_16_bits",
         vec![
-            fun("66 f2 af", body(true), vec![]),
-            fun("repne scasw as assembled", body(false), vec![]),
+            fun("66 f2 af", body(Some(&[0x66, 0xf2, 0xaf])), vec![]),
+            fun("f2 66 af", body(Some(&[0xf2, 0x66, 0xaf])), vec![]),
+            fun("repne scasw as assembled", body(None), vec![]),
         ],
         2,
         &hooks,
@@ -385,8 +386,15 @@ fn back_edges(f: &str) -> usize {
 
 /// The instruction's block is a loop that can leave early (its back edge needs both the
 /// compare's word and the count): no counted-loop plan of the LLVM side may take it for a
-/// plain countdown. In each function the only loop is the block itself, with no range test
-/// before it (llvm_ranges.rs: `%range`), no second copy and no vector load.
+/// plain countdown. In each function the only loop is the block itself, with no second copy
+/// and no vector load, and with nothing a plan would add: no range test before it
+/// (llvm_ranges.rs: `%range`), no counted guard (llvm_counted.rs: `b<n>_stream`), no rows
+/// check (llvm_rows.rs: `b<n>_rows`).
+///
+/// Those plans are made only for a function with a fixed x87 window (llvm.rs: `ranges::loops`
+/// under EntryMode::Fixed), which the four integer functions don't have: the planner never
+/// reads them. The fifth case is the one it does read, the instruction's block entered from
+/// one block before it, after x87 code, and it must find no plan there either.
 #[test]
 fn tc_rep_compare_has_no_loop_plan() {
     // The case, then the ecx, esi, edi and flags it must leave.
@@ -463,17 +471,69 @@ fn tc_rep_compare_has_no_loop_plan() {
         cases,
         2,
         &hooks,
-        false,
         plain_loops,
     );
+    // As the first row, after `fld1; fstp st(0)`: x87 code that leaves the stack's depth as
+    // it came in.
+    let windowed = b(|a| {
+        a.fld1()?;
+        a.fstp(st0)?;
+        a.mov(esi, S as i32)?;
+        a.mov(edi, D as i32)?;
+        a.mov(ecx, 8)?;
+        a.repe().cmpsb()?;
+        a.ret()
+    });
+    let oracle = |_: &str, _: usize, c: &Out, i: &Out| {
+        wrong(c, i, &[(ECX, 3), (ESI, S + 5), (EDI, D + 5)], 0x85)
+    };
+    let hooks = Hooks {
+        prep: &|_, ctx| texts(ctx),
+        oracle: &oracle,
+    };
+    check_ir(
+        "tc_rep_compare_has_no_loop_plan_x87",
+        vec![fun("repe cmpsb after x87 code", windowed, vec![])],
+        2,
+        &hooks,
+        windowed_loop,
+    );
+}
+
+/// What a loop plan adds to a module, by name: none of it.
+fn no_plan(ll: &str) {
+    assert!(!ll.contains("%range"), "a range plan:\n{ll}");
+    for n in 0..16 {
+        for plan in ["stream", "rows"] {
+            assert!(
+                !ll.contains(&format!("b{n}_{plan}")),
+                "a plan's b{n}_{plan}:\n{ll}"
+            );
+        }
+    }
 }
 
 /// `tc_rep_compare_has_no_loop_plan`'s module: four functions, one loop each.
 fn plain_loops(ll: &str) {
-    assert!(!ll.contains("%range"), "a range plan:\n{ll}");
+    no_plan(ll);
     assert!(!ll.contains("load <"), "a vector compare:\n{ll}");
     let loops: Vec<usize> = ll.split("\ndefine ").skip(1).map(back_edges).collect();
     assert_eq!(loops, [1; 4], "loops in each function:\n{ll}");
+}
+
+/// The fifth case's module: its function has a fixed x87 window (the entry test `%fixed`), so
+/// the planner read it, and each copy of it has the block's own loop and no other.
+fn windowed_loop(ll: &str) {
+    assert!(
+        ll.contains("br i1 %fixed, "),
+        "no fixed x87 window, so no planner:\n{ll}"
+    );
+    no_plan(ll);
+    let loops: Vec<usize> = ll.split("\ndefine ").skip(1).map(back_edges).collect();
+    assert!(
+        loops.contains(&1) && loops.iter().all(|&n| n <= 1),
+        "loops in each function, {loops:?}:\n{ll}"
+    );
 }
 
 /// Where the called leaf of the two tests below is.
@@ -501,7 +561,7 @@ fn linked(leaf: Asm) -> (Context, usize, String, String) {
     let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
     let (calling, called) = (emit(&regions[0]), emit(&regions[1]));
     (ctx, regions[1].blocks.len(), calling, called)
 }
@@ -550,10 +610,9 @@ fn run_caller(ctx: &mut Context, m: &Loaded, prep: &dyn Fn(&mut Context), want: 
     }
 }
 
-/// A leaf with x87 code, the compare and a bare ret: llvm_leaf.rs split_returns gives the edge
-/// that carries the last compare's flags a ret block of its own (the block after the leaf's
-/// three: `b3`), and the edge from the head's test of ecx keeps the first one. The x87 stack
-/// is as it came in but for the register `fstp st(0)` popped.
+/// A leaf with x87 code, the compare and a bare ret: the flags come from the last compare, or,
+/// with nothing compared, from the head's compare of edx. The x87 stack is as it came in but
+/// for the register `fstp st(0)` popped.
 #[test]
 fn tc_rep_compare_in_an_x87_leaf() {
     let _serial = crate::tests_exec::serial();
@@ -565,10 +624,6 @@ fn tc_rep_compare_in_an_x87_leaf() {
         a.ret()
     }));
     assert_eq!(blocks, 3);
-    assert!(
-        called.contains("\nb3:\n") && !called.contains("\nb4:\n"),
-        "one more ret block:\n{called}"
-    );
     let support = stubs(&BTreeSet::from([LEAF]));
     let name = "tc_rep_compare_in_an_x87_leaf";
     let Some(m) = load_modules(&[&calling, &called, &support], name, &[CODE, LEAF]) else {
