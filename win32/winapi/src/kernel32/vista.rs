@@ -1480,14 +1480,30 @@ fn create_file_mapping(
         return HANDLE::null();
     };
     let max = (dwMaximumSizeHigh as u64) << 32 | dwMaximumSizeLow as u64;
-    let size = if max != 0 {
-        max
-    } else {
-        let pos = file.stream_position().unwrap_or(0);
-        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(pos));
-        len
-    };
+    let pos = file.stream_position().unwrap_or(0);
+    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(pos));
+    // Wine: server/mapping.c create_mapping: the size of an empty file is no size
+    // (STATUS_MAPPED_FILE_SIZE_ZERO: ERROR_FILE_INVALID); past the file's end, a mapping that
+    // can't write the file (dlls/ntdll/unix/sync.c NtCreateSection: only PAGE_READWRITE and
+    // PAGE_EXECUTE_READWRITE without SEC_IMAGE ask for FILE_WRITE_DATA) or beyond NTFS's limit
+    // (2^54 bytes) is STATUS_SECTION_TOO_BIG (ERROR_NOT_ENOUGH_MEMORY), and any other grows the
+    // file to the mapping's size (grow_file; Microsoft's CreateFileMapping docs say the same)
+    // (kernel32 tests file.c test_MapFile 3252-3276).
+    if max == 0 && len == 0 {
+        drop(k);
+        set_last_error(1006); // ERROR_FILE_INVALID
+        return HANDLE::null();
+    }
+    if max > len {
+        let writes = matches!(flProtect & 0xff, 0x04 | 0x40) && flProtect & 0x0100_0000 == 0;
+        if !writes || max >> 54 != 0 || file.set_len(max).is_err() {
+            drop(k);
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return HANDLE::null();
+        }
+    }
+    let size = if max != 0 { max } else { len };
     const SEC_IMAGE: u32 = 0x0100_0000;
     let image = flProtect & SEC_IMAGE != 0;
     if image {
@@ -1512,6 +1528,8 @@ fn create_file_mapping(
     if let Some(name) = name {
         k.names.insert(name, h);
     }
+    drop(k);
+    super::k32file3::mapping_made(h.to_raw(), hFile.to_raw());
     h
 }
 
@@ -1590,6 +1608,7 @@ pub fn MapViewOfFile(
     }
     let _ = file.seek(SeekFrom::Start(pos));
     drop(k);
+    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1621,6 +1640,7 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     {
         let (addr, len, desc, _, _) = views.remove(i);
         drop(views);
+        super::k32file3::view_unmapped(addr);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);
         super::state::mappings().remove(addr, &desc);

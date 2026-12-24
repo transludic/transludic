@@ -1149,6 +1149,10 @@ pub(super) fn create_file(
     if let Some(h) = console_device(name, dwDesiredAccess) {
         return h;
     }
+    if let Some(code) = super::k32file3::name_refusal(name) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
     // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
     // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
     let write = access_grants(dwDesiredAccess, true);
@@ -1184,6 +1188,15 @@ pub(super) fn create_file(
     // or copied up as a file (issues 1268, 1275, 1276; TRUNCATE_EXISTING without GENERIC_WRITE
     // was refused above, 87, as Windows orders them).
     let real = resolve_real(name);
+    if let Some(code) = super::k32file3::trailing_separator_refusal(
+        name,
+        is_merged_dir(&real),
+        creates,
+        dwFlagsAndAttributes & FILE_FLAG_BACKUP_SEMANTICS != 0,
+    ) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
     if is_merged_dir(&real) {
         let h = open_directory(
             &real,
@@ -1703,6 +1716,11 @@ pub fn ReadFile(
     }
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
+    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToRead, true) {
+        drop(kernel32);
+        super::set_last_error(998); // ERROR_NOACCESS (kernel32 tests file.c 3538-3584)
+        return false;
+    }
     let Some(buf) = crate::guest::bytes_mut(
         &mut ctx.memory,
         lpBuffer.addr,
@@ -1806,6 +1824,11 @@ pub fn WriteFile(
     // Wine: with an OVERLAPPED the write is at its Offset/OffsetHigh, and Internal/InternalHigh
     // receive the status and the count (see ReadFile).
     let offset = overlapped_pos(ctx, lpOverlapped.addr, true);
+    // Wine: dlls/kernelbase/file.c WriteFile: `if (result) *result = 0;` before NtWriteFile, so
+    // a failed write reports 0 bytes (kernel32 tests file.c 3519-3536).
+    if lpNumberOfBytesWritten.addr != 0 {
+        let _ = lpNumberOfBytesWritten.write(&mut ctx.memory, 0);
+    }
     // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
     // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
     // result isn't NULL (a bad one faults: guest::bad_pointer).
@@ -1878,6 +1901,13 @@ pub fn WriteFile(
     };
     if !file_access_allows(hFile, true) {
         return 0; // (its error set)
+    }
+    // Wine: dlls/ntdll/unix/file.c NtWriteFile: virtual_check_buffer_for_read fails,
+    // STATUS_INVALID_USER_BUFFER (kernel32 tests file.c 3512-3536).
+    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+        drop(kernel32);
+        super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
+        return 0;
     }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
@@ -2008,6 +2038,13 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let Ok(pos) = file.stream_position() else {
         return false;
     };
+    let len = file.seek(std::io::SeekFrom::End(0)).unwrap_or(pos);
+    let _ = file.seek(std::io::SeekFrom::Start(pos));
+    if let Some(code) = super::k32file3::shrink_refusal(hFile.to_raw(), len, pos) {
+        drop(kernel32);
+        super::set_last_error(code);
+        return false;
+    }
     let ok = file.set_len(pos).is_ok();
     drop(kernel32);
     if ok {
@@ -2524,7 +2561,8 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                     }
                     n = next_dot;
                 }
-                break;
+                // Wine's `break` here leaves the switch, not the outer loop: the name's last
+                // part is then matched against the rest of the mask ("<<" finds "a.a").
             }
             '?' => {
                 m = m.saturating_add(1);
@@ -2566,7 +2604,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
 /// "New001").
 // provenance: wine-port dlls/ntdll/unix/file.c match_filename (LGPL-2.1-or-later)
 // Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
-fn dos_match(pattern: &str, name: &str) -> bool {
+pub(super) fn dos_match(pattern: &str, name: &str) -> bool {
     let mask = fixup_mask(pattern);
     let mut name: Vec<char> = name.chars().collect();
     if name == ['.', '.'] {
@@ -2577,6 +2615,9 @@ fn dos_match(pattern: &str, name: &str) -> bool {
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
 pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
+    if let Some(device) = super::k32file3::device_entries(pattern) {
+        return device;
+    }
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
         // "C:\name": the root's entries ("C:" alone is the drive's current directory).
@@ -2614,7 +2655,12 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let alias = super::shortname::long_for_pattern(file_pattern, &listing);
     let matched: Vec<&host::fs::DirEntry> = listing
         .iter()
-        .filter(|e| dos_match(file_pattern, &e.name) || alias.as_deref() == Some(e.name.as_str()))
+        .filter(|e| {
+            let long = dos_match(file_pattern, &e.name);
+            // Wine: dlls/ntdll/unix/file.c append_entry, the short name when the long misses.
+            long || super::find_short_wine::matches_short(file_pattern, &e.name, long)
+                || alias.as_deref() == Some(e.name.as_str())
+        })
         .collect();
     // The short names (cAlternateFileName), numbered over the whole listing as GetShortPathName
     // and opens number them (shortname.rs; Wine: dlls/ntdll/unix/file.c get_dir_data_entry's
@@ -2666,7 +2712,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         }
     }
     if entries.is_empty() {
-        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        super::set_last_error(super::k32file3::empty_find_error(&dir));
     }
     entries
 }

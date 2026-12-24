@@ -33,6 +33,7 @@ mod event;
 mod expand_env_wine;
 mod extra;
 mod file;
+mod find_short_wine;
 mod fls;
 mod format_msg;
 mod ftime;
@@ -41,6 +42,7 @@ mod hlocal;
 mod image_file;
 mod iocb;
 mod iocp;
+mod k32file3;
 mod ldr;
 mod legacy;
 mod lfile;
@@ -289,6 +291,8 @@ mod tests_k32e_cov;
 mod tests_k32e_r1;
 #[cfg(test)]
 mod tests_k32e_refused;
+#[cfg(test)]
+mod tests_k32file3;
 #[cfg(test)]
 mod tests_k32ntquery;
 #[cfg(test)]

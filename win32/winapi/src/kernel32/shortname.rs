@@ -145,17 +145,9 @@ pub(crate) fn long_in_dir(dir: &std::path::Path, comp: &str) -> Option<String> {
 }
 
 /// FindFirstFile's pattern as a short name: the listed entry it names, if it is one. A pattern
-/// with wildcards matches long names only here (faked: Windows matches short names too, so
-/// "*.htm" finds "page.html" by PAGE~1.HTM).
+/// with wildcards is matched against short names by find_short_wine.rs (Wine's hashed form).
 pub(crate) fn long_for_pattern(pattern: &str, listing: &[host::fs::DirEntry]) -> Option<String> {
     if pattern.contains(['*', '?']) {
-        if listing.iter().any(|e| !super::lfile::is_8dot3(&e.name)) {
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "FindFirstFile: a wildcard pattern matches long names only, not short (8.3) ones"
-            );
-        }
         return None;
     }
     if !pattern.contains('~') {
