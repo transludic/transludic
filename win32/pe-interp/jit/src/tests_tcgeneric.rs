@@ -59,6 +59,11 @@ pub(crate) fn x86_only(ll: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Whether only x86-64 compiles `ll`: its text says so, or its first line does.
+fn x86_64_variant(ll: &str) -> bool {
+    ll.starts_with(crate::llvm::PLAIN_VARIANT) || !x86_only(ll).is_empty()
+}
+
 /// A global's name at the start of `s` (after its `@`).
 fn global(s: &str) -> &str {
     let len = s
@@ -424,7 +429,7 @@ fn llvm_tool(name: &str) -> Option<PathBuf> {
 }
 
 /// `ll` through opt and llc for wasm32 with the generated crate's flags (tc tcir_build.rs
-/// `Config::for_target`), into `obj`. Err: what the tool said; Ok(false): no llvm-tools.
+/// `Config::for_target`), into `obj`, as text if it is a `.s`. Err: what the tool said; Ok(false): no llvm-tools.
 pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
     let (Some(opt), Some(llc)) = (llvm_tool("opt"), llvm_tool("llc")) else {
         return Ok(false);
@@ -432,6 +437,10 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
     let mut cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
     if ll.contains(" @tr_") {
         cfg.wasm_bodies();
+    }
+    if obj.extension().is_some_and(|e| e == "s") {
+        cfg.llc_args.push("-filetype=asm".into());
+        cfg.llc_args.retain(|a| a != "-filetype=obj");
     }
     let src = obj.with_extension("ll");
     let bc = obj.with_extension("bc");
@@ -462,6 +471,17 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
         "llc",
     )?;
     Ok(true)
+}
+
+/// The wasm code of `ll`, a line each (`wasm_object`); None without llvm-tools.
+pub(crate) fn wasm_code(ll: &str) -> Option<Vec<String>> {
+    let dir = scratch();
+    let s = dir.join("m.s");
+    let done = wasm_object(ll, &s).unwrap();
+    let text = done.then(|| std::fs::read_to_string(&s).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.map(|t| t.lines().map(line).collect())
 }
 
 /// TCGENERIC_WASM: which generic modules are compiled for wasm32.
@@ -585,9 +605,18 @@ pub(crate) fn check_loaded(name: &str, modules: &[&str]) {
             std::fs::write(dir.join(format!("m{k}.ll")), ll).unwrap();
         }
     }
-    // Bodies jump to each other with `musttail`, a jump on every target.
+    // Bodies jump to each other with `musttail`, a jump on every target. So does an x86-64
+    // variant's chunk to its sibling (llvm_chunk.rs), which no wasm module has: there it returns
+    // to the trampoline (tests_tcexec_chunks.rs tc_chunk_loop_returns_on_wasm).
     let bodies = modules.iter().any(|ll| ll.contains(" @tr_"));
-    if let Some(cycle) = tail_cycle(modules).filter(|_| !bodies) {
+    let calls: Vec<String> = (modules.iter())
+        .map(|ll| match native == Some(true) || x86_64_variant(ll) {
+            true => ll.replace(" musttail call ", " call "),
+            false => ll.to_string(),
+        })
+        .collect();
+    let calls: Vec<&str> = calls.iter().map(|ll| &**ll).collect();
+    if let Some(cycle) = tail_cycle(&calls).filter(|_| !bodies) {
         fail(
             name,
             format!(
@@ -733,6 +762,26 @@ fn tail_call_cycles_are_found() {
         tail_cycle(&[own]).unwrap(),
         ["t_1000_recur", "t_1000_recur"]
     );
+}
+
+/// A cycle of chunk jumps is one of jumps in the x86-64 variant, and refused in a module for
+/// every target.
+#[test]
+fn chunk_jumps_may_cycle_only_on_x86_64() {
+    // TCGENERIC_SOFT logs a finding and doesn't panic.
+    if std::env::var_os("TCGENERIC_SOFT").is_some() {
+        return;
+    }
+    let jump = |from: &str, to: &str| {
+        format!(
+            "define i64 @t_{from}(ptr %st, ptr %mem, i32 %pc_in) {{\n  %r = musttail call i64 @t_{to}(ptr %st, ptr %mem, i32 0)\n  ret i64 %r\n}}\n"
+        )
+    };
+    let (a, b) = (jump("1000", "1010"), jump("1010", "1000"));
+    let mark = |ll: &str| format!("{}{ll}", crate::llvm::PLAIN_VARIANT);
+    check_loaded("chunk_cycle", &[&mark(&a), &mark(&b)]);
+    let generic = || check_loaded("chunk_cycle", &[&a, &b]);
+    assert!(std::panic::catch_unwind(generic).is_err());
 }
 
 /// The table the executed tests' stubs are made from (tests_tcexec_fns.rs EXTERNS) and the

@@ -564,6 +564,29 @@ fn tc_chunk_loop_grows_no_stack() {
     }
 }
 
+/// The same loop as wasm: llc's code for each chunk's module, with the features the generated
+/// crate gives it (tc tcir_build.rs), calls no sibling chunk. A jump between chunks is a return
+/// to the trampoline there, and grows no stack either.
+#[test]
+fn tc_chunk_loop_returns_on_wasm() {
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = context();
+    let Some(p) = build_loop(&mut ctx, "tc_chunk_wasm", false) else {
+        return;
+    };
+    for ll in &p.texts {
+        let Some(code) = crate::tests_tcgeneric::wasm_code(ll) else {
+            return;
+        };
+        assert!(code.iter().any(|l| l == "end_function"), "{code:?}");
+        let bad: Vec<_> = code
+            .iter()
+            .filter(|l| l.starts_with("return_call") || l.starts_with("call t_"))
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+}
+
 /// An interrupt asked for while the chunks loop, and one deferred to the next return to the
 /// trampoline (runtime interrupt::request_after_return, which DOS frame pacing calls from a
 /// builtin): the next jump between chunks returns to the trampoline instead, which serves it,
@@ -859,11 +882,7 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
     assert!(x.contains("@tcir_after_return = external hidden global i8"));
     assert!(!ll.contains(TAIL) && !ll.contains("tcir_after_return"));
     // Chunk B jumps nowhere: one text.
-    assert!(
-        llvm::module_tc_linked(rb, &both, &named, &plan)
-            .1
-            .is_none()
-    );
+    assert!(llvm::module_tc_linked(rb, &both, &named, &plan).1.is_none());
     // The sibling not lowered, or not named.
     let alone: HashMap<u32, &ir::Region> = [(ra.pc, ra)].into();
     assert!(
