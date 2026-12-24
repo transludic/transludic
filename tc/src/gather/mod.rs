@@ -8,6 +8,8 @@ mod jump_table;
 mod report;
 mod tables;
 #[cfg(test)]
+mod tests_jump_table;
+#[cfg(test)]
 mod tests_tables;
 mod unrolled;
 
@@ -608,11 +610,17 @@ impl<'a> Traverse<'a> {
     /// Cheap validation for scanned code address candidates: the bytes must
     /// decode as plausible instructions.
     fn looks_like_code(&self, addr: u32) -> bool {
+        // A leading zero byte is padding, or zeroed data.
+        self.mem.bytes.get(addr as usize) != Some(&0) && self.decodes_like_code(addr)
+    }
+
+    /// looks_like_code's other tests: not text, and decodes as instructions.
+    fn decodes_like_code(&self, addr: u32) -> bool {
         if !self.module.code_memory().contains(&addr) {
             return false;
         }
         let data = self.mem.slice_all(addr);
-        if data.len() < 2 || data[0] == 0 {
+        if data.len() < 2 {
             return false;
         }
         let len = data.len().min(64);
