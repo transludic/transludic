@@ -65,65 +65,6 @@ mod x87win;
 pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare void @tcir_fcw_note(i32)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\n@tcir_x87_pc_force = external global i16\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
-// LLVM may choose any NaN. Only a NaN result needs the x86 payload
-// rules (quiet the first NaN, else the second, else indefinite). Keep
-// the ordinary result in an FP register until its next use.
-const F32_RESULT: &str = r#"
-define internal i32 @tcir_result32(float %r, i32 %x, i32 %y) alwaysinline {
-  %ok = fcmp ord float %r, %r
-  br i1 %ok, label %normal, label %fix, !prof !5
-normal:
-  %bits = bitcast float %r to i32
-  ret i32 %bits
-fix:
-  %fixed = call i32 @tcir_nan32(i32 %x, i32 %y)
-  ret i32 %fixed
-}
-define internal i32 @tcir_nan32(i32 %x, i32 %y) noinline cold {
-  %ax = and i32 %x, 2147483647
-  %ay = and i32 %y, 2147483647
-  %nx = icmp ugt i32 %ax, 2139095040
-  %ny = icmp ugt i32 %ay, 2139095040
-  %qx = or i32 %x, 4194304
-  %qy = or i32 %y, 4194304
-  %dy = select i1 %ny, i32 %qy, i32 -4194304
-  %dx = select i1 %nx, i32 %qx, i32 %dy
-  ret i32 %dx
-}
-"#;
-
-// One check for all lanes. The cold path selects the corrected payload
-// only in lanes that actually produced NaN.
-const F32X4_RESULT: &str = r#"
-declare i1 @llvm.vector.reduce.or.v4i1(<4 x i1>)
-define internal <4 x i32> @tcir_result4(<4 x float> %r, <4 x i32> %x, <4 x i32> %y) alwaysinline {
-  %bits = bitcast <4 x float> %r to <4 x i32>
-  %nan = fcmp uno <4 x float> %r, %r
-  %any = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %nan)
-  %ok = xor i1 %any, true
-  br i1 %ok, label %normal, label %fix, !prof !5
-normal:
-  ret <4 x i32> %bits
-fix:
-  %fixed = call <4 x i32> @tcir_nan4(<4 x i32> %bits, <4 x i32> %x, <4 x i32> %y)
-  ret <4 x i32> %fixed
-}
-define internal <4 x i32> @tcir_nan4(<4 x i32> %r, <4 x i32> %x, <4 x i32> %y) noinline cold {
-  %ax = and <4 x i32> %x, splat (i32 2147483647)
-  %ay = and <4 x i32> %y, splat (i32 2147483647)
-  %ar = and <4 x i32> %r, splat (i32 2147483647)
-  %nx = icmp ugt <4 x i32> %ax, splat (i32 2139095040)
-  %ny = icmp ugt <4 x i32> %ay, splat (i32 2139095040)
-  %nr = icmp ugt <4 x i32> %ar, splat (i32 2139095040)
-  %qx = or <4 x i32> %x, splat (i32 4194304)
-  %qy = or <4 x i32> %y, splat (i32 4194304)
-  %dy = select <4 x i1> %ny, <4 x i32> %qy, <4 x i32> splat (i32 -4194304)
-  %dx = select <4 x i1> %nx, <4 x i32> %qx, <4 x i32> %dy
-  %out = select <4 x i1> %nr, <4 x i32> %dx, <4 x i32> %r
-  ret <4 x i32> %out
-}
-"#;
-
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
     let mut s = String::from(HEADER);
@@ -734,20 +675,16 @@ impl Lx<'_> {
             // irsimd: cvtss2sd, cvtps2pd.
             SdSrc::F32(v) => {
                 let v = self.val(v);
-                self.widen32(&v, &format!("{me}c"));
-                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+                let _ = writeln!(
+                    self.body,
+                    "  {me}cf = bitcast i32 {v} to float\n  {me}ce = fpext float {me}cf to double\n  {me}y = bitcast double {me}ce to i64"
+                );
             }
         }
     }
 
     /// Scalar double operations on the XMM registers selected by `sbase`.
     fn sd(&mut self, x: &Sd, me: &str) {
-        let (abs, inf, qb, dn) = (
-            i64::MAX,
-            0x7ff0_0000_0000_0000i64,
-            1i64 << 51,
-            0xfff8_0000_0000_0000u64 as i64,
-        );
         let align = self.xmm_alignment();
         let load_d = |s: &mut Self, d: u32, lane: u32| {
             let (base, off) = s.sbase(xmm_off(d, lane));
@@ -772,7 +709,7 @@ impl Lx<'_> {
                         };
                         let _ = writeln!(
                             self.body,
-                            "  {me}rf = {ins} double {me}xf, {me}yd\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {me}x, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {me}y, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {me}x, {qb}\n  {me}bq = or i64 {me}y, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}r = select i1 {me}rn, i64 {me}s2, i64 {me}r0"
+                            "  {me}rf = {ins} double {me}xf, {me}yd\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
                     SdOp::Min | SdOp::Max => {
@@ -785,7 +722,7 @@ impl Lx<'_> {
                     SdOp::Sqrt => {
                         let _ = writeln!(
                             self.body,
-                            "  {me}rf = call double @llvm.sqrt.f64(double {me}yd)\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}bm = and i64 {me}y, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}bq = or i64 {me}y, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
+                            "  {me}rf = call double @llvm.sqrt.f64(double {me}yd)\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
                     SdOp::Mov => {
@@ -812,13 +749,12 @@ impl Lx<'_> {
                     i32::MIN
                 );
             }
-            // irsimd: fptrunc, or for a NaN quiet(y) narrowed (sign, 0x7fc00000, the payload's
-            // bits 29-50).
+            // irsimd: cvtsd2ss, cvtpd2ps.
             Sd::ToF32(src) => {
                 self.sd_src(src, me, 0);
                 let _ = writeln!(
                     self.body,
-                    "  {me}yd = bitcast i64 {me}y to double\n  {me}f = fptrunc double {me}yd to float\n  {me}b = bitcast float {me}f to i32\n  {me}m = and i64 {me}y, {abs}\n  {me}nan = icmp ugt i64 {me}m, {inf}\n  {me}s = lshr i64 {me}y, 32\n  {me}s1 = trunc i64 {me}s to i32\n  {me}s2 = and i32 {me}s1, -2147483648\n  {me}pl = lshr i64 {me}y, 29\n  {me}p1 = trunc i64 {me}pl to i32\n  {me}p2 = and i32 {me}p1, 4194303\n  {me}q0 = or i32 {me}s2, 2143289344\n  {me}q = or i32 {me}q0, {me}p2\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
+                    "  {me}yd = bitcast i64 {me}y to double\n  {me}f = fptrunc double {me}yd to float\n  {me} = bitcast float {me}f to i32"
                 );
             }
         }
@@ -1886,40 +1822,9 @@ impl Lx<'_> {
                         Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
-                        if self.native_sse {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float"
-                            );
-                            sse_op(
-                                &mut self.body,
-                                &me,
-                                &f[1..],
-                                false,
-                                &format!("{me}fx"),
-                                &format!("{me}fy"),
-                            );
-                            continue;
-                        }
-                        if self.tc.is_some() {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = call i32 @tcir_result32(float {me}fr, i32 {x}, i32 {y})"
-                            );
-                            continue;
-                        }
-                        // ir::Bin::FAdd: x86's NaN when the result is one (LLVM leaves it open).
-                        let nan = |v: &str, n: &str| {
-                            format!(
-                                "  {me}{n}a = and i32 {v}, 2147483647\n  {me}{n} = icmp ugt i32 {me}{n}a, 2139095040\n"
-                            )
-                        };
-                        let _ = write!(
+                        let _ = writeln!(
                             self.body,
-                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me}r = bitcast float {me}fr to i32\n{}{}{}  {me}qx = or i32 {x}, 4194304\n  {me}qy = or i32 {y}, 4194304\n  {me}dy = select i1 {me}ny, i32 {me}qy, i32 -4194304\n  {me}dx = select i1 {me}nx, i32 {me}qx, i32 {me}dy\n  {me} = select i1 {me}nr, i32 {me}dx, i32 {me}r\n",
-                            nan(&x, "nx"),
-                            nan(&y, "ny"),
-                            nan(&format!("{me}r"), "nr"),
+                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = bitcast float {me}fr to i32"
                         );
                     } else if *bo == Bin::MulHU {
                         let _ = writeln!(
@@ -2339,24 +2244,12 @@ impl Lx<'_> {
                         self.bi
                     );
                 }
-                // irsimd: sqrtss, sqrtps: x86's NaN when the result is one (ir::Op::F32Sqrt).
+                // irsimd: sqrtss.
                 Op::F32Sqrt(x) => {
                     let x = self.val(*x);
-                    if self.native_sse {
-                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
-                        sse_op(&mut self.body, &me, "sqrt", false, "", &format!("{me}f"));
-                        continue;
-                    }
-                    if self.tc.is_some() {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = call i32 @tcir_result32(float {me}q, i32 {x}, i32 0)"
-                        );
-                        continue;
-                    }
                     let _ = writeln!(
                         self.body,
-                        "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me}r = bitcast float {me}q to i32\n  {me}ra = and i32 {me}r, 2147483647\n  {me}rn = icmp ugt i32 {me}ra, 2139095040\n  {me}xa = and i32 {x}, 2147483647\n  {me}xn = icmp ugt i32 {me}xa, 2139095040\n  {me}xq = or i32 {x}, 4194304\n  {me}d = select i1 {me}xn, i32 {me}xq, i32 -4194304\n  {me} = select i1 {me}rn, i32 {me}d, i32 {me}r"
+                        "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = bitcast float {me}q to i32"
                     );
                 }
                 // irsimd: maskmovq, maskmovdqu.
@@ -3078,37 +2971,6 @@ fn tc_offset_ok(off: u32) -> bool {
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
 
-/// The guest and x86-64 have identical SSE NaN semantics. Tie the first
-/// input to the destination so even commutative ops keep the first NaN's
-/// payload. The asm has no memory effects and touches no integer flags.
-/// A scalar result exposes only the low lane of the physical XMM register.
-fn sse_op(s: &mut String, me: &str, op: &str, packed: bool, a: &str, b: &str) {
-    let (t, suffix) = if packed {
-        ("<4 x float>", "ps")
-    } else {
-        ("float", "ss")
-    };
-    if op == "sqrt" {
-        let _ = writeln!(
-            s,
-            r#"  {me}r = call {t} asm "sqrt{suffix} $1, $0", "=x,x"({t} {b})"#
-        );
-    } else {
-        let _ = writeln!(
-            s,
-            r#"  {me}r = call {t} asm "{op}{suffix} $2, $0", "=x,0,x"({t} {a}, {t} {b})"#
-        );
-    }
-    if packed {
-        let _ = writeln!(
-            s,
-            "  {me}v = bitcast {t} {me}r to <4 x i32>\n  {me} = extractelement <4 x i32> {me}v, i32 0"
-        );
-    } else {
-        let _ = writeln!(s, "  {me} = bitcast float {me}r to i32");
-    }
-}
-
 fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
     let n = lanes.len();
     let mut prev = "poison".to_string();
@@ -3210,22 +3072,11 @@ fn packed(
                 DivPs => "div",
                 _ => "sqrt",
             };
-            if native_sse {
-                sse_op(s, me, f, true, &p, &q);
-                return;
-            }
-            let args = if op == SqrtPs {
+            if op == SqrtPs {
                 let _ = writeln!(s, "  {me}r = call {t} @llvm.sqrt.v4f32({t} {q})");
-                format!("{dv} {me}b3, {dv} zeroinitializer")
             } else {
                 let _ = writeln!(s, "  {me}r = f{f} {t} {p}, {q}");
-                format!("{dv} {me}a3, {dv} {me}b3")
-            };
-            let _ = writeln!(
-                s,
-                "  {me}v = call {dv} @tcir_result4({t} {me}r, {args})\n  {me} = extractelement {dv} {me}v, i32 0"
-            );
-            return;
+            }
         }
         CmpPs(pred) => {
             let c = ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"][pred as usize & 7];
@@ -3837,9 +3688,7 @@ pub fn module_tc_linked(
         || masks
         || regions
             .iter()
-            .any(|r| division::repeated_divisor(r).is_some())
-        || ll.contains("@tcir_result32(")
-        || ll.contains("@tcir_result4("))
+            .any(|r| division::repeated_divisor(r).is_some()))
     .then(|| emit(true));
     (ll, native)
 }
@@ -4154,12 +4003,6 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.x86.sse2.cvtsd2si64(") {
         s += "declare i64 @llvm.x86.sse2.cvtsd2si64(<2 x double>)\n";
-    }
-    if s.contains("@tcir_result4(") {
-        s += F32X4_RESULT;
-    }
-    if s.contains("@tcir_result32(") {
-        s += F32_RESULT;
     }
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";

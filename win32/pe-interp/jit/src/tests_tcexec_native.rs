@@ -467,7 +467,7 @@ impl Want {
                 i.mm[[1, 1, 3][n]]
             );
             match f.d {
-                Class::Xmm if c.xmm[r] != w.d => {
+                Class::Xmm if !c.same(&c.xmm[r].to_le_bytes(), &w.d.to_le_bytes()) => {
                     bad.push(format!("{what}({inp}) {:x}, host {:x}", c.xmm[r], w.d))
                 }
                 Class::Mm if c.mmx[r] != w.md => {
@@ -1342,7 +1342,7 @@ fn whole(
         let w = h.run(win(k));
         let mut bad = Vec::new();
         for o in (0x100..0x200).step_by(8) {
-            if c.mem[o..o + 8] != w[o..o + 8] {
+            if !c.same(&c.mem[o..o + 8], &w[o..o + 8]) {
                 bad.push(format!(
                     "[edi+{:#x}] {:02x?}, host {:02x?} (input {:02x?})",
                     o - 0x100,
