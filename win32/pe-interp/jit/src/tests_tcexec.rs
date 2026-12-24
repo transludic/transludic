@@ -254,6 +254,7 @@ fn stubs(decls: &[String], tcc: usize) -> String {
 
 /// The module's .ll compiled with the stubs into a shared object, loaded.
 fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
+    crate::tests_tcexec_callargs::check(name, &[ll]);
     // A directory per load: dlopen of a path already open hands back that library.
     static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -582,11 +583,18 @@ pub(crate) enum DivMode {
     Push,
     /// The handler goes on at this address instead (an `__except` block, say).
     Unwind(u32),
+    /// The handler makes `with_rebind`'s functions the program's, then goes on after the
+    /// instruction, the registers as they were.
+    Rebind,
 }
+
+/// The functions of a program (Context::funcs).
+type Funcs = &'static [(u32, runtime::FuncFn)];
 
 thread_local! {
     static DIV_MODE: std::cell::Cell<DivMode> = const { std::cell::Cell::new(DivMode::Default) };
     static DIV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static REBIND: std::cell::Cell<Funcs> = const { std::cell::Cell::new(&[]) };
 }
 
 /// The tests' divide-error hook. The process has one (runtime::set_divide_error_hook, first
@@ -623,6 +631,11 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
             Some(next)
         }
         DivMode::Unwind(to) => Some(to),
+        DivMode::Rebind => {
+            ctx.func_cache.fill((0, None));
+            ctx.funcs = REBIND.get();
+            Some(next)
+        }
     }
 }
 
@@ -647,6 +660,12 @@ pub(crate) fn with_div_mode(mode: DivMode, f: impl FnOnce()) -> u32 {
     DIV_MODE.set(mode);
     f();
     DIV_CALLS.get()
+}
+
+/// `f` with `funcs` as the ones `DivMode::Rebind` puts in place on this thread.
+pub(crate) fn with_rebind<T>(funcs: Funcs, f: impl FnOnce() -> T) -> T {
+    REBIND.set(funcs);
+    f()
 }
 
 /// Where the divide-error function is.

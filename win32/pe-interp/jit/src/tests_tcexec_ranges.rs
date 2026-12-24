@@ -1331,10 +1331,10 @@ fn counted_byte_product() {
             a.set_label(&mut again)?;
             for i in 0..bytes {
                 if variant == 4 {
-                    a.movsx(edx, byte_ptr(eax + (off + i)))?;
+                    a.movsx(edx, byte_ptr(eax + i))?;
                 } else {
                     let j = if variant == 5 { bytes - 1 - i } else { i };
-                    a.movzx(edx, byte_ptr(eax + j))?;
+                    a.movzx(edx, byte_ptr(eax + (off + j)))?;
                 }
                 if variant == 2 && i == 1 {
                     a.and(edi, edx)?;
@@ -1933,7 +1933,9 @@ fn inherited_stack_and_absolute() {
             assert!(hot.contains(&format!("_base6low, {}", DATA + 40)));
             assert!(hot.contains("_separate = and i1"));
             assert!(hot.contains("!alias.scope") && hot.contains("!noalias"));
-            assert!(hot.contains("load volatile double") && hot.contains("store volatile double"));
+            // Parallel guests make each of the loop's accesses: four FADD m64, four FST and one FSTP.
+            let ordered = crate::tests_tcexec_parallel::accesses(hot, "frame");
+            assert_eq!(ordered, [(4, 5)], "{hot}");
             assert!(
                 hot.lines()
                     .filter(|l| l.contains("volatile "))

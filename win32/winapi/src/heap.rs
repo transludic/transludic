@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use runtime::Memory;
 
 mod lfh;
+#[cfg(test)]
+mod release_tests;
 mod walk;
 
 /// A heap: blocks carved from segments of guest memory. It starts with one segment and, when

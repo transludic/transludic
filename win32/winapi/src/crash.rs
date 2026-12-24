@@ -669,6 +669,10 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
 }
 
 #[cfg(test)]
+#[path = "crash_chain_tests.rs"]
+mod chain_tests;
+
+#[cfg(test)]
 #[path = "crash_null_tests.rs"]
 mod null_tests;
 

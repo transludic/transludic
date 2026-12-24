@@ -1319,6 +1319,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
+mod tests_code_copy;
+#[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
 mod tests_divide_sizes;
@@ -1348,6 +1350,8 @@ mod tests_real_hlt;
 mod tests_regs;
 #[cfg(test)]
 mod tests_retfw;
+#[cfg(test)]
+mod tests_retfw_tc;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]

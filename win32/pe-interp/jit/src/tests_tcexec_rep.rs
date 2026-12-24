@@ -320,14 +320,14 @@ fn tc_rep_bulk_columns() {
 
 // ---- Code copied out of the program and run from the copy (runtime code_copy.rs).
 
-const CHILD: &str = "TC_REP_CHILD";
+pub(crate) const CHILD: &str = "TC_REP_CHILD";
 
-/// Test `name` again in a process of its own, with `mode` (`CHILD`): what it wrote and whether
+/// Test `name` (its full path) again in a process of its own, with `mode` (`CHILD`): what it wrote and whether
 /// it passed.
 fn child(name: &str, mode: &str) -> (bool, String) {
     let me = std::env::current_exe().expect("the test program");
     let out = std::process::Command::new(me)
-        .args([&format!("tests_tcexec_rep::{name}"), "--exact"])
+        .args([name, "--exact"])
         .env(CHILD, mode)
         .output()
         .expect("the test program again");
@@ -363,7 +363,7 @@ static FUNCS: [(u32, FuncFn); 1] = [(SRC, routine)];
 #[test]
 fn tc_rep_movs_code_copy() {
     if std::env::var_os(CHILD).is_none() {
-        let (ok, text) = child("tc_rep_movs_code_copy", "1");
+        let (ok, text) = child("tests_tcexec_rep::tc_rep_movs_code_copy", "1");
         assert!(ok, "{text}");
         return;
     }
@@ -432,17 +432,20 @@ fn tc_rep_movs_code_copy() {
             1,
         ),
         (
-            case("one immediate byte overwritten from a data page", move |a| {
-                copy(a, SRC)?;
-                a.call(ebp)?;
-                a.mov(edx, eax)?;
-                a.mov(esi, DATA + 1)?;
-                a.lea(edi, dword_ptr(ebp + 1))?;
-                a.mov(ecx, 1)?;
-                a.rep().movsb()?;
-                a.call(ebp)?;
-                a.ret()
-            }),
+            case(
+                "one immediate byte overwritten from a data page",
+                move |a| {
+                    copy(a, SRC)?;
+                    a.call(ebp)?;
+                    a.mov(edx, eax)?;
+                    a.mov(esi, DATA + 1)?;
+                    a.lea(edi, dword_ptr(ebp + 1))?;
+                    a.mov(ecx, 1)?;
+                    a.rep().movsb()?;
+                    a.call(ebp)?;
+                    a.ret()
+                },
+            ),
             0x1144,
             Some(0x1111),
             1,
@@ -523,19 +526,19 @@ fn tc_rep_movs_code_copy() {
 // ---- A guest fault part way.
 
 unsafe extern "C" {
-    fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
-    fn signal(n: c_int, f: usize) -> usize;
+    pub(crate) fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub(crate) fn signal(n: c_int, f: usize) -> usize;
     fn write(fd: c_int, p: *const c_void, n: usize) -> isize;
     fn _exit(code: c_int) -> !;
 }
-const SIGSEGV: c_int = 11;
-const PROT_READ: c_int = 1;
+pub(crate) const SIGSEGV: c_int = 11;
+pub(crate) const PROT_READ: c_int = 1;
 
-static FAULTING: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
-static FAULT_DST: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static FAULTING: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static FAULT_DST: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The registers the runtime CPU has at the fault, which a crash report shows; the process ends.
-extern "C" fn on_segv(_: c_int) {
+pub(crate) extern "C" fn on_segv(_: c_int) {
     let cpu = unsafe { &(*FAULTING.load(Ordering::Relaxed)).cpu };
     let r = &cpu.regs;
     let df = cpu.flags.contains(Flags::DF);
@@ -543,8 +546,11 @@ extern "C" fn on_segv(_: c_int) {
     // written prefix with the original runtime, whatever order it used.
     let dst = FAULT_DST.load(Ordering::Relaxed);
     let bytes: [u8; 32] = std::array::from_fn(|i| unsafe { dst.add(i).read_volatile() });
+    let at = unsafe { (*FAULTING.load(Ordering::Relaxed)).memory.base_ptr() } as usize;
+    // EDI from the start of the destination.
+    let past = (at + r.edi as usize).wrapping_sub(dst as usize) as isize;
     let s = format!(
-        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} bytes {bytes:02x?}\n",
+        "\nFAULT esi {:#x} edi {:#x} ecx {} eax {:#x} edx {:#x} ebx {:#x} ebp {:#x} esp {:#x} df {df} past {past} bytes {bytes:02x?}\n",
         r.esi, r.edi, r.ecx, r.eax, r.edx, r.ebx, r.ebp, r.esp
     );
     unsafe {
@@ -553,12 +559,20 @@ extern "C" fn on_segv(_: c_int) {
     }
 }
 
+/// The FAULT line of `test` run again as `mode`.
+pub(crate) fn fault_line(test: &str, mode: &str) -> String {
+    let (_, text) = child(test, mode);
+    let line = text.lines().find(|l| l.starts_with("FAULT"));
+    line.unwrap_or_else(|| panic!("{mode}: no fault: {text}"))
+        .to_string()
+}
+
 /// `rep movsd` into a read-only page, across a page, within it or down (the element loop): at the
 /// fault the runtime CPU is as Rust mode's call leaves it, every register the function had
 /// changed before included. Each in a process of its own, which the fault ends.
 #[test]
 fn tc_rep_movs_fault() {
-    const NAME: &str = "tc_rep_movs_fault";
+    const NAME: &str = "tests_tcexec_rep::tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
         for (way, count, done) in [
             ("up", 8, 0),
@@ -567,12 +581,7 @@ fn tc_rep_movs_fault() {
             ("down", 8, 3),
             ("tail", 8, 0),
         ] {
-            let at = |who: &str| {
-                let (_, text) = child(NAME, &format!("{who} {way}"));
-                let line = text.lines().find(|l| l.starts_with("FAULT"));
-                line.unwrap_or_else(|| panic!("{who} {way}: no fault: {text}"))
-                    .to_string()
-            };
+            let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
             // The bulk copy counts at its end; the loop has counted the elements it stored. Only
@@ -586,9 +595,39 @@ fn tc_rep_movs_fault() {
         }
         return;
     };
-    let count = if mode.ends_with("partial") { 7 } else { 8 };
+    fault_in(NAME, mode);
+}
+
+/// `rep movsb` of 5 bytes, a count the translator doesn't see (tcir_rep_movs then makes one short
+/// move): nothing was stored, so the registers are as before the instruction (Intel SDM vol. 2B
+/// REP: ECX, ESI and EDI at a fault are those before the iteration that faults).
+#[test]
+fn tc_rep_movsb_short_fault() {
+    const NAME: &str = "tests_tcexec_rep::tc_rep_movsb_short_fault";
+    let Ok(mode) = std::env::var(CHILD) else {
+        let (rust, ir) = (fault_line(NAME, "rust short"), fault_line(NAME, "ir short"));
+        assert_eq!(ir, rust);
+        let start = format!("FAULT esi {:#x} edi ", DATA + 0x80);
+        assert!(ir.starts_with(&start), "{ir}");
+        let end = format!(" past 0 bytes {:02x?}", [0xccu8; 32]);
+        assert!(ir.contains(" ecx 5 ") && ir.ends_with(&end), "{ir}");
+        return;
+    };
+    fault_in(NAME, mode);
+}
+
+/// The process that faults (`CHILD`'s mode) in `name`.
+fn fault_in(name: &str, mode: String) {
     let down = mode.ends_with("down");
+    let short = mode.ends_with("short");
     let tail = mode.ends_with("tail");
+    let (count, size) = if short {
+        (5, 1)
+    } else if mode.ends_with("partial") {
+        (7, 4)
+    } else {
+        (8, 4)
+    };
     let prep = |_: usize, ctx: &mut Context| {
         const PAGE: usize = 4096;
         let base = ctx.memory.base_ptr() as usize;
@@ -597,10 +636,13 @@ fn tc_rep_movs_fault() {
         let r = &mut ctx.cpu.regs;
         r.ecx = count;
         r.esi = DATA + 0x80;
+        if short {
+            r.edx = count;
+        }
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008
-        } else if mode.ends_with("within") || mode.ends_with("partial") {
+        } else if short || mode.ends_with("within") || mode.ends_with("partial") {
             page + 0x80
         } else {
             page - 8
@@ -633,16 +675,21 @@ fn tc_rep_movs_fault() {
                 // Finish a first copy in the writable prefix, then
                 // change one register before the faulting instruction.
                 ctx.cpu.regs.ecx = 1;
-                ctx.rep_movs32(4, ds_sel);
+                ctx.rep_movs32(size, ds_sel);
                 ctx.cpu.regs.ebx = 0xf00d;
-                ctx.cpu.regs.ecx = 8;
+                ctx.cpu.regs.ecx = count;
             }
-            ctx.rep_movs32(4, ds_sel);
+            ctx.rep_movs32(size, ds_sel);
         }
     };
-    let (name, body) = case(mode.clone(), move |a| {
+    let (case_name, body) = case(mode.clone(), move |a| {
         a.lea(eax, dword_ptr(edx + 0x77))?;
         a.mov(ebx, 0x5eed)?;
+        if short {
+            a.mov(ecx, edx)?;
+            a.rep().movsb()?;
+            return a.ret();
+        }
         if tail {
             a.mov(ecx, 1)?;
             a.rep().movsd()?;
@@ -659,6 +706,6 @@ fn tc_rep_movs_fault() {
         prep: &prep,
         oracle: &|_, _, _, _| Vec::new(),
     };
-    check_hooked(NAME, vec![fun(&name, body, vec![])], 1, &hooks);
+    check_hooked(name, vec![fun(&case_name, body, vec![])], 1, &hooks);
     panic!("no fault (stack {STACK:#x})");
 }

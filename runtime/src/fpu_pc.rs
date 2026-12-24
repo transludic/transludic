@@ -35,10 +35,17 @@
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(test)]
+mod force_tests;
+
 /// The bits OR'd into the control word before its precision control is read: 0x200 (PC = 53)
 /// while PC = 24 is ignored (the default), 0 with THESEUS_X87_PC=1. Exported as
 /// `tcir_x87_pc_force`: tc IR mode's compiled functions read it at run time, before their
 /// inline test of the control word (theseus-jit llvm.rs x87_pc), as `x87_cw_plain` does.
+///
+/// 0 and 0x200 are its only values. A compiled function may tell LLVM so (theseus-jit llvm.rs,
+/// `!range` on its load), so any other value would be undefined behaviour there: change both
+/// together.
 #[unsafe(export_name = "tcir_x87_pc_force")]
 static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
 
@@ -273,13 +280,28 @@ pub fn add_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
     })
 }
 
+/// The residual of a product, quotient or root near the bottom of a double's range can be less
+/// than half the smallest subnormal: fma then gives 0, "exact" (issue 2937). Its bits go down to
+/// 2^-105 of the product's (the dividend's, the radicand's), so below TINY (2^-900) the residual
+/// is taken of operands scaled up by 2^200 (UP), which is exact and brings it to 2^-980 at least.
+const TINY: f64 = f64::from_bits((1023 - 900) << 52);
+const UP: f64 = f64::from_bits((1023 + 200) << 52);
+const SQRT_UP: f64 = f64::from_bits((1023 + 100) << 52);
+
 #[cold]
 #[inline(never)]
 pub fn mul_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
     if x.is_infinite() && a.is_finite() && b.is_finite() {
         return overflow_cw(cw, x);
     }
-    round_cw(cw, x, || a.mul_add(b, -x))
+    round_cw(cw, x, || {
+        if x.abs() < TINY {
+            // (No overflow: b is at least 2^-1074, so a is below 2^175.)
+            (a * UP).mul_add(b, -(x * UP))
+        } else {
+            a.mul_add(b, -x)
+        }
+    })
 }
 
 #[cold]
@@ -292,7 +314,12 @@ pub fn div_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
     }
     // a/b - x = (a - x*b) / b: the residual's sign, flipped for a negative divisor.
     round_cw(cw, x, || {
-        let r = (-x).mul_add(b, a);
+        let r = if a.abs() < TINY {
+            // (No overflow: b is at least 2^-1074, so x is below 2^175.)
+            (-(x * UP)).mul_add(b, a * UP)
+        } else {
+            (-x).mul_add(b, a)
+        };
         if b < 0.0 { -r } else { r }
     })
 }
@@ -301,7 +328,14 @@ pub fn div_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
 #[inline(never)]
 pub fn sqrt_slow(cw: u16, a: f64, x: f64) -> f64 {
     // sqrt(a) - x = (a - x*x) / (sqrt(a) + x): the residual's sign.
-    round_cw(cw, x, || (-x).mul_add(x, a))
+    round_cw(cw, x, || {
+        if a < TINY {
+            let y = x * SQRT_UP;
+            (-y).mul_add(y, a * UP)
+        } else {
+            (-x).mul_add(x, a)
+        }
+    })
 }
 
 #[cold]

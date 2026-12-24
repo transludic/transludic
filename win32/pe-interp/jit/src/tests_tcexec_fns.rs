@@ -256,11 +256,11 @@ pub(crate) struct Loaded {
     handle: *mut c_void,
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
-    spins: *mut u32,
+    pub(crate) spins: *mut u32,
     /// The stubs' `tcir_max_depth`: a test may lower it to simulate an interrupt.
     pub(crate) limit: *mut u32,
     /// The simulated scheduler mode, local to these stubs.
-    parallel: *mut u8,
+    pub(crate) parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
     /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
@@ -287,7 +287,8 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
     load_modules(&[ll, stubs], name, entries)
 }
 
-fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
+pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
+    crate::tests_tcexec_callargs::check(name, modules);
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -311,13 +312,15 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
     std::fs::create_dir_all(&dir).unwrap();
     let mut objs = Vec::new();
     for (k, text) in modules.iter().enumerate() {
+        let text = &*crate::tests_tcexec_fma::module_text(text);
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
         let obj = dir.join(format!("m{k}.o"));
+        let (opt_args, llc_args) = crate::tests_tcexec_fma::tool_args(text);
         let r = run_cmd(
             std::process::Command::new(&opt)
-                .args(crate::tests_tcexec_opt::opt_args(text))
+                .args(opt_args)
                 .arg("-o")
                 .arg(&bc)
                 .arg(&src),
@@ -326,8 +329,8 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
         .and_then(|_| {
             run_cmd(
                 std::process::Command::new(&llc)
-                    .args(crate::tests_tcexec_opt::llc_args(text))
-                    .args(["-filetype=obj", "-relocation-model=pic", "-o"])
+                    .args(llc_args)
+                    .arg("-o")
                     .arg(&obj)
                     .arg(&bc),
                 "llc",
@@ -336,6 +339,8 @@ fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded>
         if let Err(e) = r {
             panic!("{name}: {e}\n{text}");
         }
+        crate::tests_tcexec_fma::check_object(text, &obj);
+        crate::tests_tcexec_sincos::check_object(text, &obj);
         objs.push(obj);
     }
     let so = dir.join("t.so");
@@ -589,7 +594,7 @@ const DVALS: [f64; 16] = [
 ];
 
 /// Words of interest for the data window: singles, the halves of doubles, integers.
-const WVALS: [u32; 16] = [
+pub(crate) const WVALS: [u32; 16] = [
     0x3f80_0000,
     0xbfc0_0000,
     0x0000_0000,
@@ -7942,7 +7947,7 @@ fn tc_leaf_overflow() {
 }
 
 /// Lower exactly the bytes installed for the interpreter.
-fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
+pub(crate) fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
     let code = assemble(&body, pc, "tc_linked_call");
     assert!(code.len() <= SPAN as usize);
     ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
@@ -7952,7 +7957,7 @@ fn install_leaf(ctx: &mut Context, pc: u32, body: Asm) -> ir::Region {
 /// Compare a linked module with guest execution up to the same boundary,
 /// including a blocked CALL (before the target) or a redirected RET.
 /// Return whether the compiled run used an interpreted dispatch fallback.
-fn check_linked_call(
+pub(crate) fn check_linked_call(
     ctx: &mut Context,
     m: &Loaded,
     entry: u32,
@@ -11381,6 +11386,10 @@ fn check_x87_leaf_top(arithmetic: bool) {
     let emit =
         |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &links).0;
     let ll = emit(&regions[0]);
+    // Every control word test ORs in the runtime's PC force, also the one after a private call:
+    // with arithmetic there are the entry's and at least one after a call.
+    let (_, windows) = crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
+    assert!(!arithmetic || windows >= 2, "{windows} tests\n{ll}");
     assert_eq!(
         ll.lines()
             .filter(|s| s.contains("result_top = icmp eq") && s.ends_with(", 7"))
