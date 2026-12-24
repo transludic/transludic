@@ -3110,6 +3110,47 @@ fn esp_after_a_cleanup_that_isnt_known() {
 }
 
 #[test]
+fn a_chunk_exit_is_a_sibling_edge() {
+    // The same chunk with its jumps to sibling chunks as constant returns (`with_siblings`) and
+    // as chunk exits (`with_chunks`): the same facts, and the sibling blocks are noted.
+    const B: u32 = F + 0x100;
+    const C: u32 = F + 0x200;
+    let body: Body = |a| {
+        a.push(ebx)?;
+        a.fld1()?;
+        a.mov(dword_ptr(esp - 8), eax)?;
+        a.cmp(eax, 1)?;
+        a.jz(B as u64)?;
+        a.jmp(C as u64)
+    };
+    let returns = region_with(F, body, &[], |f| f.with_siblings(HashSet::from([B, C])));
+    let jumps = region_with(F, body, &[], |f| {
+        f.with_chunks(HashMap::from([(B, B), (C, C)]), F)
+    });
+    let kinds = |r: &Region| {
+        let ops = r.blocks.iter().flat_map(|b| &b.ops);
+        ops.filter_map(|op| match op {
+            Op::Br(ir::Target::Out(x)) | Op::BrIf(_, ir::Target::Out(x)) => Some(x.kind),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&returns), [ir::EXIT_RET; 2]);
+    assert_eq!(kinds(&jumps), [ir::EXIT_CHUNK; 2]);
+    for opt in [STRICT, PRIVATE] {
+        let (want, got) = (
+            facts(std::slice::from_ref(&returns), opt),
+            facts(std::slice::from_ref(&jumps), opt),
+        );
+        let (want, got) = (&want.funcs[&F], &got.funcs[&F]);
+        assert_eq!(got.siblings, BTreeSet::from([B, C]));
+        assert_eq!(got.flags_why, Some(Why::Split));
+        assert!(got.sites.is_empty());
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+    }
+}
+
+#[test]
 fn a_jump_out_of_a_split_function_is_a_tail_call() {
     // F is two chunks: its entry's goes to the sibling B, which jumps to G. K reads ZF and eax
     // after its call to F, and G is what returns there.
