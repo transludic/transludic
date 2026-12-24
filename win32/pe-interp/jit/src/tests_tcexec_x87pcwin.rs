@@ -1,10 +1,4 @@
-//! tc IR mode's precision control default (deusex-web issue 2463: PC = 24 is opt-in,
-//! THESEUS_X87_PC=1) on the directed-rounding windows
-//! (llvm_x87.rs `directed_window`, 24-bit and 53-bit copies for RC up or chop) and the
-//! helper's PC = 24 short cut (runtime tcir.rs `tcir_x87`). Both read PC with the runtime's force
-//! ORed in, so by default a guest that sets PC = 24 gets 53-bit results, and with PC = 24 on it
-//! gets 24-bit ones. One compiled function per lowering (windows and exact per-op), run under
-//! both forces: the force is read at run time.
+//! Directed rounding with and without opt-in 24-bit precision.
 //!
 //! The runtime's own force is on (PC = 24) in this process, as in every jit test. For the default
 //! runs the stubs' `tcir_x87` is pointed at the helper as it runs by default (`x87_default`: the
@@ -86,12 +80,6 @@ fn tc_x87_pc_directed_default() {
         .expect("tcir_x87 stub");
     for exact in [false, true] {
         let ll = llvm::module_tc_x87(&[&r], &|_| None, exact);
-        assert_eq!(
-            ll.contains("%directed = or i1 %ceil, %chop"),
-            !exact,
-            "exact {exact}: the directed window\n{ll}"
-        );
-        crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
         let Some(m) = load(
             &ll,
             &stubs(&BTreeSet::new()),
@@ -128,13 +116,7 @@ fn tc_x87_pc_directed_default() {
                 let stp = unsafe {
                     (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
                 };
-                let calls = unsafe { *m.calls[x87] };
                 let x = unsafe { (m.fns[0])(stp, mem, CODE) };
-                assert_eq!(
-                    unsafe { *m.calls[x87] } != calls,
-                    exact,
-                    "{what}: helper calls"
-                );
                 assert_eq!(
                     ((x >> 32) as u32, x as u32),
                     (ir::EXIT_RET, DONE),

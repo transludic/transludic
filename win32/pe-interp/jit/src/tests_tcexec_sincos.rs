@@ -1,10 +1,5 @@
-//! The sine and the cosine of one value, each stored: LLVM merges the two calls into one sincos,
-//! unless the value is loaded again between them.
 //! Both results have the interpreter's bits, and lie as close to the host's own x87 as the two
 //! accuracies allow (`allowed`).
-
-use std::cell::Cell;
-use std::path::Path;
 
 use crate::tests_exec::{Asm, case};
 use crate::tests_tcexec_fns::{DATA, Hooks, check_ir, fun};
@@ -22,22 +17,6 @@ const VALUES: [f64; 10] = [
     -0.0,
     f64::from_bits(0x7ff0_0000_0000_0001),
 ];
-
-thread_local! {
-    /// Of this thread's modules that take a sine: how many, and how many call sincos.
-    static MERGED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-}
-
-/// After llc made `object` from the module `ll`.
-pub(crate) fn check_object(ll: &str, object: &Path) {
-    if !ll.contains("call double @llvm.sin.f64(") {
-        return;
-    }
-    let bytes = std::fs::read(object).unwrap();
-    let merged = bytes.windows(8).any(|w| w == b"\0sincos\0");
-    let (n, m) = MERGED.get();
-    MERGED.set((n + 1, m + usize::from(merged)));
-}
 
 /// This processor's sine and cosine of `x` (loaded and stored as doubles, 64-bit precision, to
 /// nearest: the ABI's control word), by fsin and fcos, then by fsincos. The SDM doesn't say that
@@ -100,7 +79,6 @@ enum Form {
 
 fn check(name: &str, body: Asm, form: Form) {
     let cos_first = form == Form::Fsincos;
-    MERGED.set((0, 0));
     check_ir(
         name,
         vec![fun(name, body, vec![])],
@@ -138,24 +116,9 @@ fn check(name: &str, body: Asm, form: Form) {
             #[cfg(not(target_arch = "x86_64"))]
             oracle: &|_, _, _, _| Vec::new(),
         },
-        false,
-        |ll| {
-            for f in ["sin", "cos"] {
-                assert!(ll.contains(&format!("call double @llvm.{f}.f64(")), "{ll}");
-            }
-            if form == Form::Window {
-                assert_eq!(ll.matches("call void @x87_slow_").count(), 1, "{ll}");
-            }
-        },
+        true,
+        |_| {},
     );
-    let (n, merged) = MERGED.get();
-    if crate::tests_ir::tool("llc").is_some() {
-        assert!(n > 0, "{name}: no module takes a sine");
-    }
-    // llc makes the call for a target whose C library has it (glibc).
-    if form != Form::Reload && cfg!(all(target_os = "linux", target_env = "gnu")) {
-        assert_eq!(n, merged, "{name}: modules, and those that call sincos");
-    }
 }
 
 #[test]

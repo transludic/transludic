@@ -8,7 +8,7 @@
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
 //! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
-//! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
+//! runs. The default uses Rust mode's static stack plan and plain f64.
 //! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
 //! it for programs that do not pass flags across normal calls and returns.
 
@@ -142,6 +142,7 @@ pub(super) fn pe_call_flags(r: &mut ir::Region) {
 /// One module's IR functions and the report.
 #[derive(Default)]
 pub struct Ir {
+    pub depths: HashMap<u32, HashMap<u32, usize>>,
     pub regions: Vec<ir::Region>,
     /// entry, blocks, instructions
     pub lowered: Vec<(u32, usize, usize)>,
@@ -947,6 +948,7 @@ impl CodeGen<'_> {
         std::fs::create_dir_all(&dir)?;
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
+        plan.depths = Some(&ir.depths);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -991,6 +993,7 @@ impl CodeGen<'_> {
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
         let mut names = HashSet::new();
+        plan.cw_keeps = Some(&self.cw_keeps);
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);

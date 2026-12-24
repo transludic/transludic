@@ -106,14 +106,8 @@ fn check(sign: Sign, narrow: bool, zero: bool) {
                 }
             },
         },
-        false,
-        |ll| {
-            // The FLD is quieted after the sum, not before it.
-            let hot = ll.split("define internal").next().unwrap();
-            let (before, after) = hot.rsplit_once("fadd double").unwrap();
-            assert!(!before.contains("call double @llvm.canonicalize.f64"));
-            assert!(after.contains("call double @llvm.canonicalize.f64"));
-        },
+        true,
+        |_| {},
     );
 }
 

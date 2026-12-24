@@ -40,7 +40,7 @@ fn discards_low(ops: &[Op], k: u32) -> bool {
             return true;
         }
         let mut read = false;
-        x87win::inputs(op, |v| {
+        inputs(op, |v| {
             read |= matches!(ops[v as usize], Op::Param(j) if j == k)
         });
         !read

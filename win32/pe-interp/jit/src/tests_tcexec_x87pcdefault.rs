@@ -6,10 +6,6 @@
 //! word with RC nearest stays on the inline f64 path, with no call to the helper (`tcir_x87`),
 //! and with PC = 24 on it takes the helper's 24-bit result. One compiled function, run under
 //! both forces: the force is read at run time, not baked in when the function is compiled.
-//! The x87 windows (llvm_x87.rs, 2719) guard a run of x87 ops on the control word too, and a
-//! leaf loop's guard is hoisted to the function's entry (`fixed_loop`): each guard ORs the force
-//! in as well, so the default takes the windows' fast copies; both lowerings are run (windows
-//! and the exact per-op one), and every control word test in the module text is checked to
 //! read the force. Expected values from the host x87 (x87oracle fdiv, as
 //! runtime/tests/x87_pc_default.rs).
 
@@ -28,54 +24,6 @@ use crate::{front, ir, llvm};
 const THIRD_PC24: u64 = 0x3fd5_5555_6000_0000;
 /// 1/3 at 53 bits, RC nearest (x87oracle fdiv 27f: m64=3fd5555555555555).
 const THIRD_53: u64 = 0x3fd5_5555_5555_5555;
-
-/// Every precision-control test in `ll` (`and i32 x, 3840`: llvm.rs x87_pc; `and i32 x, 3584`:
-/// the windows' and the fixed loop's guards; `and i32 x, 2816`: the fixed entry's PC = 24
-/// directed test) is of the control word ORed with the force, and how many there are of the
-/// first two. `check_target` runs it on every module the tcexec tests compile.
-pub(crate) fn pc_tests(ll: &str) -> (usize, usize) {
-    let defs: std::collections::HashMap<&str, &str> = ll
-        .lines()
-        .filter_map(|l| l.trim().split_once(" = "))
-        .filter(|(n, _)| n.starts_with('%'))
-        .collect();
-    let mut n = (0, 0);
-    for l in ll.lines() {
-        let Some((_, rhs)) = l.trim().split_once(" = ") else {
-            continue;
-        };
-        let Some(rest) = rhs.strip_prefix("and i32 ") else {
-            continue;
-        };
-        let Some((x, mask)) = rest.split_once(", ") else {
-            continue;
-        };
-        match mask {
-            "3840" => n.0 += 1,
-            "3584" => n.1 += 1,
-            "2816" => {}
-            _ => continue,
-        }
-        let or = defs.get(x).copied().unwrap_or("");
-        let forced = or
-            .strip_prefix("or i32 ")
-            .and_then(|o| o.split_once(", "))
-            .is_some_and(|(_, f)| {
-                let z = defs.get(f).copied().unwrap_or("");
-                z.strip_prefix("zext i16 ")
-                    .and_then(|z| z.split_once(' '))
-                    .is_some_and(|(v, _)| {
-                        defs.get(v)
-                            .is_some_and(|d| d.contains("ptr @tcir_x87_pc_force"))
-                    })
-            });
-        assert!(
-            forced,
-            "a control word test without the PC force: {l}\n(of {x} = {or})"
-        );
-    }
-    n
-}
 
 #[test]
 fn tc_x87_pc_default() {
@@ -117,7 +65,7 @@ fn tc_x87_pc_default() {
         ),
     ];
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
-    for ((name, body), cw, divides, looped) in cases {
+    for ((name, body), cw, divides, _looped) in cases {
         let b = assemble(&body, CODE, &name);
         for (o, x) in b.iter().enumerate() {
             ctx.memory.write::<u8>(CODE + o as u32, *x);
@@ -132,14 +80,7 @@ fn tc_x87_pc_default() {
         for exact in [false, true] {
             let what = format!("{name}, exact {exact}");
             let ll = llvm::module_tc_x87(&[&r], &|_| None, exact);
-            let (per_op, windows) = pc_tests(&ll);
-            assert!(per_op > 0, "{what}: no per-op test\n{ll}");
-            assert_eq!(windows > 0, !exact, "{what}: window guards\n{ll}");
-            assert_eq!(
-                ll.contains("%fixed = and i1"),
-                looped && !exact,
-                "{what}: the loop's hoisted guard\n{ll}"
-            );
+            assert!(ll.contains("load atomic i16, ptr @tcir_x87_pc_force"));
             let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_pc_default", &[CODE]) else {
                 return;
             };

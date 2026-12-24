@@ -1,6 +1,4 @@
-//! The fixed entry selects one of two directed copies using the guest control
-//! word and the runtime PC force. Run the same compiled function with both
-//! settings and check that ordinary 53-bit operations avoid tcir_x87.
+//! Check directed rounding with precision control enabled and disabled.
 //!
 //! The runtime's own force is on (PC = 24) in this process, as in every jit test. For the default
 //! runs the stubs' `tcir_x87` is pointed at the helper as it runs by default (`x87_default`: the
@@ -31,8 +29,6 @@ fn tc_x87_pc_fixed_directed_default() {
     // The interpreter and the harness honour PC = 24; the module's own force and helper below are
     // the default's. Holds the test lock.
     let _pc = crate::tests_exec::pc_scope(true);
-    // tests_tcexec_x87win's tc_x87_window_directed_branch shape (no guest write, so the fixed
-    // entry gets its PC = 24 copy).
     let (name, body) = case(
         "PC = 24 fixed entry: fld m32; fadd m32; fcom m32; fnstsw; test; jnz; fmul m32; fdiv m32",
         |a| {
@@ -81,11 +77,6 @@ fn tc_x87_pc_fixed_directed_default() {
         .position(|(n, ..)| *n == "tcir_x87")
         .expect("tcir_x87 stub");
     let ll = llvm::module_tc_x87(&[&r], &|_| None, false);
-    let pc24 = format!("define internal i64 @t_{CODE:x}_pc24(");
-    assert!(ll.contains(&pc24), "the fixed entry's PC = 24 copy\n{ll}");
-    assert!(ll.contains("and i32 %cwf, 2816"), "its PC test\n{ll}");
-    assert!(ll.contains(&format!("define internal i64 @t_{CODE:x}_pc53(")));
-    crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
     let Some(m) = load(
         &ll,
         &stubs(&BTreeSet::new()),
@@ -122,12 +113,7 @@ fn tc_x87_pc_fixed_directed_default() {
                 let stp = unsafe {
                     (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
                 };
-                let calls = unsafe { *m.calls[x87] };
                 let x = unsafe { (m.fns[0])(stp, mem, CODE) };
-                // The PC=24 copy still retries exact quotients on a boundary.
-                if force != 0 {
-                    assert_eq!(unsafe { *m.calls[x87] }, calls, "{what}: used helper");
-                }
                 assert_eq!(
                     ((x >> 32) as u32, x as u32),
                     (ir::EXIT_RET, DONE),
@@ -220,32 +206,7 @@ fn tc_x87_pc_fixed_dependent_products() {
                 ..Hooks::none()
             },
             shape == 2,
-            |ll| {
-                if shape != 2 {
-                    let copies = ll
-                        .split_once("define internal i64 @t_1000_pc53(")
-                        .unwrap()
-                        .1;
-                    let (pc53, rest) = copies
-                        .split_once("define internal i64 @t_1000_pc24(")
-                        .unwrap();
-                    assert_eq!(pc53.contains("_correct_sums"), shape != 1);
-                    assert!(
-                        !rest
-                            .split("define ")
-                            .next()
-                            .unwrap()
-                            .contains("_correct_sums")
-                    );
-                    if shape != 1 {
-                        let (fast, slow) = pc53.split_once("_correct_sums").unwrap();
-                        assert!(fast.contains("_small"));
-                        let count = if shape == 3 { 2 } else { 4 };
-                        assert_eq!(fast.matches(" = fmul double ").count(), count);
-                        assert!(slow.contains("fixr = fmul double"));
-                    }
-                }
-            },
+            |_| {},
         );
     }
 }

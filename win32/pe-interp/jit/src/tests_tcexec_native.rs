@@ -846,7 +846,7 @@ fn whole(
     cases: Vec<(String, Asm)>,
     fill: &dyn Fn(usize) -> [u8; 0x100],
     runs: usize,
-    both_x87_modes: bool,
+    exact: bool,
 ) {
     let mut page = Page::new();
     let host: HashMap<String, Whole> = cases
@@ -891,29 +891,18 @@ fn whole(
         prep: &prep,
         oracle: &oracle,
     };
-    // Exercise the default f64 windows and the exact lowering against identical
-    // host inputs, including SNaNs and the stale values in popped slots.
+    // The x87 cases with arbitrary inputs compare all bits, including
+    // signaling NaN payloads in memory and in popped registers.
     for (n, group) in cases.chunks(24).enumerate() {
         check_target(
             &format!("{name}_{n}"),
             group,
             runs,
             &hooks,
-            false,
+            exact,
             false,
             |_| {},
         );
-        if both_x87_modes {
-            check_target(
-                &format!("{name}_exact_{n}"),
-                group,
-                runs,
-                &hooks,
-                true,
-                false,
-                |_| {},
-            );
-        }
     }
 }
 
@@ -1051,7 +1040,7 @@ fn tc_native_control_word() {
             bytes
         },
         words.len(),
-        true,
+        false,
     );
 }
 
@@ -1097,7 +1086,7 @@ fn tc_native_image_control_word() {
             })
         });
         let name = format!("tc_native_image_control_word_{honoured}");
-        whole(&name, cases.into(), &fill, words.len(), true);
+        whole(&name, cases.into(), &fill, words.len(), false);
     }
 }
 

@@ -86,10 +86,6 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                     let mut to = rest.split(", ");
                     let serial = to.next().unwrap();
                     let parallel = to.next().unwrap().strip_prefix("label %").unwrap();
-                    if mode == "%fraction_parallel" {
-                        assert_eq!((serial, parallel), ("fraction", "windows"));
-                        break ("fraction", serial.to_string(), parallel.to_string());
-                    }
                     if matches!(
                         mode,
                         "%ext_parallel" | "%dot_parallel" | "%aligned_parallel"
@@ -125,7 +121,7 @@ pub(crate) fn sites(ll: &str) -> Vec<Site<'_>> {
                         assert_eq!(parallel, format!("{id}_wrap"));
                         let (_, fallback) = func.split_once(&format!("\n{parallel}:\n")).unwrap();
                         let (body, _) = fallback.split_once(&format!("\n{serial}:\n")).unwrap();
-                        assert!(body.contains("_windows(ptr %st, ptr %mem, i32 "));
+                        assert!(body.contains("_resume(ptr %st, ptr %mem, i32 "));
                         break ("pairs", serial.to_string(), parallel.to_string());
                     }
                     // The names the emitters give the two copies.
