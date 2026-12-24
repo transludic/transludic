@@ -33,6 +33,7 @@ impl Lx<'_> {
   {me} = zext i1 {me}z to i32"
                 );
             }
+            // Written by the guest's own thread alone (Op::Dos's services), so a plain load.
             Op::SegBase(sel) => {
                 let sel = self.val(*sel);
                 let _ = writeln!(
@@ -41,7 +42,7 @@ impl Lx<'_> {
   {me}k = and i32 {me}i, 8191
   {me}x = zext i32 {me}k to i64
   {me}p = getelementptr inbounds [8192 x i32], ptr @tcir_seg_bases, i64 0, i64 {me}x
-  {me} = load atomic i32, ptr {me}p monotonic, align 4"
+  {me} = load i32, ptr {me}p, align 4"
                 );
             }
             _ => unreachable!("not a flat DOS op"),
