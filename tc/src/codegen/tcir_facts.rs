@@ -15,7 +15,10 @@
 //!   the callee is one, and the lowered function the target is in (`callee`).
 //! - `live.tsv`: one row per variant and lowered function: the registers and argument words
 //!   it uses of those it is entered with (`facts::LiveFacts`), and the registers something
-//!   after a normal return of it may use (`facts::return_regs`).
+//!   after a normal return of it may use (`facts::return_regs`). `live_bits`, `pass_bits`: for
+//!   eax, ecx and edx the bits of the entry value it may use, and those a normal return may
+//!   leave in the same bits (`facts::Summary::live_bits`, `through`). In `sites.tsv`,
+//!   `bits_after`: the bits of eax, ecx and edx the call's continuation may use or show.
 //! - `x87.tsv`: one row per lowered function (the rule's variant): why it may return with
 //!   another x87 control word than it was entered with and why its x87 stack depth at its
 //!   returns isn't known (`facts::X87_OWN` .. as hex masks, 0: kept / known; 80: no return),
@@ -97,6 +100,7 @@ const VARIANTS: [(&str, Options, Pointers); 14] = {
             fault_flags: true,
             pointer_tails: false,
             pointer_regs: facts::POINTER_REGS_UNKNOWN,
+            pointer_pass: facts::POINTER_PASS_UNKNOWN,
             abi_results: true,
             unset: false,
         }
@@ -177,6 +181,7 @@ pub(super) const RULE: (&str, Options, Pointers) = (
         fault_flags: true,
         pointer_tails: true,
         pointer_regs: facts::POINTER_REGS_UNKNOWN,
+        pointer_pass: facts::POINTER_PASS_UNKNOWN,
         abi_results: true,
         unset: false,
     },
@@ -606,14 +611,14 @@ pub(super) fn dump(
     let mut sites = String::from(
         "variant\tcaller\tat\tkind\ttarget\treached\tesp_known\tflags_dead\tflags_carry_only\t\
          cont\tafter_read\tafter_side\tafter_pass\twindows\tcallee\tregs_used\tregs_side\t\
-         regs_same\tesp\treread\tpushed\n",
+         regs_same\tesp\treread\tpushed\tbits_after\n",
     );
     let mut live = String::from(
         "variant\tpc\tlive\tused\texposed\tside\tmust_write\tsurvive\targs\targs_used\t\
          args_loaded\targs_dirty\targs_stored\targs_indexed\tescaped\tescaped_at\t\
          escaped_wild\tfs_stores\tframe_unset\tknown\tret_wild\tneed_regs\tneed_regs_ir\tpointer_live\t\
          pointer_side\tpointer_through\tpointer_after\tpointer_after_ir\targs_why\t\
-         args_why_target\n",
+         args_why_target\tlive_bits\tpass_bits\tpartial_stores\n",
     );
     let mut module = String::from(
         "variant\tindirect\tindirect_at\tindirect_ir\tindirect_ir_at\trust_indirect\t\
@@ -638,6 +643,8 @@ pub(super) fn dump(
         eprintln!("{r:#x?}");
     }
     let hex = |a: Option<u32>| a.map_or("-".to_string(), |a| format!("{a:x}"));
+    // eax, ecx, edx.
+    let bits3 = |b: &[u32; 8]| format!("{:x},{:x},{:x}", b[0], b[1], b[2]);
     let mut x87 = String::from("pc\tcw\tst\tnet\trust_keeps\trust_ret\tlow\tret_depth\n");
     let rust_keeps = x87cw::keeps(part, blocks, false);
     let rust_ret = func::ret_depths(part, blocks);
@@ -851,7 +858,7 @@ pub(super) fn dump(
                 live,
                 "{name}\t{pc:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t\
                  {:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t\
-                 {}\t{}",
+                 {}\t{}\t{}\t{}\t{}",
                 s.live,
                 l.regs,
                 l.exposed,
@@ -880,12 +887,15 @@ pub(super) fn dump(
                 ptr_ours,
                 args_why.0,
                 args_why.1,
+                bits3(&s.live_bits),
+                bits3(&s.through(0)),
+                f.counts.partial_stores,
             );
             for x in &f.sites {
                 let _ = writeln!(
                     sites,
                     "{name}\t{pc:x}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{}\t{}\t\
-                     {:x}\t{:x}\t{:x}\t{}\t{:x}\t{:x}",
+                     {:x}\t{:x}\t{:x}\t{}\t{:x}\t{:x}\t{}",
                     x.at,
                     match x.kind {
                         SiteKind::Call => "call",
@@ -909,6 +919,7 @@ pub(super) fn dump(
                     x.esp.map_or("-".to_string(), |d| d.to_string()),
                     x.reread,
                     x.pushed,
+                    bits3(&x.bits_after),
                 );
             }
         }
