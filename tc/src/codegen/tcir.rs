@@ -976,7 +976,13 @@ impl CodeGen<'_> {
     }
 
     /// After the functions: the C entries IR code calls, `ir/*.ll`, the reports and build.rs.
-    pub(super) fn finish_ir(&mut self, outdir: &str, ir: &Ir, part: &Partition) -> Result<()> {
+    pub(super) fn finish_ir(
+        &mut self,
+        outdir: &str,
+        ir: &Ir,
+        part: &Partition,
+        target: Option<super::Target>,
+    ) -> Result<()> {
         let dir = format!("{outdir}/ir");
         if ir.regions.is_empty() {
             clear_ir(outdir);
@@ -986,6 +992,7 @@ impl CodeGen<'_> {
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
         plan.depths = Some(&ir.depths);
+        plan.wasm = target == Some(super::Target::Wasm);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);

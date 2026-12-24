@@ -1845,7 +1845,7 @@ regs.esp = {stack_pointer:#x};
         }
         self.cur_cold.set(false);
         if ir_sel.is_some() {
-            self.finish_ir(outdir, &ir, &part)?;
+            self.finish_ir(outdir, &ir, &part, target())?;
             boundaries.push(self.buf.len());
         } else {
             tcir::clear_ir(outdir);

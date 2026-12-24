@@ -776,6 +776,32 @@ fn entry_types_are_checked() {
 /// refuses what it can't select: the check `check_generic` applies to the tests' modules with
 /// TCGENERIC_WASM. Without it this test compiles nothing either, says so, and checks only
 /// which texts would be compiled.
+/// llvm.rs `module_tc_linked`: a module's text for wasm alone (`Indirect::wasm`) is the one for
+/// every target with the shared words' loads made plain, at every place that reads one, and
+/// nothing else.
+pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
+    use crate::llvm::{Shared, shared_load};
+    let mut want = ll.to_owned();
+    for word in [Shared::MaxDepth, Shared::Requests, Shared::Parallel] {
+        want = want.replace(shared_load(word, false), shared_load(word, true));
+    }
+    if let Some((a, b)) = want.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
+        fail(
+            "module_tc_linked",
+            format!("the text for wasm has\n{b}\nfor\n{a}"),
+        );
+    }
+    let left = wasm
+        .lines()
+        .find(|l| l.contains(" = load atomic ") && l.contains("ptr @tcir_"));
+    if want.len() != wasm.len() || left.is_some() {
+        fail(
+            "module_tc_linked",
+            format!("the text for wasm differs, or loads a runtime word atomically: {left:?}"),
+        );
+    }
+}
+
 #[test]
 fn wasm32_llc_takes_the_wide_forms() {
     let ll = "declare double @llvm.fma.f64(double, double, double)\ndeclare <4 x double> @llvm.roundeven.v4f64(<4 x double>)\ndeclare <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndefine i32 @f(ptr %p, double %a, double %b, <4 x double> %v, <8 x i32> %w) {\n  %m = call double @llvm.fma.f64(double %a, double %b, double %a)\n  store double %m, ptr %p\n  %r = call <4 x double> @llvm.roundeven.v4f64(<4 x double> %v)\n  %i = call <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double> %r)\n  %e = extractelement <4 x i32> %i, i32 3\n  %s = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %w)\n  %o = atomicrmw add ptr %p, i32 %s seq_cst\n  %x = cmpxchg ptr %p, i32 %o, i32 %e seq_cst seq_cst\n  fence seq_cst\n  %t = tail call i32 @g(ptr %p)\n  ret i32 %t\n}\ndeclare i32 @g(ptr)\n";

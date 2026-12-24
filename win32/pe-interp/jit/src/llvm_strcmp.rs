@@ -165,9 +165,10 @@ pub(super) fn prefix(lx: &mut Lx<'_>, to: B, args: &mut [String]) -> bool {
     let (x, y, start) = (&args[a], &args[b], &lx.cur);
     // Both first bytes are required. Never read across either a guest
     // page or a host page, even when the allocation isn't page aligned.
+    let load = lx.shared_load(Shared::Parallel);
     let _ = writeln!(
         lx.body,
-        r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+        r#"  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}ax = zext i32 {x} to i64
   {t}ay = zext i32 {y} to i64
