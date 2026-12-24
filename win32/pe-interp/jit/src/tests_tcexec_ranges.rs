@@ -3716,3 +3716,41 @@ fn unrolled_byte_lookup_displacements() {
         );
     }
 }
+
+#[test]
+fn neighboring_row_products() {
+    for (step, reload) in [(1, false), (2, false), (1, true)] {
+        let (name, code) = case("neighboring row products", move |a| {
+            a.mov(ebx, dword_ptr(esi))?;
+            a.lea(eax, ptr(edx + step))?;
+            a.imul_2(eax, ebx)?;
+            if reload {
+                a.mov(dword_ptr(esi), eax)?;
+                a.mov(ebx, dword_ptr(esi))?;
+            }
+            a.mov(ecx, ebx)?;
+            a.imul_2(ecx, edx)?;
+            a.lea(edi, ptr(edx - step))?;
+            a.imul_2(ebx, edi)?;
+            a.ret()
+        });
+        let inputs = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+        check_ir(
+            "neighboring_row_products",
+            vec![fun(&name, code, vec![])],
+            inputs.len() * inputs.len(),
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 3;
+                    ctx.cpu.regs.edx = inputs[k % inputs.len()];
+                    ctx.memory.write::<u32>(DATA + 3, inputs[k / inputs.len()]);
+                },
+                ..Hooks::none()
+            },
+            |ll| {
+                let count = ll.matches("row = mul i32").count();
+                assert_eq!(count, if step == 1 && !reload { 2 } else { 0 });
+            },
+        );
+    }
+}
