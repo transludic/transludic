@@ -113,7 +113,12 @@ pub(crate) fn take_after_return() -> bool {
     AFTER_RETURN.load(Ordering::Relaxed) && AFTER_RETURN.swap(false, Ordering::Relaxed)
 }
 
-static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A deferred request is waiting for the trampoline (`request_after_return`). tc's compiled
+/// code reads it by name where a chunk of a split function is about to jump into a sibling
+/// chunk (theseus-jit llvm_chunk.rs): while it is set the chunk returns to the trampoline, as
+/// it does while an interrupt is requested.
+#[unsafe(export_name = "tcir_after_return")]
+pub static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// At the trampoline, or before a builtin (Context::run_builtin): serve a pending interrupt.
 #[inline]

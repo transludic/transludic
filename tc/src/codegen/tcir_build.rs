@@ -104,6 +104,19 @@ pub fn module_pipeline(ir: &str) -> Option<&'static str> {
 
 const LARGE_SLP_TREES: &str = "-slp-min-tree-size=8";
 
+/// The first line of an `.ll-x86_64` module that has the generic lowering: it differs from its
+/// `.ll` only in jumping between the chunks of a split function by tail calls, so it is
+/// compiled with the generic configuration, not the native lowering's (`Config::native_sse`).
+/// theseus-jit's llvm_chunk.rs writes the line (its `PLAIN_VARIANT`, the same text). It is part
+/// of the module's text, so of its object's cache key.
+pub const PLAIN_VARIANT: &[u8] = b"; tc: generic lowering, chunk jumps\n";
+
+/// Whether the module at `ll` with text `text` gets the native lowering's configuration: an
+/// x86-64 variant that isn't marked `PLAIN_VARIANT`.
+pub fn native_variant(ll: &Path, text: &[u8]) -> bool {
+    ll.extension().is_some_and(|s| s == "ll-x86_64") && !text.starts_with(PLAIN_VARIANT)
+}
+
 pub fn exchange_pass(ir: &str) -> Option<&'static str> {
     ir.contains("!tc.exchange ")
         .then_some("-enable-nontrivial-unswitch")
@@ -702,16 +715,17 @@ fn main() {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(ll) = lls.get(k) else { return };
-                    let (cfg, ckey) = if ll.extension().is_some_and(|s| s == "ll-x86_64") {
+                    // Always read for an x86-64 variant (only an x86-64 build lists one).
+                    let text = (thin || cache.is_some() || x86_64).then(|| {
+                        std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()))
+                    });
+                    let native = text.as_deref().is_some_and(|t| native_variant(ll, t));
+                    let (cfg, ckey) = if native {
                         (&sse, &sse_key)
                     } else {
                         (&cfg, &ckey)
                     };
-                    let input = (thin || cache.is_some() || x86_64).then(|| {
-                        let text =
-                            std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()));
-                        if thin { thin_module(ll, text) } else { text }
-                    });
+                    let input = text.map(|text| if thin { thin_module(ll, text) } else { text });
                     let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir));
                     let tuned_key;
                     let (cfg, ckey) = if let Some(ref tuned) = tuned {

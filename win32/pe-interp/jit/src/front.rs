@@ -156,8 +156,12 @@ pub struct Formed {
     /// with `EXIT_RET` and that address, as Rust mode's `goto` returns it to the trampoline
     /// (which dispatches it) instead of entering the sibling: a loop across chunks would grow
     /// the stack. So does an indirect jump to any address not in the chunk (the dispatcher's
-    /// default arm, `return pc`). None: not a chunk.
-    siblings: Option<HashSet<u32>>,
+    /// default arm, `return pc`). None: not a chunk. Each block with the entry of the chunk it
+    /// is in (0 from `with_siblings`).
+    siblings: Option<HashMap<u32, u32>>,
+    /// tc: with `siblings`, the whole function's entry when the edges to sibling blocks whose
+    /// address is known leave with `EXIT_CHUNK` instead (`with_chunks`).
+    chunk_jumps: Option<u32>,
     /// tc: TC_IR_COUNT, the counted build: each straight run of code adds its guest
     /// instructions to the runtime's executed-instruction counters (`ir::Op::Count`).
     count: bool,
@@ -222,13 +226,30 @@ impl Patched {
 impl Formed {
     /// The blocks of the function's other chunks, when it is a chunk (tc's Partition::split).
     pub fn with_siblings(mut self, siblings: HashSet<u32>) -> Self {
-        self.siblings = Some(siblings);
+        self.siblings = Some(siblings.into_iter().map(|b| (b, 0)).collect());
+        self.chunk_jumps = None;
         self
     }
 
-    /// A block of a sibling chunk starts at `pc`.
-    fn sibling(&self, pc: u32) -> bool {
-        self.siblings.as_ref().is_some_and(|s| s.contains(&pc))
+    /// As `with_siblings`, with the entry of the chunk each sibling block is in and the whole
+    /// function's entry `whole`: a jump or fall-through to a sibling's block, or a call
+    /// returning to one, leaves with `EXIT_CHUNK`, which the LLVM back end can turn into a
+    /// tail call of that chunk (`Region::chunks`). An indirect jump out of the chunk still
+    /// leaves with `EXIT_RET`: its target is known only when it runs.
+    pub fn with_chunks(mut self, siblings: HashMap<u32, u32>, whole: u32) -> Self {
+        self.siblings = Some(siblings);
+        self.chunk_jumps = Some(whole);
+        self
+    }
+
+    /// The kind an edge to `pc` leaves with when a block of a sibling chunk starts there.
+    fn sibling(&self, pc: u32) -> Option<u32> {
+        let known = self.siblings.as_ref()?.contains_key(&pc);
+        known.then_some(if self.chunk_jumps.is_some() {
+            EXIT_CHUNK
+        } else {
+            EXIT_RET
+        })
     }
 
     /// tc, a Windows image: the direct callees that read the flags a call hands them
@@ -486,6 +507,7 @@ pub fn form(
         cpuid: None,
         atomics: false,
         siblings: None,
+        chunk_jumps: None,
         count: false,
         patched: HashMap::new(),
         checks: HashMap::new(),
@@ -1296,10 +1318,9 @@ impl Fe<'_> {
                 })
             }
             None => {
-                let kind = if matches!(kind, EXIT_JUMP | EXIT_NEXT) && self.f.sibling(pc) {
-                    EXIT_RET
-                } else {
-                    kind
+                let kind = match self.f.sibling(pc) {
+                    Some(to) if matches!(kind, EXIT_JUMP | EXIT_NEXT) => to,
+                    _ => kind,
                 };
                 let t = self.c(pc);
                 Target::Out(self.exit(kind, at, count, t, frame, 0))
@@ -1545,11 +1566,7 @@ impl Fe<'_> {
             }
             // No block of the region can start at `pc` either: always out (to the trampoline
             // when a sibling chunk's block starts there).
-            let kind = if self.f.sibling(pc) {
-                EXIT_RET
-            } else {
-                EXIT_NEXT
-            };
+            let kind = self.f.sibling(pc).unwrap_or(EXIT_NEXT);
             let t = self.c(pc);
             let x = self.exit(kind, at, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
@@ -1639,10 +1656,9 @@ impl Fe<'_> {
                     None
                 };
                 // Back at a return address in a sibling chunk: to the trampoline, as a jump there.
-                let after = if cont.is_none() && self.f.sibling(next) {
-                    EXIT_RET
-                } else {
-                    EXIT_NEXT
+                let after = match self.f.sibling(next) {
+                    Some(to) if cont.is_none() => to,
+                    _ => EXIT_NEXT,
                 };
                 self.emit(Op::Call(Box::new(Call {
                     conv: Conv::Unknown,
@@ -6210,6 +6226,11 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let mut r = Region {
         pc: f.pc,
         split: f.siblings.is_some(),
+        chunks: match (&f.siblings, f.chunk_jumps) {
+            (Some(s), Some(_)) => s.clone(),
+            _ => HashMap::new(),
+        },
+        whole: f.chunk_jumps.unwrap_or(0),
         blocks: Vec::with_capacity(f.blocks.len()),
         slots: 0,
         frames: f.frames.clone(),
@@ -7646,6 +7667,7 @@ pub mod tcfn {
             cpuid: None,
             atomics: false,
             siblings: None,
+            chunk_jumps: None,
             count: false,
             patched: HashMap::new(),
             checks: HashMap::new(),

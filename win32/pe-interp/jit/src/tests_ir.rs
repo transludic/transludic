@@ -101,6 +101,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         entries: Vec::new(),
         x87: X87Mode::Generic,
         split: false,
+        ..Default::default()
     }
 }
 
@@ -396,6 +397,7 @@ fn op_brif_br_poll() {
         entries: Vec::new(),
         x87: X87Mode::Generic,
         split: false,
+        ..Default::default()
     };
     both(&r, "brif_br_poll");
 }
@@ -454,6 +456,7 @@ fn op_call() {
             entries: Vec::new(),
             x87: X87Mode::Generic,
             split: false,
+            ..Default::default()
         }
     };
     both(&mk(None), "call_out");
