@@ -38,6 +38,8 @@ pub(super) fn marks(
     // flags too, and nothing looks at them.
     let options = facts::Options {
         fault_flags: false,
+        // Nothing hands flags to a callee reached through a pointer.
+        pointer_flags: false,
         ..RULE.1
     };
     let facts = told.analyze(ir, options, RULE.2).0;
@@ -47,24 +49,21 @@ pub(super) fn marks(
     if !undefined.is_empty() {
         return Err(undefined.join("\n"));
     }
-    let mut marks = returned(&facts);
-    // What the facts' needs don't follow: a chunk of a split function that ends in a jump to
-    // another function.
-    let read = part.funcs.iter().map(|f| f.entry);
-    marks.extend(read.filter(|&pc| reads.after(pc) != 0 && lowered(&pc)));
+    let mut marks = returned(&facts, part);
     let direction = direction_writers(part, blocks);
     marks.extend(direction.iter().filter(|pc| lowered(pc)));
     Ok(marks)
 }
 
 /// The functions whose arithmetic flags a direct caller reads, or may.
-fn returned(facts: &Facts) -> BTreeSet<u32> {
+fn returned(facts: &Facts, part: &Partition) -> BTreeSet<u32> {
     // Code outside the regions reads nothing: Rust mode's functions drop the flags at every
     // call, and other images' code comes in through a pointer.
     let callers = facts::Callers {
         open: &|_| false,
         direct: &BTreeSet::new(),
         indirect: 0,
+        whole: &|pc| part.split.get(&pc).copied(),
     };
     let need = facts::return_flags(facts, &callers).need;
     let marked = need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);

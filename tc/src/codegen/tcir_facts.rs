@@ -13,6 +13,28 @@
 //! - `sites.tsv`: one row per variant and call or jump out of a function, with what the call's
 //!   continuation makes of the flags the callee returns with, the Windows function's name when
 //!   the callee is one, and the lowered function the target is in (`callee`).
+//! - `live.tsv`: one row per variant and lowered function: the registers and argument words
+//!   it uses of those it is entered with (`facts::LiveFacts`), and the registers something
+//!   after a normal return of it may use (`facts::return_regs`).
+//! - `x87.tsv`: one row per lowered function (the rule's variant): why it may return with
+//!   another x87 control word than it was entered with and why its x87 stack depth at its
+//!   returns isn't known (`facts::X87_OWN` .. as hex masks, 0: kept / known; 80: no return),
+//!   the depth it returns with over the one at its entry, whether Rust mode has the function
+//!   keep the control word (`x87cw::keeps`), and the depth Rust mode's static x87 plan has it
+//!   return with (`func::ret_depths`, which guesses an unknown callee's result from the code
+//!   after the call; `-`: no plan), the lowest stack slot it touches from its entry depth
+//!   (`facts::Summary::x87_low`) and the depth a plan may rest on
+//!   (`facts::Summary::x87_ret_depth`; `-`: none).
+//! - `x87plan.tsv`: one row per function with x87 code: its x87 instructions, why Rust mode's
+//!   static x87 plan refuses it (`-`: it has a plan), and the same with the callees'
+//!   depths taken from `x87_ret_depth` where there is one (`func::fpu_census`): a call to
+//!   such a callee may then have values on the stack.
+//! - `unset.tsv`, with TC_IR_FACTS_UNSET=1 as well (one more analysis): the unset-locals
+//!   diagnostic (`facts::UnsetLoad`), one row per load of bytes of a function's own frame that
+//!   it may use before it stored them: the function, the block, the op's index in the block's
+//!   IR, the offset from the entry esp, the size, the class (`certain`, `maybe`, `pointer`),
+//!   and the block's entry esp and ebp as offsets from the entry esp (to find the instruction:
+//!   `[esp + at - block_esp]`, when esp hasn't moved in the block).
 //! - `module.tsv`: one row per variant: what the continuations of calls through pointers read.
 //! - `flags.tsv`: `FlagFacts` per lowered function (the rule: variant `strict+ptr`).
 //! - `chunks.tsv`: one row per variant and block of a chunk of a split function: what the
@@ -38,6 +60,7 @@ use super::func::{self, CallTarget, Partition};
 use super::regflow;
 use super::regmask;
 use super::tcir::Ir;
+use super::x87cw;
 use crate::Block;
 use facts::{Callers, Cleanup, Facts, Mode, Options, SiteKind, Why};
 use iced_x86::FlowControl;
@@ -59,8 +82,10 @@ pub(super) fn on() -> bool {
 /// keep ebx, esi, edi and ebp (the function's own body); with a divide error's context not
 /// counted as a view of the flags; with a jump through a pointer at the entry esp taken to
 /// read every flag, not as the tail call to a callee reached through a pointer that the rule
-/// takes it for.
-const VARIANTS: [(&str, Options, Pointers); 11] = {
+/// takes it for; with nothing said of the registers a Windows function, or a callee outside
+/// the image that is reached through a pointer, returns with (`-thru`: what the caller had in
+/// eax, ecx and edx may come back); with no flags handed through a pointer (`-none`).
+const VARIANTS: [(&str, Options, Pointers); 14] = {
     const fn opt(mode: Mode, div_side: bool, table_side: bool, callee_keeps: bool) -> Options {
         Options {
             mode,
@@ -68,8 +93,12 @@ const VARIANTS: [(&str, Options, Pointers); 11] = {
             table_side,
             callee_keeps,
             pointer: facts::POINTER_UNKNOWN,
+            pointer_flags: true,
             fault_flags: true,
             pointer_tails: false,
+            pointer_regs: facts::POINTER_REGS_UNKNOWN,
+            abi_results: true,
+            unset: false,
         }
     }
     const fn quiet(mode: Mode) -> Options {
@@ -107,6 +136,31 @@ const VARIANTS: [(&str, Options, Pointers); 11] = {
             },
             Closed,
         ),
+        (
+            "strict+ptr-none",
+            Options {
+                pointer_flags: false,
+                ..RULE.1
+            },
+            Closed,
+        ),
+        (
+            "strict+ptr-thru",
+            Options {
+                abi_results: false,
+                ..RULE.1
+            },
+            Closed,
+        ),
+        (
+            "private+ptr-thru",
+            Options {
+                mode: P,
+                abi_results: false,
+                ..RULE.1
+            },
+            Closed,
+        ),
     ]
 };
 
@@ -119,8 +173,12 @@ pub(super) const RULE: (&str, Options, Pointers) = (
         table_side: true,
         callee_keeps: false,
         pointer: facts::POINTER_UNKNOWN,
+        pointer_flags: true,
         fault_flags: true,
         pointer_tails: true,
+        pointer_regs: facts::POINTER_REGS_UNKNOWN,
+        abi_results: true,
+        unset: false,
     },
     Pointers::Closed,
 );
@@ -157,12 +215,34 @@ fn in_image(image: &[u8], entries: &HashSet<u32>) -> HashSet<u32> {
 }
 
 /// The incoming flags a Windows function is said to read: the direction flag, and all of them
-/// for one that captures or restores a context.
+/// for one that captures or restores a context. With them, what is said of the x87 control
+/// word and stack for the functions Rust mode takes to keep the control word
+/// (`x87cw::builtin_keeps`: they run no guest code).
 fn said(name: &str) -> u32 {
     if regmask::builtin_writes(name) == regmask::ALL || func::returns_twice(name) {
         facts::FLAGS_IN
+    } else if x87cw::builtin_keeps(name) {
+        facts::DF | facts::OUT_X87_KEEPS | x87_result(func::builtin_base_name(name))
     } else {
         facts::DF
+    }
+}
+
+/// What one of `x87cw::builtin_keeps`'s functions does to the x87 stack, by the calling
+/// conventions (as func.rs `builtin_fpu_effect` for the ones that has): the C math functions
+/// take their arguments on the machine stack and return a double in st(0); the compiler's
+/// `_CI` helpers take their operands on the x87 stack and leave the result there (one less
+/// for the two-operand ones); `_ftol` takes its operand off it; the others have no
+/// floating-point argument or result.
+fn x87_result(base: &str) -> u32 {
+    match base {
+        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "exp" | "log"
+        | "log10" | "pow" | "fabs" | "floor" | "ceil" | "fmod" | "modf" | "frexp" | "ldexp"
+        | "sinh" | "cosh" | "tanh" | "_hypot" => facts::OUT_ST_PUSH,
+        "_CIatan2" | "_CIpow" | "_CIfmod" => facts::OUT_ST_POP | facts::OUT_ST_TAKES_2,
+        "_ftol" | "_ftol2" | "_ftol2_sse" => facts::OUT_ST_POP | facts::OUT_ST_TAKES_1,
+        n if n.starts_with("_CI") => facts::OUT_ST_SAME | facts::OUT_ST_TAKES_1,
+        _ => facts::OUT_ST_SAME,
     }
 }
 
@@ -252,12 +332,14 @@ pub(super) struct Told<'b> {
     rustcalls: String,
     /// Functions with a block that another function has too.
     sharing: usize,
+    /// Chunk -> the function it was split from.
+    split: &'b HashMap<u32, u32>,
 }
 
 impl<'b> Told<'b> {
     pub(super) fn new(
         ir: &Ir,
-        part: &Partition,
+        part: &'b Partition,
         blocks: &'b HashMap<u32, Block>,
         image: &[u8],
         exports: &[u32],
@@ -312,6 +394,7 @@ impl<'b> Told<'b> {
         }
         Told {
             sharing: sharing.len(),
+            split: &part.split,
             taken: in_image(image, &entries),
             exported: exports.iter().copied().collect(),
             windows,
@@ -354,6 +437,30 @@ impl<'b> Told<'b> {
         }
     }
 
+    /// The registers something after a normal return of each function may use, and those the
+    /// continuations of calls through pointers use. Code that wasn't seen is taken to use
+    /// every register it gets back (`seen_only` off) or none; a caller outside the image (a
+    /// Windows function calling a callback) uses eax and edx, the result.
+    fn return_regs(&self, facts: &Facts, seen_only: bool) -> (BTreeMap<u32, u8>, u8) {
+        let nothing = BTreeSet::new();
+        let callers = Callers {
+            open: &|pc| self.open(pc),
+            direct: if seen_only {
+                &nothing
+            } else {
+                &self.unseen_direct
+            },
+            indirect: 0,
+            whole: &|pc| self.split.get(&pc).copied(),
+        };
+        let result = 0b101;
+        let pointer = match self.unseen_indirect && !seen_only {
+            true => facts::ALL,
+            false => result,
+        };
+        facts::return_regs(facts, &callers, pointer)
+    }
+
     /// The flags each function's returns must leave, with the code that wasn't seen taken to
     /// read whatever it gets back (`seen_only` off) or to read nothing.
     fn return_flags(&self, facts: &Facts, seen_only: bool) -> facts::ReturnFlags {
@@ -371,6 +478,7 @@ impl<'b> Told<'b> {
                     true => facts::FLAGS_IN,
                     false => 0,
                 },
+                whole: &|pc| self.split.get(&pc).copied(),
             },
         )
     }
@@ -493,11 +601,19 @@ pub(super) fn dump(
          ret_loads_frame\tescapes\tescape\tflags_read\tflags_side\tflags_pass\tkills_flags\t\
          flags_why\tflags_why_target\tflags_root\tflags_root_at\tflags_check\texported\t\
          ret_flags\tret_why\tret_at\tret_flags_ir\tret_why_ir\tret_at_ir\trets_own\t\
-         rets_elsewhere\treturns_placed\n",
+         rets_elsewhere\treturns_placed\tret_slot_stores\n",
     );
     let mut sites = String::from(
         "variant\tcaller\tat\tkind\ttarget\treached\tesp_known\tflags_dead\tflags_carry_only\t\
-         cont\tafter_read\tafter_side\tafter_pass\twindows\tcallee\n",
+         cont\tafter_read\tafter_side\tafter_pass\twindows\tcallee\tregs_used\tregs_side\t\
+         regs_same\tesp\treread\tpushed\n",
+    );
+    let mut live = String::from(
+        "variant\tpc\tlive\tused\texposed\tside\tmust_write\tsurvive\targs\targs_used\t\
+         args_loaded\targs_dirty\targs_stored\targs_indexed\tescaped\tescaped_at\t\
+         escaped_wild\tfs_stores\tframe_unset\tknown\tret_wild\tneed_regs\tneed_regs_ir\tpointer_live\t\
+         pointer_side\tpointer_through\tpointer_after\tpointer_after_ir\targs_why\t\
+         args_why_target\n",
     );
     let mut module = String::from(
         "variant\tindirect\tindirect_at\tindirect_ir\tindirect_ir_at\trust_indirect\t\
@@ -522,12 +638,66 @@ pub(super) fn dump(
         eprintln!("{r:#x?}");
     }
     let hex = |a: Option<u32>| a.map_or("-".to_string(), |a| format!("{a:x}"));
+    let mut x87 = String::from("pc\tcw\tst\tnet\trust_keeps\trust_ret\tlow\tret_depth\n");
+    let rust_keeps = x87cw::keeps(part, blocks, false);
+    let rust_ret = func::ret_depths(part, blocks);
     for (name, opt, pointers) in VARIANTS {
         let (facts, pointer, rounds) = told.analyze(ir, opt, pointers);
+        if name == RULE.0 {
+            for (&pc, f) in &facts.funcs {
+                let s = &f.sum;
+                let _ = writeln!(
+                    x87,
+                    "{pc:x}\t{:x}\t{:x}\t{}\t{}\t{}\t{}\t{}",
+                    s.x87_cw,
+                    s.x87_st,
+                    s.x87_net,
+                    rust_keeps.contains(&pc) as u8,
+                    rust_ret.get(&pc).map_or("-".to_string(), |d| d.to_string()),
+                    s.x87_low,
+                    s.x87_ret_depth().map_or("-".to_string(), |d| d.to_string())
+                );
+            }
+            let proven: HashMap<u32, usize> = facts
+                .funcs
+                .iter()
+                .filter_map(|(&pc, f)| Some((pc, f.sum.x87_ret_depth()?)))
+                .collect();
+            let mut plan = String::from("pc\tinstrs\trefused\trefused_given\n");
+            for c in func::fpu_census(part, blocks, &proven) {
+                let _ = writeln!(
+                    plan,
+                    "{:x}\t{}\t{}\t{}",
+                    c.entry,
+                    c.instrs,
+                    c.refused.unwrap_or("-"),
+                    c.refused_given.unwrap_or("-")
+                );
+            }
+            std::fs::write(format!("{dir}/x87plan.tsv"), plan)?;
+        }
         // With the code that wasn't seen taken to read whatever it gets back, and taken to
         // read nothing.
         let all = told.return_flags(&facts, false);
         let ours = told.return_flags(&facts, true);
+        let (regs_all, ptr_all) = told.return_regs(&facts, false);
+        let (regs_ours, ptr_ours) = told.return_regs(&facts, true);
+        // What the callees reached through pointers were taken to do with the registers.
+        let pointer_regs = match pointers {
+            Pointers::Unknown => facts::POINTER_REGS_UNKNOWN,
+            Pointers::Closed => facts.funcs.iter().filter(|&(&pc, _)| told.open(pc)).fold(
+                facts::pointer_regs_outside(opt.abi_results),
+                |m, (_, f)| {
+                    [
+                        m[0] | f.sum.live & !f.sum.live_exposed,
+                        m[1] | f.sum.live_side,
+                        m[2] | !f.sum.must_write,
+                        m[3] | f.sum.live_exposed,
+                        m[4] | f.sum.ret_wild,
+                    ]
+                },
+            ),
+        };
         if name == RULE.0 {
             let ff = FlagFacts::of(&told, &facts);
             for &pc in ff.funcs.keys() {
@@ -610,7 +780,7 @@ pub(super) fn dump(
                 "{name}\t{pc:x}\t{:x}\t{}\t{}\t{}\t{cleanup}\t{:x}\t{:x}\t{:x}\t{:x}\t{}\t{w}\t{wt}\t\
                  {root}\t{root_at}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\
                  {}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{}\t{fw}\t{fwt}\t\
-                 {froot}\t{froot_at}\t{}\t{}\t{:x}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{}\t{}",
+                 {froot}\t{froot_at}\t{}\t{}\t{:x}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}",
                 whole(pc),
                 f.split as u8,
                 instrs.get(&pc).copied().unwrap_or(0),
@@ -663,11 +833,53 @@ pub(super) fn dump(
                 c.rets_own,
                 c.rets_elsewhere,
                 f.returns_placed() as u8,
+                c.ret_slot_stores,
+            );
+            let l = &f.live;
+            let args_why = why_cols(l.args_why);
+            let list = |v: &mut dyn Iterator<Item = String>| match v.collect::<Vec<_>>() {
+                v if v.is_empty() => "-".to_string(),
+                v => v.join(","),
+            };
+            let _ = writeln!(
+                live,
+                "{name}\t{pc:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t\
+                 {:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t\
+                 {}\t{}",
+                s.live,
+                l.regs,
+                l.exposed,
+                s.live_side,
+                s.must_write,
+                l.survive,
+                s.args,
+                l.args,
+                l.args_loaded,
+                l.args_dirty,
+                l.args_stored,
+                l.args_indexed as u8,
+                l.escaped,
+                list(&mut l.escaped_at.iter().map(|d| d.to_string())),
+                l.escaped_wild as u8,
+                l.fs_stores,
+                list(&mut l.frame.ranges().iter().map(|(a, b)| format!("{a}:{b}"))),
+                l.known,
+                s.ret_wild,
+                regs_all[&pc],
+                regs_ours[&pc],
+                pointer_regs[0],
+                pointer_regs[1],
+                pointer_regs[2],
+                ptr_all,
+                ptr_ours,
+                args_why.0,
+                args_why.1,
             );
             for x in &f.sites {
                 let _ = writeln!(
                     sites,
-                    "{name}\t{pc:x}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{}\t{}",
+                    "{name}\t{pc:x}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{}\t{}\t\
+                     {:x}\t{:x}\t{:x}\t{}\t{:x}\t{:x}",
                     x.at,
                     match x.kind {
                         SiteKind::Call => "call",
@@ -685,17 +897,65 @@ pub(super) fn dump(
                     windows.get(&x.at).copied().unwrap_or("-"),
                     // The lowered function the target is the entry or a block of.
                     hex(x.target.and_then(|t| facts.func_of(t))),
+                    x.regs_after[0],
+                    x.regs_after[1],
+                    x.regs_after[2],
+                    x.esp.map_or("-".to_string(), |d| d.to_string()),
+                    x.reread,
+                    x.pushed,
                 );
             }
         }
     }
     std::fs::write(format!("{dir}/funcs.tsv"), funcs)?;
     std::fs::write(format!("{dir}/sites.tsv"), sites)?;
+    std::fs::write(format!("{dir}/live.tsv"), live)?;
+    std::fs::write(format!("{dir}/x87.tsv"), x87)?;
     std::fs::write(format!("{dir}/module.tsv"), module)?;
     std::fs::write(format!("{dir}/rustcalls.tsv"), &told.rustcalls)?;
     std::fs::write(format!("{dir}/chunks.tsv"), chunks)?;
     std::fs::write(format!("{dir}/chunk_exits.tsv"), chunk_exits)?;
     std::fs::write(format!("{dir}/flags.tsv"), rule)?;
+
+    if std::env::var_os("TC_IR_FACTS_UNSET").is_some() {
+        let opt = Options {
+            mode: Mode::Private,
+            unset: true,
+            ..RULE.1
+        };
+        let (facts, _, _) = told.analyze(ir, opt, Pointers::Closed);
+        let mut out = String::from("func\tblock\top\tat\tsize\tclass\tblock_esp\tblock_ebp\n");
+        let off = |d: Option<i32>| d.map_or("-".to_string(), |d| d.to_string());
+        for r in &ir.regions {
+            let Some(f) = facts.funcs.get(&r.pc) else {
+                continue;
+            };
+            for u in &f.unset {
+                let b = r
+                    .blocks
+                    .iter()
+                    .position(|b| b.pc == u.block)
+                    .and_then(|bi| f.blocks.get(bi));
+                let class = match u.class {
+                    facts::Unset::Certain => "certain",
+                    facts::Unset::Maybe => "maybe",
+                    facts::Unset::Pointer => "pointer",
+                };
+                let _ = writeln!(
+                    out,
+                    "{:x}\t{:x}\t{}\t{}\t{}\t{class}\t{}\t{}",
+                    r.pc,
+                    u.block,
+                    u.op,
+                    u.at,
+                    u.size,
+                    off(b.and_then(|b| b.esp)),
+                    off(b.and_then(|b| b.ebp)),
+                );
+            }
+        }
+        std::fs::write(format!("{dir}/unset.tsv"), out)?;
+    }
 
     let refused: HashMap<u32, &str> = ir.unlowered.iter().map(|&(pc, w, _)| (pc, w)).collect();
     let mut out = String::from("entry\tfunc\tblocks\tin_image\tstatus\n");

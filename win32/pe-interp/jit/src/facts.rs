@@ -48,7 +48,10 @@
 //! registration), in eax, ecx or edx at a call to a callee that isn't known not to read it, or
 //! into an op the analysis doesn't follow (`Escape`). Arithmetic on a stack address that isn't
 //! an offset gives a value that may still be one (`Av::Stack`), unless it keeps at most eight
-//! bits of it (a comparison, a small mask: the flags of `add esp, 8`).
+//! bits of it (a comparison, a small mask: the flags of `add esp, 8`). After a callee that isn't
+//! shown to keep ebx, esi, edi or ebp, a frame address in one of them is taken both ways
+//! (`Av::Was`): an access through it is one of the slot it would address, and one through an
+//! unrelated pointer.
 //!
 //! **Incoming flags.** Per bit of the flags word a function was entered with (the five the IR
 //! models, `ARITH`, and the direction flag apart): whether the function may read it
@@ -69,6 +72,10 @@
 //! that entered at the primary entry: a continuation reads the same whichever way it was
 //! reached, and every block's sites count. A function's needs also cover the activations of
 //! other functions that may run its code after a dispatch (`Facts::shared`).
+//!
+//! **Flags a function is entered with** (`Facts::flags_in`) are the two together: the bits it
+//! may read, and the bits it may return with where something after the return reads them. A
+//! caller has to hand it those and no others.
 //!
 //! **Windows functions** are annotated, not analysed (`Outside`): a callee outside the regions
 //! reads the incoming flags it is said to and returns none of the arithmetic flags, so a
@@ -154,6 +161,11 @@ pub struct Options {
     /// them all. `analyze_closed` finds the masks that hold when every such callee is a
     /// function whose address is somewhere, or a Windows function.
     pub pointer: [u32; 3],
+    /// Whether flags go through a call or a tail call through a pointer. Off, `analyze_closed`
+    /// takes every such callee to read the direction flag only and to return no arithmetic
+    /// flag, whatever the functions whose address is somewhere do: the calling form doesn't
+    /// hand them any.
+    pub pointer_flags: bool,
     /// A divide error's handler sees the flags in its context record, so a divide error counts
     /// as a way out that shows them (`flags_side`). Off: it doesn't count; the flags a divide
     /// error's handler is shown are then whatever they are.
@@ -163,6 +175,37 @@ pub struct Options {
     /// reads every flag, as a jump through a pointer anywhere else does (its target needn't
     /// be a function).
     pub pointer_tails: bool,
+    /// What a callee reached through a pointer is taken to do with the registers it is
+    /// entered with: those it may use, those it may show at a way out that says nothing,
+    /// those it may return with as they were, those it may leave where another callee or a
+    /// pointer can read them, and those it may return with a value out of memory (as
+    /// `Summary::live` without `live_exposed`, `live_side`, not `must_write`, `live_exposed`,
+    /// `ret_wild`). It is taken to take any number of stack arguments.
+    /// `POINTER_REGS_UNKNOWN`: it may use and return with any. `analyze_closed` finds the
+    /// masks as it finds `pointer`.
+    pub pointer_regs: [u8; 5],
+    /// A Windows function, and a callee outside the regions that is reached through a
+    /// pointer, returns with eax, ecx and edx its own: what the caller had in them doesn't
+    /// come back (as it is said to return none of the arithmetic flags). Off: nothing is said
+    /// of what such a callee leaves in a register, and a read of eax after it counts as a
+    /// read of what eax held before the call.
+    pub abi_results: bool,
+    /// The unset-locals diagnostic (`FuncFacts::unset`; private frame only). Off, it costs
+    /// nothing and the facts are the same.
+    pub unset: bool,
+}
+
+/// `Options::pointer_regs` when nothing is known of the callees reached through pointers.
+pub const POINTER_REGS_UNKNOWN: [u8; 5] = [0xff, 0xff, 0xff, 0, 0xff];
+/// What a callee outside the regions that is reached through a pointer is taken to do
+/// (another image's function, a Windows function): it uses eax, ecx and edx at most, and
+/// returns with them its own under `Options::abi_results`.
+pub const fn pointer_regs_outside(abi_results: bool) -> [u8; 5] {
+    if abi_results {
+        [SCRATCH, 0, !SCRATCH, 0, 0]
+    } else {
+        [SCRATCH, 0, 0xff, 0, SCRATCH]
+    }
 }
 
 /// `Options::pointer` when nothing is known of the callees reached through pointers.
@@ -286,6 +329,11 @@ pub enum Av {
     /// Not known, and maybe a stack address (esp after a callee with no cleanup, a frame
     /// address plus an index, one of two frame addresses).
     Stack(Why),
+    /// ebx, esi, edi or ebp after a callee that isn't shown to keep it, when it was the entry
+    /// esp plus this before the call: the same still if the callee kept it, as the code after
+    /// the call takes it to, and anything else if it didn't. An access through it is one of
+    /// that slot or one through some other pointer.
+    Was(i32, Why),
 }
 
 impl PartialEq for Av {
@@ -295,6 +343,7 @@ impl PartialEq for Av {
             (Av::Entry(a, x), Av::Entry(b, y)) => a == b && x == y,
             (Av::Const(a), Av::Const(b)) => a == b,
             (Av::Unknown(_), Av::Unknown(_)) | (Av::Stack(_), Av::Stack(_)) => true,
+            (Av::Was(x, _), Av::Was(y, _)) => x == y,
             _ => false,
         }
     }
@@ -309,14 +358,22 @@ impl Av {
         }
     }
 
+    /// The offset of what is a frame address if a callee kept its register (`Av::Was`).
+    fn was(self) -> Option<i32> {
+        match self {
+            Av::Was(d, _) => Some(d),
+            _ => None,
+        }
+    }
+
     /// A stack address, or maybe one.
     fn stacky(self) -> bool {
-        self.frame().is_some() || matches!(self, Av::Stack(_))
+        self.frame().is_some() || matches!(self, Av::Stack(_) | Av::Was(..))
     }
 
     fn why(self) -> Option<Why> {
         match self {
-            Av::Unknown(w) | Av::Stack(w) => Some(w),
+            Av::Unknown(w) | Av::Stack(w) | Av::Was(_, w) => Some(w),
             _ => None,
         }
     }
@@ -334,6 +391,13 @@ impl Av {
     fn join(self, o: Av) -> Av {
         if self == o {
             return self;
+        }
+        // The frame address on one path, and it if a callee kept it on the other.
+        match (self, o) {
+            (Av::Was(d, w), e) | (e, Av::Was(d, w)) if e.frame() == Some(d) => {
+                return Av::Was(d, w);
+            }
+            _ => {}
         }
         let why = self.why().or(o.why()).unwrap_or(Why::Disagree);
         if self.stacky() || o.stacky() {
@@ -376,6 +440,11 @@ pub struct Summary {
     /// rest are kept by copies and constant arithmetic, here and in the callees they pass
     /// through. A consumer that checks the private-frame rule at run time compares these.
     pub guarded: u8,
+    /// Registers (not esp) a normal return may leave a stack address in, or what may be one
+    /// (`__SEH_prolog` sets up its caller's ebp): the caller's accesses through it are of its
+    /// frame, where isn't known. A callee nothing is known of is taken to hand none back in a
+    /// register but one it was given.
+    pub ret_stack: u8,
     /// Registers that hold another value than their entry value at some block boundary, call
     /// or exit of the function (or of a callee), kept or not. The IR has no register writes
     /// inside a block, so a register changed and put back within one block isn't in here.
@@ -392,18 +461,209 @@ pub struct Summary {
     pub flags_side: u32,
     /// Those a normal return may still have.
     pub flags_pass: u32,
+    /// Registers whose entry value the function may use on some path (compute with, store
+    /// where it is read again or where a callee or a pointer may read it, hand to a callee
+    /// that uses it, return in another register): live at its entry. A value put in the frame
+    /// and never read again isn't used (private frame); with a strict frame every store is a
+    /// use.
+    pub live: u8,
+    /// Of `live`: `LiveFacts::known`.
+    pub live_known: u8,
+    /// Of `live`: those the function doesn't use, but leaves where a callee or a pointer may
+    /// read them without being shown to (`LiveFacts::exposed`, without `LiveFacts::regs`).
+    pub live_exposed: u8,
+    /// Registers whose entry value a way out that says nothing may show (a trap, a gap, a
+    /// guard, an unwind, a divide error's handler), here or in a callee.
+    pub live_side: u8,
+    /// Registers that at every normal return hold something else than a copy of what the
+    /// function was entered with in them: no path hands the register on untouched, restores
+    /// it from where it was saved, or returns with a value read from memory or a helper that
+    /// could be it. (`kept`: the entry value always comes back. Neither: on some paths.) A
+    /// callee may still compute the same value again from a register in `live`.
+    pub must_write: u8,
+    /// Registers a normal return may leave with a value out of memory or a helper's state
+    /// that the analysis doesn't follow (a `pop` with a strict frame, a load through a
+    /// pointer): it may be anything the function was entered with, so not in `must_write`.
+    pub ret_wild: u8,
+    /// The argument words the function may use before it stores to them: bit `i - 1` for the
+    /// word at `4 * i` from the entry esp, the top bit for an unknown number (a word beyond
+    /// the 31st, an access at an unknown offset, an argument's address taken).
+    pub args: u32,
+    /// Why the function, with its callees, may return with another x87 control word than it
+    /// was entered with (`X87_OWN` ..); 0: it never does.
+    pub x87_cw: u8,
+    /// Why the x87 stack's depth at its returns isn't known from the depth at its entry; 0: it
+    /// is `x87_net` more at every return (in the model: no push on a full stack, no pop off
+    /// an empty one); `X87_NONE`: it has no return.
+    pub x87_st: u8,
+    pub x87_net: i8,
+    /// The lowest x87 stack slot the function, with its callees, reads, writes or pops where
+    /// the depth is known, as a count from the depth at its entry: 0 when it touches nothing
+    /// its caller left on the stack, -1 for the caller's st(0) (`_ftol`'s shape), ..
+    pub x87_low: i8,
+}
+
+/// Why a function may return with another x87 control word than it was entered with
+/// (`Summary::x87_cw`), or with an x87 stack depth that isn't a known count from the one it
+/// was entered with (`Summary::x87_st`). An instruction of its own: one that sets the control
+/// word and doesn't put it back in the same block (fldcw, fninit, fnstenv, fldenv, fnsave,
+/// frstor, fxrstor), or the top (fninit, fdecstp, the images).
+pub const X87_OWN: u8 = 1;
+/// A divide: its error's handler may go on with a changed context.
+pub const X87_DIV: u8 = 2;
+/// A Windows function that isn't said to keep it (`OUT_X87_KEEPS`, `OUT_ST_SAME` ..).
+pub const X87_WINDOWS: u8 = 4;
+/// A callee or a jump through a pointer.
+pub const X87_POINTER: u8 = 8;
+/// Code the regions don't hold (a callee, an instruction the interpreter runs), or a way out
+/// that says nothing.
+pub const X87_UNKNOWN: u8 = 16;
+/// The stack only: paths to a block or to the returns disagree.
+pub const X87_PATHS: u8 = 32;
+/// A way out of the lowered code that says nothing (a gap, a guard, a trap that is no
+/// breakpoint): the interpreter goes on from there for the function, and where that returns
+/// the caller carries on. It is charged where the function leaves: a block that is only
+/// entered from outside the region afterwards adds nothing of its own.
+pub const X87_SIDE: u8 = 64;
+/// The reasons under which the depth is still counted, the callee, the handler or what runs
+/// after a way out taken to leave the stack as the lowered code's returns do: with nothing but
+/// these, `Summary::x87_net` is the count if they do.
+pub const X87_SOFT: u8 = X87_DIV | X87_WINDOWS | X87_SIDE;
+
+/// In the word `Outside` gives for a Windows function, above the flags it reads: it keeps the
+/// x87 control word, and what it does to the x87 stack's depth (one of the three, or it isn't
+/// known): nothing, one more (a floating-point result), one less (`_ftol`, `_CIpow`).
+pub const OUT_X87_KEEPS: u32 = 1 << 24;
+pub const OUT_ST_SAME: u32 = 1 << 25;
+pub const OUT_ST_PUSH: u32 = 1 << 26;
+pub const OUT_ST_POP: u32 = 1 << 27;
+/// With one of the three: the function takes one or two operands on the x87 stack (the
+/// compiler's `_CI` helpers, `_ftol`); neither: none.
+pub const OUT_ST_TAKES_1: u32 = 1 << 28;
+pub const OUT_ST_TAKES_2: u32 = 1 << 29;
+
+/// No path gets there: after a callee that doesn't return (in a cycle of callers: not yet).
+/// Joins leave it out. As `Summary::x87_st`: the function has no return.
+pub const X87_NONE: u8 = 128;
+
+/// An x87 stack depth, as a count from the function's entry, and why it isn't known.
+type Depth = (i16, u8);
+
+fn depth(d: i16, why: u8) -> Depth {
+    if why & X87_NONE != 0 {
+        (0, X87_NONE)
+    } else if why & !X87_SOFT != 0 {
+        (0, why)
+    } else {
+        (d.clamp(-64, 64), why)
+    }
+}
+
+fn depth_join(a: Depth, b: Depth) -> Depth {
+    if a.1 == X87_NONE {
+        return b;
+    }
+    if b.1 == X87_NONE {
+        return a;
+    }
+    let why = a.1 | b.1;
+    let apart = a.0 != b.0 && why & !X87_SOFT == 0;
+    depth(a.0, why | if apart { X87_PATHS } else { 0 })
+}
+
+/// The lowest slot touched so far (`Summary::x87_low`) with `n` slots from the top used at the
+/// depth `at`; unchanged where the depth isn't known.
+fn x87_low(low: i16, at: Depth, n: i16) -> i16 {
+    if at.1 & !X87_SOFT == 0 {
+        low.min(at.0 - n).max(-64)
+    } else {
+        low
+    }
+}
+
+/// The x87 stack slots, from the top, an op reads, writes or pops.
+fn x87_takes(x: &X87) -> i16 {
+    let src = |s: &FSrc| match s {
+        FSrc::St(i) => *i as i16 + 1,
+        _ => 0,
+    };
+    match x {
+        X87::PushF32(_)
+        | X87::PushF64(..)
+        | X87::LoadF64(_)
+        | X87::PushI32(_)
+        | X87::PushI64(..)
+        | X87::PushF80(..) => 0,
+        X87::PushSt(i) | X87::SetSt(i) | X87::Xch(i) | X87::Comi(i) | X87::Cmov(_, i) => {
+            *i as i16 + 1
+        }
+        X87::Arith(_, d, s) => (*d as i16 + 1).max(src(s)),
+        X87::Com(s) => src(s).max(1),
+        X87::Patan | X87::Prem(_) | X87::Rt(X87Rt::Scale | X87Rt::Yl2x | X87Rt::Yl2xp1) => 2,
+        X87::Pop
+        | X87::StoreF64(_)
+        | X87::St0F32
+        | X87::St0Lo
+        | X87::St0Hi
+        | X87::St0I16
+        | X87::St0I32
+        | X87::St0I64Lo
+        | X87::St0I64Hi
+        | X87::Un(_)
+        | X87::Xam
+        | X87::Rt(X87Rt::F2xm1) => 1,
+    }
+}
+
+/// The control word and the depth after a Windows function with the word `said`.
+fn x87_said(said: u32, at: Depth) -> (u8, Depth) {
+    let cw = if said & OUT_X87_KEEPS != 0 {
+        0
+    } else {
+        X87_WINDOWS
+    };
+    let st = match said & (OUT_ST_SAME | OUT_ST_PUSH | OUT_ST_POP) {
+        OUT_ST_SAME => depth(at.0, at.1),
+        OUT_ST_PUSH => depth(at.0 + 1, at.1),
+        OUT_ST_POP => depth(at.0 - 1, at.1),
+        _ => depth(at.0, at.1 | X87_WINDOWS),
+    };
+    (cw, st)
 }
 
 impl Summary {
+    /// The x87 stack's depth at every return of the function when it is entered with an
+    /// empty stack, in the terms of Rust mode's static plan (tc `func::ret_depths`): 0, or 1
+    /// for a result left on the stack. None where the depth isn't known (`x87_st`), and for
+    /// a function that touches what its caller left on the stack (`x87_low`: it reads or
+    /// pops it; no plan of that kind fits it). With a depth, a caller's own values on the
+    /// stack are as they were after the call.
+    pub fn x87_ret_depth(&self) -> Option<usize> {
+        (self.x87_st == 0 && self.x87_net >= 0 && self.x87_low == 0)
+            .then_some(self.x87_net as usize)
+    }
+
     const NO_RETURN: Summary = Summary {
         cleanup: Cleanup::NoReturn,
         kept: ALL,
         guarded: 0,
+        ret_stack: 0,
         may_write: 0,
         reads: 0,
         flags_read: 0,
         flags_side: 0,
         flags_pass: 0,
+        live: 0,
+        live_known: 0,
+        live_exposed: 0,
+        live_side: 0,
+        must_write: ALL,
+        ret_wild: 0,
+        args: 0,
+        x87_cw: 0,
+        x87_st: X87_NONE,
+        x87_net: 0,
+        x87_low: 0,
     };
 
     fn unknown(why: Why) -> Summary {
@@ -411,11 +671,23 @@ impl Summary {
             cleanup: Cleanup::Unknown(why),
             kept: 0,
             guarded: 0,
+            ret_stack: 0,
             may_write: ALL,
             reads: ALL,
             flags_read: FLAGS_IN,
             flags_side: 0,
             flags_pass: 0,
+            live: ALL,
+            live_known: 0,
+            live_exposed: 0,
+            live_side: ALL,
+            must_write: 0,
+            ret_wild: ALL,
+            args: 1 << 31,
+            x87_cw: X87_UNKNOWN,
+            x87_st: X87_UNKNOWN,
+            x87_net: 0,
+            x87_low: 0,
         }
     }
 
@@ -429,15 +701,33 @@ impl Summary {
             (_, Cleanup::Unknown(w)) | (Cleanup::Unknown(w), _) => Cleanup::Unknown(w),
         };
         let kept = self.kept & o.kept;
+        // One that doesn't return yet says nothing of the depth.
+        let st = depth_join(
+            (self.x87_net as i16, self.x87_st),
+            (o.x87_net as i16, o.x87_st),
+        );
         Summary {
+            x87_cw: self.x87_cw | o.x87_cw,
+            x87_st: st.1,
+            x87_net: st.0 as i8,
+            x87_low: self.x87_low.min(o.x87_low),
             cleanup,
             kept,
             guarded: (self.guarded | o.guarded) & (kept | 1 << ESP),
+            ret_stack: self.ret_stack | o.ret_stack,
             may_write: self.may_write | o.may_write,
             reads: self.reads | o.reads,
             flags_read: self.flags_read | o.flags_read,
             flags_side: self.flags_side | o.flags_side,
             flags_pass: self.flags_pass | o.flags_pass,
+            live: self.live | o.live,
+            live_known: self.live_known | o.live_known,
+            live_exposed: (self.live_exposed | o.live_exposed)
+                & !((self.live & !self.live_exposed) | (o.live & !o.live_exposed)),
+            live_side: self.live_side | o.live_side,
+            must_write: self.must_write & o.must_write,
+            ret_wild: self.ret_wild | o.ret_wild,
+            args: self.args | o.args,
         }
     }
 
@@ -533,6 +823,9 @@ pub struct Counts {
     /// (the rest: esp isn't known there).
     pub rets_own: u32,
     pub rets_elsewhere: u32,
+    /// Stores at a known offset that write a byte of the word at the entry esp (the return
+    /// address's slot), and calls that push their return address over it, on reached paths.
+    pub ret_slot_stores: u32,
     /// Ways out that say nothing, on reached paths: traps, translation gaps, self-modified code
     /// guards, a jump table's arm for an address not in it, other (unwind, entry), polls.
     pub side_trap: u32,
@@ -601,6 +894,21 @@ pub struct Site {
     /// The callee is annotated, not analysed (a Windows function): the incoming flags it is
     /// said to read. It is said to return none of the arithmetic flags.
     pub outside: Option<u32>,
+    /// A call: the registers whose value after the callee returned the continuation may use
+    /// (or return in another register), may show a way out that says nothing, and may still
+    /// have in the same register at a normal return of the function. With no continuation:
+    /// every register used.
+    pub regs_after: [u8; 3],
+    /// esp at the call or jump, as an offset from the function's entry esp.
+    pub esp: Option<i32>,
+    /// A call: the callee's argument words (`Bytes::args`) the continuation may read again
+    /// before it stores to them (private frame; every word with esp unknown or no
+    /// continuation).
+    pub reread: u32,
+    /// A call, private frame: the callee's argument words (`Bytes::args`) that the call's own
+    /// block stored as one 4-byte value each and nothing may have written into since (a
+    /// `push`, a `mov [esp+n], x`).
+    pub pushed: u32,
 }
 
 impl Site {
@@ -639,17 +947,115 @@ pub struct FuncFacts {
     /// A chunk of a split function: the sibling chunks' blocks it leaves for (a jump there, a
     /// call that comes back there).
     pub siblings: BTreeSet<u32>,
+    /// The registers and the stack the function is entered with: what it uses of them.
+    pub live: LiveFacts,
+    /// The unset-locals diagnostic (`Options::unset`), by block and op.
+    pub unset: Vec<UnsetLoad>,
+}
+
+/// A load of bytes of the function's own frame (below its entry esp) that it may use before it
+/// stored them. A diagnostic: nothing rests on it. With a private frame only: a callee writes
+/// none of its caller's frame but through an address it can get at, and what a callee left
+/// below the caller's esp is no store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsetLoad {
+    /// The block (its guest address) and the op in it.
+    pub block: u32,
+    pub op: u32,
+    /// The offset from the entry esp, and the bytes loaded.
+    pub at: i32,
+    pub size: u8,
+    pub class: Unset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unset {
+    /// No path from the entry stores to the bytes, and no address at or below them goes
+    /// anywhere a callee or a pointer can take it from.
+    Certain,
+    /// Some path stores to them (or may, at an offset that isn't known), and one doesn't.
+    Maybe,
+    /// No path of the function stores to them, but an address at or below them is passed
+    /// out: what gets it may have.
+    Pointer,
+}
+
+/// What a function uses of the registers and the stack it is entered with, from the backward
+/// pass over its blocks. As the flags facts, these hold whatever the cleanup is: each way out
+/// accounts for itself, and one nothing is known of uses everything.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveFacts {
+    /// Registers whose entry value the function may use: itself, by a callee that uses the
+    /// register or the argument word it is in, by returning it in another register.
+    pub regs: u8,
+    /// Registers whose entry value is in stack bytes that a callee or a pointer may read
+    /// without being shown to: put in the frame (a `push ecx` that makes room for a local)
+    /// and still there when the frame's address is somewhere, or at a call whose callee takes
+    /// an unknown number of arguments. `Summary::live` is `regs` and these.
+    pub exposed: u8,
+    /// Of `regs`: those its own instructions use, or those of the lowered functions it calls
+    /// or jumps to directly; not what a callee nothing is known of is taken to use. For a
+    /// label of the function's calling convention, not for anything to rest on.
+    pub known: u8,
+    /// `Summary::live_side`.
+    pub side: u8,
+    /// Registers whose entry value may still be in them at a normal return: never written,
+    /// put back, handed on by a callee. `Summary::must_write` is neither these nor `ret_wild`.
+    pub survive: u8,
+    /// The argument words used before the function stores to them (`Bytes::args`; without
+    /// what makes `Summary::args` unknown).
+    pub args: u32,
+    /// Argument words loaded at a known offset; of those, the ones a load of which comes after
+    /// a write that may have gone anywhere (a store through a pointer or at an unknown stack
+    /// offset, a callee, a string op); the ones the function stores to at a known offset.
+    pub args_loaded: u32,
+    pub args_dirty: u32,
+    pub args_stored: u32,
+    /// An access to the arguments at an unknown offset (a variable index into them; a load
+    /// at an offset from esp after a callee whose cleanup isn't known, or through a register a
+    /// callee handed a stack address back in), and why the first one's offset isn't known.
+    pub args_indexed: bool,
+    pub args_why: Option<Why>,
+    /// The parts of the stack an address of which goes somewhere it can be taken from
+    /// (stored, passed to a callee, computed with): 1 the function's own frame, 2 the
+    /// arguments (and the return address).
+    pub escaped: u8,
+    /// The offsets from the entry esp of the stack addresses that go somewhere, where known;
+    /// whether one's isn't.
+    pub escaped_at: BTreeSet<i32>,
+    pub escaped_wild: bool,
+    /// Stores through the FS segment, in reached blocks: the function links or unlinks an
+    /// exception handler (`mov fs:[0], esp`).
+    pub fs_stores: u32,
+    /// `Summary::ret_wild`.
+    pub ret_wild: u8,
+    /// Bytes of its own frame (below the entry esp) the function may use before it stored
+    /// them: by its own loads, or by a callee whose argument count isn't known.
+    pub frame: Bytes,
 }
 
 impl FuncFacts {
-    /// Every `ret` of the function pops the word at its entry esp: the return address it was
-    /// entered with, unless the function stored there. False when esp isn't known at one of
-    /// them, when a block is entered by dispatch only (nothing is known there), and for a
+    /// Every `ret` of the function pops the word at its entry esp, and no store of the
+    /// function is shown to hit that word: none at a known offset to any byte of it (a push
+    /// after the address was popped is one), no call that pushes its return address there. So
+    /// each `ret` goes to the return address the function was entered with. Only a store that
+    /// provably hits the word clears this: overwriting a return address is a rare trick, and
+    /// ordinary code doesn't lose the fact for what a store might do. Taken to miss the word,
+    /// with a private frame or without: a store through a pointer that is no stack address, a
+    /// store at a stack address of unknown offset (an indexed store into a local array or the
+    /// arguments), and a callee, also one handed an address in the frame. Where one of those
+    /// does hit it, the caller's test of the address returned to keeps control right; only
+    /// the flags facts could be stale. False when esp isn't known at one of the
+    /// `ret`s, when a block is entered by dispatch only (nothing is known there), and for a
     /// chunk of a split function. Every other fact about "the function's returns" takes a
     /// `ret` whose esp isn't known to be one.
     pub fn returns_placed(&self) -> bool {
         let c = &self.counts;
-        !self.split && c.unreached == 0 && c.rets_elsewhere == 0 && c.rets_own == c.rets
+        !self.split
+            && c.unreached == 0
+            && c.rets_elsewhere == 0
+            && c.rets_own == c.rets
+            && c.ret_slot_stores == 0
     }
 
     /// Why the cleanup is unknown.
@@ -680,6 +1086,18 @@ impl Facts {
             true => Some(t),
             false => self.owner.get(&t).copied(),
         }
+    }
+
+    /// The bits of the flags word (of `FLAGS_IN`) function `pc` has to be entered with: those
+    /// it, a callee or the target of a tail call may read before overwriting them, and those it
+    /// may return with that `need` (`return_flags` of these facts) says are read after a
+    /// return of it. Every bit for a function without facts. What a trap's context would show
+    /// (`Summary::flags_side`) isn't in it.
+    pub fn flags_in(&self, need: &ReturnFlags, pc: u32) -> u32 {
+        let after = need.need.get(&pc).map_or(FLAGS_IN, |n| n.0);
+        self.funcs
+            .get(&pc)
+            .map_or(FLAGS_IN, |f| f.sum.flags_read | f.sum.flags_pass & after)
     }
 
     /// The reason at the end of a chain of callees: the callee's own reason while the reason is
@@ -730,6 +1148,372 @@ impl Facts {
 /// The frame as the private-frame variant knows it: 4-byte slots by entry-relative offset.
 type Mem = Vec<(i32, Av)>;
 
+/// Byte ranges of the stack by their offset from the function's entry esp (0: the return
+/// address, 4: the first argument word, below 0: the function's own frame). Sorted, apart;
+/// `i32::MIN` and `i32::MAX` stand for "all below" and "all above".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bytes(Vec<(i32, i32)>);
+
+impl Bytes {
+    pub fn ranges(&self) -> &[(i32, i32)] {
+        &self.0
+    }
+
+    fn add(&mut self, lo: i32, hi: i32) {
+        if lo >= hi {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.0.len() + 1);
+        let (mut lo, mut hi) = (lo, hi);
+        let mut placed = false;
+        for &(a, b) in &self.0 {
+            if b < lo {
+                out.push((a, b));
+            } else if hi < a {
+                if !placed {
+                    out.push((lo, hi));
+                    placed = true;
+                }
+                out.push((a, b));
+            } else {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        if !placed {
+            out.push((lo, hi));
+        }
+        self.0 = out;
+    }
+
+    fn cut(&mut self, lo: i32, hi: i32) {
+        if lo >= hi || !self.meets(lo, hi) {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.0.len() + 1);
+        for &(a, b) in &self.0 {
+            if b <= lo || hi <= a {
+                out.push((a, b));
+                continue;
+            }
+            if a < lo {
+                out.push((a, lo));
+            }
+            if hi < b {
+                out.push((hi, b));
+            }
+        }
+        self.0 = out;
+    }
+
+    pub fn meets(&self, lo: i32, hi: i32) -> bool {
+        self.0.iter().any(|&(a, b)| a < hi && lo < b)
+    }
+
+    /// Every byte of `[lo, hi)` is in the ranges.
+    fn covers(&self, lo: i32, hi: i32) -> bool {
+        self.0.iter().any(|&(a, b)| a <= lo && hi <= b)
+    }
+
+    /// Keeps the bytes that are in `o` too; whether `self` shrank.
+    fn meet(&mut self, o: &Bytes) -> bool {
+        let mut out = Vec::new();
+        for &(a, b) in &self.0 {
+            for &(c, d) in &o.0 {
+                let (lo, hi) = (a.max(c), b.min(d));
+                if lo < hi {
+                    out.push((lo, hi));
+                }
+            }
+        }
+        let changed = out != self.0;
+        self.0 = out;
+        changed
+    }
+
+    /// Whether `self` grew.
+    fn join(&mut self, o: &Bytes) -> bool {
+        let was = self.0.clone();
+        for &(a, b) in &o.0 {
+            self.add(a, b);
+        }
+        self.0 != was
+    }
+
+    /// The argument words in the ranges: bit `i - 1` for the word at offset `4 * i`, the top
+    /// bit for any beyond the 31st.
+    pub fn args(&self) -> u32 {
+        arg_words_of(&self.0)
+    }
+}
+
+fn arg_words_of(ranges: &[(i32, i32)]) -> u32 {
+    let mut m = 0u32;
+    for &(a, b) in ranges {
+        let (a, b) = (a.max(4), b);
+        if a >= b {
+            continue;
+        }
+        if b > 4 * 32 {
+            m |= 1 << 31;
+        }
+        let (first, last) = (a / 4, ((b.min(4 * 32) - 1) / 4).min(31));
+        for i in first..=last {
+            m |= 1 << (i - 1);
+        }
+    }
+    m
+}
+
+/// The argument words a range of bytes touches (`Bytes::args`).
+fn arg_words(lo: i32, hi: i32) -> u32 {
+    arg_words_of(&[(lo, hi)])
+}
+
+/// Where a value is when a block is entered: a register, or the four bytes of the stack at an
+/// offset from the function's entry esp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loc {
+    Reg(u8),
+    Mem(i32),
+}
+
+/// Registers and stack bytes whose contents (at a block's entry, at the function's entry) are
+/// used later.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Live {
+    pub regs: u8,
+    pub mem: Bytes,
+}
+
+impl Live {
+    fn loc(&mut self, l: Option<Loc>) {
+        match l {
+            Some(Loc::Reg(k)) => self.regs |= 1 << k,
+            Some(Loc::Mem(d)) => self.mem.add(d, d.saturating_add(4)),
+            None => {}
+        }
+    }
+
+    fn join(&mut self, o: &Live) -> bool {
+        let regs = self.regs | o.regs;
+        let changed = regs != self.regs;
+        self.regs = regs;
+        self.mem.join(&o.mem) | changed
+    }
+}
+
+/// The questions the backward pass answers per block: the contents used (`READ`), those a way
+/// out that says nothing shows a handler (`SIDE`), those in stack bytes that may be read
+/// without that being shown (`SEEN`: by a callee with an unknown number of arguments, through
+/// a pointer when the frame's address is somewhere, by a load at a stack offset that isn't
+/// known), and per register those a normal return of the function may leave in it
+/// (`PASS + k`).
+const READ: usize = 0;
+const SIDE: usize = 1;
+const SEEN: usize = 2;
+/// Of `READ`: by the function's own instructions and by the lowered functions it calls or
+/// jumps to directly, not by what a callee nothing is known of may do.
+const KNOWN: usize = 3;
+const PASS: usize = 4;
+const NQ: usize = PASS + 8;
+
+/// A stack range a block stored to before some point, and what it stored: a value that was
+/// somewhere at the block's entry (four bytes of it), or a computed one.
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    lo: i32,
+    hi: i32,
+    src: Option<Loc>,
+    /// Stored as one value and not written into since: a load of exactly these bytes gets it.
+    whole: bool,
+}
+
+/// What a block stored to its frame so far (private frame).
+#[derive(Clone, Debug, Default)]
+struct Stored(Vec<Cell>);
+
+impl Stored {
+    fn store(&mut self, lo: i32, hi: i32, src: Option<Loc>) {
+        let mut out = Vec::with_capacity(self.0.len() + 2);
+        for c in &self.0 {
+            if c.hi <= lo || hi <= c.lo {
+                out.push(*c);
+                continue;
+            }
+            if c.lo < lo {
+                out.push(Cell {
+                    hi: lo,
+                    whole: false,
+                    ..*c
+                });
+            }
+            if hi < c.hi {
+                out.push(Cell {
+                    lo: hi,
+                    whole: false,
+                    ..*c
+                });
+            }
+        }
+        out.push(Cell {
+            lo,
+            hi,
+            src,
+            whole: true,
+        });
+        self.0 = out;
+    }
+
+    /// A write that may have hit the frame anywhere: no stored value is known to be whole.
+    fn blur(&mut self) {
+        for c in &mut self.0 {
+            c.whole = false;
+        }
+    }
+
+    /// What a 4-byte load at `d` gets when it is one value: a stored one, or what was there at
+    /// the block's entry.
+    fn value(&self, d: i32) -> Option<Option<Loc>> {
+        let hi = d.saturating_add(4);
+        let mut over = self.0.iter().filter(|c| c.lo < hi && d < c.hi);
+        match (over.next(), over.next()) {
+            (None, _) => Some(Some(Loc::Mem(d))),
+            (Some(c), None) if c.whole && c.lo == d && c.hi == hi => Some(c.src),
+            _ => None,
+        }
+    }
+
+    /// The words stored whole so far, as argument words (`Bytes::args`) of a callee whose
+    /// entry esp is at `base`.
+    fn words(&self, base: i32) -> u32 {
+        let mut m = 0;
+        for c in self.0.iter().filter(|c| c.whole && c.hi - c.lo == 4) {
+            let off = c.lo as i64 - base as i64;
+            if off >= 4 && off % 4 == 0 && off / 4 <= 31 {
+                m |= 1 << (off / 4 - 1);
+            }
+        }
+        m
+    }
+
+    /// A read of `[lo, hi)` now, as a read of what was where at the block's entry.
+    fn read(&self, lo: i32, hi: i32, into: &mut Live) {
+        let mut rest = Bytes::default();
+        rest.add(lo, hi);
+        for c in self.0.iter().filter(|c| c.lo < hi && lo < c.hi) {
+            into.loc(c.src);
+            rest.cut(c.lo, c.hi);
+        }
+        into.mem.join(&rest);
+    }
+
+    /// What is live after this point (`after`), as of the block's entry.
+    fn before(&self, after: &Bytes, into: &mut Live) {
+        let mut rest = after.clone();
+        for c in &self.0 {
+            if rest.meets(c.lo, c.hi) {
+                into.loc(c.src);
+                rest.cut(c.lo, c.hi);
+            }
+        }
+        into.mem.join(&rest);
+    }
+}
+
+/// An in-region edge for the backward pass.
+#[derive(Clone, Debug)]
+struct FlowEdge {
+    to: usize,
+    /// The target's registers as of this block's entry.
+    regs: [Option<Loc>; 8],
+    stored: Stored,
+    /// A call's continuation: the registers the callee may return with as they were, and
+    /// those it may return with a value out of memory (`Summary::ret_wild`).
+    through: u8,
+    wild: u8,
+    /// A call's continuation, private frame: the stack below this offset was the callee's.
+    below: Option<i32>,
+}
+
+impl FlowEdge {
+    /// What is live at this block's entry for `after` being live at the edge's target.
+    fn before(&self, after: &Live, into: &mut Live) {
+        for k in (0..8).filter(|k| after.regs & self.through & (1 << k) != 0) {
+            into.loc(self.regs[k]);
+        }
+        match self.below {
+            Some(b) => {
+                let mut mem = after.mem.clone();
+                mem.cut(i32::MIN, b);
+                self.stored.before(&mem, into);
+            }
+            None => self.stored.before(&after.mem, into),
+        }
+    }
+}
+
+/// The stack below the entry esp (the function's own frame), and from it up (the return
+/// address and the arguments): the two parts an address of unknown offset is taken to stay in.
+const LOCALS: u8 = 1;
+const ARGS: u8 = 2;
+/// With one of the two, of esp after a callee whose cleanup isn't known: esp is in that part
+/// still, and so is what is stored through it (a push, an outgoing argument), but a load at an
+/// offset from it may be of an argument.
+const LOST: u8 = 4;
+/// With one of the two, of what was a stack address in ebx, esi, edi or ebp before a callee that
+/// isn't shown to keep it: a stack address in that part if the callee kept it, and some other
+/// pointer if not.
+const OTHER: u8 = 8;
+
+fn zone_bytes(zone: u8) -> (i32, i32) {
+    match zone {
+        LOCALS => (i32::MIN, 0),
+        ARGS => (0, i32::MAX),
+        _ => (i32::MIN, i32::MAX),
+    }
+}
+
+/// For the unset-locals diagnostic: the stack bytes some path here may have written, and those
+/// every path has. A callee is taken to write none of its caller's frame but through an
+/// address it can get at (private frame); a string op to go up from its address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Laid {
+    may: Bytes,
+    must: Bytes,
+}
+
+impl Laid {
+    fn write(&mut self, addr: Av, zone: u8, size: Option<i32>) {
+        match (addr.frame(), size) {
+            (Some(d), Some(n)) => {
+                let hi = d.saturating_add(n);
+                self.may.add(d, hi);
+                self.must.add(d, hi);
+            }
+            (Some(d), None) => self.may.add(d, i32::MAX),
+            (None, Some(n)) if addr.was().is_some() => {
+                let d = addr.was().unwrap_or(0);
+                self.may.add(d, d.saturating_add(n));
+            }
+            (None, _) if addr.stacky() => {
+                let (lo, hi) = zone_bytes(zone & (LOCALS | ARGS));
+                self.may.add(lo, hi);
+            }
+            // Any other pointer: `LiveFacts::escaped` says whether it can be the frame's.
+            (None, _) => {}
+        }
+    }
+
+    fn anywhere(&mut self) {
+        self.may.add(i32::MIN, i32::MAX);
+    }
+
+    fn join(&mut self, o: &Laid) -> bool {
+        self.may.join(&o.may) | self.must.meet(&o.must)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct State {
     regs: [Av; 8],
@@ -738,12 +1522,34 @@ struct State {
     /// The bits of the flags word that may still be the function's incoming ones.
     flags: u32,
     mem: Mem,
+    /// Something on a path here may have written memory at an address that isn't a known
+    /// offset in the frame (a store through a pointer, a callee).
+    dirty: bool,
+    /// Per register that is a stack address at an unknown offset: the part of the stack it is
+    /// in (`LOCALS`, `ARGS`; 0: either).
+    zone: [u8; 8],
+    /// The x87 stack's depth.
+    x87: Depth,
+    /// Empty unless `Options::unset`.
+    laid: Laid,
 }
 
 impl State {
     /// Keeps what both agree on; whether `self` changed.
     fn join(&mut self, o: &State) -> bool {
         let mut changed = self.via | o.via != self.via || self.flags | o.flags != self.flags;
+        changed |= o.dirty && !self.dirty;
+        self.dirty |= o.dirty;
+        let st = depth_join(self.x87, o.x87);
+        changed |= st != self.x87;
+        self.x87 = st;
+        changed |= self.laid.join(&o.laid);
+        for (a, b) in self.zone.iter_mut().zip(&o.zone) {
+            // Both parts, once one path doesn't say.
+            let z = if *a == 0 || *b == 0 { 0 } else { *a | *b };
+            changed |= z != *a;
+            *a = z;
+        }
         self.via |= o.via;
         self.flags |= o.flags;
         for (a, b) in self.regs.iter_mut().zip(&o.regs) {
@@ -766,7 +1572,7 @@ fn mem_write(mode: Mode, mem: &mut Mem, addr: Av, size: Option<i32>) {
     if mode != Mode::Private {
         return;
     }
-    match (addr.frame(), size) {
+    match (addr.frame().or(addr.was()), size) {
         (Some(d), Some(n)) => kill(mem, d, n),
         // A stack address at an unknown offset, or an unbounded write into the frame.
         _ if addr.stacky() => mem.clear(),
@@ -995,6 +1801,41 @@ struct Found {
     /// The block has a way out that may be a return, or goes on in code nothing is known of
     /// (anything but a trap, a gap, a guard, an unwind).
     leaves: bool,
+    /// For the backward pass over registers and stack bytes: what the block uses of what was
+    /// where at its entry (`READ`, `SIDE`, `PASS + k`), and its edges.
+    uses: [Live; NQ],
+    /// What it reads if the frame's address is somewhere a pointer or a callee can take it
+    /// from, by the part of the stack that address is in (`LOCALS`, `ARGS`).
+    uses_escaped: [Live; 2],
+    flow: Vec<FlowEdge>,
+    /// The parts of the stack an address of which leaves the block's hands; the offsets of
+    /// those addresses, and whether one's offset isn't known.
+    escaped: u8,
+    escaped_at: Vec<i32>,
+    escaped_wild: bool,
+    /// Stores through the FS segment (the thread's exception handler list at `fs:[0]`).
+    fs_stores: u32,
+    /// Registers a normal return of the function may leave with a value out of memory or a
+    /// helper that the analysis doesn't follow.
+    pass_wild: u8,
+    /// Why the x87 control word may not be the one at the function's entry after this block,
+    /// and the x87 stack's depth at each of the block's returns.
+    x87_cw: u8,
+    x87_rets: Vec<Depth>,
+    /// The block has a way out that says nothing (`X87_SIDE`).
+    x87_side: bool,
+    /// `Summary::x87_low` so far.
+    x87_low: i16,
+    /// Loads below the entry esp that not every path stored to first (`Options::unset`): the
+    /// op, the offset, the size, and whether no path did.
+    unset: Vec<(u32, i32, u8, bool)>,
+    /// Argument words: loaded at a known offset; of those, after a write that may have gone
+    /// anywhere; stored to at a known offset. An access to the arguments at an unknown offset.
+    args_loaded: u32,
+    args_dirty: u32,
+    args_stored: u32,
+    args_indexed: bool,
+    args_why: Option<Why>,
 }
 
 /// What happens to incoming flag bits.
@@ -1019,10 +1860,94 @@ impl Found {
         }
     }
 
-    fn escapes(&mut self, how: Escape) {
+    /// A load at a known offset among the arguments.
+    fn loads_args(&mut self, addr: Av, size: Option<i32>, dirty: bool) {
+        if let (Some(d), Some(n)) = (addr.frame(), size) {
+            let words = arg_words(d, d.saturating_add(n));
+            self.args_loaded |= words;
+            if dirty {
+                self.args_dirty |= words;
+            }
+        }
+    }
+
+    /// A stack address goes somewhere: the part of the stack it is in, and its offset from
+    /// the entry esp when that is known.
+    fn escapes(&mut self, how: Escape, zone: u8, at: Option<i32>) {
         self.counts.escapes += 1;
         self.escape.get_or_insert(how);
+        self.escaped |= match zone & (LOCALS | ARGS) {
+            0 => LOCALS | ARGS,
+            z => z,
+        };
+        match at {
+            Some(d) => self.escaped_at.push(d),
+            None => self.escaped_wild = true,
+        }
     }
+}
+
+/// A point in a block's walk, for its edges, exits and calls.
+struct Point<'a> {
+    mem: &'a Mem,
+    stored: &'a Stored,
+    dirty: bool,
+    x87: Depth,
+    laid: &'a Laid,
+}
+
+/// A guest memory access: the address, the part of the stack an address of unknown offset is
+/// in, and the size (None: any length, or a write that may not happen).
+struct Place {
+    addr: Av,
+    zone: u8,
+    size: Option<i32>,
+}
+
+/// What a callee does with the registers and the stack it is entered with: the registers it
+/// uses (and of those, the ones it is known to: `Summary::live_known`), those a way out of it
+/// that says nothing shows, its argument words (`Summary::args`), the registers it may return
+/// with as they were, and whether it returns at all.
+struct Takes {
+    live: u8,
+    known: u8,
+    /// Registers whose value it may leave where a callee or a pointer can read it
+    /// (`Summary::live_exposed`).
+    seen: u8,
+    /// `Summary::ret_wild`.
+    wild: u8,
+    side: u8,
+    args: u32,
+    through: u8,
+    returns: bool,
+}
+
+impl Takes {
+    const ANYTHING: Takes = Takes {
+        live: 0xff,
+        known: 0,
+        seen: 0,
+        wild: 0xff,
+        side: 0xff,
+        args: 1 << 31,
+        through: 0xff,
+        returns: true,
+    };
+}
+
+/// The size of the access `access` finds.
+fn access_size(op: &Op) -> Option<i32> {
+    Some(match op {
+        Op::Load { size, .. }
+        | Op::Store { size, .. }
+        | Op::Swap { size, .. }
+        | Op::Locked { size, .. }
+        | Op::CmpXchg { size, .. } => *size as i32,
+        Op::Load64(_) | Op::Store64(..) | Op::CmpXchg8 { .. } => 8,
+        Op::X87(X87::LoadF64(_) | X87::StoreF64(_) | X87::Arith(..) | X87::Com(_)) => 8,
+        Op::Load128(_) | Op::Store128(..) | Op::MaskMov { .. } => 16,
+        _ => return None,
+    })
 }
 
 /// A callee as a walk sees it.
@@ -1100,6 +2025,12 @@ struct Vals {
     via: Vec<bool>,
     /// The incoming flag bits a value may still hold.
     ft: Vec<Taint>,
+    /// Where the value was at the block's entry, when it is just that.
+    src: Vec<Option<Loc>>,
+    /// A stack address: the part of the stack it is in (`LOCALS`, `ARGS`, both).
+    zone: Vec<u8>,
+    /// Out of memory or a helper's state by a way the analysis doesn't follow.
+    wild: Vec<bool>,
 }
 
 impl Vals {
@@ -1120,6 +2051,42 @@ impl Vals {
 
     fn bits(&self, v: V) -> u32 {
         self.taint(v).bits
+    }
+
+    fn wild(&self, v: V) -> bool {
+        self.wild.get(v as usize).copied().unwrap_or(true)
+    }
+
+    fn src(&self, v: V) -> Option<Loc> {
+        self.src.get(v as usize).copied().flatten()
+    }
+
+    fn zone(&self, v: V) -> u8 {
+        self.zone.get(v as usize).copied().unwrap_or(LOCALS | ARGS)
+    }
+
+    /// The parts of the stack a state's registers point into.
+    fn zones(&self, args: &[V; NP]) -> [u8; 8] {
+        std::array::from_fn(|k| match self.at(args[k]) {
+            Av::Stack(_) => match self.zone(args[k]) {
+                z if z & (LOCALS | ARGS) == LOCALS | ARGS => 0,
+                z => z,
+            },
+            Av::Entry(r, d) if r as usize == ESP => {
+                if d < 0 {
+                    LOCALS
+                } else {
+                    ARGS
+                }
+            }
+            Av::Was(d, _) => OTHER | if d < 0 { LOCALS } else { ARGS },
+            _ => 0,
+        })
+    }
+
+    /// The registers of a state as of the block's entry.
+    fn srcs(&self, args: &[V; NP]) -> [Option<Loc>; 8] {
+        std::array::from_fn(|k| self.src(args[k]))
     }
 
     /// The incoming flag bits in a state's flags word, and those in its registers (or out of
@@ -1153,12 +2120,23 @@ fn written(regs: &[Av; 8]) -> u8 {
 }
 
 /// The registers after a callee that keeps `kept` returned normally (esp is the caller's).
-fn after_call(regs: &[Av; 8], kept: u8, why: impl Fn(u8) -> Why) -> [Av; 8] {
+/// `stack`: the ones it hands a stack address back in (`Summary::ret_stack`). ebx, esi, edi
+/// or ebp that isn't shown to be kept may still be what it was: a frame address stays one for
+/// the code that goes on using it (`Av::Was`).
+fn after_call(regs: &[Av; 8], kept: u8, stack: u8, why: impl Fn(u8) -> Why) -> [Av; 8] {
     std::array::from_fn(|k| {
+        let w = why(k as u8);
         if kept & (1 << k) != 0 {
             regs[k]
+        } else if stack & (1 << k) != 0 {
+            Av::Stack(w)
+        } else if SAVED & (1 << k) == 0 {
+            Av::Unknown(w)
         } else {
-            Av::Unknown(why(k as u8))
+            match regs[k].frame().or(regs[k].was()) {
+                Some(d) => Av::Was(d, w),
+                None => regs[k].lose(w),
+            }
         }
     })
 }
@@ -1202,14 +2180,132 @@ impl Walk<'_> {
             av: Vec::with_capacity(ops.len()),
             via: Vec::with_capacity(ops.len()),
             ft: Vec::with_capacity(ops.len()),
+            src: Vec::with_capacity(ops.len()),
+            zone: Vec::with_capacity(ops.len()),
+            wild: Vec::with_capacity(ops.len()),
         };
         let mut mem = input.mem.clone();
+        let mut laid = input.laid.clone();
+        let unset = self.opt.unset && mode == Mode::Private;
+        let mut stored = Stored::default();
+        let mut dirty = input.dirty;
+        // The values that are an address in the FS segment.
+        let mut fs: Vec<V> = Vec::new();
         // The `bad` of the block's last DivError; the registers at its last RepStr.
         let mut div_bad: Option<V> = None;
         let mut rep: Option<[Av; 8]> = None;
         // The incoming bits in the flags word the block's last helper (divide error, rep) got.
         let mut helper_flags: Option<u32> = None;
+        // The x87 stack's depth; the control word's loads since it was last what it was at the
+        // block's start, and whether a store has changed it since (fisttp sets its rounding
+        // and puts the word back).
+        let mut st = input.x87;
+        let mut cw_loads: Vec<V> = Vec::new();
+        let mut cw_set = false;
         for (i, op) in ops.iter().enumerate() {
+            if unset {
+                // A load (or an op that reads before it writes) below the entry esp of bytes
+                // that not every path here stored; then what the op writes.
+                let reads = !matches!(
+                    op,
+                    Op::Store { .. }
+                        | Op::Store64(..)
+                        | Op::Store128(..)
+                        | Op::MaskMov { .. }
+                        | Op::X87(X87::StoreF64(_))
+                );
+                if let (Some((addr, _)), Some(n), true) = (access(op), access_size(op), reads) {
+                    if let Some(d) = vals.at(addr).frame() {
+                        let hi = d.saturating_add(n);
+                        if hi <= 0 && !laid.must.covers(d, hi) {
+                            out.unset
+                                .push((i as u32, d, n as u8, !laid.may.meets(d, hi)));
+                        }
+                    }
+                }
+                match op {
+                    // ecx elements up from edi, when the count is a constant.
+                    Op::RepStr { size, state, .. } => {
+                        let edi = state[EDI];
+                        let n = match vals.at(state[1]) {
+                            Av::Const(n) => i32::try_from(n as u64 * *size as u64).ok(),
+                            _ => None,
+                        };
+                        laid.write(vals.at(edi), vals.zone(edi), n)
+                    }
+                    // By the mask, by the image's kind.
+                    Op::MaskMov { addr, .. } | Op::FpuImage(_, addr) => {
+                        laid.write(vals.at(*addr), vals.zone(*addr), None)
+                    }
+                    Op::DivError { .. } if !self.opt.div_side => laid.anywhere(),
+                    Op::Fallback { .. } | Op::Ext { .. } => laid.anywhere(),
+                    _ => {
+                        if let Some((addr, true)) = access(op) {
+                            laid.write(vals.at(addr), vals.zone(addr), access_size(op));
+                        }
+                    }
+                }
+            }
+            match op {
+                Op::LoadState(S_FCW) if !cw_set => cw_loads.push(i as V),
+                Op::StoreState(S_FCW, v) => cw_set = !cw_loads.contains(v),
+                Op::Const(_) | Op::Bin(..) | Op::LoadState(_) | Op::StoreState(..) => {}
+                Op::X87(_) => {}
+                // Anything else may leave, fault or call with the word as it is.
+                _ => {
+                    out.x87_cw |= if cw_set { X87_OWN } else { 0 };
+                    cw_set = false;
+                    cw_loads.clear();
+                }
+            }
+            match op {
+                Op::StoreState(S_FTOP, _) => st = depth(0, st.1 | X87_OWN),
+                Op::X87(x) => {
+                    let by = match x {
+                        X87::PushF32(_)
+                        | X87::PushF64(..)
+                        | X87::LoadF64(_)
+                        | X87::PushSt(_)
+                        | X87::PushI32(_)
+                        | X87::PushI64(..)
+                        | X87::PushF80(..) => 1,
+                        X87::Pop => -1,
+                        _ => 0,
+                    };
+                    out.x87_low = x87_low(out.x87_low, st, x87_takes(x));
+                    st = depth(st.0 + by, st.1);
+                }
+                Op::FpuImage(k, _) => match k {
+                    FpuImage::Xtract => {
+                        out.x87_low = x87_low(out.x87_low, st, 1);
+                        st = depth(st.0 + 1, st.1);
+                    }
+                    FpuImage::Bld => st = depth(st.0 + 1, st.1),
+                    FpuImage::Bstp => {
+                        out.x87_low = x87_low(out.x87_low, st, 1);
+                        st = depth(st.0 - 1, st.1);
+                    }
+                    FpuImage::FxSave => {}
+                    // fnstenv masks the exceptions in the control word.
+                    FpuImage::Stenv(_) => out.x87_cw |= X87_OWN,
+                    FpuImage::Ldenv(_)
+                    | FpuImage::Save(_)
+                    | FpuImage::Rstor(_)
+                    | FpuImage::FxRstor => {
+                        out.x87_cw |= X87_OWN;
+                        st = depth(0, st.1 | X87_OWN);
+                    }
+                },
+                Op::DivError { .. } => {
+                    out.x87_cw |= X87_DIV;
+                    st = depth(st.0, st.1 | X87_DIV);
+                }
+                Op::Fallback { .. } | Op::Ext { .. } => {
+                    out.x87_cw |= X87_UNKNOWN;
+                    st = depth(0, st.1 | X87_UNKNOWN);
+                }
+                _ => {}
+            }
             let a = |v: V| vals.at(v);
             if let Some((addr, store)) = access(op) {
                 let c = &mut out.counts;
@@ -1234,6 +2330,20 @@ impl Walk<'_> {
                     Some(was) if *off < 32 => was.lose(Why::State),
                     _ => Av::Unknown(Why::State),
                 },
+                // `xor eax, eax`, `sub eax, eax`: zero, whatever the register held.
+                Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y => {
+                    forwards = true;
+                    Av::Const(0)
+                }
+                // `or eax, -1`, `and eax, 0`: the same.
+                Op::Bin(Bin::Or, x, y) if a(*x) == Av::Const(!0) || a(*y) == Av::Const(!0) => {
+                    forwards = true;
+                    Av::Const(!0)
+                }
+                Op::Bin(Bin::And, x, y) if a(*x) == Av::Const(0) || a(*y) == Av::Const(0) => {
+                    forwards = true;
+                    Av::Const(0)
+                }
                 Op::Bin(b @ (Bin::Add | Bin::Sub), x, y) => {
                     let add = *b == Bin::Add;
                     let (p, q) = (a(*x), a(*y));
@@ -1248,6 +2358,17 @@ impl Walk<'_> {
                         ),
                         (Av::Const(c), Av::Entry(k, d)) if add => {
                             Av::Entry(k, d.wrapping_add(c as i32))
+                        }
+                        (Av::Was(d, w), Av::Const(c)) => Av::Was(
+                            if add {
+                                d.wrapping_add(c as i32)
+                            } else {
+                                d.wrapping_sub(c as i32)
+                            },
+                            w,
+                        ),
+                        (Av::Const(c), Av::Was(d, w)) if add => {
+                            Av::Was(d.wrapping_add(c as i32), w)
                         }
                         (Av::Const(p), Av::Const(q)) => Av::Const(if add {
                             p.wrapping_add(q)
@@ -1341,7 +2462,7 @@ impl Walk<'_> {
                 Op::Store { size, addr, val } => {
                     let (to, v) = (a(*addr), a(*val));
                     if v.stacky() {
-                        out.escapes(Escape::Stored);
+                        out.escapes(Escape::Stored, vals.zone(*val), v.frame().or(v.was()));
                     }
                     mem_write(mode, &mut mem, to, Some(*size as i32));
                     if let (Some(d), 4, Mode::Private) = (to.frame(), *size, mode) {
@@ -1440,11 +2561,25 @@ impl Walk<'_> {
                 | Op::LoadSlot(_)
                 | Op::StoreSlot(..) => Av::Unknown(Why::Computed),
                 Op::BrIf(_, t) | Op::Br(t) => {
-                    self.target(t, i, ops, &vals, &mem, &mut out);
+                    let at = Point {
+                        mem: &mem,
+                        stored: &stored,
+                        dirty,
+                        x87: st,
+                        laid: &laid,
+                    };
+                    self.target(t, i, ops, &vals, &at, &mut out);
                     Av::Unknown(Why::Computed)
                 }
                 Op::Call(c) => {
-                    self.call(c, i, &vals, &mem, &mut out);
+                    let at = Point {
+                        mem: &mem,
+                        stored: &stored,
+                        dirty,
+                        x87: st,
+                        laid: &laid,
+                    };
+                    self.call(c, i, &vals, &at, &mut out);
                     Av::Unknown(Why::Computed)
                 }
             };
@@ -1473,14 +2608,17 @@ impl Walk<'_> {
                             | Op::Eqz(_)
                             | Op::InRanges(..)
                     );
-                    let (mut reads, mut exposed) = (0, false);
+                    let (mut reads, mut exposed, mut zone) = (0, false, 0);
                     inputs(op, |v, addr| {
                         reads |= read_bit(a(v));
-                        exposed |= !addr && !own && a(v).stacky();
+                        if !addr && !own && a(v).stacky() {
+                            exposed = true;
+                            zone |= vals.zone(v);
+                        }
                     });
                     out.reads |= reads;
                     if exposed {
-                        out.escapes(Escape::Computed);
+                        out.escapes(Escape::Computed, zone, None);
                     }
                 }
             }
@@ -1494,6 +2632,7 @@ impl Walk<'_> {
                 // After a helper: the word it was handed. Otherwise (a host step) taken as the
                 // incoming word still.
                 Op::LoadState(S_FLAGS) => Taint::word(helper_flags.unwrap_or(FLAGS_IN)),
+                Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y => Taint::NONE,
                 Op::Bin(b @ (Bin::And | Bin::Or | Bin::Xor), x, y) => match (b, a(*x), a(*y)) {
                     (Bin::And, _, Av::Const(c)) => t(*x).and(c),
                     (Bin::And, Av::Const(c), _) => t(*y).and(c),
@@ -1574,11 +2713,401 @@ impl Walk<'_> {
                     Taint::NONE
                 }
             };
+            // Registers and stack bytes. A value is what was somewhere at the block's entry
+            // only as a copy: a register as it came in, a 4-byte load of frame bytes (private
+            // frame: of what the block stored there too), a select of the same thing twice.
+            // Any other op uses what its inputs were; a store to the frame at a known offset
+            // (private frame, four bytes) only puts the value there. Edges, exits and calls
+            // account for their state themselves.
+            let s = |v: V| vals.src(v);
+            let private = mode == Mode::Private;
+            let mut used = Live::default();
+            let mut src = None;
+            // Out of memory or a helper, and not a copy the analysis follows: it may be any
+            // value the function was entered with, back from where a store put it.
+            let mut wild = false;
+            match op {
+                Op::Param(k) if (*k as usize) < 8 => src = Some(Loc::Reg(*k as u8)),
+                Op::Br(_) | Op::Call(_) => {}
+                Op::BrIf(c, _) => used.loc(s(*c)),
+                // A constant whatever the inputs are (`xor eax, eax`, the distance between two
+                // offsets from the same entry value).
+                Op::Bin(..) if matches!(val, Av::Const(_)) => {}
+                Op::Select(c, x, y) => {
+                    let div = div_bad == Some(*c)
+                        && matches!(ops.get(*x as usize), Some(Op::LoadState(_)));
+                    if div {
+                        src = s(*y);
+                    } else {
+                        if !forwards {
+                            used.loc(s(*c));
+                        }
+                        if s(*x) == s(*y) {
+                            src = s(*x);
+                        } else {
+                            used.loc(s(*x));
+                            used.loc(s(*y));
+                        }
+                        wild = vals.wild(*x) || vals.wild(*y);
+                    }
+                }
+                Op::LoadSlot(_) => wild = true,
+                Op::LoadState(off) => {
+                    wild = true;
+                    if *off == S_FS {
+                        fs.push(i as V);
+                    }
+                }
+                Op::Bin(Bin::Add, x, y) if fs.contains(x) || fs.contains(y) => {
+                    fs.push(i as V);
+                    used.loc(s(*x));
+                    used.loc(s(*y));
+                }
+                Op::Load { size, addr, .. } => {
+                    used.loc(s(*addr));
+                    let one = a(*addr)
+                        .frame()
+                        .filter(|_| *size == 4)
+                        .and_then(|d| stored.value(d));
+                    match one {
+                        // A copy of what is there; its use is the read.
+                        Some(v) if private => {
+                            src = v;
+                            out.loads_args(a(*addr), Some(4), dirty);
+                        }
+                        _ => {
+                            wild = true;
+                            let (at, zone) = (a(*addr), vals.zone(*addr));
+                            self.reads_mem(at, zone, Some(*size as i32), &stored, dirty, &mut out)
+                        }
+                    }
+                }
+                Op::Store { size, addr, val } => {
+                    used.loc(s(*addr));
+                    out.fs_stores += fs.contains(addr) as u32;
+                    let keeps = private && *size == 4 && a(*addr).frame().is_some();
+                    if !keeps {
+                        used.loc(s(*val));
+                    }
+                    let v = if keeps { s(*val) } else { None };
+                    let to = Place {
+                        addr: a(*addr),
+                        zone: vals.zone(*addr),
+                        size: Some(*size as i32),
+                    };
+                    self.writes_mem(to, v, &mut stored, &mut dirty, &mut out);
+                }
+                Op::RepStr { movs, state, .. } => {
+                    // ecx, edi, and eax (stos) or esi (movs); a copy reads through esi.
+                    let from = vals.srcs(state);
+                    used.loc(from[1]);
+                    used.loc(from[EDI]);
+                    used.loc(from[if *movs { ESI } else { 0 }]);
+                    if *movs {
+                        let esi = state[ESI];
+                        self.reads_mem(a(esi), vals.zone(esi), None, &stored, dirty, &mut out);
+                    }
+                    let edi = state[EDI];
+                    let to = Place {
+                        addr: a(edi),
+                        zone: vals.zone(edi),
+                        size: None,
+                    };
+                    self.writes_mem(to, None, &mut stored, &mut dirty, &mut out);
+                    dirty = true;
+                }
+                Op::DivError { y, state, .. } => {
+                    used.loc(s(*y));
+                    // The handler's context has every register; it ran on this stack.
+                    for l in vals.srcs(state) {
+                        out.uses[SIDE].loc(l);
+                    }
+                    if !self.opt.div_side {
+                        stored.blur();
+                        dirty = true;
+                    }
+                }
+                // An image's size depends on its kind, and so does whether it is read or written.
+                Op::FpuImage(_, addr) => {
+                    used.loc(s(*addr));
+                    let (at, zone) = (a(*addr), vals.zone(*addr));
+                    self.reads_mem(at, zone, None, &stored, dirty, &mut out);
+                    let to = Place {
+                        addr: at,
+                        zone,
+                        size: None,
+                    };
+                    self.writes_mem(to, None, &mut stored, &mut dirty, &mut out);
+                }
+                Op::Fallback { .. } | Op::Ext { .. } => {
+                    inputs(op, |v, _| used.loc(s(v)));
+                    stored.read(i32::MIN, i32::MAX, &mut used);
+                    stored.blur();
+                    dirty = true;
+                }
+                _ => {
+                    inputs(op, |v, _| used.loc(s(v)));
+                    wild = matches!(op, Op::CmpXchg8Hi(_));
+                    if let Some((addr, store)) = access(op) {
+                        wild = true;
+                        let size = access_size(op);
+                        let (at, zone) = (a(addr), vals.zone(addr));
+                        // An exchange, a locked op and a compare-and-exchange read the bytes too.
+                        let both = matches!(
+                            op,
+                            Op::Swap { .. }
+                                | Op::Locked { .. }
+                                | Op::CmpXchg { .. }
+                                | Op::CmpXchg8 { .. }
+                        );
+                        if !store || both {
+                            self.reads_mem(at, zone, size, &stored, dirty, &mut out);
+                        }
+                        if store {
+                            // A masked move and a compare-and-exchange may leave the bytes.
+                            let may = matches!(
+                                op,
+                                Op::MaskMov { .. } | Op::CmpXchg { .. } | Op::CmpXchg8 { .. }
+                            );
+                            let size = if may { None } else { size };
+                            let to = Place {
+                                addr: at,
+                                zone,
+                                size,
+                            };
+                            self.writes_mem(to, None, &mut stored, &mut dirty, &mut out);
+                        }
+                    }
+                }
+            }
+            out.uses[READ].join(&used);
+            out.uses[KNOWN].join(&used);
+            let zone = match val {
+                Av::Entry(k, d) if k as usize == ESP => {
+                    if d < 0 {
+                        LOCALS
+                    } else {
+                        ARGS
+                    }
+                }
+                Av::Was(d, _) => OTHER | if d < 0 { LOCALS } else { ARGS },
+                Av::Stack(_) => match op {
+                    Op::Param(k) => match input.zone.get(*k as usize) {
+                        Some(&z) if z != 0 => z,
+                        _ => LOCALS | ARGS,
+                    },
+                    Op::Bin(_, x, y) | Op::Select(_, x, y) => {
+                        let of = |v: V| if a(v).stacky() { vals.zone(v) } else { 0 };
+                        match of(*x) | of(*y) {
+                            0 => LOCALS | ARGS,
+                            z => z,
+                        }
+                    }
+                    _ => LOCALS | ARGS,
+                },
+                _ => 0,
+            };
             vals.av.push(val);
             vals.via.push(via);
             vals.ft.push(ft);
+            vals.src.push(src);
+            vals.zone.push(zone);
+            vals.wild.push(wild);
         }
         out
+    }
+
+    /// A read of guest memory at `addr` (`size` None: of any length from there), as a use of
+    /// what was on the stack at the block's entry. Through a pointer that is no stack address
+    /// it reads the frame only if the frame's address is somewhere to take it from
+    /// (`Found::uses_escaped`).
+    fn reads_mem(
+        &self,
+        addr: Av,
+        zone: u8,
+        size: Option<i32>,
+        stored: &Stored,
+        dirty: bool,
+        out: &mut Found,
+    ) {
+        // Through a register a callee isn't shown to keep: the slot, if it kept it.
+        let kept = match addr {
+            Av::Was(d, _) => Av::Entry(ESP as u8, d),
+            a => a,
+        };
+        out.loads_args(kept, size, dirty);
+        if addr.was().is_some() || zone & OTHER != 0 {
+            // And if it didn't, a load through some other pointer.
+            for (i, z) in [LOCALS, ARGS].into_iter().enumerate() {
+                let (lo, hi) = zone_bytes(z);
+                stored.read(lo, hi, &mut out.uses_escaped[i]);
+            }
+        }
+        match (kept.frame(), size) {
+            (Some(d), Some(n)) => stored.read(d, d.saturating_add(n), &mut out.uses[READ]),
+            _ if addr.stacky() => {
+                let zone = match addr.frame() {
+                    Some(d) if d < 0 => LOCALS,
+                    Some(_) => ARGS,
+                    None if zone & LOST != 0 => 0,
+                    None => zone & (LOCALS | ARGS),
+                };
+                // Which bytes isn't shown.
+                for z in [LOCALS, ARGS] {
+                    if zone & z != 0 || zone == 0 {
+                        let (lo, hi) = zone_bytes(z);
+                        stored.read(lo, hi, &mut out.uses[SEEN]);
+                    }
+                }
+                if zone & ARGS != 0 || zone == 0 {
+                    out.args_indexed = true;
+                    out.args_why = out.args_why.or(addr.why());
+                }
+            }
+            _ => {
+                for (i, z) in [LOCALS, ARGS].into_iter().enumerate() {
+                    let (lo, hi) = zone_bytes(z);
+                    stored.read(lo, hi, &mut out.uses_escaped[i]);
+                }
+            }
+        }
+    }
+
+    /// A write to guest memory at `addr` (`size` None: of any length, or one that may not
+    /// happen), of `src` when it is a whole value that was somewhere at the block's entry.
+    fn writes_mem(
+        &self,
+        to: Place,
+        src: Option<Loc>,
+        stored: &mut Stored,
+        dirty: &mut bool,
+        out: &mut Found,
+    ) {
+        let Place { addr, zone, size } = to;
+        if let (Some(d), Some(n)) = (addr.was(), size) {
+            // Through a register a callee isn't shown to keep. Kept, it is a store to the
+            // slot; not kept, one through some other pointer, which leaves the slot as it
+            // was: what the slot held may be read still, and what it holds now isn't known.
+            let hi = d.saturating_add(n);
+            out.args_stored |= arg_words(d, hi);
+            if self.opt.mode == Mode::Private {
+                stored.read(d, hi, &mut out.uses[SEEN]);
+                stored.store(d, hi, None);
+            }
+            *dirty = true;
+            return;
+        }
+        match (addr.frame(), size) {
+            (Some(d), Some(n)) => {
+                let hi = d.saturating_add(n);
+                out.counts.ret_slot_stores += (d < 4 && hi > 0) as u32;
+                out.args_stored |= arg_words(d, hi);
+                if self.opt.mode == Mode::Private {
+                    stored.store(d, hi, src);
+                }
+            }
+            _ if addr.stacky() => {
+                stored.blur();
+                *dirty = true;
+                let zone = match addr.frame() {
+                    Some(d) if d < 0 => LOCALS,
+                    Some(_) => ARGS,
+                    None => zone & (LOCALS | ARGS),
+                };
+                if zone & ARGS != 0 || zone == 0 {
+                    out.args_indexed = true;
+                    out.args_why = out.args_why.or(addr.why());
+                }
+            }
+            _ => *dirty = true,
+        }
+    }
+
+    /// A way out with nothing known after it: every register and the whole stack may be read,
+    /// and any register may come back to the function's caller as it is.
+    fn everything(vals: &Vals, state: &[V; NP], stored: &Stored, out: &mut Found) {
+        for k in 0..8 {
+            out.uses[READ].loc(vals.src(state[k]));
+            Self::passes(vals, state, k, out);
+        }
+        stored.read(i32::MIN, i32::MAX, &mut out.uses[READ]);
+    }
+
+    /// Register `k` of `state` is what the function's caller gets back in it.
+    fn passes(vals: &Vals, state: &[V; NP], k: usize, out: &mut Found) {
+        out.uses[PASS + k].loc(vals.src(state[k]));
+        if vals.wild(state[k]) {
+            out.pass_wild |= 1 << k;
+        }
+    }
+
+    /// What the callee at a call or jump does with the registers and the stack it is entered
+    /// with. `pointer`: the target is in a register or in memory, and is taken for a function
+    /// (a call; a jump with esp at the entry esp under `Options::pointer_tails`). None:
+    /// nothing is known of the target and nothing follows from where it is reached (a jump
+    /// to code that wasn't lowered, any other jump through a pointer).
+    fn takes(&self, target: Option<u32>, at: u32, call: bool, pointer: bool) -> Option<Takes> {
+        if let Some(Callee::Sum(s)) = target.map(|t| (self.callee)(t)) {
+            let keeps = if self.opt.callee_keeps { SAVED } else { 0 };
+            return Some(Takes {
+                live: s.live & !s.live_exposed,
+                known: s.live_known,
+                seen: s.live_exposed,
+                wild: s.ret_wild,
+                side: s.live_side,
+                args: s.args,
+                through: !s.must_write | keeps | 1 << ESP,
+                returns: s.cleanup != Cleanup::NoReturn,
+            });
+        }
+        match (self.outside)(at).map(|w| w & FLAGS_IN) {
+            // A Windows function that captures or restores a context.
+            Some(FLAGS_IN) => Some(Takes::ANYTHING),
+            // Any other Windows function: its arguments are on the stack.
+            Some(_) => Some(Takes {
+                live: 0,
+                known: 0,
+                seen: 0,
+                wild: if self.opt.abi_results { 0 } else { SCRATCH },
+                side: 0,
+                args: 1 << 31,
+                through: if self.opt.abi_results { !SCRATCH } else { 0xff },
+                returns: true,
+            }),
+            None if target.is_none() && pointer => Some(Takes {
+                live: self.opt.pointer_regs[0],
+                known: 0,
+                seen: self.opt.pointer_regs[3],
+                wild: self.opt.pointer_regs[4],
+                side: self.opt.pointer_regs[1],
+                args: 1 << 31,
+                through: self.opt.pointer_regs[2] | 1 << ESP,
+                returns: true,
+            }),
+            // A function that wasn't lowered.
+            None if call => Some(Takes::ANYTHING),
+            None => None,
+        }
+    }
+
+    /// The callee's reads of its arguments, with its entry esp at `esp` (an offset from this
+    /// function's entry esp); `top`: where an unknown number of them ends at the latest.
+    fn takes_args(args: u32, esp: Option<i32>, top: i32, stored: &Stored, out: &mut Found) {
+        let known = args & !(1 << 31);
+        let Some(e) = esp else {
+            if args != 0 {
+                let q = if known != 0 { READ } else { SEEN };
+                stored.read(i32::MIN, top, &mut out.uses[q]);
+            }
+            return;
+        };
+        for i in (1..32).filter(|i| known & (1 << (i - 1)) != 0) {
+            let lo = e.saturating_add(4 * i);
+            stored.read(lo, lo.saturating_add(4), &mut out.uses[READ]);
+        }
+        if args != known {
+            stored.read(e.saturating_add(4), top, &mut out.uses[SEEN]);
+        }
     }
 
     /// A `ret` that pops the return address the function was entered with: the 4-byte load at
@@ -1589,7 +3118,16 @@ impl Walk<'_> {
         };
         match vals.at(*addr) {
             Av::Entry(k, 0) => k as usize == ESP,
-            Av::Unknown(_) | Av::Stack(_) => vals.at(x.state[ESP]).why().is_some(),
+            Av::Unknown(_) | Av::Stack(_) | Av::Was(..) => vals.at(x.state[ESP]).why().is_some(),
+            _ => false,
+        }
+    }
+
+    /// The exit goes to a word it pops: a `ret`, and not a jump through a pointer.
+    fn pops(x: &Exit, ops: &[Op]) -> bool {
+        let op = |v: V| ops.get(v as usize);
+        match (op(x.pc), op(x.state[ESP])) {
+            (Some(Op::Load { size: 4, addr, .. }), Some(Op::Bin(Bin::Add, a, _))) => a == addr,
             _ => false,
         }
     }
@@ -1650,7 +3188,7 @@ impl Walk<'_> {
         }
     }
 
-    fn target(&self, t: &Target, i: usize, ops: &[Op], vals: &Vals, mem: &Mem, out: &mut Found) {
+    fn target(&self, t: &Target, i: usize, ops: &[Op], vals: &Vals, at: &Point, out: &mut Found) {
         match t {
             Target::Block(e) => {
                 let (regs, via) = vals.state(&e.args);
@@ -1660,17 +3198,89 @@ impl Walk<'_> {
                 // A poll comes back to the edge's target with the state as it left: no use of
                 // the flags beyond what the target makes of them.
                 out.counts.side_poll += e.poll.is_some() as u32;
+                out.flow.push(FlowEdge {
+                    to: e.to as usize,
+                    regs: vals.srcs(&e.args),
+                    stored: at.stored.clone(),
+                    through: 0xff,
+                    wild: 0,
+                    below: None,
+                });
                 out.edges.push((
                     e.to as usize,
                     State {
                         regs,
                         via,
                         flags,
-                        mem: mem.clone(),
+                        mem: at.mem.clone(),
+                        dirty: at.dirty,
+                        zone: vals.zones(&e.args),
+                        x87: at.x87,
+                        laid: at.laid.clone(),
                     },
                 ));
             }
-            Target::Out(x) => self.exit(x, i, ops, vals, out),
+            Target::Out(x) => {
+                self.exit_uses(x, ops, vals, at.stored, out);
+                self.exit_x87(x, ops, vals, at.x87, out);
+                self.exit(x, i, ops, vals, out)
+            }
+        }
+    }
+
+    /// The x87 control word and stack after the callee at `target` (None: through a pointer),
+    /// called or jumped to at `at` with the depth `st`: why the word may have changed, and
+    /// the depth (`X87_NONE`: the callee doesn't return).
+    fn x87_after(&self, target: Option<u32>, at: u32, st: Depth, out: &mut Found) -> (u8, Depth) {
+        if let Some(Callee::Sum(s)) = target.map(|t| (self.callee)(t)) {
+            out.x87_low = x87_low(out.x87_low, st, -(s.x87_low as i16));
+            return (s.x87_cw, depth(st.0 + s.x87_net as i16, st.1 | s.x87_st));
+        }
+        match ((self.outside)(at), target) {
+            (Some(said), _) => {
+                let takes = match said & (OUT_ST_TAKES_1 | OUT_ST_TAKES_2) {
+                    0 => 0,
+                    OUT_ST_TAKES_1 => 1,
+                    _ => 2,
+                };
+                out.x87_low = x87_low(out.x87_low, st, takes);
+                x87_said(said, st)
+            }
+            (None, None) => (X87_POINTER, depth(0, st.1 | X87_POINTER)),
+            (None, Some(_)) => (X87_UNKNOWN, depth(0, st.1 | X87_UNKNOWN)),
+        }
+    }
+
+    /// The x87 control word and stack at a way out of the region: a return's depth, and what
+    /// the code that goes on for the function may do to them.
+    fn exit_x87(&self, x: &Exit, ops: &[Op], vals: &Vals, st: Depth, out: &mut Found) {
+        let lose = |why: u8, out: &mut Found| {
+            out.x87_cw |= why;
+            out.x87_rets.push(depth(0, st.1 | why));
+        };
+        match x.kind {
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => lose(X87_UNKNOWN, out),
+            EXIT_RET => out.x87_rets.push(st),
+            EXIT_JUMP | EXIT_NEXT => {
+                let target = match vals.at(x.pc) {
+                    Av::Const(t) => Some(t),
+                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => return,
+                    _ => None,
+                };
+                let (cw, st) = self.x87_after(target, x.at, st, out);
+                out.x87_cw |= cw;
+                out.x87_rets.push(st);
+            }
+            // A breakpoint.
+            EXIT_TRAP if (self.outside)(x.at) == Some(0) => {}
+            // What the interpreter runs there isn't known, and it goes on for the function.
+            EXIT_TRAP | EXIT_GAP | EXIT_GUARD => {
+                out.x87_cw |= X87_SIDE;
+                out.x87_side = true;
+            }
+            // A call's or a divide's other way out: theirs to account for.
+            EXIT_UNWIND | EXIT_ENTRY => {}
+            _ => lose(X87_UNKNOWN, out),
         }
     }
 
@@ -1684,6 +3294,75 @@ impl Walk<'_> {
             matches!(ops.get(*c as usize), Some(Op::Bin(Bin::Eq, x, k))
                 if *x == pc && matches!(ops.get(*k as usize), Some(Op::Const(_))))
         })
+    }
+
+    /// The registers and stack bytes a way out of the region uses, shows or returns with.
+    fn exit_uses(&self, x: &Exit, ops: &[Op], vals: &Vals, stored: &Stored, out: &mut Found) {
+        let srcs = vals.srcs(&x.state);
+        out.uses[READ].loc(vals.src(x.pc));
+        out.uses[KNOWN].loc(vals.src(x.pc));
+        let esp = vals.at(x.state[ESP]);
+        let pc = vals.at(x.pc);
+        match x.kind {
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => {
+                Self::everything(vals, &x.state, stored, out)
+            }
+            EXIT_RET if !Self::own_return(x, ops, vals) => {
+                Self::everything(vals, &x.state, stored, out)
+            }
+            EXIT_RET => {
+                for k in 0..8 {
+                    Self::passes(vals, &x.state, k, out);
+                }
+            }
+            EXIT_JUMP | EXIT_NEXT => {
+                let target = match pc {
+                    Av::Const(t) => Some(t),
+                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => {
+                        for l in srcs {
+                            out.uses[SIDE].loc(l);
+                        }
+                        return;
+                    }
+                    _ => None,
+                };
+                // A jump through a pointer with esp at the entry esp: a tail call.
+                let tail = self.opt.pointer_tails && esp == Av::Entry(ESP as u8, 0);
+                let Some(t) = self.takes(target, x.at, false, tail) else {
+                    return Self::everything(vals, &x.state, stored, out);
+                };
+                for (k, l) in srcs.iter().enumerate() {
+                    if t.live & (1 << k) != 0 {
+                        out.uses[READ].loc(*l);
+                    }
+                    if t.known & (1 << k) != 0 {
+                        out.uses[KNOWN].loc(*l);
+                    }
+                    if t.seen & (1 << k) != 0 {
+                        out.uses[SEEN].loc(*l);
+                    }
+                    if t.side & (1 << k) != 0 {
+                        out.uses[SIDE].loc(*l);
+                    }
+                    if t.returns && t.through & (1 << k) != 0 {
+                        Self::passes(vals, &x.state, k, out);
+                    }
+                }
+                if t.returns {
+                    out.pass_wild |= t.wild;
+                }
+                // The jump pushes nothing: the target's arguments start where esp is.
+                Self::takes_args(t.args, esp.frame(), i32::MAX, stored, out);
+            }
+            // A breakpoint's context is no reader (as for the flags).
+            EXIT_TRAP if (self.outside)(x.at) == Some(0) => {}
+            EXIT_TRAP | EXIT_GAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY => {
+                for l in srcs {
+                    out.uses[SIDE].loc(l);
+                }
+            }
+            _ => Self::everything(vals, &x.state, stored, out),
+        }
     }
 
     fn exit(&self, x: &Exit, i: usize, ops: &[Op], vals: &Vals, out: &mut Found) {
@@ -1704,10 +3383,28 @@ impl Walk<'_> {
             flags_carry_only: false,
             cont: None,
             after: [0; 3],
-            outside: (self.outside)(x.at),
+            outside: (self.outside)(x.at).map(|w| w & FLAGS_IN),
+            regs_after: [0; 3],
+            esp: regs[ESP].frame(),
+            reread: 0,
+            pushed: 0,
         };
         match x.kind {
-            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => out.lost.push((i, Why::Split)),
+            EXIT_RET | EXIT_JUMP | EXIT_NEXT if self.r.split => {
+                out.lost.push((i, Why::Split));
+                // A jump to a sibling chunk stays in the function, and a `ret` returns from it;
+                // a jump out of it is a tail call as from any function. The front end leaves
+                // for a sibling and for an address out of a pointer with `EXIT_RET` too.
+                let target = match pc {
+                    Av::Const(_) if x.kind == EXIT_RET => return,
+                    Av::Const(t) => Some(t),
+                    _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
+                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => return,
+                    _ => None,
+                };
+                out.sites.push(jump(target));
+                out.conts.push(None);
+            }
             EXIT_RET => {
                 out.counts.rets += 1;
                 out.may_write |= written(&regs);
@@ -1724,7 +3421,8 @@ impl Walk<'_> {
                 }
                 match from {
                     Some(Av::Entry(k, 0)) if k as usize == ESP => out.counts.rets_own += 1,
-                    Some(Av::Unknown(_) | Av::Stack(_)) if regs[ESP].why().is_some() => {}
+                    Some(Av::Unknown(_) | Av::Stack(_) | Av::Was(..))
+                        if regs[ESP].why().is_some() => {}
                     _ => {
                         out.counts.rets_elsewhere += 1;
                         out.lost.push((i, Why::RetElsewhere));
@@ -1759,7 +3457,7 @@ impl Walk<'_> {
                 // The jump pushes nothing: the target returns for this function.
                 let esp = match (regs[ESP], s.cleanup) {
                     (_, Cleanup::NoReturn) => return,
-                    (Av::Unknown(w) | Av::Stack(w), _) => Av::Stack(w),
+                    (Av::Unknown(w) | Av::Stack(w) | Av::Was(_, w), _) => Av::Stack(w),
                     (_, Cleanup::Unknown(_)) => Av::Stack(Why::CalleeCleanup(t)),
                     (Av::Entry(k, d), Cleanup::Known(n)) => {
                         Av::Entry(k, d.wrapping_add(4).wrapping_add(n))
@@ -1769,7 +3467,7 @@ impl Walk<'_> {
                     }
                 };
                 let kept = s.kept | if self.opt.callee_keeps { SAVED } else { 0 };
-                let mut after = after_call(&regs, kept, |k| Why::CalleeWrites(t, k));
+                let mut after = after_call(&regs, kept, s.ret_stack, |k| Why::CalleeWrites(t, k));
                 after[ESP] = esp;
                 out.reads |= returned(&after);
                 out.rets.push((after, via));
@@ -1783,8 +3481,11 @@ impl Walk<'_> {
         }
     }
 
-    fn call(&self, c: &Call, i: usize, vals: &Vals, mem: &Mem, out: &mut Found) {
+    fn call(&self, c: &Call, i: usize, vals: &Vals, at: &Point, out: &mut Found) {
+        let mem = at.mem;
         let (regs, via) = vals.state(&c.exit.state);
+        // The return address the call pushes, over the one the function was entered with.
+        out.counts.ret_slot_stores += regs[ESP].frame().is_some_and(|d| 0 < d && d < 8) as u32;
         let pc = vals.at(c.exit.pc);
         let target = match pc {
             Av::Const(t) => Some(t),
@@ -1803,7 +3504,13 @@ impl Walk<'_> {
                 .and_then(|b| self.r.blocks.get(b as usize).map(|b| b.pc)),
             // Until the function's blocks are solved (`function`).
             after: [FLAGS_IN, 0, 0],
-            outside: (self.outside)(c.exit.at),
+            outside: (self.outside)(c.exit.at).map(|w| w & FLAGS_IN),
+            regs_after: [ALL, 0, 0],
+            esp: regs[ESP].frame(),
+            reread: !0,
+            pushed: regs[ESP]
+                .frame()
+                .map_or(0, |d| at.stored.words(d.saturating_sub(4))),
         });
         out.conts.push(c.cont.map(|b| b as usize));
         out.may_write |= written(&regs);
@@ -1827,6 +3534,13 @@ impl Walk<'_> {
                 }
             }
         };
+        let (x87_cw, x87_st) = self.x87_after(target, c.exit.at, at.x87, out);
+        out.x87_cw |= x87_cw;
+        if c.cont.is_none() {
+            // What runs after the callee isn't in the region.
+            out.x87_cw |= X87_UNKNOWN;
+            out.x87_rets.push(depth(0, x87_st.1 | X87_UNKNOWN));
+        }
         // A Windows function: it reads what it is said to, and returns none of them.
         if let (Some(said), Some(_)) = ((self.outside)(c.exit.at), unknown) {
             [s.flags_read, s.flags_side, s.flags_pass] = [said & FLAGS_IN, 0, 0];
@@ -1841,9 +3555,43 @@ impl Walk<'_> {
         out.flag_use(FlagUse::Side, word & s.flags_side, flags_why);
         // A stack address in a register the callee may read. A callee nothing is known of is
         // taken to read eax, ecx and edx (register arguments), not the ones it has to keep.
-        let reads = if unknown.is_some() { SCRATCH } else { s.reads };
-        if (0..8).any(|k| k != ESP && reads & (1 << k) != 0 && regs[k].stacky()) {
-            out.escapes(Escape::Passed);
+        let reads = match unknown {
+            Some(_) => SCRATCH,
+            None => s.reads | s.live,
+        };
+        for k in (0..8).filter(|&k| k != ESP && reads & (1 << k) != 0 && regs[k].stacky()) {
+            let at = regs[k].frame().or(regs[k].was());
+            out.escapes(Escape::Passed, vals.zone(c.exit.state[k]), at);
+        }
+        // The registers and the stack the callee uses: its arguments start above the return
+        // address the host pushes, and with an unknown number of them they end in this
+        // function's frame. It may read the frame through a pointer if the frame's address is
+        // somewhere.
+        let srcs = vals.srcs(&c.exit.state);
+        out.uses[READ].loc(vals.src(c.exit.pc));
+        out.uses[KNOWN].loc(vals.src(c.exit.pc));
+        let takes = self
+            .takes(target, c.exit.at, true, true)
+            .unwrap_or(Takes::ANYTHING);
+        for (k, l) in srcs.iter().enumerate() {
+            if takes.live & (1 << k) != 0 {
+                out.uses[READ].loc(*l);
+            }
+            if takes.known & (1 << k) != 0 {
+                out.uses[KNOWN].loc(*l);
+            }
+            if takes.seen & (1 << k) != 0 {
+                out.uses[SEEN].loc(*l);
+            }
+            if takes.side & (1 << k) != 0 {
+                out.uses[SIDE].loc(*l);
+            }
+        }
+        let entry_esp = regs[ESP].frame().map(|d| d.saturating_sub(4));
+        Self::takes_args(takes.args, entry_esp, 0, at.stored, out);
+        for (i, z) in [LOCALS, ARGS].into_iter().enumerate() {
+            let (lo, hi) = zone_bytes(z);
+            at.stored.read(lo, hi, &mut out.uses_escaped[i]);
         }
         if s.cleanup == Cleanup::NoReturn {
             return;
@@ -1851,6 +3599,7 @@ impl Walk<'_> {
         let t = target.unwrap_or(0);
         let Some(cont) = c.cont else {
             // On at the return address by dispatch: out of the function, or in a sibling chunk.
+            Self::everything(vals, &c.exit.state, at.stored, out);
             out.leaves = true;
             if self.r.split {
                 out.flag_use(FlagUse::Sibling, word & s.flags_pass, flags_why);
@@ -1869,13 +3618,16 @@ impl Walk<'_> {
             return;
         };
         let kept = s.kept | if self.opt.callee_keeps { SAVED } else { 0 };
-        let mut after = after_call(&regs, kept, |k| unknown.unwrap_or(Why::CalleeWrites(t, k)));
+        let mut after = after_call(&regs, kept, s.ret_stack, |k| {
+            unknown.unwrap_or(Why::CalleeWrites(t, k))
+        });
         // The host pushes the return address; the callee pops it and its cleanup.
         after[ESP] = match (regs[ESP], s.cleanup) {
             (Av::Unknown(w), _) => Av::Unknown(w),
             (Av::Stack(w), _) => Av::Stack(w),
             (p, Cleanup::Unknown(_)) => p.lose(unknown.unwrap_or(Why::CalleeCleanup(t))),
             (Av::Entry(k, d), Cleanup::Known(n)) => Av::Entry(k, d.wrapping_add(n)),
+            (Av::Was(d, w), Cleanup::Known(n)) => Av::Was(d.wrapping_add(n), w),
             (Av::Const(c), Cleanup::Known(n)) => Av::Const(c.wrapping_add(n as u32)),
             (p, Cleanup::NoReturn) => p,
         };
@@ -1887,6 +3639,30 @@ impl Walk<'_> {
             Some(d) => m.retain(|&(o, _)| o >= d),
             None => m.clear(),
         }
+        out.flow.push(FlowEdge {
+            to: cont as usize,
+            regs: srcs,
+            stored: at.stored.clone(),
+            through: takes.through,
+            wild: takes.wild,
+            below: regs[ESP].frame().filter(|_| self.opt.mode == Mode::Private),
+        });
+        // A register the callee hands a stack address back in may point anywhere in the
+        // frame; one it isn't shown to keep that pointed into the frame may point there still,
+        // or be some other pointer (`OTHER`). esp after a cleanup that isn't known is taken
+        // to be in the same part still (a callee pops its own arguments, which the caller put
+        // in its own frame), and a load at an offset from it to be anywhere (`LOST`).
+        let mut zone = vals.zones(&c.exit.state);
+        for k in (0..8).filter(|&k| k != ESP && kept & (1 << k) == 0) {
+            if s.ret_stack & (1 << k) != 0 {
+                zone[k] = 0;
+            } else if zone[k] != 0 {
+                zone[k] |= OTHER;
+            }
+        }
+        if matches!(s.cleanup, Cleanup::Unknown(_)) && zone[ESP] != 0 {
+            zone[ESP] |= LOST;
+        }
         out.edges.push((
             cont as usize,
             State {
@@ -1894,6 +3670,10 @@ impl Walk<'_> {
                 via: via & (kept | 1 << ESP),
                 flags: word & s.flags_pass,
                 mem: m,
+                dirty: true,
+                zone,
+                x87: x87_st,
+                laid: at.laid.clone(),
             },
         ));
     }
@@ -1922,6 +3702,10 @@ fn function(
             via: 0,
             flags: FLAGS_IN,
             mem: Vec::new(),
+            dirty: false,
+            zone: [0; 8],
+            x87: (0, 0),
+            laid: Laid::default(),
         });
         work.insert(e);
     }
@@ -1952,6 +3736,10 @@ fn function(
     };
     let mut sites = Vec::new();
     let mut rets = Vec::new();
+    let (mut x87_cw, mut x87_st): (u8, Option<Depth>) = (0, None);
+    let mut x87_side = false;
+    let mut x87_low = 0i16;
+    let mut unset_loads: Vec<(usize, u32, i32, u8, bool)> = Vec::new();
     let mut lost: Option<Why> = entry.is_none().then_some(Why::NotTc);
     let mut conts = Vec::new();
     let (mut may_write, mut reads) = (0u8, 0u8);
@@ -1959,17 +3747,42 @@ fn function(
     let mut flags = [0u32; 3];
     let mut flags_why = lost;
     let mut blocks = Vec::with_capacity(n);
+    let mut uses: Vec<[Live; NQ]> = Vec::with_capacity(n);
+    let mut uses_escaped: Vec<[Live; 2]> = Vec::with_capacity(n);
+    let mut flow: Vec<Vec<FlowEdge>> = Vec::with_capacity(n);
+    let mut lv = LiveFacts::default();
+    // The unset-locals diagnostic: the bytes of the frame used before they are stored.
+    let mut unset_used = Bytes::default();
     // A block entered by dispatch: esp is a stack address, ebp may be one.
     let mut nowhere = State {
         regs: [Av::Unknown(Why::Dispatch); 8],
         via: 0,
         flags: FLAGS_IN,
         mem: Vec::new(),
+        dirty: true,
+        zone: [0; 8],
+        x87: (0, X87_UNKNOWN),
+        laid: Laid::default(),
     };
     nowhere.regs[ESP] = Av::Stack(Why::Dispatch);
     nowhere.regs[EBP] = Av::Stack(Why::Dispatch);
     for (bi, st) in states.iter().enumerate() {
         let mut f = w.block(bi, st.as_ref().unwrap_or(&nowhere));
+        uses.push(std::mem::take(&mut f.uses));
+        uses_escaped.push(std::mem::take(&mut f.uses_escaped));
+        flow.push(std::mem::take(&mut f.flow));
+        if st.is_some() {
+            lv.escaped |= f.escaped;
+            lv.escaped_at.extend(f.escaped_at.iter().copied());
+            lv.escaped_wild |= f.escaped_wild;
+            lv.fs_stores += f.fs_stores;
+            lv.ret_wild |= f.pass_wild;
+            lv.args_loaded |= f.args_loaded;
+            lv.args_dirty |= f.args_dirty;
+            lv.args_stored |= f.args_stored;
+            lv.args_indexed |= f.args_indexed;
+            lv.args_why = lv.args_why.or(f.args_why);
+        }
         counts.loads.add(&f.counts.loads);
         counts.stores.add(&f.counts.stores);
         counts.ret_loads += f.counts.ret_loads;
@@ -2011,6 +3824,7 @@ fn function(
         counts.tails += c.tails;
         counts.rets_own += c.rets_own;
         counts.rets_elsewhere += c.rets_elsewhere;
+        counts.ret_slot_stores += c.ret_slot_stores;
         counts.side_trap += c.side_trap;
         counts.side_gap += c.side_gap;
         counts.side_guard += c.side_guard;
@@ -2029,6 +3843,16 @@ fn function(
         sites.append(&mut f.sites);
         conts.append(&mut f.conts);
         rets.append(&mut f.rets);
+        x87_cw |= f.x87_cw;
+        x87_side |= f.x87_side;
+        x87_low = x87_low.min(f.x87_low);
+        for &d in f.x87_rets.iter().filter(|d| d.1 != X87_NONE) {
+            x87_st = Some(x87_st.map_or(d, |h| depth_join(h, d)));
+        }
+        unset_loads.extend(f.unset.iter().map(|u| (bi, u.0, u.1, u.2, u.3)));
+    }
+    if x87_side {
+        x87_st = Some(x87_st.map_or((0, X87_SIDE), |d| depth(d.0, d.1 | X87_SIDE)));
     }
     counts.unreached = counts.blocks - counts.reached;
     // The flags a call returns with: what its continuation makes of them. Per block, what it
@@ -2082,6 +3906,111 @@ fn function(
         b.returns = returns[bi];
     }
     let flags_live = entry.map_or([FLAGS_IN, 0, 0], |e| strict(&live[e]));
+    // The registers and stack bytes used: per block what it uses of what was where at its
+    // entry, then backward over the edges. A read through a pointer, and any callee, reads the
+    // part of the stack an address of which the function let go of.
+    for (u, esc) in uses.iter_mut().zip(&uses_escaped) {
+        for (i, z) in [LOCALS, ARGS].into_iter().enumerate() {
+            if lv.escaped & z != 0 {
+                u[SEEN].join(&esc[i]);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            for e in flow[bi].iter().filter(|e| e.to < n) {
+                for q in 0..NQ {
+                    let mut before = Live::default();
+                    e.before(&uses[e.to][q], &mut before);
+                    changed |= uses[bi][q].join(&before);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // What a callee returned out of memory may come back from this function too.
+    for e in flow.iter().flatten().filter(|e| e.to < n && e.wild != 0) {
+        for k in 0..8 {
+            if uses[e.to][PASS + k].regs & e.wild != 0 {
+                lv.ret_wild |= 1 << k;
+            }
+        }
+    }
+    lv.ret_wild &= ALL;
+    // (used or returned in another register, shown, returned in the same register, in bytes
+    // a callee or a pointer may read)
+    let regs_of = |l: &[Live; NQ]| {
+        let (mut used, mut same) = (l[READ].regs, 0);
+        for k in 0..8 {
+            same |= l[PASS + k].regs & (1 << k);
+            used |= l[PASS + k].regs & !(1 << k);
+        }
+        let known = l[KNOWN].regs | (used & !l[READ].regs);
+        [
+            used & ALL,
+            l[SIDE].regs & ALL,
+            same & ALL,
+            l[SEEN].regs & ALL,
+            known & ALL,
+        ]
+    };
+    let mem_of = |l: &[Live; NQ]| {
+        let mut m = Bytes::default();
+        for q in l {
+            m.join(&q.mem);
+        }
+        m
+    };
+    for (s, cont) in sites.iter_mut().zip(&conts) {
+        let esp = s.esp;
+        let (SiteKind::Call, Some(l)) = (s.kind, cont.and_then(|b| uses.get(b))) else {
+            continue;
+        };
+        let [used, side, same, seen, _] = regs_of(l);
+        s.regs_after = [used | seen, side, same];
+        // The callee's argument word `i` is at `esp - 4 + 4 * i` here.
+        s.reread = esp.map_or(!0, |d| {
+            let by = d.saturating_sub(4);
+            let moved = |x: i32| match x {
+                i32::MIN | i32::MAX => x,
+                _ => x.saturating_sub(by),
+            };
+            let m = mem_of(l);
+            arg_words_of(
+                &m.ranges()
+                    .iter()
+                    .map(|&(a, b)| (moved(a), moved(b)))
+                    .collect::<Vec<_>>(),
+            )
+        });
+    }
+    match entry {
+        Some(e) => {
+            let l = &uses[e];
+            [lv.regs, lv.side, lv.survive, lv.exposed, lv.known] = regs_of(l);
+            let m = mem_of(l);
+            lv.args = m.args();
+            let mut frame = l[READ].mem.clone();
+            frame.cut(0, i32::MAX);
+            lv.frame = frame;
+            unset_used = lv.frame.clone();
+            for k in [0, 2] {
+                let mut m = l[PASS + k].mem.clone();
+                m.cut(0, i32::MAX);
+                unset_used.join(&m);
+            }
+        }
+        None => {
+            lv.regs = ALL;
+            lv.known = 0;
+            lv.side = ALL;
+            lv.survive = ALL;
+            lv.args = 1 << 31;
+        }
+    }
     let conts: BTreeSet<B> = r
         .blocks
         .iter()
@@ -2117,7 +4046,7 @@ fn function(
         let cleanup = match rets.split_first() {
             None => Cleanup::NoReturn,
             Some((first, rest)) => match esp(first) {
-                Av::Unknown(w) | Av::Stack(w) => Cleanup::Unknown(w),
+                Av::Unknown(w) | Av::Stack(w) | Av::Was(_, w) => Cleanup::Unknown(w),
                 Av::Entry(k, d) if k as usize == ESP => {
                     match rest.iter().find(|r| esp(r) != esp(first)) {
                         None => Cleanup::Known(d.wrapping_sub(4)),
@@ -2129,18 +4058,72 @@ fn function(
             },
         };
         let known = matches!(cleanup, Cleanup::Known(_)) as u8;
+        let ret_stack = (0..8)
+            .filter(|&k| k != ESP && rets.iter().any(|r| r.0[k].stacky()))
+            .fold(0, |m, k| m | 1 << k);
         Summary {
             cleanup,
             kept,
+            ret_stack,
             guarded: via & (kept | known << ESP),
             may_write,
             reads,
             ..Summary::NO_RETURN
         }
     };
-    // The flags facts don't depend on the cleanup: each way out accounted for its own.
+    // The flags facts don't depend on the cleanup: each way out accounted for its own. The
+    // same goes for the registers and arguments used.
     if entry.is_some() {
         [sum.flags_read, sum.flags_side, sum.flags_pass] = flags;
+        // A return with the entry value back in its register by arithmetic (`inc`, `dec`).
+        for (regs, _) in &rets {
+            for k in (0..8).filter(|&k| regs[k] == Av::Entry(k as u8, 0)) {
+                lv.survive |= 1 << k;
+            }
+        }
+        lv.survive &= ALL;
+        sum.ret_wild = lv.ret_wild;
+        sum.live = lv.regs | lv.exposed;
+        sum.live_known = lv.known;
+        sum.live_exposed = lv.exposed & !lv.regs;
+        sum.live_side = lv.side;
+        sum.must_write = ALL & !(lv.survive | lv.ret_wild);
+        let unknown = lv.args_indexed || lv.escaped & ARGS != 0;
+        sum.args = lv.args | (unknown as u32) << 31;
+        let st = x87_st.unwrap_or((0, X87_NONE));
+        (sum.x87_cw, sum.x87_st, sum.x87_net) = (x87_cw, st.1, st.0 as i8);
+        sum.x87_low = x87_low as i8;
+    } else {
+        let u = Summary::unknown(Why::Dispatch);
+        (sum.live, sum.live_side, sum.must_write, sum.args) =
+            (u.live, u.live_side, u.must_write, u.args);
+        sum.ret_wild = u.ret_wild;
+        (sum.x87_cw, sum.x87_st, sum.x87_net) = (u.x87_cw, u.x87_st, u.x87_net);
+    }
+    // The unset-locals diagnostic: of the loads no path (or not every path) stored first, those
+    // whose bytes the function uses unset (`LiveFacts::frame`, and what it returns in eax or
+    // edx: a load whose value goes nowhere isn't among them).
+    let mut unset = Vec::new();
+    for (bi, op, at, size, never) in unset_loads {
+        let hi = at.saturating_add(size as i32);
+        if !unset_used.meets(at, hi) {
+            continue;
+        }
+        // An address at or below the bytes left the function's hands: a callee or a store
+        // through a pointer may have set them.
+        let reach =
+            lv.escaped & LOCALS != 0 && (lv.escaped_wild || lv.escaped_at.iter().any(|&e| e < hi));
+        unset.push(UnsetLoad {
+            block: r.blocks[bi].pc,
+            op,
+            at,
+            size,
+            class: match (never, reach) {
+                (true, false) => Unset::Certain,
+                (true, true) => Unset::Pointer,
+                (false, _) => Unset::Maybe,
+            },
+        });
     }
     FuncFacts {
         pc: r.pc,
@@ -2155,6 +4138,8 @@ fn function(
         flags_why,
         flags_live,
         siblings,
+        live: lv,
+        unset,
     }
 }
 
@@ -2298,8 +4283,10 @@ pub fn analyze(regions: &[&Region], opt: Options, outside: Outside) -> Facts {
             .map(|&v| (v, Summary::NO_RETURN))
             .collect();
         // Each round but the last brings a member's summary down, which can happen
-        // 2 + 7 + 8 + 7 + 7 + 3 * 6 times: more rounds than that is a fault in the analysis.
-        let rounds = if cyclic { ROUNDS + 64 * scc.len() } else { 1 };
+        // 2 + 7 + 8 + 7 + 7 + 3 * 6 times for the cleanup, the kept registers and the flags,
+        // and 7 + 7 + 7 + 32 for the registers and arguments used: more rounds than that is a
+        // fault in the analysis.
+        let rounds = if cyclic { ROUNDS + 128 * scc.len() } else { 1 };
         let mut settled = false;
         // The reason a member's cleanup first was unknown for: later rounds only blame each
         // other.
@@ -2381,20 +4368,33 @@ pub fn analyze_closed(
     floor: [u32; 3],
 ) -> (Facts, [u32; 3], u32) {
     opt.pointer = [floor[0] | DF, floor[1], floor[2]];
+    opt.pointer_regs = if floor == POINTER_UNKNOWN {
+        POINTER_REGS_UNKNOWN
+    } else {
+        pointer_regs_outside(opt.abi_results)
+    };
     let mut rounds = 0;
     loop {
         let facts = analyze(regions, opt, outside);
         rounds += 1;
-        let mut found = opt.pointer;
+        let (mut found, mut regs) = (opt.pointer, opt.pointer_regs);
         for (_, f) in facts.funcs.iter().filter(|&(&pc, _)| open(pc)) {
-            found[0] |= f.sum.flags_read;
-            found[1] |= f.sum.flags_side;
-            found[2] |= f.sum.flags_pass;
+            if opt.pointer_flags {
+                found[0] |= f.sum.flags_read;
+                found[1] |= f.sum.flags_side;
+                found[2] |= f.sum.flags_pass;
+            }
+            regs[0] |= f.sum.live & !f.sum.live_exposed;
+            regs[1] |= f.sum.live_side;
+            regs[2] |= !f.sum.must_write;
+            regs[3] |= f.sum.live_exposed;
+            regs[4] |= f.sum.ret_wild;
         }
-        if found == opt.pointer {
+        if found == opt.pointer && regs == opt.pointer_regs {
             return (facts, found, rounds);
         }
         opt.pointer = found;
+        opt.pointer_regs = regs;
     }
 }
 
@@ -2463,6 +4463,8 @@ pub struct Callers<'a> {
     /// The flags that continuations outside the regions may read after a call through a
     /// pointer.
     pub indirect: u32,
+    /// A chunk of a split function: the function's entry.
+    pub whole: &'a dyn Fn(u32) -> Option<u32>,
 }
 
 /// The flags each function's normal returns must leave (`return_flags`).
@@ -2482,11 +4484,13 @@ pub struct ReturnFlags {
 /// - what the continuation of a direct call to it reads, or leaves with by a way out that says
 ///   nothing (`Site::after`), and what that continuation hands to its own function's return
 ///   if that function needs it;
-/// - what a function that jumps to it (to its entry or into it) needs;
+/// - what a function that jumps to it (to its entry or into it) needs; for a jump out of a
+///   chunk of a split function, what the callers of that function read (`Callers::whole`);
 /// - what the continuations of calls through a pointer read, if its address is somewhere
 ///   (`Callers::open`), and whatever a function that jumps through a pointer needs;
-/// - everything, when code outside the regions calls it, it is a chunk of a split function, or
-///   one of its `ret`s is known to pop another word than its return address;
+/// - everything, when code outside the regions calls it, it is a chunk of a split function
+///   whose first chunk has no facts here (`Callers::whole`), or one of its `ret`s is known to
+///   pop another word than its return address;
 /// - what a function needs whose activations may return from this one's code
 ///   (`Facts::shared`).
 ///
@@ -2513,8 +4517,9 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
     }
     let mut need: BTreeMap<u32, (u32, Option<Reader>)> =
         facts.funcs.keys().map(|&pc| (pc, (0, None))).collect();
+    let whole = |pc| (callers.whole)(pc).filter(|w| facts.funcs.contains_key(w));
     for (&pc, f) in &facts.funcs {
-        if f.split {
+        if f.split && whole(pc).is_none() {
             add(&mut need, pc, FLAGS_IN, Reader::Split);
         }
         if f.counts.rets_elsewhere > 0 {
@@ -2561,6 +4566,14 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
             let bits = need.get(&b).map_or(0, |n| n.0);
             changed |= add(&mut need, a, bits, Reader::Shared(b));
         }
+        // The chunks of a function return to the same callers.
+        for (&pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+            let Some(w) = whole(pc) else { continue };
+            for (a, b) in [(pc, w), (w, pc)] {
+                let other = need[&b];
+                changed |= add(&mut need, a, other.0, Reader::Split);
+            }
+        }
         if indirect != 0 {
             let why = match indirect_at {
                 Some(at) => Reader::Indirect(at),
@@ -2574,9 +4587,84 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
             break;
         }
     }
+    // A chunk's way to a sibling chunk is a return to the trampoline.
+    for (pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+        need.insert(*pc, (FLAGS_IN, Some(Reader::Split)));
+    }
     ReturnFlags {
         need,
         indirect,
         indirect_at,
     }
+}
+
+/// From the continuations: per function, the registers something after a normal return of it
+/// may use, by the rules of `return_flags` (a continuation's own reads; what it returns with
+/// when its own function's callers use that; jumps; functions with a block in common; every
+/// register for a chunk of a split function, a function with a `ret` that pops another word,
+/// and one that code outside the regions calls). `pointer`: what the continuations of calls
+/// through a pointer outside the regions use (a Windows function's of a callback's result:
+/// eax, and edx with it for a 64-bit one). Returns the registers per function and those the
+/// continuations of calls through a pointer use.
+pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u32, u8>, u8) {
+    let mut need: BTreeMap<u32, u8> = facts.funcs.keys().map(|&pc| (pc, 0)).collect();
+    let whole = |pc| (callers.whole)(pc).filter(|w| facts.funcs.contains_key(w));
+    for (&pc, f) in &facts.funcs {
+        if f.split && whole(pc).is_none() || f.counts.rets_elsewhere > 0 {
+            need.insert(pc, ALL);
+        }
+    }
+    for t in callers.direct.iter().filter_map(|&t| facts.func_of(t)) {
+        need.insert(t, ALL);
+    }
+    fn add(need: &mut BTreeMap<u32, u8>, t: u32, bits: u8) -> bool {
+        let Some(n) = need.get_mut(&t) else {
+            return false;
+        };
+        let changed = *n | bits != *n;
+        *n |= bits;
+        changed
+    }
+    let mut indirect = pointer & ALL;
+    loop {
+        let mut changed = false;
+        for (&pc, f) in &facts.funcs {
+            let own = need[&pc];
+            for s in f.sites.iter().filter(|s| s.outside.is_none()) {
+                let bits = match s.kind {
+                    SiteKind::Call => s.regs_after[0] | s.regs_after[1] | s.regs_after[2] & own,
+                    SiteKind::Jump => own,
+                };
+                match s.target.map(|t| facts.func_of(t)) {
+                    Some(Some(t)) => changed |= add(&mut need, t, bits),
+                    Some(None) => {}
+                    None => {
+                        changed |= indirect | bits != indirect;
+                        indirect |= bits;
+                    }
+                }
+            }
+        }
+        for &(a, b) in &facts.shared {
+            let bits = need.get(&b).copied().unwrap_or(0);
+            changed |= add(&mut need, a, bits);
+        }
+        for (&pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+            let Some(w) = whole(pc) else { continue };
+            for (a, b) in [(pc, w), (w, pc)] {
+                let other = need[&b];
+                changed |= add(&mut need, a, other);
+            }
+        }
+        for &pc in facts.funcs.keys().filter(|&&pc| (callers.open)(pc)) {
+            changed |= add(&mut need, pc, indirect);
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
+        need.insert(*pc, ALL);
+    }
+    (need, indirect)
 }
