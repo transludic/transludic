@@ -14,6 +14,8 @@
 mod chunk;
 #[path = "tests_refused_steps.rs"]
 mod steps;
+#[path = "../../../win32/pe-interp/jit/src/tests_child.rs"]
+mod tests_child;
 #[allow(dead_code)] // what only theseus-jit's harness reads
 #[path = "../../../win32/pe-interp/jit/src/tests_tcexec_refused_cases.rs"]
 mod tests_tcexec_refused_cases;
@@ -25,6 +27,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::CodeAssembler;
@@ -787,7 +790,8 @@ fn refused_functions_run_as_on_the_cpu() {
 }
 
 /// Runs the ignored test `name` of this module in a process of its own, in IR mode with `modes`,
-/// and TC_REFUSED_OUT an empty folder.
+/// and TC_REFUSED_OUT an empty folder. All the cases take seconds; a wrong translation may loop for
+/// ever, and is ended after 5 minutes.
 fn in_child(name: &str, modes: &[(&str, &str)]) {
     let folder = format!("tc-{}-{}", name.replace("::", "-"), std::process::id());
     let out = std::env::temp_dir().join(folder);
@@ -808,7 +812,7 @@ fn in_child(name: &str, modes: &[(&str, &str)]) {
     }
     c.env("TC_IR", "all").env("TC_DATAFLOW_STATS", "1");
     c.envs(modes.iter().copied());
-    let o = c.output().unwrap();
+    let o = tests_child::output(&mut c, name, Duration::from_secs(300));
     let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
     assert!(
         o.status.success() && text.contains("1 passed"),
