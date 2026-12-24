@@ -11,7 +11,8 @@
 //!
 //! Not enforced: DeleteFile of a file open without FILE_SHARE_DELETE (Windows:
 //! ERROR_SHARING_VIOLATION; logged with faked!, wide.rs delete_file), MoveFile of one (faked!,
-//! wide.rs move_file), file mappings (faked!, vista.rs create_file_mapping), opens that don't go
+//! wide.rs move_file), a deleted file's name staying taken until its last handle closes (faked!,
+//! delete_file), a replacing MoveFileEx over an open file (faked!, move_guest), file mappings (faked!, vista.rs create_file_mapping), opens that don't go
 //! through CreateFileA/W (msvcrt's _sopen opens host files itself, faked!
 //! there), and other processes.
 
@@ -135,6 +136,16 @@ pub(crate) fn forget(handle: u32) {
 /// Whether a live handle open on guest file `name` doesn't share FILE_SHARE_DELETE (a delete or rename
 /// Windows refuses).
 pub(super) fn delete_unshared(name: &str) -> bool {
+    held(name, |o| o.share & FILE_SHARE_DELETE == 0)
+}
+
+/// Whether a live handle is open on guest file `name`.
+pub(super) fn is_open(name: &str) -> bool {
+    held(name, |_| true)
+}
+
+/// Whether a live handle open on guest file `name` is one `which` picks.
+fn held(name: &str, which: impl Fn(&Open) -> bool) -> bool {
     let holders: Vec<u32> = {
         let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
         if opens.is_empty() {
@@ -143,7 +154,7 @@ pub(super) fn delete_unshared(name: &str) -> bool {
         let key = key(name);
         opens
             .iter()
-            .filter(|o| o.key == key && o.share & FILE_SHARE_DELETE == 0)
+            .filter(|o| o.key == key && which(o))
             .map(|o| o.handle)
             .collect()
     };

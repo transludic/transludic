@@ -1,12 +1,20 @@
-//! A file is there from the moment it is created, and every handle to it reads what any handle
-//! wrote (issue 3002): timberwolf writes bench.wat through a FILE it never closes and opens the
-//! file by name again at exit, to read back what the C runtime had flushed. Under Wine that
-//! prints "bench.wat: 4096 bytes"; the in-memory file system kept the file to its first handle
+//! A file is there from the moment it is created, and a handle opened while another one that can
+//! change it is open shares its bytes with it (issue 3002): timberwolf writes bench.wat through a
+//! FILE it never closes and opens the file by name again at exit, to read back what the C runtime
+//! had flushed. Under Wine that prints "bench.wat: 4096 bytes"; the in-memory file system kept the file to its first handle
 //! until that closed, so the second open found nothing.
 //!
-//! Wine: dlls/kernel32/tests/file.c test_file_sharing (a file opened by name while a first
-//! handle is open) and test_CopyFileA ("copying from an r+w opened and r shared file": the bytes
-//! written through a handle that is still open are the file's contents).
+//! Expected values: deusex-web tools/wineprobe/kernel32_open_file_shared.c, recorded under Wine 12
+//! (.wine.txt; the lines quoted below are its), and timberwolf's reference output (bench-wasm
+//! stage/timberwolf/reference_output). What the page is given, and when, has no counterpart on
+//! Windows: those expectations are issue 3070's (a save the page holds stays whole until the
+//! program that rewrites it stores the new one) and 3072's (at the program's end it has them all).
+//!
+//! Two differences from Windows, both logged by kernel32 (faked!, issue 3071), are the native
+//! hosts' behaviour, which this file system keeps: a deleted open file's name is free at once
+//! (a_deleted_open_file_keeps_its_bytes_to_itself), and a rename replaces an open target. A third
+//! is not covered here: a reader opened before the first writer keeps the bytes it opened (see
+//! Live).
 use super::mem::{self, page};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -37,6 +45,8 @@ fn flushed() -> Vec<u8> {
 }
 
 /// timberwolf's sequence: fopen "w", one flushed buffer, no fclose, then fopen "rb" by name.
+/// Its reference output: "bench.wat: 4096 bytes". Wine: "created: there=1 length=0",
+/// "reader: length=5", "reader, more: r=1 " tail"", "closed: r=1 "first tail!"".
 #[test]
 fn a_second_open_reads_what_an_open_writer_wrote() {
     let (dir, path) = ("/t_create_visible", "/t_create_visible/bench.wat");
@@ -78,6 +88,7 @@ fn a_second_open_reads_what_an_open_writer_wrote() {
 
 /// Two handles that write: each reads the other's bytes, and the file ends as the two left it,
 /// whichever closes last.
+/// Wine: "first writer reads: r=1 "aaBBBB"", "two writers left: r=1 "aaBBBB"".
 #[test]
 fn two_writers_share_one_file() {
     let path = "/t_create_visible2/shared.dat";
@@ -98,8 +109,7 @@ fn two_writers_share_one_file() {
 }
 
 /// CREATE_NEW on a file whose creator still has it open: it exists.
-/// Wine: dlls/kernel32/tests/file.c test_CreateFileA (CREATE_NEW on an existing file fails
-/// with ERROR_FILE_EXISTS).
+/// Wine: "create new again: opened=0 error=80" (ERROR_FILE_EXISTS).
 #[test]
 fn create_new_sees_an_unclosed_new_file() {
     let path = "/t_create_visible3/once.tmp";
@@ -111,6 +121,7 @@ fn create_new_sees_an_unclosed_new_file() {
 }
 
 /// A second open that truncates empties the file for the handle that is still open.
+/// Wine: "truncated under the first handle: length=0".
 #[test]
 fn truncating_open_empties_the_open_file() {
     let path = "/t_create_visible4/log.txt";
@@ -125,6 +136,7 @@ fn truncating_open_empties_the_open_file() {
 
 /// A large file the page holds, opened for writing and then, while that handle is open, for
 /// reading: the reader gets the writer's bytes, not the page's older version read in parts.
+/// (As a_second_open_reads_what_an_open_writer_wrote, for a file longer than a block.)
 #[test]
 fn a_reader_of_a_large_file_shares_its_open_writer() {
     let path = "/t_create_visible5/big.sav";
@@ -151,8 +163,8 @@ fn a_reader_of_a_large_file_shares_its_open_writer() {
 /// Renaming or copying a file that is open takes the bytes written so far, and the open file
 /// moves with its name: what the handle writes afterwards is the renamed file's, and the old
 /// name doesn't come back when the handle closes.
-/// Wine: dlls/ntdll/tests/file.c test_file_rename_information (a file renamed through an open
-/// handle that goes on being used).
+/// Wine: "copy: r=1 "written"", "old name: not opened, error 2", "new name: r=1 "written"",
+/// "new name, written on: r=1 "written more"", and the same two once closed.
 #[test]
 fn an_open_file_moves_with_its_name() {
     let dir = "/t_create_visible6";
@@ -182,10 +194,15 @@ fn an_open_file_moves_with_its_name() {
     assert_eq!(page_file(&path), None);
 }
 
-/// A file deleted while a handle is open: the handle still reads and writes its bytes, the
-/// name is free for a new, empty file, and closing the old handle brings nothing back.
-/// Wine: dlls/ntdll/tests/file.c test_file_disposition_information (a deleted file's open
-/// handle stays usable; the file is gone once it closes).
+/// A file deleted while a handle is open: the handle still reads and writes its bytes (Wine:
+/// "deleted file's handle: r=1 "old bytes, still""), and closing it brings nothing back.
+///
+/// The name is free for a new, empty file at once, as on the native hosts (POSIX unlink: the link
+/// goes before unlink returns, the contents stay until the last reference closes). That differs
+/// from Windows, where opening the name fails with ERROR_ACCESS_DENIED until the last handle
+/// closes (Wine: dlls/ntdll/tests/file.c 3312-3319 test_file_disposition_information, todo_wine;
+/// Wine 12 itself opens the old file: "deleted name: r=1 "old bytes""): logged, kernel32
+/// wide.rs delete_file.
 #[test]
 fn a_deleted_open_file_keeps_its_bytes_to_itself() {
     let path = "/t_create_visible7/gone.tmp";
@@ -206,4 +223,121 @@ fn a_deleted_open_file_keeps_its_bytes_to_itself() {
     assert_eq!(page_file(path), None, "the deleted file isn't stored");
     drop(new);
     assert_eq!(page_file(path).as_deref(), Some(&b"new"[..]));
+}
+
+/// What GetFileAttributesEx, _stat and winapi's prefetch do: open to read, look, close.
+fn look(path: &str) -> u64 {
+    let mut f = open(path, options().read(true)).unwrap();
+    let len = f.seek(SeekFrom::End(0)).unwrap();
+    f.flush().unwrap();
+    len
+}
+
+/// The page holds a save of 1000 bytes that the program is rewriting: looking at the file, by a
+/// handle that can't change it, doesn't give the page the unfinished one in the old one's place
+/// (issue 3070: a page closed then loses the save). The writer's own flush does, and its close.
+#[test]
+fn a_look_at_a_half_written_file_stores_nothing() {
+    let path = "/t_create_visible8/save.dat";
+    let old = vec![1u8; 1000];
+    page::FILES
+        .lock()
+        .unwrap()
+        .insert(path.to_string(), old.clone());
+    mem::mount_remote(path, 1000);
+    let mut w = open(path, options().write(true).create(true).truncate(true)).unwrap();
+    w.write_all(&[2; 10]).unwrap();
+    assert_eq!(look(path), 10);
+    assert_eq!(page_file(path), Some(old.clone()));
+    // Nor does a handle that could write and didn't.
+    drop(open(path, options().read(true).write(true)).unwrap());
+    assert_eq!(page_file(path), Some(old));
+
+    w.flush().unwrap();
+    assert_eq!(page_file(path), Some(vec![2; 10]));
+    w.write_all(&[3; 5]).unwrap();
+    assert_eq!(look(path), 15);
+    assert_eq!(page_file(path), Some(vec![2; 10]));
+    // The writer closes while a reader is open: its close stores, the reader's has nothing to.
+    let r = open(path, options().read(true)).unwrap();
+    drop(w);
+    let new = [vec![2u8; 10], vec![3; 5]].concat();
+    assert_eq!(page_file(path), Some(new.clone()));
+    drop(r);
+    assert_eq!(page_file(path), Some(new));
+}
+
+/// A program that looks at its log's length after every line: the page isn't given the whole log
+/// each time (issue 3070: 200 looks at a 1 MB log stored 100 MB), but once, at the close.
+#[test]
+fn looks_at_a_growing_file_store_nothing() {
+    let path = "/t_create_visible9/log.txt";
+    let mut w = open(path, options().write(true).create(true)).unwrap();
+    for i in 1..=200 {
+        w.write_all(&[3; 5000]).unwrap();
+        assert_eq!(look(path), i * 5000);
+        // (Never stored, so the page has no such file.)
+        assert_eq!(page_file(path), None);
+    }
+    drop(w);
+    assert_eq!(page_file(path).map(|f| f.len()), Some(1_000_000));
+}
+
+/// A handle that empties the file as it opens it changed it, though it can't write (kernel32's
+/// CREATE_ALWAYS with read access): its close stores the empty file, also when a writer that
+/// changed nothing has the file open.
+#[test]
+fn a_truncating_open_without_write_access_stores() {
+    let path = "/t_create_visible10/empty.dat";
+    for with_writer in [false, true] {
+        page::FILES
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), vec![1; 100]);
+        mem::mount_remote(path, 100);
+        let w = with_writer.then(|| open(path, options().write(true)).unwrap());
+        let t = open(path, options().read(true).truncate(true)).unwrap();
+        assert_eq!(page_file(path), Some(vec![1; 100]));
+        drop(t);
+        assert_eq!(page_file(path), Some(Vec::new()));
+        drop(w);
+        assert_eq!(page_file(path), Some(Vec::new()));
+    }
+}
+
+/// A program that ends without closing its files (timberwolf's bench.wat): the page gets every
+/// file a handle changed, once, and nothing of one that was only looked at or was deleted
+/// (issue 3072). Windows closes a process's handles when it ends (Microsoft: ExitProcess).
+#[test]
+fn an_exit_stores_the_files_left_open() {
+    let (a, b, gone, seen) = (
+        "/t_create_visible11/bench.wat",
+        "/t_create_visible11/new.txt",
+        "/t_create_visible11/gone.tmp",
+        "/t_create_visible11/seen.dat",
+    );
+    page::FILES
+        .lock()
+        .unwrap()
+        .insert(seen.to_string(), vec![1; 10]);
+    mem::mount_remote(seen, 10);
+    let mut wa = open(a, options().write(true).create(true)).unwrap();
+    wa.write_all(&flushed()).unwrap();
+    let _wb = open(b, options().write(true).create(true)).unwrap();
+    let mut wg = open(gone, options().write(true).create(true)).unwrap();
+    wg.write_all(b"temporary").unwrap();
+    mem::remove_file(Path::new(gone)).unwrap();
+    let _seen = open(seen, options().read(true).write(true)).unwrap();
+    assert_eq!((page_file(a), page_file(b)), (None, None));
+
+    mem::store_open("/t_create_visible11");
+    assert_eq!(page_file(a), Some(flushed()));
+    assert_eq!(page_file(b), Some(Vec::new()));
+    assert_eq!(page_file(gone), None);
+    assert_eq!(page_file(seen), Some(vec![1; 10]));
+
+    // Once: nothing changed since, so nothing is given again.
+    page::FILES.lock().unwrap().remove(a);
+    mem::store_open("/t_create_visible11");
+    assert_eq!(page_file(a), None);
 }

@@ -443,3 +443,70 @@ fn parameter_errors_come_before_sharing() {
         },
     );
 }
+
+/// How often the difference whose text starts with `what` was logged.
+fn differs(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .iter()
+        .filter(|(kind, area, w, _)| {
+            (*kind, *area) == ("differs", "kernel32") && w.starts_with(what)
+        })
+        .map(|(_, _, _, n)| n)
+        .sum()
+}
+
+/// Two things Windows does to a file that is open, and the hosts here don't, are logged (issue
+/// 3071): a deleted file's name stays taken until its last handle closes (Wine:
+/// dlls/ntdll/tests/file.c 3303-3334, ERROR_ACCESS_DENIED, todo_wine), and a replacing move
+/// over it is refused (the same file, test_file_rename_information, STATUS_ACCESS_DENIED).
+/// Neither is logged for a file nobody has open.
+#[test]
+fn deleting_or_replacing_an_open_file_is_logged() {
+    const DELETED: &str = "DeleteFile of a file that is still open";
+    const REPLACED: &str = "MoveFileEx(MOVEFILE_REPLACE_EXISTING) over a file that is open";
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::deleting_or_replacing_an_open_file_is_logged"
+        ),
+        || {
+            let root = tree("open-gone");
+            let mut ctx = setup();
+            let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            for name in ["a.dat", "b.dat", "c.dat"] {
+                std::fs::write(root.join(name), name).unwrap();
+            }
+            put_a(&mut ctx, 0x3000, b"share.dat\0");
+            // Nobody has the target open: replaced, as Windows does.
+            put_a(&mut ctx, 0x2000, b"a.dat\0");
+            assert!(MoveFileExA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                Ptr::new(0x3000),
+                1 // MOVEFILE_REPLACE_EXISTING
+            ));
+            assert_eq!((differs(DELETED), differs(REPLACED)), (0, 0));
+
+            let h = open(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ,
+                all,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(!h.is_invalid());
+            put_a(&mut ctx, 0x2000, b"b.dat\0");
+            assert!(MoveFileExA(&mut ctx, Ptr::new(0x2000), Ptr::new(0x3000), 1));
+            assert_eq!((differs(DELETED), differs(REPLACED)), (0, 1));
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x3000)));
+            assert_eq!((differs(DELETED), differs(REPLACED)), (1, 1));
+
+            assert!(CloseHandle(&mut ctx, h));
+            put_a(&mut ctx, 0x3000, b"c.dat\0");
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x3000)));
+            assert_eq!((differs(DELETED), differs(REPLACED)), (1, 1));
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        },
+    );
+}
