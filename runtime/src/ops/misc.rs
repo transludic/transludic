@@ -226,8 +226,45 @@ impl Context {
 
     #[inline]
     pub fn leave(self: &mut Context) {
-        self.cpu.regs.esp = self.cpu.regs.ebp;
-        self.cpu.regs.ebp = self.pop32();
+        let ebp = self.cpu.regs.ebp;
+        let old_ebp = self.memory.read_low::<u32>(ebp);
+        self.cpu.regs.esp = ebp.wrapping_add(4);
+        self.cpu.regs.ebp = old_ebp;
+    }
+
+    /// `enter size, level` with a 16-bit operand size (`66 C8`) in 32-bit code (Intel SDM vol.
+    /// 2A ENTER, OperandSize = 16, StackAddrSize = 32): BP pushed as a word on flat ESP,
+    /// enclosing frame pointers copied as words from `[EBP - 2*k]`, BP updated keeping EBP's
+    /// upper 16 bits, and ESP decremented by `bytes`.
+    pub fn enter16_flat(&mut self, bytes: u16, nesting: u8) {
+        let level = nesting % 32;
+        let mut sp = self.cpu.regs.esp.wrapping_sub(2);
+        self.memory.write_low::<u16>(sp, self.cpu.regs.get_bp());
+        let frame = sp;
+        if level > 0 {
+            let mut bp = self.cpu.regs.ebp;
+            for _ in 1..level {
+                bp = bp.wrapping_sub(2);
+                let v = self.memory.read::<u16>(bp);
+                sp = sp.wrapping_sub(2);
+                self.memory.write_low::<u16>(sp, v);
+            }
+            sp = sp.wrapping_sub(2);
+            self.memory.write_low::<u16>(sp, frame as u16);
+        }
+        self.cpu.regs.set_bp(frame as u16);
+        self.cpu.regs.esp = sp.wrapping_sub(bytes as u32);
+    }
+
+    /// `leave` with a 16-bit operand size (`66 C9`) in 32-bit code (Intel SDM vol. 2A LEAVE,
+    /// OperandSize = 16, StackAddrSize = 32): ESP = EBP, then BP popped as a word keeping EBP's
+    /// upper 16 bits.
+    #[inline]
+    pub fn leave16_flat(&mut self) {
+        let ebp = self.cpu.regs.ebp;
+        let bp = self.memory.read_low::<u16>(ebp);
+        self.cpu.regs.esp = ebp.wrapping_add(2);
+        self.cpu.regs.set_bp(bp);
     }
 
     /// `enter size, level` in 16-bit (real-mode) code: operand and stack size 16, so BP is

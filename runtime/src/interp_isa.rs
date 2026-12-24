@@ -27,6 +27,9 @@ pub enum Flow {
     Next,
     Jump(u32),
     Call(u32),
+    /// 16-bit near/far call in 32-bit code (`66 E8`, `66 FF /2`, `66 9A`, `66 FF /3`):
+    /// pushes 2-byte return IP (`next as u16`) instead of 4-byte EIP.
+    Call16(u32),
     Ret(u32),
 }
 
@@ -900,36 +903,143 @@ fn loop_counts_cx(i: &Instruction) -> bool {
     )
 }
 
+/// Whether a near call/jmp in 32-bit mode uses a 16-bit operand size (`66` prefix).
+fn is_branch16(i: &Dec) -> bool {
+    i.op0_kind() == OpKind::NearBranch16
+        || (i.op0_kind() != OpKind::NearBranch32 && size_of(i, 0) == 2)
+}
+
+/// Target `(selector, offset)` of a far `JMP` or `CALL` (`m16:32`, `m16:16`, `ptr16:32`, `ptr16:16`).
+fn far_target(ctx: &Context, i: &Dec) -> (u16, u32) {
+    use iced_x86::Code;
+    match i.code() {
+        Code::Jmp_ptr1632 | Code::Call_ptr1632 => (i.far_branch_selector(), i.far_branch32()),
+        Code::Jmp_ptr1616 | Code::Call_ptr1616 => {
+            (i.far_branch_selector(), i.far_branch16() as u32)
+        }
+        Code::Jmp_m1632 | Code::Call_m1632 => {
+            let a = ea(ctx, i);
+            let ofs = ctx.memory.read::<u32>(a);
+            let sel = ctx.memory.read::<u16>(a.wrapping_add(4));
+            (sel, ofs)
+        }
+        _ => {
+            let a = ea(ctx, i);
+            let ofs = ctx.memory.read::<u16>(a) as u32;
+            let sel = ctx.memory.read::<u16>(a.wrapping_add(2));
+            (sel, ofs)
+        }
+    }
+}
+
 /// jmp/call/ret, conditional jumps and loops (tc control_flow.rs and func.rs).
 fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
+    use iced_x86::Code;
     let target = |ctx: &Context| match i.op0_kind() {
         OpKind::NearBranch32 => i.near_branch32(),
+        OpKind::NearBranch16 => i.near_branch16() as u32,
         _ => get(ctx, i, 0),
     };
+    let near_branch = |i: &Instruction| match i.op0_kind() {
+        OpKind::NearBranch16 => i.near_branch16() as u32,
+        _ => i.near_branch32(),
+    };
     Some(match i.mnemonic() {
-        // irops: a far jump through memory (`jmp m16:32`, ff /5) in a Windows program: to the
-        // pointer's offset dword. The selector word after it is not read, as translated code
-        // doesn't (tc codegen func.rs indirect_target; issue 2968). A flat DOS program's is
-        // not taken (the operand read below names it); real mode has its own (interp/real.rs).
-        Jmp if i.code() == iced_x86::Code::Jmp_m1632 && !crate::dos::installed() => {
-            Flow::Jump(ctx.memory.read::<u32>(ea(ctx, i)))
+        // Far jump (m16:32, m16:16, ptr16:32, ptr16:16): check selector in Windows mode,
+        // apply selector base in flat DOS mode (0 when flat).
+        Jmp if matches!(
+            i.code(),
+            Code::Jmp_m1632 | Code::Jmp_m1616 | Code::Jmp_ptr1632 | Code::Jmp_ptr1616
+        ) =>
+        {
+            let (sel, ofs) = far_target(ctx, i);
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "jmp far", sel);
+            }
+            let ofs = if crate::dos::installed() {
+                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            } else {
+                ofs
+            };
+            Flow::Jump(ofs)
         }
-        Jmp => Flow::Jump(target(ctx)),
-        Call => Flow::Call(target(ctx)),
+        Jmp => {
+            let t = target(ctx);
+            Flow::Jump(if is_branch16(i) { t & 0xffff } else { t })
+        }
+        // Far call (m16:32, m16:16, ptr16:32, ptr16:16): check selector in Windows mode,
+        // push CS slot (4 bytes for 32-bit, 2 bytes for 16-bit), then caller pushes return EIP/IP.
+        Call if matches!(
+            i.code(),
+            Code::Call_m1632 | Code::Call_m1616 | Code::Call_ptr1632 | Code::Call_ptr1616
+        ) =>
+        {
+            let wide = matches!(i.code(), Code::Call_m1632 | Code::Call_ptr1632);
+            let (sel, ofs) = far_target(ctx, i);
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "call far", sel);
+            }
+            let ofs = if crate::dos::installed() {
+                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            } else {
+                ofs
+            };
+            if wide {
+                ctx.push32(ctx.cpu.regs.cs as u32);
+                Flow::Call(ofs)
+            } else {
+                ctx.push16_flat(ctx.cpu.regs.cs);
+                Flow::Call16(ofs & 0xffff)
+            }
+        }
+        Call => {
+            let t = target(ctx);
+            if is_branch16(i) {
+                Flow::Call16(t & 0xffff)
+            } else {
+                Flow::Call(t)
+            }
+        }
         Ret => {
-            let t = ctx.pop32();
+            let o16 = matches!(i.code(), Code::Retnw | Code::Retnw_imm16);
+            let t = if o16 {
+                ctx.pop16_flat() as u32
+            } else {
+                ctx.pop32()
+            };
             if i.op_count() == 1 {
                 ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
             }
             Flow::Ret(t)
         }
-        // A protected-mode interrupt handler's return (an interpreted AIL/32 driver's IRQ
-        // handler): eip, then cs and eflags, which the caller restores, as translated iretd
-        // does (tc codegen func.rs).
+        // Protected-mode interrupt return (Intel SDM vol. 2A IRET/IRETD, same privilege level):
+        // pops EIP, CS, and EFLAGS (12 bytes for IRETD; 6 bytes for 16-bit IRETW), checks CS in
+        // Windows mode, and restores EFLAGS (plus DOS IF when installed).
         Iretd => {
-            let t = ctx.pop32();
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
+            let esp = ctx.cpu.regs.esp;
+            let t = ctx.memory.read_low::<u32>(esp);
+            let sel = ctx.memory.read_low::<u32>(esp.wrapping_add(4)) as u16;
+            let eflags = ctx.memory.read_low::<u32>(esp.wrapping_add(8));
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "iretd", sel);
+            }
+            ctx.cpu.regs.esp = esp.wrapping_add(12);
+            popped_if(eflags, i);
+            ctx.cpu.flags = Flags::from_bits_retain(eflags);
+            Flow::Ret(t)
+        }
+        Iret => {
+            let esp = ctx.cpu.regs.esp;
+            let t = ctx.memory.read_low::<u16>(esp) as u32;
+            let sel = ctx.memory.read_low::<u16>(esp.wrapping_add(2));
+            let flags16 = ctx.memory.read_low::<u16>(esp.wrapping_add(4)) as u32;
+            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
+                far_transfer_err(ctx, i, "iretw", sel);
+            }
+            ctx.cpu.regs.esp = esp.wrapping_add(6);
+            popped_if(flags16, i);
+            ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | flags16);
             Flow::Ret(t)
         }
         // irops: a far return (Intel SDM vol. 2B RET, same privilege level): eip, then the
@@ -942,10 +1052,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         // 0000FFFFH; CS <- Pop() (16-bit); then ESP <- ESP + SRC (imm16). So eip is the
         // zero-extended IP, the selector is the word after it, and the pops take 4 bytes.
         Retf => {
-            let o16 = matches!(
-                i.code(),
-                iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16
-            );
+            let o16 = matches!(i.code(), Code::Retfw | Code::Retfw_imm16);
             let esp = ctx.cpu.regs.esp;
             let sel = if o16 {
                 ctx.memory.read::<u16>(esp.wrapping_add(2))
@@ -956,22 +1063,22 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 retf_far(ctx, i, sel);
             }
             let t = if o16 {
-                ctx.pop16_flat() as u32
+                ctx.memory.read_low::<u16>(esp) as u32
             } else {
-                ctx.pop32()
+                ctx.memory.read_low::<u32>(esp)
             };
             let n = if i.op_count() == 1 {
                 i.immediate16() as u32
             } else {
                 0
             };
-            let cs_slot = if o16 { 2 } else { 4 };
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(cs_slot).wrapping_add(n);
+            let pops = if o16 { 4u32 } else { 8u32 };
+            ctx.cpu.regs.esp = esp.wrapping_add(pops).wrapping_add(n);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
             if cond(ctx, i.condition_code()) {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -984,7 +1091,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 c & 0xffff == 0
             };
             if zero {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -1011,7 +1118,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                     _ => true,
                 };
             if go {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -1022,19 +1129,26 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
 
 // irops: retf, aam/aad and aaa/aas/daa/das (runtime ops/bcd.rs).
 
-/// retf to selector `sel`, not cs, in a Win32 program: other code segments aren't modelled, so
-/// it is reported (THESEUS_FAIL kind `retf-far`) and stops, as `unimplemented` does.
+/// Far transfer (`retf`, `iretd`, `jmp far`, `call far`) to selector `sel`, not cs, in a Win32
+/// program: other code segments aren't modelled, so it is reported (THESEUS_FAIL kind
+/// `retf-far`) and stops, as `unimplemented` does.
 #[cold]
 #[inline(never)]
-fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+fn far_transfer_err(ctx: &Context, i: &Instruction, kind: &str, sel: u16) -> ! {
     ctx.dump();
     let ip = i.ip32();
     crate::note_failure("retf-far", ip);
     panic!(
-        "interp: retf at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
+        "interp: {kind} at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
          not modelled",
         ctx.cpu.regs.cs
     );
+}
+
+#[cold]
+#[inline(never)]
+fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+    far_transfer_err(ctx, i, "retf", sel)
 }
 
 /// The decimal adjusts (runtime ops/bcd.rs). aam with imm8 0 is a divide error, which goes to
@@ -1625,8 +1739,12 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             };
             set(ctx, i, 0, v);
         }
+        Leave if i.code() == iced_x86::Code::Leavew => ctx.leave16_flat(),
         Leave => ctx.leave(),
         // irops: any nesting level (runtime ops/misc.rs enter).
+        Enter if i.code() == iced_x86::Code::Enterw_imm16_imm8 => {
+            ctx.enter16_flat(i.immediate16(), i.immediate8_2nd())
+        }
         Enter => ctx.enter(i.immediate16(), i.immediate8_2nd()),
         Xchg => {
             let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));

@@ -190,6 +190,11 @@ fn interp_served(
                 depth += 1;
                 pc = t;
             }
+            Flow::Call16(t) => {
+                ctx.push16_flat(next as u16);
+                depth += 1;
+                pc = t;
+            }
             Flow::Ret(t) => {
                 if depth == 0 {
                     return Ok(t);

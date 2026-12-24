@@ -1334,6 +1334,15 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
             }
             Ok(x.next)
         }
+        Flow::Call16(t) => {
+            ctx.push16_flat(x.next as u16);
+            let r = ctx.dispatch(t);
+            if !came_back(ctx, r, x.next) {
+                note_resume(x.next);
+                return Err(r);
+            }
+            Ok(x.next)
+        }
         Flow::Ret(t) => Err(t),
     }
 }
@@ -1454,6 +1463,17 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     head = true;
                     break;
                 }
+                Flow::Call16(t) => {
+                    ctx.push16_flat(next as u16);
+                    let r = ctx.dispatch(t);
+                    if !came_back(ctx, r, next) {
+                        note_resume(next);
+                        return r;
+                    }
+                    pc = next;
+                    head = true;
+                    break;
+                }
                 Flow::Ret(t) => return t,
             }
         }
@@ -1476,6 +1496,8 @@ mod tests_bit_strings;
 mod tests_cache;
 #[cfg(test)]
 mod tests_code_copy;
+#[cfg(test)]
+mod tests_ctrl_audit;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]

@@ -551,8 +551,7 @@ impl Fe<'_> {
     }
 
     /// A far return or iretd at a block's end: its offset, the stack popped of it, the selector
-    /// (ignored) and iretd's flags (the runtime, which called the handler, restores those). None
-    /// for a near return.
+    /// (ignored), and for iretd the popped eflags (and DOS IF). None for a near return.
     pub(super) fn far_ret(&mut self, i: &Instruction) -> Option<V> {
         use Code::*;
         let (size, pops) = match i.code() {
@@ -565,8 +564,21 @@ impl Fe<'_> {
         };
         let esp = self.reg32(Register::ESP);
         let t = self.load(size, false, esp);
+        let f = if i.code() == Iretd {
+            let at_f = self.binc(Bin::Add, esp, 8);
+            Some(self.load(4, false, at_f))
+        } else {
+            None
+        };
         let sp = self.binc(Bin::Add, esp, pops);
         self.set_reg32(Register::ESP, sp);
+        if let Some(f) = f {
+            let ip = self.c(i.ip32());
+            self.ask_dos(SET_IF, f, ip);
+            self.flags = Some(f);
+            self.pending = None;
+            self.applied = false;
+        }
         Some(t)
     }
 }

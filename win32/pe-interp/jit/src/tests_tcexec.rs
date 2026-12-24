@@ -398,6 +398,10 @@ pub(crate) fn interp(ctx: &mut Context, mut pc: u32) -> u32 {
                 ctx.push32(next);
                 pc = t;
             }
+            Flow::Call16(t) => {
+                ctx.push16_flat(next as u16);
+                pc = t;
+            }
         }
     }
     panic!("interpreter: no end at {pc:#x}");
