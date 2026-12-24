@@ -17,7 +17,7 @@ fn emit(r: &ir::Region, others: &[&ir::Region], marks: &[u32]) -> String {
     plan.return_flags(marks.iter().copied().collect());
     let by_pc = others.iter().map(|r| (r.pc, *r)).collect();
     let resolve = |pc: u32| (pc != r.pc).then(|| format!("tcc_{pc:x}"));
-    llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0
+    llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0
 }
 
 #[test]

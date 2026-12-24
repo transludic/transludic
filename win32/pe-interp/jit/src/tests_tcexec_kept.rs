@@ -23,7 +23,7 @@ fn emit(r: &ir::Region, kept: &[u32]) -> String {
     let list: BTreeSet<u32> = kept.iter().copied().collect();
     plan.kept = Some(HashMap::from([(r.pc, list)]));
     let resolve = |pc: u32| (pc != r.pc).then(|| format!("tcc_{pc:x}"));
-    llvm::module_tc_linked(r, &[(r.pc, r)].into(), &resolve, false, &plan).0
+    llvm::module_tc_linked(r, &[(r.pc, r)].into(), &resolve, &plan).0
 }
 
 /// What the entry switches of `ll` list, one line each.
@@ -95,7 +95,6 @@ fn a_modules_own_resumes_stay_entries() {
             prep: &prep,
             ..Hooks::none()
         },
-        false,
         false,
         |ll| {
             *ll = emit(&r, &[CODE]);
