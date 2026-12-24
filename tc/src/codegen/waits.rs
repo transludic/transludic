@@ -256,6 +256,29 @@ impl Ids {
     }
 }
 
+/// `mov` between general registers, memory and constants, not of a segment register.
+fn gpr_or_memory(i: &Instruction) -> Option<()> {
+    (i.op0_kind() == OpKind::Memory || i.op0_register().is_gpr()).then_some(())
+}
+
+fn imm(i: &Instruction) -> u64 {
+    (0..i.op_count())
+        .filter(|&n| {
+            matches!(
+                i.op_kind(n),
+                OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate64
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+            )
+        })
+        .fold(0, |v, n| v << 8 ^ i.immediate(n))
+}
+
 /// The `size` bytes of value `id`.
 fn whole_of(id: Id, size: usize) -> Vec<Cell> {
     (0..size as u8).map(|part| Cell { id, part }).collect()
