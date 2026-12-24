@@ -219,7 +219,14 @@ fn unwound_to_a_block_without_an_entry() {
         ) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], rows);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(rows),
+        );
         ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
         ctx.memory.bytes[CALLEE as usize..][..2].copy_from_slice(&[0x40, 0xc3]);
         // From each block, with no call refused and with each one refused in turn.

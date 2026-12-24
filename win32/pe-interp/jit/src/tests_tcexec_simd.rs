@@ -429,7 +429,14 @@ fn interp_one(code: &[u8], x: u128, y: u128) -> u128 {
     use iced_x86::{Decoder, DecoderOptions};
     use runtime::interp_api::step_instr;
     use runtime::{CPU, Context, Memory};
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 16), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 16),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.cpu64.xmm[0] = x;
     ctx.cpu64.xmm[1] = y;
     let ins = Decoder::with_ip(32, code, 0x1000, DecoderOptions::NONE).decode();

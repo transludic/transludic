@@ -47,7 +47,14 @@ fn context(code: &[u8]) -> Context {
     memory[CODE..][..code.len()].copy_from_slice(code);
     // mov edx, 9; ret
     memory[TAIL..][..6].copy_from_slice(&[0xba, 9, 0, 0, 0, 0xc3]);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], FUNCS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(FUNCS),
+    );
     ctx.cpu.regs.esp = STACK;
     super::add_code_range(CODE, DATA, true);
     ctx

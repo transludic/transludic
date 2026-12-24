@@ -744,7 +744,6 @@ impl Xl {
                 }
             }
         });
-        table.sort_by_key(|e| e.0);
         let cpu = CPU {
             long_mode: true,
             ..CPU::default()
@@ -754,8 +753,8 @@ impl Xl {
             0,
             0,
             Memory::leak_new((lay.base as usize) + REGION),
-            &[],
-            Vec::leak(table),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(&table),
         );
         // The code is in guest memory too, as a program's is (dispatch reads it, looking
         // for jump thunks).

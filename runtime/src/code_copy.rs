@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
-use crate::{Context, FuncFn};
+use crate::{CodeMap, Context, FuncFn};
 
 /// `len` bytes at `dst` that were found equal to the function at `src`.
 struct CodeCopy {
@@ -49,40 +49,6 @@ static COPIES: Mutex<Copies> = Mutex::new(Copies {
     missed: BTreeMap::new(),
 });
 
-/// The 4 KiB pages that hold translated code, as a bitmap over the address space (128 KiB):
-/// one load answers for an address (the interpreter's rule for where code may be).
-struct CodePages {
-    bits: Box<[u64; PAGE_WORDS]>,
-}
-
-const PAGE_WORDS: usize = (1 << 20) / 64;
-static CODE_PAGES: OnceLock<CodePages> = OnceLock::new();
-
-impl CodePages {
-    fn new(funcs: &[(u32, FuncFn)]) -> Self {
-        let mut bits: Box<[u64; PAGE_WORDS]> =
-            vec![0; PAGE_WORDS].into_boxed_slice().try_into().unwrap();
-        for &(addr, _) in funcs {
-            let page = (addr >> 12) as usize;
-            bits[page / 64] |= 1 << (page % 64);
-        }
-        CodePages { bits }
-    }
-
-    fn has_code(&self, addr: u32) -> bool {
-        let page = (addr >> 12) as usize;
-        self.bits[page / 64] & (1 << (page % 64)) != 0
-    }
-}
-
-/// Whether the 4 KiB page holding `addr` has translated code (the interpreter only runs code
-/// near translated code).
-#[allow(dead_code)]
-pub(crate) fn page_has_code(ctx: &Context, addr: u32) -> bool {
-    let pages = CODE_PAGES.get_or_init(|| CodePages::new(ctx.funcs));
-    pages.has_code(addr)
-}
-
 /// The translated functions as address ranges: each run of the table's blocks that belong to one
 /// function, from its first block to where the next run starts. The last block's own end isn't
 /// known here, so a run with no neighbour ends with the page its last block starts in.
@@ -94,20 +60,21 @@ struct Runs {
 
 static RUNS: OnceLock<Runs> = OnceLock::new();
 
-fn runs_of(funcs: &[(u32, FuncFn)]) -> Box<[(u32, u32)]> {
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < funcs.len() {
-        let mut j = i + 1;
-        while j < funcs.len() && std::ptr::fn_addr_eq(funcs[j].1, funcs[i].1) {
-            j += 1;
+fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
+    // (first block, last block, function)
+    let mut runs: Vec<(u32, u32, FuncFn)> = Vec::new();
+    for (addr, f) in funcs.iter() {
+        match runs.last_mut() {
+            Some((_, last, g)) if std::ptr::fn_addr_eq(*g, f) => *last = addr,
+            _ => runs.push((addr, addr, f)),
         }
-        let page_end = (funcs[j - 1].0 | 0xfff).saturating_add(1);
-        let end = funcs.get(j).map_or(page_end, |next| next.0.min(page_end));
-        runs.push((funcs[i].0, end));
-        i = j;
     }
-    runs.into()
+    let end = |i: usize| {
+        let page_end = (runs[i].1 | 0xfff).saturating_add(1);
+        runs.get(i + 1)
+            .map_or(page_end, |next| next.0.min(page_end))
+    };
+    (0..runs.len()).map(|i| (runs[i].0, end(i))).collect()
 }
 
 /// The bytes of a function's range that are its code: without the padding after it (int3, nop
@@ -157,9 +124,7 @@ impl Context {
     /// Whether `addr` is on a page that holds translated code: code there that has no
     /// translation is the image's own (a function tc didn't find), never a copy.
     fn in_translated_page(&self, addr: u32) -> bool {
-        let page = addr & !0xfff;
-        let i = self.funcs.partition_point(|(a, _)| *a < page);
-        self.funcs.get(i).is_some_and(|(a, _)| *a <= page | 0xfff)
+        self.funcs.on_page(addr)
     }
 
     /// The function whose code is at `pc`: every run of the table is compared with the bytes
@@ -167,11 +132,11 @@ impl Context {
     /// of the bytes at `pc` (a longer function that begins like a shorter one, or two alike).
     fn search(&self, pc: u32) -> Found {
         let cached = RUNS.get_or_init(|| Runs {
-            table: self.funcs.as_ptr() as usize,
+            table: self.funcs.id(),
             runs: runs_of(self.funcs),
         });
         let own;
-        let runs = if cached.table == self.funcs.as_ptr() as usize {
+        let runs = if cached.table == self.funcs.id() {
             &cached.runs
         } else {
             // (Another table than the program's first: tests.)
@@ -304,7 +269,7 @@ mod tests {
     const TWIN1: u32 = 0x2060;
     const TWIN2: u32 = 0x2080;
     const STEM: u32 = 0x20c0;
-    static FUNCS: &[(u32, FuncFn)] = &[
+    const FUNCS: &[(u32, FuncFn)] = &[
         (LONG, f),
         (LONG + 0x10, f),
         (SHORT, g),
@@ -332,12 +297,19 @@ mod tests {
             }
         }
         memory[STEM..][..8].copy_from_slice(&long()[..8]);
-        Context::new(CPU::default(), 0, 0, memory, &[], FUNCS)
+        Context::new(
+            CPU::default(),
+            0,
+            0,
+            memory,
+            CodeMap::EMPTY,
+            CodeMap::made(FUNCS),
+        )
     }
 
     #[test]
     fn runs_and_padding() {
-        let runs = runs_of(FUNCS);
+        let runs = runs_of(CodeMap::made(FUNCS));
         let want = [
             (LONG, SHORT),
             (SHORT, TWIN1),
@@ -350,7 +322,7 @@ mod tests {
         // A neighbour past the page of the last block: the page's end.
         let far: &[(u32, FuncFn)] = &[(0x1ff0, f), (0x5000, g), (u32::MAX - 3, h)];
         assert_eq!(
-            &runs_of(far)[..],
+            &runs_of(CodeMap::made(far))[..],
             [(0x1ff0, 0x2000), (0x5000, 0x6000), (u32::MAX - 3, u32::MAX)]
         );
         assert_eq!(code_of(&[0xb8, 0, 0, 0, 0, 0xc3, 0xcc, 0x90, 0]).len(), 6);
@@ -475,23 +447,5 @@ mod tests {
         assert_eq!(ctx.copied_code(at), None);
         assert!(ctx.in_translated_page(0x2fff) && ctx.in_translated_page(0x2000));
         assert!(!ctx.in_translated_page(0x1fff) && !ctx.in_translated_page(0x3000));
-    }
-
-    #[test]
-    fn code_pages() {
-        let funcs: &[(u32, FuncFn)] = &[
-            (0x401000, f),
-            (0x401ff0, f),
-            (0x1062_0dc0, f),
-            (u32::MAX, f),
-        ];
-        let pages = CodePages::new(funcs);
-        for a in [0x401000, 0x401fff, 0x1062_0000, 0x1062_0dc0, 0x1062_0fff] {
-            assert!(pages.has_code(a), "{a:#x}");
-        }
-        assert!(pages.has_code(0xffff_f000));
-        for a in [0, 0x400fff, 0x402000, 0x1062_1000, 0xffff_efff] {
-            assert!(!pages.has_code(a), "{a:#x}");
-        }
     }
 }

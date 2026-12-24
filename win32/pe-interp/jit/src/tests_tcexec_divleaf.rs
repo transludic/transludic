@@ -37,7 +37,14 @@ struct Run {
 /// registers in a frame of their own.
 fn check(name: &str, caller: Asm, leaf: Asm, private: usize, runs: &[Run]) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions = [
         install_leaf(&mut ctx, CODE, caller),
         install_leaf(&mut ctx, LEAF, leaf),
@@ -277,7 +284,14 @@ fn divide_error_before_the_return_after_an_x87_leaf() {
 fn a_private_divide_helper_whose_stack_wraps() {
     const OUT: u32 = DATA + 0x80;
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = b(|a| {
         for i in 0..2 {
             // Without pushes: the interpreter's debug build has overflow checks on those.

@@ -262,7 +262,14 @@ fn the_host_runs_its_row() {
     let Some(m) = load(&ll, &stubs(&Default::default()), "calls_row", &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let done = 0x8000_0010;
     for (edx, ecx) in [
         (0, NEXT),

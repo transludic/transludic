@@ -118,7 +118,7 @@ fn mix_context(dst: u32) -> Context {
     code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
     let mut ctx = context(&code);
     ctx.memory[MIX_AT..][..MIX.len()].copy_from_slice(&MIX);
-    ctx.funcs = MIX_FUNCS;
+    ctx.funcs = crate::CodeMap::made(MIX_FUNCS);
     ctx
 }
 

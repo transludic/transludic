@@ -40,7 +40,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use host::SingleThreader;
-use runtime::{CPU, Cont, Context, EXEData, Flags, Mappings, Memory, Regs};
+use runtime::{CPU, CodeMap, Cont, Context, EXEData, Flags, Mappings, Memory, Regs};
 
 /// DOS/4GW's selectors: flat code and data (base 0), the PSP and the environment.
 pub const SEL_CODE: u16 = 0x170;
@@ -94,6 +94,18 @@ pub const DEFAULT_TIMER: u32 = 0x000f_f010;
 /// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535). Under
 /// 1 MB beside the others, for the same reason: a program may read the code 0202h points at.
 pub const DEFAULT_EXCEPTION: u32 = 0x000f_f020;
+/// The blocks this layer adds to a program's.
+const HANDLERS: CodeMap<runtime::ContFn> = CodeMap(&[
+    runtime::code_table!(
+        runtime::ContFn,
+        [
+            (DEFAULT_HANDLER, default_handler as runtime::ContFn),
+            (DEFAULT_TIMER, default_timer),
+            (DEFAULT_EXCEPTION, default_exception),
+        ]
+    ),
+    runtime::RETURN_FROM_X86_ROW,
+]);
 /// The bytes at DEFAULT_HANDLER, DEFAULT_TIMER and DEFAULT_EXCEPTION. Never executed (the
 /// addresses are dispatch keys for default_handler, default_timer and default_exception); a
 /// program that looks sees a handler that isn't a bare IRET, as a DPMI host's default handlers,
@@ -294,7 +306,7 @@ fn set_cf(ctx: &mut Context, on: bool) {
 }
 
 /// The real-mode address vector `n` starts at (an iret of its own; setup_real_mode).
-pub fn bios_vector(n: u8) -> (u16, u16) {
+pub const fn bios_vector(n: u8) -> (u16, u16) {
     (0xf000, 0xfe00 + n as u16)
 }
 
@@ -603,13 +615,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     });
     runtime::set_divide_error_hook(exc::divide_error);
 
-    let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
-    blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
-    blocks.push((DEFAULT_HANDLER, default_handler));
-    blocks.push((DEFAULT_TIMER, default_timer));
-    blocks.push((DEFAULT_EXCEPTION, default_exception));
-    blocks.sort_by_key(|(a, _)| *a);
-    let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
+    let blocks = CodeMap::join([exe.blocks, HANDLERS]);
     // Nothing is laid out past the image, the heap and the VBE framebuffer: accesses there log
     // natively what traps on the web (64 KB on, for reads that run a little past a block's end).
     let layout_top = top.max(heap_end).max(vga::LFB_BASE + vga::VRAM);

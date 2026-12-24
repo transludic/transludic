@@ -208,11 +208,11 @@ fn heap_stdcall_from_interpreted_code() {
             const FREE: u32 = 0x500110;
             const CODE: u32 = 0x500000;
             const DONE: u32 = runtime::RETURN_FROM_X86_ADDR32;
-            ctx.blocks = &[
+            ctx.blocks = runtime::CodeMap::made(&[
                 (ALLOC, HeapAlloc_stdcall),
                 (FREE, HeapFree_stdcall),
                 (DONE, runtime::Context::return_from_x86),
-            ];
+            ]);
             runtime::interp_api::set_enabled(true);
             runtime::interp_api::add_code_range(CODE, CODE + 16, true);
             let ops = [

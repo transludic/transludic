@@ -358,7 +358,14 @@ pub(crate) fn test_ctx(n: u32) -> Context {
     set_enabled(true);
     assert!(CODE + n * SPAN <= DATA, "too many cases");
     add_code_range(CODE, CODE + n * SPAN, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     // A TEB inside the data the runs fill (tests_dirflag's fs: cases): DATA + 0x80.
     ctx.cpu.regs.fs_base = DATA + 0x80;
     ctx

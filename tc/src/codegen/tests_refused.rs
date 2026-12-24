@@ -560,14 +560,11 @@ fn load(out: &Path) -> &'static Loaded {
         code.insert(entry, Code { at, of, how });
     }
     assert!(!code.is_empty(), "no wrapper found in the generated code");
-    let list = text.split_once("const FUNCS: ").unwrap().1;
-    let list = &list[..list.find("];").unwrap()];
-    let owner = list
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("(0x"))
-        .map(|l| {
-            let f = l.split_once("f_").unwrap().1;
-            (hex(l), code.get(&hex(f)).copied())
+    let owner = crate::tables::read_code_map(&text, "FUNCS")
+        .into_iter()
+        .map(|(addr, f)| {
+            let f = f.strip_prefix("f_").expect("a function of the module");
+            (addr, code.get(&hex(f)).copied())
         })
         .collect();
     let xmm_off = symbol("tcir_xmm_off");
@@ -604,7 +601,14 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
         .map(|(&a, _)| (a, call as FuncFn))
         .collect();
     let memory = runtime::Memory::leak_new(SIZE);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], funcs.leak());
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&funcs),
+    );
     runtime::set_divide_error_hook(divide_error);
     let xmm = Box::leak(Box::new(Xmm([0; 256])));
     if l.xmm_off != 0 {

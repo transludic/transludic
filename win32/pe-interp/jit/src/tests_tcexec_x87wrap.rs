@@ -96,7 +96,14 @@ fn scalar_store_with_a_stream_across_4gb() {
     let _serial = crate::tests_exec::serial();
     let guest = Guest::new();
     // Only its registers are used.
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for single in [true, false] {
         let size = if single { 4 } else { 8 };
         let code = b(move |a| {

@@ -68,7 +68,14 @@ const CASES: [Case; 5] = [
 fn truncated_dot_products_that_end_in_zeros_and_nans() {
     const OUT: u32 = DATA + 0x100;
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let r = install_leaf(
         &mut ctx,
         CODE,

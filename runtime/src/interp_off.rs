@@ -23,7 +23,7 @@ pub(crate) fn force_active() -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn forced(_: &[(u32, FuncFn)], _: u32, _: FuncFn) -> bool {
+pub(crate) fn forced(_: crate::CodeMap<FuncFn>, _: u32, _: FuncFn) -> bool {
     false
 }
 

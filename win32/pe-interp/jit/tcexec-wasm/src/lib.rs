@@ -80,8 +80,8 @@ pub extern "C" fn tcx_init() {
         0,
         0,
         Memory::leak_new(GUEST as usize),
-        &[],
-        &[],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
     );
     let r = Box::new(Runner {
         ctx,

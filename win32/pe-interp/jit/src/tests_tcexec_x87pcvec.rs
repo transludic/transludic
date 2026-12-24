@@ -46,7 +46,14 @@ fn shape(op: &'static str) -> Option<(String, crate::tests_exec::Asm)> {
 #[test]
 pub(crate) fn tc_x87_fp64_matches_the_hardware() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let ops: BTreeSet<&'static str> = VECTORS.iter().map(|v| v.0).collect();
     let (mut bad, mut ran) = (vec![], 0);
     for op in ops {

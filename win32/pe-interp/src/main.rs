@@ -44,7 +44,7 @@
 
 use std::sync::OnceLock;
 
-use runtime::{Cont, ContFn, Context, Mapping, Mappings, Memory, ModuleData, Regs};
+use runtime::{CodeMap, Cont, ContFn, Context, Mapping, Mappings, Memory, ModuleData, Regs};
 
 include!(concat!(env!("OUT_DIR"), "/stubs.rs"));
 
@@ -185,6 +185,9 @@ impl SoftExports {
 }
 
 impl winapi::kernel32::DLLs for SoftExports {
+    fn add_exports(&mut self, tables: &'static [winapi::kernel32::ModuleExports]) {
+        self.0.add_exports(tables)
+    }
     fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
         self.0.register_export(dll, func, addr)
     }
@@ -677,7 +680,7 @@ fn guest_path(host: &std::path::Path) -> String {
 
 struct Program {
     modules: Vec<&'static ModuleData>,
-    builtins: Vec<(u32, ContFn)>,
+    builtins: CodeMap<ContFn>,
 }
 
 /// Load the exe and its DLLs (see the module comment).
@@ -1032,8 +1035,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
             } else {
                 0..0
             },
-            blocks: &[],
-            funcs: &[],
+            funcs: runtime::CodeMap::EMPTY,
             init: if i == 0 { init } else { init_none },
         };
         modules.push(&*Box::leak(Box::new(data)));
@@ -1056,7 +1058,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
             .enumerate()
             .map(|(k, &f)| (STUB_BASE + k as u32, f)),
     );
-    builtins.sort_by_key(|(a, _)| *a);
+    let builtins = CodeMap::made(&builtins);
     let _ = SOFT.set(soft_imports());
     let _ = SOFT_GPA.set(envvar::var_os("THESEUS_SOFT_GPA").is_some());
     *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
@@ -1245,7 +1247,6 @@ fn main() {
     for m in &program.modules[1..] {
         eprintln!("pe-interp: {} at {:#x} ({})", m.name, m.base, m.path);
     }
-    let builtins: &'static [(u32, ContFn)] = Box::leak(program.builtins.into_boxed_slice());
     let exe = program.modules[0];
     let dlls: &'static [&'static ModuleData] =
         Box::leak(program.modules[1..].to_vec().into_boxed_slice());
@@ -1254,7 +1255,7 @@ fn main() {
     let main = std::thread::Builder::new()
         .name("main".into())
         .stack_size(1 << 30)
-        .spawn(move || winapi::program::run(exe, dlls, builtins, register));
+        .spawn(move || winapi::program::run(exe, dlls, program.builtins, register));
     match main.map(|t| t.join()) {
         Ok(Ok(())) => {}
         Ok(Err(_)) => std::process::exit(101),

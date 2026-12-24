@@ -244,7 +244,7 @@ fn build(
         funcs.extend(blocks.iter().map(|&pc| (pc, WRAPPERS[k])));
     }
     funcs.sort_by_key(|f| f.0);
-    ctx.funcs = Vec::leak(funcs);
+    ctx.funcs = runtime::CodeMap::made(&funcs);
     LIMIT.store(m.limit, Relaxed);
     OWED.store(m.owed, Relaxed);
     Some(Prog {
@@ -292,7 +292,14 @@ impl Prog {
 }
 
 fn context() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    )
 }
 
 /// Both forms on a host that can run the x86-64 texts, else the one for every target.
@@ -859,11 +866,7 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
     assert!(x.contains("@tcir_after_return = external hidden global i8"));
     assert!(!ll.contains(TAIL) && !ll.contains("tcir_after_return"));
     // Chunk B jumps nowhere: one text.
-    assert!(
-        llvm::module_tc_linked(rb, &both, &named, &plan)
-            .1
-            .is_none()
-    );
+    assert!(llvm::module_tc_linked(rb, &both, &named, &plan).1.is_none());
     // The sibling not lowered, or not named.
     let alone: HashMap<u32, &ir::Region> = [(ra.pc, ra)].into();
     assert!(

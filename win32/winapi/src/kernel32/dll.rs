@@ -9,6 +9,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
+use super::export_table::ModuleExports;
 use crate::{Ptr, kernel32::lock};
 
 pub type HMODULE = u32;
@@ -16,9 +17,11 @@ pub type HMODULE = u32;
 /// DLLs provides LoadLibrary and GetProcAddress implementations.
 /// It's a trait so it can be hooked by unpackers that want to implement custom logic.
 pub trait DLLs: Send {
-    /// Register a function as available through GetProcAddress. Called from
-    /// generated init code, once per function the translator reserved an
-    /// address for.
+    /// The builtin DLLs a translated program has loaded and what they export (tc wrote the
+    /// tables; the generated `register` calls it once).
+    fn add_exports(&mut self, tables: &'static [ModuleExports]);
+
+    /// Register a function as available through GetProcAddress, while the program runs.
     fn register_export(&mut self, dll: &str, func: &str, addr: u32);
 
     /// Count a DLL as loaded (GetModuleHandle and LoadLibrary find it) without registering
@@ -46,14 +49,31 @@ pub trait DLLs: Send {
 /// A statically linked import is dispatched by the translator, but a program
 /// that goes through LoadLibrary/GetProcAddress needs an actual address to
 /// call. The translator picks one per function (the same synthetic addresses it
-/// uses for imports, so they resolve through the block table) and registers it
-/// here from the generated init code.
+/// uses for imports, so they resolve through the block table) and writes the
+/// tables this points at (export_table.rs).
 #[derive(Default)]
 pub struct Exports {
-    /// (dll, function) -> address, with dll lowercased and without ".dll".
-    functions: Vec<(String, String, u32)>,
-    /// Module handles handed out by LoadLibrary, in registration order.
-    modules: Vec<String>,
+    /// The builtin DLLs; a module handle is an index here.
+    modules: Vec<Module>,
+}
+
+struct Module {
+    /// Lowercase and without ".dll".
+    name: std::borrow::Cow<'static, str>,
+    table: Option<ModuleExports>,
+    /// What register_export added.
+    added: Vec<(String, u32)>,
+}
+
+impl Module {
+    fn find(&self, func: &str) -> Option<u32> {
+        let added = || Some(self.added.iter().find(|(name, _)| name == func)?.1);
+        self.table.and_then(|t| t.find(func)).or_else(added)
+    }
+
+    fn has_address(&self, addr: u32) -> bool {
+        self.table.is_some_and(|t| t.has_address(addr)) || self.added.iter().any(|e| e.1 == addr)
+    }
 }
 
 /// Module handles are synthetic; the value only has to be non-null and
@@ -73,23 +93,42 @@ fn normalize_module_name(name: &str) -> String {
     name.strip_suffix(".dll").unwrap_or(&name).to_string()
 }
 
+impl Exports {
+    /// The module of that name (lowercase, without ".dll"), added if there is none.
+    fn module(&mut self, name: std::borrow::Cow<'static, str>) -> &mut Module {
+        let index = self.modules.iter().position(|m| m.name == name);
+        let index = index.unwrap_or_else(|| {
+            self.modules.push(Module {
+                name,
+                table: None,
+                added: Vec::new(),
+            });
+            self.modules.len() - 1
+        });
+        &mut self.modules[index]
+    }
+
+    fn by_handle(&self, hmodule: HMODULE) -> Option<&Module> {
+        let index = hmodule.checked_sub(MODULE_HANDLE_BASE)?;
+        self.modules.get(usize::try_from(index).ok()?)
+    }
+}
+
 impl DLLs for Exports {
-    /// Register a function as available through GetProcAddress. Called from
-    /// generated init code, once per function the translator reserved an
-    /// address for.
-    fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
-        let dll = normalize_module_name(dll);
-        if !self.modules.contains(&dll) {
-            self.modules.push(dll.clone());
+    fn add_exports(&mut self, tables: &'static [ModuleExports]) {
+        for t in tables {
+            self.module(t.dll.into()).table = Some(*t);
         }
-        self.functions.push((dll, func.to_string(), addr));
+    }
+
+    fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
+        self.module(normalize_module_name(dll).into())
+            .added
+            .push((func.to_string(), addr));
     }
 
     fn register_module(&mut self, dll: &str) {
-        let dll = normalize_module_name(dll);
-        if !self.modules.contains(&dll) {
-            self.modules.push(dll);
-        }
+        self.module(normalize_module_name(dll).into());
     }
 
     fn load_library(&mut self, filename: &str) -> HMODULE {
@@ -101,52 +140,43 @@ impl DLLs for Exports {
 
     fn module_handle(&self, name: &str) -> Option<HMODULE> {
         let name = normalize_module_name(name);
-        let index = self.modules.iter().position(|module| *module == name)?;
+        let index = self.modules.iter().position(|module| module.name == name)?;
         Some(MODULE_HANDLE_BASE + index as u32)
     }
 
     fn module_name(&self, hmodule: HMODULE) -> Option<String> {
-        let index = hmodule.checked_sub(MODULE_HANDLE_BASE)?;
-        self.modules.get(usize::try_from(index).ok()?).cloned()
+        Some(self.by_handle(hmodule)?.name.to_string())
     }
 
     fn module_of_address(&self, addr: u32) -> Option<HMODULE> {
-        let (dll, _, _) = self.functions.iter().find(|(_, _, a)| *a == addr)?;
-        self.module_handle(dll)
+        let index = self.modules.iter().position(|m| m.has_address(addr))?;
+        Some(MODULE_HANDLE_BASE + index as u32)
     }
 
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {
-        let Some(index) = hmodule.checked_sub(MODULE_HANDLE_BASE) else {
-            return 0;
-        };
-        let Some(module) = self.modules.get(index as usize) else {
-            return 0;
-        };
-        let Some((_, _, addr)) = self
-            .functions
-            .iter()
-            .find(|(dll, name, _)| dll == module && name == proc_name)
-        else {
-            return 0;
-        };
-
-        *addr
+        self.by_handle(hmodule)
+            .and_then(|m| m.find(proc_name))
+            .unwrap_or(0)
     }
 }
 
-/// Register a function as available through GetProcAddress; the entry point
-/// the generated init code calls.
+/// The program's builtin DLLs and their exports; the entry point the generated `register`
+/// calls.
+pub fn add_exports(tables: &'static [ModuleExports]) {
+    lock().dlls.add_exports(tables);
+}
+
+/// Register a function as available through GetProcAddress, while the program runs.
 pub fn register_export(dll: &str, func: &str, addr: u32) {
     lock().dlls.register_export(dll, func, addr);
 }
 
-/// Count a DLL as loaded without exporting anything from it; the entry point the generated
-/// init code calls.
+/// Count a DLL as loaded without exporting anything from it.
 pub fn register_module(dll: &str) {
     lock().dlls.register_module(dll);
 }
 
-/// The address registered for a function with `register_export`, if any.
+/// The address of a builtin DLL's function, if the program has one.
 pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
     let mut state = lock();
     let hmodule = state.dlls.module_handle(dll)?;

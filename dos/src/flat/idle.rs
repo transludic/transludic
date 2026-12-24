@@ -552,7 +552,7 @@ pub fn memory_spin(ctx: &mut Context, f: &mut runtime::Cont) {
         .blocks
         .iter()
         .find(|(_, g)| *g as usize == f.0 as usize)
-        .map_or(0, |(a, _)| *a);
+        .map_or(0, |(a, _)| a);
     super::info_once(format!(
         "dos idle: memory spin at {:05x} ({len} blocks, cs={:04x}): waits for interrupts",
         at, ctx.cpu.regs.cs

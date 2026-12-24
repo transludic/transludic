@@ -507,7 +507,14 @@ fn beyond_finds_bytes_above_the_record_and_reads_no_guard_page() {
 #[test]
 fn a_safepoint_is_its_data_window_and_the_stack_from_esp_up() {
     let memory = runtime::Memory::leak_new(1 << 20);
-    let mut ctx = Context::new(runtime::CPU::default(), 0, 0, memory, &[], &[]);
+    let mut ctx = Context::new(
+        runtime::CPU::default(),
+        0,
+        0,
+        memory,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let top = STACK - 0x40;
     let plain = state::at_safepoint(&state::windows(&ctx), top);
     let mut with = |at: u32| {

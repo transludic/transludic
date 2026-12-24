@@ -545,7 +545,14 @@ const LEAF: u32 = CODE + SPAN;
 /// installed in a new Context's memory: the Context, the leaf's blocks, the caller's module
 /// and the leaf's own.
 fn linked(leaf: Asm) -> (Context, usize, String, String) {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions = [
         install_leaf(
             &mut ctx,

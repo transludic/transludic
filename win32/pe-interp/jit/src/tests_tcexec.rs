@@ -584,12 +584,12 @@ pub(crate) enum DivMode {
 }
 
 /// The functions of a program (Context::funcs).
-type Funcs = &'static [(u32, runtime::FuncFn)];
+type Funcs = runtime::CodeMap<runtime::FuncFn>;
 
 thread_local! {
     static DIV_MODE: std::cell::Cell<DivMode> = const { std::cell::Cell::new(DivMode::Default) };
     static DIV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static REBIND: std::cell::Cell<Funcs> = const { std::cell::Cell::new(&[]) };
+    static REBIND: std::cell::Cell<Funcs> = const { std::cell::Cell::new(runtime::CodeMap::EMPTY) };
 }
 
 /// The tests' divide-error hook. The process has one (runtime::set_divide_error_hook, first

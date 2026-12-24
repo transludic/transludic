@@ -315,7 +315,14 @@ fn int21_extended_key_scan_code() {
 fn sb_dma_past_memory() {
     run(|| {
         let mem = Memory::leak_new(crate::REAL_MEMORY);
-        let mut c = Context::new(CPU::default(), 0, 1, mem, &[], &[]);
+        let mut c = Context::new(
+            CPU::default(),
+            0,
+            1,
+            mem,
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         let out = |c: &mut Context, port: u16, v: u8| crate::out(c, port, v);
         out(&mut c, 0x0a, 0x05); // mask channel 1
         out(&mut c, 0x0c, 0x00);

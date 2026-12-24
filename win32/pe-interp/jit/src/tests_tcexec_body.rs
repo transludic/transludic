@@ -46,7 +46,14 @@ fn link_with(
     facts: llvm::BodyFacts,
     returns_flags: Option<&[u32]>,
 ) -> Option<Linked> {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let n = funs.len() as u32;
     let regions: Vec<Region> = (0..)
         .zip(funs)

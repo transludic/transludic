@@ -188,7 +188,14 @@ fn divide_error_without_a_handler() {
 #[test]
 fn divide_error_chained_to_the_default() {
     run(|| {
-        let mut c = Context::new(CPU::default(), 0, 1, Memory::leak_new(MEM), &BLOCKS, &FUNCS);
+        let mut c = Context::new(
+            CPU::default(),
+            0,
+            1,
+            Memory::leak_new(MEM),
+            runtime::CodeMap::made(&BLOCKS),
+            runtime::CodeMap::made(&FUNCS),
+        );
         c.set_sreg(0, SEL_DATA);
         c.set_sreg(3, SEL_DATA);
         let (sel, ofs) = get_handler(&mut c, 0);
