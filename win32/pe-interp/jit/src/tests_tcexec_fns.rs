@@ -8563,10 +8563,10 @@ pub(crate) fn check_linked_rest(
     let left = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, left != DONE));
     ctx.unwinding = false;
-    let pc = match left {
-        DONE => DONE,
-        pc => interp_until(ctx, pc, 500_000, Some(DONE)).unwrap(),
-    };
+    let mut pc = left;
+    while pc != DONE {
+        pc = interp_until(ctx, pc, 500_000, Some(DONE)).unwrap();
+    }
     let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
     left

@@ -212,13 +212,13 @@ fn read_after_the_callers_return() {
 /// a function that calls through one hands over what it wrote too: G passes it on.
 #[test]
 fn through_a_pointer() {
-    let bodies: [(u32, Body); 3] = [
+    const K: u32 = 0x4000;
+    let bodies: [(u32, Body); 4] = [
         (F, |a| {
             a.movss(xmm0, dword_ptr(DATA))?;
             a.movss(xmm1, dword_ptr(DATA))?;
             a.call(dword_ptr(DATA + 16))?;
             a.movss(dword_ptr(DATA + 4), xmm1)?;
-            a.call(dword_ptr(DATA + 16))?;
             a.ret()
         }),
         (G, |a| {
@@ -230,11 +230,21 @@ fn through_a_pointer() {
             a.call(G as u64)?;
             a.ret()
         }),
+        (K, |a| {
+            a.movss(xmm0, dword_ptr(DATA))?;
+            a.movss(xmm1, dword_ptr(DATA))?;
+            a.call(dword_ptr(DATA + 16))?;
+            a.movss(dword_ptr(DATA + 4), xmm1)?;
+            a.call(dword_ptr(DATA + 16))?;
+            a.ret()
+        }),
     ];
     let all = of(&bodies);
-    let (one, two) = (call(&all[&F], 0), call(&all[&F], 1));
-    assert_eq!((one.store, one.load), (x(0, 15) | x(1, 15), x(1, 1)));
-    // Nothing was written since.
+    let single = call(&all[&F], 0);
+    assert_eq!((single.store, single.load), (x(0, 15) | x(1, 15), x(1, 1)));
+    let (one, two) = (call(&all[&K], 0), call(&all[&K], 1));
+    // A second pointer call follows, so every word is live after the first; nothing was written since.
+    assert_eq!((one.store, one.load), (x(0, 15) | x(1, 15), EVERY));
     assert_eq!((two.store, two.load), (0, 0));
     assert_eq!((all[&G].reads, all[&G].may), (EVERY, EVERY));
     assert_eq!(call(&all[&H], 0).store, x(2, 15));
