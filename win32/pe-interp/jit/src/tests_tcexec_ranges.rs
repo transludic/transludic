@@ -5,6 +5,10 @@ use crate::tests_tcexec_fns::{DATA, Fun, Hooks, check_ir, check_target, fun};
 use crate::tests_tcexec_parallel::{copies, sites};
 use iced_x86::code_asm::*;
 
+/// A result no consumer takes (a kind compiled code never returns), where a test plants "this
+/// path must not run". Not -1: that is EXIT_KEPT for pc 0, a return.
+const REFUSED: u64 = runtime::exit_kind::pack(runtime::exit_kind::EXIT_CHUNK, 0);
+
 #[test]
 fn signed_vector_copy_prefix() {
     for (step, extra) in [(16, false), (8, false), (16, true)] {
@@ -533,7 +537,7 @@ fn word_fill_guards() {
                 *ll = ll.replace(&format!("label %{tag}read,"), "label %unexpected,");
                 *ll = ll.replace(
                     &format!("\n{tag}read:\n"),
-                    &format!("\nunexpected:\n  ret i64 -1\n{tag}read:\n"),
+                    &format!("\nunexpected:\n  ret i64 {REFUSED}\n{tag}read:\n"),
                 );
                 if wrap {
                     // Test a wrap at 4 GiB without mapping 4 GiB. Substitute
@@ -855,7 +859,7 @@ fn check_fixed(name: &str, case: Fun, runs: usize, hooks: &Hooks, inspect: impl 
         let signature = "_windows(ptr %st, ptr %mem, i32 %pc_in) noinline cold {";
         let start = ll.find(signature).unwrap() + signature.len();
         let end = start + ll[start..].find("\n}").unwrap();
-        ll.replace_range(start..end, "\n  ret i64 -1");
+        ll.replace_range(start..end, &format!("\n  ret i64 {REFUSED}"));
     });
 }
 

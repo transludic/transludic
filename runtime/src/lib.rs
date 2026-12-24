@@ -5,6 +5,8 @@ mod codemap;
 mod cold;
 mod coverage;
 mod exe;
+/// The exit kinds of compiled code and the number of tc's IR calling convention.
+pub mod exit_kind;
 mod fault;
 mod flags;
 mod fpu;
