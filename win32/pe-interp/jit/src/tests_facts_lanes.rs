@@ -15,6 +15,7 @@ use crate::tests_tcexec_fns::DATA;
 const F: u32 = 0x1000;
 const G: u32 = 0x2000;
 const H: u32 = 0x3000;
+const ZF: u32 = 1 << 6;
 
 /// xmm `r`'s words of `mask`.
 fn x(r: u32, mask: Lanes) -> Lanes {
@@ -342,6 +343,27 @@ fn a_table_arm_in_another_chunk() {
         let a = &with(&regions, &[], &|_| Some(F))[&F];
         let stores: Vec<Lanes> = a.sites.iter().map(|s| s.store).collect();
         assert!(stores.contains(&x(0, 1)), "{stores:x?}");
+    }
+}
+
+/// A jump through a register out of a chunk may go to a sibling: everything it holds is stored,
+/// and its flags are read.
+#[test]
+fn an_indirect_jump_out_of_a_chunk() {
+    let jump = chunk(F, F + 0x100, true, |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.jmp(eax)
+    });
+    let sum = analyze(&[&jump], STRICT, &|_| None).funcs[&F].sum;
+    assert_eq!((sum.flags_read & ZF, sum.flags_pass & ZF), (ZF, 0));
+    let ret = chunk(F, F + 0x100, true, |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.ret()
+    });
+    for (r, store) in [(jump, x(0, 15)), (ret, 0)] {
+        let sibling = chunk(F + 0x100, F, true, |a| a.ret());
+        let a = &with(&[r, sibling], &[], &|_| Some(F))[&F];
+        assert_eq!(a.sites[0].store, store);
     }
 }
 

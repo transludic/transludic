@@ -3059,14 +3059,17 @@ impl Walk<'_> {
         match x.kind {
             // A chunk of a split function: a `ret` with a constant address is the jump to a
             // sibling chunk (front.rs `Formed::with_siblings`), as is EXIT_CHUNK (`with_chunks`);
-            // any other is taken for the function's return (esp isn't the function's entry esp
-            // in a chunk).
+            // one that pops its address is taken for the function's return (esp isn't the
+            // function's entry esp in a chunk).
             EXIT_RET | EXIT_CHUNK if self.r.split => match vals.at(x.pc) {
                 Av::Const(t) => {
                     out.flag_use(FlagUse::Sibling, word, Why::Split);
                     out.siblings.push(t);
                 }
-                _ => out.flag_use(FlagUse::Pass, word, Why::FlagReturned),
+                _ if Self::pops(x, ops) => out.flag_use(FlagUse::Pass, word, Why::FlagReturned),
+                _ if self.opt.table_side && Self::table_default(ops, x.pc) => {}
+                // An indirect jump, perhaps to a sibling.
+                _ => out.flag_use(FlagUse::Read, word, Why::IndirectJump),
             },
             EXIT_JUMP | EXIT_NEXT if self.r.split => out.flag_use(FlagUse::Read, word, Why::Split),
             EXIT_RET if Self::own_return(x, ops, vals) => {
